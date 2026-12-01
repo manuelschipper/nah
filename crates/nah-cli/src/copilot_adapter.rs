@@ -110,7 +110,7 @@ fn run_copilot_for_platform<R: Read, W: Write, E: Write>(
                     decision.guard_block_incomplete(),
                 ))
             }
-            Verdict::Delegate if decision.evaluation_failed() => match surface {
+            Verdict::Delegate if decision.reports_evaluation_failure() => match surface {
                 Surface::Cli => {
                     emit_progress(stdout, &decision.delegated_failure_message());
                     None

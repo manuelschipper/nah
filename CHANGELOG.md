@@ -8,6 +8,8 @@
 
 - **Large recursive deletions decide in time** — Recursive deletions of large trees, such as a whole drive with `Remove-Item -Recurse` on Windows, no longer walk the tree, so they are blocked within the hook budget instead of with an incomplete-evaluation notice. Directory walks that recursive reads still need now stop at the decision deadline with partial coverage.
 
+- **Fewer incomplete-evaluation notices** — A call delegated because its evaluation ran out of time no longer shows a notice when no enabled guard matched, could not decide, or ran out of work on what Nah evaluated; it is still logged and counted. A notice names a decision ID only when the decision was recorded, and `nah why` also finds decisions that log compaction moved to `~/.nah/old_logs`.
+
 - **Globs in large directories decide in time** — A glob without `**`, such as `ls *.py` or `cat *.md`, no longer matches every file listed below its directory, only those at the depth it can select. In a directory with a few thousand files in its subdirectories, it is now decided with full coverage instead of stopping at the deadline with partial coverage.
 
 ## nah 1.8.0 — Nov 12, 2026

@@ -355,13 +355,27 @@ fn context_and_input(path: &std::path::Path) -> (Ctx, ToolCallInput) {
     (ctx, input)
 }
 
+/// A deadline that expires once the call is observed leaves the shipped
+/// guards' completed work in force. The runtime is told the evaluation
+/// failed only where the evidence evaluated shows an operation an enabled
+/// guard judges: one it matched, here a block, or could not decide.
 #[test]
 fn late_observation_deadline_preserves_completed_guard_exemptions() {
-    for (command, expected) in [
-        ("wc -l .env", Verdict::Delegate),
-        ("cp .env .env.bak", Verdict::Delegate),
-        ("docker compose --env-file .env up -d", Verdict::Delegate),
-        ("cat .env", Verdict::Block),
+    for (command, expected, reported) in [
+        ("wc -l .env", Verdict::Delegate, false),
+        ("cp .env .env.bak", Verdict::Delegate, false),
+        (
+            "docker compose --env-file .env up -d",
+            Verdict::Delegate,
+            false,
+        ),
+        ("ls -R", Verdict::Delegate, false),
+        (
+            "git push origin main $(cat push-flags)",
+            Verdict::Delegate,
+            true,
+        ),
+        ("cat .env", Verdict::Block, true),
     ] {
         let temp = tempfile::tempdir().unwrap();
         std::fs::write(temp.path().join(".env"), "A=1\n").unwrap();
@@ -415,6 +429,26 @@ fn late_observation_deadline_preserves_completed_guard_exemptions() {
                 .any(|refusal| refusal.code() == "deadline-exceeded")
         );
         assert!(late.evaluation_failed());
+        assert_eq!(late.reports_evaluation_failure(), reported, "{command}");
+        // Quiet or not, the decision is logged with the reason it stopped.
+        crate::records::append_decision(
+            &ctx,
+            &input,
+            &late,
+            nah_proto::decision::DecisionEnvelope::new("decision-late", "2026-11-29T12:00:00Z", 1)
+                .unwrap(),
+            Some(crate::runtime::Runtime::Claude),
+            late.stopped_at_evaluation_limit(),
+        )
+        .unwrap();
+        let explanation =
+            crate::records::explain_decision(ctx.home(), ctx.platform(), "decision-late")
+                .unwrap()
+                .unwrap();
+        assert!(
+            explanation.contains("deadline-exceeded"),
+            "{command}: {explanation}"
+        );
         if command == "docker compose --env-file .env up -d" {
             // Exhaustion in another guard cannot revoke secrets-env's exemption.
             let mut work_limited = late;

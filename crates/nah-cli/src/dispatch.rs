@@ -445,9 +445,14 @@ pub(crate) fn run_decide<R: Read, W: Write, E: Write>(
 
 pub(crate) struct DecideOutcome {
     pub(crate) code: u8,
-    pub(crate) evaluation_failed: bool,
+    /// Whether the runtime is told the evaluation failed
+    /// (`DecisionResult::reports_evaluation_failure`).
+    pub(crate) reports_evaluation_failure: bool,
     pub(crate) fail_closed_block: bool,
     pub(crate) operator_required_unavailable: bool,
+    /// Whether the decision log holds the decision, so `nah why` resolves
+    /// its ID.
+    pub(crate) recorded: bool,
 }
 
 /// `runtime` is the adapter that produced this call, and is recorded with the
@@ -480,9 +485,10 @@ pub(crate) fn run_decide_for_runtime<R: Read, W: Write, E: Write>(
         let _ = writeln!(stderr, "nah: internal failure; no decision was produced");
         DecideOutcome {
             code: ExitCode::UNAVAILABLE.value(),
-            evaluation_failed: true,
+            reports_evaluation_failure: true,
             fail_closed_block: false,
             operator_required_unavailable: true,
+            recorded: false,
         }
     })
 }
@@ -503,9 +509,10 @@ fn decide_and_emit<R: Read, W: Write, E: Write>(
         let _ = writeln!(stderr, "nah: input failed; no decision was produced");
         return DecideOutcome {
             code: ExitCode::UNAVAILABLE.value(),
-            evaluation_failed: true,
+            reports_evaluation_failure: true,
             fail_closed_block: false,
             operator_required_unavailable: true,
+            recorded: false,
         };
     }
     let input = match serde_json::from_str::<ToolCallInput>(&payload) {
@@ -514,9 +521,10 @@ fn decide_and_emit<R: Read, W: Write, E: Write>(
             let _ = writeln!(stderr, "nah: invalid input; no decision was produced");
             return DecideOutcome {
                 code: ExitCode::UNAVAILABLE.value(),
-                evaluation_failed: true,
+                reports_evaluation_failure: true,
                 fail_closed_block: false,
                 operator_required_unavailable: true,
+                recorded: false,
             };
         }
     };
@@ -544,12 +552,11 @@ fn decide_and_emit<R: Read, W: Write, E: Write>(
     let id = decision_id();
     let envelope = DecisionEnvelope::new(&id, &current_timestamp_rfc3339(), duration_us)
         .expect("generated decision envelope is valid");
-    let include_refusals = failure_policy == FailurePolicy::Block
-        || result
-            .refusals()
-            .iter()
-            .any(|refusal| refusal.code() == "deadline-exceeded");
-    if let Some((ctx, input)) = audit {
+    // A delegated call whose evaluation stopped at a limit may show no
+    // notice, so its record keeps the reason it stopped.
+    let include_refusals =
+        failure_policy == FailurePolicy::Block || result.stopped_at_evaluation_limit();
+    let recorded = if let Some((ctx, input)) = audit {
         match records::append_decision(
             &ctx,
             &input,
@@ -558,15 +565,16 @@ fn decide_and_emit<R: Read, W: Write, E: Write>(
             runtime,
             include_refusals,
         ) {
-            Ok(()) => {}
+            Ok(()) => true,
             // The fallback writes the same log, which another writer still
             // holds.
             Err(error @ records::AuditError::Contended) => {
                 result.push_warning(format!("audit failed: {error}"));
+                false
             }
             Err(error) => {
                 result.push_warning(format!("audit failed: {error}"));
-                if let Err(fallback_error) = records::append_failure(
+                match records::append_failure(
                     ctx.home(),
                     ctx.platform(),
                     &input,
@@ -575,12 +583,16 @@ fn decide_and_emit<R: Read, W: Write, E: Write>(
                     runtime,
                     include_refusals,
                 ) {
-                    result.push_warning(format!("audit fallback failed: {fallback_error}"));
+                    Ok(()) => true,
+                    Err(fallback_error) => {
+                        result.push_warning(format!("audit fallback failed: {fallback_error}"));
+                        false
+                    }
                 }
             }
         }
-    } else if let Some((home, platform, input)) = failure_audit
-        && let Err(error) = records::append_failure(
+    } else if let Some((home, platform, input)) = failure_audit {
+        match records::append_failure(
             &home,
             platform,
             &input,
@@ -588,10 +600,16 @@ fn decide_and_emit<R: Read, W: Write, E: Write>(
             envelope,
             runtime,
             include_refusals,
-        )
-    {
-        result.push_warning(format!("audit failed: {error}"));
-    }
+        ) {
+            Ok(()) => true,
+            Err(error) => {
+                result.push_warning(format!("audit failed: {error}"));
+                false
+            }
+        }
+    } else {
+        false
+    };
     if runtime.is_none() {
         for warning in result.warnings() {
             let _ = writeln!(stderr, "nah: {warning}");
@@ -599,12 +617,13 @@ fn decide_and_emit<R: Read, W: Write, E: Write>(
     }
     let output = DecisionOutput::new(result.core(), &id, duration_us)
         .expect("generated decision output is valid");
-    let evaluation_failed = result.evaluation_failed();
+    let reports_evaluation_failure = result.reports_evaluation_failure();
     DecideOutcome {
         code: emit_decision_output(stdout, &output),
-        evaluation_failed,
+        reports_evaluation_failure,
         fail_closed_block,
         operator_required_unavailable: false,
+        recorded,
     }
 }
 

@@ -57,7 +57,7 @@ pub(crate) fn run<R: Read, W: Write, E: Write>(
                         antigravity_deny_reply(&hook_adapter::feedback(&decision))
                     }
                     Verdict::Delegate => {
-                        if decision.evaluation_failed() {
+                        if decision.reports_evaluation_failure() {
                             let _ = writeln!(stderr, "{}", decision.delegated_failure_message());
                         }
                         json!({"decision":"ask"})

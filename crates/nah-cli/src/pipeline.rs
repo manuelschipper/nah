@@ -105,6 +105,11 @@ pub struct DecisionResult {
     refusals: Vec<AnalysisRefusal>,
     blocking_refusal: Option<nah_proto::effinterp_proto::AnalysisRefusalKind>,
     effinterp: Option<EffinterpAnalysis>,
+    /// Whether the evidence evaluated shows an operation an enabled shipped
+    /// guard judges: one matched it, named a gap on it, or ran out of work
+    /// on it. A call the shipped guards never evaluated shows no evidence
+    /// either way, and counts as showing it.
+    guarded_operation_evidence: bool,
 }
 
 pub(crate) struct EffinterpAnalysis {
@@ -272,11 +277,28 @@ impl DecisionResult {
     }
 
     pub(crate) fn evaluation_failed(&self) -> bool {
-        !self.failures.is_empty()
-            || self
-                .refusals
-                .iter()
-                .any(|refusal| matches!(refusal.code(), "deadline-exceeded" | "guard-work-limit"))
+        !self.failures.is_empty() || self.stopped_at_evaluation_limit()
+    }
+
+    /// Whether evaluation stopped at the analysis deadline or the guards'
+    /// work limit.
+    pub(crate) fn stopped_at_evaluation_limit(&self) -> bool {
+        self.refusals
+            .iter()
+            .any(|refusal| matches!(refusal.code(), "deadline-exceeded" | "guard-work-limit"))
+    }
+
+    /// Whether the runtime is told this call's evaluation failed. A
+    /// delegated call whose evaluation stopped at the analysis deadline or
+    /// the guards' work limit, with no failed component, is delegated
+    /// without a notice when the evidence evaluated shows no operation an
+    /// enabled guard judges (`guarded_operation_evidence`): the notice would
+    /// carry no decision. It is still recorded and counted as a failure.
+    pub(crate) fn reports_evaluation_failure(&self) -> bool {
+        self.evaluation_failed()
+            && (self.core.verdict() == Verdict::Block
+                || !self.failures.is_empty()
+                || self.guarded_operation_evidence)
     }
 
     pub(crate) fn effinterp(&self) -> Option<&EffinterpAnalysis> {
@@ -562,6 +584,7 @@ fn delegated_with_refusals(warning: String, refusals: Vec<AnalysisRefusal>) -> D
         refusals,
         blocking_refusal: None,
         effinterp: None,
+        guarded_operation_evidence: true,
     }
 }
 
@@ -851,6 +874,17 @@ where
             "effinterp analysis is incomplete; only established effects were evaluated".into(),
         );
     }
+    let guarded_operation_evidence = {
+        let enabled = derivation.policy_ctx().enabled_shipped_guards();
+        let matches = &analysis.guard_matches;
+        matches
+            .matched
+            .iter()
+            .chain(&matches.exceeded)
+            .copied()
+            .chain(matches.gaps.iter().map(|gap| gap.guard))
+            .any(|guard| enabled.iter().any(|name| name == guard))
+    };
     let exceeded = analysis.guard_matches.exceeded;
     let audit = EffinterpAnalysis {
         plan: analysis.plan,
@@ -870,6 +904,7 @@ where
         refusals,
         blocking_refusal: None,
         effinterp: Some(audit),
+        guarded_operation_evidence,
     };
     let unfinished = if result
         .failures()

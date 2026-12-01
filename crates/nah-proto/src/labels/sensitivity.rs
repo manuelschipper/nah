@@ -110,6 +110,30 @@ pub fn sensitivity(
         "/lib/systemd",
     ];
 
+    // Whether the first component of `relative`, a path below a home
+    // directory, is the first component of a home path these rules name, or
+    // `.ssh`, which `ssh_credential_path` reads: every path they name or
+    // contain shares it.
+    let names_home_entry = |relative: &str| {
+        let first = relative.split('/').next().unwrap_or(relative);
+        KEY_MATERIAL_HOME_PATHS
+            .iter()
+            .chain(KEY_HOME_PATHS)
+            .chain(OTHER_HOME_PATHS)
+            .chain(&[".ssh"])
+            .any(|entry| {
+                let (Some(head), Some(rest)) = (entry.get(..first.len()), entry.get(first.len()..))
+                else {
+                    return false;
+                };
+                let same = if platform == Platform::Windows {
+                    head.eq_ignore_ascii_case(first)
+                } else {
+                    head == first
+                };
+                same && (rest.is_empty() || rest.starts_with('/'))
+            })
+    };
     // Whether `check` holds for the requested spelling or the target, each
     // split into its parts once. Most callers name one path both ways, which
     // is checked once.
@@ -121,7 +145,12 @@ pub fn sensitivity(
     .flatten()
     .map(|path| Spelling {
         path,
-        home_relative: relative_home_path(path, home.as_str(), platform),
+        // A path is read against the home rules only where they can name
+        // it: a recursive read labels every path it lists, and most lie
+        // where no home rule reaches. A pattern can name an entry by a
+        // prefix of it, so it is read against them all.
+        home_relative: relative_home_path(path, home.as_str(), platform)
+            .filter(|relative| pattern || names_home_entry(relative)),
         basename: basename(path, platform),
     })
     .collect::<Vec<_>>();

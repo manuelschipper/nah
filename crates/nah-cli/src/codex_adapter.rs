@@ -69,7 +69,7 @@ fn run_codex_for_platform<R: Read, W: Write, E: Write>(
                 ),
             );
         }
-        hook_adapter::HookOutcome::Decision(decision) if decision.evaluation_failed() => {
+        hook_adapter::HookOutcome::Decision(decision) if decision.reports_evaluation_failure() => {
             hook_adapter::write_hook_reply_line(
                 stdout,
                 diagnostic(&decision.delegated_failure_message()),

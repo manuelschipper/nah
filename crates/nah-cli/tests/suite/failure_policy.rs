@@ -352,8 +352,13 @@ fn recovery_id(observed: &Value) -> &str {
         .expect("a failed decision exposes its recovery ID")
 }
 
+/// The reply that delegates a call; a notice names the decision `id` only
+/// where the decision was recorded.
 fn delegated(runtime: &str, evaluation_failed: bool, id: Option<&str>) -> Value {
-    let message = id.map(|id| format!("nah - could not finish safety evaluation; this call was delegated to the runtime; run `nah why {id}` for details"));
+    let message = Some(match id {
+        Some(id) => format!("nah - could not finish safety evaluation; this call was delegated to the runtime; run `nah why {id}` for details"),
+        None => "nah - could not finish safety evaluation; this call was delegated to the runtime; inspect `nah log`, then `nah why <ID>` for details".to_owned(),
+    });
     let native = |code: i64, stdout: Value| json!({"code":code,"stdout":stdout});
     match (runtime, evaluation_failed) {
         ("claude" | "codex" | "copilot", true) => {
@@ -385,19 +390,40 @@ fn delegated(runtime: &str, evaluation_failed: bool, id: Option<&str>) -> Value 
     }
 }
 
+/// Without a home nothing is recorded, so the notice names no decision.
+/// With one, a call a missing custom guard cannot finish delegates with a
+/// notice whose decision ID resolves with `nah why`.
 #[test]
 fn every_adapter_delegates_when_nah_cannot_decide() {
     let temp = tempfile::tempdir().unwrap();
     let project = repo(temp.path());
+    configure_missing_guard(temp.path());
 
     for (runtime, payload) in danger(&project) {
+        let benign = with_command(runtime, payload.clone(), "ls");
         let observed = run_without_home(runtime, &project, payload);
-        let expected = delegated(runtime, true, Some(recovery_id(&observed)));
+        let expected = delegated(runtime, true, None);
         assert_eq!(observed["code"], expected["code"], "{runtime}: {observed}");
         assert_eq!(
             observed["stdout"], expected["stdout"],
             "{runtime}: {observed}"
         );
+        let recorded = run_adapter(runtime, Some(temp.path()), &project, benign, true);
+        let id = recovery_id(&recorded);
+        let expected = delegated(runtime, true, Some(id));
+        assert_eq!(recorded["code"], expected["code"], "{runtime}: {recorded}");
+        assert_eq!(
+            recorded["stdout"], expected["stdout"],
+            "{runtime}: {recorded}"
+        );
+        let explanation = Command::new(env!("CARGO_BIN_EXE_nah"))
+            .args(["why", id])
+            .env("HOME", temp.path())
+            .env("USERPROFILE", temp.path())
+            .env_remove("XDG_CONFIG_HOME")
+            .output()
+            .unwrap();
+        assert!(explanation.status.success(), "{runtime}: {explanation:?}");
         match runtime {
             "kiro" | "cursor" | "devin" | "antigravity" | "hermes" => assert!(
                 observed["stderr"]

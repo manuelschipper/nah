@@ -25,7 +25,7 @@ pub(crate) fn run<R: Read, W: Write, E: Write>(
                     decision.guard_block_incomplete(),
                 ),
             ),
-            Verdict::Delegate if decision.evaluation_failed() => {
+            Verdict::Delegate if decision.reports_evaluation_failure() => {
                 hook_adapter::write_hook_reply_line(
                     stdout,
                     json!({"systemMessage":decision.delegated_failure_message()}),

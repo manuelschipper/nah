@@ -21,6 +21,11 @@ use crate::state_protection::nah_state_file_path;
 const MAX_AUDIT_BYTES: u64 = 8 * 1024 * 1024;
 const COMPACTED_AUDIT_BYTES: u64 = 4 * 1024 * 1024;
 const RETAINED_BLOCKS: usize = 200;
+/// Most bytes the archives of compacted records keep in `old_logs`; the
+/// oldest archives go first.
+const ARCHIVED_COMPACTIONS_MAX_BYTES: u64 = 64 * 1024 * 1024;
+/// Names the archive of the records one compaction moved out of the log.
+const COMPACTION_ARCHIVE_PREFIX: &str = "audit-compacted-";
 /// How long an append waits for another hook's append to release the log.
 const APPEND_LOCK_WAIT: Duration = Duration::from_millis(200);
 const APPEND_LOCK_RETRY: Duration = Duration::from_millis(2);
@@ -61,7 +66,7 @@ impl DecisionLog {
         lock_for_append(&file, give_up)?;
         let result = (|| {
             repair_incomplete_tail(&mut file)?;
-            compact_for(&mut file, incoming)?;
+            compact_for(&self.path, &mut file, incoming)?;
             file.seek(SeekFrom::End(0)).map_err(|_| AuditError::Io)?;
             file.write_all(&bytes).map_err(|_| AuditError::Io)
         })();
@@ -211,12 +216,29 @@ impl DecisionLog {
         })
     }
 
-    /// Finds a record without recovery writes; invalid records return an error
-    /// instead of archiving or rewriting the log as the tail APIs do.
+    /// Finds a record in the log, then in the archives in `old_logs`, where
+    /// compaction moves the records it drops and recovery keeps an unreadable
+    /// log, so an ID Nah showed resolves while an archive keeps its record,
+    /// even when the log itself is missing or unreadable. No recovery writes:
+    /// an invalid record in the log is reported as an error when no archive
+    /// holds the ID, instead of archiving or rewriting the log as the tail
+    /// APIs do, and an unreadable line or file of an archive is passed over.
     pub(crate) fn find(&self, id: &str) -> Result<Option<AuditRecordV1>, AuditError> {
-        let file = match open_bounded(&self.path)? {
-            Some(file) => file,
-            None => return Ok(None),
+        let live = self.find_in_live_log(id);
+        if let Ok(Some(record)) = live {
+            return Ok(Some(record));
+        }
+        match self.find_in_archives(id) {
+            Some(record) => Ok(Some(record)),
+            None => live,
+        }
+    }
+
+    /// The last record with `id` in the live log. The log's shared lock is
+    /// released on return, before any archive is read.
+    fn find_in_live_log(&self, id: &str) -> Result<Option<AuditRecordV1>, AuditError> {
+        let Some(file) = open_bounded(&self.path)? else {
+            return Ok(None);
         };
         let mut found = None;
         let mut reader = BufReader::new(file);
@@ -227,6 +249,36 @@ impl DecisionLog {
             }
         }
         Ok(found)
+    }
+
+    /// The first readable record with `id` in the archives in `old_logs`.
+    fn find_in_archives(&self, id: &str) -> Option<AuditRecordV1> {
+        let archives = std::fs::read_dir(self.path.parent()?.join("old_logs")).ok()?;
+        // A record's line names its id as a JSON string; reading only the
+        // lines that hold it keeps a search of every archive quick.
+        let needle = serde_json::to_vec(id).ok()?;
+        for archive in archives.flatten() {
+            let Ok(Some(file)) = open_regular(&archive.path(), false) else {
+                continue;
+            };
+            let mut reader = BufReader::new(file);
+            let mut line = Vec::new();
+            while reader
+                .read_until(b'\n', &mut line)
+                .is_ok_and(|read| read > 0)
+            {
+                if line.windows(needle.len()).any(|window| window == needle)
+                    && let Ok(record) = serde_json::from_slice::<AuditRecordV1>(
+                        line.strip_suffix(b"\n").unwrap_or(&line),
+                    )
+                    && record.id() == id
+                {
+                    return Some(record);
+                }
+                line.clear();
+            }
+        }
+        None
     }
 
     fn recover_invalid_log(&self) -> Result<Option<PathBuf>, AuditError> {
@@ -574,7 +626,7 @@ fn repair_incomplete_tail(file: &mut File) -> Result<(), AuditError> {
     file.set_len(complete).map_err(|_| AuditError::Io)
 }
 
-fn compact_for(file: &mut File, incoming: u64) -> Result<(), AuditError> {
+fn compact_for(path: &Path, file: &mut File, incoming: u64) -> Result<(), AuditError> {
     if incoming > MAX_AUDIT_BYTES {
         return Err(AuditError::InvalidRecord);
     }
@@ -633,12 +685,77 @@ fn compact_for(file: &mut File, incoming: u64) -> Result<(), AuditError> {
         }
     }
 
+    // The records compaction drops move to an archive, where `nah why`
+    // still finds them. An archive that cannot be written loses them, as
+    // compaction did before archives, rather than the record being appended.
+    let dropped = lines
+        .iter()
+        .zip(&selected)
+        .filter(|(_, selected)| !**selected)
+        .map(|((line, _), _)| *line)
+        .collect::<Vec<_>>();
+    let _ = archive_compacted(path, &dropped);
     file.set_len(0).map_err(|_| AuditError::Io)?;
     file.seek(SeekFrom::Start(0)).map_err(|_| AuditError::Io)?;
     for ((line, _), selected) in lines.iter().zip(selected) {
         if selected {
             file.write_all(line).map_err(|_| AuditError::Io)?;
         }
+    }
+    Ok(())
+}
+
+/// Writes the record lines one compaction of the log at `path` dropped to a
+/// new archive in `old_logs`, then removes the oldest compaction archives
+/// until those left keep at most `ARCHIVED_COMPACTIONS_MAX_BYTES`. Archive
+/// names order by when they were written.
+fn archive_compacted(path: &Path, dropped: &[&[u8]]) -> Result<(), AuditError> {
+    if dropped.is_empty() {
+        return Ok(());
+    }
+    let old_logs = path
+        .parent()
+        .ok_or(AuditError::InvalidPath)?
+        .join("old_logs");
+    std::fs::create_dir_all(&old_logs).map_err(|_| AuditError::Io)?;
+    let written = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|_| AuditError::Io)?
+        .as_nanos();
+    let nonce = getrandom::u64().map_err(|_| AuditError::Io)?;
+    let archive_path = old_logs.join(format!(
+        "{COMPACTION_ARCHIVE_PREFIX}{written:039}-{nonce:016x}.jsonl"
+    ));
+    let mut archive = open_regular(&archive_path, true)?.ok_or(AuditError::Io)?;
+    restrict_file_to_owner(&archive).map_err(|_| AuditError::Io)?;
+    for line in dropped {
+        archive.write_all(line).map_err(|_| AuditError::Io)?;
+    }
+    drop(archive);
+    let mut archives = std::fs::read_dir(&old_logs)
+        .map_err(|_| AuditError::Io)?
+        .flatten()
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| name.starts_with(COMPACTION_ARCHIVE_PREFIX))
+        })
+        .filter_map(|entry| {
+            let metadata = entry.metadata().ok()?;
+            metadata
+                .is_file()
+                .then(|| (entry.file_name(), metadata.len()))
+        })
+        .collect::<Vec<_>>();
+    archives.sort_unstable();
+    let mut kept = archives.iter().map(|(_, bytes)| bytes).sum::<u64>();
+    for (name, bytes) in &archives {
+        if kept <= ARCHIVED_COMPACTIONS_MAX_BYTES {
+            break;
+        }
+        std::fs::remove_file(old_logs.join(name)).map_err(|_| AuditError::Io)?;
+        kept -= bytes;
     }
     Ok(())
 }

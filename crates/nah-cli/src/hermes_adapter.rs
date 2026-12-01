@@ -62,7 +62,7 @@ pub(crate) fn run<R: Read, W: Write, E: Write>(
                     json!({"decision":"block","reason":format!("nah - {}", hook_adapter::feedback(&decision))})
                 }
                 hook_adapter::HookOutcome::Decision(decision) => {
-                    if decision.evaluation_failed() {
+                    if decision.reports_evaluation_failure() {
                         let _ = writeln!(stderr, "{}", decision.delegated_failure_message());
                     }
                     json!({})

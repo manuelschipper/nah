@@ -75,6 +75,8 @@ pub trait GuardHostFacts {
 /// indeterminate.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ShippedGuardGap {
+    /// The id of the guard whose query was indeterminate.
+    pub guard: &'static str,
     pub call: CallId,
     pub domain: Domain,
     pub code: &'static str,

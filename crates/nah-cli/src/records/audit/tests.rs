@@ -252,6 +252,8 @@ fn recent_and_blocked_tails_are_independent() {
     );
 }
 
+/// Compaction moves the records it drops to an archive, where `nah why`
+/// still finds them by the ID Nah showed.
 #[test]
 fn append_compacts_to_a_low_water_mark_and_then_grows_without_recompacting() {
     let temp = tempfile::tempdir().unwrap();
@@ -260,19 +262,42 @@ fn append_compacts_to_a_low_water_mark_and_then_grows_without_recompacting() {
     let path = decision_log_path(&home, platform);
     let log = DecisionLog::new(path.clone());
     let new = record("decision-new");
+    let first = record("decision-first");
     let old = record("decision-old");
 
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let mut first_line = serde_json::to_vec(&first).unwrap();
+    first_line.push(b'\n');
     let mut old_line = serde_json::to_vec(&old).unwrap();
     old_line.push(b'\n');
-    let initial = old_line.repeat(usize::try_from(MAX_AUDIT_BYTES).unwrap() / old_line.len());
-    std::fs::write(&path, initial).unwrap();
+    let mut initial = first_line.clone();
+    initial.extend(
+        old_line.repeat(
+            (usize::try_from(MAX_AUDIT_BYTES).unwrap() - first_line.len()) / old_line.len(),
+        ),
+    );
+    std::fs::write(&path, &initial).unwrap();
     log.append(&new).unwrap();
 
     let compacted = std::fs::metadata(&path).unwrap().len();
     assert!(compacted <= COMPACTED_AUDIT_BYTES);
     assert!(compacted >= COMPACTED_AUDIT_BYTES - 2 * old_line.len() as u64);
     assert_eq!(log.tail(3).unwrap(), [old.clone(), old, new.clone()]);
+    assert!(
+        log.tail(usize::MAX)
+            .unwrap()
+            .iter()
+            .all(|record| record.id() != "decision-first")
+    );
+    assert_eq!(log.find("decision-first").unwrap(), Some(first.clone()));
+    let archived = std::fs::read_dir(path.parent().unwrap().join("old_logs"))
+        .unwrap()
+        .map(|archive| archive.unwrap().metadata().unwrap().len())
+        .sum::<u64>();
+    assert_eq!(
+        archived + compacted,
+        initial.len() as u64 + serde_json::to_vec(&new).unwrap().len() as u64 + 1
+    );
 
     let mut new_line = serde_json::to_vec(&new).unwrap();
     new_line.push(b'\n');
@@ -283,6 +308,15 @@ fn append_compacts_to_a_low_water_mark_and_then_grows_without_recompacting() {
         std::fs::metadata(&path).unwrap().len(),
         compacted + 32 * new_line.len() as u64
     );
+
+    // An archived record resolves whatever became of the live log, and an
+    // ID no archive holds still reports a malformed live log.
+    std::fs::write(&path, b"{not a record}\n").unwrap();
+    assert_eq!(log.find("decision-first").unwrap(), Some(first.clone()));
+    assert_eq!(log.find("missing"), Err(AuditError::InvalidRecord));
+    std::fs::remove_file(&path).unwrap();
+    assert_eq!(log.find("decision-first").unwrap(), Some(first));
+    assert!(log.find("missing").unwrap().is_none());
 }
 
 #[test]

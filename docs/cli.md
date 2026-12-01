@@ -77,7 +77,8 @@ human `nah test` output.
 Observation or built-in evaluation failure produces `delegate`. A failed custom
 guard contributes no finding, so another guard can still block. Live audit
 recording is best effort; when a record persists, `nah why` shows its redacted
-failure metadata. `nah test --json` includes a `failures` array.
+failure metadata, also once compaction moves it to `~/.nah/old_logs` (the
+newest 64 MiB). `nah test --json` includes a `failures` array.
 
 Exit code 3 means failure before a valid decision exists, such as invalid
 outer tool-call JSON or a dispatcher failure. Shipped adapters return control

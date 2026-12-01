@@ -287,6 +287,7 @@ impl ShippedGuards {
                 matches
                     .gaps
                     .extend(unknown_calls.into_iter().map(|call| ShippedGuardGap {
+                        guard: definition.id,
                         call,
                         domain: definition.domain,
                         code,

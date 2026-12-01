@@ -34,7 +34,10 @@ for counting, copying or Compose configuration. A late deadline preserves
 completed guard exemptions; work exhaustion checks only the unfinished guards.
 With no plan, a small screen covers plain-word `rm`, `cat`, curl file uploads,
 and native `Read`, not quoting, shell syntax, wrappers or source files. Other
-failures delegate with a `nah why <ID>` hint; guard disables and naps apply.
+failures delegate with a `nah why <ID>` hint; guard disables and naps apply. A
+call stopped only by the deadline or guard work limit delegates without the
+hint when no enabled guard matched, could not decide, or ran out of work on
+what was evaluated; it is still logged.
 
 nah never approves. Delegation returns control to the runtime's permission or
 execution behavior; nah is neither an approval UI nor a sandbox.

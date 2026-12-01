@@ -51,7 +51,7 @@ pub(crate) fn run<R: Read, W: Write, E: Write>(
                     2
                 }
                 HookOutcome::Decision(decision) => {
-                    if decision.evaluation_failed() {
+                    if decision.reports_evaluation_failure() {
                         let _ = writeln!(stdout, "{}", decision.delegated_failure_message());
                     }
                     0

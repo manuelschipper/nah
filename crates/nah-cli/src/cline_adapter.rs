@@ -82,7 +82,7 @@ fn run_cline_for_platform<R: Read, W: Write, E: Write>(
                     )
                 }
                 hook_adapter::HookOutcome::Decision(decision) => {
-                    if decision.evaluation_failed() {
+                    if decision.reports_evaluation_failure() {
                         json!({"cancel":false,"contextModification":decision.delegated_failure_message()})
                     } else {
                         cline_delegated_reply(false)

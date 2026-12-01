@@ -78,8 +78,15 @@ pub(crate) enum HookOutcome {
 
 pub(crate) struct HookDecision {
     output: DecisionOutput,
-    evaluation_failed: bool,
+    /// Whether the runtime is told the evaluation failed
+    /// (`DecisionResult::reports_evaluation_failure`): every block whose
+    /// evaluation failed, and a delegated call only where the evidence
+    /// evaluated shows an operation an enabled guard judges.
+    reports_evaluation_failure: bool,
     fail_closed_block: bool,
+    /// Whether the decision log holds the decision. A message names its ID
+    /// for `nah why` only then.
+    recorded: bool,
 }
 
 impl HookDecision {
@@ -87,27 +94,32 @@ impl HookDecision {
         self.output.verdict()
     }
 
-    pub(crate) const fn evaluation_failed(&self) -> bool {
-        self.evaluation_failed
+    pub(crate) const fn reports_evaluation_failure(&self) -> bool {
+        self.reports_evaluation_failure
     }
 
     pub(crate) const fn guard_block_incomplete(&self) -> bool {
-        self.evaluation_failed && !self.fail_closed_block
+        self.reports_evaluation_failure && !self.fail_closed_block
     }
 
     pub(crate) fn delegated_failure_message(&self) -> String {
-        format!(
-            "nah - could not finish safety evaluation; this call was delegated to the runtime; run `nah why {}` for details",
-            self.output.id()
-        )
+        if self.recorded {
+            format!(
+                "nah - could not finish safety evaluation; this call was delegated to the runtime; run `nah why {}` for details",
+                self.output.id()
+            )
+        } else {
+            DELEGATED_FAILURE_MESSAGE.to_owned()
+        }
     }
 
     pub(crate) fn plugin_reply(&self) -> Value {
         let blocked = self.verdict() == Verdict::Block;
-        let mut output = json!({"block":blocked,"evaluation_failed":self.evaluation_failed});
+        let mut output =
+            json!({"block":blocked,"evaluation_failed":self.reports_evaluation_failure});
         if blocked {
             output["reason"] = json!(format!("nah - {}", feedback(self)));
-        } else if self.evaluation_failed {
+        } else if self.reports_evaluation_failure {
             output["reason"] = json!(self.delegated_failure_message());
         }
         output
@@ -230,8 +242,9 @@ pub(crate) fn decide_input<'a, E: Write>(
         Ok(decision) if outcome.code == ExitCode::from(decision.verdict()).value() => {
             HookOutcome::Decision(HookDecision {
                 output: decision,
-                evaluation_failed: outcome.evaluation_failed,
+                reports_evaluation_failure: outcome.reports_evaluation_failure,
                 fail_closed_block: outcome.fail_closed_block,
+                recorded: outcome.recorded,
             })
         }
         // A decision whose verdict disagrees with the exit status, or that does
@@ -245,8 +258,9 @@ pub(crate) fn decide_input<'a, E: Write>(
 /// first guard block decides. A block that only converts a failed evaluation
 /// under the fail-closed policy does not end the search: a later call's guard
 /// finding is the one to report. Without a guard block, the first such
-/// conversion is reported, then the first outcome whose evaluation failed,
-/// and a clean delegation only when every call delegated cleanly.
+/// conversion is reported, then the first outcome that reports a failed
+/// evaluation, and a quiet delegation only when every call delegated
+/// quietly.
 pub(crate) fn decide_each<E: Write>(
     requests: Vec<ToolCallInput>,
     stderr: &mut E,
@@ -257,7 +271,7 @@ pub(crate) fn decide_each<E: Write>(
     // delegation.
     let weight = |outcome: &HookOutcome| match outcome {
         HookOutcome::Decision(decision) if decision.verdict() == Verdict::Block => 2,
-        HookOutcome::Decision(decision) if !decision.evaluation_failed() => 0,
+        HookOutcome::Decision(decision) if !decision.reports_evaluation_failure() => 0,
         _ => 1,
     };
     let mut reported = None;
@@ -284,7 +298,7 @@ pub(crate) fn feedback(decision: &HookDecision) -> String {
         Some(hint) => format!("{reason}; {hint}"),
         None => reason.to_owned(),
     };
-    if decision.evaluation_failed {
+    if decision.reports_evaluation_failure && decision.recorded {
         format!(
             "{feedback}; run `nah why {}` for details",
             decision.output.id()
@@ -349,14 +363,14 @@ pub(crate) fn unavailable_feedback(
 }
 
 /// Records a call Nah could not decide as an `unavailable` audit row and
-/// returns the reason to show.
+/// returns the reason to show, naming the row's ID where it was recorded.
 pub(crate) fn record_unavailable(runtime: Runtime, unavailable: IntegrationUnavailable) -> String {
     let id = decision_id();
     let envelope = nah_proto::decision::DecisionEnvelope::new(&id, &current_timestamp_rfc3339(), 0)
         .expect("generated decision envelope is valid");
     let platform = live_state::host_platform();
-    if let Ok(home) = live_state::home(platform) {
-        let _ = records::append_unavailable(
+    let recorded = live_state::home(platform).is_ok_and(|home| {
+        records::append_unavailable(
             &home,
             platform,
             envelope,
@@ -364,9 +378,14 @@ pub(crate) fn record_unavailable(runtime: Runtime, unavailable: IntegrationUnava
             unavailable.component(),
             unavailable.code(),
             unavailable.reason(),
-        );
+        )
+        .is_ok()
+    });
+    if recorded {
+        format!("{}; run `nah why {id}` for details", unavailable.reason())
+    } else {
+        unavailable.reason().to_owned()
     }
-    format!("{}; run `nah why {id}` for details", unavailable.reason())
 }
 
 /// Writes one hook reply as a single JSON line on stdout; a failed write is ignored because the
