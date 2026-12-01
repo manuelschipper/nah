@@ -29,8 +29,8 @@
     ],
     "p11_selector": "all exact executable names in unmodeled_command entries",
     "reviewed_source_record": "crates/effinterp-engine/tests/fixtures/model_tranche/tranche_sources.json",
-    "selected_command_models": 114,
-    "direct_p11_models": 16,
+    "selected_command_models": 113,
+    "direct_p11_models": 15,
     "representative_command_models": 98,
     "representative_supported_language_apis": 8
   },
@@ -834,8 +834,8 @@
     {
       "id": "p18b/cloud/ansible-playbook@v1",
       "family": "cloud",
-      "document_identity": "blake3:aa9b78bc3d80350356de184cd3c998a8720d81c134b54eb49c32832908e98e72",
-      "revision": "p18b/cloud/ansible-playbook@v1#blake3:84369deed6ee27741bf60d9d2d4c01c8bd07982141b93e090cc41e75a30aa977",
+      "document_identity": "blake3:0c61159de61dc561bba5eec810d25324ef383981fd9bea89be501f59ddcec991",
+      "revision": "p18b/cloud/ansible-playbook@v1#blake3:a2b09115eb435dd83fbeb47f0a050f52dc7b051eded8e2a1dd526476ff708090",
       "selection_basis": "representative-declaration-capability",
       "p11_observations": [],
       "observed_p11": {
@@ -851,8 +851,8 @@
     {
       "id": "p18b/cloud/ansible@v1",
       "family": "cloud",
-      "document_identity": "blake3:737bde6a5c0bac9f037921d6950a097f06a16e945bb257b3e561317f9b9b8545",
-      "revision": "p18b/cloud/ansible@v1#blake3:455600e3e361779cf6efb01d6a0ad5fa60cb29a3a20daad637334f64f84daf9f",
+      "document_identity": "blake3:c03bcb4eb3666d0195adacc906fa5689b727c166cff2a74c0c19f47e92e3d982",
+      "revision": "p18b/cloud/ansible@v1#blake3:fbdeaf3faba76087e3794e9a799de8ac5b4f402a5ae9342bef41b2bf44ae94bf",
       "selection_basis": "representative-declaration-capability",
       "p11_observations": [],
       "observed_p11": {
@@ -868,8 +868,8 @@
     {
       "id": "p18b/cloud/consul@v1",
       "family": "cloud",
-      "document_identity": "blake3:4e1d16f4bcf8655be303d42421e246ead78d2f1b09cb93e7c588ec86f969c3fa",
-      "revision": "p18b/cloud/consul@v1#blake3:7ca495e09719e0cc241d757a3a4aa36e54eb643e8368bf00c8306a32bdcd52f4",
+      "document_identity": "blake3:1012d43fce09c78e5f5743bd0745810b81cbff0d3afb3bcb3bf7291a575785dd",
+      "revision": "p18b/cloud/consul@v1#blake3:d0def3e86509d9b0c2c238648b5a9d044c7eba7989081613ae67439d6d403c23",
       "selection_basis": "representative-declaration-capability",
       "p11_observations": [],
       "observed_p11": {
@@ -885,8 +885,8 @@
     {
       "id": "p18b/cloud/doctl@v1",
       "family": "cloud",
-      "document_identity": "blake3:e9d582a0cf1c663c1de29c0215a125183c36b4ec0201d09270dc0fc1307a7ce5",
-      "revision": "p18b/cloud/doctl@v1#blake3:17af85a5fd0bccae43177670767337747c627a84349be9517d8c632199cb18b7",
+      "document_identity": "blake3:10e4dd322aabab2edfb4f20eb4dbed93d3d3930cd576b02a076f67e9f1a1038a",
+      "revision": "p18b/cloud/doctl@v1#blake3:f8ff865a8b432df13fa8a19a9179196aa51caa91046f81742ae475ccccc270e9",
       "selection_basis": "representative-declaration-capability",
       "p11_observations": [],
       "observed_p11": {
@@ -902,8 +902,8 @@
     {
       "id": "p18b/cloud/ibmcloud@v1",
       "family": "cloud",
-      "document_identity": "blake3:2e1ac4c8bfee7d246a5d58086079aecb6c968079c1f61eb22046e7fe270ef999",
-      "revision": "p18b/cloud/ibmcloud@v1#blake3:a1ccacdcbbc6b7f8e4b32570cfcf68534d6dfc7643ee3ac709274e62b4898aab",
+      "document_identity": "blake3:8fcb37e90f0058609f02f9e5c46f427a12360f0dba8e3bdb802c577fd713ff0c",
+      "revision": "p18b/cloud/ibmcloud@v1#blake3:b0882adb9af7cb77684302096928fd0e2c203f7cef0a2da22b85293bb99d5739",
       "selection_basis": "representative-declaration-capability",
       "p11_observations": [],
       "observed_p11": {
@@ -919,8 +919,8 @@
     {
       "id": "p18b/cloud/nomad@v1",
       "family": "cloud",
-      "document_identity": "blake3:a9f598ab6e71187f9ca086e893a4453c95e563c1c4b078d231a6ed32ebf2179f",
-      "revision": "p18b/cloud/nomad@v1#blake3:f47f91d3e0b7b955aed591c04afc1700c3acd60c10542a7b6b39201a18cb4303",
+      "document_identity": "blake3:06c2c78496326472ceefbc6d8356e3db2311d45b72102a68e8deab6db9c0fd22",
+      "revision": "p18b/cloud/nomad@v1#blake3:b6bf2b55f427c98f73a7bf134fb6bb4259c5f610d60a75f3224cd15fdb761975",
       "selection_basis": "representative-declaration-capability",
       "p11_observations": [],
       "observed_p11": {
@@ -953,8 +953,8 @@
     {
       "id": "p18b/containers/buildah@v1",
       "family": "containers",
-      "document_identity": "blake3:4dc830ec1ca13d7f77d05af4874501882e169ef4e270a27d54ce9ea69109111b",
-      "revision": "p18b/containers/buildah@v1#blake3:bbde29b00376d993c4a50d87a541e50f04e8b215b1d44b3063d2688ad08a2b8d",
+      "document_identity": "blake3:f28f1c971020636fee6ce69ccc261b5d46eba3245166e85beb806b2b76148dd1",
+      "revision": "p18b/containers/buildah@v1#blake3:145d9edf535d509f166a7d9ffbef40cf1ead861f30bb294a42d7abf73670de31",
       "selection_basis": "representative-declaration-capability",
       "p11_observations": [],
       "observed_p11": {
@@ -970,8 +970,8 @@
     {
       "id": "p18b/containers/crictl@v1",
       "family": "containers",
-      "document_identity": "blake3:b31a9de57b4163398aa9a54cc2475bbf0f0f8c6d562ff037a7a6f7ab811fc89a",
-      "revision": "p18b/containers/crictl@v1#blake3:f8a76742e3f1f202629571b64ceb47b58b0ac7455490fd8f0b23e4b52abb0d41",
+      "document_identity": "blake3:070b1ac2c95846aec23646f6e87efa1f47c50b0cf2ccf29eac4978b69d3029a6",
+      "revision": "p18b/containers/crictl@v1#blake3:05642e14cb8ecbc24cdaacf392baa5940246bf1715d895e8cd3c0acb827c725a",
       "selection_basis": "representative-declaration-capability",
       "p11_observations": [],
       "observed_p11": {
@@ -987,8 +987,8 @@
     {
       "id": "p18b/containers/ctr@v1",
       "family": "containers",
-      "document_identity": "blake3:b23fc1c5dc1335ae2ccdfe40a841d1046125633ebe27ca605a60ac31359fdf13",
-      "revision": "p18b/containers/ctr@v1#blake3:df2dd7152b2dae9a1bc409dc33d99c0147678e442f0c5ec154cfb03620dcecf9",
+      "document_identity": "blake3:82e5fb2f2f5b606d3a0bd537beee836891d3332a05c82d3307d2a94996417a6b",
+      "revision": "p18b/containers/ctr@v1#blake3:8d5cfbb68c0243d2b997724dfd4004ab2abbbecbe89fc0377c29b3e747fe0d77",
       "selection_basis": "representative-declaration-capability",
       "p11_observations": [],
       "observed_p11": {
@@ -1004,8 +1004,8 @@
     {
       "id": "p18b/containers/helm@v1",
       "family": "containers",
-      "document_identity": "blake3:2182dfc1ace05d3844de8c3314126c50881687b32437db0682e7fd8dd2985885",
-      "revision": "p18b/containers/helm@v1#blake3:a1111ce9df63cd93a9bbcae67f71c6595bc0af945761048dd6059c0ac8ff6fa4",
+      "document_identity": "blake3:e671add1f5068ae5de507bc22fe2b8a76562177e633b44bf5a65312d9a05a71c",
+      "revision": "p18b/containers/helm@v1#blake3:43c57b00325a9c80393680a2b2aea10ef623d057061faa91513f837e17159c6d",
       "selection_basis": "representative-declaration-capability",
       "p11_observations": [],
       "observed_p11": {
@@ -1021,8 +1021,8 @@
     {
       "id": "p18b/containers/kind@v1",
       "family": "containers",
-      "document_identity": "blake3:f2cdac25357611713c27848e1057c0b736e62d9e53b8a0eef8941f86033ef95a",
-      "revision": "p18b/containers/kind@v1#blake3:45dd6c35f2a49bacb1739939068638bff5532a8eb87fa50b0c08be0c3c4da429",
+      "document_identity": "blake3:0923b6389e2f35deeaeece5fb4cf6a7965be987d02db871702da112b453375d2",
+      "revision": "p18b/containers/kind@v1#blake3:d29ac5e935cf5ddf50df905d99f1e161578d39f0a3f1872d0005511056470947",
       "selection_basis": "representative-declaration-capability",
       "p11_observations": [],
       "observed_p11": {
@@ -1055,8 +1055,8 @@
     {
       "id": "p18b/containers/nerdctl@v1",
       "family": "containers",
-      "document_identity": "blake3:08bd1bab9eb6da4f38090ef8f88a909297e1bba8674601a570644e067d09fd14",
-      "revision": "p18b/containers/nerdctl@v1#blake3:9ebc2f80d7d109f201b94b75b49a45421d0f890067accdba6e1a52bb796a17c1",
+      "document_identity": "blake3:4c3e65eda4c0f136b66d2aac2db891a19d7e47ba9f4cf062829d730793fef37a",
+      "revision": "p18b/containers/nerdctl@v1#blake3:e6bd3707b8340d84a35833545b7bf50fbd6e1ff20d29831edeb7f3c67072c329",
       "selection_basis": "representative-declaration-capability",
       "p11_observations": [],
       "observed_p11": {
@@ -1072,8 +1072,8 @@
     {
       "id": "p18b/containers/skopeo@v1",
       "family": "containers",
-      "document_identity": "blake3:6d92efb6d8f1557a8021b4a15c628b6482b5bfb7939c44d9f1fd29c48e13788d",
-      "revision": "p18b/containers/skopeo@v1#blake3:be814549865f124ec73444ac2b0cd97b7e50cd100413506f0c4621bdc9d02947",
+      "document_identity": "blake3:bba2c26fc5e8c1159ffd234e1af3b122857f6b724d4fc420436ba0680a908548",
+      "revision": "p18b/containers/skopeo@v1#blake3:64ab056aa3639ba068aa71c0e8ede54d1a9d0e8e7f838ba941d48f61bdbcecb6",
       "selection_basis": "representative-declaration-capability",
       "p11_observations": [],
       "observed_p11": {
@@ -1089,8 +1089,8 @@
     {
       "id": "p18b/database/createdb@v1",
       "family": "database",
-      "document_identity": "blake3:fc652559e743e6d8bfee318ef7e56836978f30ffe7ab3cae025ff7518bb7644c",
-      "revision": "p18b/database/createdb@v1#blake3:580797424b4c2e09babc9e42bc63bf8767d7cdc055e629f1200e7ef3d5100bef",
+      "document_identity": "blake3:ee5c064ae0434a74b8a3afe922e9bbbb269d9cbc6c0e3ad660cc1554d04fff48",
+      "revision": "p18b/database/createdb@v1#blake3:ad4e51d606f3df1973324673a077f7d055659f3ff379a0cd4667cc374e93f3b7",
       "selection_basis": "representative-declaration-capability",
       "p11_observations": [],
       "observed_p11": {
@@ -1106,8 +1106,8 @@
     {
       "id": "p18b/database/etcdctl@v1",
       "family": "database",
-      "document_identity": "blake3:99187dc8e65cc5a6ecaff7ce474dfc58d94557a1ba3983db3c46253c925c4f56",
-      "revision": "p18b/database/etcdctl@v1#blake3:5cba392ebca414f253020655b131268ccece969da93838f3b29c5f585a011dba",
+      "document_identity": "blake3:b0dd697714f6393997afa45c9c36f9f3b83ba6b14ea0394a05307a8e2f8e37d8",
+      "revision": "p18b/database/etcdctl@v1#blake3:bb11f301616373c55f917d7816e6e496b531172684cb3b4b9d0fa2cadbfed962",
       "selection_basis": "representative-declaration-capability",
       "p11_observations": [],
       "observed_p11": {
@@ -1123,8 +1123,8 @@
     {
       "id": "p18b/database/influx@v1",
       "family": "database",
-      "document_identity": "blake3:0903749769ef5931c11ad20b8d9425fb38ab371b73c0cecc6b832bc7a44a0623",
-      "revision": "p18b/database/influx@v1#blake3:db5deb7d26f70a91c3e1ec6ea703ec2d549cfeafacc3a50a7e74db15da3139e1",
+      "document_identity": "blake3:f3150a856ab64e591fac3862cce8f52e45aa5e6fd2c68b8dffd1ac9e0d829bfa",
+      "revision": "p18b/database/influx@v1#blake3:598dcb6b34f6857f67049e8334febccffab59fabecfce7951d27c2803895d287",
       "selection_basis": "representative-declaration-capability",
       "p11_observations": [],
       "observed_p11": {
@@ -1140,8 +1140,8 @@
     {
       "id": "p18b/interpreters/clojure@v1",
       "family": "interpreters",
-      "document_identity": "blake3:d5bf1827bcb6a6db87d5bdca1dea837b4744151e1472770fcdbb16215c8b8f18",
-      "revision": "p18b/interpreters/clojure@v1#blake3:cee269d53e633738414a020b8ceae026342eb38824aab33a2b9c3c89bd04c433",
+      "document_identity": "blake3:9eb471896176e7add03132e0a8ba6176fa6dc4ad1809896f5988b5e8ae604bc4",
+      "revision": "p18b/interpreters/clojure@v1#blake3:38bc1098edae572f4c1a2f701050d7fe4c8706b95f1f420c7b97113502d19c94",
       "selection_basis": "representative-declaration-capability",
       "p11_observations": [],
       "observed_p11": {
@@ -1157,8 +1157,8 @@
     {
       "id": "p18b/interpreters/fish@v1",
       "family": "interpreters",
-      "document_identity": "blake3:308bcdd5767361bc28bc7752712c7846a916969f680c61ebe98f01ef9e888e89",
-      "revision": "p18b/interpreters/fish@v1#blake3:b84cadb5fe99bfb4ded94e5e4832348c2b01637e6f59fb87d18b8158bdec5145",
+      "document_identity": "blake3:702f55e9fffc814021bdd5dd95eb1f966b244a448860acbcf090894271f2c0a4",
+      "revision": "p18b/interpreters/fish@v1#blake3:c55e80fbea91692d56db14a0379b19f383da81f8793591cd76b6a029f9593650",
       "selection_basis": "representative-declaration-capability",
       "p11_observations": [],
       "observed_p11": {
@@ -1174,8 +1174,8 @@
     {
       "id": "p18b/interpreters/groovy@v1",
       "family": "interpreters",
-      "document_identity": "blake3:6f2b9b4dabd98625da3903a3ae578ce170798e5c0592d72246ec8da0f2aec824",
-      "revision": "p18b/interpreters/groovy@v1#blake3:e2f7e76026a3fef6546791ab2deeda390119b7ba567e8b33da626de2580503de",
+      "document_identity": "blake3:64f4043b0ec267d00f59e8355d70dd76e8a2ef5c7f73b7e75bd912a3b11d8259",
+      "revision": "p18b/interpreters/groovy@v1#blake3:abc76f6fe38e8b07df61f7840a09d56ed1550aeea220bf5ee4acea02902b44e0",
       "selection_basis": "representative-declaration-capability",
       "p11_observations": [],
       "observed_p11": {
@@ -1191,8 +1191,8 @@
     {
       "id": "p18b/interpreters/julia@v1",
       "family": "interpreters",
-      "document_identity": "blake3:8f2a367563619b77474bfa10b93ade52cc7cea9bb4cca9b836480b022e4893c9",
-      "revision": "p18b/interpreters/julia@v1#blake3:89f66c087ad742b05376cb73e011cebfd6124d73e0346c203036f868ee8e1fdf",
+      "document_identity": "blake3:ad53ccd34e41757396afa3c922a655ef2c14865b159e5f54601222f7eec134f7",
+      "revision": "p18b/interpreters/julia@v1#blake3:32b0985beaeff3a5068822e0017ea0ea23339f1a0d0dc2bf8f30392d72657170",
       "selection_basis": "representative-declaration-capability",
       "p11_observations": [],
       "observed_p11": {
@@ -1208,8 +1208,8 @@
     {
       "id": "p18b/interpreters/lua@v1",
       "family": "interpreters",
-      "document_identity": "blake3:6c5a487584205e382dff59d6e220a762f2acbcf831bd73df798e7074dfbb77ce",
-      "revision": "p18b/interpreters/lua@v1#blake3:32e0473944ae7095c40c726a97fa634c62f3322c158f4214676cfa51379bbcc3",
+      "document_identity": "blake3:32dc1bbfc7f24569c7602c9fd75f17250da37a12bb43dc46dc4683b476102a59",
+      "revision": "p18b/interpreters/lua@v1#blake3:6a6511b8dd57b96b5134c8ea9c6b75489d359521cb1cc760defb64ad61a5a941",
       "selection_basis": "representative-declaration-capability",
       "p11_observations": [],
       "observed_p11": {
@@ -1225,8 +1225,8 @@
     {
       "id": "p18b/interpreters/luajit@v1",
       "family": "interpreters",
-      "document_identity": "blake3:ca29f655a93cde41b81aa3c99cee772d80ed8ba6651dacbf2af5df2e7b3b8add",
-      "revision": "p18b/interpreters/luajit@v1#blake3:7e982e1e71c6966eb0f016318a50117c0408ead7b3d1f0218b93dcf19b7e0eab",
+      "document_identity": "blake3:e1d7a568a074536a14038ced3474b609e96359ec0f2310e6979f89b7cd0a1a01",
+      "revision": "p18b/interpreters/luajit@v1#blake3:541949ad204353b17a6843bab71501dc221ea1eea1ce34eeacf5692a7df5f629",
       "selection_basis": "representative-declaration-capability",
       "p11_observations": [],
       "observed_p11": {
@@ -1242,8 +1242,8 @@
     {
       "id": "p18b/interpreters/powershell@v1",
       "family": "interpreters",
-      "document_identity": "blake3:c523d9d22f4008165b903f047f887a3df7852a50cbe9ae38ad5f15182af89119",
-      "revision": "p18b/interpreters/powershell@v1#blake3:a94fcf952c1d77779187940888e39ecae76098ed8318102ea949024b0f3a2808",
+      "document_identity": "blake3:1022b41acf23e5202e54862e8f35ca2f48638d55cad3948c63b291a654e365ec",
+      "revision": "p18b/interpreters/powershell@v1#blake3:d47a0e796ee1cd227a465a68a6f299fcbb37a7d78d24a114c52f974b72bba7cc",
       "selection_basis": "representative-declaration-capability",
       "p11_observations": [],
       "observed_p11": {
@@ -1259,8 +1259,8 @@
     {
       "id": "p18b/interpreters/pwsh@v1",
       "family": "interpreters",
-      "document_identity": "blake3:9f3f7b8c3c4c9e10a8a895e87147b7fbc72111cd8a702d78c5e04019fde6c12b",
-      "revision": "p18b/interpreters/pwsh@v1#blake3:e31ca1883ea0eb2224ad6442139f5436a478578eb2df3761e9bfecc9830fff82",
+      "document_identity": "blake3:31d71ec98d35f1b5e2a06d23982f05ea653fe2b28ff3356658025a7981abfa2a",
+      "revision": "p18b/interpreters/pwsh@v1#blake3:597d8682d8f68ae7dfad72eaaa1ff7c3660e071b0cb366a6255fd3853a8b27f4",
       "selection_basis": "representative-declaration-capability",
       "p11_observations": [],
       "observed_p11": {
@@ -1276,8 +1276,8 @@
     {
       "id": "p18b/interpreters/rscript@v1",
       "family": "interpreters",
-      "document_identity": "blake3:433c3685fb5320267f149c36c50a6644063fa300dc19edffe3ea455d96064256",
-      "revision": "p18b/interpreters/rscript@v1#blake3:76951444d0b39fdca691f97dc6d0766308073208c5a73913d70b731463f74548",
+      "document_identity": "blake3:2c078b46482144a1022d589b3cab5770db78bbef7c5435c1e2f22ce128a7560d",
+      "revision": "p18b/interpreters/rscript@v1#blake3:7a5cb032513658c46975f903528e13096a0b7df83b0632ecc0d0048ae8efe8c4",
       "selection_basis": "representative-declaration-capability",
       "p11_observations": [],
       "observed_p11": {
@@ -1293,8 +1293,8 @@
     {
       "id": "p18b/interpreters/scala@v1",
       "family": "interpreters",
-      "document_identity": "blake3:15f180e422f1c8681d252556100b5b2fbdca8b0a09e218ea863a98ffc6d36b89",
-      "revision": "p18b/interpreters/scala@v1#blake3:b40a54d4c5c4888ece6d7584b773cc38289d15f76e01114747fc8a1fe56aa3a4",
+      "document_identity": "blake3:9da703b17fac5c93484c5225c971492fc38aa37abb360cdb056467338291f81c",
+      "revision": "p18b/interpreters/scala@v1#blake3:796d98ef1724b7228a29c05a33bebf8f9ae9732ce43a9e89f18fb47c6f48bab7",
       "selection_basis": "representative-declaration-capability",
       "p11_observations": [],
       "observed_p11": {
@@ -1310,8 +1310,8 @@
     {
       "id": "p18b/interpreters/swift@v1",
       "family": "interpreters",
-      "document_identity": "blake3:e0692403e2673e5c11990bf3f7d02eb3168510c22580fde9f76b913430eb3514",
-      "revision": "p18b/interpreters/swift@v1#blake3:4b985f4482130b05aba3628a7db996a4ba5ed4de72b34e6ce55a25ad43c4f157",
+      "document_identity": "blake3:9e328f1cd4c794842d57cb20b312e8c5e2c60533b5416c698d2665a968d98cad",
+      "revision": "p18b/interpreters/swift@v1#blake3:3f94fef571f2d71a3fc995f075b449da9b4f8387d5531953806bc8f01c5a9bcf",
       "selection_basis": "representative-declaration-capability",
       "p11_observations": [],
       "observed_p11": {
@@ -1327,8 +1327,8 @@
     {
       "id": "p18b/messaging/amqp-consume@v1",
       "family": "messaging",
-      "document_identity": "blake3:d1d34af2003057ee39c19ced98775d7a60b9b515ee38106a39e5406ebfe9acfa",
-      "revision": "p18b/messaging/amqp-consume@v1#blake3:9558c443b9906b830323846d1d265c8b8b89a093e7d7fdf9de3101c54a0dd9d9",
+      "document_identity": "blake3:32483092ce6c9beee63f02093ec88d4f57f55b8758d51139fcc658aa7eb08573",
+      "revision": "p18b/messaging/amqp-consume@v1#blake3:2aca96c635e60752dbae8f7eefa75f05b1e484612659efc27f1301ddb157e4a7",
       "selection_basis": "representative-declaration-capability",
       "p11_observations": [],
       "observed_p11": {
@@ -1344,8 +1344,8 @@
     {
       "id": "p18b/messaging/amqp-publish@v1",
       "family": "messaging",
-      "document_identity": "blake3:536532e43e847ef96cce1832886aeea47453791970d0430e835ac57b2544cea9",
-      "revision": "p18b/messaging/amqp-publish@v1#blake3:b6aafaf4f91d1f817c1aac640f24861b30a467a69f5ac27704f32a381d73dbb6",
+      "document_identity": "blake3:e0cc16d9a9b4ce9ebfedb7acd26d1cb00c5174f4f29b32cdab42529cbb9b308f",
+      "revision": "p18b/messaging/amqp-publish@v1#blake3:38161ee11feb90985498c24deb22ef6915e7027590152c71d551da5673fab3d4",
       "selection_basis": "representative-declaration-capability",
       "p11_observations": [],
       "observed_p11": {
@@ -1361,8 +1361,8 @@
     {
       "id": "p18b/messaging/celery@v1",
       "family": "messaging",
-      "document_identity": "blake3:79da2d64a39c13e1fc4aa4829fa978c50bfa038cf6494082a896af46fc479682",
-      "revision": "p18b/messaging/celery@v1#blake3:44352b0514eb5ace19b229718187e3721aa462098063bf5e4557b736d3e20469",
+      "document_identity": "blake3:944f39db42f96af57a2e2d12430a9498ae566b6210f90edb7be071edb643d401",
+      "revision": "p18b/messaging/celery@v1#blake3:24a2324a2a7ed972a95b40fd1d3ef9ba25e770a394795c8444c257d778038f6c",
       "selection_basis": "representative-declaration-capability",
       "p11_observations": [],
       "observed_p11": {
@@ -1378,8 +1378,8 @@
     {
       "id": "p18b/messaging/dramatiq@v1",
       "family": "messaging",
-      "document_identity": "blake3:b6c3121dba253703048bdba2594a6b358fcf8cddd1b52faeb6993c353868dc53",
-      "revision": "p18b/messaging/dramatiq@v1#blake3:3894c922d0f8bcd2f08c6d98926eee8576b16bf77a82138fbf67fbd4c92f49df",
+      "document_identity": "blake3:1f74be6d9d976c323b26f0971283e3b283233c04eb4fc2945ab46982b2f588ca",
+      "revision": "p18b/messaging/dramatiq@v1#blake3:59829a11536e3c9b85039a14dedf411b7dfc9d9ab6998cbcc74ec95288075f86",
       "selection_basis": "representative-declaration-capability",
       "p11_observations": [],
       "observed_p11": {
@@ -1395,8 +1395,8 @@
     {
       "id": "p18b/messaging/kcat@v1",
       "family": "messaging",
-      "document_identity": "blake3:e5ac4f0340a6ca55a525620509077a84f3e50d9081c431e9b2c9803b345ab781",
-      "revision": "p18b/messaging/kcat@v1#blake3:b6f2dbf978cec4a3fbac34a5c1b6dc031392318c0d4e5a958461fc16d48a3b4f",
+      "document_identity": "blake3:1b5e0c0e21a6de635994e5a677c6900c6f15b5000c96d891065419737007e6b2",
+      "revision": "p18b/messaging/kcat@v1#blake3:64c56bde40ace1c45b02f1cfea1c12e69f22554955bad63420303a9d4ea07599",
       "selection_basis": "representative-declaration-capability",
       "p11_observations": [],
       "observed_p11": {
@@ -1412,8 +1412,8 @@
     {
       "id": "p18b/messaging/mosquitto-rr@v1",
       "family": "messaging",
-      "document_identity": "blake3:505615b55400c3877290c4268ccc313933e03db8d0836088c3005a48451ec1a6",
-      "revision": "p18b/messaging/mosquitto-rr@v1#blake3:bf3391e2d518c16e5134a3a98b71a224636fdc36bfaa7ebd6618c3158937f892",
+      "document_identity": "blake3:0b5eb2cfd18fecd7077790ede8c09159db8cfda77add4489d79a3c2b44d5791f",
+      "revision": "p18b/messaging/mosquitto-rr@v1#blake3:ebbc428f5b36cd454cd5e1d64d4c9363cab792b639d28cc3bbbd46003094aad3",
       "selection_basis": "representative-declaration-capability",
       "p11_observations": [],
       "observed_p11": {
@@ -1429,8 +1429,8 @@
     {
       "id": "p18b/messaging/nsq-pub@v1",
       "family": "messaging",
-      "document_identity": "blake3:65b3afe690137c87e562dca1eda163ef87926fe9f85c5f30a678faca44db7b9c",
-      "revision": "p18b/messaging/nsq-pub@v1#blake3:0c2a09dc2a97b7e63abc0038e5923a024bb4bcdec0fcb71a0ec1c16bb523676e",
+      "document_identity": "blake3:b19f78506ee8c3a508031e1e6d0e235b21dd95f673a9b942009b9564b2183ac9",
+      "revision": "p18b/messaging/nsq-pub@v1#blake3:171bd7491c2891986895095ca0b6278085335846c428d7684a774eb89e0854d8",
       "selection_basis": "representative-declaration-capability",
       "p11_observations": [],
       "observed_p11": {
@@ -1446,8 +1446,8 @@
     {
       "id": "p18b/messaging/pulsar-client@v1",
       "family": "messaging",
-      "document_identity": "blake3:18579a227fbad127ae63661a48d0e704edb9b3b883dad7d00b561e0e065be9df",
-      "revision": "p18b/messaging/pulsar-client@v1#blake3:bb61c750f0d9c5133cc9d10ee6a10c5d1a8b2d50b85cfcd1635738a6914de767",
+      "document_identity": "blake3:d81da5ceeedad64ad3837f0e2bf84043ba9ff0f8abc51832d6d1119c698508c3",
+      "revision": "p18b/messaging/pulsar-client@v1#blake3:8707ab18453a31f5be04509f9728d4aa7bebcbdfb567fd66d41b72a4c0805639",
       "selection_basis": "representative-declaration-capability",
       "p11_observations": [],
       "observed_p11": {
@@ -1463,8 +1463,8 @@
     {
       "id": "p18b/messaging/rabbitmq-diagnostics@v1",
       "family": "messaging",
-      "document_identity": "blake3:bcaf74295cdf88fe4f8122a9c57f1a4e1027e03be99a5c8ec6cc96fd5e87dd2f",
-      "revision": "p18b/messaging/rabbitmq-diagnostics@v1#blake3:bfafabc62324de48c894a18a4164803920e82df2a2b9758a31e04c0610f9646c",
+      "document_identity": "blake3:d94a940269c2594eff86019dd789fa761700bd5fa2b6fc201fd2542a23e4d124",
+      "revision": "p18b/messaging/rabbitmq-diagnostics@v1#blake3:26ad6207318df7b19b56f04996858b14a3021be450a48977626eaab535ad6774",
       "selection_basis": "representative-declaration-capability",
       "p11_observations": [],
       "observed_p11": {
@@ -1480,8 +1480,8 @@
     {
       "id": "p18b/messaging/redis-benchmark@v1",
       "family": "messaging",
-      "document_identity": "blake3:793ebabed38e2594bf665a2f35e93717698e11a9de6fa481b9c0b43eef85d397",
-      "revision": "p18b/messaging/redis-benchmark@v1#blake3:a4f1e348f64985ab0ede8a389c568df2b2310acd9b8f0705f0cd071c946eb31f",
+      "document_identity": "blake3:f4dbdd8d5c67edab71b512ffe3d507c1de138016c2494c3c95c200f054a47fe9",
+      "revision": "p18b/messaging/redis-benchmark@v1#blake3:7a7aaa427bfee7ddbdd05e5fc85f1260aeb92992e855f411a6172e876bb5a3f1",
       "selection_basis": "representative-declaration-capability",
       "p11_observations": [],
       "observed_p11": {
@@ -1497,8 +1497,8 @@
     {
       "id": "p18b/package-build-vcs/bazel@v1",
       "family": "package-build-vcs",
-      "document_identity": "blake3:890f4c9e05f0b7fce3c598dcc56d77fddb02a9cc3f507cd6e229f8241401e374",
-      "revision": "p18b/package-build-vcs/bazel@v1#blake3:61ab9e3aa46ad712f8425e67c3503fd1c81671ddefe3322b4f4dc11dc0b3352a",
+      "document_identity": "blake3:5e50c0dbfbd9bb42a4612adfae85ee54764cb6e1dc48143d06c6e88f42dd4aec",
+      "revision": "p18b/package-build-vcs/bazel@v1#blake3:78e5fdaa7c47b069c36f71350e91604b2e28b5413c4b007029df82e5483ebe82",
       "selection_basis": "representative-declaration-capability",
       "p11_observations": [],
       "observed_p11": {
@@ -1514,8 +1514,8 @@
     {
       "id": "p18b/package-build-vcs/bundle@v1",
       "family": "package-build-vcs",
-      "document_identity": "blake3:90900a3837077ef41202edbf1e8a1658642b2af30d24c0c08a46109f5f176146",
-      "revision": "p18b/package-build-vcs/bundle@v1#blake3:da17180e6df2abdb2df5f583a884d1064764f097c26ff3899f0f00cc42a058a9",
+      "document_identity": "blake3:17ac214ceefcd8f009cd6c3e96c02d779bcbd969321bbb4a1dbaf86d683e226e",
+      "revision": "p18b/package-build-vcs/bundle@v1#blake3:b5714bdb43949bea99e8d69783bb591aea74807738aafb320920f400c627a21a",
       "selection_basis": "representative-declaration-capability",
       "p11_observations": [],
       "observed_p11": {
@@ -1531,8 +1531,8 @@
     {
       "id": "p18b/package-build-vcs/cmake@v1",
       "family": "package-build-vcs",
-      "document_identity": "blake3:a22d9b6f258110567fbd29f4bc4f9fd130dfe748d97fd4ff78facb3e1c169b0b",
-      "revision": "p18b/package-build-vcs/cmake@v1#blake3:20f24d892564275b707a53ce234f9c9b0d6b3d841c9b452a5af78887866d7004",
+      "document_identity": "blake3:92c6ee47b8c6ce54bbb5aed46971db65664bbc7a751d6dc11531f369a63fb54c",
+      "revision": "p18b/package-build-vcs/cmake@v1#blake3:f1e267505628ee7aa19b253597be5feddf9c60ab3fc33886d507708d8d5d09b6",
       "selection_basis": "representative-declaration-capability",
       "p11_observations": [],
       "observed_p11": {
@@ -1548,8 +1548,8 @@
     {
       "id": "p18b/package-build-vcs/composer@v1",
       "family": "package-build-vcs",
-      "document_identity": "blake3:42b4665cbf64fa295e323b0635fb37abcc02ed0abde3835fbb4afa5efd4921ce",
-      "revision": "p18b/package-build-vcs/composer@v1#blake3:6709bf9cd0d675db8fa6aa18746a840f4ad8bbc5a39d633d4643fad9f6fa3e5f",
+      "document_identity": "blake3:a22a19040f28fc5c9c31765d405fcd0766b352c6aa869decb390774edd4e1f66",
+      "revision": "p18b/package-build-vcs/composer@v1#blake3:9355a73456369eb4b51701ec113bd7e938d0e43ecfbde24158bf659239c22c4a",
       "selection_basis": "p11-unmodeled-command-miss",
       "p11_observations": [
         "p11b_v1:wp-cli/wp-cli:all-entrypoints:unmodeled_command:composer"
@@ -1587,8 +1587,8 @@
     {
       "id": "p18b/package-build-vcs/deno@v1",
       "family": "package-build-vcs",
-      "document_identity": "blake3:feb2ea421710a2145228119809f29b7ef8dbcea2240aae6dba9f9d222944201a",
-      "revision": "p18b/package-build-vcs/deno@v1#blake3:16ea1f6d268554b8a554aaa5e5b4a6b5fadb5dedfe3404b3a317d35fa2c87e23",
+      "document_identity": "blake3:09691a22cbbb11edf2c1338232f3390405e9bc9c98d2356a5da816cbaed2df31",
+      "revision": "p18b/package-build-vcs/deno@v1#blake3:0a3537d957cb04ac0f7098f6843b7f9f769fa84a56c883c1f390bbb8bebaf878",
       "selection_basis": "representative-declaration-capability",
       "p11_observations": [],
       "observed_p11": {
@@ -1604,8 +1604,8 @@
     {
       "id": "p18b/package-build-vcs/dotnet@v1",
       "family": "package-build-vcs",
-      "document_identity": "blake3:e850d8d3682501844aa02062b80cbf1021cc92004e62ee6c07b9931bcb3dce7e",
-      "revision": "p18b/package-build-vcs/dotnet@v1#blake3:d707cc61a09039cc5a4b79aeb8ce2b7b1df6b77c9a9e508f98b506a26ddc3d5a",
+      "document_identity": "blake3:aef4058e2f41b99e1e2e737044c25839eb44287443208daf6562c2a3f4c26124",
+      "revision": "p18b/package-build-vcs/dotnet@v1#blake3:c47c7961eee377808c605ac6d7e3255d5890dcd9e9394214b65f3a3c01e508aa",
       "selection_basis": "representative-declaration-capability",
       "p11_observations": [],
       "observed_p11": {
@@ -1621,8 +1621,8 @@
     {
       "id": "p18b/package-build-vcs/fossil@v1",
       "family": "package-build-vcs",
-      "document_identity": "blake3:661fa1f40406d460480f68c7367d066507a54b3b472f916b930b87428002d3f3",
-      "revision": "p18b/package-build-vcs/fossil@v1#blake3:41b5753e4254025d54650eb1a5878fef4295007f123db3933ca478d366820a5a",
+      "document_identity": "blake3:fd1f369654c460a8585901c96e54a3fd21288c49e43a652ee84e88178e27361f",
+      "revision": "p18b/package-build-vcs/fossil@v1#blake3:d00478565ee6efdce3c65cc54305018cf97e3ed9cc63a564af308acb7bcbac8f",
       "selection_basis": "representative-declaration-capability",
       "p11_observations": [],
       "observed_p11": {
@@ -1638,8 +1638,8 @@
     {
       "id": "p18b/package-build-vcs/gem@v1",
       "family": "package-build-vcs",
-      "document_identity": "blake3:2eeecb275213db963dddf999e1baa339a87224d567f629c76c5044152526cd76",
-      "revision": "p18b/package-build-vcs/gem@v1#blake3:476bf93cb55a8390e45d1bde9c121bbab7a016e43f7e46374b8068b431409890",
+      "document_identity": "blake3:ff7db321cd7c3b7699d87e7f92801ca1400f6b471d22c0748ffaf71658d623a7",
+      "revision": "p18b/package-build-vcs/gem@v1#blake3:c6bc7ba8096f8ad1633650ceae643893098d53aba14dfcb3afdef0594c9a40aa",
       "selection_basis": "representative-declaration-capability",
       "p11_observations": [],
       "observed_p11": {
@@ -1699,8 +1699,8 @@
     {
       "id": "p18b/package-build-vcs/hg@v1",
       "family": "package-build-vcs",
-      "document_identity": "blake3:c604a5372947fff8f72af376ce57ca635d63a0ce94e3133d43996b6ffd39b8e8",
-      "revision": "p18b/package-build-vcs/hg@v1#blake3:0fa76d5d82b8d7d19ff4b5ecc2335db2baa767be13662db22d7b5577b705f8b0",
+      "document_identity": "blake3:3e6ee3453f1b6b48f52102f0578ce29b365b0443fa4546ff98de4206784b940e",
+      "revision": "p18b/package-build-vcs/hg@v1#blake3:87ee3717d0a6f11f7e94acdb0777bfd0ab53fa7fab27503cff73e5441401352d",
       "selection_basis": "representative-declaration-capability",
       "p11_observations": [],
       "observed_p11": {
@@ -1716,8 +1716,8 @@
     {
       "id": "p18b/package-build-vcs/hub@v1",
       "family": "package-build-vcs",
-      "document_identity": "blake3:bee092df00e27c3117076230a8c2a6298e8ac25d3f06a0ec84327176dc2b038d",
-      "revision": "p18b/package-build-vcs/hub@v1#blake3:29cb73c05e7859d4e7931e1ee677ff0ed4a1214fcb7a8c9b1d60ab66eb136385",
+      "document_identity": "blake3:d24c51b0e97a03fbfe18ddf8d3b7f09880795397420b58cb611e1c4088d576f8",
+      "revision": "p18b/package-build-vcs/hub@v1#blake3:56c4e98f020d1f37ea1efe6f13081681fb6849e495231570a872c6e104f19a79",
       "selection_basis": "p11-unmodeled-command-miss",
       "p11_observations": [
         "p11b_v1:wp-cli/wp-cli:all-entrypoints:unmodeled_command:hub"
@@ -1754,8 +1754,8 @@
     {
       "id": "p18b/package-build-vcs/install@v1",
       "family": "package-build-vcs",
-      "document_identity": "blake3:78d75b8dddbcd022d810e448d38418a38205ade6bf8250f5712bf101d479faf5",
-      "revision": "p18b/package-build-vcs/install@v1#blake3:9a01c3134553121f973e46cb5dd30a52ec53a4b88d9f32f9ff4d1cab0071e407",
+      "document_identity": "blake3:4886bb367480fd085a83c5fa9b19067a8f0bca61700cb60b0a9547bff6088362",
+      "revision": "p18b/package-build-vcs/install@v1#blake3:6dad1d2863ae9115678b74f7134a5cfa56557aa27e4f090d7bf47f1b5908e244",
       "selection_basis": "p11-unmodeled-command-miss",
       "p11_observations": [
         "p11b_v1:cli/cli:all-entrypoints:unmodeled_command:install"
@@ -1773,8 +1773,8 @@
     {
       "id": "p18b/package-build-vcs/mix@v1",
       "family": "package-build-vcs",
-      "document_identity": "blake3:187ab878141c82942c042190f65b69d5db9810488261b2a2a02431f4719390a9",
-      "revision": "p18b/package-build-vcs/mix@v1#blake3:66f4a49e9fbf2f017a442ad1b93fb8d65ae9c4d6473ca31688f9903c44ca2dc5",
+      "document_identity": "blake3:24f4eaf2e380300ba0f819ce99f1cf941d71028079ab27ef93ca2db2b07d9da7",
+      "revision": "p18b/package-build-vcs/mix@v1#blake3:295e4f684909c724063f8ec9424b733516e1e16f4535ef2583e81388d6ce382c",
       "selection_basis": "representative-declaration-capability",
       "p11_observations": [],
       "observed_p11": {
@@ -1790,8 +1790,8 @@
     {
       "id": "p18b/package-build-vcs/msbuild@v1",
       "family": "package-build-vcs",
-      "document_identity": "blake3:e39cd1a147f3e8701cd3444129a85ca03b130a481c4192155e5cec6c4007c617",
-      "revision": "p18b/package-build-vcs/msbuild@v1#blake3:c1ebf01a449499b15d24650d02cbe2d93a4c14323543e0874928325491f0e752",
+      "document_identity": "blake3:5c50b0e3e90dd29255eb9821cef3753dc16ac070a83a48e41b967c36e9925491",
+      "revision": "p18b/package-build-vcs/msbuild@v1#blake3:0c30597e65d7c0cc7ebb7e0e785657b97e18bdeeb2beff5ce246b641ca6fdbe1",
       "selection_basis": "representative-declaration-capability",
       "p11_observations": [],
       "observed_p11": {
@@ -1807,8 +1807,8 @@
     {
       "id": "p18b/package-build-vcs/ninja@v1",
       "family": "package-build-vcs",
-      "document_identity": "blake3:94f26dff9a62b4098ecb19273aff360f165cd672cf829188da127721e4c9197c",
-      "revision": "p18b/package-build-vcs/ninja@v1#blake3:435742850a8e67cf0941037287b459287f7a32a662336905de98e3634746408f",
+      "document_identity": "blake3:b37102965996c0ef03410fa96cf5b0b9ccb77e800a1b040f2e24199560c0c6ec",
+      "revision": "p18b/package-build-vcs/ninja@v1#blake3:7e8603ad8327c7760bd380a90b8933811edb8d3162430c613088149d878710d7",
       "selection_basis": "representative-declaration-capability",
       "p11_observations": [],
       "observed_p11": {
@@ -1824,8 +1824,8 @@
     {
       "id": "p18b/package-build-vcs/npx@v1",
       "family": "package-build-vcs",
-      "document_identity": "blake3:f4c679326ce527deb2a0bfe7cdcf45786ab1209b94f500f848c7c4b160627b8b",
-      "revision": "p18b/package-build-vcs/npx@v1#blake3:ff3399cf743d313647e74d54706d6f57155f4768cc724405e832a2631b92214a",
+      "document_identity": "blake3:c79c071d69596bc81f61e61d0219f195eb543e460ce07b676a78335db86201e9",
+      "revision": "p18b/package-build-vcs/npx@v1#blake3:9972e77493bbb5748ce571857f04227441977266fcd02b81f8360942af4a26ac",
       "selection_basis": "representative-declaration-capability",
       "p11_observations": [],
       "observed_p11": {
@@ -2225,8 +2225,8 @@
     {
       "id": "p18b/package-build-vcs/nuget@v1",
       "family": "package-build-vcs",
-      "document_identity": "blake3:76508bac7636e93a15c7e4efcc2996a0fffba7778f263e60c5576478d4b66549",
-      "revision": "p18b/package-build-vcs/nuget@v1#blake3:fb3ad5225cbd97577d35744ea70b7c948389d916e3d0229d3fabf1d4b3a511a8",
+      "document_identity": "blake3:37df9bc3fa0eee413db2542329a2dc9cb24948d6f9e35c773dd7723338eab27a",
+      "revision": "p18b/package-build-vcs/nuget@v1#blake3:787a1540ba64cc965cdbb332133b7386f32afcf85cd2f9dfc45e146de37ad4b2",
       "selection_basis": "representative-declaration-capability",
       "p11_observations": [],
       "observed_p11": {
@@ -2242,8 +2242,8 @@
     {
       "id": "p18b/package-build-vcs/pipenv@v1",
       "family": "package-build-vcs",
-      "document_identity": "blake3:99fea25de19458700a566016012982eece8c29b82900988af0b988f01ce5311c",
-      "revision": "p18b/package-build-vcs/pipenv@v1#blake3:6c11931533bdb968360ee099b5436a32adc9ca53cee81471c25e5bccbc3e6eed",
+      "document_identity": "blake3:c984c56012aaeb2fc0af9b11b8aca608fa713c3313da6ef4584af1c9ffbc35db",
+      "revision": "p18b/package-build-vcs/pipenv@v1#blake3:d28b1da98ff4a01219eefba24cd54262dfa35c9f672dd19b786afbc288548f21",
       "selection_basis": "representative-declaration-capability",
       "p11_observations": [],
       "observed_p11": {
@@ -2259,8 +2259,8 @@
     {
       "id": "p18b/package-build-vcs/poetry@v1",
       "family": "package-build-vcs",
-      "document_identity": "blake3:3c188bfb8887cd9834c229cbb721beb2a54fa28fa514fe4bb0db807c729938dc",
-      "revision": "p18b/package-build-vcs/poetry@v1#blake3:36486a3218a9e26874b9d668f04f4efc54514e9a2e7eb49c51313e991ac11145",
+      "document_identity": "blake3:434494fd299a5ab46af0956183e58d13bb18cda7b2c4bf6cc8ac8da64f6bc9d1",
+      "revision": "p18b/package-build-vcs/poetry@v1#blake3:b6c9d0a143a9e295f9d870fbd5f7460f58ae67dbe273b46fe47baba63170978a",
       "selection_basis": "representative-declaration-capability",
       "p11_observations": [],
       "observed_p11": {
@@ -2276,8 +2276,8 @@
     {
       "id": "p18b/package-build-vcs/rebar3@v1",
       "family": "package-build-vcs",
-      "document_identity": "blake3:6d48545412805d9c931b5cf589142780b32291a7b48f3082310bd6abdf83f3d3",
-      "revision": "p18b/package-build-vcs/rebar3@v1#blake3:ece5e7f2334c6380dc31b0261d01686a94676e56eeb9ffafdfaec1e630057b62",
+      "document_identity": "blake3:830f62c166a5e5d5f6fcda3dbed7a4449776e1231366768498be93f0178dbbe6",
+      "revision": "p18b/package-build-vcs/rebar3@v1#blake3:30abdaed62df9eb17cdbe039fe6c33c676bc85d392f7fb449aa618f56c9e6f21",
       "selection_basis": "representative-declaration-capability",
       "p11_observations": [],
       "observed_p11": {
@@ -2293,8 +2293,8 @@
     {
       "id": "p18b/package-build-vcs/svn@v1",
       "family": "package-build-vcs",
-      "document_identity": "blake3:723715c162c4e3f711eb2db35b5e5246608f40e8fd7aa9981535ecf41d8a8d2f",
-      "revision": "p18b/package-build-vcs/svn@v1#blake3:664500b80e67a15f561373bd438dca6308274016ca9cbe60d9c37acca04df221",
+      "document_identity": "blake3:2c9c574ec920ef4a67fef3e67a1c2b3589c52935a6ec4b6f0e21afc85c45bf1a",
+      "revision": "p18b/package-build-vcs/svn@v1#blake3:bb7bf1447818ebd31fab6e68b6b629415f41591ce514dfb0988c921ec33685cd",
       "selection_basis": "representative-declaration-capability",
       "p11_observations": [],
       "observed_p11": {
@@ -2310,8 +2310,8 @@
     {
       "id": "p18b/package-build-vcs/uv@v1",
       "family": "package-build-vcs",
-      "document_identity": "blake3:bf59f61d632fa0560b5f3763fdff140a8e6b996b8657d646855a3859873d2a24",
-      "revision": "p18b/package-build-vcs/uv@v1#blake3:6f9a7e1be96bf53acd42450c7327407e98ffdaa7a367a78787d191c24f128e35",
+      "document_identity": "blake3:28f1f68bc459400ec5880136d0938d17806433e97fc80343d183a5a2171727b6",
+      "revision": "p18b/package-build-vcs/uv@v1#blake3:20bc21e53bee62e121af98a943618b3812e9eec5c648a09c8caf3512225004ce",
       "selection_basis": "representative-declaration-capability",
       "p11_observations": [],
       "observed_p11": {
@@ -2327,8 +2327,8 @@
     {
       "id": "p18b/transfer-archive-process/7z@v1",
       "family": "transfer-archive-process",
-      "document_identity": "blake3:bf7d6d9dcc9445502c612831d4288c5a1462516c865254714605a35a8e6a8d2b",
-      "revision": "p18b/transfer-archive-process/7z@v1#blake3:df0628c6c929a75609a2eeeb1eefe561a1f1e515c5a9bcc6a4e141a1b1aa7751",
+      "document_identity": "blake3:7ee77e97e777ada5a30060b258b5daaebf355600cf87a2f6881af743164fd847",
+      "revision": "p18b/transfer-archive-process/7z@v1#blake3:7bab271cf0c565dfd0bb6815e35c0b41ecf8c46d0c40195f512cdd547c2b36c0",
       "selection_basis": "representative-declaration-capability",
       "p11_observations": [],
       "observed_p11": {
@@ -2392,8 +2392,8 @@
     {
       "id": "p18b/transfer-archive-process/7za@v1",
       "family": "transfer-archive-process",
-      "document_identity": "blake3:6d0b72333c940966fda1bcb95e0474696afd96a4df0c9275b19af6d6bb297103",
-      "revision": "p18b/transfer-archive-process/7za@v1#blake3:3c60fed87849e122705becd66b2218456045d628d8fd0b6fe1d5c9339aaeb607",
+      "document_identity": "blake3:b091bc646dcff860599ba89fdd2798d3d50d65fa16f5dffd4d95a5e5e032f410",
+      "revision": "p18b/transfer-archive-process/7za@v1#blake3:f0e4f3a5d96c3a55d78c274b7b573711455a185e67833ee7290075a7c300f830",
       "selection_basis": "representative-declaration-capability",
       "p11_observations": [],
       "observed_p11": {
@@ -2409,8 +2409,8 @@
     {
       "id": "p18b/transfer-archive-process/aria2c@v1",
       "family": "transfer-archive-process",
-      "document_identity": "blake3:acb440a528b3ee289002b0fe0ad574f4ac684e7319a2079784c58f13cee25096",
-      "revision": "p18b/transfer-archive-process/aria2c@v1#blake3:37f931e9872c3b77492fc756c2463d8d9e9db9505fda028377dcc2c98a6e4213",
+      "document_identity": "blake3:5df89cb20322a6782b606416da1163d7a76063565b887f791762d2160c9f7726",
+      "revision": "p18b/transfer-archive-process/aria2c@v1#blake3:41e25c1c1448e7efae5fa61583230e9cc8f8d02f892f070566e24789054cd749",
       "selection_basis": "representative-declaration-capability",
       "p11_observations": [],
       "observed_p11": {
@@ -2426,8 +2426,8 @@
     {
       "id": "p18b/transfer-archive-process/axel@v1",
       "family": "transfer-archive-process",
-      "document_identity": "blake3:01efb58e7417b926aab4e80a90d7dc09291f0252f5665da34a6aaa31d70ab7b2",
-      "revision": "p18b/transfer-archive-process/axel@v1#blake3:54d4f0f25950d7486f03fcc973f410a2b51a90d53258b05e895ee9b7780501ae",
+      "document_identity": "blake3:dce4a96e0cc1ec337c4d5195a595a18dc4bdb1acf98ce433b7f6be3b8dd22970",
+      "revision": "p18b/transfer-archive-process/axel@v1#blake3:cfaf5097c99b3db416004c280887bd9b196048121b5547dea9dfc5ac8e632274",
       "selection_basis": "representative-declaration-capability",
       "p11_observations": [],
       "observed_p11": {
@@ -2443,8 +2443,8 @@
     {
       "id": "p18b/transfer-archive-process/bunzip2@v1",
       "family": "transfer-archive-process",
-      "document_identity": "blake3:baf26543b896db071bd770daf75b12b287fafde1e897165b909727721a7ab0f7",
-      "revision": "p18b/transfer-archive-process/bunzip2@v1#blake3:d5db8ec3b5fd7542bd71e4fbf011417c2629fbf9f65e5c91dc52524dfcf61517",
+      "document_identity": "blake3:9dc5a81c057ba0c7e30388338c2668185d1bfba3a9bacec3b8576ae557649eb5",
+      "revision": "p18b/transfer-archive-process/bunzip2@v1#blake3:401a66eb05520aeaea03f0dfed64090b5466cc8c4ea3fdf6a40e5985f6ac7d02",
       "selection_basis": "representative-declaration-capability",
       "p11_observations": [],
       "observed_p11": {
@@ -2460,8 +2460,8 @@
     {
       "id": "p18b/transfer-archive-process/bzip2@v1",
       "family": "transfer-archive-process",
-      "document_identity": "blake3:bb465742ce7e7047363507d5b361f4750970fdb96501bf9fcbc350947567edb5",
-      "revision": "p18b/transfer-archive-process/bzip2@v1#blake3:10b74cbd508578f8f8f9f7350fdcd1ef342416a0783e95cf0729536f22b380b2",
+      "document_identity": "blake3:b422da52e846b359e4012e871d1509e714c3d2fc8fa79d178f0cf42c79ab1779",
+      "revision": "p18b/transfer-archive-process/bzip2@v1#blake3:4b4354d67444af51adf554e58d589900fd04914b5ed937ce274944c6b5e1b3b8",
       "selection_basis": "representative-declaration-capability",
       "p11_observations": [],
       "observed_p11": {
@@ -2477,8 +2477,8 @@
     {
       "id": "p18b/transfer-archive-process/col@v1",
       "family": "transfer-archive-process",
-      "document_identity": "blake3:653694b373d19e282c86455fa7c2f2a9175129eea9f6ace3dcab147a014e6f10",
-      "revision": "p18b/transfer-archive-process/col@v1#blake3:1b6ac7f28514727126feab38b8d3d00f742e21c5b363c869896c825548943309",
+      "document_identity": "blake3:059ccd5dc5912e205969c66b011a0c5c40113660d628ff88acb3682c7f2e68e0",
+      "revision": "p18b/transfer-archive-process/col@v1#blake3:65aca35f74b608eb1ce5df6c85678207bf43c5f3301ee8c4dc647d83de54ee42",
       "selection_basis": "p11-unmodeled-command-miss",
       "p11_observations": [
         "p11b_v1:wp-cli/wp-cli:all-entrypoints:unmodeled_command:col"
@@ -2510,8 +2510,8 @@
     {
       "id": "p18b/transfer-archive-process/cpio@v1",
       "family": "transfer-archive-process",
-      "document_identity": "blake3:1babe301f1393065b63b48b44da697c7cf446499fa12e431fe625acfcb778b7a",
-      "revision": "p18b/transfer-archive-process/cpio@v1#blake3:196016b6637f4c794572ee1afd68dcc18b8f1e8dabd575d381c3767aa43280c4",
+      "document_identity": "blake3:faaaeecf1d138bb0259d21d04baf9c8a786851166d1a26304735850ee7067174",
+      "revision": "p18b/transfer-archive-process/cpio@v1#blake3:838eb8f0359164075f432db527822f6bba0fb8b07e7058c56de5d4732ccc495c",
       "selection_basis": "representative-declaration-capability",
       "p11_observations": [],
       "observed_p11": {
@@ -2527,8 +2527,8 @@
     {
       "id": "p18b/transfer-archive-process/cygpath@v1",
       "family": "transfer-archive-process",
-      "document_identity": "blake3:89d4a5c2e838b0306359baa2afc19c232ce8e85dbde23c4c2a622f79b3b6fe28",
-      "revision": "p18b/transfer-archive-process/cygpath@v1#blake3:d1603b201e408a6ef8c6bc2efe5443cd30ca3c60c377e86b1117d545f976b028",
+      "document_identity": "blake3:726111d2ffe52c8241781db078b1bdb622ecca5351eb1e1e7937c554251e6a75",
+      "revision": "p18b/transfer-archive-process/cygpath@v1#blake3:58f15f41959c357c439ed21811c8987050affe3e589c207fd0d05adf059958b9",
       "selection_basis": "p11-unmodeled-command-miss",
       "p11_observations": [
         "p11b_v1:wp-cli/wp-cli:all-entrypoints:unmodeled_command:cygpath"
@@ -2560,8 +2560,8 @@
     {
       "id": "p18b/transfer-archive-process/ftp@v1",
       "family": "transfer-archive-process",
-      "document_identity": "blake3:695ae3962982bf5bace04b349cd21bcf28584051b8fcfcc890dee7dbb799ff4a",
-      "revision": "p18b/transfer-archive-process/ftp@v1#blake3:fd97192872ff698ec9d39db9023dd9aeb9412ed74a7306236d69e0ce1eee74ed",
+      "document_identity": "blake3:c1ca651639dcb806a5e79385362abeab9a07d74394c4e33863c722a43c3c81ca",
+      "revision": "p18b/transfer-archive-process/ftp@v1#blake3:4ee06786430fe5c893e295983bc84f123ca7ebb3622cd769850973efa2857059",
       "selection_basis": "representative-declaration-capability",
       "p11_observations": [],
       "observed_p11": {
@@ -2575,29 +2575,10 @@
       "observation": "not exercised by P11 model provenance or a scored blind-v2 fact"
     },
     {
-      "id": "p18b/transfer-archive-process/gtar@v1",
-      "family": "transfer-archive-process",
-      "document_identity": "blake3:2c3112cbbaa4b9c93eceda9335f1a3603874f97c787781b8599e7396f243e2c4",
-      "revision": "p18b/transfer-archive-process/gtar@v1#blake3:e2667aa391e5cc64f110908038c9ca3ddfb02919cefeb3a80a7b14839956503a",
-      "selection_basis": "p11-unmodeled-command-miss",
-      "p11_observations": [
-        "p11b_v1:nvm-sh/nvm:all-entrypoints:unmodeled_command:gtar"
-      ],
-      "observed_p11": {
-        "applications": 0,
-        "repositories": [],
-        "entrypoints": [],
-        "facts": [],
-        "boundaries": []
-      },
-      "observed_fact_changes": [],
-      "observation": "not exercised by P11 model provenance or a scored blind-v2 fact"
-    },
-    {
       "id": "p18b/transfer-archive-process/http@v1",
       "family": "transfer-archive-process",
-      "document_identity": "blake3:ec3d76e8f9910e7e79a75ecff9adc224e883bc6a3cadc8121695003eea818128",
-      "revision": "p18b/transfer-archive-process/http@v1#blake3:6b4c81fea7870418b14638924632cc5d217dbebf96b41a44fdad6fd5cc656d12",
+      "document_identity": "blake3:b54b97711a264999234194e765cb7fcf8fba98e2094e31ea3f45c4674adba63b",
+      "revision": "p18b/transfer-archive-process/http@v1#blake3:f4499f7c069aa2b4bb56a08d9f8f3782a5f813f13b03789fd3b284cd9d7019be",
       "selection_basis": "representative-declaration-capability",
       "p11_observations": [],
       "observed_p11": {
@@ -2637,8 +2618,8 @@
     {
       "id": "p18b/transfer-archive-process/jq@v1",
       "family": "transfer-archive-process",
-      "document_identity": "blake3:e78472a78e5803883aa0cbaca92b568971bd7f9c1cff0c905635793db93cc92c",
-      "revision": "p18b/transfer-archive-process/jq@v1#blake3:8a0ce0c81772e86a5a959c1f5d1a8b6f4350e498c0b0b8ba009a961f1063dd16",
+      "document_identity": "blake3:1f6a9439d8eac852c20dc999c1a6dfe171d098115392294d641d14857f318d7c",
+      "revision": "p18b/transfer-archive-process/jq@v1#blake3:b33c5af74dc5d6d84871d59b070ea75f47c0fd5e32e71055dbae9b1957bf2d83",
       "selection_basis": "p11-unmodeled-command-miss",
       "p11_observations": [
         "p11b_v1:cli/cli:all-entrypoints:unmodeled_command:jq"
@@ -2826,8 +2807,8 @@
     {
       "id": "p18b/transfer-archive-process/launchctl@v1",
       "family": "transfer-archive-process",
-      "document_identity": "blake3:db2366df202fc05cb901346a48805cee6acd78de1b7a7cc99b2796171c8963ae",
-      "revision": "p18b/transfer-archive-process/launchctl@v1#blake3:0ca3fc23f0e9239892840bbc52aeebb1ec9d71a8588a1d43b8e251e28a9edd17",
+      "document_identity": "blake3:6d1fc44acd2641410cd3fa004bf993ede57190c7a357f9e73854e6587efcb4ed",
+      "revision": "p18b/transfer-archive-process/launchctl@v1#blake3:b1e8fc80a5379b19f5410bf75af1cdc1b76d0c03750dd2035cc1bb1db0954fb8",
       "selection_basis": "representative-declaration-capability",
       "p11_observations": [],
       "observed_p11": {
@@ -2843,8 +2824,8 @@
     {
       "id": "p18b/transfer-archive-process/lftp@v1",
       "family": "transfer-archive-process",
-      "document_identity": "blake3:1c196d06734db0a8a6a641254b505f5e1dc8acd3dca38b844cf0330ebdacbe59",
-      "revision": "p18b/transfer-archive-process/lftp@v1#blake3:d05f21428c41ce86d7b00ef5cf22522c132aaef6f3a5de985c4244c6e65cc4c6",
+      "document_identity": "blake3:1e27d50d1459d1c6d1dfa67da3ddbcb9314490c4b89a6740cd7aeee417c15318",
+      "revision": "p18b/transfer-archive-process/lftp@v1#blake3:2bee4201b4c6b4c83b54540fed2e32048c69ea94b370a7aad24a460e345a4da9",
       "selection_basis": "representative-declaration-capability",
       "p11_observations": [],
       "observed_p11": {
@@ -2860,8 +2841,8 @@
     {
       "id": "p18b/transfer-archive-process/lz4@v1",
       "family": "transfer-archive-process",
-      "document_identity": "blake3:5804f56def520adfa0038a4d482671027af88c9eb1184da94777aa5c2b1c274c",
-      "revision": "p18b/transfer-archive-process/lz4@v1#blake3:991334b496b594bcbac66b0e0fa920a1346a308c7e1621aaa5786cd88c7d1815",
+      "document_identity": "blake3:c602cad86ce95252f3927edda880487ddd4a91f1d0ef27a61b5ddff690a29c4d",
+      "revision": "p18b/transfer-archive-process/lz4@v1#blake3:4ac4c6f6cda3e748ba550e73e6f33c515d158d5d06c09919fb9638389db59f04",
       "selection_basis": "representative-declaration-capability",
       "p11_observations": [],
       "observed_p11": {
@@ -2877,8 +2858,8 @@
     {
       "id": "p18b/transfer-archive-process/pax@v1",
       "family": "transfer-archive-process",
-      "document_identity": "blake3:89eb261a6aaa1a47e29ba1621845901ebe3519f3591dea3b7cf0cc0993b478f3",
-      "revision": "p18b/transfer-archive-process/pax@v1#blake3:6942f7294b1756c7fe3f0d7d940fcdf19600bd177a846f71bd3a7c36805eaa31",
+      "document_identity": "blake3:19c5c49fee81b2c0e119d95e3caa5e9db44cebe0fd8a584c69709d0cf3e7e315",
+      "revision": "p18b/transfer-archive-process/pax@v1#blake3:e87c4e1a9bbe52aec3e14a49748d0f521499259f0ecad32ac68758a44a3f25a0",
       "selection_basis": "representative-declaration-capability",
       "p11_observations": [],
       "observed_p11": {
@@ -2894,8 +2875,8 @@
     {
       "id": "p18b/transfer-archive-process/pigz@v1",
       "family": "transfer-archive-process",
-      "document_identity": "blake3:d354c6a3b148087927fc6bcfd0f011516d8730285a23e6f130170be3b5893e26",
-      "revision": "p18b/transfer-archive-process/pigz@v1#blake3:2946b89ac0f46b990da74b6ba02db2d05dbec29e83ee2b6ec0eaf86466e5d8b7",
+      "document_identity": "blake3:50417754cf38d6b9cb40aad3a8dde936256ecc13b245b1b3f480e77204129f86",
+      "revision": "p18b/transfer-archive-process/pigz@v1#blake3:77c2fd4b0753f35ad3b0ead0dfb1031175eaee377a6484815155bd9dcbe26286",
       "selection_basis": "representative-declaration-capability",
       "p11_observations": [],
       "observed_p11": {
@@ -2911,8 +2892,8 @@
     {
       "id": "p18b/transfer-archive-process/pmcycles@v1",
       "family": "transfer-archive-process",
-      "document_identity": "blake3:6ddcd0c31a5b05727d0505bd2708f10efe3e86ebbc9ee4ad0ff3cc58845ba8fe",
-      "revision": "p18b/transfer-archive-process/pmcycles@v1#blake3:20e52c11b2d03471ae09204eb61026933ef97592a50f0abebac9328c89aa0bf0",
+      "document_identity": "blake3:efbc418f1ceaa373d8d3de6042d15bf6ace80ef275cc4aaf016f9b82a7cbc943",
+      "revision": "p18b/transfer-archive-process/pmcycles@v1#blake3:23850f8e7c6079bfd4337ba50a3b7040fbe5b1b49a0e4daec3c10230911bfcbc",
       "selection_basis": "p11-unmodeled-command-miss",
       "p11_observations": [
         "p11b_v1:nvm-sh/nvm:all-entrypoints:unmodeled_command:pmcycles"
@@ -2944,8 +2925,8 @@
     {
       "id": "p18b/transfer-archive-process/print@v1",
       "family": "transfer-archive-process",
-      "document_identity": "blake3:43284cfb6c5ca15c901f9fb3f517fd586d5049578e6dd9ab3590e5148f8d7331",
-      "revision": "p18b/transfer-archive-process/print@v1#blake3:9bab9c95a3e2c5b35170ecb33a79a2db68f5b9c2a8ab9e3949b0866e0840dc53",
+      "document_identity": "blake3:d13d70b283154acba322f8efab466a16a8d16f975aa38c9904db76156779404e",
+      "revision": "p18b/transfer-archive-process/print@v1#blake3:beee2c286da68a3ab41d96ef2ae6db61805013276de0c766bba7750ea2c5bb13",
       "selection_basis": "p11-unmodeled-command-miss",
       "p11_observations": [
         "p11b_v1:BurntSushi/ripgrep:all-entrypoints:unmodeled_command:print"
@@ -2989,8 +2970,8 @@
     {
       "id": "p18b/transfer-archive-process/ps@v1",
       "family": "transfer-archive-process",
-      "document_identity": "blake3:2878d9ef5fd0571714fe5b044a677876a12019dd8b334a93c349ff81f90dee0e",
-      "revision": "p18b/transfer-archive-process/ps@v1#blake3:bc7ba9559fb059712abba6b355f86391ed982f6defb595e26fa9b72ee9b851b5",
+      "document_identity": "blake3:84a1f5705678aecddabdaf5ad434f04de4bc72570b921f9ca7697c83ba8962f8",
+      "revision": "p18b/transfer-archive-process/ps@v1#blake3:394450e0b4cae71ae9b6718ce78348977823bf27584d1da60ec0cb78d24dac5c",
       "selection_basis": "p11-unmodeled-command-miss",
       "p11_observations": [
         "p11b_v1:nvm-sh/nvm:all-entrypoints:unmodeled_command:ps"
@@ -3135,8 +3116,8 @@
     {
       "id": "p18b/transfer-archive-process/psrinfo@v1",
       "family": "transfer-archive-process",
-      "document_identity": "blake3:79d5f4e9224171411dbc94349aa24fb4c1e4d7d0b0b234a5199dfea0e513e77e",
-      "revision": "p18b/transfer-archive-process/psrinfo@v1#blake3:202599aa48079d17e0c9abd2c4ab02f37918b18e605407cca91126e9b73ddc35",
+      "document_identity": "blake3:891e4521a8c37a8e30038fe7e67b9b20eec35956e5540d89eb12ef948a58cffb",
+      "revision": "p18b/transfer-archive-process/psrinfo@v1#blake3:9271b6b9d5c10bc5fefcfa95e646330c39bdc13d830fa48f752bc111a9f7bfdf",
       "selection_basis": "p11-unmodeled-command-miss",
       "p11_observations": [
         "p11b_v1:nvm-sh/nvm:real-entrypoint:unmodeled_command:psrinfo"
@@ -3168,8 +3149,8 @@
     {
       "id": "p18b/transfer-archive-process/rar@v1",
       "family": "transfer-archive-process",
-      "document_identity": "blake3:4cb633c164d2371ae103ca159cd7e1700b942447d598fca09edbabcfff887e67",
-      "revision": "p18b/transfer-archive-process/rar@v1#blake3:538ecd50e22ea913ce4ea24599fef3ec7edabc895dad188f43d962372b0efb70",
+      "document_identity": "blake3:d9e67e6b44631a92473c6c2ef2f18d00aa73ec12857c23484c9c6f4f3daf9899",
+      "revision": "p18b/transfer-archive-process/rar@v1#blake3:060903cd9220304345a2457eebd1a4c4dc8b6c3a0433543a3359bd87e6518c10",
       "selection_basis": "representative-declaration-capability",
       "p11_observations": [],
       "observed_p11": {
@@ -3185,8 +3166,8 @@
     {
       "id": "p18b/transfer-archive-process/rclone@v1",
       "family": "transfer-archive-process",
-      "document_identity": "blake3:5f7468dff113936168c5feccb47fc86f8524fa3f68dbdad092de55cc5297e5e3",
-      "revision": "p18b/transfer-archive-process/rclone@v1#blake3:05d5a675bb9dbe16bcdc66be65351e08cabe855772e70b026fb3464cdc5f3955",
+      "document_identity": "blake3:3675c6f2063803872e5d145764a3fc7952c867308637c30d8c72d3f8cdb6ec54",
+      "revision": "p18b/transfer-archive-process/rclone@v1#blake3:4a9e57838d634f7c4c62da38995ff77d51bfb085720f47580145d107fb92de22",
       "selection_basis": "representative-declaration-capability",
       "p11_observations": [],
       "observed_p11": {
@@ -3202,8 +3183,8 @@
     {
       "id": "p18b/transfer-archive-process/readlink@v1",
       "family": "transfer-archive-process",
-      "document_identity": "blake3:6b43bf1f06de101d46dd0c017919c18dc63248ae9e641b2cd413ea34db22ad4d",
-      "revision": "p18b/transfer-archive-process/readlink@v1#blake3:6eab4d3788201af0077ac6af3d8b0202793da0b1125bb4b1186df3160a582d67",
+      "document_identity": "blake3:d9e588c58b42ad22a1c5f78c938c5099073f06a05d9f688a23556ec8c08d9be0",
+      "revision": "p18b/transfer-archive-process/readlink@v1#blake3:e5c646718cdb5d299f8bce2838809d75c67cff07afe3a66be04757442d8ad19a",
       "selection_basis": "p11-unmodeled-command-miss",
       "p11_observations": [
         "p11b_v1:wp-cli/wp-cli:all-entrypoints:unmodeled_command:readlink"
@@ -3240,8 +3221,8 @@
     {
       "id": "p18b/transfer-archive-process/sftp@v1",
       "family": "transfer-archive-process",
-      "document_identity": "blake3:0560be6f0e475bc11dc5ac657b0d1a945c89f1e5cfcd89edabb13f72e644771b",
-      "revision": "p18b/transfer-archive-process/sftp@v1#blake3:e07667a9bfba52330f9d55f9ca9a408103ef1d6bee92dcac634d71cb436a5129",
+      "document_identity": "blake3:b2eff51350f2ae3239807e0f666e59d00d02381f8f0edf2ac8b8d8472f50fda8",
+      "revision": "p18b/transfer-archive-process/sftp@v1#blake3:44c7f8f9ecf2561bae6aa415e9feab4fa70685e4b6af3cb7d945bc930613d72e",
       "selection_basis": "representative-declaration-capability",
       "p11_observations": [],
       "observed_p11": {
@@ -3257,8 +3238,8 @@
     {
       "id": "p18b/transfer-archive-process/start-stop-daemon@v1",
       "family": "transfer-archive-process",
-      "document_identity": "blake3:f6c347c11b0796e8899400baec968ba86584e55017fb524541db96db7a3db75c",
-      "revision": "p18b/transfer-archive-process/start-stop-daemon@v1#blake3:e214486fca07b31c0f71333c3c3e99d78eb11c7a311c85a0a096455f79f92ade",
+      "document_identity": "blake3:1ca6b455e0c91bf84194ecac8ce2be271a748754589a9c9e355dd3b720615fbf",
+      "revision": "p18b/transfer-archive-process/start-stop-daemon@v1#blake3:ab9ebb34abeccf690362a276a3363399e3a5fb9a1d5447c0d497b91a62d71a17",
       "selection_basis": "p11-unmodeled-command-miss",
       "p11_observations": [
         "p11b_v1:wp-cli/wp-cli:all-entrypoints:unmodeled_command:start-stop-daemon"
@@ -3306,8 +3287,8 @@
     {
       "id": "p18b/transfer-archive-process/strace@v1",
       "family": "transfer-archive-process",
-      "document_identity": "blake3:1cfac0f8e1316f08825f6261cb28905986c31b5478c3afee26eb47a71f4ffa0c",
-      "revision": "p18b/transfer-archive-process/strace@v1#blake3:b291d32a5b49c98bca6c0ea51182cc10ac221e6db94c32f18ab56718b91bc0e1",
+      "document_identity": "blake3:3e3cda65527d94e37279563e350d49bb906c789f627b4dce77c021021829425b",
+      "revision": "p18b/transfer-archive-process/strace@v1#blake3:029a4112c7080d13272eafdd7c1046bac33ea9600c3ddffb301623869c105e91",
       "selection_basis": "representative-declaration-capability",
       "p11_observations": [],
       "observed_p11": {
@@ -3323,8 +3304,8 @@
     {
       "id": "p18b/transfer-archive-process/sw_vers@v1",
       "family": "transfer-archive-process",
-      "document_identity": "blake3:5bccaae76e86e12910608e352ea9b536123f85cf10fdf4e85ee9e16522b02fc8",
-      "revision": "p18b/transfer-archive-process/sw_vers@v1#blake3:c84d1d76ce46a06cf222f501310c2dccd396f6b47de5740f42a0322aabbf7ab5",
+      "document_identity": "blake3:e4ee01949268a33b3f646abfa1d9813906193ec9ed8efc96d8a973023e359d68",
+      "revision": "p18b/transfer-archive-process/sw_vers@v1#blake3:3779eb9b136c1996d4f5dcf24052c0f5d275a4fed69d7356b94cf7e70a1ed6b0",
       "selection_basis": "p11-unmodeled-command-miss",
       "p11_observations": [
         "p11b_v1:nvm-sh/nvm:real-entrypoint:unmodeled_command:sw_vers"
@@ -3367,8 +3348,8 @@
     {
       "id": "p18b/transfer-archive-process/sysctl@v1",
       "family": "transfer-archive-process",
-      "document_identity": "blake3:d8b1965b9d6223cdeed4d206361203bf2dc550ce164d5a9164465270d470f0fb",
-      "revision": "p18b/transfer-archive-process/sysctl@v1#blake3:bbc13ae7d809ef3a4564544e2dd69b1d70d8d29e602e7dbfe0ca43b76d0df2ad",
+      "document_identity": "blake3:1bbe0f5361db393c005959745faf5bde1dcfbe59043a6eacd4cb5be94df7d269",
+      "revision": "p18b/transfer-archive-process/sysctl@v1#blake3:caf4d391a0873866a48e9150e3beacbf57f17bd58de9a8c79e6c4f6fe0d4b288",
       "selection_basis": "p11-unmodeled-command-miss",
       "p11_observations": [
         "p11b_v1:nvm-sh/nvm:real-entrypoint:unmodeled_command:sysctl"
@@ -3400,8 +3381,8 @@
     {
       "id": "p18b/transfer-archive-process/unrar@v1",
       "family": "transfer-archive-process",
-      "document_identity": "blake3:0fce5bdb0cf899e14f664160607282a82cd9dd7d1c178c4e76d8085ad95ea34c",
-      "revision": "p18b/transfer-archive-process/unrar@v1#blake3:271e12b7357166326ac83815f3de9a9de9ede844ae940287eb77331bca687239",
+      "document_identity": "blake3:55cb6d4e7a14f32a8788e84d9baad9974c149d52d8340ee8f330b86314d6c030",
+      "revision": "p18b/transfer-archive-process/unrar@v1#blake3:2654458b802c845df438838206f533cda607aefadea77b1ecfdfd3dea0fe6d7b",
       "selection_basis": "representative-declaration-capability",
       "p11_observations": [],
       "observed_p11": {
@@ -3417,8 +3398,8 @@
     {
       "id": "p18b/transfer-archive-process/unxz@v1",
       "family": "transfer-archive-process",
-      "document_identity": "blake3:139b52f12417e2ec836ce15d7f68fc68ee867c717e3e3a33bf87e8f44f560f12",
-      "revision": "p18b/transfer-archive-process/unxz@v1#blake3:4a9070b7837bd28deb7d8605c85d1ed2a44fc5ba2a39e80e0901eb2786a116e9",
+      "document_identity": "blake3:e8258364866f37f2238a44a2d2615b6d852f3fb112b18cbc943ef0254aa7b003",
+      "revision": "p18b/transfer-archive-process/unxz@v1#blake3:13753abb321a14911d08afa2ac5711e686488cf12f315174bf330ccc48f86f3b",
       "selection_basis": "representative-declaration-capability",
       "p11_observations": [],
       "observed_p11": {
@@ -3434,8 +3415,8 @@
     {
       "id": "p18b/transfer-archive-process/xz@v1",
       "family": "transfer-archive-process",
-      "document_identity": "blake3:70f852ff2296977c9d954ec336d93eab9cb8f705528b1ca9649a440e0a22e03f",
-      "revision": "p18b/transfer-archive-process/xz@v1#blake3:03de63872a123ba3f46aefda3d2c7fe4df6822cd757ecb6970168857f850645a",
+      "document_identity": "blake3:b7465aae740feb5a7a79db19b530eb4155fb07c0cc3f985374922a009a7d488b",
+      "revision": "p18b/transfer-archive-process/xz@v1#blake3:40f442c088ed1d963db3cba1de376f8f3c1618ecaa9622891d6d67bba3fb8eb7",
       "selection_basis": "representative-declaration-capability",
       "p11_observations": [],
       "observed_p11": {
@@ -3451,8 +3432,8 @@
     {
       "id": "p18b/transfer-archive-process/zstd@v1",
       "family": "transfer-archive-process",
-      "document_identity": "blake3:53e2e5beaee68421e14e4eed66a3504495fd6cd54dcb96b04208d49729f961f7",
-      "revision": "p18b/transfer-archive-process/zstd@v1#blake3:614f78d88a2b6c3b4bcd1b87d826d30fa4985e60bf35eb321691fdd0fb7aee53",
+      "document_identity": "blake3:707e1874a04f1fcc6eefe897a26c97995de0afb7df5b290f166b28d80a2ae2a3",
+      "revision": "p18b/transfer-archive-process/zstd@v1#blake3:ca5a28dea8d69fb61c1083a3bc0fa55c13429876a0b2df548206fa145b861c3c",
       "selection_basis": "representative-declaration-capability",
       "p11_observations": [],
       "observed_p11": {
@@ -3468,8 +3449,8 @@
     {
       "id": "p18b/package-build-vcs/pipx@v1",
       "family": "package-build-vcs",
-      "document_identity": "blake3:cd87c2306a1b86dafa48ba356648207d216347a8c9fef6ea5309c9b436ce95cc",
-      "revision": "p18b/package-build-vcs/pipx@v1#blake3:546bf76fa56fa162c7aa7222c0aea08f2b8e4c36d5161f4cefff38c41d505769",
+      "document_identity": "blake3:37629b1926c84daeb0774665d3b6f1c85d402329d7dcbb733c357f866786ea62",
+      "revision": "p18b/package-build-vcs/pipx@v1#blake3:64e0b2360fb0d46cfb91c97a4a4f613d8ee32b077bfba2438acf9a4938b1d8f2",
       "selection_basis": "representative-declaration-capability",
       "p11_observations": [],
       "observed_p11": {
@@ -3502,8 +3483,8 @@
     {
       "id": "p18b/devtools/read-operands/cmp@v1",
       "family": "devtools",
-      "document_identity": "blake3:69bdae589ee6357cc71d1337d0961b96d39e2866d85250886fa784f1556e5c1a",
-      "revision": "p18b/devtools/read-operands/cmp@v1#blake3:4313ce1aeb6a0c2f4a75166521613f32695e4f852863456ef1bb17e36f1e58c7",
+      "document_identity": "blake3:7c1bbf7856601107a33fcd9406528401d1e799e97659d36997d77e95f2801bb5",
+      "revision": "p18b/devtools/read-operands/cmp@v1#blake3:fc9cde0f7d024f2587287e31c40c08e1b009b2c92cb34cb24995d3357dbc71be",
       "selection_basis": "representative-declaration-capability",
       "p11_observations": [],
       "observed_p11": {
@@ -3621,8 +3602,8 @@
     {
       "id": "p18b/devtools/gh@v1",
       "family": "devtools",
-      "document_identity": "blake3:11ce43806c38a9fe960550740a3e6ac52edba10152dd88aa07a1dae000f29a89",
-      "revision": "p18b/devtools/gh@v1#blake3:2abcd9c56c624c239be6f2261e5d9676f552351f5b546e35870647722f47f779",
+      "document_identity": "blake3:f1ec5530f2ea5ea86871599eebaaceeda8506f1dd1439f5a66d6da7e8e7d86de",
+      "revision": "p18b/devtools/gh@v1#blake3:f58044890d0fa9264585a39a0ad312ab2bf63cc69cb4258ce846f9ab6f840f45",
       "selection_basis": "representative-declaration-capability",
       "p11_observations": [],
       "observed_p11": {
@@ -3638,8 +3619,8 @@
     {
       "id": "p18b/devtools/glab@v1",
       "family": "devtools",
-      "document_identity": "blake3:8fd7e64c6624e40125c96a7fe454fcf8aa12a784b33ce34724fe410119dc5e7e",
-      "revision": "p18b/devtools/glab@v1#blake3:5c7ba00f5d7027b1575658ddbd47bb67169e60a491b3b6167f7af12e8de9a1bb",
+      "document_identity": "blake3:5a531f417340265cfbe345fe39e5f451f73e97da06f3fc181e9e93b2b385ce43",
+      "revision": "p18b/devtools/glab@v1#blake3:95721ccdcb1b937992602d86d93e00d8d3e4997f97b841273530b4b3675cfedb",
       "selection_basis": "representative-declaration-capability",
       "p11_observations": [],
       "observed_p11": {
@@ -3655,8 +3636,8 @@
     {
       "id": "p18b/agents/amp@v1",
       "family": "agents",
-      "document_identity": "blake3:3ff49f50c01fec72591f01f28083488dc640c31ffd7662c1782304dbde823d80",
-      "revision": "p18b/agents/amp@v1#blake3:ea26505358f3d6f3a9215c4a238b3c3cb3b82690d750fc0b97a82f4c807d90ea",
+      "document_identity": "blake3:65710502067b4345b43da0a9544dfc858b2dd4025ecd512b4d4e4d1b72057524",
+      "revision": "p18b/agents/amp@v1#blake3:02cd9f1034bcdae83856d679fc1a0325f2f299824f9bca59a144e71ba932e669",
       "selection_basis": "representative-declaration-capability",
       "p11_observations": [],
       "observed_p11": {
@@ -3723,8 +3704,8 @@
     {
       "id": "p18b/agents/droid@v1",
       "family": "agents",
-      "document_identity": "blake3:39d35f619636dde91e945075ab7244cc321a0214578ec491b09ca7fdfc077bcd",
-      "revision": "p18b/agents/droid@v1#blake3:6812e010a997d5cd33053b8b766ab3ceb7c8115710a9a37251d871c6d32fb91b",
+      "document_identity": "blake3:2c64dab0a9c14aa07a627e13fefd60d39dfd264fb31446fedb8a7fa1a0871278",
+      "revision": "p18b/agents/droid@v1#blake3:c8daa7758682e81ca82dfc0e34c6fa283e0ff6a2dbb593ce43b2a2ffc2703f90",
       "selection_basis": "representative-declaration-capability",
       "p11_observations": [],
       "observed_p11": {
@@ -3901,31 +3882,31 @@
         "analysis_failures": 0
       }
     },
-    "direct_revisions_selected": 16,
+    "direct_revisions_selected": 15,
     "direct_revisions_observed": 14,
     "direct_revisions_with_facts": 4,
     "model_attributed_fact_count": 16,
     "model_attributed_boundary_count": 55,
     "attributed_model_revisions": [
-      "p18b/package-build-vcs/composer@v1#blake3:6709bf9cd0d675db8fa6aa18746a840f4ad8bbc5a39d633d4643fad9f6fa3e5f",
-      "p18b/package-build-vcs/hub@v1#blake3:29cb73c05e7859d4e7931e1ee677ff0ed4a1214fcb7a8c9b1d60ab66eb136385",
-      "p18b/package-build-vcs/npx@v1#blake3:ff3399cf743d313647e74d54706d6f57155f4768cc724405e832a2631b92214a",
-      "p18b/transfer-archive-process/col@v1#blake3:1b6ac7f28514727126feab38b8d3d00f742e21c5b363c869896c825548943309",
-      "p18b/transfer-archive-process/cygpath@v1#blake3:d1603b201e408a6ef8c6bc2efe5443cd30ca3c60c377e86b1117d545f976b028",
-      "p18b/transfer-archive-process/jq@v1#blake3:8a0ce0c81772e86a5a959c1f5d1a8b6f4350e498c0b0b8ba009a961f1063dd16",
-      "p18b/transfer-archive-process/pmcycles@v1#blake3:20e52c11b2d03471ae09204eb61026933ef97592a50f0abebac9328c89aa0bf0",
-      "p18b/transfer-archive-process/print@v1#blake3:9bab9c95a3e2c5b35170ecb33a79a2db68f5b9c2a8ab9e3949b0866e0840dc53",
-      "p18b/transfer-archive-process/ps@v1#blake3:bc7ba9559fb059712abba6b355f86391ed982f6defb595e26fa9b72ee9b851b5",
-      "p18b/transfer-archive-process/psrinfo@v1#blake3:202599aa48079d17e0c9abd2c4ab02f37918b18e605407cca91126e9b73ddc35",
-      "p18b/transfer-archive-process/readlink@v1#blake3:6eab4d3788201af0077ac6af3d8b0202793da0b1125bb4b1186df3160a582d67",
-      "p18b/transfer-archive-process/start-stop-daemon@v1#blake3:e214486fca07b31c0f71333c3c3e99d78eb11c7a311c85a0a096455f79f92ade",
-      "p18b/transfer-archive-process/sw_vers@v1#blake3:c84d1d76ce46a06cf222f501310c2dccd396f6b47de5740f42a0322aabbf7ab5",
-      "p18b/transfer-archive-process/sysctl@v1#blake3:bbc13ae7d809ef3a4564544e2dd69b1d70d8d29e602e7dbfe0ca43b76d0df2ad"
+      "p18b/package-build-vcs/composer@v1#blake3:9355a73456369eb4b51701ec113bd7e938d0e43ecfbde24158bf659239c22c4a",
+      "p18b/package-build-vcs/hub@v1#blake3:56c4e98f020d1f37ea1efe6f13081681fb6849e495231570a872c6e104f19a79",
+      "p18b/package-build-vcs/npx@v1#blake3:9972e77493bbb5748ce571857f04227441977266fcd02b81f8360942af4a26ac",
+      "p18b/transfer-archive-process/col@v1#blake3:65aca35f74b608eb1ce5df6c85678207bf43c5f3301ee8c4dc647d83de54ee42",
+      "p18b/transfer-archive-process/cygpath@v1#blake3:58f15f41959c357c439ed21811c8987050affe3e589c207fd0d05adf059958b9",
+      "p18b/transfer-archive-process/jq@v1#blake3:b33c5af74dc5d6d84871d59b070ea75f47c0fd5e32e71055dbae9b1957bf2d83",
+      "p18b/transfer-archive-process/pmcycles@v1#blake3:23850f8e7c6079bfd4337ba50a3b7040fbe5b1b49a0e4daec3c10230911bfcbc",
+      "p18b/transfer-archive-process/print@v1#blake3:beee2c286da68a3ab41d96ef2ae6db61805013276de0c766bba7750ea2c5bb13",
+      "p18b/transfer-archive-process/ps@v1#blake3:394450e0b4cae71ae9b6718ce78348977823bf27584d1da60ec0cb78d24dac5c",
+      "p18b/transfer-archive-process/psrinfo@v1#blake3:9271b6b9d5c10bc5fefcfa95e646330c39bdc13d830fa48f752bc111a9f7bfdf",
+      "p18b/transfer-archive-process/readlink@v1#blake3:e5c646718cdb5d299f8bce2838809d75c67cff07afe3a66be04757442d8ad19a",
+      "p18b/transfer-archive-process/start-stop-daemon@v1#blake3:ab9ebb34abeccf690362a276a3363399e3a5fb9a1d5447c0d497b91a62d71a17",
+      "p18b/transfer-archive-process/sw_vers@v1#blake3:3779eb9b136c1996d4f5dcf24052c0f5d275a4fed69d7356b94cf7e70a1ed6b0",
+      "p18b/transfer-archive-process/sysctl@v1#blake3:caf4d391a0873866a48e9150e3beacbf57f17bd58de9a8c79e6c4f6fe0d4b288"
     ],
     "fact_changes": [
       {
         "model_id": "p18b/package-build-vcs/hub@v1",
-        "model_revision": "p18b/package-build-vcs/hub@v1#blake3:29cb73c05e7859d4e7931e1ee677ff0ed4a1214fcb7a8c9b1d60ab66eb136385",
+        "model_revision": "p18b/package-build-vcs/hub@v1#blake3:56c4e98f020d1f37ea1efe6f13081681fb6849e495231570a872c6e104f19a79",
         "entrypoint": "utils/auto-composer-update.sh",
         "modality": "may",
         "operation": "network.request",
@@ -3938,7 +3919,7 @@
       },
       {
         "model_id": "p18b/transfer-archive-process/jq@v1",
-        "model_revision": "p18b/transfer-archive-process/jq@v1#blake3:8a0ce0c81772e86a5a959c1f5d1a8b6f4350e498c0b0b8ba009a961f1063dd16",
+        "model_revision": "p18b/transfer-archive-process/jq@v1#blake3:b33c5af74dc5d6d84871d59b070ea75f47c0fd5e32e71055dbae9b1957bf2d83",
         "entrypoint": ".github/workflows/fuzz.yml:run.3",
         "modality": "may",
         "operation": "filesystem.read",
@@ -3954,7 +3935,7 @@
       },
       {
         "model_id": "p18b/transfer-archive-process/jq@v1",
-        "model_revision": "p18b/transfer-archive-process/jq@v1#blake3:8a0ce0c81772e86a5a959c1f5d1a8b6f4350e498c0b0b8ba009a961f1063dd16",
+        "model_revision": "p18b/transfer-archive-process/jq@v1#blake3:b33c5af74dc5d6d84871d59b070ea75f47c0fd5e32e71055dbae9b1957bf2d83",
         "entrypoint": ".github/workflows/scripts/spam-detection/eval.sh",
         "modality": "may",
         "operation": "filesystem.read",
@@ -3979,7 +3960,7 @@
       },
       {
         "model_id": "p18b/transfer-archive-process/jq@v1",
-        "model_revision": "p18b/transfer-archive-process/jq@v1#blake3:8a0ce0c81772e86a5a959c1f5d1a8b6f4350e498c0b0b8ba009a961f1063dd16",
+        "model_revision": "p18b/transfer-archive-process/jq@v1#blake3:b33c5af74dc5d6d84871d59b070ea75f47c0fd5e32e71055dbae9b1957bf2d83",
         "entrypoint": ".github/workflows/scripts/spam-detection/eval.sh",
         "modality": "may",
         "operation": "filesystem.read",
@@ -4004,7 +3985,7 @@
       },
       {
         "model_id": "p18b/transfer-archive-process/readlink@v1",
-        "model_revision": "p18b/transfer-archive-process/readlink@v1#blake3:6eab4d3788201af0077ac6af3d8b0202793da0b1125bb4b1186df3160a582d67",
+        "model_revision": "p18b/transfer-archive-process/readlink@v1#blake3:e5c646718cdb5d299f8bce2838809d75c67cff07afe3a66be04757442d8ad19a",
         "entrypoint": "bin/wp",
         "modality": "may",
         "operation": "filesystem.metadata",
@@ -4017,7 +3998,7 @@
       },
       {
         "model_id": "p18b/transfer-archive-process/start-stop-daemon@v1",
-        "model_revision": "p18b/transfer-archive-process/start-stop-daemon@v1#blake3:e214486fca07b31c0f71333c3c3e99d78eb11c7a311c85a0a096455f79f92ade",
+        "model_revision": "p18b/transfer-archive-process/start-stop-daemon@v1#blake3:ab9ebb34abeccf690362a276a3363399e3a5fb9a1d5447c0d497b91a62d71a17",
         "entrypoint": "bundle/rmccue/requests/scripts/proxy/stop.sh",
         "modality": "may",
         "operation": "filesystem.read",
@@ -4030,7 +4011,7 @@
       },
       {
         "model_id": "p18b/package-build-vcs/npx@v1",
-        "model_revision": "p18b/package-build-vcs/npx@v1#blake3:ff3399cf743d313647e74d54706d6f57155f4768cc724405e832a2631b92214a",
+        "model_revision": "p18b/package-build-vcs/npx@v1#blake3:9972e77493bbb5748ce571857f04227441977266fcd02b81f8360942af4a26ac",
         "entrypoint": ".github/workflows/tests-installation-node.yml:run.3",
         "modality": "may",
         "operation": "filesystem.write",
@@ -4047,7 +4028,7 @@
       },
       {
         "model_id": "p18b/package-build-vcs/npx@v1",
-        "model_revision": "p18b/package-build-vcs/npx@v1#blake3:ff3399cf743d313647e74d54706d6f57155f4768cc724405e832a2631b92214a",
+        "model_revision": "p18b/package-build-vcs/npx@v1#blake3:9972e77493bbb5748ce571857f04227441977266fcd02b81f8360942af4a26ac",
         "entrypoint": ".github/workflows/tests-installation-node.yml:run.3",
         "modality": "may",
         "operation": "network.download",
@@ -4063,7 +4044,7 @@
       },
       {
         "model_id": "p18b/package-build-vcs/npx@v1",
-        "model_revision": "p18b/package-build-vcs/npx@v1#blake3:ff3399cf743d313647e74d54706d6f57155f4768cc724405e832a2631b92214a",
+        "model_revision": "p18b/package-build-vcs/npx@v1#blake3:9972e77493bbb5748ce571857f04227441977266fcd02b81f8360942af4a26ac",
         "entrypoint": ".github/workflows/tests-installation-node.yml:run.4",
         "modality": "may",
         "operation": "filesystem.write",
@@ -4081,7 +4062,7 @@
       },
       {
         "model_id": "p18b/package-build-vcs/npx@v1",
-        "model_revision": "p18b/package-build-vcs/npx@v1#blake3:ff3399cf743d313647e74d54706d6f57155f4768cc724405e832a2631b92214a",
+        "model_revision": "p18b/package-build-vcs/npx@v1#blake3:9972e77493bbb5748ce571857f04227441977266fcd02b81f8360942af4a26ac",
         "entrypoint": ".github/workflows/tests-installation-node.yml:run.4",
         "modality": "may",
         "operation": "network.download",
@@ -4098,7 +4079,7 @@
       },
       {
         "model_id": "p18b/package-build-vcs/npx@v1",
-        "model_revision": "p18b/package-build-vcs/npx@v1#blake3:ff3399cf743d313647e74d54706d6f57155f4768cc724405e832a2631b92214a",
+        "model_revision": "p18b/package-build-vcs/npx@v1#blake3:9972e77493bbb5748ce571857f04227441977266fcd02b81f8360942af4a26ac",
         "entrypoint": ".github/workflows/tests-xenial.yml:run.3",
         "modality": "may",
         "operation": "filesystem.write",
@@ -4115,7 +4096,7 @@
       },
       {
         "model_id": "p18b/package-build-vcs/npx@v1",
-        "model_revision": "p18b/package-build-vcs/npx@v1#blake3:ff3399cf743d313647e74d54706d6f57155f4768cc724405e832a2631b92214a",
+        "model_revision": "p18b/package-build-vcs/npx@v1#blake3:9972e77493bbb5748ce571857f04227441977266fcd02b81f8360942af4a26ac",
         "entrypoint": ".github/workflows/tests-xenial.yml:run.3",
         "modality": "may",
         "operation": "network.download",
@@ -4131,7 +4112,7 @@
       },
       {
         "model_id": "p18b/package-build-vcs/npx@v1",
-        "model_revision": "p18b/package-build-vcs/npx@v1#blake3:ff3399cf743d313647e74d54706d6f57155f4768cc724405e832a2631b92214a",
+        "model_revision": "p18b/package-build-vcs/npx@v1#blake3:9972e77493bbb5748ce571857f04227441977266fcd02b81f8360942af4a26ac",
         "entrypoint": ".github/workflows/tests-xenial.yml:run.4",
         "modality": "may",
         "operation": "filesystem.write",
@@ -4149,7 +4130,7 @@
       },
       {
         "model_id": "p18b/package-build-vcs/npx@v1",
-        "model_revision": "p18b/package-build-vcs/npx@v1#blake3:ff3399cf743d313647e74d54706d6f57155f4768cc724405e832a2631b92214a",
+        "model_revision": "p18b/package-build-vcs/npx@v1#blake3:9972e77493bbb5748ce571857f04227441977266fcd02b81f8360942af4a26ac",
         "entrypoint": ".github/workflows/tests-xenial.yml:run.4",
         "modality": "may",
         "operation": "network.download",
@@ -4166,7 +4147,7 @@
       },
       {
         "model_id": "p18b/package-build-vcs/npx@v1",
-        "model_revision": "p18b/package-build-vcs/npx@v1#blake3:ff3399cf743d313647e74d54706d6f57155f4768cc724405e832a2631b92214a",
+        "model_revision": "p18b/package-build-vcs/npx@v1#blake3:9972e77493bbb5748ce571857f04227441977266fcd02b81f8360942af4a26ac",
         "entrypoint": ".github/workflows/tests.yml:run.8",
         "modality": "may",
         "operation": "filesystem.write",
@@ -4183,7 +4164,7 @@
       },
       {
         "model_id": "p18b/package-build-vcs/npx@v1",
-        "model_revision": "p18b/package-build-vcs/npx@v1#blake3:ff3399cf743d313647e74d54706d6f57155f4768cc724405e832a2631b92214a",
+        "model_revision": "p18b/package-build-vcs/npx@v1#blake3:9972e77493bbb5748ce571857f04227441977266fcd02b81f8360942af4a26ac",
         "entrypoint": ".github/workflows/tests.yml:run.8",
         "modality": "may",
         "operation": "network.download",
@@ -4201,7 +4182,7 @@
     "boundary_changes": [
       {
         "model_id": "p18b/package-build-vcs/composer@v1",
-        "model_revision": "p18b/package-build-vcs/composer@v1#blake3:6709bf9cd0d675db8fa6aa18746a840f4ad8bbc5a39d633d4643fad9f6fa3e5f",
+        "model_revision": "p18b/package-build-vcs/composer@v1#blake3:9355a73456369eb4b51701ec113bd7e938d0e43ecfbde24158bf659239c22c4a",
         "detail": "unrecognized flags: --no-progress, --no-interaction; unrecognized operands: update",
         "entrypoint": "utils/auto-composer-update.sh",
         "reason": "unrecognized_arguments",
@@ -4209,7 +4190,7 @@
       },
       {
         "model_id": "p18b/package-build-vcs/composer@v1",
-        "model_revision": "p18b/package-build-vcs/composer@v1#blake3:6709bf9cd0d675db8fa6aa18746a840f4ad8bbc5a39d633d4643fad9f6fa3e5f",
+        "model_revision": "p18b/package-build-vcs/composer@v1#blake3:9355a73456369eb4b51701ec113bd7e938d0e43ecfbde24158bf659239c22c4a",
         "detail": "unrecognized operands: install",
         "entrypoint": "utils/auto-composer-update.sh",
         "reason": "unrecognized_arguments",
@@ -4217,7 +4198,7 @@
       },
       {
         "model_id": "p18b/transfer-archive-process/col@v1",
-        "model_revision": "p18b/transfer-archive-process/col@v1#blake3:1b6ac7f28514727126feab38b8d3d00f742e21c5b363c869896c825548943309",
+        "model_revision": "p18b/transfer-archive-process/col@v1#blake3:65aca35f74b608eb1ce5df6c85678207bf43c5f3301ee8c4dc647d83de54ee42",
         "detail": "recognized command form has no reviewed behavior",
         "entrypoint": "utils/auto-composer-update.sh",
         "reason": "unrecognized_arguments",
@@ -4225,7 +4206,7 @@
       },
       {
         "model_id": "p18b/transfer-archive-process/cygpath@v1",
-        "model_revision": "p18b/transfer-archive-process/cygpath@v1#blake3:d1603b201e408a6ef8c6bc2efe5443cd30ca3c60c377e86b1117d545f976b028",
+        "model_revision": "p18b/transfer-archive-process/cygpath@v1#blake3:58f15f41959c357c439ed21811c8987050affe3e589c207fd0d05adf059958b9",
         "detail": "recognized command form has no reviewed behavior",
         "entrypoint": "bin/wp",
         "reason": "unrecognized_arguments",
@@ -4233,7 +4214,7 @@
       },
       {
         "model_id": "p18b/transfer-archive-process/jq@v1",
-        "model_revision": "p18b/transfer-archive-process/jq@v1#blake3:8a0ce0c81772e86a5a959c1f5d1a8b6f4350e498c0b0b8ba009a961f1063dd16",
+        "model_revision": "p18b/transfer-archive-process/jq@v1#blake3:b33c5af74dc5d6d84871d59b070ea75f47c0fd5e32e71055dbae9b1957bf2d83",
         "detail": "recognized command form has no reviewed behavior",
         "entrypoint": ".github/workflows/nodejs-org.yml:run.3",
         "reason": "unrecognized_arguments",
@@ -4241,7 +4222,7 @@
       },
       {
         "model_id": "p18b/transfer-archive-process/jq@v1",
-        "model_revision": "p18b/transfer-archive-process/jq@v1#blake3:8a0ce0c81772e86a5a959c1f5d1a8b6f4350e498c0b0b8ba009a961f1063dd16",
+        "model_revision": "p18b/transfer-archive-process/jq@v1#blake3:b33c5af74dc5d6d84871d59b070ea75f47c0fd5e32e71055dbae9b1957bf2d83",
         "detail": "recognized command form has no reviewed behavior",
         "entrypoint": ".github/workflows/nvm-install-test.yml:run.1",
         "reason": "unrecognized_arguments",
@@ -4249,7 +4230,7 @@
       },
       {
         "model_id": "p18b/transfer-archive-process/jq@v1",
-        "model_revision": "p18b/transfer-archive-process/jq@v1#blake3:8a0ce0c81772e86a5a959c1f5d1a8b6f4350e498c0b0b8ba009a961f1063dd16",
+        "model_revision": "p18b/transfer-archive-process/jq@v1#blake3:b33c5af74dc5d6d84871d59b070ea75f47c0fd5e32e71055dbae9b1957bf2d83",
         "detail": "recognized command form has no reviewed behavior",
         "entrypoint": ".github/workflows/release-linux-standalone.yml:run.2",
         "reason": "unrecognized_arguments",
@@ -4257,7 +4238,7 @@
       },
       {
         "model_id": "p18b/transfer-archive-process/jq@v1",
-        "model_revision": "p18b/transfer-archive-process/jq@v1#blake3:8a0ce0c81772e86a5a959c1f5d1a8b6f4350e498c0b0b8ba009a961f1063dd16",
+        "model_revision": "p18b/transfer-archive-process/jq@v1#blake3:b33c5af74dc5d6d84871d59b070ea75f47c0fd5e32e71055dbae9b1957bf2d83",
         "detail": "recognized command form has no reviewed behavior",
         "entrypoint": ".github/workflows/scripts/bump-go.sh",
         "reason": "unrecognized_arguments",
@@ -4265,7 +4246,7 @@
       },
       {
         "model_id": "p18b/transfer-archive-process/jq@v1",
-        "model_revision": "p18b/transfer-archive-process/jq@v1#blake3:8a0ce0c81772e86a5a959c1f5d1a8b6f4350e498c0b0b8ba009a961f1063dd16",
+        "model_revision": "p18b/transfer-archive-process/jq@v1#blake3:b33c5af74dc5d6d84871d59b070ea75f47c0fd5e32e71055dbae9b1957bf2d83",
         "detail": "recognized command form has no reviewed behavior",
         "entrypoint": "script/nolint-insert",
         "reason": "unrecognized_arguments",
@@ -4273,7 +4254,7 @@
       },
       {
         "model_id": "p18b/transfer-archive-process/jq@v1",
-        "model_revision": "p18b/transfer-archive-process/jq@v1#blake3:8a0ce0c81772e86a5a959c1f5d1a8b6f4350e498c0b0b8ba009a961f1063dd16",
+        "model_revision": "p18b/transfer-archive-process/jq@v1#blake3:b33c5af74dc5d6d84871d59b070ea75f47c0fd5e32e71055dbae9b1957bf2d83",
         "detail": "unrecognized flags: --arg, --arg, --arg, --argjson, --arg",
         "entrypoint": ".github/workflows/scripts/spam-detection/eval.sh",
         "reason": "unrecognized_arguments",
@@ -4281,7 +4262,7 @@
       },
       {
         "model_id": "p18b/transfer-archive-process/jq@v1",
-        "model_revision": "p18b/transfer-archive-process/jq@v1#blake3:8a0ce0c81772e86a5a959c1f5d1a8b6f4350e498c0b0b8ba009a961f1063dd16",
+        "model_revision": "p18b/transfer-archive-process/jq@v1#blake3:b33c5af74dc5d6d84871d59b070ea75f47c0fd5e32e71055dbae9b1957bf2d83",
         "detail": "unrecognized flags: --arg, --arg, --argjson, --argjson, --arg",
         "entrypoint": ".github/workflows/dependabot-triage.lock.yml:run.45",
         "reason": "unrecognized_arguments",
@@ -4289,7 +4270,7 @@
       },
       {
         "model_id": "p18b/transfer-archive-process/jq@v1",
-        "model_revision": "p18b/transfer-archive-process/jq@v1#blake3:8a0ce0c81772e86a5a959c1f5d1a8b6f4350e498c0b0b8ba009a961f1063dd16",
+        "model_revision": "p18b/transfer-archive-process/jq@v1#blake3:b33c5af74dc5d6d84871d59b070ea75f47c0fd5e32e71055dbae9b1957bf2d83",
         "detail": "unrecognized flags: --arg, --arg, --argjson, --argjson, --arg",
         "entrypoint": ".github/workflows/issue-triage.lock.yml:run.43",
         "reason": "unrecognized_arguments",
@@ -4297,7 +4278,7 @@
       },
       {
         "model_id": "p18b/transfer-archive-process/jq@v1",
-        "model_revision": "p18b/transfer-archive-process/jq@v1#blake3:8a0ce0c81772e86a5a959c1f5d1a8b6f4350e498c0b0b8ba009a961f1063dd16",
+        "model_revision": "p18b/transfer-archive-process/jq@v1#blake3:b33c5af74dc5d6d84871d59b070ea75f47c0fd5e32e71055dbae9b1957bf2d83",
         "detail": "unrecognized flags: --arg, --argjson",
         "entrypoint": ".github/workflows/scripts/spam-detection/eval.sh",
         "reason": "unrecognized_arguments",
@@ -4305,7 +4286,7 @@
       },
       {
         "model_id": "p18b/transfer-archive-process/jq@v1",
-        "model_revision": "p18b/transfer-archive-process/jq@v1#blake3:8a0ce0c81772e86a5a959c1f5d1a8b6f4350e498c0b0b8ba009a961f1063dd16",
+        "model_revision": "p18b/transfer-archive-process/jq@v1#blake3:b33c5af74dc5d6d84871d59b070ea75f47c0fd5e32e71055dbae9b1957bf2d83",
         "detail": "unrecognized flags: --slurpfile, --slurpfile",
         "entrypoint": ".github/workflows/scripts/spam-detection/eval.sh",
         "reason": "unrecognized_arguments",
@@ -4313,7 +4294,7 @@
       },
       {
         "model_id": "p18b/transfer-archive-process/jq@v1",
-        "model_revision": "p18b/transfer-archive-process/jq@v1#blake3:8a0ce0c81772e86a5a959c1f5d1a8b6f4350e498c0b0b8ba009a961f1063dd16",
+        "model_revision": "p18b/transfer-archive-process/jq@v1#blake3:b33c5af74dc5d6d84871d59b070ea75f47c0fd5e32e71055dbae9b1957bf2d83",
         "detail": "unrecognized flags: -R",
         "entrypoint": ".github/workflows/nvm-install-test.yml:run.1",
         "reason": "unrecognized_arguments",
@@ -4321,7 +4302,7 @@
       },
       {
         "model_id": "p18b/transfer-archive-process/pmcycles@v1",
-        "model_revision": "p18b/transfer-archive-process/pmcycles@v1#blake3:20e52c11b2d03471ae09204eb61026933ef97592a50f0abebac9328c89aa0bf0",
+        "model_revision": "p18b/transfer-archive-process/pmcycles@v1#blake3:23850f8e7c6079bfd4337ba50a3b7040fbe5b1b49a0e4daec3c10230911bfcbc",
         "detail": "recognized command form has no reviewed behavior",
         "entrypoint": "nvm.sh",
         "reason": "unrecognized_arguments",
@@ -4329,7 +4310,7 @@
       },
       {
         "model_id": "p18b/transfer-archive-process/print@v1",
-        "model_revision": "p18b/transfer-archive-process/print@v1#blake3:9bab9c95a3e2c5b35170ecb33a79a2db68f5b9c2a8ab9e3949b0866e0840dc53",
+        "model_revision": "p18b/transfer-archive-process/print@v1#blake3:beee2c286da68a3ab41d96ef2ae6db61805013276de0c766bba7750ea2c5bb13",
         "detail": "recognized command form has no reviewed behavior",
         "entrypoint": "ci/test-complete",
         "reason": "unrecognized_arguments",
@@ -4337,7 +4318,7 @@
       },
       {
         "model_id": "p18b/transfer-archive-process/print@v1",
-        "model_revision": "p18b/transfer-archive-process/print@v1#blake3:9bab9c95a3e2c5b35170ecb33a79a2db68f5b9c2a8ab9e3949b0866e0840dc53",
+        "model_revision": "p18b/transfer-archive-process/print@v1#blake3:beee2c286da68a3ab41d96ef2ae6db61805013276de0c766bba7750ea2c5bb13",
         "detail": "unrecognized flags: -rlu2",
         "entrypoint": "ci/test-complete",
         "reason": "unrecognized_arguments",
@@ -4345,7 +4326,7 @@
       },
       {
         "model_id": "p18b/transfer-archive-process/print@v1",
-        "model_revision": "p18b/transfer-archive-process/print@v1#blake3:9bab9c95a3e2c5b35170ecb33a79a2db68f5b9c2a8ab9e3949b0866e0840dc53",
+        "model_revision": "p18b/transfer-archive-process/print@v1#blake3:beee2c286da68a3ab41d96ef2ae6db61805013276de0c766bba7750ea2c5bb13",
         "detail": "unrecognized flags: -ru2",
         "entrypoint": "ci/test-complete",
         "reason": "unrecognized_arguments",
@@ -4353,7 +4334,7 @@
       },
       {
         "model_id": "p18b/transfer-archive-process/ps@v1",
-        "model_revision": "p18b/transfer-archive-process/ps@v1#blake3:bc7ba9559fb059712abba6b355f86391ed982f6defb595e26fa9b72ee9b851b5",
+        "model_revision": "p18b/transfer-archive-process/ps@v1#blake3:394450e0b4cae71ae9b6718ce78348977823bf27584d1da60ec0cb78d24dac5c",
         "detail": "recognized command form has no reviewed behavior",
         "entrypoint": "package.json:scripts.test",
         "reason": "unrecognized_arguments",
@@ -4361,7 +4342,7 @@
       },
       {
         "model_id": "p18b/transfer-archive-process/ps@v1",
-        "model_revision": "p18b/transfer-archive-process/ps@v1#blake3:bc7ba9559fb059712abba6b355f86391ed982f6defb595e26fa9b72ee9b851b5",
+        "model_revision": "p18b/transfer-archive-process/ps@v1#blake3:394450e0b4cae71ae9b6718ce78348977823bf27584d1da60ec0cb78d24dac5c",
         "detail": "recognized command form has no reviewed behavior",
         "entrypoint": "package.json:scripts.test/fast",
         "reason": "unrecognized_arguments",
@@ -4369,7 +4350,7 @@
       },
       {
         "model_id": "p18b/transfer-archive-process/ps@v1",
-        "model_revision": "p18b/transfer-archive-process/ps@v1#blake3:bc7ba9559fb059712abba6b355f86391ed982f6defb595e26fa9b72ee9b851b5",
+        "model_revision": "p18b/transfer-archive-process/ps@v1#blake3:394450e0b4cae71ae9b6718ce78348977823bf27584d1da60ec0cb78d24dac5c",
         "detail": "recognized command form has no reviewed behavior",
         "entrypoint": "package.json:scripts.test/install_script",
         "reason": "unrecognized_arguments",
@@ -4377,7 +4358,7 @@
       },
       {
         "model_id": "p18b/transfer-archive-process/ps@v1",
-        "model_revision": "p18b/transfer-archive-process/ps@v1#blake3:bc7ba9559fb059712abba6b355f86391ed982f6defb595e26fa9b72ee9b851b5",
+        "model_revision": "p18b/transfer-archive-process/ps@v1#blake3:394450e0b4cae71ae9b6718ce78348977823bf27584d1da60ec0cb78d24dac5c",
         "detail": "recognized command form has no reviewed behavior",
         "entrypoint": "package.json:scripts.test/installation/iojs",
         "reason": "unrecognized_arguments",
@@ -4385,7 +4366,7 @@
       },
       {
         "model_id": "p18b/transfer-archive-process/ps@v1",
-        "model_revision": "p18b/transfer-archive-process/ps@v1#blake3:bc7ba9559fb059712abba6b355f86391ed982f6defb595e26fa9b72ee9b851b5",
+        "model_revision": "p18b/transfer-archive-process/ps@v1#blake3:394450e0b4cae71ae9b6718ce78348977823bf27584d1da60ec0cb78d24dac5c",
         "detail": "recognized command form has no reviewed behavior",
         "entrypoint": "package.json:scripts.test/installation/node",
         "reason": "unrecognized_arguments",
@@ -4393,7 +4374,7 @@
       },
       {
         "model_id": "p18b/transfer-archive-process/ps@v1",
-        "model_revision": "p18b/transfer-archive-process/ps@v1#blake3:bc7ba9559fb059712abba6b355f86391ed982f6defb595e26fa9b72ee9b851b5",
+        "model_revision": "p18b/transfer-archive-process/ps@v1#blake3:394450e0b4cae71ae9b6718ce78348977823bf27584d1da60ec0cb78d24dac5c",
         "detail": "recognized command form has no reviewed behavior",
         "entrypoint": "package.json:scripts.test/slow",
         "reason": "unrecognized_arguments",
@@ -4401,7 +4382,7 @@
       },
       {
         "model_id": "p18b/transfer-archive-process/ps@v1",
-        "model_revision": "p18b/transfer-archive-process/ps@v1#blake3:bc7ba9559fb059712abba6b355f86391ed982f6defb595e26fa9b72ee9b851b5",
+        "model_revision": "p18b/transfer-archive-process/ps@v1#blake3:394450e0b4cae71ae9b6718ce78348977823bf27584d1da60ec0cb78d24dac5c",
         "detail": "recognized command form has no reviewed behavior",
         "entrypoint": "package.json:scripts.test/sourcing",
         "reason": "unrecognized_arguments",
@@ -4409,7 +4390,7 @@
       },
       {
         "model_id": "p18b/transfer-archive-process/ps@v1",
-        "model_revision": "p18b/transfer-archive-process/ps@v1#blake3:bc7ba9559fb059712abba6b355f86391ed982f6defb595e26fa9b72ee9b851b5",
+        "model_revision": "p18b/transfer-archive-process/ps@v1#blake3:394450e0b4cae71ae9b6718ce78348977823bf27584d1da60ec0cb78d24dac5c",
         "detail": "unrecognized operands: ?",
         "entrypoint": "package.json:scripts.test",
         "reason": "unrecognized_arguments",
@@ -4417,7 +4398,7 @@
       },
       {
         "model_id": "p18b/transfer-archive-process/ps@v1",
-        "model_revision": "p18b/transfer-archive-process/ps@v1#blake3:bc7ba9559fb059712abba6b355f86391ed982f6defb595e26fa9b72ee9b851b5",
+        "model_revision": "p18b/transfer-archive-process/ps@v1#blake3:394450e0b4cae71ae9b6718ce78348977823bf27584d1da60ec0cb78d24dac5c",
         "detail": "unrecognized operands: ?",
         "entrypoint": "package.json:scripts.test/fast",
         "reason": "unrecognized_arguments",
@@ -4425,7 +4406,7 @@
       },
       {
         "model_id": "p18b/transfer-archive-process/ps@v1",
-        "model_revision": "p18b/transfer-archive-process/ps@v1#blake3:bc7ba9559fb059712abba6b355f86391ed982f6defb595e26fa9b72ee9b851b5",
+        "model_revision": "p18b/transfer-archive-process/ps@v1#blake3:394450e0b4cae71ae9b6718ce78348977823bf27584d1da60ec0cb78d24dac5c",
         "detail": "unrecognized operands: ?",
         "entrypoint": "package.json:scripts.test/install_script",
         "reason": "unrecognized_arguments",
@@ -4433,7 +4414,7 @@
       },
       {
         "model_id": "p18b/transfer-archive-process/ps@v1",
-        "model_revision": "p18b/transfer-archive-process/ps@v1#blake3:bc7ba9559fb059712abba6b355f86391ed982f6defb595e26fa9b72ee9b851b5",
+        "model_revision": "p18b/transfer-archive-process/ps@v1#blake3:394450e0b4cae71ae9b6718ce78348977823bf27584d1da60ec0cb78d24dac5c",
         "detail": "unrecognized operands: ?",
         "entrypoint": "package.json:scripts.test/installation/iojs",
         "reason": "unrecognized_arguments",
@@ -4441,7 +4422,7 @@
       },
       {
         "model_id": "p18b/transfer-archive-process/ps@v1",
-        "model_revision": "p18b/transfer-archive-process/ps@v1#blake3:bc7ba9559fb059712abba6b355f86391ed982f6defb595e26fa9b72ee9b851b5",
+        "model_revision": "p18b/transfer-archive-process/ps@v1#blake3:394450e0b4cae71ae9b6718ce78348977823bf27584d1da60ec0cb78d24dac5c",
         "detail": "unrecognized operands: ?",
         "entrypoint": "package.json:scripts.test/installation/node",
         "reason": "unrecognized_arguments",
@@ -4449,7 +4430,7 @@
       },
       {
         "model_id": "p18b/transfer-archive-process/ps@v1",
-        "model_revision": "p18b/transfer-archive-process/ps@v1#blake3:bc7ba9559fb059712abba6b355f86391ed982f6defb595e26fa9b72ee9b851b5",
+        "model_revision": "p18b/transfer-archive-process/ps@v1#blake3:394450e0b4cae71ae9b6718ce78348977823bf27584d1da60ec0cb78d24dac5c",
         "detail": "unrecognized operands: ?",
         "entrypoint": "package.json:scripts.test/slow",
         "reason": "unrecognized_arguments",
@@ -4457,7 +4438,7 @@
       },
       {
         "model_id": "p18b/transfer-archive-process/ps@v1",
-        "model_revision": "p18b/transfer-archive-process/ps@v1#blake3:bc7ba9559fb059712abba6b355f86391ed982f6defb595e26fa9b72ee9b851b5",
+        "model_revision": "p18b/transfer-archive-process/ps@v1#blake3:394450e0b4cae71ae9b6718ce78348977823bf27584d1da60ec0cb78d24dac5c",
         "detail": "unrecognized operands: ?",
         "entrypoint": "package.json:scripts.test/sourcing",
         "reason": "unrecognized_arguments",
@@ -4465,7 +4446,7 @@
       },
       {
         "model_id": "p18b/transfer-archive-process/ps@v1",
-        "model_revision": "p18b/transfer-archive-process/ps@v1#blake3:bc7ba9559fb059712abba6b355f86391ed982f6defb595e26fa9b72ee9b851b5",
+        "model_revision": "p18b/transfer-archive-process/ps@v1#blake3:394450e0b4cae71ae9b6718ce78348977823bf27584d1da60ec0cb78d24dac5c",
         "detail": "unrecognized operands: u",
         "entrypoint": "bundle/rmccue/requests/scripts/proxy/start.sh",
         "reason": "unrecognized_arguments",
@@ -4473,7 +4454,7 @@
       },
       {
         "model_id": "p18b/transfer-archive-process/psrinfo@v1",
-        "model_revision": "p18b/transfer-archive-process/psrinfo@v1#blake3:202599aa48079d17e0c9abd2c4ab02f37918b18e605407cca91126e9b73ddc35",
+        "model_revision": "p18b/transfer-archive-process/psrinfo@v1#blake3:9271b6b9d5c10bc5fefcfa95e646330c39bdc13d830fa48f752bc111a9f7bfdf",
         "detail": "recognized command form has no reviewed behavior",
         "entrypoint": "nvm.sh",
         "reason": "unrecognized_arguments",
@@ -4481,7 +4462,7 @@
       },
       {
         "model_id": "p18b/transfer-archive-process/start-stop-daemon@v1",
-        "model_revision": "p18b/transfer-archive-process/start-stop-daemon@v1#blake3:e214486fca07b31c0f71333c3c3e99d78eb11c7a311c85a0a096455f79f92ade",
+        "model_revision": "p18b/transfer-archive-process/start-stop-daemon@v1#blake3:ab9ebb34abeccf690362a276a3363399e3a5fb9a1d5447c0d497b91a62d71a17",
         "detail": "unrecognized flags: --background, --make-pidfile",
         "entrypoint": "bundle/rmccue/requests/scripts/proxy/start.sh",
         "reason": "unrecognized_arguments",
@@ -4489,7 +4470,7 @@
       },
       {
         "model_id": "p18b/transfer-archive-process/sw_vers@v1",
-        "model_revision": "p18b/transfer-archive-process/sw_vers@v1#blake3:c84d1d76ce46a06cf222f501310c2dccd396f6b47de5740f42a0322aabbf7ab5",
+        "model_revision": "p18b/transfer-archive-process/sw_vers@v1#blake3:3779eb9b136c1996d4f5dcf24052c0f5d275a4fed69d7356b94cf7e70a1ed6b0",
         "detail": "recognized command form has no reviewed behavior",
         "entrypoint": "nvm.sh",
         "reason": "unrecognized_arguments",
@@ -4497,7 +4478,7 @@
       },
       {
         "model_id": "p18b/transfer-archive-process/sw_vers@v1",
-        "model_revision": "p18b/transfer-archive-process/sw_vers@v1#blake3:c84d1d76ce46a06cf222f501310c2dccd396f6b47de5740f42a0322aabbf7ab5",
+        "model_revision": "p18b/transfer-archive-process/sw_vers@v1#blake3:3779eb9b136c1996d4f5dcf24052c0f5d275a4fed69d7356b94cf7e70a1ed6b0",
         "detail": "recognized command form has no reviewed behavior",
         "entrypoint": "script/pkgmacos",
         "reason": "unrecognized_arguments",
@@ -4505,7 +4486,7 @@
       },
       {
         "model_id": "p18b/transfer-archive-process/sysctl@v1",
-        "model_revision": "p18b/transfer-archive-process/sysctl@v1#blake3:bbc13ae7d809ef3a4564544e2dd69b1d70d8d29e602e7dbfe0ca43b76d0df2ad",
+        "model_revision": "p18b/transfer-archive-process/sysctl@v1#blake3:caf4d391a0873866a48e9150e3beacbf57f17bd58de9a8c79e6c4f6fe0d4b288",
         "detail": "recognized command form has no reviewed behavior",
         "entrypoint": "nvm.sh",
         "reason": "unrecognized_arguments",
@@ -4513,7 +4494,7 @@
       },
       {
         "model_id": "p18b/package-build-vcs/npx@v1",
-        "model_revision": "p18b/package-build-vcs/npx@v1#blake3:ff3399cf743d313647e74d54706d6f57155f4768cc724405e832a2631b92214a",
+        "model_revision": "p18b/package-build-vcs/npx@v1#blake3:9972e77493bbb5748ce571857f04227441977266fcd02b81f8360942af4a26ac",
         "detail": "unrecognized operands: urchin",
         "entrypoint": ".github/workflows/tests-installation-node.yml:run.3",
         "reason": "unrecognized_arguments",
@@ -4521,7 +4502,7 @@
       },
       {
         "model_id": "p18b/package-build-vcs/npx@v1",
-        "model_revision": "p18b/package-build-vcs/npx@v1#blake3:ff3399cf743d313647e74d54706d6f57155f4768cc724405e832a2631b92214a",
+        "model_revision": "p18b/package-build-vcs/npx@v1#blake3:9972e77493bbb5748ce571857f04227441977266fcd02b81f8360942af4a26ac",
         "detail": "unrecognized operands: urchin",
         "entrypoint": ".github/workflows/tests-installation-node.yml:run.4",
         "reason": "unrecognized_arguments",
@@ -4529,7 +4510,7 @@
       },
       {
         "model_id": "p18b/package-build-vcs/npx@v1",
-        "model_revision": "p18b/package-build-vcs/npx@v1#blake3:ff3399cf743d313647e74d54706d6f57155f4768cc724405e832a2631b92214a",
+        "model_revision": "p18b/package-build-vcs/npx@v1#blake3:9972e77493bbb5748ce571857f04227441977266fcd02b81f8360942af4a26ac",
         "detail": "unrecognized operands: urchin",
         "entrypoint": ".github/workflows/tests-xenial.yml:run.3",
         "reason": "unrecognized_arguments",
@@ -4537,7 +4518,7 @@
       },
       {
         "model_id": "p18b/package-build-vcs/npx@v1",
-        "model_revision": "p18b/package-build-vcs/npx@v1#blake3:ff3399cf743d313647e74d54706d6f57155f4768cc724405e832a2631b92214a",
+        "model_revision": "p18b/package-build-vcs/npx@v1#blake3:9972e77493bbb5748ce571857f04227441977266fcd02b81f8360942af4a26ac",
         "detail": "unrecognized operands: urchin",
         "entrypoint": ".github/workflows/tests-xenial.yml:run.4",
         "reason": "unrecognized_arguments",
@@ -4545,7 +4526,7 @@
       },
       {
         "model_id": "p18b/package-build-vcs/npx@v1",
-        "model_revision": "p18b/package-build-vcs/npx@v1#blake3:ff3399cf743d313647e74d54706d6f57155f4768cc724405e832a2631b92214a",
+        "model_revision": "p18b/package-build-vcs/npx@v1#blake3:9972e77493bbb5748ce571857f04227441977266fcd02b81f8360942af4a26ac",
         "detail": "unrecognized operands: urchin",
         "entrypoint": ".github/workflows/tests.yml:run.8",
         "reason": "unrecognized_arguments",
@@ -4553,7 +4534,7 @@
       },
       {
         "model_id": "p18b/package-build-vcs/npx@v1",
-        "model_revision": "p18b/package-build-vcs/npx@v1#blake3:ff3399cf743d313647e74d54706d6f57155f4768cc724405e832a2631b92214a",
+        "model_revision": "p18b/package-build-vcs/npx@v1#blake3:9972e77493bbb5748ce571857f04227441977266fcd02b81f8360942af4a26ac",
         "detail": null,
         "entrypoint": ".github/workflows/tests-installation-node.yml:run.3",
         "reason": "package_scripts",
@@ -4561,7 +4542,7 @@
       },
       {
         "model_id": "p18b/package-build-vcs/npx@v1",
-        "model_revision": "p18b/package-build-vcs/npx@v1#blake3:ff3399cf743d313647e74d54706d6f57155f4768cc724405e832a2631b92214a",
+        "model_revision": "p18b/package-build-vcs/npx@v1#blake3:9972e77493bbb5748ce571857f04227441977266fcd02b81f8360942af4a26ac",
         "detail": null,
         "entrypoint": ".github/workflows/tests-installation-node.yml:run.4",
         "reason": "package_scripts",
@@ -4569,7 +4550,7 @@
       },
       {
         "model_id": "p18b/package-build-vcs/npx@v1",
-        "model_revision": "p18b/package-build-vcs/npx@v1#blake3:ff3399cf743d313647e74d54706d6f57155f4768cc724405e832a2631b92214a",
+        "model_revision": "p18b/package-build-vcs/npx@v1#blake3:9972e77493bbb5748ce571857f04227441977266fcd02b81f8360942af4a26ac",
         "detail": null,
         "entrypoint": ".github/workflows/tests-xenial.yml:run.3",
         "reason": "package_scripts",
@@ -4577,7 +4558,7 @@
       },
       {
         "model_id": "p18b/package-build-vcs/npx@v1",
-        "model_revision": "p18b/package-build-vcs/npx@v1#blake3:ff3399cf743d313647e74d54706d6f57155f4768cc724405e832a2631b92214a",
+        "model_revision": "p18b/package-build-vcs/npx@v1#blake3:9972e77493bbb5748ce571857f04227441977266fcd02b81f8360942af4a26ac",
         "detail": null,
         "entrypoint": ".github/workflows/tests-xenial.yml:run.4",
         "reason": "package_scripts",
@@ -4585,7 +4566,7 @@
       },
       {
         "model_id": "p18b/package-build-vcs/npx@v1",
-        "model_revision": "p18b/package-build-vcs/npx@v1#blake3:ff3399cf743d313647e74d54706d6f57155f4768cc724405e832a2631b92214a",
+        "model_revision": "p18b/package-build-vcs/npx@v1#blake3:9972e77493bbb5748ce571857f04227441977266fcd02b81f8360942af4a26ac",
         "detail": null,
         "entrypoint": ".github/workflows/tests.yml:run.8",
         "reason": "package_scripts",
@@ -4603,10 +4584,9 @@
       }
     ],
     "unexercised_direct_revisions": [
-      "p18b/package-build-vcs/install@v1#blake3:9a01c3134553121f973e46cb5dd30a52ec53a4b88d9f32f9ff4d1cab0071e407",
-      "p18b/transfer-archive-process/gtar@v1#blake3:e2667aa391e5cc64f110908038c9ca3ddfb02919cefeb3a80a7b14839956503a"
+      "p18b/package-build-vcs/install@v1#blake3:6dad1d2863ae9115678b74f7134a5cfa56557aa27e4f090d7bf47f1b5908e244"
     ],
-    "attribution_result": "14 of 16 directly selected revisions activated; 4 emitted 6 unique attributed facts, and the repaired representative npx revision added 10 facts plus 10 explicit boundaries without changing the scored totals",
+    "attribution_result": "14 of 15 directly selected revisions activated; 4 emitted 6 unique attributed facts, and the repaired representative npx revision added 10 facts plus 10 explicit boundaries without changing the scored totals",
     "model_attributed_precision_preserved": true
   }
 }

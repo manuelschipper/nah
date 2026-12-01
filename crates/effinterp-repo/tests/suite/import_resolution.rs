@@ -213,7 +213,7 @@ fn unmodeled_effectful_stdlib_call_is_a_loud_boundary() {
 }
 
 /// Unmodeled effectful calls into modules the engine has models for
-/// (`shutil.chown`, `socket.create_connection`) must not be silent either: the
+/// (`shutil.chown`, `socket.create_server`) must not be silent either: the
 /// plan records an explicit `external_unmodeled` boundary, while modeled calls
 /// in the same file (`shutil.rmtree`, `urllib.request.urlopen`) stay quiet and
 /// contribute their effects.
@@ -226,7 +226,7 @@ fn unmodeled_methods_of_modeled_stdlib_modules_are_not_silent() {
             "app.py",
             "#!/usr/bin/env python\nimport shutil\nimport socket\nimport urllib.request\n\
              shutil.rmtree(\"/var/data\")\nshutil.chown(\"/var/data\", \"app\")\n\
-             socket.create_connection((\"db.internal\", 5432))\n\
+             socket.create_server((\"\", 5432))\n\
              urllib.request.urlopen(\"https://example.com\")\n",
         )],
     );
@@ -247,7 +247,7 @@ fn unmodeled_methods_of_modeled_stdlib_modules_are_not_silent() {
         report.effects
     );
     // The unmodeled effectful calls each surface as an explicit boundary.
-    for callee in ["shutil.chown", "socket.create_connection"] {
+    for callee in ["shutil.chown", "socket.create_server"] {
         assert!(
             report
                 .boundaries

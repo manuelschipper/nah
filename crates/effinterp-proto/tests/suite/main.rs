@@ -1,5 +1,9 @@
 //! Protocol integration tests, one module per contract area.
 
+// Clippy checks a `thread_local!` item against the crate's lint level, not
+// its module's, so this allows the one `satisfies` counts allocations in.
+#![allow(clippy::disallowed_macros)]
+
 mod analysis_v1;
 mod effect_query;
 mod protocol;

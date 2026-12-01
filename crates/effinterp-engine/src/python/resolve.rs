@@ -15,6 +15,17 @@ use crate::paths::resolve_fs_word;
 use crate::value::{parse_url_endpoint, unresolved_resource};
 use crate::word::Word;
 
+// A partial holds the selected function even when the source name is rebound.
+const CAPTURED_CALLEE: &str = "\0callee:";
+
+pub(super) fn captured_callee(name: &str, range: rustpython_parser::text_size::TextRange) -> Expr {
+    Expr::Name(ast::ExprName {
+        range,
+        id: ast::Identifier::new(format!("{CAPTURED_CALLEE}{name}")),
+        ctx: ast::ExprContext::Load,
+    })
+}
+
 /// Tracks which local names refer to which known modules / imported symbols.
 #[derive(Clone, Default)]
 pub(super) struct PythonImportNames {
@@ -74,6 +85,10 @@ impl PythonImportNames {
         self.local.remove(name);
     }
 
+    pub(super) fn unbound_builtin(&self, name: &str) -> bool {
+        !self.namespace_mutated && !self.shadowed.contains(name) && !self.names.contains_key(name)
+    }
+
     // Using a namespace as a value lets aliases, containers and callees mutate
     // bindings without a syntactically visible namespace assignment.
     pub(super) fn is_namespace_value(&self, expr: &Expr) -> bool {
@@ -101,7 +116,7 @@ impl PythonImportNames {
                 return true;
             }
         }
-        let Some(written) = super::callee_written(expr) else {
+        let Some(written) = super::ast_expressions::callee_written(expr) else {
             return false;
         };
         let canonical = self.resolve_import_written(&written).unwrap_or(written);
@@ -149,7 +164,7 @@ impl PythonImportNames {
                 Expr::Subscript(subscript) => pending.push(&subscript.value),
                 Expr::Call(call) => {
                     if matches!(
-                        super::callee_written(&call.func).as_deref(),
+                        super::ast_expressions::callee_written(&call.func).as_deref(),
                         Some("globals" | "locals" | "vars")
                     ) {
                         return true;
@@ -171,7 +186,9 @@ impl PythonImportNames {
         match expr {
             Expr::Name(n) => {
                 let id = n.id.as_str();
-                if self.local.contains(id) || self.shadowed.contains(id) {
+                if let Some(captured) = id.strip_prefix(CAPTURED_CALLEE) {
+                    Some(captured.into())
+                } else if self.local.contains(id) || self.shadowed.contains(id) {
                     None
                 } else if let Some(canon) = self.names.get(id) {
                     Some(canon.clone())
@@ -233,6 +250,17 @@ impl PythonImportNames {
             return None;
         }
         self.resolve_import_written(written)
+    }
+
+    /// Import path of a written name, including a module that also resolved to
+    /// local source. `resolve_written` withdraws that module so it cannot own a
+    /// stdlib effect; `import pytest as pt` still names `pytest.fixture`.
+    pub(super) fn canonical_import(&self, written: &str) -> Option<String> {
+        if self.namespace_mutated {
+            return None;
+        }
+        self.resolve_written(written)
+            .or_else(|| self.resolve_import_written(written))
     }
 
     /// Preserve repository-owned import identities without claiming stdlib ownership.
@@ -805,6 +833,15 @@ fn concatenated_part(
                 return None;
             }
             parts.push(ResourceExpr::Environment { name });
+        }
+        Expr::Call(call)
+            if imports.resolve_callee(&call.func).as_deref() == Some("os.path.expanduser")
+                && call.keywords.is_empty()
+                && matches!(call.args.as_slice(), [arg] if str_literal(arg).as_deref() == Some("~")) =>
+        {
+            parts.push(expanduser_resource(ResourceExpr::Literal {
+                value: "~".into(),
+            }));
         }
         Expr::Call(call)
             if matches!(

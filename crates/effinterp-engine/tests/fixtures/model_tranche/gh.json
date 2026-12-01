@@ -2577,26 +2577,34 @@
             }
           },
           "modality": "may"
-        }
-      ],
-      "required_boundaries": [
+        },
         {
           "query": {
             "schema_version": 2,
             "assertion": {
-              "boundary": {
-                "reason": "unrecognized_arguments",
-                "detail": {
-                  "equals": "Payload option semantics outside api are not modeled"
+              "effect": {
+                "selector": {
+                  "operation": {
+                    "exact": "filesystem.read"
+                  },
+                  "resource": {
+                    "rendered": {
+                      "projection": "resource",
+                      "text": {
+                        "equals": "/srv/secret"
+                      }
+                    }
+                  }
+                },
+                "closure": {
+                  "domain_full_or_boundary_free": {
+                    "domain": "filesystem"
+                  }
                 }
               }
             }
           },
-          "class": "unmodeled",
-          "domains": [
-            "filesystem",
-            "network"
-          ]
+          "modality": "may"
         }
       ],
       "coverage": {
@@ -2604,16 +2612,10 @@
           "level": "full"
         },
         "filesystem": {
-          "level": "partial",
-          "gaps": [
-            0
-          ]
+          "level": "full"
         },
         "network": {
-          "level": "partial",
-          "gaps": [
-            0
-          ]
+          "level": "full"
         },
         "process": {
           "level": "full"
@@ -2662,26 +2664,34 @@
             }
           },
           "modality": "may"
-        }
-      ],
-      "required_boundaries": [
+        },
         {
           "query": {
             "schema_version": 2,
             "assertion": {
-              "boundary": {
-                "reason": "unrecognized_arguments",
-                "detail": {
-                  "equals": "Secret payload file reads are not modeled"
+              "effect": {
+                "selector": {
+                  "operation": {
+                    "exact": "filesystem.read"
+                  },
+                  "resource": {
+                    "rendered": {
+                      "projection": "resource",
+                      "text": {
+                        "equals": "/srv/vars"
+                      }
+                    }
+                  }
+                },
+                "closure": {
+                  "domain_full_or_boundary_free": {
+                    "domain": "filesystem"
+                  }
                 }
               }
             }
           },
-          "class": "unmodeled",
-          "domains": [
-            "filesystem",
-            "network"
-          ]
+          "modality": "may"
         }
       ],
       "coverage": {
@@ -2689,16 +2699,10 @@
           "level": "full"
         },
         "filesystem": {
-          "level": "partial",
-          "gaps": [
-            0
-          ]
+          "level": "full"
         },
         "network": {
-          "level": "partial",
-          "gaps": [
-            0
-          ]
+          "level": "full"
         },
         "process": {
           "level": "full"
@@ -3322,6 +3326,25 @@
           "modality": "may"
         }
       ],
+      "required_boundaries": [
+        {
+          "query": {
+            "schema_version": 2,
+            "assertion": {
+              "boundary": {
+                "reason": "model_coverage",
+                "detail": {
+                  "equals": "gh --clobber: changes the request or selection"
+                }
+              }
+            }
+          },
+          "class": "unmodeled",
+          "domains": [
+            "network"
+          ]
+        }
+      ],
       "coverage": {
         "environment": {
           "level": "full"
@@ -3330,7 +3353,10 @@
           "level": "full"
         },
         "network": {
-          "level": "full"
+          "level": "partial",
+          "gaps": [
+            0
+          ]
         },
         "process": {
           "level": "full"
@@ -3511,6 +3537,25 @@
           "modality": "may"
         }
       ],
+      "required_boundaries": [
+        {
+          "query": {
+            "schema_version": 2,
+            "assertion": {
+              "boundary": {
+                "reason": "model_coverage",
+                "detail": {
+                  "equals": "gh --pattern: changes the request or selection"
+                }
+              }
+            }
+          },
+          "class": "unmodeled",
+          "domains": [
+            "network"
+          ]
+        }
+      ],
       "coverage": {
         "environment": {
           "level": "full"
@@ -3519,7 +3564,10 @@
           "level": "full"
         },
         "network": {
-          "level": "full"
+          "level": "partial",
+          "gaps": [
+            0
+          ]
         },
         "process": {
           "level": "full"
@@ -3742,7 +3790,7 @@
               "boundary": {
                 "reason": "unmodeled_dynamic",
                 "detail": {
-                  "equals": "API field input is symbolic or selects stdin"
+                  "equals": "gh api --field input is symbolic or selects stdin"
                 }
               }
             }
@@ -3819,6 +3867,42 @@
           "modality": "may"
         }
       ],
+      "required_boundaries": [
+        {
+          "query": {
+            "schema_version": 2,
+            "assertion": {
+              "boundary": {
+                "reason": "model_coverage",
+                "detail": {
+                  "equals": "gh --branch: changes the request or selection"
+                }
+              }
+            }
+          },
+          "class": "unmodeled",
+          "domains": [
+            "network"
+          ]
+        },
+        {
+          "query": {
+            "schema_version": 2,
+            "assertion": {
+              "boundary": {
+                "reason": "model_coverage",
+                "detail": {
+                  "equals": "gh --status: changes the request or selection"
+                }
+              }
+            }
+          },
+          "class": "unmodeled",
+          "domains": [
+            "network"
+          ]
+        }
+      ],
       "coverage": {
         "environment": {
           "level": "full"
@@ -3827,7 +3911,11 @@
           "level": "full"
         },
         "network": {
-          "level": "full"
+          "level": "partial",
+          "gaps": [
+            0,
+            1
+          ]
         },
         "process": {
           "level": "full"
@@ -3926,31 +4014,9 @@
             "schema_version": 2,
             "assertion": {
               "boundary": {
-                "reason": "unrecognized_arguments",
-                "detail": {
-                  "equals": "symbolic subcommand may select unmodeled behavior"
-                }
-              }
-            }
-          },
-          "class": "unresolved",
-          "domains": [
-            "credential",
-            "environment",
-            "filesystem",
-            "git",
-            "network",
-            "process"
-          ]
-        },
-        {
-          "query": {
-            "schema_version": 2,
-            "assertion": {
-              "boundary": {
                 "reason": "unmodeled_subcommand",
                 "detail": {
-                  "equals": "extension execution is dynamically selected"
+                  "equals": "gh pr has no request model"
                 }
               }
             }
@@ -3963,42 +4029,19 @@
         }
       ],
       "coverage": {
-        "credential": {
-          "level": "partial",
-          "gaps": [
-            0
-          ]
-        },
         "environment": {
-          "level": "partial",
-          "gaps": [
-            0
-          ]
-        },
-        "filesystem": {
-          "level": "partial",
-          "gaps": [
-            0
-          ]
-        },
-        "git": {
-          "level": "partial",
-          "gaps": [
-            0
-          ]
+          "level": "full"
         },
         "network": {
           "level": "partial",
           "gaps": [
-            0,
-            1
+            0
           ]
         },
         "process": {
           "level": "partial",
           "gaps": [
-            0,
-            1
+            0
           ]
         }
       }
@@ -4083,7 +4126,7 @@
               "boundary": {
                 "reason": "unmodeled_dynamic",
                 "detail": {
-                  "equals": "API field input is symbolic or selects stdin"
+                  "equals": "gh api --field input is symbolic or selects stdin"
                 }
               }
             }
@@ -4193,7 +4236,7 @@
               "boundary": {
                 "reason": "unmodeled_dynamic",
                 "detail": {
-                  "equals": "API field input is symbolic or selects stdin"
+                  "equals": "gh api --field input is symbolic or selects stdin"
                 }
               }
             }
@@ -7008,6 +7051,25 @@
           "modality": "must-on-success"
         }
       ],
+      "required_boundaries": [
+        {
+          "query": {
+            "schema_version": 2,
+            "assertion": {
+              "boundary": {
+                "reason": "model_coverage",
+                "detail": {
+                  "equals": "gh --preview: changes the request or selection"
+                }
+              }
+            }
+          },
+          "class": "unmodeled",
+          "domains": [
+            "network"
+          ]
+        }
+      ],
       "coverage": {
         "environment": {
           "level": "full"
@@ -7016,7 +7078,10 @@
           "level": "full"
         },
         "network": {
-          "level": "full"
+          "level": "partial",
+          "gaps": [
+            0
+          ]
         },
         "process": {
           "level": "full"
@@ -7319,6 +7384,197 @@
           "level": "full"
         }
       }
+    },
+    {
+      "subject": {
+        "kind": "exec",
+        "argv": [
+          "gh",
+          "api",
+          "--method",
+          "HEAD",
+          "endpoint"
+        ],
+        "cwd": "/work"
+      },
+      "required_effects": [
+        {
+          "query": {
+            "schema_version": 2,
+            "assertion": {
+              "effect": {
+                "selector": {
+                  "operation": {
+                    "exact": "network.request"
+                  },
+                  "resource": {
+                    "rendered": {
+                      "projection": "resource",
+                      "text": {
+                        "equals": "<network:?>"
+                      }
+                    }
+                  }
+                },
+                "closure": {
+                  "domain_full_or_boundary_free": {
+                    "domain": "network"
+                  }
+                }
+              }
+            }
+          },
+          "modality": "may"
+        },
+        {
+          "query": {
+            "schema_version": 2,
+            "assertion": {
+              "effect": {
+                "selector": {
+                  "operation": {
+                    "exact": "environment.read"
+                  },
+                  "resource": {
+                    "rendered": {
+                      "projection": "resource",
+                      "text": {
+                        "equals": "env:GH_TOKEN"
+                      }
+                    }
+                  }
+                },
+                "closure": {
+                  "domain_full_or_boundary_free": {
+                    "domain": "environment"
+                  }
+                }
+              }
+            }
+          },
+          "modality": "may"
+        }
+      ],
+      "coverage": {
+        "environment": {
+          "level": "full"
+        },
+        "filesystem": {
+          "level": "full"
+        },
+        "network": {
+          "level": "full"
+        },
+        "process": {
+          "level": "full"
+        }
+      }
+    },
+    {
+      "subject": {
+        "kind": "exec",
+        "argv": [
+          "gh",
+          "release",
+          "download",
+          "v1",
+          "-pguide.txt",
+          "-O-"
+        ],
+        "cwd": "/work"
+      },
+      "required_effects": [
+        {
+          "query": {
+            "schema_version": 2,
+            "assertion": {
+              "effect": {
+                "selector": {
+                  "operation": {
+                    "exact": "network.download"
+                  },
+                  "resource": {
+                    "rendered": {
+                      "projection": "resource",
+                      "text": {
+                        "equals": "<network:?>"
+                      }
+                    }
+                  }
+                },
+                "closure": {
+                  "domain_full_or_boundary_free": {
+                    "domain": "network"
+                  }
+                }
+              }
+            }
+          },
+          "modality": "may"
+        },
+        {
+          "query": {
+            "schema_version": 2,
+            "assertion": {
+              "effect": {
+                "selector": {
+                  "operation": {
+                    "exact": "environment.read"
+                  },
+                  "resource": {
+                    "rendered": {
+                      "projection": "resource",
+                      "text": {
+                        "equals": "env:GH_TOKEN"
+                      }
+                    }
+                  }
+                },
+                "closure": {
+                  "domain_full_or_boundary_free": {
+                    "domain": "environment"
+                  }
+                }
+              }
+            }
+          },
+          "modality": "may"
+        }
+      ],
+      "coverage": {
+        "environment": {
+          "level": "full"
+        },
+        "filesystem": {
+          "level": "full"
+        },
+        "network": {
+          "level": "full"
+        },
+        "process": {
+          "level": "full"
+        }
+      },
+      "forbidden_effects": [
+        {
+          "schema_version": 2,
+          "assertion": {
+            "effect": {
+              "selector": {
+                "operation": {
+                  "exact": "filesystem.write"
+                },
+                "resource": "any"
+              },
+              "closure": {
+                "domain_full_or_boundary_free": {
+                  "domain": "filesystem"
+                }
+              }
+            }
+          }
+        }
+      ]
     }
   ]
 }

@@ -5,7 +5,7 @@ use effinterp_proto::{
     Boundary, BoundaryClass, BoundaryReason, CoverageLevel, Domain, ResourceExpr, ResourceIdentity,
 };
 
-use crate::builder::PlanBuilder;
+use crate::builder::{PlanBuilder, ScriptInterpreter};
 use crate::shell::lex::{Seg, WordTok};
 use crate::shell::shell_env::ShellEnv;
 use crate::shell::{Converted, Shell, parse};
@@ -22,30 +22,28 @@ impl Shell<'_> {
     /// may reach, and a boundary says why. `None` when the host shows every
     /// candidate is not a directory: the change fails and the cwd stays. That
     /// trusts the host's answer as the filesystem models do for an operand it
-    /// shows missing.
+    /// shows missing. `searches` is false for `cd -`, which enters `$OLDPWD`
+    /// without the search.
     pub(super) fn directory_destination(
         &self,
         builder: &mut PlanBuilder,
         env: &mut ShellEnv,
-        assignments: &[parse::Assign],
+        assignments: &[parse::ShellAssignment],
         target: &Converted,
         lexical: ResourceExpr,
-    ) -> Option<ResourceExpr> {
+        searches: bool,
+    ) -> Option<(ResourceExpr, bool)> {
         let text = target.word.as_literal().unwrap();
         let node = self.span_node(builder, target.span);
         let mut candidates = Vec::new();
         let mut search_unknown = false;
-        let searches_cdpath = !text.starts_with('/')
-            && !matches!(text, "." | "..")
-            && !text.starts_with("./")
-            && !text.starts_with("../");
-        if searches_cdpath {
+        if searches && searches_cdpath(text) {
             // A prefix assignment (`CDPATH=/srv cd x`) is in effect while cd runs.
             let mut scoped;
             let lookup = if assignments.iter().any(|assign| assign.name == "CDPATH") {
                 scoped = env.clone();
                 for assign in assignments {
-                    self.assign(builder, &mut scoped, assign, false, false);
+                    self.bind_shell_assignment(builder, &mut scoped, assign, false, false, false);
                 }
                 &mut scoped
             } else {
@@ -61,7 +59,7 @@ impl Shell<'_> {
                     Some(String::new())
                 }
                 _ => self
-                    .convert(
+                    .convert_word(
                         builder,
                         lookup,
                         &WordTok {
@@ -105,19 +103,32 @@ impl Shell<'_> {
         let last = candidates.len() - 1;
         let mut possible = Vec::new();
         let mut entered = false;
+        let mut observed_directory = false;
         for (index, candidate) in candidates.into_iter().enumerate() {
-            match crate::models::common::directory_entry(builder, &candidate, &[node]) {
-                crate::models::common::DirectoryEntry::Directory => {
-                    possible.push(candidate);
-                    entered = true;
-                    break;
+            use crate::models::common::{DirectoryEntry, directory_entry};
+            let alternatives = match candidate {
+                ResourceExpr::Union { alternatives }
+                    if crate::paths::directory_alternatives(&alternatives) =>
+                {
+                    alternatives
                 }
-                crate::models::common::DirectoryEntry::NotDirectory => {}
-                crate::models::common::DirectoryEntry::Unknown => {
-                    possible.push(candidate);
-                    entered = index == last;
+                candidate => vec![candidate],
+            };
+            let start = possible.len();
+            let mut all_directories = true;
+            for alternative in alternatives {
+                let entry = directory_entry(builder, &alternative, &[node]);
+                all_directories &= entry == DirectoryEntry::Directory;
+                if entry != DirectoryEntry::NotDirectory {
+                    possible.push(alternative);
                 }
             }
+            if all_directories {
+                entered = true;
+                observed_directory = true;
+                break;
+            }
+            entered = index == last && possible.len() > start;
         }
         if possible.is_empty() && !search_unknown {
             return None;
@@ -134,7 +145,17 @@ impl Shell<'_> {
         }
         possible.dedup();
         if let [destination] = possible.as_slice() {
-            return Some(destination.clone());
+            return Some((destination.clone(), observed_directory));
+        }
+        // A joined cwd alone can leave several exact destinations. The
+        // boundary is for a search with unobserved CDPATH candidates.
+        if last == 0 && !search_unknown {
+            return Some((
+                ResourceExpr::Union {
+                    alternatives: possible,
+                },
+                false,
+            ));
         }
         let (affected, detail, domain) = if search_unknown {
             // Naming the variable lets the host observe it on the next round.
@@ -168,13 +189,14 @@ impl Shell<'_> {
             },
             CoverageLevel::Partial,
         );
-        Some(
+        Some((
             crate::value::SemanticValue::from(ResourceExpr::Union {
                 alternatives: possible,
             })
             .canonicalize(self.nest.limits.value_limits())
             .lower_resource(),
-        )
+            observed_directory,
+        ))
     }
 }
 
@@ -185,6 +207,11 @@ pub(super) enum DirectoryChange<'a> {
     Captured(&'a Converted),
     /// `cd` with no operand, which changes to `$HOME`; `true` under `-P`.
     Home(bool),
+    /// `cd -`, which changes to `$OLDPWD`; `true` under `-P`.
+    Previous(bool),
+    /// `popd` with no operand, which removes the top of the directory stack
+    /// and changes to the entry below it; `true` under `set -P`.
+    Pop(bool),
     Unknown,
 }
 
@@ -230,7 +257,11 @@ pub(super) fn directory_change<'a>(
         return DirectoryChange::Keep;
     }
     if command == "popd" {
-        return DirectoryChange::Unknown;
+        return if arguments.len() == index {
+            DirectoryChange::Pop(physical)
+        } else {
+            DirectoryChange::Unknown
+        };
     }
     let Some(target) = arguments.get(index) else {
         // A bare `pushd` swaps the top two stack entries.
@@ -241,6 +272,7 @@ pub(super) fn directory_change<'a>(
         };
     };
     match target.word.as_literal() {
+        Some("-") if command == "cd" => DirectoryChange::Previous(physical),
         Some("-") => DirectoryChange::Unknown,
         Some(text) if command == "pushd" && is_directory_stack_index(text) => {
             DirectoryChange::Unknown
@@ -304,6 +336,15 @@ pub(super) fn host_runtime_cwd(
         .map(str::to_string)
 }
 
+/// Whether bash searches `CDPATH` for a `cd` to `target`: a target that is
+/// not `.` or `..` and does not start with `/`, `./` or `../`.
+pub(super) fn searches_cdpath(target: &str) -> bool {
+    !target.starts_with('/')
+        && !matches!(target, "." | "..")
+        && !target.starts_with("./")
+        && !target.starts_with("../")
+}
+
 fn climbs(path: &str) -> bool {
     path.split(['/', '\\']).any(|part| part == "..")
 }
@@ -320,6 +361,40 @@ pub(super) fn physical_depth_after(depth: usize, target: &str) -> Option<usize> 
             ".." => depth.checked_sub(1),
             _ => Some(depth + 1),
         })
+}
+
+/// Whether the walk's shell may be zsh, whose options change its directory
+/// stack in ways bash's never does: `AUTO_PUSHD` makes every `cd` push, and
+/// `PUSHD_MINUS` swaps what `~+N` and `~-N` count from. A shell Nah cannot
+/// name may be zsh.
+pub(super) fn may_be_zsh(builder: &PlanBuilder) -> bool {
+    matches!(
+        builder.script_interpreter(),
+        ScriptInterpreter::Program("zsh") | ScriptInterpreter::Unresolved
+    )
+}
+
+/// Whether the walk's shell reads a tilde prefix such as `~+`, `~-` or `~1`
+/// from the directory stack.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum DirectoryStackTildes {
+    /// Bash and zsh do.
+    Yes,
+    /// Dash and ash read it as a user name.
+    No,
+    /// A shell that may be either: `sh`, which is dash on many Linux hosts
+    /// and bash on macOS unless reconfigured, or one Nah cannot name.
+    Maybe,
+}
+
+pub(super) fn directory_stack_tildes(builder: &PlanBuilder) -> DirectoryStackTildes {
+    match builder.script_interpreter() {
+        ScriptInterpreter::Root | ScriptInterpreter::Program("bash" | "zsh") => {
+            DirectoryStackTildes::Yes
+        }
+        ScriptInterpreter::Program("dash" | "ash") => DirectoryStackTildes::No,
+        _ => DirectoryStackTildes::Maybe,
+    }
 }
 
 fn is_directory_stack_index(argument: &str) -> bool {

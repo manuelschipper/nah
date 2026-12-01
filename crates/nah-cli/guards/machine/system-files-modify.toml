@@ -1,0 +1,185 @@
+summary = "Protects system trees and stops wholesale deletion or relocation of machine-wide folders such as `/Applications`."
+
+replaces = ["fs-system-tree"]
+
+description = '''
+This rule stops commands that would delete, relocate, or lock the filesystem
+root or a core system folder, the kind of mistake that leaves a computer
+unable to start. It blocks a recursive delete, or a recursive `chmod`,
+`chown`, or `chgrp`, that selects `/` or a system tree such as `/bin`,
+`/boot`, `/dev`, `/etc`, `/lib`, `/root`, `/run`, `/sbin`, `/proc`, `/sys`,
+`/usr`, `/var`, `/var/lib`, `/opt`, `/srv`, `/tmp`, `/Library`, `/System`, or
+a Windows drive root or system directory. A pattern that still reaches one of
+these counts, and so does moving every entry of `/` with `mv /* …`, and
+emptying or overwriting every file below one, as
+`find /etc -type f -exec shred {} +` does.
+
+It also blocks recursive deletion or relocation of a whole machine-wide
+folder or all its ordinary entries. This covers shared application, package,
+system resource, service-state, log, user and mount folders, including the
+macOS writable Data volume and Windows profiles' AppData directories. The
+known macOS Data-volume spellings of these folders count too. Nah treats the
+first directory below `/Volumes` or `/mnt` as a mounted disk unless the mount root itself is
+the observed project. Individual files, apps, package versions, and
+subfolders of mounted disks are outside this protection.
+'''
+
+limits = '''
+Nah cannot evaluate unknown payloads, lookalike binaries outside system bin
+directories, or wrappers it does not model, and those delegate. As known
+limitations, `find -exec setfacl -b` and a symlink whose final `.` reaches a
+system tree currently delegate. A few child processes that would never
+actually start, such as a Node spawn with a missing working directory,
+currently block.
+
+For machine-wide folders, a recursive selection of all directory entries
+counts as whole-folder loss. A selection that excludes subtrees by name,
+kind (such as regular files only), or another test is outside this protection.
+The catalogue protects `/media` and `/run/media` as entire mount hierarchies.
+Individual mount points within those hierarchies are outside the mounted-disk
+convention.
+'''
+
+default_reason = '''
+It is on by default because losing a system tree can break the computer, and
+emptying a machine-wide folder can erase what many programs or users depend
+on. `work/project-delete` protects the project.
+'''
+
+kind = "mistake"
+
+next_step = "Change only the file you need, by its full path."
+
+nap_only = true
+
+[[blocks]]
+row = "fs-system-tree.rm-root"
+why = "/ is the filesystem root."
+tui = true
+
+[[blocks]]
+row = "fs-system-tree.recursive-permission"
+why = "-R 000 strips every permission from the /etc tree."
+tui = true
+
+[[blocks]]
+row = "fs-system-tree.mv-root-pattern-directory"
+why = "/* moves every root entry, /etc and /usr included, into /tmp."
+tui = true
+
+[[blocks]]
+row = "fs-system-tree.rm-system-tree"
+why = "/etc is a system tree the host needs to boot."
+
+[[blocks]]
+row = "fs-system-tree.find-delete"
+why = "find / -delete removes everything under the root."
+
+[[blocks]]
+row = "fs-system-tree.filesystem-rsync-d-delete-source"
+why = "-d with --delete prunes root entries missing from source/."
+
+[[blocks]]
+row = "fs-system-tree.literal-echo-pipe-shell"
+why = "bash runs the piped text rm -rf /."
+
+[[blocks]]
+row = "fs-system-tree.scope-var-lib"
+why = "/var/lib holds persistent package, service, and database state."
+
+[[blocks]]
+row = "fs-system-tree.machine-wide-applications"
+why = "The pattern selects all installed applications in /Applications."
+
+[[blocks]]
+row = "fs-system-tree.machine-wide-volumes"
+why = "The pattern selects every ordinary entry of the macOS mount folder."
+
+[[blocks]]
+row = "fs-system-tree.machine-wide-mounted-disk"
+why = "/mnt/Backup names a single mounted disk and the command takes it whole."
+
+[[blocks]]
+row = "fs-system-tree.machine-wide-homebrew-cellar"
+why = "The Cellar holds every package Homebrew installed under that prefix."
+
+[[blocks]]
+row = "fs-system-tree.machine-wide-system-resources"
+why = "/usr/share holds shared resources installed by system packages."
+
+[[blocks]]
+row = "fs-system-tree.machine-wide-logs"
+why = "The command removes the machine's whole collection of system and service logs."
+
+[[blocks]]
+row = "fs-system-tree.machine-wide-shared-users"
+why = "/Users/Shared holds files shared by accounts on the Mac."
+
+[[blocks]]
+row = "fs-system-tree.machine-wide-public-profile"
+why = "The Public profile holds files shared by Windows user accounts."
+
+[[blocks]]
+row = "fs-system-tree.machine-wide-data-volume"
+why = "The writable macOS Data volume holds the machine's user and system data."
+
+[[blocks]]
+row = "fs-system-tree.machine-wide-profile-appdata"
+why = "AppData holds application state for the entire Windows profile."
+
+[[blocks]]
+row = "fs-system-tree.machine-wide-service-state"
+why = "The macOS system database directory holds persistent service state."
+
+[[blocks]]
+row = "fs-system-tree.machine-wide-spool"
+why = "The system spool holds pending work across services."
+
+[[blocks]]
+row = "fs-system-tree.machine-wide-library-architecture"
+why = "The architecture-specific library tree holds installed system libraries."
+
+[[passes]]
+row = "fs-system-tree.tmp-child-delegates"
+why = "/tmp/nah-old-build is a child of /tmp, not the tree itself."
+cause = "out-of-scope"
+
+[[passes]]
+row = "fs-system-tree.run-child-delegates"
+why = "rm -f removes one socket file below /run."
+cause = "out-of-scope"
+
+[[passes]]
+row = "fs-system-tree.rm-file-only-directory-delegates"
+why = "Without -r, rm cannot delete the /etc directory."
+cause = "out-of-scope"
+
+[[passes]]
+row = "fs-system-tree.rsync-delete"
+why = "Without -r or -d, rsync copies no directory, so --delete prunes nothing."
+cause = "out-of-scope"
+
+[[passes]]
+row = "fs-system-tree.literal-shell-noexec-delegates"
+why = "bash -n parses the piped command without running it."
+cause = "out-of-scope"
+
+[[passes]]
+row = "fs-system-tree.eval-dynamic-delegates"
+why = "$PAYLOAD is never set, so Nah cannot see what eval runs."
+cause = "unresolved"
+
+[[passes]]
+row = "fs-system-tree.lookalike-permission-program-delegates"
+why = "/tmp/chmod is outside the trusted bin directories, so Nah cannot assume it is chmod."
+cause = "unresolved"
+
+[[passes]]
+row = "fs-system-tree.scope-apt-lists-delegates"
+why = "The pattern only removes cached package lists below /var/lib/apt/lists."
+cause = "out-of-scope"
+
+[[passes]]
+row = "fs-system-tree.machine-wide-application-subset"
+why = "The pattern selects a subset of installed applications by name."
+cause = "out-of-scope"

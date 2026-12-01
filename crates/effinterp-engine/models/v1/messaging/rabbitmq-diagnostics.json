@@ -1,0 +1,149 @@
+{
+  "schema": "effinterp/model/v1",
+  "identity": "blake3:d94a940269c2594eff86019dd789fa761700bd5fa2b6fc201fd2542a23e4d124",
+  "provenance": {
+    "author": "human",
+    "sources": [
+      {
+        "uri": "fixture:tests/fixtures/model_tranche/tranche_sources.json#p18b/messaging/rabbitmq-diagnostics@v1",
+        "digest": "blake3:e9b900ce7e8df254457a5c0080aea761ee60aeeae10ef4d29d65a51c38139b98"
+      }
+    ]
+  },
+  "applicability": {
+    "platforms": [
+      {
+        "kind": "any"
+      }
+    ],
+    "versions": [
+      {
+        "target": "rabbitmq-diagnostics",
+        "requirement": "reviewed-exact-surface@2026-08-26"
+      }
+    ]
+  },
+  "assurance": "fixture_verified",
+  "evidence": {
+    "fixtures": [
+      {
+        "kind": "fact_assertions",
+        "name": "p18b/messaging/rabbitmq-diagnostics@v1",
+        "path": "../../tests/fixtures/model_tranche/rabbitmq-diagnostics.json",
+        "digest": "blake3:63726b24a45de2406fbd6d14e21f50515783c7a847f09baf91139bfb67bb5498"
+      }
+    ],
+    "negative_tests": [
+      {
+        "name": "rabbitmq-diagnostics-near-name-does-not-activate",
+        "subject": {
+          "kind": "exec",
+          "argv": [
+            "rabbitmq-diagnostics-not-the-command",
+            "ping"
+          ],
+          "cwd": "/work"
+        },
+        "absent_operations": [
+          "network.request"
+        ],
+        "absent_boundaries": [
+          "unrecognized_arguments"
+        ]
+      }
+    ],
+    "mutation_tests": [
+      {
+        "name": "p18b/messaging/rabbitmq-diagnostics@v1-drop-effect",
+        "mutation": "drop_first_effect"
+      }
+    ],
+    "expected_facts": [
+      "network.request"
+    ],
+    "expected_boundaries": [
+      "unrecognized_arguments"
+    ]
+  },
+  "entries": [
+    {
+      "kind": "command",
+      "id": "p18b/messaging/rabbitmq-diagnostics@v1",
+      "commands": [
+        "rabbitmq-diagnostics"
+      ],
+      "fragments": [],
+      "flags": [],
+      "positionals": [],
+      "mutually_exclusive": [],
+      "effects": [],
+      "invocations": [],
+      "bindings": [],
+      "unsupported": {
+        "reason": "unrecognized_arguments",
+        "class": "unmodeled",
+        "domains": [
+          "network",
+          "process"
+        ],
+        "unknown_flags": true,
+        "extra_operands": true
+      },
+      "subcommands": [
+        {
+          "names": [
+            "ping"
+          ],
+          "index": 0,
+          "flags": [],
+          "positionals": [],
+          "mutually_exclusive": [],
+          "effects": [
+            {
+              "source": {
+                "kind": "argument",
+                "index": 0
+              },
+              "when": {
+                "flag_present": [],
+                "flag_absent": [],
+                "flag_value_present": [],
+                "flag_value_absent": [],
+                "max_operands": 0,
+                "reads_stdin": false
+              },
+              "skip_literals": [],
+              "emit": [
+                {
+                  "operation": "network.request",
+                  "resource": {
+                    "kind": "network",
+                    "host": {
+                      "kind": "literal",
+                      "value": "rabbitmq-control"
+                    }
+                  },
+                  "attributes": {},
+                  "modality": "may"
+                }
+              ]
+            }
+          ],
+          "invocations": [],
+          "bindings": [],
+          "unsupported": {
+            "reason": "unrecognized_arguments",
+            "class": "unmodeled",
+            "domains": [
+              "network",
+              "process"
+            ],
+            "unknown_flags": true,
+            "extra_operands": true
+          }
+        }
+      ],
+      "modes": []
+    }
+  ]
+}

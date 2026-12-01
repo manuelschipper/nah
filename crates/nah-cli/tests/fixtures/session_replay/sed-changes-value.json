@@ -1,0 +1,35 @@
+{
+  "schema": "nah/session/v2",
+  "runtime": "claude",
+  "session_id": "stand-in",
+  "from_start": true,
+  "context": {
+    "platform": "linux",
+    "home": "/stand-in/home",
+    "guard_settings": "factory-defaults"
+  },
+  "events": [
+    {
+      "type": "tool_call",
+      "id": "edit",
+      "tool": "Bash",
+      "input": {"command": "sed -i '2s/old/new/' settings.txt"},
+      "state": {
+        "platform": "linux",
+        "cwd": "/stand-in/work",
+        "env": {"HOME": "/stand-in/home", "PATH": null},
+        "roots": [{"kind": "project", "path": "/stand-in/work"}],
+        "paths": [
+          {
+            "requested": "/stand-in/work/settings.txt",
+            "resolved": "/stand-in/work/settings.txt",
+            "realpath": "/stand-in/work/settings.txt",
+            "kind": "file",
+            "exists": true,
+            "contents": "title\nmode = old\nother\n"
+          }
+        ]
+      }
+    }
+  ]
+}

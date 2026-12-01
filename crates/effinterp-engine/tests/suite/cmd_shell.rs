@@ -46,6 +46,7 @@ fn command_separators_interpret_every_command() {
     // `&` runs both commands; a quoted `&` and a caret-escaped one are text.
     for source in [
         "cmd /c 'echo hi & rd /s /q C:\\Users\\test'",
+        "cmd --sample /c 'echo hi & rd /s /q C:\\Users\\test'",
         "cmd /c 'echo \"a & b\" & rd /s /q C:\\Users\\test'",
         "cmd /c 'echo a ^& b & rd /s /q C:\\Users\\test'",
     ] {

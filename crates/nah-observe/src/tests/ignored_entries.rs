@@ -1,8 +1,9 @@
-use super::support::{init_repo, run};
+use super::support::{git_command, init_repo, run};
 use crate::ignored_entries::{Listings, observe_ignored_entries};
 use nah_proto::observation::Observed;
 use std::fs;
 use std::path::Path;
+#[cfg(unix)]
 use std::process::Command;
 use std::time::Duration;
 
@@ -86,7 +87,7 @@ fn only_entries_ripgrep_leaves_out_are_listed() {
     // ripgrep takes the global excludes file from the user's configuration,
     // never from the repository's.
     fs::write(temp.path().join("excludes"), "main.rs\n").expect("excludes file");
-    run(Command::new("git")
+    run(git_command()
         .args(["config", "core.excludesFile"])
         .arg(temp.path().join("excludes"))
         .current_dir(&repo));
@@ -114,7 +115,7 @@ fn rules_ripgrep_reads_differently_list_nothing() {
     let temp = tempfile::tempdir().expect("tempdir");
     let repo = temp.path().join("repo");
     init_repo(&repo);
-    run(Command::new("git")
+    run(git_command()
         .args(["config", "core.ignorecase", "true"])
         .current_dir(&repo));
     for directory in ["plain", "linked-search", "linked-git"] {
@@ -208,7 +209,7 @@ fn rules_are_read_as_ripgrep_reads_them() {
     assert_eq!(ignored(&outside), None);
 
     let worktree = temp.path().join("worktree");
-    run(Command::new("git")
+    run(git_command()
         .args(["worktree", "add", "-q", "--detach"])
         .arg(&worktree)
         .current_dir(&repo));
@@ -239,6 +240,7 @@ fn bounded_reads_answer_nothing_rather_than_wait() {
             observe_ignored_entries_within(
                 repo.to_str().expect("unicode test path"),
                 entries,
+                entries,
                 &mut Listings::new(),
                 deadline,
                 Duration::ZERO,
@@ -263,6 +265,44 @@ fn bounded_reads_answer_nothing_rather_than_wait() {
 
     run(Command::new("mkfifo").arg(repo.join(".ignore")));
     assert_eq!(ignored(&repo), None);
+}
+
+/// A walk of the descendants reads no further than its entry budget, so the
+/// walk for the ignored entries it skips enters no directory once it has
+/// read as many entries, and lists nothing in one it did not enter; each
+/// directory it enters it reads whole, so its ignore files decide every
+/// entry it lists.
+#[test]
+fn the_walk_enters_no_directory_past_what_a_descendant_walk_takes() {
+    use crate::ignored_entries::observe_ignored_entries_within;
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let repo = temp.path().join("repo");
+    init_repo(&repo);
+    fs::write(repo.join(".gitignore"), "*.log\n").expect("ignore rules");
+    for directory in ["first", "second"] {
+        fs::create_dir(repo.join(directory)).expect("directory");
+        for file in ["a.txt", "b.log", "c.txt"] {
+            fs::write(repo.join(directory).join(file), "").expect("file");
+        }
+    }
+    let listed = |entered| match observe_ignored_entries_within(
+        repo.to_str().expect("unicode test path"),
+        100,
+        entered,
+        &mut Listings::new(),
+        None,
+        Duration::ZERO,
+    ) {
+        Observed::Ok { value } => value.entries().len(),
+        Observed::Error { .. } => panic!("an answer"),
+    };
+    // `.git`, `.gitignore`, `first`, `second` and `tracked`, then each
+    // directory's three entries.
+    assert_eq!(listed(5), 0);
+    assert_eq!(listed(6), 1);
+    assert_eq!(listed(8), 1);
+    assert_eq!(listed(9), 2);
 }
 
 /// The global excludes file is taken only from a line ripgrep's own
@@ -291,4 +331,39 @@ fn global_excludes_file_is_named_plainly_or_not_credited() {
     ] {
         assert_eq!(named(text), Some(None), "{text}");
     }
+}
+
+/// No reader opens a dataless File Provider item, which opening would ask
+/// its provider to fetch: an ignore file, a source file and a source
+/// directory each answer as unreadable instead.
+#[test]
+fn every_reader_refuses_a_dataless_item() {
+    use crate::io_paths::simulated::make_dataless;
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let repo = fs::canonicalize(temp.path()).unwrap().join("repo");
+    init_repo(&repo);
+    fs::write(repo.join(".ignore"), "build\n").unwrap();
+    fs::create_dir(repo.join("package")).unwrap();
+    fs::write(repo.join("package/module.py"), "").unwrap();
+    let root = super::support::absolute(&repo);
+    let observe = || {
+        (
+            ignored(&repo).is_some(),
+            crate::observe_source_file(
+                &root,
+                "package/module.py",
+                1024,
+                crate::SourceAdmission::WithinRoot,
+            )
+            .is_ok(),
+            crate::native_extension_candidates_absent(&root, "package/module.py", |_, _| false),
+        )
+    };
+
+    assert_eq!(observe(), (true, true, true));
+    for item in [".ignore", "package/module.py", "package"] {
+        make_dataless(&repo.join(item));
+    }
+    assert_eq!(observe(), (false, false, false));
 }

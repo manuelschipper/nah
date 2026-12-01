@@ -1,0 +1,6 @@
+# Remove these exceptions when the option-probe rows have a reader in the right tree or are removed.
+crates/effinterp-engine/src/models/git/git_option_probes.jsonl
+crates/effinterp-engine/tests/fixtures/utility_option_probes.jsonl
+
+# Remove this exception when the MCP fixture has a test reader or the unused copy is removed.
+crates/effinterp-engine/tests/fixtures/mcp/supabase.json

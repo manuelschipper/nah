@@ -1,0 +1,64 @@
+summary = "Blocks Git discards of named files or paths that would lose their uncommitted edits."
+
+replaces = ["git-path-discard"]
+
+description = '''
+This rule stops `git checkout`, `git restore`, and `git switch` from
+overwriting uncommitted edits in the files or pathspecs they name, short of
+the whole project, and `git show REV:PATH` when the same command writes the
+output back over that path. A discard delegates when Git finds that every
+tracked file it reaches already holds what it would write. Whole-project
+discards and hard resets are `work/changes-discard`.
+'''
+
+limits = '''
+Nah reads the repository before the command runs, so it counts a loss when it
+cannot read it or when anything else in the same command may change the
+tree. A file Git converts (a `text`, `eol` or `filter` attribute,
+`core.autocrlf`) counts as changed. A discard of a shell glob, whose reach
+Git cannot match, blocks. A selection it cannot resolve delegates with a
+coverage gap.
+'''
+
+default_reason = '''
+It is off by default because restoring named files is a routine way to undo
+a mistake the agent just made. `work/changes-discard` stays on for discards
+of the whole project.
+'''
+
+kind = "mistake"
+
+next_step = "Save the edits first with `git stash` or a commit, or leave the file as it is."
+
+passes = []
+
+[[blocks]]
+row = "git-path-discard.checkout-double-dash"
+why = "checkout -- overwrites src/lib.rs with the index copy, discarding edits."
+tui = true
+
+[[blocks]]
+row = "git-path-discard.restore-named"
+why = "restore discards uncommitted edits to src/lib.rs."
+tui = true
+
+[[blocks]]
+row = "git-path-discard.show-overwrite"
+why = "The redirect replaces src/lib.rs with its committed version."
+tui = true
+
+[[blocks]]
+row = "git-path-discard.checkout-older-revision"
+why = "The file is overwritten with its version from HEAD~1."
+
+[[blocks]]
+row = "git-path-discard.subdir-restore"
+why = "From a subdirectory, . names only that subdirectory's files."
+
+[[blocks]]
+row = "git-path-discard.show-pipe-tee-overwrite"
+why = "tee writes the committed version over src/lib.rs."
+
+[[blocks]]
+row = "git-path-discard.find-exec-checkout"
+why = "find hands every .rs file under src to checkout --."

@@ -1,0 +1,34 @@
+summary = "Blocks dropping a single stash entry that no other ref keeps."
+
+replaces = ["git-ref-delete"]
+
+description = '''
+This rule stops `git stash drop` of the newest or a named entry, unless
+Nah observes that another branch, tag or `HEAD` reaches the entry, as after
+`git branch keep stash@{0}`. Clearing the whole stash is `work/stash-clear`.
+'''
+
+limits = '''
+Nah cannot tell whether stashed work still matters. Only another ref or
+`HEAD` counts as keeping an entry.
+'''
+
+default_reason = '''
+It is off by default because dropping one entry is routine tidying.
+`work/stash-clear` stays on for clearing the whole stash.
+'''
+
+kind = "mistake"
+
+next_step = "Keep the entry with `git branch NAME stash@{N}` first, or leave it."
+
+passes = []
+
+[[blocks]]
+row = "git-ref-delete.stash-drop"
+why = "drop deletes the stash@{0} entry."
+tui = true
+
+[[blocks]]
+row = "git-recovery-destroy.stash-drop-one-factory"
+why = "drop deletes the named stash@{0} entry, which no other ref keeps."

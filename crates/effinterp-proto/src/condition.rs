@@ -403,6 +403,30 @@ impl Condition {
         }
     }
 
+    /// Whether no single run reaches both `self` and `other`: however each
+    /// holds, some construct takes one arm in one and another arm in the
+    /// other. Arms exclude each other only within one run of their
+    /// construct, so only atoms `counts` accepts take part: a construct that
+    /// can run more than once (a loop body, a script run twice) may take both
+    /// arms in one call.
+    pub fn excludes(&self, other: &Condition, counts: &impl Fn(&ConditionAtom) -> bool) -> bool {
+        match (self, other) {
+            (Self::Any { conditions }, other) | (other, Self::Any { conditions }) => conditions
+                .iter()
+                .all(|condition| condition.excludes(other, counts)),
+            (Self::All { conditions }, other) | (other, Self::All { conditions }) => conditions
+                .iter()
+                .any(|condition| condition.excludes(other, counts)),
+            (Self::Atom { atom: left }, Self::Atom { atom: right }) => {
+                left.origin == right.origin
+                    && left.arm != right.arm
+                    && counts(left)
+                    && counts(right)
+            }
+            _ => false,
+        }
+    }
+
     pub fn atoms(&self) -> Vec<&ConditionAtom> {
         let mut atoms = Vec::new();
         self.collect_atoms(&mut atoms);
@@ -442,6 +466,21 @@ impl Condition {
     }
 
     fn combine<'a>(conditions: impl IntoIterator<Item = &'a Condition>, all: bool) -> Option<Self> {
+        let conditions = conditions.into_iter().collect::<Vec<_>>();
+        // Copies of one condition that is not flattened combine to it, as a
+        // causal edge between two occurrences under the same condition asks:
+        // this spares serializing each copy for its identity key.
+        if let Some((first, rest)) = conditions.split_first()
+            && rest.iter().all(|condition| condition == first)
+            && !matches!(first, Self::All { .. } if all)
+            && !matches!(first, Self::Any { .. } if !all)
+        {
+            return Some(if first.is_valid() && !first.is_widened() {
+                (*first).clone()
+            } else {
+                Self::Widened
+            });
+        }
         let mut terms = std::collections::BTreeMap::new();
         let mut nodes = 0;
         for condition in conditions {

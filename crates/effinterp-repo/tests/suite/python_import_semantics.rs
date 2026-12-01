@@ -750,7 +750,7 @@ fn python_module_launch_runs_package_init_and_main_callable_chain() {
         &[
             (
                 "package.json",
-                r#"{"scripts":{"run":"python3 -m pkg","direct":"python3 pkg/__main__.py"}}"#,
+                r#"{"scripts":{"run":"python3 -Om pkg","direct":"python3 -- pkg/__main__.py","inline":"python3 -c pass -m pkg","stdin":"python3 - -m pkg"}}"#,
             ),
             (
                 "pkg/__init__.py",
@@ -769,6 +769,12 @@ fn python_module_launch_runs_package_init_and_main_callable_chain() {
     let index = build_index(&root, IndexLimits::default());
     assert!(index.launch_edges.iter().any(|edge| {
         edge.wrapper == "package.json:scripts.run" && edge.launched == "pkg/__main__.py"
+    }));
+    assert!(!index.launch_edges.iter().any(|edge| {
+        matches!(
+            edge.wrapper.as_str(),
+            "package.json:scripts.inline" | "package.json:scripts.stdin"
+        )
     }));
     let report = effects_of(&index, "package.json:scripts.run").expect("module wrapper analyzed");
     assert!(

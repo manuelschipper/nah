@@ -6,10 +6,10 @@
 //! both of its outcomes; only its successful outcome continues on the `ok`
 //! frontier.
 
-use crate::control_flow::{ControlExit, Frontier, Graph, Jump};
+use crate::control_flow::{ControlCaps, ControlExit, ControlGraph, ControlJump, Frontier};
 
 use super::lex::ShellSpan;
-use super::parse::{self, GroupKind, ShellItem, Simple};
+use super::parse::{self, ShellGroupKind, ShellItem, ShellSimpleCommand};
 
 /// The live paths after a construct, split by the status they carry.
 #[derive(Clone, Copy, Default)]
@@ -26,8 +26,8 @@ pub(super) enum Callable {
     Function,
 }
 
-struct ShellControlFlowBuilder<'a, 'g> {
-    graph: &'g mut Graph,
+struct ShellControlFlowBuilder<'a, 'g, const BUILTIN_STATUS: bool> {
+    graph: &'g mut ControlGraph,
     source: &'a str,
     callable: Callable,
     is_function: &'a dyn Fn(&str) -> bool,
@@ -39,7 +39,37 @@ struct ShellControlFlowBuilder<'a, 'g> {
 
 /// Build the graph for `items`, parsed from `source`.
 pub(super) fn build(
-    graph: &mut Graph,
+    graph: &mut ControlGraph,
+    source: &str,
+    items: &[ShellItem],
+    callable: Callable,
+    is_function: &dyn Fn(&str) -> bool,
+) {
+    build_with_builtin_status::<true>(graph, source, items, callable, is_function);
+}
+
+/// A proof from syntax alone cannot assume that a builtin name resolves to
+/// that builtin. Give the other commands both possible statuses.
+pub(super) fn requires_success_before(
+    source: &str,
+    items: &[ShellItem],
+    first: effinterp_proto::ByteSpan,
+    later: effinterp_proto::ByteSpan,
+) -> bool {
+    let limits = crate::limits::AnalysisLimits::default();
+    let mut graph = ControlGraph::new(
+        None,
+        ControlCaps {
+            nodes: limits.max_causal_nodes,
+            work: limits.max_causal_pairs,
+        },
+    );
+    build_with_builtin_status::<false>(&mut graph, source, items, Callable::Script, &|_| false);
+    graph.requires_success_before((first.start, first.end), (later.start, later.end))
+}
+
+fn build_with_builtin_status<const BUILTIN_STATUS: bool>(
+    graph: &mut ControlGraph,
     source: &str,
     items: &[ShellItem],
     callable: Callable,
@@ -52,7 +82,7 @@ pub(super) fn build(
         return;
     }
     let entry = graph.entry();
-    let mut builder = ShellControlFlowBuilder {
+    let mut builder = ShellControlFlowBuilder::<BUILTIN_STATUS> {
         graph,
         source,
         callable,
@@ -71,10 +101,10 @@ pub(super) fn build(
     builder.graph.exit(end.fail, ControlExit::Failure);
 }
 
-fn head(cmd: &Simple) -> Option<(usize, Option<String>)> {
+fn head(cmd: &ShellSimpleCommand) -> Option<(usize, Option<String>)> {
     let mut index = 0;
     while let Some(word) = cmd.words.get(index) {
-        match parse::literal_text(word).as_deref() {
+        match parse::unquoted_literal_text(word).as_deref() {
             Some("command" | "builtin" | "time" | "!") => index += 1,
             Some("-p" | "--") if index > 0 => index += 1,
             text => return Some((index, text.map(str::to_string))),
@@ -100,12 +130,13 @@ fn rewrites_control(item: &ShellItem) -> bool {
         ShellItem::Function { name, .. } => name == "command_not_found_handle",
         ShellItem::Unsupported { .. }
         | ShellItem::UnboundedSpawn { .. }
+        | ShellItem::CaseMatch { .. }
         | ShellItem::UnwalkedExpansion { .. }
         | ShellItem::ParseError { .. } => false,
     }
 }
 
-impl ShellControlFlowBuilder<'_, '_> {
+impl<const BUILTIN_STATUS: bool> ShellControlFlowBuilder<'_, '_, BUILTIN_STATUS> {
     fn join(&mut self, frontiers: &[Frontier]) -> Frontier {
         self.graph.join(frontiers)
     }
@@ -124,7 +155,7 @@ impl ShellControlFlowBuilder<'_, '_> {
             while items.get(end + 1).is_some_and(continues_list) {
                 end += 1;
             }
-            let background = parse::items_span(&items[index..=end])
+            let background = parse::shell_items_span(&items[index..=end])
                 .is_some_and(|span| self.background(span.end))
                 && !matches!(items[end], ShellItem::Function { .. });
             if background {
@@ -177,8 +208,10 @@ impl ShellControlFlowBuilder<'_, '_> {
                 merge_status(self, ran, bypass)
             }
             ShellItem::Group { kind, items } => match kind {
-                GroupKind::Brace | GroupKind::Redirected => self.items(status, items),
-                GroupKind::Subshell => {
+                ShellGroupKind::Brace
+                | ShellGroupKind::Case { .. }
+                | ShellGroupKind::Redirected => self.items(status, items),
+                ShellGroupKind::Subshell => {
                     let loops = std::mem::take(&mut self.loops);
                     self.subshells.push((Vec::new(), Vec::new()));
                     let inner = self.items(status, items);
@@ -191,13 +224,13 @@ impl ShellControlFlowBuilder<'_, '_> {
                 // Background and compound-pipeline stages run concurrently in
                 // their own shells: nothing inside them is ordered before what
                 // follows, and their status does not gate it.
-                GroupKind::Background
-                | GroupKind::CompoundPipeline
-                | GroupKind::Coprocess { .. } => status,
-                GroupKind::Conditional { .. } | GroupKind::Unreachable { .. } => {
+                ShellGroupKind::Background
+                | ShellGroupKind::CompoundPipeline
+                | ShellGroupKind::Coprocess { .. } => status,
+                ShellGroupKind::Conditional { .. } | ShellGroupKind::Unreachable { .. } => {
                     self.repeat(everything, items)
                 }
-                GroupKind::ShortCircuit(selection) => {
+                ShellGroupKind::ShortCircuit(selection) => {
                     let (run, bypass) = select(status, true, *selection);
                     let ran = self.items(run, items);
                     merge_status(self, ran, bypass)
@@ -242,7 +275,9 @@ impl ShellControlFlowBuilder<'_, '_> {
                 }
             }
             // The loop's own repetition; it runs no command of its own.
-            ShellItem::Function { .. } | ShellItem::UnboundedSpawn { .. } => status,
+            ShellItem::Function { .. }
+            | ShellItem::UnboundedSpawn { .. }
+            | ShellItem::CaseMatch { .. } => status,
             ShellItem::Unsupported { .. }
             | ShellItem::UnwalkedExpansion { .. }
             | ShellItem::ParseError { .. } => {
@@ -288,7 +323,7 @@ impl ShellControlFlowBuilder<'_, '_> {
         }
     }
 
-    fn pipeline(&mut self, status: Status, cmds: &[Simple]) -> Status {
+    fn pipeline(&mut self, status: Status, cmds: &[ShellSimpleCommand]) -> Status {
         match cmds {
             [cmd] => self.command(status, cmd),
             _ => {
@@ -308,8 +343,8 @@ impl ShellControlFlowBuilder<'_, '_> {
         }
     }
 
-    fn argument(&self, cmd: &Simple, index: usize) -> Option<Option<String>> {
-        cmd.words.get(index).map(parse::literal_text)
+    fn argument(&self, cmd: &ShellSimpleCommand, index: usize) -> Option<Option<String>> {
+        cmd.words.get(index).map(parse::unquoted_literal_text)
     }
 
     fn complete(&mut self, status: Status, argument: Option<Option<String>>, returning: bool) {
@@ -334,7 +369,7 @@ impl ShellControlFlowBuilder<'_, '_> {
         }
         match (self.callable, returning) {
             (Callable::Function, true) => {
-                self.graph.jump(ok, Jump::Return);
+                self.graph.jump(ok, ControlJump::Return);
                 self.graph.exit(fail, ControlExit::Failure);
             }
             (Callable::Script, false) => {
@@ -349,7 +384,7 @@ impl ShellControlFlowBuilder<'_, '_> {
         }
     }
 
-    fn command(&mut self, status: Status, cmd: &Simple) -> Status {
+    fn command(&mut self, status: Status, cmd: &ShellSimpleCommand) -> Status {
         let everything = self.join(&[status.ok, status.fail]);
         let Some((index, name)) = head(cmd) else {
             let attempt = self.graph.site(everything, span(cmd.span), false);
@@ -358,6 +393,17 @@ impl ShellControlFlowBuilder<'_, '_> {
                 fail: attempt,
             };
         };
+        if !BUILTIN_STATUS {
+            let attempt = self.graph.site(everything, span(cmd.span), false);
+            return Status {
+                ok: if index == 0 {
+                    self.graph.success(attempt, span(cmd.span))
+                } else {
+                    attempt
+                },
+                fail: attempt,
+            };
+        }
         let name = name.unwrap_or_default();
         match name.as_str() {
             "exit" => {
@@ -390,9 +436,9 @@ impl ShellControlFlowBuilder<'_, '_> {
                     Some(levels) if !self.loops.is_empty() => {
                         let target = self.loops[self.loops.len().saturating_sub(levels)].clone();
                         let jump = if name == "break" {
-                            Jump::Break(Some(target))
+                            ControlJump::Break(Some(target))
                         } else {
-                            Jump::Continue(Some(target))
+                            ControlJump::Continue(Some(target))
                         };
                         self.graph.jump(everything, jump);
                         Status::default()
@@ -459,7 +505,7 @@ fn continues_list(item: &ShellItem) -> bool {
             conditional: true,
             ..
         } | ShellItem::Group {
-            kind: GroupKind::ShortCircuit(_),
+            kind: ShellGroupKind::ShortCircuit(_),
             ..
         }
     )
@@ -501,8 +547,8 @@ fn select(
     }
 }
 
-fn merge_status(
-    builder: &mut ShellControlFlowBuilder<'_, '_>,
+fn merge_status<const BUILTIN_STATUS: bool>(
+    builder: &mut ShellControlFlowBuilder<'_, '_, BUILTIN_STATUS>,
     left: Status,
     right: Status,
 ) -> Status {

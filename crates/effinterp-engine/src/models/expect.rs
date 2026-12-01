@@ -8,8 +8,9 @@ use effinterp_proto::{ProvenanceRef, ResourceExpr};
 
 use crate::builder::PlanBuilder;
 use crate::models::common::{
-    arg_node, file_code_execution, opaque_source, operand_effect, program_input_attrs,
+    CodeInput, arg_node, declare_code_input, opaque_source, operand_effect, program_input_attrs,
 };
+use crate::models::subprocess::shell_invocation::names_stdin_descriptor;
 use crate::models::{CommandModel, InvocationCtx};
 use crate::nest::SourceResolution;
 use crate::word::{Word, WordPart};
@@ -37,36 +38,92 @@ impl CommandModel for Expect {
         );
         let mut sources = Vec::new();
         let mut file = None;
+        let mut reads_stdin = true;
         let mut index = 1;
         while let Some(word) = ctx.argv.get(index) {
             match word.as_literal() {
-                Some("-d" | "-i" | "-n" | "-N" | "-b") => index += 1,
+                Some("-d" | "-i" | "-n" | "-N") => index += 1,
                 Some("-c") => {
-                    let Some(source) = ctx.argv.get(index + 1).and_then(Word::as_literal) else {
-                        return;
-                    };
-                    sources.push((
-                        source.to_string(),
-                        vec![model_node, arg_node(builder, ctx, (index + 1) as u32)],
-                    ));
+                    if ctx.argv.get(index + 1).is_some() {
+                        declare_code_input(
+                            builder,
+                            ctx,
+                            model_node,
+                            CodeInput::Argument((index + 1) as u32),
+                        );
+                    }
+                    match ctx.argv.get(index + 1).map(Word::as_literal) {
+                        Some(Some(source)) => sources.push((
+                            source.to_string(),
+                            vec![model_node, arg_node(builder, ctx, (index + 1) as u32)],
+                        )),
+                        Some(None) => reads_stdin = false,
+                        None => {
+                            builder.argument_rejection(model_node, "Expect -c requires a command");
+                            reads_stdin = false;
+                        }
+                    }
                     index += 2;
                 }
-                Some("-f" | "--") => {
+                Some("-v") => {
+                    reads_stdin = false;
+                    break;
+                }
+                Some("-f" | "-b" | "--") => {
                     file = Some(index + 1);
+                    if word.as_literal() != Some("--") && ctx.argv.get(index + 1).is_none() {
+                        builder
+                            .argument_rejection(model_node, "Expect file option requires a path");
+                    }
                     break;
                 }
                 Some(value) if !value.starts_with('-') || value == "-" => {
                     file = Some(index);
                     break;
                 }
-                _ => return,
+                Some(_) => {
+                    // A rejected option leaves the default stdin selection recoverable.
+                    builder
+                        .argument_rejection(model_node, "Expect may reject an interpreter option");
+                    index += 1;
+                }
+                // A word that cannot start with `-`, such as `<(curl URL)`,
+                // is the script file.
+                None if !word.literal_prefix().is_empty()
+                    && !word.literal_prefix().starts_with('-') =>
+                {
+                    file = Some(index);
+                    break;
+                }
+                None => {
+                    reads_stdin = false;
+                    break;
+                }
             }
         }
-        if let Some(index) = file {
-            let Some(path) = ctx.argv.get(index).and_then(Word::as_literal) else {
-                return;
-            };
-            if path == "-" || super::subprocess::names_stdin(path) {
+        // A script operand the shell supplies, such as `<(curl URL)`, is run
+        // whatever bytes it holds.
+        if let Some(index) = file.filter(|index| {
+            ctx.argv
+                .get(*index)
+                .is_some_and(|word| word.as_literal().is_none())
+        }) {
+            let read = operand_effect(
+                builder,
+                ctx,
+                model_node,
+                index as u32,
+                &ctx.argv[index],
+                "filesystem.read",
+                program_input_attrs(),
+            );
+            declare_code_input(builder, ctx, model_node, CodeInput::File(read));
+        }
+        if let Some((index, path)) =
+            file.and_then(|index| Some((index, ctx.argv.get(index)?.as_literal()?)))
+        {
+            if path == "-" || names_stdin_descriptor(path) {
+                declare_code_input(builder, ctx, model_node, CodeInput::Stdin);
                 if let Some(source) = ctx.stdin_source(builder) {
                     let mut provenance = vec![model_node];
                     provenance.extend(&ctx.stdin.unwrap().provenance);
@@ -82,9 +139,9 @@ impl CommandModel for Expect {
                     "filesystem.read",
                     program_input_attrs(),
                 );
-                file_code_execution(builder, ctx, model_node, read);
+                declare_code_input(builder, ctx, model_node, CodeInput::File(read));
                 if let SourceResolution::Source { source, .. } =
-                    ctx.resolve_source_operand(builder, path, crate::SourcePurpose::InvocationInput)
+                    ctx.resolve_source_operand(builder, path, crate::SourcePurpose::LaunchedScript)
                 {
                     sources.push((
                         source,
@@ -92,12 +149,13 @@ impl CommandModel for Expect {
                     ));
                 }
             }
-        } else if sources.is_empty()
-            && let Some(source) = ctx.stdin_source(builder)
-        {
-            let mut provenance = vec![model_node];
-            provenance.extend(&ctx.stdin.unwrap().provenance);
-            sources.push((source, provenance));
+        } else if file.is_none() && reads_stdin && sources.is_empty() {
+            declare_code_input(builder, ctx, model_node, CodeInput::Stdin);
+            if let Some(source) = ctx.stdin_source(builder) {
+                let mut provenance = vec![model_node];
+                provenance.extend(&ctx.stdin.unwrap().provenance);
+                sources.push((source, provenance));
+            }
         }
         for (source, provenance) in sources {
             let mut queue = literal_commands(&source);

@@ -1,0 +1,113 @@
+{"id":"global-cwd-1","command":"git -C ./repo status --short","source":"git.c:312"}
+{"id":"global-cwd-2","command":"git -C ./repo -C ./sub status --short","source":"git.c:312"}
+{"id":"global-cwd-3","command":"git --git-dir=./repo/.git --work-tree=./repo status","source":"git.c:223"}
+{"id":"global-cwd-rejected","command":"git -C./repo status --short","source":"git.c:312"}
+{"id":"global-version","command":"git --version","source":"git.c:172"}
+{"id":"global-config-value","command":"CFG=false git --config-env=clean.requireForce=CFG clean --dry-run","source":"config.c:502"}
+{"id":"global-config-placeholder","command":"git --config-env=1 status --short","source":"config.c:502"}
+{"id":"global-config-separated","command":"CFG=true git --config-env clean.requireForce=CFG clean","source":"config.c:502"}
+{"id":"global-help-operand","command":"git reset --hard -- --help","source":"parse-options.c:1090"}
+{"id":"push-force-short","command":"git push -f origin main","source":"builtin/push.c:572"}
+{"id":"push-force-long","command":"git push --force origin main","source":"builtin/push.c:572"}
+{"id":"push-mirror","command":"git push --mirror origin","source":"builtin/push.c:566"}
+{"id":"push-force-cluster","command":"git push -vf origin main","source":"parse-options.c:1062"}
+{"id":"push-force-preview","command":"git push --dry-run --force origin main","source":"builtin/push.c:570"}
+{"id":"push-force-preview-negated","command":"git push -nf --no-dry-run origin main","source":"builtin/push.c:570"}
+{"id":"push-signed-value","command":"git push --signed=if-asked origin main","source":"builtin/push.c:592"}
+{"id":"push-signed-placeholder","command":"git push --signed=1 origin main","source":"send-pack.c:30"}
+{"id":"push-signed-abbrev","command":"git push --sign=if-asked origin main","source":"parse-options.c:564"}
+{"id":"push-remote-repo","command":"git push --repo=https://example.invalid/sample.git main","source":"builtin/push.c:563"}
+{"id":"push-help-value","command":"git push --repo --help --force origin main","source":"parse-options.c:55"}
+{"id":"clean-force-short","command":"git clean -f ./generated","source":"builtin/clean.c:939"}
+{"id":"clean-force-long","command":"git clean --force ./generated","source":"builtin/clean.c:939"}
+{"id":"clean-force-preview","command":"git clean -nfd ./generated","source":"builtin/clean.c:938"}
+{"id":"clean-force-preview-abbrev","command":"git clean -fd --dry ./generated","source":"parse-options.c:564"}
+{"id":"clean-preview-negative","command":"git clean -nf --no-dry-run ./generated","source":"builtin/clean.c:938"}
+{"id":"clean-preview-operand","command":"git clean -f -- --dry-run","source":"parse-options.c:1090"}
+{"id":"clean-interactive","command":"git clean -i ./generated","source":"builtin/clean.c:940"}
+{"id":"clean-interactive-long","command":"git clean --interactive ./generated","source":"builtin/clean.c:940"}
+{"id":"clean-interactive-preview","command":"git clean -in ./generated","source":"builtin/clean.c:1050"}
+{"id":"checkout-abbrev","command":"git switch --di main","source":"builtin/checkout.c:2052"}
+{"id":"checkout-ambiguous","command":"git switch --d main","source":"parse-options.c:577"}
+{"id":"checkout-ambiguous-force","command":"git switch -f --d main","source":"parse-options.c:577"}
+{"id":"checkout-cluster","command":"git checkout -qfbtopic main","source":"builtin/checkout.c:1995"}
+{"id":"filter-branch-valid","command":"git filter-branch --tree-filter : -- HEAD","source":"git-filter-branch.sh:180"}
+{"id":"filter-branch-placeholder","command":"git filter-branch --tree-filter 1 -- HEAD","source":"git-filter-branch.sh:180"}
+{"id":"filter-branch-abbrev","command":"git filter-branch --tree-fil : -- HEAD","source":"git-filter-branch.sh:166"}
+{"id":"filter-branch-attached","command":"git filter-branch --tree-filter=: -- HEAD","source":"git-filter-branch.sh:166"}
+{"id":"rebase-exec","command":"git rebase --exec : main","source":"builtin/rebase.c:1211"}
+{"id":"rebase-exec-short","command":"git rebase -x'cat ./sample.txt' main","source":"builtin/rebase.c:1211"}
+{"id":"rebase-exec-abbrev","command":"git rebase --ex='cat ./sample.txt' main","source":"parse-options.c:564"}
+{"id":"rebase-exec-placeholder","command":"git rebase --exec 1 main","source":"builtin/rebase.c:1211"}
+{"id":"prune-dry-long","command":"git prune --dry-run","source":"builtin/prune.c:161"}
+{"id":"prune-dry-short","command":"git prune -n","source":"builtin/prune.c:161"}
+{"id":"prune-dry-cluster","command":"git prune -nv","source":"builtin/prune.c:161"}
+{"id":"prune-dry-operand","command":"git prune -- --dry-run","source":"parse-options.c:1090"}
+{"id":"prune-date","command":"git prune --expire=2.weeks.ago","source":"builtin/prune.c:164"}
+{"id":"prune-date-placeholder","command":"git prune --expire 1","source":"builtin/prune.c:164"}
+{"id":"config-source-file","command":"git config get --file ./local.cfg core.editor","source":"builtin/config.c:71"}
+{"id":"config-source-attached","command":"git config get -f./local.cfg core.editor","source":"builtin/config.c:71"}
+{"id":"config-source-abbrev","command":"git config get --fi=./local.cfg core.editor","source":"builtin/config.c:71"}
+{"id":"config-legacy-stop","command":"git config fixture.mode --get","source":"builtin/config.c:1204"}
+{"id":"clone-output","command":"git clone --branch main https://example.invalid/sample.git ./checkout","source":"builtin/clone.c:1006"}
+{"id":"clone-output-short","command":"git clone -qbmain https://example.invalid/sample.git ./checkout","source":"builtin/clone.c:1006"}
+{"id":"clone-output-abbrev","command":"git clone --bra=main https://example.invalid/sample.git ./checkout","source":"builtin/clone.c:1006"}
+{"id":"clone-template","command":"git clone --template ./template https://example.invalid/sample.git ./checkout","source":"builtin/clone.c:949"}
+{"id":"clone-template-repeat","command":"git clone --template ./earlier --template ./template https://example.invalid/sample.git ./checkout","source":"builtin/clone.c:949"}
+{"id":"pull-remote-role","command":"git pull --server-option=https://example.invalid/argument https://example.invalid/source.git main","source":"builtin/pull.c:242"}
+{"id":"fetch-preview","command":"git fetch --dry-run origin","source":"builtin/fetch.c:2363"}
+{"id":"fetch-preview-operand","command":"git fetch -- origin --dry-run","source":"parse-options.c:1090"}
+{"id":"move-preview","command":"git mv -vn ./old ./new","source":"builtin/mv.c:217"}
+{"id":"move-preview-operand","command":"git mv -- ./old --dry-run","source":"parse-options.c:1090"}
+{"id":"branch-list-pattern","command":"git branch --list 'topic/*'","source":"builtin/branch.c:764"}
+{"id":"tag-verify","command":"git tag --verify v1","source":"builtin/tag.c:494"}
+{"id":"worktree-prune-negated","command":"git worktree prune --dry-run --no-dry-run","source":"builtin/worktree.c:251"}
+{"id":"worktree-option-scope","command":"git worktree remove --dry-run ./old-worktree","source":"builtin/worktree.c:1351"}
+{"id":"quiet-gc","command":"git gc --quiet","source":"builtin/gc.c:863"}
+{"id":"quiet-clean","command":"git clean -q","source":"builtin/clean.c:937"}
+{"id":"quiet-reset","command":"git reset --qui","source":"builtin/reset.c:351"}
+{"id":"filter-repo-help","command":"git-filter-repo --help","source":"git-filter-repo:2417"}
+{"id":"filter-repo-help-value","command":"git-filter-repo --replace-text=--help","source":"git-filter-repo:2015"}
+{"id":"filter-repo-file","command":"git-filter-repo --force --replace-text ./replacement.txt","source":"git-filter-repo:2015"}
+{"id":"filter-repo-file-abbrev","command":"git-filter-repo --force --replace-t=./replacement.txt","source":"git-filter-repo:2015"}
+{"id":"filter-repo-file-prefix-ambiguous","command":"git-filter-repo --force --replace=./replacement.txt","source":"git-filter-repo:2015"}
+{"id":"filter-repo-preview","command":"git-filter-repo --dry-run --path ./docs","source":"git-filter-repo:2218"}
+{"id":"filter-repo-preview-operand","command":"git-filter-repo --path ./docs -- --dry-run","source":"git-filter-repo:2218"}
+{"id":"filter-repo-callback-boundary","command":"git-filter-repo --filename-callback \"return filename\"","source":"git-filter-repo:2117"}
+{"id":"filter-repo-callback-boundary-abbrev","command":"git-filter-repo --message-call=\"return message\"","source":"git-filter-repo:2123"}
+{"id":"filter-repo-callback-boundary-separated","command":"git-filter-repo --name-callback \"return name\"","source":"git-filter-repo:2126"}
+{"id":"config-get-all","command":"git config get --all --file ./local.cfg core.editor","source":"builtin/config.c:891"}
+{"id":"config-get-regexp","command":"git config get --regexp --file ./local.cfg core","source":"builtin/config.c:892"}
+{"id":"config-get-url","command":"git config get --url=https://example.invalid --file ./local.cfg core.editor","source":"builtin/config.c:895"}
+{"id":"config-set-append","command":"git config set --append --file ./local.cfg fixture.mode value","source":"builtin/config.c:954"}
+{"id":"push-signed-invalid","command":"git push --signed=invalid origin main","source":"send-pack.c:23"}
+{"id":"filter-repo-quiet","command":"git-filter-repo --quiet --path ./docs","source":"git-filter-repo:2252"}
+{"id":"filter-repo-quiet-prefix","command":"git-filter-repo --qui --path ./docs","source":"git-filter-repo:2252"}
+{"id":"filter-repo-quiet-short-prefix","command":"git-filter-repo --q --path ./docs","source":"git-filter-repo:2252"}
+{"id":"filter-repo-mailmap","command":"git-filter-repo --mailmap ./authors.txt","source":"git-filter-repo:2057"}
+{"id":"expanded-3155","command":"git-filter-repo --no-ff","source":"git-filter-repo:2110"}
+{"id":"filter-no-ff-path","command":"git-filter-repo --no-ff --path src/","source":"git-filter-repo:2110"}
+{"id":"filter-path-preview","command":"./git-filter-repo --dry-run","source":"git-filter-repo:2218"}
+{"id":"stash-decorate","command":"git stash list --decorate=short","source":"builtin/log.c:292"}
+{"id":"reflog-decorate","command":"git reflog show --decorate=short","source":"builtin/log.c:292"}
+{"id":"stash-count","command":"git stash list -3","source":"revision.c:2371"}
+{"id":"reflog-count","command":"git reflog -2","source":"revision.c:2371"}
+{"id":"remote-abbrev","command":"git remote --verb get-url --push origin","source":"builtin/remote.c:1942"}
+{"id":"remote-full","command":"git remote --verbose get-url --push origin","source":"builtin/remote.c:1942"}
+{"id":"config-file-read","command":"git config get --file ./config.txt fixture.name","source":"builtin/config.c:434"}
+{"id":"config-file-write","command":"git config set --file ./config.txt fixture.name sample","source":"builtin/config.c:984"}
+{"id":"merge-no-commit","command":"git merge --no-commit topic","source":"Documentation/merge-options.adoc:14"}
+{"id":"merge-no-ff","command":"git merge --no-ff --no-commit topic","source":"Documentation/merge-options.adoc:16"}
+{"id":"clone-bare","command":"git clone --bare https://source.invalid/example.git","source":"dir.c:3355"}
+{"id":"clone-mirror","command":"git clone --mirror https://source.invalid/example.git","source":"builtin/clone.c:1028"}
+{"id":"clone-bare-explicit","command":"git clone --bare https://source.invalid/example.git ./named.git","source":"builtin/clone.c:1060"}
+{"id":"filter-preview","command":"git-filter-repo --dry-run --replace-text ./rules.txt","source":"git-filter-repo:4351"}
+{"id":"filter-analyze","command":"git-filter-repo --analyze","source":"git-filter-repo:2887"}
+{"id":"filter-analysis-report","command":"git-filter-repo --analyze --report-dir ./report","source":"git-filter-repo:2887"}
+{"id":"filter-use-mailmap","command":"git-filter-repo --use-mailmap","source":"git-filter-repo:2064"}
+{"id":"filter-use-mailmap-attached","command":"git-filter-repo --use-mailmap=alternate.txt","source":"git-filter-repo:2064"}
+{"id":"fetch-dry-independent","command":"git fetch --dry-run --no-negotiate-only origin","source":"builtin/fetch.c:2363"}
+{"id":"fetch-dry-reverse","command":"git fetch --no-negotiate-only --dry-run origin","source":"builtin/fetch.c:2407"}
+{"id":"config-file-stdin","command":"git config get --file - remote.origin.url","source":"builtin/config.c:771"}
+{"id":"config-file-missing-key","command":"git config get --file ./config.txt","source":"builtin/config.c:908"}
+{"id":"filter-analysis-replace-report","command":"git-filter-repo --analyze --force --report-dir ./old-report","source":"git-filter-repo:2895"}

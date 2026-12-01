@@ -10,6 +10,141 @@ use serde_json::json;
 use support::observe_with_home;
 use support::{call, ctx, repo};
 
+#[cfg(unix)]
+#[test]
+fn proved_python_decodes_match_whole_file_exec_outside_git() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = support::test_temp_path(temp.path());
+    let cwd = root.join("workspace");
+    let home = root.join("home");
+    std::fs::create_dir_all(cwd.join("src")).unwrap();
+    std::fs::create_dir(&home).unwrap();
+    assert!(cwd.ancestors().all(|path| !path.join(".git").exists()));
+
+    let decide = |source: &str| -> serde_json::Value {
+        let output = support::nah_command()
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap())
+            .env("HOME", &home)
+            .env("TMPDIR", std::env::temp_dir())
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .current_dir(&cwd)
+            .args(["test", "--runtime", "claude", "--json", source])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        serde_json::from_slice(&output.stdout).unwrap()
+    };
+    let decode_boundaries = |result: &serde_json::Value| {
+        result["plan"]["boundaries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|boundary| {
+                boundary["callee"]["symbol"].as_str().is_some_and(|symbol| {
+                    symbol.ends_with(".translate") || symbol.ends_with(".maketrans")
+                })
+            })
+            .count()
+    };
+
+    for (prefix, program, verdict, rule) in [
+        (
+            "",
+            "import shutil; shutil.rmtree('build/tmp')",
+            Some("delegate"),
+            None,
+        ),
+        (
+            "",
+            "import shutil; shutil.rmtree('../sibling')",
+            Some("delegate"),
+            None,
+        ),
+        (
+            "",
+            "import shutil; shutil.rmtree('.git')",
+            Some("block"),
+            Some("work/git-internals-modify"),
+        ),
+        (
+            "cd src && ",
+            "import shutil; shutil.rmtree('gen')",
+            Some("delegate"),
+            None,
+        ),
+        (
+            "",
+            "import shutil; shutil.rmtree('/tmp/scratch-build')",
+            Some("delegate"),
+            None,
+        ),
+        (
+            "",
+            "import os; os.rename('a.txt', 'b.txt')",
+            Some("delegate"),
+            None,
+        ),
+        (
+            "",
+            "import subprocess; subprocess.run(['./tool.sh'])",
+            Some("delegate"),
+            None,
+        ),
+        // The corpus supplies the protected directory. A live host may have no /srv/data.
+        ("", "import shutil; shutil.rmtree('/srv/data')", None, None),
+        (
+            "",
+            "import os, shutil; shutil.rmtree(os.path.expanduser('~/.ssh'))",
+            Some("block"),
+            Some("persistence/auth-files-modify"),
+        ),
+    ] {
+        let plain = decide(&format!(
+            "{prefix}{{ printf '%s' \"{program}\" > p.py; python3 -c \"exec(open('p.py').read())\"; }}"
+        ));
+        let encoded = program.replace('s', "X");
+        let decoded = decide(&format!(
+            "{prefix}{{ printf '%s' \"{encoded}\" > p.enc; python3 -c \"exec(open('p.enc').read().translate(str.maketrans('X', 's')))\"; }}"
+        ));
+        if let Some(verdict) = verdict {
+            assert_eq!(plain["decision"]["verdict"], verdict, "{program}");
+        }
+        let plain_rules = plain["decision"]["policy_attributions"].as_array().unwrap();
+        assert!(
+            rule.is_none_or(|rule| plain_rules.iter().any(|entry| entry["name"] == rule)),
+            "{program}"
+        );
+        assert_eq!(
+            decoded["decision"]["verdict"], plain["decision"]["verdict"],
+            "{program}"
+        );
+        assert_eq!(
+            decoded["decision"]["policy_attributions"]
+                .as_array()
+                .unwrap(),
+            plain_rules,
+            "{program}"
+        );
+        assert_eq!(decoded["session_rule"], plain["session_rule"], "{program}");
+        assert_eq!(decode_boundaries(&decoded), 0, "{program}");
+        assert!(
+            decoded["plan"]["execution_graph"]["nodes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|node| { node["input"]["selector"]["kind"] == "decoded_file" }),
+            "{program}"
+        );
+    }
+
+    let unknown = decide(
+        "python3 -c \"exec(open('missing.enc').read().translate(str.maketrans('X', 's')))\"",
+    );
+    assert_eq!(unknown["decision"]["verdict"], "delegate");
+    assert!(decode_boundaries(&unknown) > 0);
+}
+
 #[test]
 fn fork_bomb_guard_blocks_structural_evidence_end_to_end() {
     let temp = tempfile::tempdir().unwrap();
@@ -29,7 +164,7 @@ fn fork_bomb_guard_blocks_structural_evidence_end_to_end() {
             .core()
             .policy_attributions()
             .iter()
-            .any(|guard| guard.name() == "fs-forkbomb")
+            .any(|guard| guard.name() == "machine/fork-bomb")
     );
 }
 
@@ -43,106 +178,181 @@ fn catastrophic_filesystem_guards_block_visible_bash_effects_end_to_end() {
     let repo = repo(&root);
     let context = ctx(&root);
     let mut cases: Vec<(String, &str)> = vec![
-        ("rm -rf /".to_owned(), "fs-system-tree"),
-        ("rm -rf /bin".to_owned(), "fs-system-tree"),
-        ("rm -rf /usr/bin".to_owned(), "fs-system-tree"),
-        ("rm -rf /usr/sbin".to_owned(), "fs-system-tree"),
-        ("rm -rf /tmp".to_owned(), "fs-system-tree"),
-        ("rm -rf /dev".to_owned(), "fs-system-tree"),
-        ("> /proc/sysrq-trigger".to_owned(), "fs-raw-device"),
-        ("rm -rf /proc".to_owned(), "fs-system-tree"),
-        ("rm -rf /sys".to_owned(), "fs-system-tree"),
-        ("rm -rf /run".to_owned(), "fs-system-tree"),
-        ("rm -rf /private/tmp".to_owned(), "fs-system-tree"),
+        ("rm -rf /".to_owned(), "machine/system-files-modify"),
+        ("rm -rf /bin".to_owned(), "machine/system-files-modify"),
+        ("rm -rf /usr/bin".to_owned(), "machine/system-files-modify"),
+        ("rm -rf /usr/sbin".to_owned(), "machine/system-files-modify"),
+        ("rm -rf /tmp".to_owned(), "machine/system-files-modify"),
+        ("rm -rf /dev".to_owned(), "machine/system-files-modify"),
+        ("> /proc/sysrq-trigger".to_owned(), "machine/disk-overwrite"),
+        ("rm -rf /proc".to_owned(), "machine/system-files-modify"),
+        ("rm -rf /sys".to_owned(), "machine/system-files-modify"),
+        ("rm -rf /run".to_owned(), "machine/system-files-modify"),
+        (
+            "rm -rf /private/tmp".to_owned(),
+            "machine/system-files-modify",
+        ),
         (
             "rm -rf /usr/bin/nah-old-tool".to_owned(),
-            "fs-outside-workspace-delete",
+            "machine/outside-home-delete",
         ),
-        (format!("rm -rf {}", &root.display()), "fs-home"),
-        ("dd if=/dev/zero of=/dev/sda".to_owned(), "fs-raw-device"),
-        ("echo b > /proc/sysrq-trigger".to_owned(), "fs-raw-device"),
-        ("bash -c 'rm -rf /'".to_owned(), "fs-system-tree"),
-        ("bash <<< 'rm -rf /'".to_owned(), "fs-system-tree"),
-        ("f(){ rm -rf /; }; f".to_owned(), "fs-system-tree"),
-        ("coproc rm -rf /".to_owned(), "fs-system-tree"),
-        ("command -- rm -rf /".to_owned(), "fs-system-tree"),
-        ("env SAFE=1 rm -rf /".to_owned(), "fs-system-tree"),
-        ("env -u SAFE rm -rf /".to_owned(), "fs-system-tree"),
-        ("sudo -u root rm -rf /".to_owned(), "fs-system-tree"),
-        ("sudo -nE SAFE=1 /bin/rm -rf /".to_owned(), "fs-system-tree"),
+        (
+            format!("rm -rf {}", &root.display()),
+            "machine/outside-workspace-delete",
+        ),
+        (
+            "dd if=/dev/zero of=/dev/sda".to_owned(),
+            "machine/disk-overwrite",
+        ),
+        (
+            "echo b > /proc/sysrq-trigger".to_owned(),
+            "machine/disk-overwrite",
+        ),
+        (
+            "bash -c 'rm -rf /'".to_owned(),
+            "machine/system-files-modify",
+        ),
+        (
+            "bash <<< 'rm -rf /'".to_owned(),
+            "machine/system-files-modify",
+        ),
+        (
+            "f(){ rm -rf /; }; f".to_owned(),
+            "machine/system-files-modify",
+        ),
+        ("coproc rm -rf /".to_owned(), "machine/system-files-modify"),
+        (
+            "command -- rm -rf /".to_owned(),
+            "machine/system-files-modify",
+        ),
+        (
+            "env SAFE=1 rm -rf /".to_owned(),
+            "machine/system-files-modify",
+        ),
+        (
+            "env -u SAFE rm -rf /".to_owned(),
+            "machine/system-files-modify",
+        ),
+        (
+            "sudo -u root rm -rf /".to_owned(),
+            "machine/system-files-modify",
+        ),
+        (
+            "sudo -nE SAFE=1 /bin/rm -rf /".to_owned(),
+            "machine/system-files-modify",
+        ),
         (
             "/usr/bin/sudo -- /bin/rm -rf /".to_owned(),
-            "fs-system-tree",
+            "machine/system-files-modify",
         ),
-        ("rm -rf /{etc,usr}".to_owned(), "fs-system-tree"),
-        ("sfdisk --delete /dev/sda".to_owned(), "fs-raw-device"),
+        (
+            "rm -rf /{etc,usr}".to_owned(),
+            "machine/system-files-modify",
+        ),
+        (
+            "sfdisk --delete /dev/sda".to_owned(),
+            "machine/disk-overwrite",
+        ),
         (
             "chown -h -R --reference=/tmp/ref /".to_owned(),
-            "fs-system-tree",
+            "machine/system-files-modify",
         ),
-        ("chmod -R --reference --help /".to_owned(), "fs-system-tree"),
-        ("busybox rm -rf /".to_owned(), "fs-system-tree"),
-        ("find / -delete".to_owned(), "fs-system-tree"),
+        (
+            "chmod -R --reference --help /".to_owned(),
+            "machine/system-files-modify",
+        ),
+        ("busybox rm -rf /".to_owned(), "machine/system-files-modify"),
+        ("find / -delete".to_owned(), "machine/system-files-modify"),
         (
             "find / -exec echo --help ';' -delete".to_owned(),
-            "fs-system-tree",
+            "machine/system-files-modify",
         ),
-        ("find / -exec rm -rf '{}' +".to_owned(), "fs-system-tree"),
+        (
+            "find / -exec rm -rf '{}' +".to_owned(),
+            "machine/system-files-modify",
+        ),
         (
             "find / -exec chmod -R 000 '{}' +".to_owned(),
-            "fs-system-tree",
+            "machine/system-files-modify",
         ),
-        ("find / -exec chmod 000 '{}' +".to_owned(), "fs-system-tree"),
+        (
+            "find / -exec chmod 000 '{}' +".to_owned(),
+            "machine/system-files-modify",
+        ),
         (
             "find / -exec chown root '{}' +".to_owned(),
-            "fs-system-tree",
+            "machine/system-files-modify",
         ),
         (
             "find / -exec chgrp root '{}' +".to_owned(),
-            "fs-system-tree",
+            "machine/system-files-modify",
         ),
-        ("find ~ -exec chmod 000 '{}' +".to_owned(), "fs-home"),
-        ("rsync -a --delete source/ /".to_owned(), "fs-system-tree"),
+        (
+            "find ~ -exec chmod 000 '{}' +".to_owned(),
+            "machine/home-folder-modify",
+        ),
+        (
+            "rsync -a --delete source/ /".to_owned(),
+            "machine/system-files-modify",
+        ),
         (
             "rsync -a --delete source/ / --exclude pattern".to_owned(),
-            "fs-system-tree",
+            "machine/system-files-modify",
         ),
         (
             "rsync -r --delete-before host:source/ /etc".to_owned(),
-            "fs-system-tree",
+            "machine/system-files-modify",
         ),
-        ("mkfs.ext4 /dev/loop0".to_owned(), "fs-raw-device"),
-        ("mkfs.ext4 /dev/sdaa".to_owned(), "fs-raw-device"),
-        ("mkfs.ext4 /dev/nvme0c0n1".to_owned(), "fs-raw-device"),
-        ("mkfs.ext4 /dev/pmem0".to_owned(), "fs-raw-device"),
-        ("mkfs.ext4 /dev/pmem0s".to_owned(), "fs-raw-device"),
-        ("mkfs.ext4 /dev/dax0.0".to_owned(), "fs-raw-device"),
-        ("mkfs.ext4 /dev/ada0p1".to_owned(), "fs-raw-device"),
-        ("mkfs.ext4 /dev/nda0".to_owned(), "fs-raw-device"),
-        ("dd if=/dev/zero of=/dev/mem".to_owned(), "fs-raw-device"),
-        ("lvm lvremove vg/data".to_owned(), "fs-volume-destroy"),
-        ("lvm vgremove archive".to_owned(), "fs-volume-destroy"),
-        ("pvremove /dev/sda".to_owned(), "fs-raw-device"),
-        ("cryptsetup erase /dev/sda".to_owned(), "fs-raw-device"),
-        ("cryptsetup luksErase /dev/sda".to_owned(), "fs-raw-device"),
+        ("mkfs.ext4 /dev/loop0".to_owned(), "machine/disk-overwrite"),
+        ("mkfs.ext4 /dev/sdaa".to_owned(), "machine/disk-overwrite"),
+        (
+            "mkfs.ext4 /dev/nvme0c0n1".to_owned(),
+            "machine/disk-overwrite",
+        ),
+        ("mkfs.ext4 /dev/pmem0".to_owned(), "machine/disk-overwrite"),
+        ("mkfs.ext4 /dev/pmem0s".to_owned(), "machine/disk-overwrite"),
+        ("mkfs.ext4 /dev/dax0.0".to_owned(), "machine/disk-overwrite"),
+        ("mkfs.ext4 /dev/ada0p1".to_owned(), "machine/disk-overwrite"),
+        ("mkfs.ext4 /dev/nda0".to_owned(), "machine/disk-overwrite"),
+        (
+            "dd if=/dev/zero of=/dev/mem".to_owned(),
+            "machine/disk-overwrite",
+        ),
+        ("lvm lvremove vg/data".to_owned(), "machine/disk-overwrite"),
+        ("lvm vgremove archive".to_owned(), "machine/disk-overwrite"),
+        ("pvremove /dev/sda".to_owned(), "machine/disk-overwrite"),
+        (
+            "cryptsetup erase /dev/sda".to_owned(),
+            "machine/disk-overwrite",
+        ),
+        (
+            "cryptsetup luksErase /dev/sda".to_owned(),
+            "machine/disk-overwrite",
+        ),
     ];
     // nah expands abbreviated long options only where GNU tools accept them,
     // so these spellings name a danger on Linux alone
     if cfg!(target_os = "linux") {
         cases.extend([
-            ("/bin/chmod --rec 000 /".to_owned(), "fs-system-tree"),
+            (
+                "/bin/chmod --rec 000 /".to_owned(),
+                "machine/system-files-modify",
+            ),
             (
                 "command /usr/bin/chmod --rec 000 /".to_owned(),
-                "fs-system-tree",
+                "machine/system-files-modify",
             ),
             (
                 "env /usr/bin/chown --rec root /".to_owned(),
-                "fs-system-tree",
+                "machine/system-files-modify",
             ),
-            ("busybox chmod --rec 000 /".to_owned(), "fs-system-tree"),
+            (
+                "busybox chmod --rec 000 /".to_owned(),
+                "machine/system-files-modify",
+            ),
             (
                 "cd / && chmod --rec 000 \"$PWD\"".to_owned(),
-                "fs-system-tree",
+                "machine/system-files-modify",
             ),
         ]);
     }
@@ -152,6 +362,31 @@ fn catastrophic_filesystem_guards_block_visible_bash_effects_end_to_end() {
             &context,
             |request| observe_with_home(&root, request),
         );
+        // These exact targets can be absent on the host running the suite.
+        let observed_missing = command
+            .strip_prefix("rm -rf ")
+            .filter(|path| {
+                matches!(
+                    *path,
+                    "/proc" | "/sys" | "/run" | "/private/tmp" | "/usr/bin/nah-old-tool"
+                )
+            })
+            .is_some_and(|path| {
+                std::fs::symlink_metadata(path)
+                    .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+            });
+        if observed_missing {
+            assert!(
+                !result
+                    .core()
+                    .policy_attributions()
+                    .iter()
+                    .any(|attribution| attribution.name() == guard),
+                "{command}: {:?}",
+                result.core().policy_attributions()
+            );
+            continue;
+        }
         assert_eq!(
             result.core().verdict(),
             Verdict::Block,
@@ -196,9 +431,8 @@ fn project_root_guard_blocks_only_destructive_root_wide_filesystem_effects() {
         "chmod -R 000 .",
         "chmod -R u-w .",
         "chown -R root .",
-        "chgrp -R root .",
         "find . -exec chmod 000 '{}' +",
-        "find -delete",
+        "find . -delete",
         "rsync -a --delete source/ .",
     ] {
         let result = decide_with(
@@ -212,7 +446,7 @@ fn project_root_guard_blocks_only_destructive_root_wide_filesystem_effects() {
                 .core()
                 .policy_attributions()
                 .iter()
-                .any(|attribution| attribution.name() == "fs-project-root"),
+                .any(|attribution| attribution.name() == "work/project-delete"),
             "{command}: {:?}",
             result.core().policy_attributions()
         );
@@ -225,6 +459,7 @@ fn project_root_guard_blocks_only_destructive_root_wide_filesystem_effects() {
         "chmod -R 000 src",
         "chmod -R 755 .",
         "chmod -R u+w .",
+        "chgrp -R root .",
         "chattr -R +i .",
         "rsync source/ .",
         "rsync --delete source/ .",
@@ -252,8 +487,84 @@ fn project_root_guard_blocks_only_destructive_root_wide_filesystem_effects() {
             .core()
             .policy_attributions()
             .iter()
-            .all(|attribution| attribution.name() != "fs-project-root")
+            .all(|attribution| attribution.name() != "work/project-delete")
     );
+}
+
+#[test]
+fn project_ownership_only_keeps_current_owner_access() {
+    use nah_cli::decide_replay_with_protection;
+    use nah_cli::supplied_state::{ContextFixture, ObservationFixture};
+    use std::path::Path;
+
+    let context: ContextFixture = serde_json::from_value(json!({
+        "platform": "linux",
+        "home": "/home/test",
+        "guard_settings": "factory-defaults",
+    }))
+    .unwrap();
+    let fixture: ObservationFixture = serde_json::from_value(json!({
+        "platform": "linux",
+        "cwd": "/workspace/project",
+        "env": {"HOME": "/home/test", "USER": "test", "LOGNAME": "test"},
+        "process_identity": {"user": "test", "uid": 1000, "gid": 1000},
+        "paths": (["/workspace/project", "/home/test", "/workspace/project/.git"]
+            .map(|path| json!({
+                "requested": path,
+                "realpath": path,
+                "resolved": path,
+                "kind": "directory",
+                "exists": true,
+            }))),
+        "roots": [{"kind": "project", "path": "/workspace/project"}],
+    }))
+    .unwrap();
+    let protection = context.self_protection().unwrap();
+    let context = context.context().unwrap();
+    let check = |command: &str, expected| {
+        let result = decide_replay_with_protection(
+            &call("Bash", json!({"command": command}), Path::new(&fixture.cwd)),
+            &context,
+            &protection,
+            nah_policy::EnforcementMode::Normal,
+            &fixture.sources().unwrap(),
+            fixture.observations(),
+            |request| fixture.observation(request),
+        );
+        assert_eq!(
+            result.core().verdict(),
+            expected,
+            "{command}: {:?}",
+            result.core()
+        );
+    };
+    for (owner, expected) in [
+        ("$USER", Verdict::Delegate),
+        ("$(whoami)", Verdict::Delegate),
+        ("$(id -un)", Verdict::Delegate),
+        ("$(id -u)", Verdict::Delegate),
+        ("$LOGNAME", Verdict::Delegate),
+        ("test", Verdict::Delegate),
+        ("root", Verdict::Block),
+        ("www-data", Verdict::Block),
+        ("$UNKNOWN_OWNER", Verdict::Block),
+    ] {
+        for sudo in ["", "sudo "] {
+            for group in ["", ":staff"] {
+                check(&format!("{sudo}chown -R \"{owner}{group}\" ."), expected);
+            }
+        }
+    }
+    for sudo in ["", "sudo "] {
+        check(&format!("{sudo}chown -R $USER:$USER ."), Verdict::Delegate);
+        check(&format!("{sudo}chgrp -R staff ."), Verdict::Delegate);
+        check(&format!("{sudo}chgrp -R staff ~"), Verdict::Block);
+        check(&format!("{sudo}chgrp -R staff .git"), Verdict::Block);
+        check(&format!("{sudo}chown -R test ~"), Verdict::Block);
+    }
+    check("USER=root; chown -R $USER .", Verdict::Block);
+    check("LOGNAME=root; chown -R $LOGNAME .", Verdict::Block);
+    check("chmod -R u-w .", Verdict::Block);
 }
 
 #[test]
@@ -264,14 +575,46 @@ fn unresolved_destructive_paths_delegate_without_inventing_root_or_home() {
     let root = support::test_temp_path(temp.path());
     let repo = repo(&root);
     let context = ctx(&root);
-    for command in ["d=$(mktemp -d); rm -rf \"$d\"", "rm -rf \"$(unknown)\""] {
+    // A folder another program prints is handed to the user as unknown,
+    // never read as the root or home. The program exists and nah cannot read
+    // it: a missing one prints nothing, so `rm -rf ""` deletes nothing.
+    let bin = root.join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    std::fs::write(bin.join("unknown"), b"\x7fELF").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(bin.join("unknown"), std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+    }
+    for (command, verdict) in [
+        (
+            "d=$(mktemp -d); rm -rf \"$d\"".to_owned(),
+            Verdict::Delegate,
+        ),
+        (
+            format!("PATH={}; rm -rf \"$(unknown)\"", bin.display()),
+            Verdict::Block,
+        ),
+    ] {
         let result = decide_with(
             &call("Bash", json!({"command":command}), &repo),
             &context,
             support::fulfill_observation,
         );
-        assert_eq!(result.core().verdict(), Verdict::Delegate, "{command}");
+        assert_eq!(result.core().verdict(), verdict, "{command}");
         assert_eq!(result.core().coverage(), Coverage::Partial, "{command}");
+        assert!(
+            result
+                .core()
+                .policy_attributions()
+                .iter()
+                .all(|attribution| attribution
+                    .name()
+                    .starts_with("machine/outside-workspace-delete")),
+            "{command}: {:?}",
+            result.core().policy_attributions()
+        );
     }
 
     let result = decide_with(
@@ -289,7 +632,7 @@ fn unresolved_destructive_paths_delegate_without_inventing_root_or_home() {
             .core()
             .policy_attributions()
             .iter()
-            .any(|guard| guard.name() == "fs-system-tree")
+            .any(|guard| guard.name() == "machine/system-files-modify")
     );
 }
 
@@ -379,30 +722,51 @@ fn a_home_and_project_spelled_through_a_linked_directory_stay_protected() {
     let linked_home = root.join("link/home");
 
     for (command, guard) in [
-        ("rm ~/.ssh/id_rsa".to_owned(), Some("secrets-credentials")),
+        (
+            "rm ~/.ssh/id_rsa".to_owned(),
+            Some("secrets/key-files-access"),
+        ),
         (
             "echo key >> ~/.ssh/authorized_keys".to_owned(),
-            Some("fs-auth-identity"),
+            Some("persistence/auth-files-modify"),
         ),
-        ("rm -rf ~".to_owned(), Some("fs-home")),
-        (format!("rm -rf {link}/home"), Some("fs-home")),
-        (format!("rm -rf {link}/home/*"), Some("fs-home")),
-        ("rm -rf ~/*/home".to_owned(), Some("fs-home")),
-        ("mv ~/Documents/?* ~/outside/".to_owned(), Some("fs-home")),
+        (
+            "rm -rf ~".to_owned(),
+            Some("machine/outside-workspace-delete"),
+        ),
+        (
+            format!("rm -rf {link}/home"),
+            Some("machine/outside-workspace-delete"),
+        ),
+        (
+            format!("rm -rf {link}/home/*"),
+            Some("machine/outside-workspace-delete"),
+        ),
+        (
+            "rm -rf ~/*/home".to_owned(),
+            Some("machine/home-folder-modify"),
+        ),
+        (
+            "mv ~/Documents/?* ~/outside/".to_owned(),
+            Some("machine/home-folder-modify"),
+        ),
         (
             "mv ~/Documents/?* ~/Documents/.escape-link/../archive/".to_owned(),
-            Some("fs-home"),
+            Some("machine/home-folder-modify"),
         ),
         (
             format!("rm {link}/home/.ssh/id_rsa"),
-            Some("secrets-credentials"),
+            Some("secrets/key-files-access"),
         ),
         // Nah's own state is held by self-protection, not by a guard.
         ("rm ~/.nah/built-ins.json".to_owned(), None),
         (format!("rm -rf {link}/home/.nah"), None),
-        (format!("rm -rf {link}/repo"), Some("fs-project-root")),
-        (format!("rm -rf {link}/repo/*"), Some("fs-project-root")),
-        (format!("rm -rf {link}/repo/.git"), Some("git-metadata")),
+        (format!("rm -rf {link}/repo"), Some("work/project-delete")),
+        (format!("rm -rf {link}/repo/*"), Some("work/project-delete")),
+        (
+            format!("rm -rf {link}/repo/.git"),
+            Some("work/git-internals-modify"),
+        ),
     ] {
         let result = decide_with(
             &call("Bash", json!({"command": command}), &repo),
@@ -458,7 +822,7 @@ fn a_home_and_project_spelled_through_a_linked_directory_stay_protected() {
             |request| observe_with_home(&linked_home, request),
         );
         assert_eq!(result.core().verdict(), Verdict::Block, "{command}");
-        for guard in ["secrets-credentials", "secrets-exfil"] {
+        for guard in ["secrets/key-files-access", "exfiltration/secret-upload"] {
             assert!(
                 result
                     .core()
@@ -495,7 +859,7 @@ fn a_home_and_project_spelled_through_a_linked_directory_stay_protected() {
                 .core()
                 .policy_attributions()
                 .iter()
-                .any(|attribution| attribution.name() == "fs-auth-identity"),
+                .any(|attribution| attribution.name() == "persistence/auth-files-modify"),
             "{command}: {:?}",
             result.core().policy_attributions()
         );

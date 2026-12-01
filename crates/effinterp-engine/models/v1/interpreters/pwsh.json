@@ -1,0 +1,1351 @@
+{
+  "schema": "effinterp/model/v1",
+  "identity": "blake3:31d71ec98d35f1b5e2a06d23982f05ea653fe2b28ff3356658025a7981abfa2a",
+  "provenance": {
+    "author": "human",
+    "sources": [
+      {
+        "uri": "fixture:tests/fixtures/model_tranche/tranche_sources.json#p18b/interpreters/pwsh@v1",
+        "digest": "blake3:e9b900ce7e8df254457a5c0080aea761ee60aeeae10ef4d29d65a51c38139b98"
+      }
+    ]
+  },
+  "applicability": {
+    "platforms": [
+      {
+        "kind": "any"
+      }
+    ],
+    "versions": [
+      {
+        "target": "pwsh",
+        "requirement": "reviewed-exact-surface@2026-08-26"
+      }
+    ]
+  },
+  "assurance": "fixture_verified",
+  "evidence": {
+    "fixtures": [
+      {
+        "kind": "fact_assertions",
+        "name": "p18b/interpreters/pwsh@v1",
+        "path": "../../tests/fixtures/model_tranche/pwsh.json",
+        "digest": "blake3:138eb50a19bf5bf9c760bdd08b21d0c737f397ad74e922e3b2e1ce99e34a14fa"
+      }
+    ],
+    "negative_tests": [
+      {
+        "name": "pwsh-near-name-does-not-activate",
+        "subject": {
+          "kind": "exec",
+          "argv": [
+            "pwsh-not-the-command",
+            "/work/program.src",
+            "arg"
+          ],
+          "cwd": "/work"
+        },
+        "absent_operations": [
+          "filesystem.read"
+        ],
+        "absent_boundaries": [
+          "unrecognized_arguments"
+        ]
+      }
+    ],
+    "mutation_tests": [
+      {
+        "name": "p18b/interpreters/pwsh@v1-drop-effect",
+        "mutation": "drop_first_effect"
+      }
+    ],
+    "expected_facts": [
+      "filesystem.delete",
+      "filesystem.read",
+      "process.code_execution"
+    ],
+    "expected_boundaries": [
+      "dynamic_source",
+      "unrecognized_arguments"
+    ]
+  },
+  "entries": [
+    {
+      "kind": "command",
+      "single_dash_long_flags": true,
+      "id": "p18b/interpreters/pwsh@v1",
+      "commands": [
+        "pwsh"
+      ],
+      "fragments": [],
+      "flags": [
+        {
+          "names": [
+            "-Command",
+            "-c",
+            "-co",
+            "-com",
+            "-comm",
+            "-comma",
+            "-comman"
+          ],
+          "takes_value": true
+        },
+        {
+          "names": [
+            "-EncodedCommand",
+            "-e",
+            "-ec",
+            "-en",
+            "-enc",
+            "-enco",
+            "-encod",
+            "-encode",
+            "-encoded",
+            "-encodedc",
+            "-encodedco",
+            "-encodedcom",
+            "-encodedcomm",
+            "-encodedcomma",
+            "-encodedcomman"
+          ],
+          "takes_value": false
+        },
+        {
+          "names": [
+            "-ConfigurationFile",
+            "-ConfigurationName",
+            "-CustomPipeName",
+            "-EncodedArguments",
+            "-ExecutionPolicy",
+            "-InputFormat",
+            "-OutputFormat",
+            "-SettingsFile",
+            "-WindowStyle",
+            "-WorkingDirectory",
+            "-config",
+            "-ea",
+            "-ep",
+            "-if",
+            "-of",
+            "-wd"
+          ],
+          "takes_value": true
+        },
+        {
+          "names": [
+            "-File",
+            "-f",
+            "-fi",
+            "-fil"
+          ],
+          "takes_value": false
+        },
+        {
+          "names": [
+            "-Interactive",
+            "-Login",
+            "-MTA",
+            "-NoExit",
+            "-NoLogo",
+            "-NoProfile",
+            "-NoProfileLoadTime",
+            "-NonInteractive",
+            "-STA"
+          ],
+          "takes_value": false
+        },
+        {
+          "names": [
+            "--help",
+            "--version",
+            "-Help",
+            "-Version",
+            "-h",
+            "-v"
+          ],
+          "takes_value": false
+        },
+        {
+          "names": [
+            "-CommandWithArgs",
+            "-cwa"
+          ],
+          "takes_value": true
+        }
+      ],
+      "positionals": [
+        {
+          "name": "script",
+          "index": 0,
+          "variadic": false,
+          "required": false,
+          "unless_value_flags": []
+        }
+      ],
+      "mutually_exclusive": [],
+      "effects": [
+        {
+          "source": {
+            "kind": "positional",
+            "name": "script"
+          },
+          "when": {
+            "literal_values": [
+              {
+                "source": {
+                  "kind": "argument",
+                  "index": 1
+                },
+                "shape": {
+                  "kind": "one_of",
+                  "values": [
+                    "-?",
+                    "/?",
+                    "--help",
+                    "--version",
+                    "-Help",
+                    "-Version",
+                    "-h",
+                    "-v"
+                  ]
+                },
+                "allow_missing": false,
+                "matches": false
+              }
+            ],
+            "flag_present": [],
+            "flag_absent": [
+              "-c",
+              "-Command",
+              "-EncodedCommand",
+              "-File",
+              "-co",
+              "-com",
+              "-comm",
+              "-comma",
+              "-comman",
+              "-e",
+              "-ec",
+              "-en",
+              "-enc",
+              "-enco",
+              "-encod",
+              "-encode",
+              "-encoded",
+              "-encodedc",
+              "-encodedco",
+              "-encodedcom",
+              "-encodedcomm",
+              "-encodedcomma",
+              "-encodedcomman",
+              "-f",
+              "-fi",
+              "-fil"
+            ],
+            "flag_value_present": [],
+            "flag_value_absent": [],
+            "reads_stdin": false
+          },
+          "skip_literals": [
+            "-",
+            "/?"
+          ],
+          "emit": [
+            {
+              "operation": "filesystem.read",
+              "resource": {
+                "kind": "filesystem",
+                "path": {
+                  "kind": "current"
+                }
+              },
+              "attributes": {},
+              "modality": "may"
+            },
+            {
+              "operation": "process.code_execution",
+              "resource": {
+                "kind": "process",
+                "executable": {
+                  "kind": "argument",
+                  "index": 0
+                },
+                "argv": []
+              },
+              "attributes": {
+                "source": {
+                  "kind": "constant_string",
+                  "value": "file"
+                }
+              },
+              "modality": "may"
+            }
+          ]
+        },
+        {
+          "source": {
+            "kind": "argument",
+            "index": 0
+          },
+          "when": {
+            "literal_values": [
+              {
+                "source": {
+                  "kind": "argument",
+                  "index": 1
+                },
+                "shape": {
+                  "kind": "one_of",
+                  "values": [
+                    "-?",
+                    "/?"
+                  ]
+                },
+                "allow_missing": false,
+                "matches": false
+              }
+            ],
+            "flag_present": [],
+            "flag_absent": [
+              "-c",
+              "-Command",
+              "-EncodedCommand",
+              "-File",
+              "-co",
+              "-com",
+              "-comm",
+              "-comma",
+              "-comman",
+              "-e",
+              "-ec",
+              "-en",
+              "-enc",
+              "-enco",
+              "-encod",
+              "-encode",
+              "-encoded",
+              "-encodedc",
+              "-encodedco",
+              "-encodedcom",
+              "-encodedcomm",
+              "-encodedcomma",
+              "-encodedcomman",
+              "-Help",
+              "--help",
+              "-h",
+              "-Version",
+              "-v",
+              "--version",
+              "-f",
+              "-fi",
+              "-fil",
+              "-CommandWithArgs",
+              "-cwa"
+            ],
+            "flag_value_present": [],
+            "flag_value_absent": [],
+            "max_operands": 0,
+            "reads_stdin": false
+          },
+          "skip_literals": [],
+          "emit": [
+            {
+              "operation": "process.code_execution",
+              "resource": {
+                "kind": "process",
+                "executable": {
+                  "kind": "argument",
+                  "index": 0
+                },
+                "argv": []
+              },
+              "attributes": {
+                "source": {
+                  "kind": "constant_string",
+                  "value": "stdin"
+                }
+              },
+              "modality": "may"
+            }
+          ]
+        }
+      ],
+      "invocations": [],
+      "bindings": [],
+      "boundaries": [
+        {
+          "when": {
+            "literal_values": [
+              {
+                "source": {
+                  "kind": "argument",
+                  "index": 1
+                },
+                "shape": {
+                  "kind": "one_of",
+                  "values": [
+                    "-?",
+                    "/?"
+                  ]
+                },
+                "allow_missing": false,
+                "matches": false
+              }
+            ],
+            "flag_present": [],
+            "flag_absent": [
+              "-c",
+              "-Command",
+              "-EncodedCommand",
+              "-File",
+              "-co",
+              "-com",
+              "-comm",
+              "-comma",
+              "-comman",
+              "-e",
+              "-ec",
+              "-en",
+              "-enc",
+              "-enco",
+              "-encod",
+              "-encode",
+              "-encoded",
+              "-encodedc",
+              "-encodedco",
+              "-encodedcom",
+              "-encodedcomm",
+              "-encodedcomma",
+              "-encodedcomman",
+              "-Help",
+              "--help",
+              "-h",
+              "-Version",
+              "-v",
+              "--version",
+              "-f",
+              "-fi",
+              "-fil",
+              "-CommandWithArgs",
+              "-cwa"
+            ],
+            "flag_value_present": [],
+            "flag_value_absent": [],
+            "max_operands": 0,
+            "reads_stdin": false
+          },
+          "reason": "dynamic_source",
+          "class": "unresolved",
+          "domains": [
+            "filesystem",
+            "process"
+          ]
+        }
+      ],
+      "unsupported": {
+        "reason": "unrecognized_arguments",
+        "class": "unmodeled",
+        "domains": [
+          "filesystem",
+          "process"
+        ],
+        "unknown_flags": true,
+        "extra_operands": true
+      },
+      "subcommands": [],
+      "modes": [
+        {
+          "name": "explicit-stdin",
+          "when": {
+            "literal_values": [
+              {
+                "source": {
+                  "kind": "argument",
+                  "index": 1
+                },
+                "shape": {
+                  "kind": "one_of",
+                  "values": [
+                    "-?",
+                    "/?",
+                    "--help",
+                    "--version",
+                    "-Help",
+                    "-Version",
+                    "-h",
+                    "-v"
+                  ]
+                },
+                "allow_missing": false,
+                "matches": false
+              }
+            ],
+            "flag_present": [],
+            "flag_absent": [
+              "-c",
+              "-Command",
+              "-EncodedCommand",
+              "-File",
+              "-co",
+              "-com",
+              "-comm",
+              "-comma",
+              "-comman",
+              "-e",
+              "-ec",
+              "-en",
+              "-enc",
+              "-enco",
+              "-encod",
+              "-encode",
+              "-encoded",
+              "-encodedc",
+              "-encodedco",
+              "-encodedcom",
+              "-encodedcomm",
+              "-encodedcomma",
+              "-encodedcomman",
+              "-f",
+              "-fi",
+              "-fil",
+              "-CommandWithArgs",
+              "-cwa"
+            ],
+            "flag_value_present": [],
+            "flag_value_absent": [],
+            "reads_stdin": true
+          },
+          "flags": [],
+          "positionals": [
+            {
+              "name": "stdin",
+              "index": 0,
+              "allowed_literals": [
+                "-"
+              ],
+              "variadic": false,
+              "required": true,
+              "unless_value_flags": []
+            }
+          ],
+          "mutually_exclusive": [],
+          "effects": [
+            {
+              "source": {
+                "kind": "positional",
+                "name": "stdin"
+              },
+              "when": {
+                "flag_present": [],
+                "flag_absent": [],
+                "flag_value_present": [],
+                "flag_value_absent": [],
+                "reads_stdin": false
+              },
+              "skip_literals": [],
+              "emit": [
+                {
+                  "operation": "process.code_execution",
+                  "resource": {
+                    "kind": "process",
+                    "executable": {
+                      "kind": "argument",
+                      "index": 0
+                    },
+                    "argv": []
+                  },
+                  "attributes": {
+                    "source": {
+                      "kind": "constant_string",
+                      "value": "stdin"
+                    }
+                  },
+                  "modality": "may"
+                }
+              ]
+            }
+          ],
+          "invocations": [],
+          "bindings": [],
+          "boundaries": [
+            {
+              "when": {
+                "flag_present": [],
+                "flag_absent": [],
+                "flag_value_present": [],
+                "flag_value_absent": [],
+                "reads_stdin": false
+              },
+              "reason": "dynamic_source",
+              "class": "unresolved",
+              "domains": [
+                "filesystem",
+                "process"
+              ]
+            }
+          ]
+        },
+        {
+          "name": "command",
+          "when": {
+            "literal_values": [
+              {
+                "source": {
+                  "kind": "argument",
+                  "index": 1
+                },
+                "shape": {
+                  "kind": "one_of",
+                  "values": [
+                    "-?",
+                    "/?"
+                  ]
+                },
+                "allow_missing": false,
+                "matches": false
+              }
+            ],
+            "flag_present": [
+              "-c",
+              "-Command",
+              "-co",
+              "-com",
+              "-comm",
+              "-comma",
+              "-comman"
+            ],
+            "flag_absent": [
+              "-Help",
+              "--help",
+              "-h",
+              "-Version",
+              "-v",
+              "--version",
+              "-File",
+              "-f",
+              "-fi",
+              "-fil",
+              "-CommandWithArgs",
+              "-cwa"
+            ],
+            "flag_value_present": [],
+            "flag_value_absent": [],
+            "reads_stdin": false
+          },
+          "nested_source": [
+            {
+              "when": {
+                "literal_values": [
+                  {
+                    "source": {
+                      "kind": "flag_values",
+                      "flags": [
+                        "-c",
+                        "-Command",
+                        "-co",
+                        "-com",
+                        "-comm",
+                        "-comma",
+                        "-comman"
+                      ]
+                    },
+                    "shape": {
+                      "kind": "one_of",
+                      "values": [
+                        "-"
+                      ]
+                    },
+                    "allow_missing": false,
+                    "matches": false
+                  }
+                ],
+                "flag_present": [],
+                "flag_absent": [],
+                "flag_value_present": [],
+                "flag_value_absent": [],
+                "reads_stdin": false
+              },
+              "language": "powershell",
+              "from": {
+                "kind": "flag_tail",
+                "flags": [
+                  "-c",
+                  "-Command",
+                  "-co",
+                  "-com",
+                  "-comm",
+                  "-comma",
+                  "-comman",
+                  "-CommandWithArgs",
+                  "-cwa"
+                ]
+              }
+            }
+          ],
+          "flags": [],
+          "positionals": [],
+          "mutually_exclusive": [],
+          "effects": [
+            {
+              "source": {
+                "kind": "flag_values",
+                "flags": [
+                  "-c",
+                  "-Command",
+                  "-co",
+                  "-com",
+                  "-comm",
+                  "-comma",
+                  "-comman"
+                ]
+              },
+              "when": {
+                "flag_present": [],
+                "flag_absent": [],
+                "flag_value_present": [],
+                "flag_value_absent": [],
+                "reads_stdin": false
+              },
+              "skip_literals": [
+                "-"
+              ],
+              "emit": [
+                {
+                  "operation": "process.code_execution",
+                  "resource": {
+                    "kind": "process",
+                    "executable": {
+                      "kind": "argument",
+                      "index": 0
+                    },
+                    "argv": []
+                  },
+                  "attributes": {
+                    "source": {
+                      "kind": "constant_string",
+                      "value": "argument"
+                    }
+                  },
+                  "modality": "may"
+                }
+              ]
+            }
+          ],
+          "invocations": [],
+          "bindings": []
+        },
+        {
+          "name": "command-stdin",
+          "when": {
+            "literal_values": [
+              {
+                "source": {
+                  "kind": "argument",
+                  "index": 1
+                },
+                "shape": {
+                  "kind": "one_of",
+                  "values": [
+                    "-?",
+                    "/?"
+                  ]
+                },
+                "allow_missing": false,
+                "matches": false
+              }
+            ],
+            "flag_value_equals": [
+              {
+                "flags": [
+                  "-c",
+                  "-Command",
+                  "-co",
+                  "-com",
+                  "-comm",
+                  "-comma",
+                  "-comman"
+                ],
+                "value": "-"
+              }
+            ],
+            "flag_present": [],
+            "flag_absent": [
+              "-Help",
+              "--help",
+              "-h",
+              "-Version",
+              "-v",
+              "--version",
+              "-File",
+              "-f",
+              "-fi",
+              "-fil",
+              "-CommandWithArgs",
+              "-cwa"
+            ],
+            "flag_value_present": [],
+            "flag_value_absent": [],
+            "reads_stdin": false
+          },
+          "flags": [],
+          "positionals": [],
+          "mutually_exclusive": [],
+          "effects": [
+            {
+              "source": {
+                "kind": "flag_values",
+                "flags": [
+                  "-c",
+                  "-Command",
+                  "-co",
+                  "-com",
+                  "-comm",
+                  "-comma",
+                  "-comman"
+                ]
+              },
+              "when": {
+                "flag_present": [],
+                "flag_absent": [],
+                "flag_value_present": [],
+                "flag_value_absent": [],
+                "reads_stdin": false
+              },
+              "skip_literals": [],
+              "emit": [
+                {
+                  "operation": "process.code_execution",
+                  "resource": {
+                    "kind": "process",
+                    "executable": {
+                      "kind": "argument",
+                      "index": 0
+                    },
+                    "argv": []
+                  },
+                  "attributes": {
+                    "source": {
+                      "kind": "constant_string",
+                      "value": "stdin"
+                    }
+                  },
+                  "modality": "may"
+                }
+              ]
+            }
+          ],
+          "invocations": [],
+          "bindings": [],
+          "boundaries": [
+            {
+              "when": {
+                "flag_present": [],
+                "flag_absent": [],
+                "flag_value_present": [],
+                "flag_value_absent": [],
+                "reads_stdin": false
+              },
+              "reason": "dynamic_source",
+              "class": "unresolved",
+              "domains": [
+                "filesystem",
+                "process"
+              ]
+            }
+          ]
+        },
+        {
+          "name": "encoded-command",
+          "when": {
+            "literal_values": [
+              {
+                "source": {
+                  "kind": "argument",
+                  "index": 1
+                },
+                "shape": {
+                  "kind": "one_of",
+                  "values": [
+                    "-?",
+                    "/?"
+                  ]
+                },
+                "allow_missing": false,
+                "matches": false
+              }
+            ],
+            "flag_present": [
+              "-EncodedCommand",
+              "-e",
+              "-ec",
+              "-en",
+              "-enc",
+              "-enco",
+              "-encod",
+              "-encode",
+              "-encoded",
+              "-encodedc",
+              "-encodedco",
+              "-encodedcom",
+              "-encodedcomm",
+              "-encodedcomma",
+              "-encodedcomman"
+            ],
+            "flag_absent": [
+              "-Help",
+              "--help",
+              "-h",
+              "-Version",
+              "-v",
+              "--version"
+            ],
+            "flag_value_present": [],
+            "flag_value_absent": [],
+            "reads_stdin": false
+          },
+          "flags": [],
+          "positionals": [
+            {
+              "name": "code",
+              "index": 0,
+              "variadic": false,
+              "required": true,
+              "unless_value_flags": []
+            }
+          ],
+          "mutually_exclusive": [],
+          "effects": [
+            {
+              "source": {
+                "kind": "positional",
+                "name": "code"
+              },
+              "when": {
+                "flag_present": [],
+                "flag_absent": [],
+                "flag_value_present": [],
+                "flag_value_absent": [],
+                "reads_stdin": false
+              },
+              "skip_literals": [],
+              "emit": [
+                {
+                  "operation": "process.code_execution",
+                  "resource": {
+                    "kind": "process",
+                    "executable": {
+                      "kind": "argument",
+                      "index": 0
+                    },
+                    "argv": []
+                  },
+                  "attributes": {
+                    "encoding": {
+                      "kind": "constant_string",
+                      "value": "base64"
+                    },
+                    "source": {
+                      "kind": "constant_string",
+                      "value": "argument"
+                    }
+                  },
+                  "modality": "may"
+                }
+              ]
+            }
+          ],
+          "invocations": [],
+          "bindings": [],
+          "boundaries": [
+            {
+              "when": {
+                "flag_present": [],
+                "flag_absent": [],
+                "flag_value_present": [],
+                "flag_value_absent": [],
+                "reads_stdin": false
+              },
+              "reason": "dynamic_source",
+              "class": "unresolved",
+              "domains": [
+                "filesystem",
+                "process"
+              ]
+            }
+          ]
+        },
+        {
+          "name": "file",
+          "when": {
+            "literal_values": [
+              {
+                "source": {
+                  "kind": "argument",
+                  "index": 1
+                },
+                "shape": {
+                  "kind": "one_of",
+                  "values": [
+                    "-?",
+                    "/?",
+                    "--help",
+                    "--version",
+                    "-Help",
+                    "-Version",
+                    "-h",
+                    "-v"
+                  ]
+                },
+                "allow_missing": false,
+                "matches": false
+              }
+            ],
+            "flag_present": [
+              "-File",
+              "-f",
+              "-fi",
+              "-fil"
+            ],
+            "flag_absent": [],
+            "flag_value_present": [],
+            "flag_value_absent": [],
+            "reads_stdin": false
+          },
+          "flags": [],
+          "positionals": [
+            {
+              "name": "file",
+              "index": 0,
+              "variadic": false,
+              "required": true,
+              "unless_value_flags": []
+            }
+          ],
+          "mutually_exclusive": [],
+          "effects": [
+            {
+              "source": {
+                "kind": "positional",
+                "name": "file"
+              },
+              "when": {
+                "flag_present": [],
+                "flag_absent": [],
+                "flag_value_present": [],
+                "flag_value_absent": [],
+                "reads_stdin": false
+              },
+              "skip_literals": [
+                "-"
+              ],
+              "emit": [
+                {
+                  "operation": "filesystem.read",
+                  "resource": {
+                    "kind": "filesystem",
+                    "path": {
+                      "kind": "current"
+                    }
+                  },
+                  "attributes": {},
+                  "modality": "may"
+                },
+                {
+                  "operation": "process.code_execution",
+                  "resource": {
+                    "kind": "process",
+                    "executable": {
+                      "kind": "argument",
+                      "index": 0
+                    },
+                    "argv": []
+                  },
+                  "attributes": {
+                    "source": {
+                      "kind": "constant_string",
+                      "value": "file"
+                    }
+                  },
+                  "modality": "may"
+                }
+              ]
+            }
+          ],
+          "invocations": [],
+          "bindings": [],
+          "boundaries": [
+            {
+              "when": {
+                "flag_present": [],
+                "flag_absent": [],
+                "flag_value_present": [],
+                "flag_value_absent": [],
+                "reads_stdin": false
+              },
+              "reason": "dynamic_source",
+              "class": "unresolved",
+              "domains": [
+                "filesystem",
+                "process"
+              ]
+            }
+          ]
+        },
+        {
+          "name": "file-stdin",
+          "when": {
+            "literal_values": [
+              {
+                "source": {
+                  "kind": "argument",
+                  "index": 1
+                },
+                "shape": {
+                  "kind": "one_of",
+                  "values": [
+                    "-?",
+                    "/?",
+                    "--help",
+                    "--version",
+                    "-Help",
+                    "-Version",
+                    "-h",
+                    "-v"
+                  ]
+                },
+                "allow_missing": false,
+                "matches": false
+              }
+            ],
+            "flag_present": [
+              "-File",
+              "-f",
+              "-fi",
+              "-fil"
+            ],
+            "flag_absent": [],
+            "flag_value_present": [],
+            "flag_value_absent": [],
+            "reads_stdin": true
+          },
+          "flags": [],
+          "positionals": [
+            {
+              "name": "stdin",
+              "index": 0,
+              "allowed_literals": [
+                "-"
+              ],
+              "variadic": false,
+              "required": true,
+              "unless_value_flags": []
+            }
+          ],
+          "mutually_exclusive": [],
+          "effects": [
+            {
+              "source": {
+                "kind": "positional",
+                "name": "stdin"
+              },
+              "when": {
+                "flag_present": [],
+                "flag_absent": [],
+                "flag_value_present": [],
+                "flag_value_absent": [],
+                "reads_stdin": false
+              },
+              "skip_literals": [],
+              "emit": [
+                {
+                  "operation": "process.code_execution",
+                  "resource": {
+                    "kind": "process",
+                    "executable": {
+                      "kind": "argument",
+                      "index": 0
+                    },
+                    "argv": []
+                  },
+                  "attributes": {
+                    "source": {
+                      "kind": "constant_string",
+                      "value": "stdin"
+                    }
+                  },
+                  "modality": "may"
+                }
+              ]
+            }
+          ],
+          "invocations": [],
+          "bindings": []
+        },
+        {
+          "name": "command-with-args",
+          "when": {
+            "literal_values": [
+              {
+                "source": {
+                  "kind": "argument",
+                  "index": 1
+                },
+                "shape": {
+                  "kind": "one_of",
+                  "values": [
+                    "-?",
+                    "/?",
+                    "--help",
+                    "--version",
+                    "-Help",
+                    "-Version",
+                    "-h",
+                    "-v"
+                  ]
+                },
+                "allow_missing": false,
+                "matches": false
+              }
+            ],
+            "flag_present": [
+              "-CommandWithArgs",
+              "-cwa"
+            ],
+            "flag_absent": [
+              "-File",
+              "-f",
+              "-fi",
+              "-fil"
+            ],
+            "flag_value_present": [],
+            "flag_value_absent": [],
+            "max_operands": 0,
+            "reads_stdin": false
+          },
+          "flags": [],
+          "positionals": [],
+          "mutually_exclusive": [],
+          "effects": [
+            {
+              "source": {
+                "kind": "flag_values",
+                "flags": [
+                  "-CommandWithArgs",
+                  "-cwa"
+                ]
+              },
+              "when": {
+                "flag_present": [],
+                "flag_absent": [],
+                "flag_value_present": [],
+                "flag_value_absent": [],
+                "reads_stdin": false
+              },
+              "skip_literals": [
+                "-"
+              ],
+              "emit": [
+                {
+                  "operation": "process.code_execution",
+                  "resource": {
+                    "kind": "process",
+                    "executable": {
+                      "kind": "argument",
+                      "index": 0
+                    },
+                    "argv": []
+                  },
+                  "attributes": {
+                    "source": {
+                      "kind": "constant_string",
+                      "value": "argument"
+                    }
+                  },
+                  "modality": "may"
+                }
+              ]
+            }
+          ],
+          "invocations": [],
+          "bindings": [],
+          "boundaries": [
+            {
+              "when": {
+                "flag_present": [],
+                "flag_absent": [],
+                "flag_value_present": [],
+                "flag_value_absent": [],
+                "reads_stdin": false
+              },
+              "reason": "dynamic_source",
+              "class": "unresolved",
+              "domains": [
+                "filesystem",
+                "process"
+              ]
+            }
+          ]
+        },
+        {
+          "name": "display",
+          "when": {
+            "flag_present": [
+              "-Help",
+              "--help",
+              "-h",
+              "-Version",
+              "-v",
+              "--version"
+            ],
+            "flag_absent": [],
+            "flag_value_present": [],
+            "flag_value_absent": [],
+            "reads_stdin": false
+          },
+          "inert": true,
+          "flags": [],
+          "positionals": [],
+          "mutually_exclusive": [],
+          "effects": [],
+          "invocations": [],
+          "bindings": []
+        },
+        {
+          "name": "punctuation-help",
+          "when": {
+            "literal_values": [
+              {
+                "source": {
+                  "kind": "argument",
+                  "index": 1
+                },
+                "shape": {
+                  "kind": "one_of",
+                  "values": [
+                    "-?",
+                    "/?"
+                  ]
+                },
+                "allow_missing": false,
+                "matches": true
+              }
+            ],
+            "flag_present": [],
+            "flag_absent": [],
+            "flag_value_present": [],
+            "flag_value_absent": [],
+            "reads_stdin": false
+          },
+          "inert": true,
+          "flags": [],
+          "positionals": [],
+          "mutually_exclusive": [],
+          "effects": [],
+          "invocations": [],
+          "bindings": []
+        }
+      ]
+    }
+  ]
+}

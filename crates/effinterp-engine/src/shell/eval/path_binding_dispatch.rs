@@ -8,10 +8,12 @@ use effinterp_proto::ExecutionNodeRef;
 
 use crate::builder::PlanBuilder;
 use crate::control_flow::SiteFacts;
+use crate::limits::AnalysisLimits;
 use crate::models::StdinValue;
 use crate::shell::name_tables::{FunctionBinding, PathBindings};
-use crate::shell::parse::Simple;
+use crate::shell::parse::ShellSimpleCommand;
 use crate::shell::shell_env::ShellEnv;
+use crate::shell::working_directory::WorkingDirectory;
 use crate::shell::{Converted, Shell, Termination};
 
 use super::conditional_shell_state::ConditionalShellState;
@@ -26,7 +28,7 @@ impl Shell<'_> {
         &self,
         builder: &mut PlanBuilder,
         env: &mut ShellEnv,
-        cmd: &Simple,
+        cmd: &ShellSimpleCommand,
         converted: &[Converted],
         name: &str,
         first_retained_token: Option<usize>,
@@ -60,6 +62,7 @@ impl Shell<'_> {
                 env,
                 &bindings,
                 persist,
+                self.nest.limits,
                 &mut dispatch,
                 |env, alias| {
                     match alias {
@@ -104,8 +107,15 @@ impl Shell<'_> {
                     env.readonly_functions.remove(name);
                 }
             };
-            let dispatched =
-                for_each_path_binding(builder, env, &paths, persist, &mut dispatch, install);
+            let dispatched = for_each_path_binding(
+                builder,
+                env,
+                &paths,
+                persist,
+                self.nest.limits,
+                &mut dispatch,
+                install,
+            );
             install(env, &saved);
             env.function_alternatives.insert(name.to_string(), bindings);
             return Some(dispatched);
@@ -118,8 +128,15 @@ impl Shell<'_> {
                     None => env.hashed.remove(name),
                 };
             };
-            let dispatched =
-                for_each_path_binding(builder, env, &bindings, persist, &mut dispatch, install);
+            let dispatched = for_each_path_binding(
+                builder,
+                env,
+                &bindings,
+                persist,
+                self.nest.limits,
+                &mut dispatch,
+                install,
+            );
             install(env, &saved);
             env.hash_alternatives.insert(name.to_string(), bindings);
             return Some(dispatched);
@@ -135,6 +152,7 @@ fn for_each_path_binding<T>(
     env: &mut ShellEnv,
     bindings: &PathBindings<T>,
     persist: bool,
+    limits: &AnalysisLimits,
     dispatch: &mut impl FnMut(
         &mut PlanBuilder,
         &mut ShellEnv,
@@ -152,6 +170,7 @@ fn for_each_path_binding<T>(
     bool,
 ) {
     let mut state = persist.then(|| ConditionalShellState::new(env));
+    let directory = (!persist).then(|| WorkingDirectory::read(env));
     let mut execution = None;
     let mut termination = None;
     let mut all_terminate = true;
@@ -159,9 +178,12 @@ fn for_each_path_binding<T>(
     for (binding, condition) in bindings {
         if let Some(state) = &state {
             state.reset(env);
+        } else if let Some(directory) = &directory {
+            directory.clone().restore(env);
         }
         install(env, binding);
         if let Some(condition) = condition {
+            env.restrict_directory(condition, limits);
             builder.push_bound_condition(condition.clone());
         }
         let (path_execution, path_termination, path_facts, _) = dispatch(builder, env);
@@ -169,7 +191,7 @@ fn for_each_path_binding<T>(
             builder.pop_condition();
         }
         if let Some(state) = &mut state {
-            state.observe(env);
+            state.observe(env, limits);
         }
         execution = path_execution.or(execution);
         all_terminate &= path_termination.is_some();
@@ -180,7 +202,9 @@ fn for_each_path_binding<T>(
         }
     }
     if let Some(state) = state {
-        state.merge(env, false);
+        state.merge(env, false, None);
+    } else if let Some(directory) = directory {
+        directory.restore(env);
     }
     (
         execution,

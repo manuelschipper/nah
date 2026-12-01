@@ -1,0 +1,31 @@
+summary = "Blocks every force push with `--force-with-lease`, whatever the destination."
+
+replaces = ["git-history-rewrite"]
+
+description = '''
+This rule stops a force push even when it carries a lease, so a rewritten
+branch replaces the remote one only when the operator agrees. Unleased force
+pushes, leased ones to `main` or `master`, and deleting the default branch
+are `remote-code/force-push`.
+'''
+
+limits = '''
+Nah cannot tell a private feature branch from a shared one, or see whether
+anyone else pushed.
+'''
+
+default_reason = '''
+It is off by default because a leased push of a rebased feature branch is an
+everyday workflow whose risk depends on whether the branch is shared.
+'''
+
+kind = "mistake"
+
+next_step = "Push the rewritten history to a new branch instead."
+
+passes = []
+
+[[blocks]]
+row = "git-history-rewrite.lease-feature-destination"
+why = "Any leased force push matches, a feature branch included."
+tui = true

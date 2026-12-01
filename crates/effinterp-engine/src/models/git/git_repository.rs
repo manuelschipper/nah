@@ -2,10 +2,11 @@
 //! global options and environment name, discovery from the cwd, and the
 //! submodule a `submodule foreach` command runs in.
 
-use effinterp_proto::{ResourceExpr, ResourceIdentity};
+use effinterp_proto::{AttrValue, ResourceExpr, ResourceIdentity};
 
 use crate::builder::PlanBuilder;
 use crate::models::InvocationCtx;
+use crate::models::common::Attrs;
 use crate::paths::{fs_word_uses_cwd, resolve_fs_word, resolve_fs_word_with_cwd};
 use crate::value::unresolved_resource;
 use crate::word::Word;
@@ -40,6 +41,11 @@ const REPOSITORY_SELECTORS: &[&str] = &[
     "GIT_CONFIG_GLOBAL",
     "GIT_CONFIG_SYSTEM",
     "GIT_CONFIG_COUNT",
+    "GIT_CEILING_DIRECTORIES",
+    "GIT_DISCOVERY_ACROSS_FILESYSTEM",
+    "GIT_NAMESPACE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
 ];
 
 /// Whether the invocation finds its repository and configuration only by
@@ -64,7 +70,9 @@ pub(super) fn selects_by_discovery(
             ctx.environment_value("GIT_DIR"),
             Some(ResourceExpr::Literal { value }) if value == ".git"
         );
-    globals.repo_dir.is_none()
+    !globals.repository_location_unknown
+        && globals.namespace.is_none()
+        && globals.repo_dir.is_none()
         && globals.git_dir.is_none()
         && globals.work_tree.is_none()
         && !globals.configs.iter().any(|entry| include(&entry.key))
@@ -196,19 +204,123 @@ pub(super) fn git_environment_path(
     base: Option<ResourceExpr>,
 ) -> Option<ResourceExpr> {
     match ctx.environment_value(name) {
-        Some(ResourceExpr::Literal { value }) => Some(resolve_fs_word_with_cwd(
-            &Word::literal(value),
-            base.or_else(|| ctx.cwd_resource()),
-        )),
+        Some(ResourceExpr::Literal { value }) if !value.is_empty() => Some(
+            resolve_fs_word_with_cwd(&Word::literal(value), base.or_else(|| ctx.cwd_resource())),
+        ),
         Some(_) => Some(unresolved_resource("filesystem")),
         None => None,
     }
 }
 
+/// Explicit locations shared by filename and state observations. Unknown
+/// selectors leave the operation modeled but prevent a proof about its state.
+/// Bare repositories (which have no worktree), object-store overrides and
+/// alternate executables are not observed. See git(1), OPTIONS and Environment Variables.
+/// The location overrides whose values the observer can use directly.
+pub(super) fn content_repository_locations(s: &SubCtx<'_>) -> Option<Attrs> {
+    if s.globals.repository_location_unknown {
+        return None;
+    }
+    let base = worktree_base(s.globals, s.ctx);
+    let mut repository = Attrs::new();
+    let mut location = |key: &str, selected: Option<&ResourceExpr>| -> Option<()> {
+        if let Some(selected) = selected {
+            let ResourceExpr::Concrete {
+                identity: ResourceIdentity::FsPath { path },
+            } = selected
+            else {
+                return None;
+            };
+            if !crate::paths::is_absolute(path) {
+                return None;
+            }
+            repository.insert(key.into(), AttrValue::String(path.clone()));
+        }
+        Some(())
+    };
+    let git_dir = git_dir_resource(&s.repo);
+    let explicit_worktree =
+        s.globals.work_tree.is_some() || s.ctx.environment_value("GIT_WORK_TREE").is_some();
+    // Git interprets these paths during repository setup, which can change
+    // directories. Keep relative spellings for the host's Git to resolve.
+    let mut relative_metadata = false;
+    let mut metadata = Attrs::new();
+    for (key, name) in [
+        ("content_index_file", "GIT_INDEX_FILE"),
+        ("content_common_dir", "GIT_COMMON_DIR"),
+    ] {
+        if let Some(value) = s.ctx.environment_value(name) {
+            let ResourceExpr::Literal { value } = value else {
+                return None;
+            };
+            if value.is_empty() || value.contains('\0') {
+                return None;
+            }
+            relative_metadata |= !crate::paths::is_absolute(&value);
+            metadata.insert(key.into(), AttrValue::String(value));
+        }
+    }
+    let locations_known = location("content_git_dir", git_dir).is_some()
+        && location(
+            "content_work_tree",
+            explicit_worktree
+                .then(|| worktree_resource(&s.repo))
+                .flatten(),
+        )
+        .is_some()
+        && location(
+            "content_discovery_directory",
+            (relative_metadata || explicit_worktree && git_dir.is_none()).then_some(&base),
+        )
+        .is_some();
+    if !locations_known {
+        return None;
+    }
+    repository.extend(metadata);
+    // A namespace and discovery policy are scalar Git inputs, not paths.
+    // Preserve Git's exact syntax, including the ceiling list's separators.
+    let namespace = s
+        .globals
+        .namespace
+        .as_ref()
+        .map(|word| match word.as_literal() {
+            Some(value) => ResourceExpr::Literal {
+                value: value.to_owned(),
+            },
+            None => unresolved_resource("value"),
+        })
+        .or_else(|| s.ctx.environment_value("GIT_NAMESPACE"));
+    for (key, selected) in [
+        ("content_namespace", namespace),
+        (
+            "content_ceiling_directories",
+            s.ctx.environment_value("GIT_CEILING_DIRECTORIES"),
+        ),
+        (
+            "content_discovery_across_filesystem",
+            s.ctx.environment_value("GIT_DISCOVERY_ACROSS_FILESYSTEM"),
+        ),
+    ] {
+        if let Some(selected) = selected {
+            let ResourceExpr::Literal { value } = selected else {
+                return None;
+            };
+            repository.insert(key.into(), AttrValue::String(value));
+        }
+    }
+    Some(repository)
+}
+
 /// Git discovers the repository upward from the worktree its request
 /// names: no work tree or git dir is named, only a start directory.
 pub(super) fn discovers_from_worktree(globals: &Globals, ctx: &InvocationCtx<'_>) -> bool {
-    globals.work_tree.is_none()
+    !globals.repository_location_unknown
+        && ctx.environment_value("GIT_CEILING_DIRECTORIES").is_none()
+        && ctx
+            .environment_value("GIT_DISCOVERY_ACROSS_FILESYSTEM")
+            .is_none()
+        && ctx.environment_value("GIT_COMMON_DIR").is_none()
+        && globals.work_tree.is_none()
         && globals.git_dir.is_none()
         && ctx.environment_value("GIT_WORK_TREE").is_none()
         && ctx.environment_value("GIT_DIR").is_none()
@@ -260,15 +372,18 @@ pub(super) fn repo_expr(globals: &Globals, ctx: &InvocationCtx) -> ResourceExpr 
         .as_ref()
         .map(|worktree| resolve_fs_word_with_cwd(&worktree.word, Some(base.clone())))
         .or_else(|| git_environment_path(ctx, "GIT_WORK_TREE", Some(base.clone())))
-        .unwrap_or(base.clone());
+        // Explicit worktree selection takes precedence over bare mode.
+        .or_else(|| globals.bare_dir.is_none().then(|| base.clone()));
     let git_dir = globals
         .git_dir
         .as_ref()
         .map(|git_dir| resolve_fs_word_with_cwd(&git_dir.word, Some(base.clone())));
-    let git_dir = git_dir.or_else(|| git_environment_path(ctx, "GIT_DIR", Some(base.clone())));
+    let git_dir = git_dir
+        .or_else(|| git_environment_path(ctx, "GIT_DIR", Some(base.clone())))
+        .or_else(|| globals.bare_dir.clone());
     ResourceExpr::Concrete {
         identity: ResourceIdentity::GitRepository {
-            worktree: Some(Box::new(worktree)),
+            worktree: worktree.map(Box::new),
             git_dir: git_dir.map(Box::new),
             pathspec: None,
         },
@@ -328,16 +443,6 @@ pub(super) fn effective_cwd<'a>(globals: &'a Globals, ctx: &'a InvocationCtx) ->
             }
         }
     }
-}
-
-/// Git stops before running the subcommand on an empty `--git-dir` ("not a
-/// git repository") or `--work-tree` ("the empty string is not a valid
-/// path"), in either spelling; `-C ''` stays in the cwd.
-pub(super) fn empty_repository_global(s: &SubCtx<'_>) -> bool {
-    [&s.globals.git_dir, &s.globals.work_tree]
-        .into_iter()
-        .flatten()
-        .any(|global| global.word.as_literal() == Some(""))
 }
 
 /// `:/` selects the top of the working tree. Unless the work tree is named,

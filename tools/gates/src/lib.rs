@@ -80,7 +80,6 @@ pub fn allowed_nah_deps(krate: &str) -> &'static [&'static str] {
         "nah-observe" => &["nah-proto"],
         // Guards are matcher queries over the engine's plan types.
         "nah-policy" => &["nah-proto", "effinterp-matcher", "effinterp-proto"],
-        "nah-extensions" => &["nah-proto"],
         // The bridge is the only Nah crate that drives the engine. It supplies
         // the labels the matcher reads, and never depends on policy: the CLI
         // composes shipped guard evaluation with it.
@@ -94,13 +93,7 @@ pub fn allowed_nah_deps(krate: &str) -> &'static [&'static str] {
         ],
         // The CLI owns application orchestration. It may compose every
         // runtime layer, but never test tooling or the corpus harness.
-        "nah-cli" => &[
-            "nah-proto",
-            "nah-observe",
-            "nah-policy",
-            "nah-extensions",
-            "nah-effinterp",
-        ],
+        "nah-cli" => &["nah-proto", "nah-observe", "nah-policy", "nah-effinterp"],
         // The corpus harness drives the application seam from frozen
         // fixtures.
         "nah-corpus" => &["nah-proto", "nah-cli", "nah-policy", "nah-corpus-schema"],
@@ -147,8 +140,25 @@ pub fn allowed_external_deps(krate: &str) -> Option<&'static [&'static str]> {
     match krate {
         // sha2 only fingerprints observation facts in memory; icu_properties
         // and idna supply the compiled Unicode script data and punycode
-        // decoding the lookalike-host classifier reads.
-        "nah-proto" => Some(&["serde", "serde_json", "sha2", "icu_properties", "idna"]),
+        // decoding the lookalike-host classifier reads; toml parses the
+        // `pyproject.toml` text a write leaves, in memory, for the
+        // lookalike-package classifier. The credential-file classifier uses
+        // base64 for encoded key and ciphertext fields, and hcl-rs and
+        // yaml-rust2 to parse observed configuration text in memory. regex
+        // matches a recursive grep's translated pattern against observed
+        // environment-file bytes in memory.
+        "nah-proto" => Some(&[
+            "serde",
+            "serde_json",
+            "sha2",
+            "icu_properties",
+            "idna",
+            "toml",
+            "base64",
+            "hcl-rs",
+            "yaml-rust2",
+            "regex",
+        ]),
         // blake3 digests canonical plan bytes in memory; serde_path_to_error
         // locates decode failures.
         "effinterp-proto" => Some(&["serde", "serde_json", "blake3", "serde_path_to_error"]),
@@ -189,10 +199,21 @@ pub struct PathDependency {
     pub path: PathBuf,
 }
 
-/// Workspace packages via `cargo metadata`, which resolves the forms string
-/// scanning misses: `[dependencies.x]` table headers, `package = "x"`
-/// renames, and members living outside `crates/`.
-pub fn workspace_packages() -> Vec<PackageDeps> {
+pub fn workspace_crate_roots() -> Vec<PathBuf> {
+    workspace_metadata()["packages"]
+        .as_array()
+        .expect("packages array")
+        .iter()
+        .map(|pkg| {
+            Path::new(pkg["manifest_path"].as_str().expect("manifest path"))
+                .parent()
+                .expect("crate directory")
+                .to_path_buf()
+        })
+        .collect()
+}
+
+fn workspace_metadata() -> serde_json::Value {
     let out = Command::new("cargo")
         .args(["metadata", "--locked", "--no-deps", "--format-version", "1"])
         .current_dir(workspace_root())
@@ -203,8 +224,14 @@ pub fn workspace_packages() -> Vec<PackageDeps> {
         "cargo metadata failed: {}",
         String::from_utf8_lossy(&out.stderr)
     );
-    let meta: serde_json::Value =
-        serde_json::from_slice(&out.stdout).expect("parse cargo metadata");
+    serde_json::from_slice(&out.stdout).expect("parse cargo metadata")
+}
+
+/// Workspace packages via `cargo metadata`, which resolves the forms string
+/// scanning misses: `[dependencies.x]` table headers, `package = "x"`
+/// renames, and members living outside `crates/`.
+pub fn workspace_packages() -> Vec<PackageDeps> {
+    let meta = workspace_metadata();
     meta["packages"]
         .as_array()
         .expect("packages array")
@@ -555,6 +582,10 @@ pub fn pure_dependency_violations(packages: &[PackageDeps]) -> Vec<String> {
 
 /// All `.rs` files under a directory, recursively.
 pub fn rust_files(dir: &Path) -> Result<Vec<PathBuf>, String> {
+    files_matching(dir, |path| path.extension().is_some_and(|e| e == "rs"))
+}
+
+pub fn files_matching(dir: &Path, include: fn(&Path) -> bool) -> Result<Vec<PathBuf>, String> {
     let mut out = Vec::new();
     let entries = std::fs::read_dir(dir)
         .map_err(|e| format!("cannot read source directory {}: {e}", dir.display()))?;
@@ -571,8 +602,8 @@ pub fn rust_files(dir: &Path) -> Result<Vec<PathBuf>, String> {
             ));
         }
         if file_type.is_dir() {
-            out.extend(rust_files(&path)?);
-        } else if file_type.is_file() && path.extension().is_some_and(|e| e == "rs") {
+            out.extend(files_matching(&path, include)?);
+        } else if file_type.is_file() && include(&path) {
             out.push(path);
         }
     }
@@ -639,7 +670,6 @@ pub fn evidence_boundary_violations(evidence_graph: &str, bridge: &str) -> Vec<S
         "std::process",
         "std::fs",
         "std::env",
-        "consult_extensions",
     ] {
         if bridge.contains(token) {
             violations.push(format!("bridge contains side-effect token {token}"));

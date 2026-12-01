@@ -4,11 +4,11 @@ use std::path::PathBuf;
 
 use clap::{ArgGroup, Args, Parser, Subcommand, ValueEnum};
 
-use crate::runtime::Runtime;
+use crate::runtime::{HookRuntime, Runtime};
 
 const ABOUT: &str = "Guard coding-agent tool calls before they execute.";
 
-const LONG_ABOUT: &str = "nah deterministically blocks visible tool calls only when a guard proves a disaster. It never approves a call; everything else stays in the runtime's normal approval flow.";
+const LONG_ABOUT: &str = "nah checks tool calls that reach a loaded hook. Rules, self-protection, and the applicable failure policy can block a call. Delegation returns control to the runtime.";
 
 const AFTER_HELP: &str =
     "Run `nah <command> --help` for command details or `nah docs start` for setup.";
@@ -16,7 +16,7 @@ const AFTER_HELP: &str =
 #[derive(Debug, Parser)]
 #[command(
     name = "nah",
-    version,
+    version = env!("NAH_VERSION"),
     about = ABOUT,
     long_about = LONG_ABOUT,
     after_help = AFTER_HELP,
@@ -32,23 +32,79 @@ where
     I: IntoIterator<Item = T>,
     T: Into<std::ffi::OsString> + Clone,
 {
-    Cli::try_parse_from(arguments)
+    let arguments = arguments.into_iter().map(Into::into).collect::<Vec<_>>();
+    Cli::try_parse_from(&arguments).map_err(|error| {
+        match removed_1x_command_pointer(&arguments[1..]) {
+            Some(pointer) => clap::Error::raw(
+                clap::error::ErrorKind::InvalidSubcommand,
+                format!("{pointer}\n"),
+            ),
+            None => error,
+        }
+    })
+}
+
+/// The nah 1.x subcommands 2.0 removed or replaced, as the 1.x CLI at tag
+/// `v1.8.0` spelled them, each with the pointer its usage error prints
+/// instead of clap's generic one. A pointer runs nothing the 1.x command did.
+const REMOVED_1X_COMMANDS: &[(&[&str], &str)] = &[
+    (
+        &["trust"],
+        "nah 2.0 removed `nah trust`: nothing in a repository changes what nah enforces; read `nah docs configuration`",
+    ),
+    (
+        &["untrust"],
+        "nah 2.0 removed `nah untrust`: nothing in a repository changes what nah enforces; read `nah docs configuration`",
+    ),
+    (
+        &["guard", "new"],
+        "nah 2.0 removed `nah guard new`: nah runs only its built-in guards; read `nah docs configuration`",
+    ),
+    (
+        &["guard", "enable"],
+        "nah 2.0 replaced `nah guard enable` with `nah rule on <guard/rule>` and `nah guard on <guard>`; run `nah guards` for names",
+    ),
+    (
+        &["guard", "disable"],
+        "nah 2.0 replaced `nah guard disable` with `nah rule off <guard/rule>` and `nah guard off <guard>`; run `nah guards` for names",
+    ),
+    (
+        &["guard", "reset"],
+        "nah 2.0 replaced `nah guard reset` with `nah guards reset`, which returns every rule to its default",
+    ),
+];
+
+/// The removed 1.x command pointer for arguments (after the program name)
+/// that start with a removed 1.x subcommand.
+fn removed_1x_command_pointer(arguments: &[std::ffi::OsString]) -> Option<&'static str> {
+    REMOVED_1X_COMMANDS
+        .iter()
+        .find(|(spelling, _)| {
+            spelling.len() <= arguments.len()
+                && spelling
+                    .iter()
+                    .zip(arguments)
+                    .all(|(word, argument)| *argument == **word)
+        })
+        .map(|(_, pointer)| *pointer)
 }
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum Command {
-    /// Configure guards, trusted projects, and runtime integrations, and
-    /// browse recent decisions interactively.
+    /// Configure guards and runtime integrations, and browse recent decisions
+    /// interactively.
     ///
     /// Requires an interactive terminal. Guard changes are staged until
-    /// applied; trust and runtime changes require explicit confirmation.
-    /// Tab cycles Guards, Projects, Runtimes, and Log; each footer shows its
+    /// applied; runtime changes require explicit confirmation. On a managed
+    /// install it shows the operator's `sudo` command for each guard change
+    /// instead of making it.
+    /// Tab cycles Guards, Runtimes, and Log. Each footer shows its
     /// available actions.
     Tui,
 
     /// Decide one machine-provided tool call from JSON on stdin.
     ///
-    /// This is the machine-facing entry point used by runtime integrations.
+    /// This is the standalone machine-facing entry point.
     /// It waits for one versioned JSON object and EOF on stdin, then writes one
     /// `nah/decide/v1` decision JSON object to stdout.
     ///
@@ -57,65 +113,111 @@ pub(crate) enum Command {
     ///
     /// `cwd` must be an absolute path. Exit 1 means block, 2 means delegate,
     /// 3 means no valid decision body could be produced, and 4 means the CLI
-    /// invocation itself was invalid. Evaluation failures after valid input
-    /// delegate unless another guard blocks. Humans should use
+    /// invocation itself was invalid. Some refusals block by default.
+    /// Other failed evaluations can block when available evidence suggests
+    /// an enabled rule. Humans should use
     /// `nah test <command>` instead.
     Decide(DecideArgs),
 
-    /// Pause nah self-protection, all enforcement, or named guards globally
-    /// for ten minutes.
+    /// Pause nah self-protection, all non-permanent enforcement, or named guards and rules
+    /// globally for ten minutes.
     ///
     /// By default, only self-protection pauses; guards continue normally.
     /// `nah nap all` pauses guards too, while `nah nap` and `nah wake` remain
-    /// protected. `nah nap <guard>...` pauses only the named guards, as
-    /// `nah guards` lists them. A new nap replaces the active one and restarts
-    /// its timer. Starting a nap requires an interactive operator terminal.
+    /// protected. `nah nap <guard | guard/rule>...` pauses only
+    /// those, as `nah guards` lists them. A new nap replaces the active one
+    /// and restarts its timer. Starting a nap requires an interactive operator
+    /// terminal. On a managed install it requires root running the managed
+    /// program instead (`sudo <managed program> nap`), from the operator
+    /// account, and pauses only the agent accounts it names.
     Nap(NapArgs),
 
     /// End the current global nap immediately.
+    ///
+    /// On a managed install, an agent account ends the nap for its own hooks;
+    /// root (`sudo <managed program> wake`) ends it for every agent account.
     Wake,
 
-    /// Dry-run a shell command, agent tool call, or code through the live guards.
+    /// Dry-run a shell command, agent tool call, or code through the decision pipeline.
     ///
     /// Takes exactly one input: a shell command; `--tool` with a tool call as
     /// the `--runtime` agent sends it; or `--source` with code, sent as the
-    /// runtime whose hook analyzes that language would send it. Each reaches
-    /// the decision that runtime's hook would, including its self-protection
-    /// of the agent's own configuration. The exception is code tools that the
+    /// runtime whose hook analyzes that language would send it. Shell text
+    /// becomes a canonical Bash call. `--tool` uses runtime normalization.
+    /// The dry run uses shared analysis and runtime self-protection without
+    /// the installed hook's failure-policy conversion. For code tools that the
     /// hook identifies outside the tool input (OpenClaw code mode): `--tool`
     /// rejects them as a usage error; dry-run their code with `--source`.
-    /// Writes no audit record. The human view shows verdict,
+    /// Session memory decides the call as the first call of a session, and
+    /// a `session:` line names its rule when it blocks; the user's session
+    /// ledgers are neither read nor written. Writes no audit record. The
+    /// human view shows verdict,
     /// coverage, guard attributions, evaluation failures, and the effects,
     /// boundaries, and coverage the engine found. `--json` also exposes the
-    /// engine plan and the exact exec/v2 request given to matching extensions.
+    /// engine plan.
+    ///
+    /// `--session FILE` instead replays a recorded session (`nah/session/v2`):
+    /// each tool call is decided from the state the file supplies before it,
+    /// with session memory applied, and each tool result settles its call as
+    /// the post-call hook would. It runs nothing, uses supplied observations
+    /// for decisions, and keeps its session ledger in a scratch folder it
+    /// removes. It prints the facts export (`nah/session-facts/v2`) as JSON:
+    /// for every call, the decision, matched rules, engine plan, effect
+    /// annotations, session memory's facts and ledger entries, and each
+    /// question the supplied state could not answer; where the session first
+    /// saw each host, URL, bucket, package and path the call uses (a user
+    /// prompt, a tool output, an earlier call, a file a call wrote, or this
+    /// call), or that it is unobserved; and the lines each write changes.
+    /// A link inside a folder the call archives, copies or uploads that
+    /// leads out of it is named as a `link` and its target as a
+    /// `link_target`, each with `links`: one entry per folder and follow
+    /// mode a read of the call meets it with.
+    ///
+    /// A bucket or host named from a destination whose rest is computed,
+    /// such as `gs://bucket/runs/$(date +%s)/` or `host:dir/$(date +%s)`,
+    /// has `rest_unresolved`; a computed bucket or host is not named. `asks`
+    /// lists each delete `rm` asks about first, as its argv stands after
+    /// aliases and functions: `each` for a last `-i`, `once` for a last
+    /// `-I` over more than three operands, with the option that decides it.
+    /// Whether anything answers is not stated, nor is a case GNU and BSD
+    /// `rm` may differ on, such as a long option. An entry with `alias`
+    /// comes from an `rm` alias in a supplied home profile of the shell and
+    /// holds only if the shell loads that file. Each call's `rested_on`
+    /// lists, by position in its `unobserved`, the questions its verdict
+    /// rested on; `complete` says
+    /// whether that is all of them, and `open` whether the verdict was open
+    /// to change had they been answered (`true`, `false`, or `"unknown"`).
     Test(TestArgs),
 
-    /// Trust a project root.
+    /// List every rule, on or off, by guard; or switch them all at once.
     ///
-    /// Trust is a protected, out-of-band human action. Project extensions
-    /// remain unread and inert until their root is trusted and their exact
-    /// guard bundle bytes are separately enabled.
-    Trust(TrustArgs),
+    /// Each rule is on or off and has a default; a guard only groups rules.
+    /// Rules block definite violations. Run `nah docs guards` for built-in
+    /// behavior and examples, plus the live guard catalog. On a managed
+    /// install the switches are machine-wide.
+    Guards {
+        #[command(subcommand)]
+        action: Option<GuardsAction>,
+    },
 
-    /// Revoke trust in a project root.
+    /// Turn every rule of one guard on or off.
     ///
-    /// Untrust is a protected, out-of-band human action. It removes the
-    /// canonical root and every enabled project guard tied to that trust.
-    /// Requires an interactive operator terminal.
-    Untrust(TrustArgs),
-
-    /// List built-in and custom guards.
-    ///
-    /// Guards block definite violations. Run `nah docs guards` for built-in
-    /// behavior and examples, plus the live guard catalog.
-    Guards,
-
-    /// Create, enable, or disable one guard.
-    ///
-    /// Enabling or disabling a guard is a protected human action.
+    /// Turning rules off requires an interactive operator terminal. On a
+    /// managed install every change requires root running the managed
+    /// program.
     Guard {
         #[command(subcommand)]
         action: GuardAction,
+    },
+
+    /// Turn one rule on or off.
+    ///
+    /// Turning a rule off requires an interactive operator terminal. On a
+    /// managed install every change requires root running the managed
+    /// program.
+    Rule {
+        #[command(subcommand)]
+        action: RuleAction,
     },
 
     /// Install, inspect, or remove one coding-agent runtime integration.
@@ -140,18 +242,60 @@ pub(crate) enum Command {
     /// Read built-in documentation.
     ///
     /// With no topic, lists bounded documentation available without network
-    /// access or configuration. Start with `start`; use `extending`
-    /// for the complete extension recipe.
+    /// access or configuration. Start with `start`.
     Docs(DocsArgs),
+
+    /// Print one agent session's ledger, or the latest ledger without an ID.
+    Session(SessionArgs),
+
+    /// Show tamper evidence, or turn it on or off.
+    ///
+    /// Off by default. On a user install, each decision is also written to
+    /// the system log (journald on Linux, the unified log on macOS), which
+    /// only root can erase. On a managed install, each agent account also
+    /// gets an append-only copy of its decision log and an append-only
+    /// session memory, which a daily root job rotates. Read
+    /// `nah docs configuration` for what it protects and what it costs.
+    TamperEvidence(TamperEvidenceArgs),
+}
+
+#[derive(Debug, Args)]
+pub(crate) struct TamperEvidenceArgs {
+    #[command(subcommand)]
+    pub(crate) action: Option<TamperEvidenceAction>,
+}
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum TamperEvidenceAction {
+    /// Turn tamper evidence on.
+    ///
+    /// On a managed install it requires root running the managed program,
+    /// and sets up the append-only records and their rotation job.
+    On,
+    /// Turn tamper evidence off.
+    ///
+    /// Requires an interactive operator terminal, or on a managed install
+    /// root running the managed program, which also removes the rotation
+    /// job and clears the append-only flags; the records stay.
+    Off,
+    /// Rotate a managed install's append-only records: the daily root job.
+    #[command(hide = true)]
+    Rotate,
+}
+
+#[derive(Debug, Args)]
+pub(crate) struct SessionArgs {
+    /// Session ID, as the runtime reports it.
+    pub(crate) session_id: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Default, Args)]
 pub(crate) struct DecideArgs {}
 
 #[derive(Debug, Args)]
-#[command(group(ArgGroup::new("test_input").required(true).args(["command", "tool", "source"])))]
+#[command(group(ArgGroup::new("test_input").required(true).args(["command", "tool", "source", "session"])))]
 pub(crate) struct TestArgs {
-    /// Emit the `nah/test/v2` request, decision, consultations, and engine plan.
+    /// Emit the `nah/test/v3` decision, session rule, failures and plan as JSON.
     #[arg(long)]
     pub(crate) json: bool,
 
@@ -196,6 +340,10 @@ pub(crate) struct TestArgs {
     /// Read the code to inspect from a file.
     #[arg(long, value_name = "PATH", group = "code_input", requires = "source")]
     pub(crate) file: Option<PathBuf>,
+
+    /// Replay a recorded session file and print its facts export.
+    #[arg(long, value_name = "FILE", conflicts_with = "runtime")]
+    pub(crate) session: Option<PathBuf>,
 }
 
 /// A code language the hooks analyze.
@@ -208,68 +356,79 @@ pub(crate) enum TestSourceLanguage {
 
 #[derive(Debug, Args)]
 pub(crate) struct NapArgs {
-    /// `all` for all non-permanent enforcement, or guard names to pause only
-    /// those guards.
-    #[arg(value_name = "all | GUARD")]
+    /// `all` for all non-permanent enforcement, or the guards and rules to
+    /// pause only those.
+    #[arg(value_name = "all | GUARD | GUARD/RULE")]
     pub(crate) guards: Vec<String>,
+
+    /// On a managed install, an agent account to pause, as its managed install
+    /// names it. Repeatable; without it, the nap pauses every agent account
+    /// the managed install names.
+    #[arg(long = "user", value_name = "NAME")]
+    pub(crate) users: Vec<String>,
 }
 
-#[derive(Debug, Args)]
-pub(crate) struct TrustArgs {
-    /// Project root; defaults to the current directory.
-    #[arg(default_value = ".")]
-    pub(crate) root: String,
+#[derive(Debug, Subcommand)]
+pub(crate) enum GuardsAction {
+    /// Turn every rule on, including those off by default: the strict
+    /// preset.
+    ///
+    /// The rules off by default interrupt routine work whose danger depends
+    /// on context nah cannot see. `self` has no permanent switch. On a
+    /// managed install it requires root running the managed program.
+    Strict,
+    /// Return every rule to its default.
+    ///
+    /// A reset that turns a rule off requires an interactive operator
+    /// terminal. On a managed install every reset requires root running the
+    /// managed program instead.
+    Reset,
 }
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum GuardAction {
-    /// Create an inert custom guard proposal.
+    /// Turn every rule of one guard on, including those off by default.
     ///
-    /// Names use 1-64 lowercase letters or digits, with `.`, `_`, or `-` only
-    /// between them. Without a scope flag, creates
-    /// `~/.nah/guards/<name>`. Use `--project <root>` to create
-    /// `<root>/.nah/guards/<name>`.
-    New(GuardTargetArgs),
-    /// Enable one built-in guard or pin one custom guard's current bytes.
+    /// On a managed install it requires root running the managed program.
+    On(GuardNameArgs),
+    /// Turn every rule of one guard off.
     ///
-    /// Run `nah guards` to find names. Changed custom bytes require
-    /// re-approval in an interactive operator terminal. First activation and
-    /// enabling unchanged bytes do not require a terminal. Use `--user` or
-    /// `--project <root>` when custom guards in multiple scopes share a name.
-    Enable(GuardTargetArgs),
-    /// Disable one built-in or custom guard.
-    ///
-    /// Run `nah guards` to find enabled names. Use `--user` or
-    /// `--project <root>` when custom guards in multiple scopes share a name.
-    /// Requires an interactive operator terminal.
-    Disable(GuardTargetArgs),
-    /// Restore one built-in guard to its factory default.
-    ///
-    /// Built-in guards are global, so scope flags are not accepted.
-    /// Restoring a disabled factory default requires an interactive operator
-    /// terminal.
-    Reset(GuardTargetArgs),
+    /// Requires an interactive operator terminal, or on a managed install
+    /// root running the managed program. `self` has no permanent switch.
+    Off(GuardNameArgs),
 }
 
 #[derive(Debug, Args)]
-pub(crate) struct GuardTargetArgs {
+pub(crate) struct GuardNameArgs {
     /// Guard name shown by `nah guards`.
+    pub(crate) guard: String,
+}
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum RuleAction {
+    /// Turn one rule on.
+    ///
+    /// Run `nah guards` to find names. On a managed install it requires root
+    /// running the managed program.
+    On(RuleNameArgs),
+    /// Turn one rule off.
+    ///
+    /// Run `nah guards` to find names. Requires an interactive operator
+    /// terminal, or on a managed install root running the managed program.
+    Off(RuleNameArgs),
+}
+
+#[derive(Debug, Args)]
+pub(crate) struct RuleNameArgs {
+    /// A rule (`guard/rule`) shown by `nah guards`.
     pub(crate) name: String,
-
-    /// Select the user-scoped custom guard.
-    #[arg(long, conflicts_with = "project")]
-    pub(crate) user: bool,
-
-    /// Select a custom guard from this project root.
-    #[arg(long, value_name = "ROOT")]
-    pub(crate) project: Option<String>,
 }
 
 #[derive(Debug, Args)]
 pub(crate) struct HookArgs {
-    /// Coding-agent runtime to configure.
+    /// Coding-agent runtime. Retired names are accepted for status and cleanup.
     #[arg(value_enum)]
-    pub(crate) runtime: Runtime,
+    pub(crate) runtime: HookRuntime,
 
     #[command(subcommand)]
     pub(crate) action: HookAction,
@@ -277,7 +436,7 @@ pub(crate) struct HookArgs {
 
 #[derive(Clone, Debug, Subcommand)]
 pub(crate) enum HookAction {
-    /// Install nah-owned runtime configuration.
+    /// Install nah-owned configuration for a supported runtime.
     ///
     /// Runtime loading, restart, and coverage behavior varies. Read
     /// `nah docs runtimes` and the matching `runtime-*` topic, then verify
@@ -287,35 +446,89 @@ pub(crate) enum HookAction {
     ///
     /// Removes only nah-owned wiring. Runtime configuration outside nah's
     /// ownership is preserved.
-    /// Requires an interactive operator terminal.
-    Uninstall,
-    /// Inspect whether nah-owned runtime wiring is absent, current, or stale.
+    /// Requires an interactive operator terminal, or on a managed install
+    /// root running the managed program.
+    Uninstall(HookUninstallArgs),
+    /// Inspect supported runtime wiring or report runtime retirement.
     ///
     /// This checks owned bytes only; it cannot prove the runtime loaded them.
+    /// On a managed install it also reports the managed wiring and the
+    /// managed hook's last decision in the calling account, without root.
     /// Read `nah docs runtimes` and the matching `runtime-*` topic.
     Status,
-    /// Run the machine-facing runtime adapter.
+    /// Run a supported adapter. Retired adapters return control to the runtime.
     #[command(hide = true)]
     Run(HookRunArgs),
 }
 
-#[derive(Clone, Copy, Debug, Default, Args)]
+#[derive(Clone, Debug, Default, Args)]
 pub(crate) struct HookInstallArgs {
     /// Block all explicit evaluation failures/refusals. Nesting-limit refusals always block.
     #[arg(long, conflicts_with = "fail_open")]
     pub(crate) fail_closed: bool,
 
     /// Delegate other failed evaluations unless evidence suggests a guarded operation.
-    /// Requires an interactive operator terminal.
+    /// Requires an interactive operator terminal, or on a managed install root
+    /// running the managed program.
     #[arg(long, conflicts_with = "fail_closed")]
     pub(crate) fail_open: bool,
+
+    /// Install the managed hook, root-owned, in the runtime's machine-wide
+    /// managed configuration. Run as root by absolute path
+    /// (`sudo /opt/nah/bin/nah ...`); Claude Code and Codex on macOS and
+    /// Linux. `nah docs security` has the operator workflow.
+    #[arg(long)]
+    pub(crate) managed: bool,
+
+    /// With `--managed`, an agent account the managed hook guards; repeat for
+    /// several, and the account that runs sudo is not assumed. Without it,
+    /// the one account whose own user-level hook root installs, acting as
+    /// that account (`sudo /opt/nah/bin/nah hook <runtime> install --user
+    /// NAME`).
+    #[arg(long = "user", value_name = "NAME")]
+    pub(crate) users: Vec<String>,
+
+    /// Run only managed hooks: the runtime skips user, project and plugin
+    /// hooks. A reinstall without `--exclusive` or `--no-exclusive` keeps
+    /// what the last managed install set.
+    #[arg(long, requires = "managed", conflicts_with = "no_exclusive")]
+    pub(crate) exclusive: bool,
+
+    /// Let the runtime run user, project and plugin hooks beside the managed
+    /// one again, undoing an earlier `--exclusive`.
+    #[arg(long, requires = "managed")]
+    pub(crate) no_exclusive: bool,
 }
 
-#[derive(Clone, Copy, Debug, Default, Args)]
+#[derive(Clone, Debug, Default, Args)]
+pub(crate) struct HookUninstallArgs {
+    /// Remove the managed hook from the runtime's managed configuration. Run
+    /// as root. The managed directory stays, and the machine stays managed,
+    /// until the operator deletes it.
+    #[arg(long)]
+    pub(crate) managed: bool,
+
+    /// The account whose own user-level hook root removes, acting as that
+    /// account (`sudo /opt/nah/bin/nah hook <runtime> uninstall --user
+    /// NAME`).
+    #[arg(long = "user", value_name = "NAME", conflicts_with = "managed")]
+    pub(crate) user: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Args)]
 pub(crate) struct HookRunArgs {
     /// Block when required safety evaluation cannot finish.
     #[arg(long)]
     pub(crate) fail_closed: bool,
+
+    /// Marks Antigravity's post-call hook because older versions omit the event name.
+    #[arg(long, hide = true)]
+    pub(crate) settle: bool,
+
+    /// Marks a call that came through managed wiring; the managed installers
+    /// write it into Claude Code's and Codex's vendor files.
+    #[arg(long, hide = true)]
+    pub(crate) managed: bool,
 }
 
 #[derive(Debug, Args)]
@@ -349,7 +562,8 @@ pub(crate) struct DocsArgs {
     /// Exact documentation topic name.
     pub(crate) topic: Option<String>,
 
-    /// Built-in guard whose full description to print, after the `guards` topic.
+    /// Built-in guard or rule (`guard/rule`) whose full description to print,
+    /// after the `guards` topic.
     pub(crate) guard: Option<String>,
 }
 
@@ -366,8 +580,8 @@ mod tests {
         let help = String::from_utf8(help).unwrap();
         assert!(help.split_whitespace().count() <= 500, "{help}");
         for name in [
-            "tui", "decide", "nap", "wake", "test", "trust", "untrust", "guards", "guard", "hook",
-            "why", "log", "docs",
+            "tui", "decide", "nap", "wake", "test", "guards", "guard", "rule", "hook", "why",
+            "log", "docs",
         ] {
             assert!(help.contains(name), "missing {name} from help");
         }
@@ -388,37 +602,32 @@ mod tests {
             vec!["nah", "decide"],
             vec!["nah", "nap"],
             vec!["nah", "nap", "all"],
-            vec!["nah", "nap", "fs-home", "git-history"],
+            vec!["nah", "nap", "work", "machine/system-halt"],
             vec!["nah", "wake"],
             vec!["nah", "test", "--json", "git status"],
             vec!["nah", "test", "--tool", "Write", "--args-json", "{}"],
             vec!["nah", "test", "--tool", "Write", "--args-file", "call.json"],
             vec!["nah", "test", "--source", "python", "-c", "print(1)"],
             vec!["nah", "test", "--source", "ts", "--file", "run.ts"],
-            vec!["nah", "trust"],
-            vec!["nah", "untrust", "/repo"],
             vec!["nah", "guards"],
-            vec!["nah", "guard", "enable", "fs-system-tree"],
-            vec!["nah", "guard", "enable", "corp", "--user"],
-            vec!["nah", "guard", "disable", "fs-home"],
-            vec!["nah", "guard", "disable", "corp", "--project", "/repo"],
-            vec!["nah", "guard", "reset", "fs-home"],
-            vec!["nah", "guard", "new", "corp"],
-            vec!["nah", "guard", "new", "corp", "--project", "/repo"],
+            vec!["nah", "guards", "strict"],
+            vec!["nah", "guards", "reset"],
+            vec!["nah", "guard", "on", "work"],
+            vec!["nah", "guard", "off", "machine"],
+            vec!["nah", "rule", "on", "machine/system-files-modify"],
+            vec!["nah", "rule", "off", "machine/outside-workspace-delete"],
             vec!["nah", "hook", "antigravity", "install"],
             vec!["nah", "hook", "claude", "install", "--fail-closed"],
             vec!["nah", "hook", "claude", "install", "--fail-open"],
-            vec!["nah", "hook", "cline", "install"],
             vec!["nah", "hook", "openclaw", "install"],
-            vec!["nah", "hook", "kiro", "install"],
-            vec!["nah", "hook", "amp", "status"],
+            vec!["nah", "hook", "pi", "status"],
+            vec!["nah", "hook", "kiro", "uninstall"],
             vec!["nah", "hook", "codex", "run"],
             vec!["nah", "hook", "codex", "run", "--fail-closed"],
             vec!["nah", "why", "decision-1"],
             vec!["nah", "log", "--blocked", "--json", "-n", "5"],
-            vec!["nah", "docs", "extending"],
             vec!["nah", "docs", "guards"],
-            vec!["nah", "docs", "guards", "fs-home"],
+            vec!["nah", "docs", "guards", "machine/outside-workspace-delete"],
         ] {
             assert!(parse_from(arguments.clone()).is_ok(), "{arguments:?}");
         }
@@ -434,22 +643,6 @@ mod tests {
                 "install",
                 "--fail-open",
                 "--fail-closed",
-            ])
-            .is_err()
-        );
-    }
-
-    #[test]
-    fn guard_scope_flags_are_exclusive() {
-        assert!(
-            parse_from([
-                "nah",
-                "guard",
-                "enable",
-                "corp",
-                "--user",
-                "--project",
-                "/repo",
             ])
             .is_err()
         );
@@ -491,6 +684,34 @@ mod tests {
         }
     }
 
+    /// Each removed 1.x spelling fails with its own pointer, and every 2.0
+    /// command a pointer names after the removed one parses today.
+    #[test]
+    fn every_removed_1x_command_prints_its_pointer() {
+        for (spelling, pointer) in REMOVED_1X_COMMANDS {
+            let arguments = ["nah"].iter().chain(*spelling).chain(&["work"]);
+            let error = parse_from(arguments).unwrap_err();
+            assert_eq!(error.kind(), clap::error::ErrorKind::InvalidSubcommand);
+            assert_eq!(
+                error.to_string().lines().next(),
+                Some(format!("error: {pointer}").as_str())
+            );
+            let named = pointer.split('`').skip(1).step_by(2).collect::<Vec<_>>();
+            assert_eq!(named[0], format!("nah {}", spelling.join(" ")));
+            assert!(named.len() > 1, "{pointer} names no 2.0 command");
+            for command in &named[1..] {
+                let arguments = command.split(' ').map(|word| {
+                    if word.starts_with('<') {
+                        "work/stash-clear"
+                    } else {
+                        word
+                    }
+                });
+                assert!(parse_from(arguments).is_ok(), "{command}");
+            }
+        }
+    }
+
     #[test]
     fn retired_policy_terms_are_not_cli_aliases() {
         for arguments in [
@@ -499,6 +720,10 @@ mod tests {
             vec!["nah", "unit", "list"],
             vec!["nah", "clearances"],
             vec!["nah", "clearance", "enable", "project-read"],
+            vec!["nah", "guard", "enable", "fs-home"],
+            vec!["nah", "guard", "disable", "fs-home"],
+            vec!["nah", "guard", "set", "work", "strict"],
+            vec!["nah", "rule", "disable", "work/stash-clear"],
         ] {
             assert!(parse_from(arguments.clone()).is_err(), "{arguments:?}");
         }

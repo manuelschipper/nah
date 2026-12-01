@@ -18,7 +18,7 @@ use crate::nest::degrade_nested;
 use crate::paths::process_identity_with_cwd;
 use crate::shell::function_definition::{FnEntry, FunctionControl};
 use crate::shell::lex::RedirKind;
-use crate::shell::parse::Simple;
+use crate::shell::parse::ShellSimpleCommand;
 use crate::shell::referenced_inputs::{
     expanded_referenced_inputs_bounded, referenced_inputs_with_substitutions,
 };
@@ -59,7 +59,7 @@ impl Shell<'_> {
         name: &str,
         entry: &FnEntry,
         args: &[Converted],
-        call: &Simple,
+        call: &ShellSimpleCommand,
         persist: bool,
         conditional: bool,
         guarded: bool,
@@ -142,6 +142,8 @@ impl Shell<'_> {
             nest: self.nest,
             source: entry.source.as_ref(),
             source_digest: Rc::clone(&entry.source_digest),
+            spells_subject: entry.spells_subject,
+            command_walk_source: entry.command_walk_source,
             scope: entry.scope,
             depth: self.depth,
         };
@@ -168,7 +170,7 @@ impl Shell<'_> {
                 .map(|(_, _, redirects)| redirects.clone());
             let redirects = reuse.unwrap_or_else(|| {
                 let effect_start = builder.effects_len();
-                self.redirects(
+                let redirects = self.redirects(
                     builder,
                     env,
                     call,
@@ -179,7 +181,31 @@ impl Shell<'_> {
                     &HashMap::new(),
                     None,
                     effect_start,
-                )
+                );
+                // The file stdout opens holds what the body's literal output
+                // adds to it, as for a redirected group.
+                for (redir, flow) in call.redirs.iter().zip(&redirects.flows) {
+                    if flow.read_effect.is_none()
+                        && matches!(redir.kind, RedirKind::Out | RedirKind::Append)
+                        && redir.fd.is_none_or(|fd| fd == 1)
+                        && redir.named_fd.is_none()
+                        && !redir.both
+                    {
+                        let slots = flow.writes(builder).collect::<Vec<_>>();
+                        for write in slots {
+                            builder.predict_written_content(
+                                write,
+                                b"",
+                                redir.kind == RedirKind::Append,
+                                true,
+                                |resource, path| {
+                                    self.nest.source_mutation_may_alias(resource, path)
+                                },
+                            );
+                        }
+                    }
+                }
+                redirects
             });
             env.redirections.extend(redirects.flows.clone());
             redirected.extend(redirects.flows.clone());
@@ -188,7 +214,7 @@ impl Shell<'_> {
         redirected.extend(if entry.redirs.is_empty() {
             Vec::new()
         } else {
-            let command = Simple {
+            let command = ShellSimpleCommand {
                 assignments: Vec::new(),
                 words: Vec::new(),
                 redirs: entry.redirs.clone(),
@@ -234,6 +260,7 @@ impl Shell<'_> {
             });
         });
         if persist {
+            let outer_returns = env.returned_directory.take();
             let previous_source =
                 std::mem::replace(&mut env.script_source, entry.source_origin.clone());
             env.active.push((
@@ -309,6 +336,11 @@ impl Shell<'_> {
             };
             env.active.pop();
             env.script_source = previous_source;
+            env.finish_directory_returns(
+                outer_returns,
+                termination.is_none_or(|(kind, _)| kind == Termination::Return),
+                self.nest.limits,
+            );
         } else {
             let referenced_inputs = if env.function_heads_only {
                 let mut memos = env.saturation_memos.borrow_mut();
@@ -369,6 +401,9 @@ impl Shell<'_> {
             };
             // A function runs in the caller's process.
             child.pid_is_own = env.pid_is_own;
+            if let Some(condition) = builder.current_condition() {
+                child.restrict_directory(&condition, self.nest.limits);
+            }
             child.script_source = entry.source_origin.clone();
             child.aliases = entry.aliases.clone();
             child.expand_aliases = entry.expand_aliases;

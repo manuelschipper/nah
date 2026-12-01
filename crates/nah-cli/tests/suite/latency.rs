@@ -229,9 +229,11 @@ fn captured_git_force_push_p99_is_within_budget() {
             .producer
             .starts_with("effinterp/")
     );
-    // The push depends on no environment variable, so the engine's first
-    // plan is final and one evidence observation answers it.
-    assert_eq!(captured.len(), 1);
+    // Git may run a remote helper from an inherited `GIT_EXEC_PATH`, and
+    // the push's Git effects bind Git's repository selectors, so as in the
+    // ambient preflight the engine observes the environment, re-plans with
+    // it bound, confirms it, then makes the evidence observation.
+    assert_eq!(captured.len(), 3);
 
     let (p50, p99) = replay_percentiles(&input, &context, &captured, |result| {
         assert_eq!(result.core().verdict(), Verdict::Block);
@@ -299,9 +301,11 @@ fn a_cold_captured_git_force_push_decision_is_within_budget() {
     );
     let captured: Vec<Observation> =
         serde_json::from_slice(&std::fs::read(capture_path).unwrap()).unwrap();
-    // The push depends on no environment variable, so the engine's first
-    // plan is final and one evidence observation answers it.
-    assert_eq!(captured.len(), 1);
+    // Git may run a remote helper from an inherited `GIT_EXEC_PATH`, and
+    // the push's Git effects bind Git's repository selectors, so as in the
+    // ambient preflight the engine observes the environment, re-plans with
+    // it bound, confirms it, then makes the evidence observation.
+    assert_eq!(captured.len(), 3);
 
     let started = Instant::now();
     let result = replay(&input, &context, &captured);
@@ -325,4 +329,108 @@ fn a_cold_captured_git_force_push_decision_is_within_budget() {
     );
 
     drop(temp);
+}
+
+/// Counts the heap allocations of the thread that makes them. A replayed
+/// decision runs on the test's own thread, so its count is the work it did,
+/// whatever else loads the machine.
+struct CountingAllocator;
+
+thread_local! {
+    static ALLOCATIONS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+// SAFETY: every call is forwarded unchanged to the system allocator.
+unsafe impl std::alloc::GlobalAlloc for CountingAllocator {
+    unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
+        let _ = ALLOCATIONS.try_with(|count| count.set(count.get() + 1));
+        // SAFETY: the caller upholds `GlobalAlloc::alloc`'s contract.
+        unsafe { std::alloc::System.alloc(layout) }
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: std::alloc::Layout) {
+        // SAFETY: the caller upholds `GlobalAlloc::dealloc`'s contract.
+        unsafe { std::alloc::System.dealloc(ptr, layout) }
+    }
+}
+
+#[global_allocator]
+static ALLOCATOR: CountingAllocator = CountingAllocator;
+
+fn allocations() -> u64 {
+    ALLOCATIONS.with(std::cell::Cell::get)
+}
+
+/// A recursive selection matches its glob against every listed path. Matched
+/// through `satisfies` one path at a time, each path parsed, validated and
+/// normalized the glob again, and a tree of a few thousand files spent the
+/// 100 ms evidence budget, so the call was decided on the deadline with
+/// partial coverage. In a full listing (`MAX_DESCENDANT_PATHS`, the most one
+/// holds) the call must be decided as in a small tree, with a bounded amount
+/// of work per listed path.
+///
+/// The budget is metered in CPU time only in an optimized build, so this
+/// counts the replayed decision's allocations, which no load on the machine
+/// changes. Per listed path, the recursive glob and the `**/*` selection took
+/// about 1,300 and 500 when every path was matched alone, and 230 and 155
+/// with the glob prepared once; the narrowed search, 32. Parsing the glob
+/// again for each path in label propagation alone takes the first to 360.
+#[test]
+fn a_recursive_selection_in_a_full_listing_is_decided_as_in_a_small_tree() {
+    const MAX_ALLOCATIONS_PER_LISTED_PATH: u64 = 300;
+    let temp = tempfile::tempdir().unwrap();
+    let root = support::test_temp_path(temp.path());
+    let context = support::factory_ctx(&root);
+    // `a.py`, a folder `sub`, and `files` empty files in it.
+    let tree = |name: &str, files: usize| {
+        let project = root.join(name);
+        std::fs::create_dir_all(project.join("sub")).unwrap();
+        std::fs::write(project.join("a.py"), "").unwrap();
+        for index in 0..files {
+            let extension = if index % 2 == 0 { "py" } else { "txt" };
+            std::fs::write(project.join(format!("sub/f{index}.{extension}")), "").unwrap();
+        }
+        project
+    };
+    let listed = nah_proto::observation::MAX_DESCENDANT_PATHS - 2;
+    let small = tree("small", 8);
+    let large = tree("large", listed - 2);
+    for command in [
+        "grep -r --include=*.py foo .",
+        "cat **/*",
+        "rg --glob '*.py' foo",
+    ] {
+        let decide = |project: &std::path::Path| {
+            let input = call("Bash", json!({ "command": command }), project);
+            let (result, captured) = capture(&input, &context);
+            (input, result, captured)
+        };
+        let (_, expected, _) = decide(&small);
+        let (input, result, captured) = decide(&large);
+        assert_eq!(
+            result.core().verdict(),
+            expected.core().verdict(),
+            "{command}"
+        );
+        assert_eq!(
+            result.core().coverage(),
+            expected.core().coverage(),
+            "{command}"
+        );
+        assert_eq!(result.core().coverage(), Coverage::Full, "{command}");
+
+        let before = allocations();
+        let replayed = replay(&input, &context, &captured);
+        let per_path = (allocations() - before) / listed as u64;
+        assert_eq!(
+            replayed.core().verdict(),
+            expected.core().verdict(),
+            "{command}"
+        );
+        println!("{command}: {per_path} allocations per listed path");
+        assert!(
+            per_path <= MAX_ALLOCATIONS_PER_LISTED_PATH,
+            "{command}: {per_path} allocations per listed path"
+        );
+    }
 }

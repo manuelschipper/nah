@@ -4,54 +4,28 @@
 use effinterp_proto::AttrValue;
 
 use crate::builder::PlanBuilder;
-use crate::models::args::FlagSpec;
 use crate::models::common::{Attrs, attrs};
 
-use super::git_options::{git_controls_known, git_options, parsed_effective_flag};
+use super::git_options::{git_controls_known, parsed_effective_flag, retain_known_effect_options};
 use super::git_recovery::{STASH_REF, stash_destroyed};
 use super::{SubCtx, request_attrs, unmodeled_subcommand_boundary};
 
 /// `git branch` and `git tag` outside their read forms update a ref;
-/// with `-d`, `-D` or `--delete` each operand is a ref delete request.
+/// with `-d`, `-D` or `--delete` each operand is a ref delete request, whose
+/// `namespace` is the folder of refs git finds the operand in.
 pub(super) fn branch_or_tag(builder: &mut PlanBuilder, sub: &str, s: &SubCtx) {
-    let parsed = git_options(
-        s,
-        &FlagSpec {
-            value_flags: &[],
-            known_flags: if sub == "branch" {
-                // Listing and remote-tracking selection leave a
-                // deletion a deletion, and may share its cluster
-                // (`-vrd`).
-                &[
-                    "-d",
-                    "-D",
-                    "--delete",
-                    "--no-delete",
-                    "-f",
-                    "--force",
-                    "--no-force",
-                    "-r",
-                    "--remotes",
-                    "-v",
-                    "--verbose",
-                    "-q",
-                    "--quiet",
-                ]
-            } else {
-                &[
-                    "-d",
-                    "-D",
-                    "--delete",
-                    "--no-delete",
-                    "-f",
-                    "--force",
-                    "--no-force",
-                ]
-            },
-            allow_abbreviation: true,
-        },
-    );
+    let mut parsed = s.parsed().expect("ref commands have option tables").args;
     let delete = parsed_effective_flag(&parsed, &["-d", "-D", "--delete"], &["--no-delete"]);
+    if delete {
+        retain_known_effect_options(s, &s.ctx.argv[s.sub_index as usize..], &mut parsed);
+    }
+    let namespace = match sub {
+        "branch" if parsed_effective_flag(&parsed, &["-r", "--remotes"], &["--no-remotes"]) => {
+            "refs/remotes/"
+        }
+        "branch" => "refs/heads/",
+        _ => "refs/tags/",
+    };
     let a = attrs(&[
         ("delete", delete),
         (
@@ -59,22 +33,27 @@ pub(super) fn branch_or_tag(builder: &mut PlanBuilder, sub: &str, s: &SubCtx) {
             parsed_effective_flag(&parsed, &["-D", "-f", "--force"], &["--no-force"]),
         ),
     ]);
+    // An option the model does not know never drops the request: each name
+    // is still requested, marked so Nah never proves the delete loses nothing.
+    let options_unknown = !git_controls_known(&parsed);
     if delete {
         for (_, word) in s.operands(false) {
             let mut a = a.clone();
             if let Some(name) = word.as_literal() {
                 a.insert("ref".into(), AttrValue::String(name.into()));
-                if git_controls_known(&parsed) {
-                    let mut request = request_attrs(&[(
-                        "force",
-                        matches!(a.get("force"), Some(AttrValue::Bool(true))),
-                    )]);
-                    request.insert("ref".into(), AttrValue::String(name.into()));
-                    request.insert("delete".into(), AttrValue::Bool(true));
-                    request.insert("scope".into(), AttrValue::String("selected".into()));
-                    request.insert("broad".into(), AttrValue::Bool(false));
-                    s.request_effect(builder, "git.ref_delete_request", request);
+                let mut request = request_attrs(&[(
+                    "force",
+                    matches!(a.get("force"), Some(AttrValue::Bool(true))),
+                )]);
+                request.insert("ref".into(), AttrValue::String(name.into()));
+                request.insert("namespace".into(), AttrValue::String(namespace.into()));
+                request.insert("delete".into(), AttrValue::Bool(true));
+                request.insert("scope".into(), AttrValue::String("selected".into()));
+                request.insert("broad".into(), AttrValue::Bool(false));
+                if options_unknown {
+                    request.insert("options_unknown".into(), AttrValue::Bool(true));
                 }
+                s.request_effect(builder, "git.ref_delete_request", request);
             }
             s.repo_effect(builder, "git.ref_update", a);
         }
@@ -83,35 +62,38 @@ pub(super) fn branch_or_tag(builder: &mut PlanBuilder, sub: &str, s: &SubCtx) {
     }
 }
 
-/// `git update-ref [-d] <ref> ...` updates or deletes one ref. Deleting
-/// `refs/stash` destroys every stash.
+/// `git update-ref [-d] <ref> ...` updates or deletes one ref; a delete
+/// with an old value deletes it when it still names that object. Deleting
+/// `refs/stash` destroys every stash. With `--no-deref` a symbolic ref is
+/// deleted itself, not the ref it names.
 pub(super) fn update_ref(builder: &mut PlanBuilder, s: &SubCtx) {
-    let parsed = git_options(
-        s,
-        &FlagSpec {
-            value_flags: &[],
-            known_flags: &["-d", "--no-deref", "--no-create-reflog"],
-            allow_abbreviation: true,
-        },
-    );
+    let parsed = s
+        .parsed()
+        .expect("update-ref has an option table")
+        .effect_arguments();
     let delete = parsed.has(&["-d"]);
+    // An option the model does not know may take a word read as an operand,
+    // so it never drops the request: the request is marked instead, and Nah
+    // never proves the delete loses nothing.
+    let options_unknown = !git_controls_known(&parsed);
+    let requested = delete && (options_unknown || s.operands(false).len() <= 2);
     let mut a = attrs(&[("delete", delete)]);
     if let Some(name) = s.operands(false).first().and_then(|(_, w)| w.as_literal()) {
         a.insert("ref".into(), AttrValue::String(name.into()));
         // An optional old value only makes the deletion conditional.
-        if delete
-            && name == STASH_REF
-            && git_controls_known(&parsed)
-            && s.operands(false).len() <= 2
-        {
+        if requested && name == STASH_REF {
             stash_destroyed(builder, s);
         }
-        if delete && git_controls_known(&parsed) && s.operands(false).len() == 1 {
-            let mut request = request_attrs(&[("delete", true)]);
+        if requested {
+            let mut request =
+                request_attrs(&[("delete", true), ("no_deref", parsed.has(&["--no-deref"]))]);
             request.insert("ref".into(), AttrValue::String(name.into()));
             request.insert("target_complete".into(), AttrValue::Bool(true));
             request.insert("scope".into(), AttrValue::String("selected".into()));
             request.insert("broad".into(), AttrValue::Bool(false));
+            if options_unknown {
+                request.insert("options_unknown".into(), AttrValue::Bool(true));
+            }
             s.request_effect(builder, "git.ref_delete_request", request);
         }
     }
@@ -140,14 +122,10 @@ pub(super) fn update_ref_stdin(builder: &mut PlanBuilder, s: &SubCtx) -> bool {
         Prepared,
         Closed,
     }
-    let parsed = git_options(
-        s,
-        &FlagSpec {
-            value_flags: &["-m"],
-            known_flags: &["--stdin", "--no-deref", "--create-reflog"],
-            allow_abbreviation: true,
-        },
-    );
+    let parsed = s
+        .parsed()
+        .expect("update-ref has an option table")
+        .effect_arguments();
     let Some(input) = s.ctx.stdin_literal() else {
         return false;
     };
@@ -348,4 +326,22 @@ fn update_ref_arguments(mut rest: &str) -> Option<Result<Vec<String>, ()>> {
             None => return Some(Err(())),
         }
     }
+}
+
+pub(super) fn symbolic_ref(builder: &mut PlanBuilder, s: &SubCtx) {
+    let parsed = s.parsed().expect("symbolic-ref has an option table").args;
+    let delete = parsed_effective_flag(&parsed, &["-d", "--delete"], &["--no-delete"]);
+    if !delete && parsed.operands.len() < 2 {
+        s.repo_effect(builder, "git.read", Attrs::new());
+        return;
+    }
+    let mut attributes = attrs(&[("delete", delete)]);
+    if let Some(name) = parsed
+        .operands
+        .first()
+        .and_then(|(_, word)| word.as_literal())
+    {
+        attributes.insert("ref".into(), AttrValue::String(name.into()));
+    }
+    s.repo_effect(builder, "git.ref_update", attributes);
 }

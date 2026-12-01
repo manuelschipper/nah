@@ -1,3 +1,4 @@
+use crate::program_roles::{ProgramCapability, shell_has_capability};
 use std::collections::BTreeMap;
 
 use effinterp_proto::{
@@ -201,5 +202,8 @@ fn github_shell_is_supported(shell: &str) -> bool {
     let Some(command) = shell.split_whitespace().next() else {
         return false;
     };
-    matches!(command.rsplit('/').next(), Some("bash" | "sh"))
+    shell_has_capability(
+        command.rsplit('/').next().unwrap(),
+        ProgramCapability::BourneSource,
+    )
 }

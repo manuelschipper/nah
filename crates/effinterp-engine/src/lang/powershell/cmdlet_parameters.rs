@@ -223,7 +223,7 @@ pub(super) const SET_LOCATION: Cmdlet = Cmdlet {
 pub(super) const START_PROCESS: Cmdlet = Cmdlet {
     name: "Start-Process",
     switches: &["Wait", "NoNewWindow", "PassThru"],
-    values: &["FilePath", "ArgumentList"],
+    values: &["FilePath", "ArgumentList", "WorkingDirectory"],
     positions: &["FilePath", "ArgumentList"],
 };
 
@@ -244,6 +244,7 @@ pub(super) struct PsBoundParameters {
     words: Vec<(&'static str, usize)>,
     /// Positional arguments no positional parameter was left to bind.
     pub(super) unbound: usize,
+    unknown: Vec<String>,
 }
 
 impl PsBoundParameters {
@@ -313,39 +314,77 @@ impl PsBoundParameters {
             );
             return false;
         }
-        true
+        self.unknown.is_empty()
     }
+
+    pub(super) fn has_unknown(&self) -> bool {
+        !self.unknown.is_empty()
+    }
+}
+
+pub(super) fn bind_cmdlet_parameters(
+    builder: &mut PlanBuilder,
+    node: ProvenanceRef,
+    arguments: &[PsWord],
+    cmdlet: &Cmdlet,
+) -> Result<PsBoundParameters, &'static str> {
+    let bound = read_cmdlet_parameters(arguments, cmdlet)?;
+    for detail in &bound.unknown {
+        powershell_boundary(builder, node, detail);
+    }
+    Ok(bound)
 }
 
 /// Bind one cmdlet's arguments as PowerShell does: named parameters first,
 /// including `-Name:value` with the value attached, then positional arguments
-/// in position order. An argument that fails to bind stops the cmdlet from
-/// running, so it is an error rather than a partial binding.
-pub(super) fn bind_cmdlet_parameters(
+/// in position order. Unknown parameters may take a value, so only earlier
+/// positional bindings and explicitly named bindings are retained.
+pub(super) fn read_cmdlet_parameters(
     arguments: &[PsWord],
     cmdlet: &Cmdlet,
 ) -> Result<PsBoundParameters, &'static str> {
     let mut bound = PsBoundParameters::default();
     let mut positional = Vec::new();
-    let mut arguments = arguments.iter().enumerate();
+    let mut arguments = arguments.iter().enumerate().peekable();
+    let mut uncertain_position = None;
     while let Some((index, argument)) = arguments.next() {
-        let name = match argument.text.strip_prefix('-') {
-            Some(name)
-                if !name.is_empty()
-                    && (!argument.quoted || !argument.leading_quote && name.contains(':')) =>
-            {
-                name
-            }
-            _ => {
-                positional.push((index, argument));
-                continue;
-            }
+        if argument.text == "--" && !argument.quoted {
+            positional.extend(arguments);
+            break;
+        }
+        let Some(name) = parameter_name(argument) else {
+            positional.push((index, argument));
+            continue;
         };
         let (name, attached) = match name.split_once(':') {
             Some((name, value)) => (name, Some(value)),
             None => (name, None),
         };
-        match parameter(name, cmdlet)? {
+        if name == "?" && attached.is_none() {
+            return Err("PowerShell cmdlet help request");
+        }
+        let Some(parameter) = parameter(name, cmdlet)? else {
+            let detail = if attached.is_none()
+                && arguments
+                    .peek()
+                    .is_some_and(|(_, next)| parameter_name(next).is_none())
+            {
+                uncertain_position.get_or_insert(index + 1);
+                format!(
+                    "PowerShell {} parameter name is unknown: -{name} may take operand {}",
+                    cmdlet.name,
+                    index + 2,
+                )
+            } else {
+                format!(
+                    "PowerShell {} parameter name is unknown: -{name}",
+                    cmdlet.name
+                )
+            };
+            bound.unknown.push(detail);
+            continue;
+        };
+        match parameter {
             Parameter::Switch(name) => {
                 let value = match attached {
                     None => true,
@@ -368,7 +407,7 @@ pub(super) fn bind_cmdlet_parameters(
                     Some(value) if !value.is_empty() => vec![value.to_string()],
                     _ => {
                         let (index, value) = arguments
-                            .next()
+                            .next_if(|(_, value)| parameter_name(value).is_none())
                             .ok_or("PowerShell parameter has no value")?;
                         bound.words.push((name, index));
                         value.values()
@@ -393,6 +432,9 @@ pub(super) fn bind_cmdlet_parameters(
         })
         .collect::<Vec<_>>();
     for (position, (index, argument)) in positional.into_iter().enumerate() {
+        if uncertain_position.is_some_and(|first| index >= first) {
+            break;
+        }
         match positions.get(position) {
             Some(name) => {
                 bound.values.push((name, argument.values()));
@@ -404,9 +446,33 @@ pub(super) fn bind_cmdlet_parameters(
     Ok(bound)
 }
 
+fn parameter_name(argument: &PsWord) -> Option<&str> {
+    let name = argument.text.strip_prefix('-')?;
+    (name.starts_with(|c: char| c.is_alphabetic() || matches!(c, '-' | '?'))
+        && (!argument.quoted || !argument.leading_quote && name.contains(':')))
+    .then_some(name)
+}
+
 /// The parameter a written name binds. PowerShell accepts any prefix that
 /// names exactly one of the cmdlet's parameters.
-fn parameter(name: &str, cmdlet: &Cmdlet) -> Result<Parameter, &'static str> {
+fn parameter(name: &str, cmdlet: &Cmdlet) -> Result<Option<Parameter>, &'static str> {
+    let name = match name.to_ascii_lowercase().as_str() {
+        "wi" => "WhatIf",
+        "cf" => "Confirm",
+        "vb" => "Verbose",
+        "db" => "Debug",
+        "ea" => "ErrorAction",
+        "wa" => "WarningAction",
+        "infa" => "InformationAction",
+        "proga" => "ProgressAction",
+        "ev" => "ErrorVariable",
+        "wv" => "WarningVariable",
+        "iv" => "InformationVariable",
+        "ov" => "OutVariable",
+        "ob" => "OutBuffer",
+        "pv" => "PipelineVariable",
+        _ => name,
+    };
     let candidates = cmdlet
         .switches
         .iter()
@@ -430,14 +496,16 @@ fn parameter(name: &str, cmdlet: &Cmdlet) -> Result<Parameter, &'static str> {
         .clone()
         .find(|(_, candidate)| candidate.eq_ignore_ascii_case(name))
     {
-        return Ok(parameter(exact));
+        return Ok(Some(parameter(exact)));
     }
     let mut prefixed = candidates.filter(|(_, candidate)| {
-        candidate.len() > name.len() && candidate[..name.len()].eq_ignore_ascii_case(name)
+        candidate
+            .get(..name.len())
+            .is_some_and(|prefix| candidate.len() > name.len() && prefix.eq_ignore_ascii_case(name))
     });
     match (prefixed.next(), prefixed.next()) {
-        (Some(candidate), None) => Ok(parameter(candidate)),
+        (Some(candidate), None) => Ok(Some(parameter(candidate))),
         (Some(_), Some(_)) => Err("PowerShell parameter name is ambiguous"),
-        _ => Err("PowerShell parameter name is unknown"),
+        _ => Ok(None),
     }
 }

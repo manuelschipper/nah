@@ -1,7 +1,9 @@
 //! Per-effect labels attached to effinterp plans.
 
 use crate::ctx::AbsolutePath;
-use crate::labels::{HostIntegrityClass, NahProtectionTier, PathScope, Sensitivity};
+use crate::labels::{
+    HostIntegrityClass, PathScope, SelfRule, Sensitivity, nah_protection_tier::NahProtectionTier,
+};
 use serde::{Deserialize, Serialize};
 
 /// Nah-owned labels for the effect at the same index in the engine plan.
@@ -25,6 +27,11 @@ pub enum PathLabel {
         sensitivity: Sensitivity,
         #[serde(skip_serializing_if = "Option::is_none")]
         protection: Option<NahProtectionTier>,
+        /// The `self` rule a blocking `protection` falls under.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        self_rule: Option<SelfRule>,
+        #[serde(skip)]
+        unlisted_archive_at_nah_install: bool,
         #[serde(skip_serializing_if = "Option::is_none")]
         host_integrity: Option<HostIntegrityClass>,
         selects_root: bool,

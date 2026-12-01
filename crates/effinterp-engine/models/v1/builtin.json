@@ -1,6 +1,6 @@
 {
   "schema": "effinterp/model/v1",
-  "identity": "blake3:ca2017b051c6b83d416249187276e06ffb807abe5e3690c3f9ee97441e81be45",
+  "identity": "blake3:1dc5cc803eacc646f68972578e36f79cc52de200fd9168071e063c5a6e32096e",
   "provenance": {
     "author": "migrated_handwritten",
     "sources": [
@@ -348,6 +348,7 @@
     },
     {
       "kind": "command",
+      "first_operand_ends_options": true,
       "id": "coreutils/cat@v1",
       "commands": [
         "cat"
@@ -420,6 +421,24 @@
             "-v"
           ],
           "takes_value": false
+        },
+        {
+          "names": [
+            "-l"
+          ],
+          "takes_value": false
+        },
+        {
+          "names": [
+            "--help"
+          ],
+          "takes_value": false
+        },
+        {
+          "names": [
+            "--version"
+          ],
+          "takes_value": false
         }
       ],
       "positionals": [],
@@ -432,7 +451,10 @@
           },
           "when": {
             "flag_present": [],
-            "flag_absent": [],
+            "flag_absent": [
+              "--help",
+              "--version"
+            ],
             "flag_value_present": [],
             "flag_value_absent": [],
             "reads_stdin": false
@@ -470,7 +492,10 @@
           "assurance": "exact",
           "when": {
             "flag_present": [],
-            "flag_absent": [],
+            "flag_absent": [
+              "--help",
+              "--version"
+            ],
             "flag_value_present": [],
             "flag_value_absent": [],
             "reads_stdin": false
@@ -489,7 +514,10 @@
           "assurance": "exact",
           "when": {
             "flag_present": [],
-            "flag_absent": [],
+            "flag_absent": [
+              "--help",
+              "--version"
+            ],
             "flag_value_present": [],
             "flag_value_absent": [],
             "reads_stdin": true
@@ -504,6 +532,28 @@
           }
         }
       ],
+      "boundaries": [
+        {
+          "when": {
+            "flag_present": [
+              "-l"
+            ],
+            "flag_absent": [
+              "--help",
+              "--version"
+            ],
+            "flag_value_present": [],
+            "flag_value_absent": [],
+            "reads_stdin": false
+          },
+          "reason": "model_coverage",
+          "class": "unresolved",
+          "domains": [
+            "filesystem"
+          ],
+          "detail": "cat -l takes a blocking write lock on standard output, whose descriptor is not stated"
+        }
+      ],
       "unsupported": {
         "reason": "unrecognized_arguments",
         "class": "unmodeled",
@@ -515,7 +565,28 @@
         "extra_operands": false
       },
       "subcommands": [],
-      "modes": []
+      "modes": [
+        {
+          "name": "information",
+          "when": {
+            "flag_present": [
+              "--help",
+              "--version"
+            ],
+            "flag_absent": [],
+            "flag_value_present": [],
+            "flag_value_absent": [],
+            "reads_stdin": false
+          },
+          "inert": true,
+          "flags": [],
+          "positionals": [],
+          "mutually_exclusive": [],
+          "effects": [],
+          "invocations": [],
+          "bindings": []
+        }
+      ]
     },
     {
       "kind": "command",
@@ -1167,6 +1238,13 @@
                 "setuid": {
                   "kind": "constant_bool",
                   "value": true
+                },
+                "spec": {
+                  "kind": "value",
+                  "value": {
+                    "kind": "positional",
+                    "name": "spec"
+                  }
                 }
               },
               "modality": "may"
@@ -1232,6 +1310,13 @@
                 "setgid": {
                   "kind": "constant_bool",
                   "value": true
+                },
+                "spec": {
+                  "kind": "value",
+                  "value": {
+                    "kind": "positional",
+                    "name": "spec"
+                  }
                 }
               },
               "modality": "may"
@@ -3706,7 +3791,12 @@
         },
         {
           "names": [
-            "--one-file-system",
+            "--one-file-system"
+          ],
+          "takes_value": false
+        },
+        {
+          "names": [
             "-x"
           ],
           "takes_value": false
@@ -3785,11 +3875,32 @@
               },
               "request_assurance": "exact",
               "attributes": {
+                "empty_directories": {
+                  "kind": "flag_present",
+                  "flags": [
+                    "-d",
+                    "--dir"
+                  ]
+                },
                 "force": {
                   "kind": "flag_present",
                   "flags": [
                     "-f",
                     "--force"
+                  ]
+                },
+                "interactive": {
+                  "kind": "flag_present",
+                  "flags": [
+                    "-i",
+                    "-I",
+                    "--interactive"
+                  ]
+                },
+                "preserve_root_disabled": {
+                  "kind": "flag_present",
+                  "flags": [
+                    "--no-preserve-root"
                   ]
                 },
                 "recursive": {
@@ -3841,11 +3952,32 @@
               },
               "request_assurance": "exact",
               "attributes": {
+                "empty_directories": {
+                  "kind": "flag_present",
+                  "flags": [
+                    "-d",
+                    "--dir"
+                  ]
+                },
                 "force": {
                   "kind": "flag_present",
                   "flags": [
                     "-f",
                     "--force"
+                  ]
+                },
+                "interactive": {
+                  "kind": "flag_present",
+                  "flags": [
+                    "-i",
+                    "-I",
+                    "--interactive"
+                  ]
+                },
+                "preserve_root_disabled": {
+                  "kind": "flag_present",
+                  "flags": [
+                    "--no-preserve-root"
                   ]
                 },
                 "recursive": {
@@ -3872,9 +4004,6 @@
             ],
             "flag_present": [],
             "flag_absent": [
-              "-r",
-              "-R",
-              "--recursive",
               "--help",
               "--version"
             ],
@@ -3887,7 +4016,67 @@
           "domains": [
             "filesystem"
           ],
-          "detail": "rm -W without -r undeletes its operands, which is not modeled"
+          "detail": "rm -W may undelete whiteout entries at its operands or during recursive deletion"
+        },
+        {
+          "when": {
+            "flag_present": [
+              "--one-file-system"
+            ],
+            "flag_absent": [
+              "--help",
+              "--version"
+            ],
+            "flag_value_present": [],
+            "flag_value_absent": [],
+            "reads_stdin": false
+          },
+          "reason": "model_coverage",
+          "class": "unresolved",
+          "domains": [
+            "filesystem"
+          ],
+          "detail": "rm --one-file-system skips descendants on another file system"
+        },
+        {
+          "when": {
+            "flag_present": [
+              "-x"
+            ],
+            "flag_absent": [
+              "--help",
+              "--version"
+            ],
+            "flag_value_present": [],
+            "flag_value_absent": [],
+            "reads_stdin": false
+          },
+          "reason": "model_coverage",
+          "class": "unresolved",
+          "domains": [
+            "filesystem"
+          ],
+          "detail": "rm -x skips descendants on another file system"
+        },
+        {
+          "when": {
+            "flag_present": [
+              "--preserve-root"
+            ],
+            "flag_absent": [
+              "--help",
+              "--version"
+            ],
+            "flag_value_present": [],
+            "flag_value_absent": [],
+            "reads_stdin": false
+          },
+          "reason": "model_coverage",
+          "class": "unresolved",
+          "domains": [
+            "filesystem"
+          ],
+          "detail": "rm --preserve-root checks recursive traversal against the root device and inode; =all checks each operand against its parent device"
         }
       ],
       "unsupported": {
@@ -3912,6 +4101,27 @@
             "flag_absent": [],
             "flag_value_present": [],
             "flag_value_absent": [],
+            "reads_stdin": false
+          },
+          "inert": true,
+          "flags": [],
+          "positionals": [],
+          "mutually_exclusive": [],
+          "effects": [],
+          "invocations": [],
+          "bindings": []
+        },
+        {
+          "name": "forced-empty",
+          "when": {
+            "flag_present": [
+              "-f",
+              "--force"
+            ],
+            "flag_absent": [],
+            "flag_value_present": [],
+            "flag_value_absent": [],
+            "max_operands": 0,
             "reads_stdin": false
           },
           "inert": true,

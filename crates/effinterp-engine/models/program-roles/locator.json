@@ -1,0 +1,12 @@
+[
+  {"program":"asdf","role":"locator","arguments":[["which"]],"source":"https://asdf-vm.com/manage/commands.html"},
+  {"program":"goenv","role":"locator","arguments":[["which"]],"source":"https://github.com/go-nv/goenv/blob/master/libexec/goenv-which"},
+  {"program":"jenv","role":"locator","arguments":[["which"]],"source":"https://github.com/jenv/jenv/blob/master/libexec/jenv-which"},
+  {"program":"mise","role":"locator","arguments":[["which"]],"source":"https://mise.jdx.dev/cli/which.html"},
+  {"program":"nodenv","role":"locator","arguments":[["which"]],"source":"https://github.com/nodenv/nodenv#nodenv-which"},
+  {"program":"plenv","role":"locator","arguments":[["which"]],"source":"https://github.com/tokuhirom/plenv/blob/master/libexec/plenv-which"},
+  {"program":"pyenv","role":"locator","arguments":[["which"]],"source":"https://github.com/pyenv/pyenv/blob/master/COMMANDS.md#pyenv-which"},
+  {"program":"rbenv","role":"locator","arguments":[["which"]],"source":"https://github.com/rbenv/rbenv#rbenv-which"},
+  {"program":"rustup","role":"locator","arguments":[["which"]],"source":"https://github.com/rust-lang/rustup/blob/main/src/cli/rustup_mode.rs#L245-L250","note":"Prints the path of the named command in the selected toolchain."},
+  {"program":"xcrun","role":"locator","mode":"find_option","arguments":[["--find"],["-f"]],"source":"xcrun(1), Apple Command Line Tools"}
+]

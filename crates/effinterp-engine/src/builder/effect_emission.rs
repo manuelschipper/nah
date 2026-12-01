@@ -1,0 +1,807 @@
+use effinterp_proto::{
+    AttrValue, Boundary, BoundaryClass, BoundaryReason, BoundaryScope, Condition, CoverageLevel,
+    Domain, Effect, ExecutionNodeRef, ProvenanceKind, ProvenanceRef, ResourceExpr,
+    ResourceIdentity, ValidationError,
+};
+
+use super::{KNOWN_DOMAINS, MAX_RESOURCE_DEPTH, PlanBuilder, bound_resource_depth};
+use crate::limits::{NODE_BYTES, effect_id_scratch_bytes, retained_bytes, transfer_binding_bytes};
+use crate::resource_transfer::TransferBinding;
+use crate::value::unresolved_resource;
+use crate::word::Word;
+
+impl PlanBuilder {
+    /// Record each path an operand can name. As for a symbolic filesystem
+    /// effect split by `effect`, return the last recorded slot.
+    pub(crate) fn path_operand_effect(&mut self, effect: Effect, operand: &Word) -> Option<u32> {
+        if let [crate::word::WordPart::Glob(pattern)] = operand.parts.as_slice()
+            && effect.resource.is_bound_shell_path()
+            && let ResourceExpr::Property { base, .. } = &effect.resource
+            && let ResourceExpr::Join { parts } = base.as_ref()
+        {
+            // Keep the glob for path observation. The bound occurrence
+            // below identifies the one selected entry for content flow.
+            let mut selection = effect.clone();
+            selection.resource = crate::paths::filesystem_glob(pattern, parts.first().cloned());
+            self.effect_with_saturation_domains(selection, &KNOWN_DOMAINS, Some(operand));
+        }
+        self.effect_with_saturation_domains(effect, &KNOWN_DOMAINS, Some(operand))
+    }
+
+    /// Add an effect whose overflow is known to be confined to one domain.
+    pub(crate) fn effect_in_domain(&mut self, effect: Effect, domain: &'static str) -> Option<u32> {
+        self.effect_with_saturation_domains(effect, &[domain], None)
+    }
+
+    /// Record that the effect in slot `source` is the source side of one
+    /// modeled transfer whose destination side is slot `destination`. Both
+    /// slots must already hold an effect; a refused endpoint contributes no
+    /// pairing, which is why the emitters pass through
+    /// [`crate::TransferBinding`] rather than positions they assumed.
+    pub(crate) fn transfer_binding(&mut self, binding: TransferBinding) {
+        let slots = self.effects.len() as u32;
+        if binding.source >= slots || binding.destination >= slots {
+            return;
+        }
+        if binding.source == binding.destination {
+            return;
+        }
+        if self.transfer_bindings.contains(&binding) {
+            return;
+        }
+        // One binding becomes at most one causal edge, so the graph's own
+        // edge bound also bounds how many pairings are retained.
+        if self.transfer_bindings.len() as u64 >= self.limits.max_causal_edges {
+            self.note_causality_saturated("max_causal_edges");
+            return;
+        }
+        if !self.budget.try_charge_bytes(transfer_binding_bytes()) {
+            self.note_saturated_at("max_analysis_bytes", None);
+            return;
+        }
+        self.transfer_bindings.push(binding);
+    }
+
+    /// Record every pairing of one operation's source and destination slots.
+    pub(crate) fn transfer_bindings(&mut self, bindings: &[TransferBinding]) {
+        for binding in bindings {
+            self.transfer_binding(*binding);
+        }
+    }
+
+    pub(crate) fn recorded_transfers(&self) -> &[TransferBinding] {
+        &self.transfer_bindings
+    }
+
+    /// Normalize and charge an effect before assigning its slot or recording its source write.
+    pub(super) fn effect_with_saturation_domains(
+        &mut self,
+        mut effect: Effect,
+        domains: &[&str],
+        path_operand: Option<&Word>,
+    ) -> Option<u32> {
+        if effect.operation.domain() == "filesystem"
+            && let ResourceExpr::Join { parts } = &effect.resource
+            && let Some((index, alternatives)) =
+                parts.iter().enumerate().find_map(|(index, part)| {
+                    if let ResourceExpr::Union { alternatives } = part {
+                        alternatives
+                            .iter()
+                            .any(|alternative| {
+                                matches!(
+                                    alternative,
+                                    ResourceExpr::Literal { .. }
+                                        | ResourceExpr::Concrete {
+                                            identity: ResourceIdentity::FsPath { .. }
+                                        }
+                                )
+                            })
+                            .then_some((index, alternatives))
+                    } else {
+                        None
+                    }
+                })
+        {
+            // A path prefix with several possible values names a complete
+            // path for each value, including any known protected member.
+            let mut last = None;
+            for alternative in alternatives.clone() {
+                let mut parts = parts.clone();
+                parts[index] = alternative;
+                let mut one = effect.clone();
+                one.resource = effinterp_proto::normalize_resource(
+                    ResourceExpr::Join { parts },
+                    self.path_platform,
+                );
+                if let Some(slot) = self.effect_with_saturation_domains(one, domains, path_operand)
+                {
+                    last = Some(slot);
+                }
+                if self.budget.exhausted() {
+                    break;
+                }
+            }
+            return last;
+        }
+        if effect.operation.spec().is_some()
+            && effect.operation.domain() == "filesystem"
+            && matches!(effect.resource, ResourceExpr::Union { .. })
+        {
+            // The bridge labels paths individually. A union of distinct
+            // operand spellings retains each path as a separate effect.
+            let parts = if let Some(operand) = path_operand {
+                crate::paths::separate_word_path_union(
+                    effect.resource.clone(),
+                    operand,
+                    effect.operation.as_str() == "filesystem.delete",
+                )
+            } else {
+                crate::paths::separate_unresolved_path_union(effect.resource.clone())
+            };
+            if parts.len() > 1 {
+                let mut last = None;
+                for resource in parts {
+                    let mut one = effect.clone();
+                    one.resource = resource;
+                    if let Some(slot) =
+                        self.effect_with_saturation_domains(one, domains, path_operand)
+                    {
+                        last = Some(slot);
+                    }
+                }
+                return last;
+            }
+        }
+        if effect.operation.spec().is_none() {
+            self.boundary_with_coverage(
+                Boundary {
+                    reason: BoundaryReason::UNTYPED_RESOURCE,
+                    class: BoundaryClass::Unresolved,
+                    scope: BoundaryScope::Invocation,
+                    domains: vec![Domain::new(effect.operation.domain())],
+                    affected_resource: Some(unresolved_resource(effect.operation.domain())),
+                    callee: None,
+                    provenance: effect.provenance,
+                    limit: None,
+                    detail: Some(format!(
+                        "unregistered_operation: {}",
+                        effect.operation.as_str()
+                    )),
+                },
+                CoverageLevel::Partial,
+            );
+            return None;
+        }
+        // The effect's own source span explains where the budget ran out.
+        let span = self.first_source_span(&effect.provenance);
+        if !self.budget.try_charge_steps(1) {
+            self.note_saturated_at("max_analysis_steps", span);
+            return None;
+        }
+        if (self.effects.len() as u64) >= self.limits.max_effects {
+            self.note_saturated_domains("max_effects", domains);
+            return None;
+        }
+        let depth_limited = bound_resource_depth(
+            &mut effect.resource,
+            MAX_RESOURCE_DEPTH,
+            effect.operation.domain(),
+        );
+        if depth_limited {
+            effect.request_assurance = effinterp_proto::RequestAssurance::Conservative;
+        }
+        if depth_limited && effect.operation.domain() == "artifact" {
+            self.boundary(Boundary {
+                reason: BoundaryReason::MODEL_COVERAGE,
+                class: BoundaryClass::Unresolved,
+                scope: BoundaryScope::Invocation,
+                domains: vec![Domain::new("artifact")],
+                affected_resource: Some(effect.resource.clone()),
+                callee: None,
+                provenance: effect.provenance.clone(),
+                limit: None,
+                detail: Some("artifact field exceeds the bounded resource depth".into()),
+            });
+        }
+        if let ResourceExpr::Pattern {
+            pattern: effinterp_proto::ResourcePattern::FsPath { glob, .. },
+        } = &mut effect.resource
+            && let Some(collapsed) = effinterp_proto::collapse_wildcard_parents(glob)
+        {
+            let original = std::mem::replace(glob, collapsed);
+            self.boundary(Boundary {
+                reason: BoundaryReason::OBSERVATION_UNAVAILABLE,
+                class: BoundaryClass::Unresolved,
+                scope: BoundaryScope::Invocation,
+                domains: vec![Domain::new(effect.operation.domain())],
+                affected_resource: Some(effect.resource.clone()),
+                callee: None,
+                provenance: effect.provenance.clone(),
+                limit: None,
+                detail: Some(format!(
+                    "{original}: a parent after a wildcard is read as the wildcard's directory; a match that is a symlink resolves it at its target's parent"
+                )),
+            });
+        }
+        effect.resource = effinterp_proto::normalize_resource(effect.resource, self.path_platform);
+        let mut alias_resource = None;
+        if effect.operation.as_str() == "filesystem.write"
+            && let Some((target, provenance)) = self.created_alias_identity(&effect.resource)
+        {
+            alias_resource = Some(effect.resource.clone());
+            effect.resource = target;
+            effect.provenance.extend(provenance);
+        }
+        // `execve` follows the final component too, and a hard link is the
+        // same inode, so the program a created name runs is the program its
+        // target holds. The spelled name stays in argv and in the execution
+        // input; only the executable's identity is the target's.
+        if matches!(
+            effect.operation.as_str(),
+            "process.exec" | "process.code_execution"
+        ) && let ResourceExpr::Concrete {
+            identity: ResourceIdentity::Process {
+                path: Some(path), ..
+            },
+        } = &effect.resource
+            && let Some((target, provenance)) = self.created_alias_path(path)
+        {
+            if let ResourceExpr::Concrete {
+                identity: ResourceIdentity::Process { path, .. },
+            } = &mut effect.resource
+            {
+                *path = Some(target);
+            }
+            effect.provenance.extend(provenance);
+        }
+        // `realpath` prints the canonical path of its operand. When the host
+        // establishes it, a filesystem effect on the printed path is an
+        // effect on that path; otherwise the property stays.
+        if effect.operation.domain() == "filesystem"
+            && let ResourceExpr::Property { base, name } = &effect.resource
+            && name == "realpath"
+            && let ResourceExpr::Concrete {
+                identity: ResourceIdentity::FsPath { path },
+            } = base.as_ref()
+            && let Some((canonical, node)) =
+                crate::models::common::observed_canonical_path(self, path, &effect.provenance)
+        {
+            effect.resource = ResourceExpr::Concrete {
+                identity: ResourceIdentity::FsPath { path: canonical },
+            };
+            effect.provenance.push(node);
+        }
+        // A read of the operand's contents reaches the file its final
+        // component points at. Resolve that identity here, before the resource
+        // keys a flow frontier or a transfer pairing: a later rewrite of the
+        // displayed resource cannot repair an edge already keyed on the
+        // lexical spelling. Emitters whose operation names the entry itself —
+        // link creation, rename, unlink, metadata — never enter this branch.
+        if crate::models::common::reads_operand_contents(&effect) {
+            let use_site = effect.provenance.clone();
+            let nodes =
+                crate::models::common::follow_final_link(self, &mut effect.resource, &use_site);
+            effect.provenance.extend(nodes);
+        }
+        // Every other host filesystem effect names its entry, with the
+        // parents resolved as that read resolves them, so a write and a later
+        // read of one file carry one name wherever a parent is a link.
+        let mut spelled = None;
+        if effect.operation.domain() == "filesystem"
+            && effect.realm.is_host()
+            && self.names_by_entry()
+            && !crate::models::common::reads_operand_contents(&effect)
+            && let Some((path, concrete)) = self.name_by_entry(&mut effect.resource)
+        {
+            // Whoever labels the effect judges the spelling as well: a
+            // protected directory that is itself a link is protected by the
+            // name the command wrote, which the resolved one no longer shows.
+            effect.attributes.insert(
+                crate::models::common::SPELLED_PATH.into(),
+                AttrValue::String(path.clone()),
+            );
+            spelled = concrete.then_some(path);
+        }
+        // The naming allowance ran out, so this effect, or a lookup since the
+        // last one, kept a spelling the host was not asked about. A read
+        // named by another spelling of the same file may not meet it. Only
+        // the name is unanswered: what the effect is and what it reaches are
+        // stated as they were.
+        if self.budget.take_naming_refused() {
+            self.boundary_with_coverage(
+                Boundary {
+                    reason: BoundaryReason::OBSERVATION_UNAVAILABLE,
+                    class: BoundaryClass::Limit,
+                    scope: BoundaryScope::Invocation,
+                    domains: vec![Domain::new("filesystem")],
+                    affected_resource: None,
+                    callee: None,
+                    provenance: effect.provenance.clone(),
+                    limit: Some("max_observation_requests".to_string()),
+                    detail: Some("path name unresolved: limit".to_string()),
+                },
+                CoverageLevel::Partial,
+            );
+        }
+        // Whatever this effect changes about filesystem topology invalidates
+        // reliance on an initial fact about that entry or anything beneath it.
+        if matches!(
+            effect.operation.as_str(),
+            "filesystem.create" | "filesystem.delete" | "filesystem.move"
+        ) {
+            let change = match effect.operation.as_str() {
+                "filesystem.create"
+                    if effect.attributes.get("directory") == Some(&AttrValue::Bool(true)) =>
+                {
+                    crate::nest::TopologyChange::CreatesDirectory
+                }
+                "filesystem.delete" => crate::nest::TopologyChange::Removes,
+                _ => crate::nest::TopologyChange::Other,
+            };
+            // A later use may ask about the entry under the spelling this
+            // effect was renamed from, and that fact is stale as well.
+            if let Some(path) = &spelled {
+                self.budget
+                    .note_topology_mutation(Some(path.as_str()), change);
+            }
+            match &effect.resource {
+                ResourceExpr::Concrete {
+                    identity: ResourceIdentity::FsPath { path },
+                } => self
+                    .budget
+                    .note_topology_mutation(Some(path.as_str()), change),
+                ResourceExpr::Pattern {
+                    pattern: effinterp_proto::ResourcePattern::FsPath { glob, .. },
+                } => self.budget.note_pattern_mutation(glob, change),
+                _ => self.budget.note_topology_mutation(None, change),
+            }
+        }
+        if effect.operation.as_str() == "filesystem.write" && effect.realm.is_host() {
+            self.budget.note_write(match &effect.resource {
+                ResourceExpr::Concrete {
+                    identity: ResourceIdentity::FsPath { path },
+                } => Some(path.as_str()),
+                _ => None,
+            });
+        }
+        if retract_invalid_scope_values(&mut effect.resource) {
+            effect.request_assurance = effinterp_proto::RequestAssurance::Conservative;
+            self.boundary(Boundary {
+                reason: BoundaryReason::UNRECOGNIZED_ARGUMENTS,
+                class: BoundaryClass::Unresolved,
+                scope: BoundaryScope::Invocation,
+                domains: vec![Domain::new(effect.operation.domain())],
+                affected_resource: Some(effect.resource.clone()),
+                callee: None,
+                provenance: effect.provenance.clone(),
+                limit: None,
+                detail: Some("invalid resource scope value; affected dimension is unknown".into()),
+            });
+        }
+        let kernel_trigger = effect.operation.as_str() == "filesystem.write"
+            && matches!(&effect.resource, ResourceExpr::Concrete { identity: ResourceIdentity::FsPath { path } } if matches!(path.as_str(), "/proc/sysrq-trigger" | "/proc/sys/kernel/sysrq" | "/sys/power/state"));
+        let trigger = kernel_trigger.then(|| {
+            let mut trigger = effect.clone();
+            trigger.operation =
+                effinterp_proto::Operation::new(crate::models::system::KERNEL_TRIGGER);
+            trigger.attributes.clear();
+            trigger.request_assurance = effinterp_proto::RequestAssurance::Conservative;
+            trigger
+        });
+        let mut errors = Vec::new();
+        effinterp_proto::validate_effect_resource(
+            self.effects.len(),
+            &effect.operation,
+            &effect.resource,
+            &mut errors,
+        );
+        if let Some(error) = errors.first() {
+            let domain = effect.operation.domain().to_string();
+            let replacement = unresolved_resource(domain.as_str());
+            let detail = format!(
+                "{cause}: {op} on {original}",
+                cause = untyped_resource_cause(error),
+                op = effect.operation.as_str(),
+                original = effinterp_proto::display_resource(&effect.resource),
+            );
+            self.boundary_with_coverage(
+                Boundary {
+                    reason: BoundaryReason::UNTYPED_RESOURCE,
+                    class: BoundaryClass::Unresolved,
+                    scope: BoundaryScope::Invocation,
+                    domains: vec![Domain::new(domain)],
+                    affected_resource: Some(replacement.clone()),
+                    callee: None,
+                    provenance: effect.provenance.clone(),
+                    limit: None,
+                    detail: Some(detail),
+                },
+                CoverageLevel::Partial,
+            );
+            effect.resource = replacement;
+            effect.request_assurance = effinterp_proto::RequestAssurance::Conservative;
+        }
+        // Stamp the current realm unless the caller set one explicitly (e.g.
+        // an ssh model tagging a remote effect while the stack is still host).
+        if effect.realm.is_host() {
+            effect.realm = self.current_realm();
+        }
+        effinterp_proto::qualify_scope_origin(&mut effect.resource, &effect.realm);
+        let preset_condition = effect.condition.is_some();
+        if self.condition_overflow > 0 {
+            effect.condition = Some(Condition::Widened);
+        }
+        if !self.condition_stack.is_empty() {
+            effect.condition =
+                Condition::compose(effect.condition.iter().chain(self.condition_stack.iter()));
+        }
+        if effect.condition.as_ref().is_some_and(Condition::is_widened) {
+            effect.modality = effinterp_proto::Modality::May;
+            effect.request_assurance = effinterp_proto::RequestAssurance::Conservative;
+        }
+        if !self
+            .execution_stack
+            .iter()
+            .all(|node| self.execution_is_exact(*node))
+            || !effect.provenance.iter().any(|reference| {
+                self.provenance
+                    .get(reference.0 as usize)
+                    .is_some_and(|node| {
+                        matches!(node.kind, ProvenanceKind::ModelApplication { .. })
+                    })
+            })
+        {
+            effect.request_assurance = effinterp_proto::RequestAssurance::Conservative;
+        }
+        effect.execution = self.current_execution();
+        effect.id = Default::default();
+        // Prepay both stamping and validation so saturation can still finalize
+        // every retained effect. Subject hashing is reserved once per node.
+        let first_subject = !self.effect_id_subjects.contains(&effect.execution);
+        let subject_bytes = if first_subject {
+            effinterp_proto::canonical_json(
+                &self.execution_nodes[effect.execution.0 as usize].subject,
+            )
+            .len() as u64
+                + 4 * NODE_BYTES
+        } else {
+            0
+        };
+        if !self
+            .budget
+            .try_charge_steps(2 + u64::from(first_subject) * 2)
+        {
+            self.note_saturated_at("max_analysis_steps", span);
+            return None;
+        }
+        // Speculative effects are discarded before finalization; only accepted
+        // effects need prepaid identity stamping and validation scratch.
+        let bytes = retained_bytes(&effect)
+            + if self.budget.measuring() {
+                0
+            } else {
+                effect_id_scratch_bytes(&effect) + subject_bytes
+            };
+        if !self.budget.try_charge_bytes(bytes) {
+            self.note_saturated_at("max_analysis_bytes", span);
+            return None;
+        }
+        self.accounted_effect_bytes += bytes;
+        self.effect_id_subjects.insert(effect.execution);
+        let slot = self.effects.len() as u32;
+        self.record_host_source_write(&effect, slot, alias_resource, preset_condition);
+        self.effects.push(effect);
+        if let Some(trigger) = trigger {
+            self.effect_in_domain(trigger, "system");
+        }
+        Some(slot)
+    }
+
+    /// The number of effects emitted so far. The flow builder snapshots this
+    /// around a stage to learn which effect occurrences the stage produced.
+    pub fn effects_len(&self) -> usize {
+        self.effects.len()
+    }
+
+    /// The effects recorded from slot `start` on.
+    pub(crate) fn effects_since(&self, start: usize) -> &[Effect] {
+        self.effects.get(start..).unwrap_or_default()
+    }
+
+    /// The operation string of an emitted effect, for the flow builder to bind
+    /// a stage's effects to its ports (e.g. cat's `filesystem.read` → stdout).
+    pub fn effect_operation(&self, index: usize) -> Option<&str> {
+        self.effects.get(index).map(|e| e.operation.0.as_str())
+    }
+
+    pub(crate) fn effect_resource(&self, index: usize) -> Option<&ResourceExpr> {
+        self.effects.get(index).map(|effect| &effect.resource)
+    }
+
+    /// Whether a content write still reaches the selected shell file: a write
+    /// to it, or a write to a pattern under its bound directory, such as an
+    /// extraction into that directory, that nothing which may have reached
+    /// the file replaced or removed since. Writes and removals of a provably
+    /// different file, such as `2>/dev/null`, a log file or a sibling under
+    /// the same directory, are passed over as they are for a literal path.
+    /// The current execution's own writes are its outputs, not what its
+    /// inputs read: a model states each reading of one command, such as both
+    /// tar dialects, after another.
+    pub(crate) fn has_bound_shell_write(&self, path: &ResourceExpr) -> bool {
+        let realm = self.current_realm();
+        let execution = self.current_execution();
+        let text = path.bound_shell_path_text();
+        let covers = |resource: &ResourceExpr| {
+            resource == path
+                || resource
+                    .bound_shell_path_glob()
+                    .zip(text.as_deref())
+                    .is_some_and(|(glob, text)| {
+                        effinterp_proto::glob_match(&glob, text) == Ok(true)
+                    })
+        };
+        for effect in self
+            .effects
+            .iter()
+            .rev()
+            .filter(|effect| effect.realm == realm && effect.execution != execution)
+        {
+            let selected = covers(&effect.resource);
+            let may_reach = || {
+                selected
+                    || text
+                        .as_deref()
+                        .is_none_or(|text| may_reach_bound_file(&effect.resource, text))
+            };
+            match effect.operation.as_str() {
+                "filesystem.write" if selected => return true,
+                "filesystem.write" | "filesystem.delete" | "filesystem.move" if may_reach() => {
+                    return false;
+                }
+                _ => {}
+            }
+        }
+        false
+    }
+
+    pub(crate) fn effect_at(&self, index: usize) -> Option<&Effect> {
+        self.effects.get(index)
+    }
+
+    pub(crate) fn effect_request_is_exact(&self, index: usize) -> bool {
+        self.effects.get(index).is_some_and(|effect| {
+            effect.request_assurance == effinterp_proto::RequestAssurance::Exact
+        })
+    }
+
+    pub(crate) fn effect_provenance(&self, index: usize) -> Option<&[ProvenanceRef]> {
+        self.effects
+            .get(index)
+            .map(|effect| effect.provenance.as_slice())
+    }
+
+    pub(crate) fn effect_execution(&self, index: usize) -> Option<ExecutionNodeRef> {
+        self.effects.get(index).map(|effect| effect.execution)
+    }
+
+    pub(crate) fn effect_string_attribute(&self, index: usize, name: &str) -> Option<&str> {
+        match self.effects.get(index)?.attributes.get(name)? {
+            AttrValue::String(value) => Some(value),
+            _ => None,
+        }
+    }
+
+    /// Record that `execution`'s model was also read without the words at
+    /// `removed` of `argv`.
+    pub(crate) fn record_reading_without(
+        &mut self,
+        execution: ExecutionNodeRef,
+        argv: Vec<crate::word::Word>,
+        removed: Vec<usize>,
+    ) {
+        self.readings_without.insert(execution, (argv, removed));
+    }
+
+    /// How many argument rejections models have stated, and what the ones
+    /// from `from` on said.
+    pub(crate) fn argument_rejections_len(&self) -> usize {
+        self.argument_rejections.len()
+    }
+
+    pub(crate) fn argument_rejections_from(&self, from: usize) -> &[String] {
+        &self.argument_rejections[from..]
+    }
+
+    /// Record that the model at `model` does not know, or rejects as
+    /// written, the word at `index` of the argv it reads.
+    pub(crate) fn reject_argument(&mut self, model: ProvenanceRef, index: u32) {
+        self.rejected_arguments.push((model, index));
+    }
+
+    /// How many argv positions models have stated as rejected, and the ones
+    /// `model` stated from `from` on, in argv order.
+    pub(crate) fn rejected_arguments_len(&self) -> usize {
+        self.rejected_arguments.len()
+    }
+
+    pub(crate) fn rejected_arguments_from(&self, from: usize, model: ProvenanceRef) -> Vec<u32> {
+        let mut positions = self.rejected_arguments[from..]
+            .iter()
+            .filter(|(node, _)| *node == model)
+            .map(|(_, index)| *index)
+            .collect::<Vec<_>>();
+        positions.sort_unstable();
+        positions.dedup();
+        positions
+    }
+
+    /// The readings without rejected words of `executions`: each argv as
+    /// written and the positions it was read without.
+    pub(crate) fn readings_without(
+        &self,
+        executions: impl IntoIterator<Item = ExecutionNodeRef>,
+    ) -> Vec<&(Vec<crate::word::Word>, Vec<usize>)> {
+        executions
+            .into_iter()
+            .filter_map(|execution| self.readings_without.get(&execution))
+            .collect()
+    }
+
+    /// A model may record a refusal without dropping the effects of the
+    /// reading that requests the work. Match the argv provenance as well
+    /// as the execution so in-process models cannot mark their caller.
+    pub(crate) fn argument_rejection(&mut self, model: ProvenanceRef, detail: &str) {
+        self.argument_rejections.push(detail.to_owned());
+        let Some(head) = self.provenance[model.0 as usize].antecedents.first() else {
+            return;
+        };
+        if let Some(process) = (0..self.effects_len()).rev().find(|&index| {
+            self.effect_execution(index) == Some(self.current_execution())
+                && self.effect_operation(index) == Some("process.exec")
+                && self
+                    .effect_provenance(index)
+                    .is_some_and(|p| p.contains(head))
+        }) {
+            self.extend_effect_evidence(
+                process,
+                [(
+                    "argument_rejection".into(),
+                    AttrValue::String(detail.into()),
+                )],
+            );
+        }
+    }
+
+    /// Attach evidence to an existing conservative effect, within the
+    /// analysis budget. Keep related attributes together on budget refusal.
+    pub(crate) fn extend_effect_evidence(
+        &mut self,
+        index: usize,
+        attributes: impl AsRef<[(String, AttrValue)]> + IntoIterator<Item = (String, AttrValue)>,
+    ) {
+        fn value_bytes(value: &AttrValue) -> u64 {
+            match value {
+                AttrValue::String(text) => text.len() as u64,
+                AttrValue::List(values) => values
+                    .iter()
+                    .map(|value| NODE_BYTES + value_bytes(value))
+                    .sum(),
+                _ => 0,
+            }
+        }
+        let bytes = attributes
+            .as_ref()
+            .iter()
+            .map(|(name, value)| NODE_BYTES + name.len() as u64 + value_bytes(value))
+            .sum();
+        if self.budget.try_charge_bytes(bytes) {
+            self.accounted_effect_bytes += bytes;
+            self.effects[index].attributes.extend(attributes);
+        }
+    }
+
+    /// Narrow the filesystem glob effect `index` selects to a subset of its
+    /// matches that no name test chose (`FsSubset::Unnamed`), as a loop
+    /// bound to the glob reaches only the entries it runs for before a
+    /// `break`.
+    pub(crate) fn narrow_effect_to_unnamed_subset(&mut self, index: usize) {
+        if let Some(Effect {
+            resource:
+                ResourceExpr::Pattern {
+                    pattern: effinterp_proto::ResourcePattern::FsPath { narrowing, .. },
+                },
+            ..
+        }) = self.effects.get_mut(index)
+        {
+            narrowing.subset = effinterp_proto::FsSubset::Unnamed;
+        }
+    }
+
+    pub(crate) fn set_effect_string_attribute(&mut self, index: usize, name: &str, value: &str) {
+        if let Some(effect) = self.effects.get_mut(index) {
+            let changed = !matches!(
+                effect.attributes.get(name),
+                Some(AttrValue::String(current)) if current == value
+            );
+            effect
+                .attributes
+                .insert(name.to_string(), AttrValue::String(value.to_string()));
+            // Flow classification may rewrite a model's source label after
+            // observing the actual descriptor wiring. That is new semantic
+            // interpretation, so it cannot retain a producer's request proof.
+            if changed {
+                effect.request_assurance = effinterp_proto::RequestAssurance::Conservative;
+            }
+        }
+    }
+}
+
+/// Whether a write or removal of `resource` may have reached the bound shell
+/// file whose path text is `text`. A concrete path is another file, and so is
+/// a bound path that neither is the file nor holds it. An unresolved path
+/// reaches it only where its literal tail is the file's own tail or one of
+/// its directories; any other spelling may be the file.
+fn may_reach_bound_file(resource: &ResourceExpr, text: &str) -> bool {
+    let reaches_tail = |tail: &str| {
+        let tail = tail.trim_end_matches('/');
+        text.ends_with(tail) || text.contains(&format!("{tail}/"))
+    };
+    match resource {
+        ResourceExpr::Concrete { .. } => false,
+        _ if resource.is_bound_shell_path() => resource
+            .bound_shell_path_text()
+            .is_none_or(|other| text.starts_with(&format!("{}/", other.trim_end_matches('/')))),
+        ResourceExpr::Join { parts } => match parts.last() {
+            Some(ResourceExpr::Concrete {
+                identity: ResourceIdentity::FsPath { path: tail },
+            }) if tail.starts_with('/') && tail.len() > 1 => reaches_tail(tail),
+            _ => true,
+        },
+        _ => true,
+    }
+}
+
+fn untyped_resource_cause(error: &ValidationError) -> String {
+    match error {
+        ValidationError::EmptyResourceIdentity { .. } => "empty_resource_identity".to_string(),
+        ValidationError::IncompatibleResourceFamily { identity, .. } => {
+            format!("incompatible_resource_family:{identity}")
+        }
+        ValidationError::EmptyResourceParts { .. } => "empty_resource_parts".to_string(),
+        ValidationError::InvalidPattern { .. } => "invalid_pattern".to_string(),
+        ValidationError::EmptyPattern { .. } => "empty_pattern".to_string(),
+        // Future validate_effect_resource error classes still degrade; never
+        // panic on the untyped-resource path.
+        _ => "invalid_effect_resource".to_string(),
+    }
+}
+
+// Invalid supplied scope must not erase a known resource name or its other dimensions.
+fn retract_invalid_scope_values(resource: &mut ResourceExpr) -> bool {
+    let mut retracted = false;
+    match resource {
+        ResourceExpr::Concrete { identity } => {
+            if let Some(scope) = identity.scope_mut() {
+                for (dimension, value) in &mut scope.identity {
+                    if !scope.kind.valid_scope_value(*dimension, value) {
+                        *value = effinterp_proto::ScopeValue::Unknown;
+                        retracted = true;
+                    }
+                }
+            }
+        }
+        ResourceExpr::Union {
+            alternatives: parts,
+        }
+        | ResourceExpr::Join { parts } => {
+            for part in parts {
+                retracted |= retract_invalid_scope_values(part);
+            }
+        }
+        ResourceExpr::Property { base, .. } => {
+            retracted |= retract_invalid_scope_values(base);
+        }
+        _ => {}
+    }
+    retracted
+}

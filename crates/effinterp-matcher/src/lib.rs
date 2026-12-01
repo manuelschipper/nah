@@ -34,12 +34,12 @@ pub use evaluate::{Evaluator, success_path};
 pub use query::{
     Absence, Assertion, AttributePredicate, AttributeTest, BoundaryDomainsPredicate,
     BoundaryProvenancePredicate, ByteFlowAssurance, ByteFlowEdgeKind, Closure, ConditionPredicate,
-    EffectRelation, EffectRelationship, ElementTest, Endpoint, KubernetesNamespacePredicate,
-    LabelId, LabelProvider, LabelResource, LabelSelection, LabelStatus, NO_LABELS, NativeTool,
-    NoLabels, ObservationBinding, ObservedPathKind, OperationMatch, Outcome, PathKindStatus,
-    PortKind, PortScope, Projection, Query, RealmPredicate, Refusal, ResourceField,
-    ResourcePredicate, ResourceVariant, RouteProvenance, SCHEMA_VERSION, SelectionLabelResource,
-    SelectionShape, SelectionTarget, Selector, SubjectKind, TextPredicate, Traversal, Truth,
-    Unknown, Witness,
+    EffectRelation, EffectRelationship, ElementTest, Endpoint, FlowAbsence,
+    KubernetesNamespacePredicate, LabelId, LabelProvider, LabelResource, LabelSelection,
+    LabelStatus, NO_LABELS, NativeTool, NoLabels, ObservationBinding, ObservedPathKind,
+    OperationMatch, Outcome, PathKindStatus, PortKind, PortScope, Projection, Query,
+    RealmPredicate, Refusal, ResourceField, ResourcePredicate, ResourceVariant, RouteProvenance,
+    SCHEMA_VERSION, SelectionLabelResource, SelectionShape, SelectionTarget, Selector, SubjectKind,
+    TextPredicate, Traversal, Truth, Unknown, Witness,
 };
 pub use validate::QueryLimits;

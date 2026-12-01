@@ -2,9 +2,11 @@
 
 use super::{
     MAX_NESTING, PerlCompiler, PerlFailure, PerlImports, PerlPendingEffect, PerlPendingStep,
-    PerlToken, matching_brace, perl_literal_text, split_at_lowest_operator,
 };
-use crate::lang::perl::token_shapes::{call_end, split_list_items};
+use crate::lang::perl::token_shapes::{
+    call_end, perl_closing_brace, perl_literal_text, split_at_lowest_operator, split_list_items,
+};
+use crate::lang::perl::tokenize::PerlToken;
 
 fn tree_removal(name: &str, imports: &PerlImports) -> bool {
     matches!(
@@ -49,6 +51,7 @@ fn deletes_entry(tokens: &[PerlToken], imports: &PerlImports, depth: u32) -> boo
 }
 
 impl PerlCompiler<'_, '_> {
+    /// Publish a delete only after all roots and operands are established.
     pub(super) fn file_deletion(
         &mut self,
         statement: &[PerlToken],
@@ -82,7 +85,7 @@ impl PerlCompiler<'_, '_> {
             if sub != "sub" {
                 return Err("Perl File::Find callback is not a modeled anonymous sub".into());
             }
-            let close = 1 + matching_brace(&args[1..])?;
+            let close = 1 + perl_closing_brace(&args[1..])?;
             let body = args[2..close]
                 .strip_suffix(&[PerlToken::Punct(';')])
                 .unwrap_or(&args[2..close]);
@@ -105,19 +108,38 @@ impl PerlCompiler<'_, '_> {
         // every root or operand has been established.
         let mut effects = Vec::new();
         for operand in operands {
-            let (path, glob) = self.deletion_path(operand)?;
+            // A value the program reads at run time names a path no one can
+            // name before it runs.
+            if !walk
+                && let [PerlToken::Variable(variable)] = operand
+                && self.runtime.contains(variable)
+            {
+                let mut effect = PerlPendingEffect::new("filesystem.delete", String::new());
+                effect.recursive = recursive;
+                effect.directory = name == "rmdir";
+                effect.unresolved = true;
+                effects.push(PerlPendingStep::Effect(effect));
+                continue;
+            }
+            let (path, glob, canonical) = self.deletion_path(operand)?;
             let mut effect = PerlPendingEffect::new("filesystem.delete", path);
             effect.recursive = recursive;
+            effect.directory = name == "rmdir";
             effect.glob = glob;
+            effect.canonical = canonical;
             effects.push(PerlPendingStep::Effect(effect));
         }
         self.pending.extend(effects);
         Ok(())
     }
 
-    fn deletion_path(&mut self, tokens: &[PerlToken]) -> Result<(String, bool), PerlFailure> {
+    fn deletion_path(&mut self, tokens: &[PerlToken]) -> Result<(String, bool, bool), PerlFailure> {
         let glob = matches!(tokens.first(), Some(PerlToken::Name(name)) if name == "glob");
-        let operand = if glob {
+        let canonical = matches!(tokens, [PerlToken::Name(name), PerlToken::Punct('('), ..]
+            if matches!(name.as_str(), "realpath" | "Cwd::realpath") && self.imports.owns(name));
+        let operand = if canonical {
+            arguments(tokens).ok_or("Perl realpath has an unmodeled argument shape")?
+        } else if glob {
             arguments(tokens).ok_or("Perl glob has an unmodeled argument shape")?
         } else {
             tokens
@@ -145,10 +167,13 @@ impl PerlCompiler<'_, '_> {
                 path = format!("{home}{tail}");
             }
         }
+        if canonical && path.split('/').any(|part| part == "..") {
+            return Err("Perl realpath of a parent component needs physical traversal".into());
+        }
         if path.is_empty() || path.contains('\0') {
             return Err("Perl path is empty or contains NUL".into());
         }
         let pattern = glob && path.contains(['*', '?', '[']);
-        Ok((path, pattern))
+        Ok((path, pattern, canonical))
     }
 }

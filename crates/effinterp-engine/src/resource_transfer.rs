@@ -129,12 +129,7 @@ pub(crate) fn created_alias_identity(
         let symbolic = effect.attributes.get("symlink") == Some(&AttrValue::Bool(true));
         let ln_target = executions
             .get(effect.execution.0 as usize)
-            .and_then(|execution| match &execution.subject {
-                Subject::Exec { argv, .. } => {
-                    literal_ln_target(argv, execution.cwd.as_ref(), link, symbolic, entry_named)
-                }
-                _ => None,
-            });
+            .and_then(|execution| ln_target(effect, execution, entry_named));
         let target = if symbolic {
             ln_target?
         } else if let Some(target) = ln_target {
@@ -180,7 +175,8 @@ pub(crate) fn created_alias_identity(
 /// write, and the later use runs only after the move succeeded. The retained
 /// observation is initial-state evidence for the source; asking the host about
 /// either name after the rename would instead describe the wrong filesystem
-/// state.
+/// state. Return the destination effect's slot so the caller can distinguish
+/// a write of that entry from a placement inside a directory.
 pub(crate) fn moved_content_identity(
     effects: &[Effect],
     executions: &[ExecutionNode],
@@ -189,7 +185,7 @@ pub(crate) fn moved_content_identity(
     destination: &ResourceExpr,
     current_execution: ExecutionNodeRef,
     current_condition: Option<&Condition>,
-) -> Option<(ResourceExpr, Vec<ProvenanceRef>)> {
+) -> Option<(u32, ResourceExpr, Vec<ProvenanceRef>)> {
     let (destination_index, destination_effect) =
         effects.iter().enumerate().rev().find(|(_, effect)| {
             &effect.resource == destination && changes_stored_identity(effect)
@@ -284,7 +280,7 @@ pub(crate) fn moved_content_identity(
     evidence.extend(destination_effect.provenance.iter().copied());
     evidence.sort();
     evidence.dedup();
-    Some((source_read.resource.clone(), evidence))
+    Some((binding.destination, source_read.resource.clone(), evidence))
 }
 
 fn changes_stored_identity(effect: &Effect) -> bool {
@@ -398,48 +394,114 @@ pub(crate) fn archived_symlink_source(
     None
 }
 
+/// The source named by an `ln` effect with a literal source and destination.
+/// A relative symlink source is resolved from the destination directory.
+pub fn ln_target(
+    effect: &Effect,
+    execution: &ExecutionNode,
+    entry_named: &dyn Fn(&ResourceExpr) -> Option<ResourceExpr>,
+) -> Option<ResourceExpr> {
+    if effect.operation.as_str() != "filesystem.create" {
+        return None;
+    }
+    let Subject::Exec { argv, .. } = &execution.subject else {
+        return None;
+    };
+    literal_ln_target(
+        argv,
+        execution.cwd.as_ref(),
+        &effect.resource,
+        effect.attributes.get("symlink") == Some(&AttrValue::Bool(true)),
+        entry_named,
+        |_, _| true,
+    )
+}
+
+/// Recovers a symbolic target for export from resolved words. A relative
+/// operand needs evidence that the modeled destination is the link entry.
+pub fn resolved_symlink_target(
+    effect: &Effect,
+    execution: &ExecutionNode,
+    direct_entry: bool,
+) -> Option<ResourceExpr> {
+    let argv = execution
+        .argv
+        .iter()
+        .map(|word| match word {
+            ResourceExpr::Literal { value } => Some(value.as_str()),
+            _ => None,
+        })
+        .collect::<Option<Vec<_>>>()?;
+    literal_ln_target(
+        &argv,
+        execution.cwd.as_ref(),
+        &effect.resource,
+        true,
+        &|_| None,
+        |target, destination| {
+            !target.is_empty()
+                && !destination.is_empty()
+                && !destination.ends_with(['/', '\\'])
+                && (direct_entry || target.starts_with('/'))
+        },
+    )
+}
+
 fn literal_ln_target(
-    argv: &[String],
+    argv: &[impl AsRef<str>],
     cwd: Option<&ResourceExpr>,
     link: &ResourceExpr,
     symlink_effect: bool,
     entry_named: &dyn Fn(&ResourceExpr) -> Option<ResourceExpr>,
+    accept_operands: impl FnOnce(&str, &str) -> bool,
 ) -> Option<ResourceExpr> {
-    let executable = argv.first()?.rsplit('/').next()?;
+    let executable = argv.first()?.as_ref().rsplit('/').next()?;
     if executable != "ln" {
         return None;
     }
     let mut symbolic = false;
+    let mut relative = false;
     let mut operands = Vec::new();
     let mut flags = true;
     let mut i = 1;
     while i < argv.len() {
-        let argument = &argv[i];
+        let argument = argv[i].as_ref();
         if flags && argument == "--" {
             flags = false;
-        } else if flags && argument == "--symbolic" {
-            symbolic = true;
-        } else if flags && matches!(argument.as_str(), "-S" | "--suffix") {
+        } else if flags && argument == "-S" {
             i += 1;
             argv.get(i)?;
-        } else if flags && matches!(argument.as_str(), "-t" | "--target-directory") {
-            return None;
+        } else if flags && argument.starts_with("--") {
+            match argument {
+                "--symbolic" => symbolic = true,
+                "--relative" => relative = true,
+                "--force" | "--no-dereference" | "--no-target-directory" | "--backup" => {}
+                "--suffix" => {
+                    i += 1;
+                    argv.get(i)?;
+                }
+                _ => return None,
+            }
         } else if flags && argument.starts_with('-') && argument.len() > 1 {
             for flag in argument[1..].chars() {
                 match flag {
                     's' => symbolic = true,
-                    'f' | 'n' | 'T' | 'v' | 'b' | 'L' | 'P' | 'r' => {}
+                    'r' => relative = true,
+                    'f' | 'n' | 'T' | 'v' | 'b' | 'L' | 'P' => {}
                     _ => return None,
                 }
             }
         } else {
-            operands.push(argument.as_str());
+            operands.push(argument);
         }
         i += 1;
     }
     let [target, destination] = operands.as_slice() else {
         return None;
     };
+    if !accept_operands(target, destination) {
+        return None;
+    }
     // The recovered grammar and the emitted effect must agree on which kind
     // of link this is; a disagreement means one of them is describing
     // something this parse does not cover.
@@ -447,17 +509,18 @@ fn literal_ln_target(
     // spells it may reach only through a linked directory.
     let destination = crate::paths::resolve_fs_path_with_cwd(destination, cwd.cloned());
     if symbolic != symlink_effect
+        || relative && !symbolic
         || destination != *link && entry_named(&destination).as_ref() != Some(link)
     {
         return None;
     }
-    if symbolic {
+    if symbolic && !relative {
         // A symbolic link stores the target's spelling, which the kernel
         // resolves in the directory holding the link, not in the cwd that
         // created it.
         return crate::paths::resolve_symlink_target(target, link);
     }
-    // A hard link names the operand's inode. That file keeps its own name,
-    // which the creating command resolved against its cwd.
+    // A hard link names the operand's inode. With --relative, ln likewise
+    // resolves the operand from its cwd before computing the link text.
     Some(crate::paths::resolve_fs_path_with_cwd(target, cwd.cloned()))
 }

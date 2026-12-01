@@ -3,8 +3,8 @@
 //! not model. Each reviewed delete removes one provisioned resource the
 //! platform hosts: a project, environment, volume, deployed application, data
 //! store or data catalog. Any other invocation of a tool without a document
-//! is an unmodeled subcommand, never a fabricated resource; Wrangler and
-//! Supabase fall back to their documents.
+//! is an unmodeled subcommand. The documented platforms also model the
+//! commands in their model documents.
 
 use effinterp_proto::{
     AttrValue, BoundaryClass, BoundaryReason, CoverageLevel, Domain, Effect, Modality, Operation,
@@ -170,8 +170,8 @@ const MODAL_OBJECT_SWITCHES: &[&str] = &["--allow-missing", "--yes", "-y"];
 const MODAL: Tool = Tool {
     command: "modal",
     provider: "modal",
-    help: &["--help"],
-    values: &[],
+    help: &["--help", "-h"],
+    values: &["--profile"],
     switches: &[],
     deletes: &[
         Delete {
@@ -223,7 +223,7 @@ const MODAL: Tool = Tool {
 };
 
 /// `lib/kamal/cli/{base,main,app,accessory,proxy}.rb`. Thor prints help for
-/// `-h` too, which Kamal also declares as `--hosts`, so `-h` stays unread.
+/// `-h` too, which Kamal declares as `--hosts` when followed by a value.
 /// `kamal remove` removes the app, the proxy and every accessory with its
 /// data directory; `accessory remove` removes the accessory's data directory.
 const KAMAL: Tool = Tool {
@@ -233,6 +233,7 @@ const KAMAL: Tool = Tool {
     values: &[
         "--version",
         "--hosts",
+        "-h",
         "--roles",
         "-r",
         "--config-file",
@@ -392,7 +393,7 @@ const WRANGLER: Tool = Tool {
 const SUPABASE: Tool = Tool {
     command: "supabase",
     provider: "supabase",
-    help: &["--help", "-h"],
+    help: &["--help", "-h", "--version"],
     values: &[
         "--agent",
         "--dns-resolver",
@@ -486,7 +487,7 @@ const TURSO: Tool = Tool {
     command: "turso",
     provider: "turso",
     help: &["--help", "-h", "--version", "-v"],
-    values: &[],
+    values: &["--config-path", "-c", "--instance", "--location", "--proxy"],
     switches: &[],
     deletes: &[],
 };
@@ -513,25 +514,57 @@ enum Request<'a> {
         dry_run: bool,
         /// The service deletes the resource only while it is empty.
         requires_empty: bool,
+        unrecognized_option: bool,
     },
     /// Anything the reviewed table does not read in full.
     Unreviewed,
 }
 
 impl Tool {
-    /// Reads `argv` against the reviewed deletes. Every word must be a literal
-    /// the tool or the matched delete documents; an option the table does not
-    /// know may take a value or change what is deleted, so it leaves the
-    /// invocation unreviewed.
-    fn request(&self, argv: &[Word]) -> Request<'_> {
+    fn canonical_option<'a>(&self, flag: &'a str) -> &'a str {
+        match (self.command, flag) {
+            ("wrangler", "--dryRun") => "--dry-run",
+            ("wrangler", "--no-dryRun") => "--no-dry-run",
+            _ => flag,
+        }
+    }
+
+    fn literal_words<'a>(&self, argv: &'a [Word]) -> Option<Vec<&'a str>> {
         let mut literals = Vec::with_capacity(argv.len());
+        let mut flags_done = false;
         for word in argv {
-            match word.as_literal() {
-                Some(literal) => literals.push(literal),
-                None => return Request::Unreviewed,
+            if let Some(word) = word.as_literal() {
+                flags_done |= word == "--";
+                literals.push(word);
+            } else if !flags_done
+                && let Some((flag, _)) = word.literal_prefix().split_once('=')
+                && let flag = self.canonical_option(flag)
+                && flag.starts_with("--")
+                && flag != "--no-dry-run"
+                && !self.values.contains(&flag)
+                && !self.switches.contains(&flag)
+                && !self.help.contains(&flag)
+                && !self
+                    .deletes
+                    .iter()
+                    .any(|delete| delete.values.contains(&flag) || delete.switches.contains(&flag))
+            {
+                literals.push(flag);
+            } else {
+                return None;
             }
         }
-        if self.command == "databricks" {
+        Some(literals)
+    }
+
+    /// Read the documented command and its operands. An unknown option
+    /// accounts for its own word only. Known options keep the value rules
+    /// of the tool's argument parser.
+    fn request(&self, argv: &[Word]) -> Request<'_> {
+        let Some(literals) = self.literal_words(argv) else {
+            return Request::Unreviewed;
+        };
+        if matches!(self.command, "databricks" | "turso") {
             return self.cobra_request(&literals);
         }
         let takes_value = |flag: &str| {
@@ -545,35 +578,45 @@ impl Tool {
         // (flag, value, argv index of the value)
         let mut options: Vec<(&str, Option<&str>, usize)> = Vec::new();
         let mut index = 1;
+        let mut terminator = literals.len();
         while index < literals.len() {
             let word = literals[index];
-            if self.help.contains(&word) {
-                return Request::Help;
-            }
-            if word == "--" || word == "-" || !word.starts_with('-') {
-                if word == "--" {
-                    return Request::Unreviewed;
-                }
+            if index > terminator || word == "-" || !word.starts_with('-') {
                 positionals.push(index);
-                index += 1;
-                continue;
-            }
-            match word.split_once('=') {
-                Some((flag, value)) if word.starts_with("--") && takes_value(flag) => {
-                    options.push((flag, Some(value), index));
-                }
-                Some(_) => return Request::Unreviewed,
-                None if takes_value(word) => {
-                    let Some(value) = literals.get(index + 1) else {
-                        return Request::Unreviewed;
-                    };
-                    if value.is_empty() || value.starts_with('-') {
-                        return Request::Unreviewed;
+            } else if word == "--" {
+                terminator = index;
+            } else if self.help.contains(&word)
+                // Modal's eager --version belongs to the root command.
+                || self.command == "modal" && word == "--version" && positionals.is_empty()
+                || self.command == "kamal"
+                    && word == "-h"
+                    && positionals.first().is_none_or(|&i| literals[i] != "remove")
+                || self.command == "wrangler" && matches!(word, "--help=true" | "--version=true")
+            {
+                return Request::Help;
+            } else {
+                let (flag, mut value) = word
+                    .split_once('=')
+                    .map_or((word, None), |(flag, value)| (flag, Some(value)));
+                let flag = self.canonical_option(flag);
+                if takes_value(flag) && value.is_none() {
+                    if let Some(next) = literals
+                        .get(index + 1)
+                        .copied()
+                        .filter(|word| self.command == "modal" || !word.starts_with('-'))
+                    {
+                        index += 1;
+                        value = Some(next);
                     }
-                    options.push((word, Some(value), index + 1));
+                } else if self.command == "wrangler"
+                    && flag == "--dry-run"
+                    && value.is_none()
+                    && matches!(literals.get(index + 1), Some(&("true" | "false")))
+                {
                     index += 1;
+                    value = literals.get(index).copied();
                 }
-                None => options.push((word, None, index)),
+                options.push((flag, value, index));
             }
             index += 1;
         }
@@ -583,17 +626,24 @@ impl Tool {
                     .words
                     .iter()
                     .zip(&positionals)
-                    .all(|(aliases, &index)| aliases.contains(&literals[index]))
+                    .all(|(aliases, &index)| {
+                        index < terminator && aliases.contains(&literals[index])
+                    })
         }) else {
             return Request::Unreviewed;
         };
-        let documented = options.iter().all(|(flag, value, _)| match value {
-            Some(_) => self.values.contains(flag) || delete.values.contains(flag),
-            None => self.switches.contains(flag) || delete.switches.contains(flag),
+        let unrecognized_option = options.iter().any(|(flag, value, _)| {
+            if self.values.contains(flag) || delete.values.contains(flag) {
+                value.is_none()
+            } else if self.command == "wrangler" && *flag == "--no-dry-run" {
+                value.is_some()
+            } else if self.switches.contains(flag) || delete.switches.contains(flag) {
+                value.is_some()
+                    && !(self.command == "wrangler" && matches!(value, Some("true" | "false")))
+            } else {
+                true
+            }
         });
-        if !documented {
-            return Request::Unreviewed;
-        }
         let operands = &positionals[delete.words.len()..];
         let named = |flags: &[&str]| {
             options
@@ -620,6 +670,9 @@ impl Tool {
             }
             _ => return Request::Unreviewed,
         };
+        if id.as_deref() == Some("") || id.is_none() && index != command_word {
+            return Request::Unreviewed;
+        }
         Request::Delete {
             delete,
             // Kamal's accessory `all` names every accessory.
@@ -627,14 +680,30 @@ impl Tool {
             index,
             dry_run: options
                 .iter()
-                .any(|(flag, value, _)| value.is_none() && delete.dry_run.contains(flag)),
+                .rev()
+                .find_map(|(flag, value, _)| {
+                    if self.command == "wrangler" && *flag == "--no-dry-run" && value.is_none() {
+                        Some(false)
+                    } else if delete.dry_run.contains(flag) {
+                        match value {
+                            None | Some("true") => Some(true),
+                            Some("false") => Some(false),
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or(false),
             requires_empty: false,
+            unrecognized_option,
         }
     }
 
-    /// Reads a Databricks invocation as its Cobra command tree does. Cobra's
-    /// `Find` takes the command words first, skipping the word after any flag
-    /// it does not know to be a Boolean, then pflag parses the remaining
+    /// Reads a Cobra command path first, then the arguments with its flags.
+    /// Cobra's `Find` knows only the persistent flags at the root, and
+    /// guesses the local flag's arity while finding the command. Ignore
+    /// unknown flags during this search and let pflag's grammar read the remaining
     /// arguments with the found command's flags:
     /// - a Boolean takes `=value` (Go's `strconv.ParseBool`), and its last
     ///   occurrence wins;
@@ -645,8 +714,7 @@ impl Tool {
     /// - help (`--help`, `-h`) is one such Boolean, read after parsing;
     /// - `--` ends the flags.
     ///
-    /// A flag the table does not document leaves the invocation unreviewed.
-    /// Every Databricks delete names its resource by its one operand.
+    /// Every delete this reader handles names its resource by its one operand.
     fn cobra_request(&self, literals: &[&str]) -> Request<'_> {
         let matches = |words: &[&[&str]], path: &[&str]| {
             words
@@ -654,12 +722,12 @@ impl Tool {
                 .zip(path)
                 .all(|(aliases, word)| aliases.contains(word))
         };
-        // While finding the command only the persistent flags are known, so
-        // `Find` takes any other flag to consume the word after it.
-        let guessed_value = |word: &str| {
-            !word.contains('=')
-                && (word.starts_with("--") || word.len() == 2 && word.starts_with('-'))
-                && !self.switches.contains(&word)
+        let takes_value = |word: &str| {
+            self.values.contains(&word)
+                || self
+                    .deletes
+                    .iter()
+                    .any(|delete| delete.values.contains(&word) || delete.switches.contains(&word))
         };
         // Argv indices left for pflag once `Find` removes the command words.
         let mut args: Vec<usize> = (1..literals.len()).collect();
@@ -672,7 +740,7 @@ impl Tool {
                 if word == "--" {
                     break;
                 }
-                if guessed_value(word) {
+                if takes_value(word) {
                     position += 2;
                     continue;
                 }
@@ -714,7 +782,8 @@ impl Tool {
         // The output flag's setter accepts only `text` or `json`, in any
         // case, and pflag fails on the first value it rejects.
         let rejected = |flag: &str, value: &str| {
-            matches!(flag, "--output" | "-o")
+            self.command == "databricks"
+                && matches!(flag, "--output" | "-o")
                 && !["text", "json"]
                     .iter()
                     .any(|format| value.eq_ignore_ascii_case(format))
@@ -727,6 +796,7 @@ impl Tool {
         let mut operands = Vec::new();
         // Each Boolean occurrence with the value it sets; `-h` is `--help`.
         let mut switches: Vec<(&str, bool)> = Vec::new();
+        let mut unrecognized_option = false;
         let mut index = 0;
         while index < args.len() {
             let word = literals[args[index]];
@@ -741,40 +811,47 @@ impl Tool {
             }
             if let Some(name) = word.strip_prefix("--") {
                 if name.starts_with(['-', '=']) {
-                    return Request::Unreviewed;
+                    unrecognized_option = true;
+                    continue;
                 }
                 let (flag, assigned) = match word.split_once('=') {
                     Some((flag, value)) => (flag, Some(value)),
                     None => (word, None),
                 };
                 if flag != "--help" && self.help.contains(&flag) {
-                    return Request::Help;
+                    if assigned.map_or(Some(true), boolean) == Some(true) {
+                        return Request::Help;
+                    }
+                    continue;
                 }
                 if values(flag) {
                     let value = match assigned {
                         Some(value) => value,
                         None => {
                             let Some(&next) = args.get(index) else {
-                                return Request::Unreviewed;
+                                unrecognized_option = true;
+                                continue;
                             };
                             index += 1;
                             literals[next]
                         }
                     };
-                    if rejected(flag, value) {
-                        return Request::Unreviewed;
-                    }
+                    unrecognized_option |= rejected(flag, value);
                     continue;
                 }
-                let Some(flag) = (flag == "--help").then_some("--help").or(switch(flag)) else {
-                    return Request::Unreviewed;
-                };
-                let Some(set) = assigned.map_or(Some(true), boolean) else {
-                    return Request::Unreviewed;
-                };
-                switches.push((flag, set));
+                if let Some(flag) = (flag == "--help").then_some("--help").or(switch(flag))
+                    && let Some(set) = assigned.map_or(Some(true), boolean)
+                {
+                    switches.push((flag, set));
+                } else {
+                    unrecognized_option = true;
+                }
                 continue;
             }
+            if self.command == "turso" && word == "-v" {
+                return Request::Help;
+            }
+            let start = switches.len();
             let mut cluster = &word[1..];
             while let Some(first) = cluster.chars().next() {
                 let (letter, rest) = cluster.split_at(first.len_utf8());
@@ -783,7 +860,9 @@ impl Tool {
                 let assigned = rest.strip_prefix('=').filter(|value| !value.is_empty());
                 if let Some(flag) = (letter == "h").then_some("--help").or(switch(&flag)) {
                     let Some(set) = assigned.map_or(Some(true), boolean) else {
-                        return Request::Unreviewed;
+                        switches.truncate(start);
+                        unrecognized_option = true;
+                        break;
                     };
                     switches.push((flag, set));
                     cluster = if assigned.is_some() { "" } else { rest };
@@ -792,7 +871,9 @@ impl Tool {
                         (Some(value), _) => value,
                         (None, "") => {
                             let Some(&next) = args.get(index) else {
-                                return Request::Unreviewed;
+                                switches.truncate(start);
+                                unrecognized_option = true;
+                                break;
                             };
                             index += 1;
                             literals[next]
@@ -800,11 +881,14 @@ impl Tool {
                         (None, rest) => rest,
                     };
                     if rejected(&flag, value) {
-                        return Request::Unreviewed;
+                        switches.truncate(start);
+                        unrecognized_option = true;
                     }
                     cluster = "";
                 } else {
-                    return Request::Unreviewed;
+                    switches.truncate(start);
+                    unrecognized_option = true;
+                    break;
                 }
             }
         }
@@ -827,7 +911,8 @@ impl Tool {
             index: *operand,
             dry_run: delete.dry_run.iter().any(|flag| set(flag)),
             // Without `--force` Unity Catalog deletes only an empty one.
-            requires_empty: !set("--force"),
+            requires_empty: self.command == "databricks" && !set("--force"),
+            unrecognized_option,
         }
     }
 
@@ -851,10 +936,21 @@ impl Tool {
             index,
             dry_run: false,
             requires_empty,
+            unrecognized_option,
         } = request
         else {
             return true;
         };
+        if unrecognized_option {
+            boundary(
+                builder,
+                model_node,
+                BoundaryReason::UNRECOGNIZED_ARGUMENTS,
+                BoundaryClass::Unresolved,
+                &["cloud", "process"],
+                "An option is outside the reviewed platform delete grammar",
+            );
+        }
         let provenance = vec![arg_node(builder, ctx, index as u32), model_node];
         let mut attributes = std::collections::BTreeMap::new();
         if requires_empty {
@@ -987,21 +1083,30 @@ impl CommandModel for DocumentedPlatform {
 /// An invocation's operands and options, each with its argv index.
 struct ReviewedArguments<'a> {
     operands: Vec<(usize, &'a str)>,
+    option_terminator: usize,
     /// (flag, value, argv index of the value)
     options: Vec<(&'a str, Option<&'a str>, usize)>,
 }
 
 impl<'a> ReviewedArguments<'a> {
-    /// Reads `argv` when every word is a literal and every option is one of
-    /// `values`, which take a value, or `switches`. Any other option may
-    /// take a value or change what runs, so the invocation is not read.
-    fn reviewed(argv: &'a [Word], values: &[&str], switches: &[&str]) -> Option<Self> {
-        let literals = argv
-            .iter()
-            .map(Word::as_literal)
-            .collect::<Option<Vec<_>>>()?;
+    /// Known value flags consume their values. Only Turso's SQL reader
+    /// retains operands when an unknown switch is present.
+    fn reviewed(
+        argv: &'a [Word],
+        values: &[&str],
+        switches: &[&str],
+        skip_unknown_options: bool,
+    ) -> Option<Self> {
+        let literals = if skip_unknown_options {
+            TURSO.literal_words(argv)?
+        } else {
+            argv.iter()
+                .map(Word::as_literal)
+                .collect::<Option<Vec<_>>>()?
+        };
         let mut arguments = ReviewedArguments {
             operands: Vec::new(),
+            option_terminator: literals.len(),
             options: Vec::new(),
         };
         let mut index = 1;
@@ -1018,6 +1123,17 @@ impl<'a> ReviewedArguments<'a> {
                     arguments.options.push((word, Some(value), index));
                 }
                 None if switches.contains(&word) => arguments.options.push((word, None, index)),
+                None if skip_unknown_options && word == "--" => {
+                    arguments.option_terminator = index;
+                    arguments.operands.extend(
+                        literals[index + 1..]
+                            .iter()
+                            .enumerate()
+                            .map(|(offset, word)| (index + 1 + offset, *word)),
+                    );
+                    break;
+                }
+                _ if skip_unknown_options => {}
                 _ => return None,
             }
             index += 1;
@@ -1025,14 +1141,14 @@ impl<'a> ReviewedArguments<'a> {
         Some(arguments)
     }
 
-    /// Whether the operands start with the command words `path`.
+    /// Whether the command words appear before the option terminator.
     fn runs_command_path(&self, path: &[&str]) -> bool {
         self.operands.len() >= path.len()
             && self
                 .operands
                 .iter()
                 .zip(path)
-                .all(|((_, word), name)| word == name)
+                .all(|((index, word), name)| *index < self.option_terminator && word == name)
     }
 
     /// The value and argv index of the last occurrence of `flag`.
@@ -1090,6 +1206,7 @@ fn platform_cli_sql_input(command: &str, ctx: &InvocationCtx) -> Option<SqlClien
                     "--yes",
                     "-y",
                 ],
+                false,
             )?;
             let remote = arguments.runs_command_path(&["d1", "execute"])
                 && arguments.operands.len() == 3
@@ -1104,11 +1221,7 @@ fn platform_cli_sql_input(command: &str, ctx: &InvocationCtx) -> Option<SqlClien
         // `turso db shell <database> [sql]`: the statement, or else what is
         // piped in. A dot-command and an interactive shell stay unread.
         "turso" => {
-            let arguments = ReviewedArguments::reviewed(
-                ctx.argv,
-                &["--config-path", "-c", "--instance", "--location", "--proxy"],
-                &[],
-            )?;
+            let arguments = ReviewedArguments::reviewed(ctx.argv, TURSO.values, &[], true)?;
             if !arguments.runs_command_path(&["db", "shell"]) {
                 return None;
             }
@@ -1126,6 +1239,7 @@ fn platform_cli_sql_input(command: &str, ctx: &InvocationCtx) -> Option<SqlClien
                 ctx.argv,
                 &["--file", "--url", "--schema", "--config"],
                 &[],
+                false,
             )?;
             let executes =
                 arguments.runs_command_path(&["db", "execute"]) && arguments.operands.len() == 2;

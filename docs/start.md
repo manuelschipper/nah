@@ -1,8 +1,7 @@
 # Start
 
-nah is a guard that sits in your coding agent's hook path and reads tool calls
-before they run. It blocks the calls it can prove are disasters and leaves
-everything else to your runtime.
+nah checks tool calls that reach your coding agent's loaded hook. It blocks
+recognized dangers and returns control to your runtime on other calls.
 
 nah must be installed in the same execution environment as the coding agent
 or agent gateway whose tool calls it evaluates.
@@ -31,15 +30,13 @@ See `nah docs windows` for Windows support limits, upgrades, and removal.
 
 ```sh
 nah test "git status"
-nah test "git reset --hard"
+nah test "git reset --hard"   # blocks if the reset would discard tracked edits
 nah guards
 ```
 
-A completed decision has two verdicts. A `block` names the guard that fired. A
-`delegate` leaves the choice to the agent runtime's normal approval or sandbox
-path. An evaluation failure does not block by itself; other guards still
-decide when evaluation can continue. Matching active custom guards run even
-though the tested command does not. nah never approves a call.
+A `block` names the deciding rule or reason. A `delegate` returns control to
+the runtime. Some evaluation refusals and failed analyses with guarded
+evidence can also block. See [Concepts](concepts.md).
 
 ## Connect one coding agent
 
@@ -56,10 +53,12 @@ Restart or reload the runtime and complete any runtime-owned trust step. Hook
 loading is not something nah can force, so inspect the active integration
 using the runtime's own interface after installation.
 
-Current installers create user-scoped wiring. While loaded, nah blocks
+`nah hook <runtime> install` creates user-scoped wiring. While loaded, nah blocks
 recognized in-session attempts to alter or bypass it, but the installation is
 not tamper-proof against the same operating-system user or changes outside
-intercepted tool calls. Read `nah docs threat-model` for the full boundary.
+intercepted tool calls. For Claude Code and Codex on macOS and Linux, an
+administrator can install root-owned managed wiring instead (`nah docs
+security`). Read `nah docs threat-model` for the full boundary.
 
 ## Understand a decision
 
@@ -71,8 +70,7 @@ nah log
 nah why <id>
 ```
 
-## Configure or extend
+## Configure
 
-- `nah docs configuration` explains built-in guards and project trust.
-- `nah docs extending` builds a custom guard.
+- `nah docs configuration` explains built-in guards and rule switches.
 - `nah docs security` states the enforcement boundaries.

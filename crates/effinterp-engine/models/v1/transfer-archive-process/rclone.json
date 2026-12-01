@@ -1,0 +1,444 @@
+{
+  "schema": "effinterp/model/v1",
+  "identity": "blake3:3675c6f2063803872e5d145764a3fc7952c867308637c30d8c72d3f8cdb6ec54",
+  "provenance": {
+    "author": "human",
+    "sources": [
+      {
+        "uri": "fixture:tests/fixtures/model_tranche/tranche_sources.json#p18b/transfer-archive-process/rclone@v1",
+        "digest": "blake3:e9b900ce7e8df254457a5c0080aea761ee60aeeae10ef4d29d65a51c38139b98"
+      }
+    ]
+  },
+  "applicability": {
+    "platforms": [
+      {
+        "kind": "any"
+      }
+    ],
+    "versions": [
+      {
+        "target": "rclone",
+        "requirement": "reviewed-exact-surface@2026-08-26"
+      }
+    ]
+  },
+  "assurance": "fixture_verified",
+  "evidence": {
+    "fixtures": [
+      {
+        "kind": "fact_assertions",
+        "name": "p18b/transfer-archive-process/rclone@v1",
+        "path": "../../tests/fixtures/model_tranche/rclone.json",
+        "digest": "blake3:477a8aab948fcae97f05e9af2ecb5b8a4c82e4d22d978e14f9f4ede27cf1325c"
+      }
+    ],
+    "negative_tests": [
+      {
+        "name": "rclone-near-name-does-not-activate",
+        "subject": {
+          "kind": "exec",
+          "argv": [
+            "rclone-not-the-command",
+            "copyurl",
+            "https://example.com/a",
+            "/work/a"
+          ],
+          "cwd": "/work"
+        },
+        "absent_operations": [
+          "filesystem.write",
+          "network.download"
+        ],
+        "absent_boundaries": [
+          "unrecognized_arguments"
+        ]
+      }
+    ],
+    "mutation_tests": [
+      {
+        "name": "p18b/transfer-archive-process/rclone@v1-drop-effect",
+        "mutation": "drop_first_effect"
+      }
+    ],
+    "expected_facts": [
+      "filesystem.write",
+      "network.download"
+    ],
+    "expected_boundaries": [
+      "unrecognized_arguments"
+    ]
+  },
+  "entries": [
+    {
+      "kind": "command",
+      "id": "p18b/transfer-archive-process/rclone@v1",
+      "commands": [
+        "rclone"
+      ],
+      "fragments": [],
+      "flags": [
+        {
+          "names": [
+            "--config"
+          ],
+          "takes_value": true
+        },
+        {
+          "names": [
+            "--transfers"
+          ],
+          "takes_value": true
+        },
+        {
+          "names": [
+            "--checkers"
+          ],
+          "takes_value": true
+        },
+        {
+          "names": [
+            "--bwlimit"
+          ],
+          "takes_value": true
+        },
+        {
+          "names": [
+            "--filter"
+          ],
+          "takes_value": true
+        },
+        {
+          "names": [
+            "--filter-from"
+          ],
+          "takes_value": true
+        },
+        {
+          "names": [
+            "--exclude"
+          ],
+          "takes_value": true
+        },
+        {
+          "names": [
+            "--include"
+          ],
+          "takes_value": true
+        },
+        {
+          "names": [
+            "--log-file"
+          ],
+          "takes_value": true
+        },
+        {
+          "names": [
+            "--log-level"
+          ],
+          "takes_value": true
+        },
+        {
+          "names": [
+            "--verbose",
+            "-v"
+          ],
+          "takes_value": false
+        }
+      ],
+      "positionals": [],
+      "mutually_exclusive": [],
+      "effects": [],
+      "invocations": [],
+      "bindings": [],
+      "unsupported": {
+        "reason": "unrecognized_arguments",
+        "class": "unmodeled",
+        "domains": [
+          "filesystem",
+          "network",
+          "process"
+        ],
+        "unknown_flags": true,
+        "extra_operands": true
+      },
+      "subcommands": [
+        {
+          "names": [
+            "copyurl"
+          ],
+          "index": 0,
+          "flags": [
+            {
+              "names": [
+                "-n",
+                "--dry-run"
+              ],
+              "takes_value": false,
+              "boolean": true
+            },
+            {
+              "names": [
+                "-i",
+                "--interactive"
+              ],
+              "takes_value": false,
+              "boolean": true
+            },
+            {
+              "names": [
+                "--stdout"
+              ],
+              "takes_value": false,
+              "boolean": true
+            },
+            {
+              "names": [
+                "--auto-filename",
+                "-a"
+              ],
+              "takes_value": false,
+              "boolean": true
+            },
+            {
+              "names": [
+                "--header-filename"
+              ],
+              "takes_value": false,
+              "boolean": true
+            },
+            {
+              "names": [
+                "--urls"
+              ],
+              "takes_value": false,
+              "boolean": true
+            },
+            {
+              "names": [
+                "--print-filename",
+                "-p"
+              ],
+              "takes_value": false,
+              "boolean": true
+            },
+            {
+              "names": [
+                "--no-clobber"
+              ],
+              "takes_value": false,
+              "boolean": true
+            }
+          ],
+          "positionals": [
+            {
+              "name": "url",
+              "index": 0,
+              "variadic": false,
+              "required": true,
+              "unless_value_flags": []
+            },
+            {
+              "name": "destination",
+              "index": 1,
+              "variadic": false,
+              "required": false,
+              "unless_value_flags": []
+            }
+          ],
+          "mutually_exclusive": [],
+          "effects": [
+            {
+              "source": {
+                "kind": "positional",
+                "name": "url"
+              },
+              "when": {
+                "flag_present": [],
+                "flag_absent": [
+                  "--stdout"
+                ],
+                "flag_value_present": [],
+                "flag_value_absent": [],
+                "min_operands": 2,
+                "max_operands": 2,
+                "reads_stdin": false
+              },
+              "skip_literals": [],
+              "emit": [
+                {
+                  "operation": "network.download",
+                  "resource": {
+                    "kind": "network_url",
+                    "url": {
+                      "kind": "current"
+                    }
+                  },
+                  "attributes": {},
+                  "modality": "may"
+                }
+              ]
+            },
+            {
+              "source": {
+                "kind": "positional",
+                "name": "url"
+              },
+              "when": {
+                "flag_present": [
+                  "--stdout"
+                ],
+                "flag_absent": [],
+                "flag_value_present": [],
+                "flag_value_absent": [],
+                "min_operands": 1,
+                "max_operands": 2,
+                "reads_stdin": false
+              },
+              "skip_literals": [],
+              "emit": [
+                {
+                  "operation": "network.download",
+                  "resource": {
+                    "kind": "network_url",
+                    "url": {
+                      "kind": "current"
+                    }
+                  },
+                  "attributes": {},
+                  "modality": "may"
+                }
+              ]
+            },
+            {
+              "source": {
+                "kind": "positional",
+                "name": "destination"
+              },
+              "when": {
+                "flag_present": [],
+                "flag_absent": [
+                  "-n",
+                  "--dry-run",
+                  "-i",
+                  "--interactive",
+                  "--stdout"
+                ],
+                "flag_value_present": [],
+                "flag_value_absent": [],
+                "min_operands": 2,
+                "max_operands": 2,
+                "reads_stdin": false
+              },
+              "skip_literals": [
+                "-"
+              ],
+              "emit": [
+                {
+                  "operation": "filesystem.write",
+                  "resource": {
+                    "kind": "filesystem",
+                    "path": {
+                      "kind": "current"
+                    }
+                  },
+                  "attributes": {
+                    "copyurl_auto_filename": {
+                      "kind": "flag_enabled",
+                      "flags": [
+                        "--auto-filename",
+                        "-a"
+                      ]
+                    },
+                    "copyurl_destination": {
+                      "kind": "value",
+                      "value": {
+                        "kind": "current"
+                      }
+                    },
+                    "copyurl_urls": {
+                      "kind": "flag_enabled",
+                      "flags": [
+                        "--urls"
+                      ]
+                    }
+                  },
+                  "modality": "may"
+                }
+              ]
+            },
+            {
+              "source": {
+                "kind": "positional",
+                "name": "url"
+              },
+              "when": {
+                "flag_present": [
+                  "--urls"
+                ],
+                "flag_absent": [],
+                "flag_value_present": [],
+                "flag_value_absent": [],
+                "reads_stdin": false
+              },
+              "skip_literals": [],
+              "emit": [
+                {
+                  "operation": "filesystem.read",
+                  "resource": {
+                    "kind": "filesystem",
+                    "path": {
+                      "kind": "current"
+                    }
+                  },
+                  "attributes": {
+                    "access_purpose": {
+                      "kind": "constant_string",
+                      "value": "program_input"
+                    }
+                  },
+                  "modality": "may"
+                }
+              ]
+            }
+          ],
+          "invocations": [],
+          "bindings": [],
+          "boundaries": [
+            {
+              "when": {
+                "flag_present": [],
+                "flag_absent": [],
+                "flag_value_present": [
+                  "--config",
+                  "--filter-from",
+                  "--log-file"
+                ],
+                "flag_value_absent": [],
+                "reads_stdin": false
+              },
+              "reason": "reviewed_command_surface",
+              "class": "unmodeled",
+              "domains": [
+                "filesystem"
+              ],
+              "detail": "rclone copyurl configuration, filter and log file effects are not enumerated"
+            }
+          ],
+          "unsupported": {
+            "reason": "unrecognized_arguments",
+            "class": "unmodeled",
+            "domains": [
+              "filesystem",
+              "network",
+              "process"
+            ],
+            "unknown_flags": true,
+            "extra_operands": true
+          }
+        }
+      ],
+      "modes": []
+    }
+  ]
+}

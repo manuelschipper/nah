@@ -1,6 +1,6 @@
 {
   "schema": "effinterp/model/v1",
-  "identity": "blake3:948004e40129d569e9a990e6004e0bc95b5d560f2b821989baad204b33e47494",
+  "identity": "blake3:6736896363dae3990296a6c3d156ce971a4726b8341f0e1a26b9719f9e042d7e",
   "provenance": {
     "author": "migrated_handwritten",
     "sources": [
@@ -30,7 +30,7 @@
         "kind": "fact_assertions",
         "name": "kubectl",
         "path": "../../tests/fixtures/model_tranche/kubectl.json",
-        "digest": "blake3:4d8bebf4f88341a50ce025cf88516f57237a22b61167706df1ee8112114fe279"
+        "digest": "blake3:203f79376f0a14facc5b5126536c168e972b83f7c1e22ff9d96ca5518c5ee54f"
       }
     ],
     "negative_tests": [
@@ -65,26 +65,6 @@
         },
         "absent_operations": [
           "filesystem.read"
-        ],
-        "absent_boundaries": []
-      },
-      {
-        "name": "unknown-global",
-        "subject": {
-          "kind": "exec",
-          "argv": [
-            "kubectl",
-            "--unknown-global",
-            "exec",
-            "pod",
-            "--",
-            "rm",
-            "/data"
-          ],
-          "cwd": "/tmp"
-        },
-        "absent_operations": [
-          "filesystem.delete"
         ],
         "absent_boundaries": []
       }
@@ -281,7 +261,8 @@
             "--help",
             "-h"
           ],
-          "takes_value": false
+          "takes_value": false,
+          "boolean": true
         }
       ],
       "positionals": [],

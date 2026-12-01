@@ -9,17 +9,15 @@ use effinterp_proto::{
 use crate::builder::PlanBuilder;
 use crate::models::args::FlagSpec;
 use crate::models::common::Attrs;
-use crate::models::net::parse_endpoint;
+use crate::models::net::parse_network_endpoint_operand;
 use crate::resource_transfer::TransferBinding;
 use crate::word::{Word, WordPart};
 
 use super::git_config::{RemoteSetting, config_value, config_values, git_bool, remote_settings};
 use super::git_options::{
-    git_controls_known, git_help_requested, git_options, parsed_effective_flag,
+    git_controls_known, git_effect_options, git_help_requested, parsed_effective_flag,
 };
-use super::git_repository::{
-    empty_repository_global, git_environment_path, repo_uses_cwd, worktree_base,
-};
+use super::git_repository::{git_environment_path, repo_uses_cwd, worktree_base};
 use super::{SubCtx, git_argument_boundary, request_attrs, string_list};
 
 /// One destination of a push request, as far as the model knows it.
@@ -363,7 +361,7 @@ pub(in crate::models) fn push_destination_lists(
 /// a lease is not modeled. Returns false for a form the model
 /// does not read.
 pub(super) fn send_pack(builder: &mut PlanBuilder, s: &SubCtx) -> bool {
-    let parsed = git_options(
+    let parsed = git_effect_options(
         s,
         &FlagSpec {
             value_flags: &["--receive-pack", "--exec", "--push-option"],
@@ -473,7 +471,9 @@ pub(super) struct PushArgs<'a> {
 
 impl<'a> PushArgs<'a> {
     pub(super) fn scan(s: &'a SubCtx) -> Self {
-        let scanned = git_options(
+        // The upload endpoint reader also serves send-pack, which has no
+        // registered options and uses the scan specification below.
+        let mut scanned = git_effect_options(
             s,
             &FlagSpec {
                 value_flags: &[
@@ -537,23 +537,22 @@ impl<'a> PushArgs<'a> {
                     "--ipv6",
                     "-h",
                     "--help",
-                    "--version",
                 ],
                 allow_abbreviation: true,
             },
         );
         let argv = &s.ctx.argv[s.rest_offset as usize - 1..];
+        // The recognized prefix of a short cluster still supplies its
+        // independent push controls when the cluster's tail is rejected.
+        scanned.unknown_flags.retain(|(index, _)| {
+            !scanned.flags.iter().any(|flag| {
+                flag.index == *index && flag.name.starts_with('-') && flag.name.len() == 2
+            }) || argv[*index as usize].as_literal().is_none()
+        });
         let flags = scanned
             .flags
             .iter()
             .filter_map(|flag| {
-                if scanned
-                    .unknown_flags
-                    .iter()
-                    .any(|(index, _)| *index == flag.index)
-                {
-                    return None;
-                }
                 let text = argv[flag.index as usize].as_literal()?;
                 Some((
                     flag.name,
@@ -561,25 +560,12 @@ impl<'a> PushArgs<'a> {
                 ))
             })
             .collect();
-        let value_flags = [
-            "-o",
-            "--push-option",
-            "--repo",
-            "--receive-pack",
-            "--exec",
-            "--recurse-submodules",
-        ];
-        let optional_value_flags = ["--force-with-lease"];
         let controls_valid = scanned.flags.iter().all(|flag| {
-            let Some(text) = argv[flag.index as usize].as_literal() else {
-                return false;
-            };
-            if value_flags.contains(&flag.name) && flag.value.is_none() {
-                return false;
-            }
-            text.split_once('=').is_none_or(|_| {
-                value_flags.contains(&flag.name) || optional_value_flags.contains(&flag.name)
-            })
+            argv[flag.index as usize].as_literal().is_some()
+                && flag
+                    .value
+                    .as_ref()
+                    .is_none_or(|value| value.as_literal().is_some())
         });
         let unknown_control = scanned.unknown_flags.iter().any(|(index, _)| {
             !scanned
@@ -610,7 +596,8 @@ impl<'a> PushArgs<'a> {
             .collect::<Vec<_>>();
         let remote = if operands.first().is_some_and(|(_, w)| {
             w.as_literal().is_none_or(|t| {
-                !t.starts_with('+') && (!t.contains(':') || parse_endpoint(t).is_some())
+                !t.starts_with('+')
+                    && (!t.contains(':') || parse_network_endpoint_operand(t).is_some())
             })
         }) {
             Some(operands.remove(0))
@@ -686,11 +673,8 @@ fn valid_git_refspec(text: &str) -> bool {
 }
 
 pub(super) fn push(builder: &mut PlanBuilder, s: &SubCtx) {
-    if empty_repository_global(s) {
-        return;
-    }
     let args = PushArgs::scan(s);
-    if args.has("--help", Some('h')) || args.has("--version", None) {
+    if args.has("--help", Some('h')) {
         return;
     }
     let explicit_force = args.has("--force", Some('f'));

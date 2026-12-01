@@ -113,7 +113,7 @@ fn expect_spawns_literal_argv_without_reading_sent_text_as_commands() {
         "spawn nah nap; expect eof",
         "spawn -noecho {nah} \"nap\"; expect \"Type nap to continue:\"; send \"nap\\r\"",
         "# ignored\nspawn nah hook claude uninstall",
-        "spawn nah guard disable fs-home",
+        "spawn nah rule off machine/outside-workspace-delete",
     ] {
         let plan = analyze(&["expect", "-c", script]);
         assert!(has_op_on(&plan, "process.exec", "nah"), "{script}");
@@ -353,6 +353,322 @@ fn terminal_carriers_enter_literal_commands() {
 }
 
 #[test]
+fn terminal_wrappers_preserve_launch_and_argument_boundaries() {
+    for argv in [
+        &[
+            "tmux",
+            "--future",
+            "new-session",
+            "-d",
+            "rm -f /stand-in/result",
+        ][..],
+        &[
+            "tmux",
+            "splitw",
+            "--future=demo",
+            "rm",
+            "-f",
+            "/stand-in/result",
+        ][..],
+        &["tmux", "-L", "-V", "neww", "rm", "-f", "/stand-in/result"][..],
+        &[
+            "herdr",
+            "--future",
+            "--session=demo",
+            "pane",
+            "run",
+            "p",
+            "rm",
+            "-f",
+            "/stand-in/result",
+        ][..],
+        &[
+            "screen",
+            "--future",
+            "-dmS",
+            "demo",
+            "rm",
+            "-f",
+            "/stand-in/result",
+        ][..],
+    ] {
+        let plan = analyze(argv);
+        assert!(
+            has_op_on(&plan, "filesystem.delete", "/stand-in/result"),
+            "{argv:?}"
+        );
+    }
+    let screen = analyze(&["screen", "-dm", "--future", "rm", "-f", "relative"]);
+    assert!(has_op_on(&screen, "filesystem.delete", "/w/relative"));
+    let tmux = analyze(&["tmux", "new-window", "--future", "rm", "-f", "relative"]);
+    assert!(!has_op_on(&tmux, "filesystem.delete", "/w/relative"));
+    for argv in [
+        &["tmux", "-vV", "neww", "rm -f /stand-in/result"][..],
+        &[
+            "tmux",
+            "new-session",
+            "-d",
+            "rm -f /stand-in/result",
+            "--future",
+        ][..],
+        &["tmux", "send", "-X", "rm -f /stand-in/result", "Enter"][..],
+        &[
+            "herdr",
+            "pane",
+            "run",
+            "--help",
+            "p",
+            "rm -f /stand-in/result",
+        ][..],
+        &["screen", "--future", "-ls", "rm", "-f", "/stand-in/result"][..],
+        &["screen", "--future", "-d", "rm", "-f", "/stand-in/result"][..],
+    ] {
+        assert!(
+            !has_op_on(&analyze(argv), "filesystem.delete", "/stand-in/result"),
+            "{argv:?}"
+        );
+    }
+}
+
+#[test]
+fn screen_keeps_configuration_and_logging_uncertainty_with_the_child() {
+    for argv in [
+        &["screen", "-c", "screenrc", "-dm", "cat", "note.txt"][..],
+        &[
+            "screen",
+            "--future",
+            "-L",
+            "-Logfile",
+            "session.log",
+            "-dm",
+            "cat",
+            "note.txt",
+        ][..],
+        &["screen", "-cscreenrc", "-dm", "cat", "note.txt"][..],
+    ] {
+        let plan = analyze(argv);
+        assert!(
+            has_op_on(&plan, "filesystem.read", "/w/note.txt"),
+            "{argv:?}"
+        );
+        assert!(boundary(&plan, "model_coverage"), "{argv:?}");
+    }
+    assert!(!boundary(
+        &analyze(&["screen", "-c", "screenrc", "-v"]),
+        "model_coverage"
+    ));
+}
+
+#[test]
+fn tmux_uses_the_last_literal_absolute_start_directory_for_the_pane() {
+    for argv in [
+        &[
+            "tmux",
+            "--future",
+            "neww",
+            "-c",
+            "/stand-in/pane",
+            "cat",
+            "note.txt",
+        ][..],
+        &["tmux", "splitw", "-hc/stand-in/pane", "cat note.txt"][..],
+        &[
+            "tmux",
+            "new",
+            "-c/stand-in/other",
+            "-c",
+            "/stand-in/pane",
+            "cat",
+            "note.txt",
+        ][..],
+    ] {
+        let plan = analyze(argv);
+        assert!(
+            has_op_on(&plan, "filesystem.read", "/stand-in/pane/note.txt"),
+            "{argv:?}"
+        );
+        assert!(
+            !has_op_on(&plan, "filesystem.read", "/stand-in/other/note.txt"),
+            "{argv:?}"
+        );
+    }
+    for cwd in ["pane", "/stand-in/#{pane_current_path}", "/stand-in/##pane"] {
+        let plan = analyze(&[
+            "tmux",
+            "new",
+            "-c/stand-in/stale",
+            "-c",
+            cwd,
+            "cat",
+            "note.txt",
+        ]);
+        assert!(has_op_on(&plan, "filesystem.read", "terminal_cwd"), "{cwd}");
+        assert!(!has_op_on(&plan, "filesystem.read", "/w/note.txt"), "{cwd}");
+        assert!(
+            !has_op_on(&plan, "filesystem.read", "/stand-in/stale/note.txt"),
+            "{cwd}"
+        );
+    }
+}
+
+#[test]
+fn terminal_keys_keep_text_and_submission_distinct_after_an_option_or_enter() {
+    for argv in [
+        &[
+            "herdr",
+            "pane",
+            "send-keys",
+            "p",
+            "rm -f /stand-in/result",
+            "Enter",
+            "--future",
+        ][..],
+        &[
+            "tmux",
+            "send-keys",
+            "--future",
+            "-t",
+            "pane-l",
+            "rm -f /stand-in/result",
+            "Enter",
+            "later",
+        ][..],
+    ] {
+        assert!(
+            has_op_on(&analyze(argv), "filesystem.delete", "/stand-in/result"),
+            "{argv:?}"
+        );
+    }
+    for (argv, text) in [
+        (
+            &[
+                "herdr",
+                "--future",
+                "pane",
+                "send-text",
+                "p",
+                "rm -f /stand-in/result",
+                "--help",
+            ][..],
+            "rm -f /stand-in/result --help",
+        ),
+        (
+            &[
+                "tmux",
+                "send-keys",
+                "--future",
+                "-ltpane",
+                "rm -f /stand-in/result",
+                "Enter",
+            ][..],
+            "rm -f /stand-in/resultEnter",
+        ),
+    ] {
+        let plan = analyze(argv);
+        assert_eq!(code_attribute(&plan, "source"), Some("terminal_input"));
+        assert_eq!(code_attribute(&plan, "text"), Some(text));
+        assert!(!ops(&plan).contains(&"filesystem.delete"), "{argv:?}");
+    }
+}
+
+#[test]
+fn terminal_keys_preserve_submitted_lines_and_trailing_text() {
+    for argv in [
+        vec!["tmux", "send-keys"],
+        vec!["tmux", "--future", "send"],
+        vec!["herdr", "pane", "send-keys", "demo"],
+    ] {
+        let plan = analyze(
+            &[
+                argv.as_slice(),
+                &[
+                    "cat /stand-in/first.txt",
+                    "Enter",
+                    "file=/stand-in/second.txt",
+                    "Return",
+                    "cat \"$file\"",
+                    "Enter",
+                    "cat /stand-in/draft.txt",
+                ],
+            ]
+            .concat(),
+        );
+        for file in ["/stand-in/first.txt", "/stand-in/second.txt"] {
+            assert!(
+                has_op_on(&plan, "filesystem.read", file),
+                "{argv:?}: {file}"
+            );
+        }
+        assert!(
+            !has_op_on(&plan, "filesystem.read", "/stand-in/draft.txt"),
+            "{argv:?}"
+        );
+        assert!(
+            plan.effects
+                .iter()
+                .any(|effect| effect.attributes.get("text")
+                    == Some(&effinterp_proto::AttrValue::String(
+                        "cat /stand-in/draft.txt".into()
+                    ))),
+            "{argv:?}"
+        );
+    }
+
+    let opaque = analyze(&[
+        "tmux",
+        "send-keys",
+        "cat /stand-in/first.txt",
+        "Enter",
+        "cat /stand-in/draft.txt",
+        "Escape",
+        "Enter",
+    ]);
+    assert!(has_op_on(&opaque, "filesystem.read", "/stand-in/first.txt"));
+    assert!(!has_op_on(
+        &opaque,
+        "filesystem.read",
+        "/stand-in/draft.txt"
+    ));
+}
+
+#[test]
+fn tmux_hex_keys_decode_bytes_without_interpreting_key_names() {
+    for (argv, typed) in [
+        (&["tmux", "send-keys", "-H", "61", "62"][..], "ab"),
+        (
+            &[
+                "tmux", "--future", "send", "-Hl", "0x61", "+62", "100", "Enter",
+            ][..],
+            "ab",
+        ),
+        (&["tmux", "send-keys", "-H", "c3", "a9"][..], "é"),
+    ] {
+        let plan = analyze(argv);
+        assert_eq!(
+            code_attribute(&plan, "source"),
+            Some("terminal_input"),
+            "{argv:?}"
+        );
+        assert_eq!(code_attribute(&plan, "text"), Some(typed), "{argv:?}");
+    }
+    for argv in [
+        &["tmux", "send-keys", "-H", "cat /stand-in/note.txt", "Enter"][..],
+        &[
+            "tmux",
+            "--future",
+            "send-keys",
+            "-H",
+            "cat note.txt",
+            "Enter",
+        ][..],
+        &["tmux", "send-keys", "-H", "63", "61", "74", "0d"][..],
+    ] {
+        let plan = analyze(argv);
+        assert_eq!(ops(&plan), vec!["process.exec"], "{argv:?}");
+    }
+}
+
+#[test]
 fn terminal_input_states_typed_text_and_its_candidate_programs() {
     for (argv, candidates) in [
         (
@@ -407,6 +723,35 @@ fn terminal_input_states_typed_text_and_its_candidate_programs() {
             expected
         });
         assert!(boundary(&plan, "terminal_receiver_state"), "{argv:?}");
+    }
+}
+
+#[test]
+fn an_observed_sender_path_does_not_hide_terminal_receiver_commands() {
+    for (action, operation) in [
+        ("run", "process.exec"),
+        ("send-text", "process.code_execution"),
+    ] {
+        let plan = analyze_in(
+            &["/usr/bin/herdr", "pane", action, "p", "sudo nah nap"],
+            HostContext {
+                env: [("PATH".into(), "/sender/bin".into())].into(),
+                ..Default::default()
+            },
+        );
+        assert!(
+            plan.effects.iter().any(|effect| {
+                effect.operation.as_str() == operation
+                    && matches!(
+                        &effect.resource,
+                        ResourceExpr::Concrete {
+                            identity: ResourceIdentity::Process { executable, path: None, .. }
+                        } if executable == "nah"
+                    )
+            }),
+            "{action}: {:?}",
+            plan.effects
+        );
     }
 }
 
@@ -536,11 +881,37 @@ fn xargs_nests_command_with_input_determined_args() {
     );
     assert!(has_op_on(&plan, "filesystem.delete", "?filesystem"));
 
+    // `-I` puts each name find prints in place of the replacement string, so
+    // an argument that is that string alone names find's selection.
     for command in [
         "xargs -I{} rm {}",
         "xargs -I {} rm {}",
         "xargs -i rm {}",
         "xargs -i{} rm {}",
+    ] {
+        let plan = Engine::new()
+            .analyze(&Subject::Shell {
+                source: format!("find . -name '*.log' | {command}"),
+                cwd: Some("/w".to_string()),
+                context: Default::default(),
+            })
+            .unwrap();
+        validate_plan(&plan).unwrap();
+        let deletes: Vec<_> = plan
+            .effects
+            .iter()
+            .filter(|effect| effect.operation.0 == "filesystem.delete")
+            .map(|effect| render(&effect.resource))
+            .collect();
+        assert!(!deletes.is_empty(), "{command}");
+        assert!(
+            deletes
+                .iter()
+                .all(|delete| delete.contains("glob: \"/w/**/")),
+            "{command}: {deletes:?}"
+        );
+    }
+    for command in [
         "xargs -I ITEM rm prefix-ITEM-ITEM",
         "xargs -I{} rm \"$DIR/{}\"",
     ] {
@@ -552,14 +923,22 @@ fn xargs_nests_command_with_input_determined_args() {
             })
             .unwrap();
         validate_plan(&plan).unwrap();
-        assert!(boundary(&plan, "input_determined_arguments"));
+        // A word derived from the item names no printed path.
+        assert!(
+            boundary(&plan, "partial_analysis") || boundary(&plan, "input_determined_arguments"),
+            "{command}"
+        );
         let deletes: Vec<_> = plan
             .effects
             .iter()
             .filter(|effect| effect.operation.0 == "filesystem.delete")
             .map(|effect| render(&effect.resource))
             .collect();
-        assert_eq!(deletes, vec!["?filesystem"], "{command}");
+        assert!(!deletes.is_empty(), "{command}");
+        assert!(
+            deletes.iter().all(|delete| delete == "?filesystem"),
+            "{command}: {deletes:?}"
+        );
         assert!(plan.execution_graph.nodes.iter().any(|node| {
             matches!(&node.subject, Subject::Exec { argv, .. }
                 if argv.first().map(String::as_str) == Some("xargs"))
@@ -604,15 +983,16 @@ fn xargs_nests_command_with_input_determined_args() {
     assert!(!has_op_on(&fixed, "filesystem.delete", "?filesystem"));
 
     // Literal stdin supplies the appended arguments outright, including
-    // NUL-separated items under -0; quoting or a delimiter this model does
-    // not interpret leaves them unreplayed, which is a gap in the analysis
-    // rather than input decided at run time.
+    // NUL- or newline-delimited items; an unmatched quote or a delimiter
+    // this model does not interpret leaves them unreplayed, which is a gap in
+    // the analysis rather than input decided at run time.
     for (source, recovered) in [
         ("printf '%s\\n' /w/one /w/two | xargs rm", true),
         ("printf '%s\\n' \"/w/it's\" | xargs rm", false),
         ("printf '%s\\0' /w/one | xargs -0 rm", true),
         ("printf \"/w/it's\\0\" | xargs -0 rm", true),
-        ("printf '%s\\n' /w/one | xargs -d '\\n' rm", false),
+        ("printf '%s\\n' /w/one | xargs -d '\\n' rm", true),
+        ("printf '/w/one,/w/two' | xargs -d , rm", false),
     ] {
         let plan = Engine::new()
             .analyze(&Subject::Shell {
@@ -651,9 +1031,162 @@ fn xargs_nests_command_with_input_determined_args() {
 }
 
 #[test]
+fn xargs_runs_one_command_line_per_batch() {
+    // The batch decides which item an interpreter runs as its program and
+    // which it only receives as arguments. A cut the invocation does not
+    // spell lets any run of items be a command line, up to a spelled `-s`
+    // length, which counts a NUL after each argument.
+    for (source, lines) in [
+        (
+            "printf '%s\\n' a.sh b.sh | xargs sh",
+            &[&["a.sh", "b.sh"][..]][..],
+        ),
+        (
+            "printf '%s\\n' a.sh b.sh | xargs -n1 sh",
+            &[&["a.sh"], &["b.sh"]],
+        ),
+        (
+            "printf '%s\\n' a.sh b.sh | xargs -rn1 sh",
+            &[&["a.sh"], &["a.sh", "b.sh"], &["b.sh"]],
+        ),
+        (
+            "printf '%s\\n' a.sh b.sh c.sh | xargs --max-args=2 sh",
+            &[&["a.sh", "b.sh"], &["c.sh"]],
+        ),
+        (
+            "printf '%s\\n' 'a.sh x' b.sh | xargs -L1 sh",
+            &[&["a.sh", "x"], &["b.sh"]],
+        ),
+        (
+            "printf '%s\\n' a.sh b.sh | xargs -s 13 sh",
+            &[&["a.sh"], &["a.sh", "b.sh"], &["b.sh"]],
+        ),
+        (
+            "printf '%s\\n' a.sh b.sh | xargs -s 12 sh",
+            &[&["a.sh"], &["b.sh"]],
+        ),
+        (
+            "printf '%s\\0' a.sh b.sh | xargs -0 -n 1 sh",
+            &[&["a.sh"], &["b.sh"]],
+        ),
+        (
+            "printf 'a.sh\\nb c.sh\\n' | xargs -d '\\n' -n1 sh",
+            &[&["a.sh"], &["b c.sh"]],
+        ),
+        (
+            "printf '%s\\n' a.sh '\"b c.sh\"' | xargs -n1 sh",
+            &[&["a.sh"], &["b c.sh"]],
+        ),
+        (
+            "printf '%s\\n' \"'b c.sh'\" 'd\\ e.sh' | xargs -n1 sh",
+            &[&["b c.sh"], &["d e.sh"]],
+        ),
+    ] {
+        let plan = Engine::new()
+            .analyze(&Subject::Shell {
+                source: source.into(),
+                cwd: Some("/w".into()),
+                context: Default::default(),
+            })
+            .unwrap();
+        validate_plan(&plan).unwrap();
+        let run: Vec<Vec<&str>> = plan
+            .execution_graph
+            .nodes
+            .iter()
+            .filter_map(|node| match &node.subject {
+                Subject::Exec { argv, .. } if argv.first().map(String::as_str) == Some("sh") => {
+                    Some(argv[1..].iter().map(String::as_str).collect())
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(run, lines, "{source}");
+    }
+}
+
+#[test]
 fn xargs_arg_file_is_read() {
     let plan = analyze(&["xargs", "-a", "list.txt", "rm"]);
     assert!(has_op_on(&plan, "filesystem.read", "list.txt"));
+
+    let plan = analyze(&["xargs", "-a", "list.txt", "sh", "-c", "--sample"]);
+    assert!(has_op_on(&plan, "filesystem.read", "list.txt"));
+    assert!(has_op_on(&plan, "process.code_execution", "sh"));
+    assert!(plan.effects.iter().any(|effect| {
+        effect.operation.0 == "process.exec"
+            && render(&effect.resource) == "sh"
+            && effect.attributes.contains_key("argument_rejection")
+    }));
+    assert!(!has_op_on(&plan, "process.exec", "--sample"));
+
+    for (shell, flag) in [("bash", "-Z"), ("bash", "--sample"), ("zsh", "--sample")] {
+        for before_source in [true, false] {
+            let command = if before_source {
+                [flag, "cat ./sample.txt"]
+            } else {
+                ["cat ./sample.txt", flag]
+            };
+            let argv = ["xargs", "-a", "list.txt", shell, "-c"]
+                .into_iter()
+                .chain(command)
+                .collect::<Vec<_>>();
+            let plan = analyze(&argv);
+            assert!(has_op_on(&plan, "filesystem.read", "list.txt"));
+            assert!(has_op_on(&plan, "filesystem.read", "sample.txt"));
+            let rejected = plan
+                .effects
+                .iter()
+                .filter(|effect| {
+                    effect.operation.0 == "process.exec"
+                        && effect.attributes.contains_key("argument_rejection")
+                })
+                .map(|effect| render(&effect.resource))
+                .collect::<Vec<_>>();
+            assert_eq!(
+                rejected,
+                if before_source {
+                    vec![shell.to_string()]
+                } else {
+                    vec![]
+                }
+            );
+        }
+    }
+    for (program, rejected) in [
+        ("/usr/bin/xargs", true),
+        ("gxargs", false),
+        ("xargs", false),
+    ] {
+        for arguments in [
+            &["--arg-file", "list.txt"][..],
+            &["--arg-f", "list.txt"],
+            &["--arg-f=list.txt"],
+        ] {
+            let argv = [program]
+                .into_iter()
+                .chain(arguments.iter().copied())
+                .chain(["echo"])
+                .collect::<Vec<_>>();
+            let plan = analyze_in(
+                &argv,
+                HostContext {
+                    os_dialect: effinterp_proto::OsDialect::Macos,
+                    ..Default::default()
+                },
+            );
+            assert!(has_op_on(&plan, "filesystem.read", "list.txt"));
+            assert!(has_op_on(&plan, "process.exec", "echo"));
+            assert!(!has_op_on(&plan, "process.exec", "list.txt"));
+            assert_eq!(
+                plan.effects
+                    .iter()
+                    .any(|effect| effect.attributes.contains_key("argument_rejection")),
+                rejected,
+                "{program} {arguments:?}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -760,8 +1293,19 @@ fn docker_rm_is_a_container_removal() {
 
 #[test]
 fn container_cleanup_retains_volume_selection_and_safe_controls() {
-    for action in ["rm", "remove"] {
-        let plan = analyze(&["docker", "volume", action, "one", "two", "--force"]);
+    for argv in [
+        &["docker", "volume", "rm", "one", "two", "--force"] as &[&str],
+        &[
+            "docker",
+            "volume",
+            "remove",
+            "one",
+            "two",
+            "--force=invalid",
+        ],
+        &["docker", "volume", "rm", "one", "--unknown", "two"],
+    ] {
+        let plan = analyze(argv);
         let removals: Vec<_> = plan
             .effects
             .iter()
@@ -819,6 +1363,21 @@ fn container_cleanup_retains_volume_selection_and_safe_controls() {
         (vec!["podman", "volume", "prune", "--force"], true, true),
         (vec!["podman", "volume", "prune", "-fa"], true, true),
         (vec!["podman", "system", "reset", "--force"], true, true),
+        (
+            vec!["podman", "system", "reset", "--version=false"],
+            true,
+            true,
+        ),
+        (
+            vec!["docker", "volume", "prune", "--all", "-v=false"],
+            true,
+            true,
+        ),
+        (
+            vec!["docker", "--example-option", "volume", "prune", "--all"],
+            true,
+            true,
+        ),
         (
             vec![
                 "docker",
@@ -878,11 +1437,8 @@ fn container_cleanup_retains_volume_selection_and_safe_controls() {
         vec!["podman", "machine", "reset", "--help"],
         vec!["podman", "machine", "reset", "extra"],
         vec!["docker", "volume", "rm", "one", "--help"],
-        vec!["docker", "volume", "rm", "one", "--force=invalid"],
-        vec!["docker", "volume", "rm", "one", "--unknown"],
         vec!["docker", "volume", "rm"],
         vec!["podman", "system", "reset", "--help"],
-        vec!["podman", "system", "reset", "--version=false"],
         vec![
             "podman",
             "--connection",
@@ -892,8 +1448,6 @@ fn container_cleanup_retains_volume_selection_and_safe_controls() {
             "-f=false",
         ],
         vec!["docker", "volume", "prune", "extra"],
-        vec!["docker", "volume", "prune", "-v=false"],
-        vec!["docker", "system", "prune", "--volumes=bogus"],
         vec!["podman", "volume", "prune", "--all", "--dry-run"],
         vec!["docker", "--help", "system", "prune"],
     ] {
@@ -931,6 +1485,9 @@ fn compose_removal_preserves_volume_and_dry_run_controls() {
             "--volumes",
         ],
         vec!["docker", "compose", "--dry-run=false", "rm", "-fv", "app"],
+        vec!["docker", "compose", "rm", "--unknown", "-v"],
+        vec!["docker", "compose", "--unknown", "down", "-v"],
+        vec!["docker", "compose", "down", "-v", "--dry-run=invalid"],
     ] {
         let plan = analyze(&argv);
         let effect = plan
@@ -950,8 +1507,6 @@ fn compose_removal_preserves_volume_and_dry_run_controls() {
         vec!["docker", "compose", "rm", "--dry-run", "-v"],
         vec!["docker", "compose", "rm", "--help", "-v"],
         vec!["podman-compose", "--version", "rm", "-v", "app"],
-        vec!["docker", "compose", "rm", "--unknown", "-v"],
-        vec!["docker", "compose", "down", "--volumes=invalid"],
         vec![
             "podman",
             "--connection",
@@ -1385,7 +1940,9 @@ fn kubectl_exec_legacy_form_rejects_ambiguous_commands() {
 }
 
 #[test]
-fn kubectl_unknown_global_option_fails_closed() {
+fn kubectl_unknown_global_option_keeps_the_exec() {
+    // Read conservatively, the option takes no value, so `exec` still runs
+    // `rm` in the pod; the option itself stays unrecognized.
     let plan = analyze(&[
         "kubectl",
         "--unknown-global",
@@ -1396,26 +1953,49 @@ fn kubectl_unknown_global_option_fails_closed() {
         "/data",
     ]);
     assert!(boundary(&plan, "unrecognized_arguments"));
-    assert!(!boundary(&plan, "cluster_api"));
     assert!(
-        !plan
-            .execution_graph
+        plan.execution_graph
             .nodes
             .iter()
             .any(|node| matches!(node.realm, ExecutionRealm::Kubernetes { .. }))
     );
-    assert!(!has_op_on(&plan, "filesystem.delete", "/data"));
 }
 
 #[test]
 fn kubectl_non_exec_is_cluster_api() {
-    let help = analyze(&["kubectl", "--help"]);
-    assert!(
-        !help
-            .effects
-            .iter()
-            .any(|effect| effect.operation.domain() == "network")
-    );
+    for argv in [
+        &["kubectl", "--help"][..],
+        &["kubectl", "delete", "namespace", "sample", "--help=1"],
+        &["kubectl", "--help=True", "delete", "namespace", "sample"],
+        &["kubectl", "delete", "namespace", "sample", "-h=T"],
+        &[
+            "kubectl",
+            "delete",
+            "namespace",
+            "sample",
+            "--help=False",
+            "-Ah",
+        ],
+    ] {
+        let help = analyze(argv);
+        assert!(!ops(&help).contains(&"network.request"), "{argv:?}");
+        assert!(
+            !ops(&help).contains(&"container.resource.delete"),
+            "{argv:?}"
+        );
+    }
+    for tail in [
+        ["--help", "--help=0"],
+        ["-Ah", "--help=F"],
+        ["--", "--help"],
+    ] {
+        let argv = ["kubectl", "delete", "namespace", "sample", tail[0], tail[1]];
+        let plan = analyze(&argv);
+        assert!(
+            ops(&plan).contains(&"container.resource.delete"),
+            "{argv:?}"
+        );
+    }
     let explicit = analyze(&[
         "kubectl",
         "--server",
@@ -1484,10 +2064,19 @@ fn shell_model_emits_code_execution_for_argument_file_and_stdin() {
         (&["bash", "-co", "pipefail", "echo ok"][..], "argument"),
         (&["bash", "script.sh"][..], "file"),
         (&["bash", "-", "script.sh"][..], "file"),
-        (&["bash", "-s", "+s", "script.sh"][..], "file"),
+        (&["bash", "-s", "+s", "script.sh"][..], "stdin"),
         (&["bash", "-s", "--", "argument"][..], "stdin"),
         (&["bash", "-euo", "pipefail"][..], "stdin"),
         (&["bash", "-n", "+n"][..], "stdin"),
+        (&["bash", "+c", "echo ok"][..], "argument"),
+        (&["bash", "-inc", "echo ok"][..], "argument"),
+        (
+            &["bash", "--pretty-print", "-ic", "echo ok"][..],
+            "argument",
+        ),
+        (&["bash", "-c", "--pretty-print", "echo ok"][..], "argument"),
+        (&["bash", "-c", "echo ok", "--help"][..], "argument"),
+        (&["bash", "-o", "-n", "-c", "echo ok"][..], "argument"),
     ] {
         let plan = analyze(argv);
         assert_eq!(code_attribute(&plan, "source"), Some(source), "{argv:?}");
@@ -1498,6 +2087,126 @@ fn shell_model_emits_code_execution_for_argument_file_and_stdin() {
     assert!(code_effect(&analyze(&["bash", "--dump-strings"])).is_none());
     assert!(code_effect(&analyze(&["bash", "--dump-po-strings"])).is_none());
     assert!(code_effect(&analyze(&["bash", "--pretty-print"])).is_none());
+    assert!(code_effect(&analyze(&["bash", "-help", "script.sh"])).is_none());
+    let source = "rm -rf ./stand-in";
+    for (argv, deletes) in [
+        (&["fish", "-c", source][..], true),
+        (&["fish", "--no-execute", "-c", source][..], false),
+        (&["fish", "-c", "rm -rf (pwd)"][..], false),
+    ] {
+        assert_eq!(
+            ops(&analyze(argv)).contains(&"filesystem.delete"),
+            deletes,
+            "{argv:?}"
+        );
+    }
+    let plan = analyze(&["bash", "-c:", "echo ok"]);
+    assert!(code_effect(&plan).is_some());
+    assert!(boundary(&plan, "unrecognized_arguments"));
+
+    let source = "alias lookup='cat ./sample.txt'\nlookup";
+    for (options, tail, expands) in [
+        (&["-ic"][..], &[][..], true),
+        (&["-ic", "+i"][..], &[][..], false),
+        (&["-c", "-O", "expand_aliases"][..], &[][..], true),
+        (
+            &["-c", "-O", "expand_aliases", "+O", "expand_aliases"][..],
+            &[][..],
+            false,
+        ),
+        (&["-c"][..], &["-O", "expand_aliases"][..], false),
+    ] {
+        let argv = [&["bash"][..], options, &[source], tail].concat();
+        assert_eq!(
+            has_op_on(&analyze(&argv), "filesystem.read", "sample.txt"),
+            expands,
+            "{argv:?}"
+        );
+    }
+}
+
+#[test]
+fn bash_launch_modes_share_dialect_and_privilege_with_the_shell_body() {
+    use effinterp_proto::OsDialect;
+
+    for (os_dialect, apple) in [(OsDialect::Linux, false), (OsDialect::Macos, true)] {
+        let plan = analyze_in(
+            &["/bin/bash", "-O", "globstar", "-c", "cat ./sample.txt"],
+            HostContext {
+                os_dialect,
+                ..Default::default()
+            },
+        );
+        assert!(has_op_on(&plan, "filesystem.read", "sample.txt"));
+        assert_eq!(
+            plan.effects.iter().any(|effect| {
+                effect.operation.as_str() == "process.exec"
+                    && effect.attributes.contains_key("argument_rejection")
+            }),
+            apple,
+            "{os_dialect:?}"
+        );
+        let plan = analyze_in(
+            &["/bin/bash", "-Ic", "cat ./sample.txt"],
+            HostContext {
+                os_dialect,
+                ..Default::default()
+            },
+        );
+        assert!(has_op_on(&plan, "filesystem.read", "sample.txt"));
+        assert_eq!(boundary(&plan, "unrecognized_arguments"), !apple);
+    }
+
+    let source = "alias lookup='cat ./sample.txt'\nlookup";
+    for (name, value) in [("BASHOPTS", "expand_aliases"), ("SHELLOPTS", "posix")] {
+        for (flags, expand) in [
+            (&["-c"][..], true),
+            (&["-pc"][..], false),
+            (&["-o", "privileged", "-c"][..], false),
+            (&["-p", "+p", "-c"][..], true),
+            (&["-pO", "expand_aliases", "-c"][..], true),
+        ] {
+            let argv = [&["/bin/bash"][..], flags, &[source]].concat();
+            let plan = analyze_in(
+                &argv,
+                HostContext {
+                    os_dialect: OsDialect::Linux,
+                    env: [(name.into(), value.into())].into_iter().collect(),
+                    ..Default::default()
+                },
+            );
+            assert_eq!(
+                has_op_on(&plan, "filesystem.read", "sample.txt"),
+                expand,
+                "{name} {flags:?}"
+            );
+        }
+    }
+    for (flags, imports) in [
+        (&["-c"][..], true),
+        (&["-pc"][..], false),
+        (&["-p", "+p", "-c"][..], true),
+    ] {
+        let argv = [&["/bin/bash"][..], flags, &["lookup"]].concat();
+        let plan = analyze_in(
+            &argv,
+            HostContext {
+                os_dialect: OsDialect::Linux,
+                env: [(
+                    "BASH_FUNC_lookup%%".into(),
+                    "() { cat ./sample.txt; }".into(),
+                )]
+                .into_iter()
+                .collect(),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            has_op_on(&plan, "filesystem.read", "sample.txt"),
+            imports,
+            "{flags:?}"
+        );
+    }
 }
 
 #[test]
@@ -1533,7 +2242,6 @@ fn unaudited_shell_and_node_file_selectors_stay_conservative() {
         &["bash", "--rcfile", "startup.sh", "script.sh"][..],
         &["bash", "--future-option", "script.sh"][..],
         &["nodejs", "app.js"][..],
-        &["node", "", "arg"][..],
         &["node", "--env-file", ".env", "app.js"][..],
         &["node", "--require", "preload.js", "app.js"][..],
         &["node", "--test", "app.js"][..],
@@ -1596,7 +2304,6 @@ fn inline_source_flags_require_an_argument() {
         &["node", "-pe"][..],
         &["node", "-p", "-e"][..],
         &["node", "--eval="][..],
-        &["node", "--print="][..],
         &["ruby", "-e"][..],
         &["php", "-r"][..],
     ] {
@@ -1610,6 +2317,10 @@ fn node_print_options_select_source_and_stdout() {
         let plan = analyze(&["node", option]);
         assert_eq!(code_attribute(&plan, "source"), Some("stdin"), "{option}");
     }
+    assert_eq!(
+        code_attribute(&analyze(&["node", "", "arg"]), "source"),
+        Some("stdin")
+    );
     let source = "require('fs').readFileSync('/tmp/key')";
     for program in ["node", "tsx"] {
         for options in [
@@ -1792,11 +2503,133 @@ fn node_inspect_port_consumes_its_value_before_inline_source() {
 }
 
 #[test]
-fn unknown_node_option_stops_script_recovery() {
-    let plan = analyze(&["node", "--future-option", "payload.js"]);
-    assert!(boundary(&plan, "unrecognized_arguments"));
-    assert!(code_effect(&plan).is_none());
-    assert!(!has_op_on(&plan, "filesystem.read", "/w/payload.js"));
+fn node_unknown_options_preserve_the_script() {
+    for flag in [
+        "--future-option",
+        "--experimental-invented",
+        "--no-harmony-invented",
+        "-_warnings",
+    ] {
+        for argv in [["node", flag, "payload.js"], ["node", "payload.js", flag]] {
+            let plan = analyze(&argv);
+            assert_eq!(
+                boundary(&plan, "unrecognized_arguments"),
+                argv[1] == flag,
+                "{argv:?}"
+            );
+            assert_eq!(code_attribute(&plan, "source"), Some("file"), "{argv:?}");
+            assert!(
+                has_op_on(&plan, "filesystem.read", "/w/payload.js"),
+                "{argv:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn node_display_and_check_modes_do_not_execute_the_main_program() {
+    for args in [
+        vec!["--no-warnings", "--help", "app.js"],
+        vec!["-e", "1 + 1", "--version", "app.js"],
+        vec!["--v8-options", "app.js"],
+        vec!["--completion-bash", "app.js"],
+        vec!["--check", "--title", "worker", "--", "app.js"],
+    ] {
+        let plan = analyze(&[&["node"][..], args.as_slice()].concat());
+        assert!(code_effect(&plan).is_none(), "{args:?}");
+        assert_eq!(
+            has_op_on(&plan, "filesystem.read", "/w/app.js"),
+            args[0] == "--check",
+            "{args:?}"
+        );
+        assert!(!has_op_on(&plan, "filesystem.read", "worker"), "{args:?}");
+    }
+}
+
+#[test]
+fn node_output_and_inspector_options_follow_effective_arguments() {
+    let plan = analyze_in(
+        &[
+            "node", "--no-heap-prof", "--cpu_prof_name=cpu.json", "--inspect_wait",
+            "--inspect-port", "9400", "--report-directory=reports",
+            "--report-filename", "report.json", "app.js",
+        ],
+        HostContext {
+            env: [
+                ("NODE_OPTIONS".into(), "--heap-prof --cpu-prof --diagnostic-dir=diagnostics --inspect=127.0.0.2:9300 --use_env_proxy".into()),
+                ("HTTP_PROXY".into(), "http://proxy.example:8000".into()),
+            ].into_iter().collect(),
+            ..Default::default()
+        },
+    );
+    assert!(has_op_on(
+        &plan,
+        "filesystem.write",
+        "/w/diagnostics/cpu.json"
+    ));
+    assert!(has_op_on(
+        &plan,
+        "filesystem.write",
+        "/w/reports/report.json"
+    ));
+    assert!(!has_op_on(&plan, "filesystem.write", "heapprofile"));
+    assert!(has_op_on(&plan, "network.connect", "proxy.example"));
+    assert!(plan.effects.iter().any(|effect| {
+        effect.operation.0 == "network.listen"
+            && matches!(&effect.resource, ResourceExpr::Concrete {
+                identity: ResourceIdentity::NetworkEndpoint {host, port: Some(9400), ..},
+            } if host == "127.0.0.2")
+    }));
+    assert!(has_op_on(&plan, "filesystem.read", "/w/app.js"));
+}
+
+#[test]
+fn node_cpu_profile_template_names_generated_files() {
+    let plan = analyze(&[
+        "node",
+        "--cpu-prof",
+        "--cpu-prof-dir=reports",
+        "--cpu-prof-name=part.${pid}.cpuprofile",
+        "--heap-prof",
+        "--heap-prof-name=part.${pid}.heapprofile",
+        "app.js",
+    ]);
+    assert!(plan.effects.iter().any(|effect| {
+        effect.operation.0 == "filesystem.write"
+            && matches!(&effect.resource, ResourceExpr::Pattern {
+                pattern: effinterp_proto::ResourcePattern::FsPath {glob, ..},
+            } if effinterp_proto::glob_match(glob, "/w/reports/part.42.cpuprofile") == Ok(true))
+    }));
+    assert!(has_op_on(
+        &plan,
+        "filesystem.write",
+        "/w/part.${pid}.heapprofile"
+    ));
+    assert!(!has_op_on(
+        &plan,
+        "filesystem.write",
+        "/w/reports/part.${pid}.cpuprofile"
+    ));
+}
+
+#[test]
+fn node_test_discovery_reads_and_executes_a_selection() {
+    for operands in [&[][..], &["*.test.js"][..]] {
+        let plan = analyze(&[&["node", "--test"][..], operands].concat());
+        assert!(has_op_on(&plan, "filesystem.read", "test"), "{operands:?}");
+        assert_eq!(
+            code_attribute(&plan, "source"),
+            Some("file"),
+            "{operands:?}"
+        );
+        assert!(plan.boundaries.iter().any(|boundary| {
+            boundary.reason.as_str() == "model_coverage"
+                && boundary
+                    .detail
+                    .as_deref()
+                    .is_some_and(|detail| detail.contains("--test"))
+        }));
+    }
 }
 
 #[test]
@@ -2010,14 +2843,205 @@ fn node_attached_value_and_boolean_flags_keep_inline_source() {
         "--trace-warnings",
     ] {
         let plan = analyze(&["node", flag, "-e", source]);
-        assert_eq!(code_attribute(&plan, "source"), Some("argument"), "{flag}");
+        assert!(
+            plan.effects.iter().any(|effect| {
+                effect.operation.0 == "process.code_execution"
+                    && effect.attributes.get("source")
+                        == Some(&effinterp_proto::AttrValue::String("argument".into()))
+            }),
+            "{flag}"
+        );
         assert!(plan.effects.iter().any(|effect| effect.operation.0 == "filesystem.delete"
             && matches!(&effect.resource, ResourceExpr::Concrete { identity: ResourceIdentity::FsPath { path } } if path == "/tmp/x")), "{flag}");
         assert!(!boundary(&plan, "unrecognized_arguments"), "{flag}");
     }
     let unknown = analyze(&["node", "--bogus-flag", "-e", source]);
     assert!(boundary(&unknown, "unrecognized_arguments"));
-    assert!(!ops(&unknown).contains(&"filesystem.delete"));
+    assert!(has_op_on(&unknown, "filesystem.delete", "/tmp/x"));
+}
+
+#[test]
+fn argument_rejection_retains_interpreter_source() {
+    for mut argv in [
+        vec!["python3", "--unknown", "-c"],
+        vec!["python3", "-Z", "-c"],
+        vec!["python3", "--check-hash-based-pycs", "unknown", "-c"],
+        vec!["node", "--unknown", "--eval"],
+        vec!["node", "--unknown=value", "-e"],
+        vec!["node", "--eval", "-e"],
+    ] {
+        argv.push(if argv[0] == "python3" {
+            "open('sample.txt').read()"
+        } else {
+            "require('fs').readFileSync('sample.txt')"
+        });
+        let plan = analyze(&argv);
+        assert!(
+            has_op_on(&plan, "filesystem.read", "/w/sample.txt"),
+            "{argv:?}"
+        );
+        assert!(
+            plan.effects
+                .iter()
+                .any(|effect| effect.operation.0 == "process.exec"
+                    && effect.attributes.contains_key("argument_rejection")),
+            "{argv:?}"
+        );
+    }
+    for argv in [&["python3", "-c"][..], &["node", "--eval"][..]] {
+        assert!(code_effect(&analyze(argv)).is_none(), "{argv:?}");
+    }
+}
+
+#[test]
+fn cpython_options_stop_at_the_program_and_take_clustered_values() {
+    let source = "open('sample.txt').read()";
+    for argv in [
+        vec!["python3", "-ic", source, "--help"],
+        vec!["python3", "-EWignore", "-c", source, "--version"],
+        vec!["python3", "-EW", "--help", "-c", source],
+        vec!["python3", "-EXdev", "-c", source],
+        vec!["python3", "--hel", "-c", source],
+        vec!["python3", "--check-hash-based-pycs=never", "-c", source],
+        vec!["python3.10", "-O-help-env", "-c", source],
+    ] {
+        let plan = analyze(&argv);
+        assert!(
+            has_op_on(&plan, "filesystem.read", "/w/sample.txt"),
+            "{argv:?}"
+        );
+    }
+    for argv in [
+        vec!["python3", "-hOc", source],
+        vec!["python3", "-OVVc", source],
+        vec!["python3", "-O-help-env", "-c", source],
+    ] {
+        assert!(code_effect(&analyze(&argv)).is_none(), "{argv:?}");
+    }
+    let plan = analyze(&["python3", "-OOc", source]);
+    assert_eq!(
+        code_effect(&plan)
+            .unwrap()
+            .attributes
+            .get("python_optimization"),
+        Some(&effinterp_proto::AttrValue::Int(2))
+    );
+    let plan = analyze(&["python3", "-Omjson.tool", "--help"]);
+    assert_eq!(code_attribute(&plan, "source"), Some("file"));
+    assert!(
+        !plan.boundaries.iter().any(|boundary| {
+            boundary.reason == effinterp_proto::BoundaryReason::UNMODELED_COMMAND
+        }),
+        "{:?}",
+        plan.boundaries
+    );
+}
+
+#[test]
+fn argument_rejection_retains_explicit_expect_and_windows_commands() {
+    for argv in [
+        &["expect", "-c", "spawn cat sample.txt", "--unknown"][..],
+        &["expect", "-c", "spawn cat sample.txt", "-c"][..],
+        &["expect", "-c", "spawn cat sample.txt", "-f"][..],
+    ] {
+        let plan = analyze(argv);
+        assert!(
+            has_op_on(&plan, "filesystem.read", "/w/sample.txt"),
+            "{argv:?}"
+        );
+        assert!(
+            plan.effects
+                .iter()
+                .any(|effect| effect.operation.0 == "process.exec"
+                    && effect.attributes.contains_key("argument_rejection")),
+            "{argv:?}"
+        );
+    }
+    for argv in [
+        &["cmd", "/unknown", "/c", "echo sample"][..],
+        &["cmd.exe", "/d", "/unknown:value", "/k", "echo sample"][..],
+        &["cmd.exe", "//unknown", "//c", "echo sample"][..],
+    ] {
+        let plan = analyze(argv);
+        assert_eq!(
+            code_attribute(&plan, "source"),
+            Some("argument"),
+            "{argv:?}"
+        );
+        assert!(
+            plan.effects
+                .iter()
+                .any(|effect| effect.operation.0 == "process.exec"
+                    && effect.attributes.contains_key("argument_rejection")),
+            "{argv:?}"
+        );
+    }
+    assert!(code_effect(&analyze(&["cmd", "/?", "/c", "echo sample"])).is_none());
+    for flag in ["-unknown", "-UNKNOWN", "-unknown=value"] {
+        let plan = analyze(&[
+            "certutil",
+            "-urlcache",
+            flag,
+            "-split",
+            "https://files.invalid/sample.txt",
+            "sample.txt",
+        ]);
+        assert!(
+            has_op_on(&plan, "network.download", "files.invalid"),
+            "{flag}"
+        );
+        assert!(has_op_on(&plan, "filesystem.write", "sample.txt"), "{flag}");
+    }
+}
+
+#[test]
+fn argument_rejection_retains_expect_default_stdin() {
+    for flags in ["", "--unknown", "--unknown=value -n", "-N --unknown -n"] {
+        let source = format!("expect {flags} <<<'spawn cat sample.txt'");
+        let plan = Engine::new()
+            .analyze(&Subject::Shell {
+                source,
+                cwd: Some("/w".into()),
+                context: Default::default(),
+            })
+            .unwrap();
+        validate_plan(&plan).unwrap();
+        assert!(
+            has_op_on(&plan, "filesystem.read", "/w/sample.txt"),
+            "{flags}"
+        );
+    }
+    let version = Engine::new()
+        .analyze(&Subject::Shell {
+            source: "expect -v <<<'spawn cat sample.txt'".into(),
+            cwd: Some("/w".into()),
+            context: Default::default(),
+        })
+        .unwrap();
+    assert!(!has_op_on(&version, "filesystem.read", "/w/sample.txt"));
+}
+
+#[test]
+fn argument_rejection_retains_osascript_statements() {
+    let source = r#"do shell script "cat sample.txt""#;
+    for argv in [
+        &["osascript", "--unknown", "-e", source][..],
+        &["osascript", "-e", source, "-z"][..],
+        &["osascript", "-e", source, "-e"][..],
+    ] {
+        let plan = analyze(argv);
+        assert!(
+            has_op_on(&plan, "filesystem.read", "/w/sample.txt"),
+            "{argv:?}"
+        );
+        assert!(
+            plan.effects
+                .iter()
+                .any(|effect| effect.operation.0 == "process.exec"
+                    && effect.attributes.contains_key("argument_rejection")),
+            "{argv:?}"
+        );
+    }
 }
 
 #[test]
@@ -2054,10 +3078,12 @@ fn bash_startup_unknown_and_explicit_absence_are_distinct() {
                 .filter_map(|node| node.input.as_ref())
                 .filter(|input| input.phase == effinterp_proto::ExecutionPhase::Startup)
                 .collect();
+            // A login shell's profiles are chosen under HOME, which this
+            // context does not hold, so the selection asks for it.
             assert!(!inputs.is_empty());
             assert!(inputs.iter().all(|input| matches!(
                 &input.selector,
-                effinterp_proto::ExecutionSelector::Convention { .. }
+                effinterp_proto::ExecutionSelector::Environment { variable } if variable == "HOME"
             )));
         }
     }
@@ -2081,21 +3107,12 @@ fn bash_shellopts_preserves_known_startup_selection() {
             })
             .unwrap();
         validate_plan(&plan).unwrap();
-        assert!(plan.execution_graph.nodes.iter().any(|node| {
+        assert_eq!(plan.execution_graph.nodes.iter().any(|node| {
             node.input.as_ref().is_some_and(|input| {
                 matches!(&input.selector, effinterp_proto::ExecutionSelector::Environment { variable } if variable == "BASH_ENV")
                     && matches!(&input.selection, effinterp_proto::ExecutionSelection::Direct { request } if request == "/rc.sh")
             })
-        }), "{shellopts}");
-        let mode_gap = plan.execution_graph.nodes.iter().any(|node| {
-            node.input.as_ref().is_some_and(|input| {
-                matches!(
-                    &input.selector,
-                    effinterp_proto::ExecutionSelector::Convention { .. }
-                ) && input.phase == effinterp_proto::ExecutionPhase::Startup
-            })
-        });
-        assert_eq!(mode_gap, shellopts == "posix", "{shellopts}");
+        }), shellopts != "posix", "{shellopts}");
     }
 }
 
@@ -2428,8 +3445,11 @@ fn zsh_selects_written_startup_files_for_its_invocation_mode() {
         ("/startup/.zshenv", "-c", true),
         ("/startup/.zprofile", "-lc", true),
         ("/startup/.zprofile", "-o login -c", true),
+        ("/startup/.zprofile", "-ologin -c", true),
+        ("/startup/.zprofile", "-c -oextendedglob", false),
         ("/startup/.zshrc", "-o interactive -c", true),
         ("/startup/.zshenv", "-o norcs -c", false),
+        ("/startup/.zshenv", "-onorcs -c", false),
         ("/startup/.zshenv", "+o rcs -c", false),
         ("/startup/.zshenv", "-f -o rcs -c", true),
         ("/startup/.zshrc", "-o interactive +o interactive -c", false),

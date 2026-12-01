@@ -8,39 +8,16 @@ use crate::models::args::FlagSpec;
 use crate::models::common::Attrs;
 
 use super::git_options::{
-    git_controls_known, git_help_requested, git_operands_known, git_options, parsed_effective_flag,
+    git_controls_known, git_effect_options, git_help_requested, git_operands_known,
+    parsed_effective_flag,
 };
-use super::git_repository::empty_repository_global;
-use super::{SubCtx, git_argument_boundary, request_attrs};
+use super::{SubCtx, git_argument_boundary, git_argument_rejection, request_attrs};
 
 pub(super) fn reset(builder: &mut PlanBuilder, s: &SubCtx) {
-    if empty_repository_global(s) {
-        return;
-    }
-    let parsed = git_options(
-        s,
-        &FlagSpec {
-            value_flags: &["--pathspec-from-file"],
-            known_flags: &[
-                "--hard",
-                "--merge",
-                "--keep",
-                "--soft",
-                "--mixed",
-                "-N",
-                "--intent-to-add",
-                "-p",
-                "--patch",
-                "-q",
-                "--quiet",
-                "--no-quiet",
-                "--refresh",
-                "--no-refresh",
-                "--pathspec-file-nul",
-            ],
-            allow_abbreviation: true,
-        },
-    );
+    let parsed = s
+        .parsed()
+        .expect("reset has an option table")
+        .effect_arguments();
     if git_help_requested(&parsed) {
         return;
     }
@@ -50,13 +27,16 @@ pub(super) fn reset(builder: &mut PlanBuilder, s: &SubCtx) {
             .iter()
             .any(|(operand_index, _)| operand_index == index)
     });
-    if unknown_control {
-        git_argument_boundary(builder, s, "git reset options are not fully known");
-        return;
-    }
-    if !parsed.unknown_flags.is_empty() {
+    let options_unknown = !parsed.unknown_flags.is_empty();
+    if options_unknown && !unknown_control {
         git_argument_boundary(builder, s, "git reset target is not fully known");
     }
+    let request_effect = |builder: &mut PlanBuilder, mut request: Attrs| {
+        if options_unknown {
+            request.insert("options_unknown".into(), AttrValue::Bool(true));
+        }
+        s.request_effect(builder, "git.reset_request", request);
+    };
     let modes: Vec<_> = parsed
         .flags
         .iter()
@@ -83,7 +63,8 @@ pub(super) fn reset(builder: &mut PlanBuilder, s: &SubCtx) {
             .iter()
             .any(|(index, _)| parsed.dashdash.is_some_and(|dd| *index > dd))
             || parsed.operands.len() > 1;
-        if paths || parsed.has(&["-p", "--patch", "--pathspec-from-file"]) {
+        // An unknown option may take the word read as a second operand.
+        if (paths && !unknown_control) || parsed.has(&["-p", "--patch", "--pathspec-from-file"]) {
             git_argument_boundary(
                 builder,
                 s,
@@ -101,6 +82,9 @@ pub(super) fn reset(builder: &mut PlanBuilder, s: &SubCtx) {
         // operand is a revision. Which commit it names cannot change that the
         // whole worktree is discarded, so a dynamic revision leaves the
         // effect exact and only the request's `target` unknown.
+        if options_unknown {
+            attributes.insert("options_unknown".into(), AttrValue::Bool(true));
+        }
         s.repo_effect(builder, "git.worktree_discard", attributes);
         if controls_known {
             let mut request = request_attrs(&[("hard", mode == "--hard")]);
@@ -116,7 +100,7 @@ pub(super) fn reset(builder: &mut PlanBuilder, s: &SubCtx) {
             {
                 request.insert("target".into(), AttrValue::String(target.into()));
             }
-            s.request_effect(builder, "git.reset_request", request);
+            request_effect(builder, request);
         }
     } else if parsed
         .operands
@@ -126,7 +110,20 @@ pub(super) fn reset(builder: &mut PlanBuilder, s: &SubCtx) {
         || parsed.has(&["-p", "--patch", "--pathspec-from-file"])
     {
         if operands_known {
-            s.repo_effect(builder, "git.index_write", Attrs::new());
+            // A leading revision is counted as a path too, which can only
+            // widen what the write may touch.
+            let limited = if controls_known
+                && parsed.unknown_flags.is_empty()
+                && !parsed.has(&["-p", "--patch", "--pathspec-from-file"])
+            {
+                super::git_index::limited_index_write(
+                    s,
+                    parsed.operands.iter().map(|(_, word)| word.as_literal()),
+                )
+            } else {
+                Attrs::new()
+            };
+            s.repo_effect(builder, "git.index_write", limited);
         }
         if controls_known
             && operands_known
@@ -142,7 +139,7 @@ pub(super) fn reset(builder: &mut PlanBuilder, s: &SubCtx) {
             request.insert("reset_mode".into(), AttrValue::String(mode[2..].into()));
             request.insert("scope".into(), AttrValue::String("selected".into()));
             request.insert("broad".into(), AttrValue::Bool(false));
-            s.request_effect(builder, "git.reset_request", request);
+            request_effect(builder, request);
         }
     } else {
         if operands_known {
@@ -164,7 +161,7 @@ pub(super) fn reset(builder: &mut PlanBuilder, s: &SubCtx) {
             {
                 request.insert("target".into(), AttrValue::String(target.into()));
             }
-            s.request_effect(builder, "git.reset_request", request);
+            request_effect(builder, request);
         }
     }
 }
@@ -175,7 +172,7 @@ pub(super) fn reset(builder: &mut PlanBuilder, s: &SubCtx) {
 /// tree without moving HEAD; `-m -u` refuses to lose them. Returns false for
 /// the forms left to the unmodeled-subcommand boundary.
 pub(super) fn read_tree(builder: &mut PlanBuilder, s: &SubCtx) -> bool {
-    let parsed = git_options(
+    let parsed = git_effect_options(
         s,
         &FlagSpec {
             value_flags: &["--index-output", "--prefix", "--exclude-per-directory"],
@@ -201,15 +198,20 @@ pub(super) fn read_tree(builder: &mut PlanBuilder, s: &SubCtx) -> bool {
             allow_abbreviation: true,
         },
     );
-    if git_help_requested(&parsed) || empty_repository_global(s) {
+    if git_help_requested(&parsed) {
         return true;
     }
-    if !git_controls_known(&parsed) || parsed.operands.len() > 3 {
+    if !git_controls_known(&parsed) {
         return false;
+    }
+    // Git's MAX_UNPACK_TREES applies to input operands. Three or more
+    // trees within the limit can take part in a three-way merge.
+    if parsed.operands.len() > 8 {
+        git_argument_rejection(builder, "Git read-tree accepts at most eight trees");
     }
     // git-read-tree(1) dies on -u beside -i before reading any tree.
     if parsed.has(&["-u"]) && parsed.has(&["-i"]) {
-        return true;
+        git_argument_rejection(builder, "Git read-tree rejects -u combined with -i");
     }
     // A dry run and `--debug-unpack`, which prints each merge entry in place
     // of merging it, write neither the index nor the working tree; the last
@@ -230,7 +232,7 @@ pub(super) fn read_tree(builder: &mut PlanBuilder, s: &SubCtx) -> bool {
     }
     // git dies on --reset beside -m or --prefix before reading any tree.
     if parsed.has(&["-m", "--prefix"]) {
-        return true;
+        git_argument_rejection(builder, "Git read-tree rejects conflicting merge modes");
     }
     let mut attributes: Attrs = [("hard", true), ("dry_run", false)]
         .into_iter()

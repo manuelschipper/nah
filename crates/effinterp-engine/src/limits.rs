@@ -26,10 +26,54 @@ struct CpuStop {
 }
 
 impl CpuStop {
-    fn reached(&self) -> bool {
+    /// Whether the clock, less the `excluded` time no deadline of the budget
+    /// counts, has reached the stop.
+    fn reached(&self, excluded: std::time::Duration) -> bool {
         // A clock that stops answering mid-run leaves the wall ceiling in charge.
-        (self.clock)().is_some_and(|now| now >= self.stop_at)
+        (self.clock)().is_some_and(|now| now.saturating_sub(excluded) >= self.stop_at)
     }
+}
+
+/// What every deadline split from one budget shares: the time spent in
+/// startup shares, which none of them counts, and the startup allowance
+/// left. Times are read on the budget's clock: process CPU time for a CPU
+/// budget, wall time since `origin` otherwise.
+#[derive(Debug)]
+struct DeadlineFamily {
+    /// Nanoseconds spent in finished startup shares.
+    excluded: std::sync::atomic::AtomicU64,
+    /// The clock reading in nanoseconds, plus one, at which the running
+    /// share began; zero while none runs.
+    share_started: std::sync::atomic::AtomicU64,
+    /// Nanoseconds of startup allowance left.
+    allowance: std::sync::atomic::AtomicU64,
+    origin: std::time::Instant,
+}
+
+impl DeadlineFamily {
+    fn new(allowance: std::time::Duration) -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self {
+            excluded: Default::default(),
+            share_started: Default::default(),
+            allowance: nanos(allowance).into(),
+            origin: std::time::Instant::now(),
+        })
+    }
+
+    /// The time no deadline of the budget counts at clock `reading`: the
+    /// finished shares and the running one so far.
+    fn excluded(&self, reading: std::time::Duration) -> std::time::Duration {
+        use std::sync::atomic::Ordering::Relaxed;
+        let running = match self.share_started.load(Relaxed) {
+            0 => 0,
+            started => nanos(reading).saturating_sub(started - 1),
+        };
+        std::time::Duration::from_nanos(self.excluded.load(Relaxed).saturating_add(running))
+    }
+}
+
+fn nanos(duration: std::time::Duration) -> u64 {
+    u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX)
 }
 
 /// Caller-owned monotonic invocation deadline. Clones share expiration, including
@@ -44,8 +88,9 @@ pub struct InvocationDeadline {
     stop_at: std::time::Instant,
     cpu: Option<CpuStop>,
     expired: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    /// The deadline this one was split from, whose expiry also ends this one.
-    parent: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    /// The deadlines this one was split from, whose expiry also ends this one.
+    parents: Vec<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    family: std::sync::Arc<DeadlineFamily>,
 }
 
 impl InvocationDeadline {
@@ -57,54 +102,145 @@ impl InvocationDeadline {
 
     /// A deadline on `cpu_budget` of process CPU time, as `clock` reads it,
     /// that also ends at the caller's absolute `wall_ceiling`. The finalization
-    /// reserve comes out of the CPU budget. A host whose clock cannot answer
-    /// gets the wall-clock budget of [`Self::after`], capped at `wall_ceiling`.
+    /// reserve comes out of the CPU budget. A login shell's startup files may
+    /// spend `startup_budget` on top of it, all their walks together
+    /// ([`Self::startup_share`]). A host whose clock cannot answer gets the
+    /// wall-clock budget of [`Self::after`], capped at `wall_ceiling`.
     pub fn after_cpu(
         cpu_budget: std::time::Duration,
+        startup_budget: std::time::Duration,
         wall_ceiling: std::time::Instant,
         clock: CpuClock,
     ) -> Self {
-        let Some(spent) = clock() else {
-            let stop_at =
-                std::time::Instant::now() + cpu_budget.saturating_sub(reserve(cpu_budget));
-            return Self::at(stop_at.min(wall_ceiling));
+        let mut deadline = match clock() {
+            Some(spent) => Self {
+                cpu: Some(CpuStop {
+                    clock,
+                    stop_at: spent + cpu_budget.saturating_sub(reserve(cpu_budget)),
+                }),
+                ..Self::at(wall_ceiling)
+            },
+            None => Self::at(
+                (std::time::Instant::now() + cpu_budget.saturating_sub(reserve(cpu_budget)))
+                    .min(wall_ceiling),
+            ),
         };
-        let mut deadline = Self::at(wall_ceiling);
-        deadline.cpu = Some(CpuStop {
-            clock,
-            stop_at: spent + cpu_budget.saturating_sub(reserve(cpu_budget)),
-        });
+        deadline.family = DeadlineFamily::new(startup_budget);
         deadline
     }
 
-    /// Reuse an absolute monotonic work deadline chosen by the caller.
+    /// Reuse an absolute monotonic work deadline chosen by the caller. A
+    /// login shell's startup files may spend as much again as it has left.
     pub fn at(stop_at: std::time::Instant) -> Self {
         Self {
             stop_at,
             cpu: None,
             expired: Default::default(),
-            parent: None,
+            parents: Vec::new(),
+            family: DeadlineFamily::new(
+                stop_at.saturating_duration_since(std::time::Instant::now()),
+            ),
         }
+    }
+
+    /// The budget's clock: CPU time for a CPU budget, else wall time.
+    fn reading(&self) -> std::time::Duration {
+        self.cpu
+            .and_then(|cpu| (cpu.clock)())
+            .unwrap_or_else(|| self.family.origin.elapsed())
+    }
+
+    /// The time this deadline does not count, and how much of it moves the
+    /// wall stop: all of it for a wall budget, none for a CPU budget, whose
+    /// wall stop is the hook's ceiling.
+    fn excluded(&self) -> (std::time::Duration, std::time::Duration) {
+        let excluded = self.family.excluded(self.reading());
+        let wall = if self.cpu.is_some() {
+            std::time::Duration::ZERO
+        } else {
+            excluded
+        };
+        (excluded, wall)
     }
 
     /// A deadline at half the time this one has left, which also expires
     /// with it; expiring the half leaves this one running. A CPU-time
     /// deadline halves both its CPU and its wall time left.
     pub fn half(&self) -> Self {
+        let (excluded, wall_excluded) = self.excluded();
         let now = std::time::Instant::now();
         let cpu = self.cpu.map(|cpu| match (cpu.clock)() {
-            Some(spent) => CpuStop {
-                clock: cpu.clock,
-                stop_at: spent + cpu.stop_at.saturating_sub(spent) / 2,
-            },
+            Some(spent) => {
+                let spent = spent.saturating_sub(excluded);
+                CpuStop {
+                    clock: cpu.clock,
+                    stop_at: spent + cpu.stop_at.saturating_sub(spent) / 2,
+                }
+            }
             None => cpu,
         });
+        let stop_at = self.stop_at + wall_excluded;
+        let mut parents = self.parents.clone();
+        parents.push(self.expired.clone());
         Self {
-            stop_at: now + self.stop_at.saturating_duration_since(now) / 2,
+            stop_at: now + stop_at.saturating_duration_since(now) / 2 - wall_excluded,
             cpu,
             expired: Default::default(),
-            parent: Some(self.expired.clone()),
+            parents,
+            family: self.family.clone(),
         }
+    }
+
+    /// Open the share a login shell's startup files are walked in. Its
+    /// deadline ends when the budget's startup allowance is spent, and the
+    /// time spent before [`StartupShare::finish`] counts against no other
+    /// deadline of the budget: the command after the files keeps the whole
+    /// budget. The allowance is shared by every startup walk of one analysis
+    /// and its later rounds.
+    pub(crate) fn startup_share(&self) -> Result<StartupShare, NoStartupShare> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let allowance = std::time::Duration::from_nanos(self.family.allowance.load(Relaxed));
+        if self.family.share_started.load(Relaxed) != 0 {
+            return Err(NoStartupShare::AlreadyOpen);
+        }
+        if allowance.is_zero() {
+            return Err(NoStartupShare::Spent);
+        }
+        let reading = self.reading();
+        self.family
+            .share_started
+            .compare_exchange(0, nanos(reading).saturating_add(1), Relaxed, Relaxed)
+            .map_err(|_| NoStartupShare::AlreadyOpen)?;
+        let cpu = self.cpu.map(|cpu| CpuStop {
+            clock: cpu.clock,
+            stop_at: reading + allowance,
+        });
+        let mut parents = self.parents.clone();
+        parents.push(self.expired.clone());
+        let deadline = Self {
+            // A CPU budget's wall stop is the hook's own ceiling.
+            stop_at: if cpu.is_some() {
+                self.stop_at
+            } else {
+                std::time::Instant::now() + allowance
+            },
+            cpu,
+            expired: Default::default(),
+            parents,
+            family: DeadlineFamily::new(std::time::Duration::ZERO),
+        };
+        Ok(StartupShare {
+            deadline,
+            family: self.family.clone(),
+            started: reading,
+            budget: self.clone(),
+        })
+    }
+
+    /// The wall-clock moment this deadline ends at the latest, however much
+    /// CPU time it has left: a resolver call blocked in the host uses none.
+    pub fn wall_stop(&self) -> std::time::Instant {
+        self.stop_at + self.excluded().1
     }
 
     /// Stop scheduling work, for example when a host observation exhausts its budget.
@@ -114,16 +250,50 @@ impl InvocationDeadline {
     }
 
     pub fn expired(&self) -> bool {
-        if std::time::Instant::now() >= self.stop_at
-            || self.cpu.as_ref().is_some_and(CpuStop::reached)
+        let (excluded, wall_excluded) = self.excluded();
+        if std::time::Instant::now() >= self.stop_at + wall_excluded
+            || self.cpu.as_ref().is_some_and(|cpu| cpu.reached(excluded))
         {
             self.expire();
         }
         self.expired.load(std::sync::atomic::Ordering::Relaxed)
             || self
-                .parent
-                .as_ref()
-                .is_some_and(|parent| parent.load(std::sync::atomic::Ordering::Relaxed))
+                .parents
+                .iter()
+                .any(|parent| parent.load(std::sync::atomic::Ordering::Relaxed))
+    }
+}
+
+/// Why [`InvocationDeadline::startup_share`] opened no share.
+pub(crate) enum NoStartupShare {
+    /// A share is open: the walk runs inside it, under its deadline.
+    AlreadyOpen,
+    /// The budget's startup allowance is used up.
+    Spent,
+}
+
+/// A walk of a login shell's startup files under the budget's startup
+/// allowance (opened by [`InvocationDeadline::startup_share`]).
+pub(crate) struct StartupShare {
+    pub(crate) deadline: InvocationDeadline,
+    family: std::sync::Arc<DeadlineFamily>,
+    started: std::time::Duration,
+    budget: InvocationDeadline,
+}
+
+impl StartupShare {
+    /// Close the share: what it spent comes off the allowance and stays out
+    /// of every deadline of the budget. True when the walk ran out of the
+    /// share before it finished.
+    pub(crate) fn finish(self) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        let spent = nanos(self.budget.reading().saturating_sub(self.started));
+        self.family.excluded.fetch_add(spent, Relaxed);
+        let left = self.family.allowance.load(Relaxed).saturating_sub(spent);
+        self.family.allowance.store(left, Relaxed);
+        self.family.share_started.store(0, Relaxed);
+        // Only a check that found the share over stopped the walk.
+        self.deadline.expired.load(Relaxed)
     }
 }
 
@@ -218,7 +388,9 @@ analysis_limits! {
     max_effects = 4096,
     max_value_depth = 24,
     max_value_cardinality = 64,
-    max_execution_depth = 8,
+    // A launched script takes two levels, its launch and its own walk, so
+    // this fits a chain of eight nested scripts; the ninth is refused unread.
+    max_execution_depth = 18,
     max_shell_function_depth = 8,
     max_execution_nodes = 4096,
     max_execution_fanout = 256,
@@ -596,8 +768,12 @@ mod tests {
     #[test]
     fn cpu_deadline_ignores_wall_time_spent_off_cpu() {
         set_fake_cpu(Some(ms(5)));
-        let deadline =
-            InvocationDeadline::after_cpu(ms(20), std::time::Instant::now() + ms(5_000), fake_cpu);
+        let deadline = InvocationDeadline::after_cpu(
+            ms(20),
+            ms(20),
+            std::time::Instant::now() + ms(5_000),
+            fake_cpu,
+        );
         // A loaded host: wall time passes, this process does no work.
         pass_wall_time(ms(40));
         assert!(!deadline.expired());
@@ -613,25 +789,25 @@ mod tests {
         set_fake_cpu(Some(ms(0)));
         // The whole hook may have less wall time left than the CPU budget.
         let wall_ceiling = std::time::Instant::now() + ms(30);
-        let deadline = InvocationDeadline::after_cpu(ms(100), wall_ceiling, fake_cpu);
+        let deadline = InvocationDeadline::after_cpu(ms(100), ms(100), wall_ceiling, fake_cpu);
         assert_eq!(deadline.stop_at, wall_ceiling);
         pass_wall_time(ms(45));
         assert!(deadline.expired());
-        assert!(InvocationDeadline::after_cpu(ms(100), wall_ceiling, fake_cpu).expired());
+        assert!(InvocationDeadline::after_cpu(ms(100), ms(100), wall_ceiling, fake_cpu).expired());
     }
 
     #[test]
     fn cpu_deadline_without_a_clock_is_a_wall_deadline() {
         set_fake_cpu(None);
         let started = std::time::Instant::now();
-        let deadline = InvocationDeadline::after_cpu(ms(20), started + ms(5_000), fake_cpu);
+        let deadline = InvocationDeadline::after_cpu(ms(20), ms(20), started + ms(5_000), fake_cpu);
         assert!(deadline.cpu.is_none());
         assert!(deadline.stop_at >= started + ms(18));
         assert!(deadline.stop_at <= std::time::Instant::now() + ms(18));
         pass_wall_time(ms(35));
         assert!(deadline.expired());
         let wall_ceiling = std::time::Instant::now();
-        let deadline = InvocationDeadline::after_cpu(ms(100), wall_ceiling, fake_cpu);
+        let deadline = InvocationDeadline::after_cpu(ms(100), ms(100), wall_ceiling, fake_cpu);
         assert_eq!(deadline.stop_at, wall_ceiling);
         assert!(deadline.expired());
         set_fake_cpu(Some(std::time::Duration::ZERO));
@@ -640,8 +816,12 @@ mod tests {
     #[test]
     fn cpu_deadline_half_splits_cpu_left_and_expires_with_its_parent() {
         set_fake_cpu(Some(ms(0)));
-        let parent =
-            InvocationDeadline::after_cpu(ms(100), std::time::Instant::now() + ms(5_000), fake_cpu);
+        let parent = InvocationDeadline::after_cpu(
+            ms(100),
+            ms(100),
+            std::time::Instant::now() + ms(5_000),
+            fake_cpu,
+        );
         let half = parent.half();
         // 90 ms of CPU are left after the reserve; the half gets 45.
         set_fake_cpu(Some(ms(44)));
@@ -652,6 +832,41 @@ mod tests {
         let half = parent.half();
         parent.expire();
         assert!(half.expired());
+    }
+
+    #[test]
+    fn startup_share_time_counts_against_no_deadline_of_its_budget() {
+        set_fake_cpu(Some(ms(0)));
+        let budget = InvocationDeadline::after_cpu(
+            ms(100),
+            ms(100),
+            std::time::Instant::now() + ms(5_000),
+            fake_cpu,
+        );
+        let round = budget.half();
+        // The startup files may spend 100 ms on top of the budget's own 90.
+        let share = budget.startup_share().ok().unwrap();
+        assert!(matches!(
+            round.startup_share(),
+            Err(NoStartupShare::AlreadyOpen)
+        ));
+        set_fake_cpu(Some(ms(99)));
+        assert!(!share.deadline.expired());
+        set_fake_cpu(Some(ms(100)));
+        assert!(share.deadline.expired());
+        assert!(!budget.expired() && !round.expired());
+        assert!(share.finish());
+        // The 100 ms spent in the share leave the round its whole 45 ms.
+        set_fake_cpu(Some(ms(100 + 44)));
+        assert!(!round.expired());
+        set_fake_cpu(Some(ms(100 + 46)));
+        assert!(round.expired() && !budget.expired());
+        // The allowance is spent, and the budget's own 90 ms still stand.
+        assert!(matches!(budget.startup_share(), Err(NoStartupShare::Spent)));
+        set_fake_cpu(Some(ms(100 + 89)));
+        assert!(!budget.expired());
+        set_fake_cpu(Some(ms(100 + 90)));
+        assert!(budget.expired());
     }
 
     #[test]
@@ -929,7 +1144,7 @@ impl Drop for SummaryScope<'_> {
 }
 
 pub(crate) fn summary_step() -> bool {
-    if crate::guards::invocation_timed_out() {
+    if crate::condition_budget::invocation_timed_out() {
         return false;
     }
     summary_charge(1).is_ok()

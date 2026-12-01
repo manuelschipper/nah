@@ -1,0 +1,36 @@
+summary = "Blocks removing or pruning a linked worktree, and deinitializing a submodule's working tree."
+
+replaces = ["git-ref-delete"]
+
+description = '''
+This rule stops the agent from removing a checkout that lives beside the
+project: a linked worktree that `git worktree remove` or `git worktree prune`
+takes away, or a submodule working tree that `git submodule deinit` clears.
+Its branch and commits stay in the repository, but files there that Git
+does not track, such as ignored local configuration, go with it.
+'''
+
+limits = '''
+Nah does not read a linked worktree's or a submodule's working tree, so it
+cannot tell an empty or committed one from one that holds work. Forced forms
+that would drop uncommitted changes are `work/changes-discard`. A selection
+it cannot resolve delegates with a coverage gap.
+'''
+
+default_reason = '''
+It is off by default, as it was in 1.x, because removing a finished worktree
+or a submodule is routine housekeeping. `work/changes-discard` still stops
+forced removal that drops uncommitted changes, and `work/branch-delete`
+covers the refs.
+'''
+
+kind = "mistake"
+
+next_step = "Commit or move what you need out of it first, or leave it in place."
+
+passes = []
+
+[[blocks]]
+row = "git-ref-delete.worktree-remove"
+why = "worktree remove deletes the linked worktree ../old."
+tui = true

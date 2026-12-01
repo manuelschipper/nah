@@ -1,17 +1,17 @@
-use super::support::{canonical, init_repo, request, run, value};
-use crate::fulfill_observation_request;
+use super::support::{canonical, git_command, init_repo, request, run, value};
 #[cfg(unix)]
 use crate::roots::{GitWait, config_keeps_work_tree, plain_directory_repository};
 #[cfg(unix)]
-use crate::{DecisionObservation, TEST_GIT_TIMEOUT, fulfill_with_git};
-use nah_proto::observation::{
-    ObservationFailure, ObservationValue, Observed, ProjectGuardDeclaration, RootKind,
-};
+use crate::{DecisionObservation, fulfill_with_git};
+use crate::{fulfill_observation_request, fulfill_with_git_timeout};
+use nah_proto::observation::{ObservationFailure, ObservationValue, Observed, RootKind};
 use std::fs;
 use std::path::Path;
-use std::process::Command;
+use std::time::Duration;
 #[cfg(unix)]
-use std::time::{Duration, Instant};
+use std::time::Instant;
+
+const UNHURRIED_GIT_TIMEOUT: Duration = Duration::from_secs(60);
 
 #[test]
 fn ordinary_non_repository_has_a_successful_empty_root_set() {
@@ -23,10 +23,6 @@ fn ordinary_non_repository_has_a_successful_empty_root_set() {
             observed: Observed::Ok { value }
         } if value.is_empty()
     ));
-    assert_eq!(
-        observation.project_guard_declaration().unwrap(),
-        &ProjectGuardDeclaration::Absent
-    );
 }
 
 #[test]
@@ -35,7 +31,7 @@ fn linked_worktree_reports_distinct_project_and_main_roots() {
     let main = temp.path().join("main");
     let worktree = temp.path().join("linked");
     init_repo(&main);
-    run(Command::new("git")
+    run(git_command()
         .args([
             "worktree",
             "add",
@@ -45,7 +41,8 @@ fn linked_worktree_reports_distinct_project_and_main_roots() {
         ])
         .current_dir(&main));
 
-    let observation = fulfill_observation_request(&request(&worktree, &[])).expect("observation");
+    let observation = fulfill_with_git_timeout(&request(&worktree, &[]), UNHURRIED_GIT_TIMEOUT)
+        .expect("observation");
     let ObservationValue::Roots {
         observed: Observed::Ok { value: roots },
     } = value(&observation, "roots")
@@ -68,7 +65,7 @@ fn linked_worktree_requires_a_matching_gitdir_back_pointer() {
     let main = temp.path().join("main");
     let worktree = temp.path().join("linked");
     init_repo(&main);
-    run(Command::new("git")
+    run(git_command()
         .args([
             "worktree",
             "add",
@@ -90,7 +87,8 @@ fn linked_worktree_requires_a_matching_gitdir_back_pointer() {
     )
     .expect("tamper backlink");
 
-    let observation = fulfill_observation_request(&request(&worktree, &[])).expect("observation");
+    let observation = fulfill_with_git_timeout(&request(&worktree, &[]), UNHURRIED_GIT_TIMEOUT)
+        .expect("observation");
     assert!(matches!(
         value(&observation, "roots"),
         ObservationValue::Roots {
@@ -108,11 +106,12 @@ fn configured_worktree_cannot_expand_the_project_root() {
     let outside = temp.path().join("outside");
     init_repo(&repo);
     fs::create_dir(&outside).expect("outside");
-    run(Command::new("git")
+    run(git_command()
         .args(["config", "core.worktree", outside.to_str().unwrap()])
         .current_dir(&repo));
 
-    let observation = fulfill_observation_request(&request(&repo, &[])).expect("observation");
+    let observation =
+        fulfill_with_git_timeout(&request(&repo, &[]), UNHURRIED_GIT_TIMEOUT).expect("observation");
     assert!(matches!(
         value(&observation, "roots"),
         ObservationValue::Roots {
@@ -129,13 +128,13 @@ fn configured_worktree_cannot_expand_the_project_root() {
 #[cfg(unix)]
 #[test]
 fn directory_repository_needs_no_git_and_gitfile_fails_closed_without_it() {
-    use std::os::unix::fs::PermissionsExt;
+    use super::support::write_test_executable;
 
     let temp = tempfile::tempdir().expect("tempdir");
     let main = temp.path().join("main");
     let worktree = temp.path().join("linked");
     init_repo(&main);
-    run(Command::new("git")
+    run(git_command()
         .args([
             "worktree",
             "add",
@@ -174,14 +173,9 @@ fn directory_repository_needs_no_git_and_gitfile_fails_closed_without_it() {
             }
         }
     ));
-    assert_eq!(
-        missing.project_guard_declaration().unwrap(),
-        &ProjectGuardDeclaration::ReadFailure
-    );
 
     let slow_git = temp.path().join("slow-git");
-    fs::write(&slow_git, "#!/bin/sh\nexec sleep 5\n").unwrap();
-    fs::set_permissions(&slow_git, fs::Permissions::from_mode(0o755)).unwrap();
+    write_test_executable(&slow_git, b"#!/bin/sh\nexec sleep 5\n".as_slice(), 0o755);
     let slow = fulfill_with_git(&request, &slow_git, Duration::from_millis(20))
         .expect("slow git observation");
     assert!(matches!(
@@ -193,15 +187,18 @@ fn directory_repository_needs_no_git_and_gitfile_fails_closed_without_it() {
         }
     ));
 
+    // The fakes below answer at once, but a busy host can take seconds to
+    // start one; a limit it never reaches keeps their answer from turning
+    // into a timeout.
+    let unhurried = UNHURRIED_GIT_TIMEOUT;
     let relative_git = temp.path().join("relative-git");
-    fs::write(
+    write_test_executable(
         &relative_git,
-        "#!/bin/sh\nprintf 'relative-root\\n.git\\n'\n",
-    )
-    .unwrap();
-    fs::set_permissions(&relative_git, fs::Permissions::from_mode(0o755)).unwrap();
-    let relative = fulfill_with_git(&request, &relative_git, Duration::from_secs(1))
-        .expect("relative git observation");
+        b"#!/bin/sh\nprintf 'relative-root\\n.git\\n'\n".as_slice(),
+        0o755,
+    );
+    let relative =
+        fulfill_with_git(&request, &relative_git, unhurried).expect("relative git observation");
     assert!(matches!(
         value(&relative, "roots"),
         ObservationValue::Roots {
@@ -213,14 +210,12 @@ fn directory_repository_needs_no_git_and_gitfile_fails_closed_without_it() {
 
     // Missing the common directory must not establish a project root.
     let short_git = temp.path().join("short-git");
-    fs::write(
+    write_test_executable(
         &short_git,
-        format!("#!/bin/sh\nprintf '%s\\n' '{}'\n", canonical(&worktree)),
-    )
-    .unwrap();
-    fs::set_permissions(&short_git, fs::Permissions::from_mode(0o755)).unwrap();
-    let short = fulfill_with_git(&request, &short_git, Duration::from_secs(1))
-        .expect("short git observation");
+        format!("#!/bin/sh\nprintf '%s\\n' '{}'\n", canonical(&worktree)).as_bytes(),
+        0o755,
+    );
+    let short = fulfill_with_git(&request, &short_git, unhurried).expect("short git observation");
     assert!(matches!(
         value(&short, "roots"),
         ObservationValue::Roots {
@@ -309,10 +304,10 @@ fn repository_git_refuses_for_an_unrelated_setting_is_still_the_project_root() {
     let temp = tempfile::tempdir().expect("tempdir");
     let repo = temp.path().join("repo");
     init_repo(&repo);
-    run(Command::new("git")
+    run(git_command()
         .args(["config", "core.filemode", "invalid"])
         .current_dir(&repo));
-    let refused = Command::new("git")
+    let refused = git_command()
         .args(["rev-parse", "--show-toplevel"])
         .current_dir(&repo)
         .output()
@@ -363,19 +358,20 @@ fn only_configs_that_keep_the_work_tree_are_answered_without_git() {
     }
 }
 
-/// One decision discovers a cwd's roots once, and stops waiting for Git at
-/// its deadline however long one spawn may take, or a process it leaves
-/// behind holds its output open.
+/// One decision reuses roots and Git state across repeated requests.
 #[cfg(unix)]
 #[test]
-fn decision_observation_discovers_roots_once_within_its_deadline() {
-    use std::os::unix::fs::PermissionsExt;
+fn decision_observation_reuses_roots_and_git_state() {
+    use crate::git_state::simulated::with_shell_script;
+    use nah_proto::observation::{
+        GitCleanIgnored, GitRestoreSource, GitUnmergedSpaces, ObservationQuery, ObservationRequest,
+    };
 
     let temp = tempfile::tempdir().expect("tempdir");
     let main = temp.path().join("main");
     let worktree = temp.path().join("linked");
     init_repo(&main);
-    run(Command::new("git")
+    run(git_command()
         .args([
             "worktree",
             "add",
@@ -390,64 +386,432 @@ fn decision_observation_discovers_roots_once_within_its_deadline() {
     let counting_git = temp.path().join("counting-git");
     fs::write(
         &counting_git,
-        format!(
-            "#!/bin/sh\necho run >> '{}'\nexec git \"$@\"\n",
-            log.display()
-        ),
+        "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"${0%/*}/git-runs\"\nexec git \"$@\"\n",
     )
     .unwrap();
-    fs::set_permissions(&counting_git, fs::Permissions::from_mode(0o755)).unwrap();
     let mut observation = DecisionObservation {
-        git: counting_git,
+        git: counting_git.clone(),
         wait: GitWait {
-            per_spawn: TEST_GIT_TIMEOUT,
-            deadline: Some(Instant::now() + Duration::from_secs(60)),
+            per_spawn: UNHURRIED_GIT_TIMEOUT,
+            deadline: Some(Instant::now() + UNHURRIED_GIT_TIMEOUT),
         },
-        roots: None,
+        facts: Default::default(),
     };
-    for _ in 0..3 {
-        let answer = observation.fulfill(&request).expect("observation");
-        assert!(matches!(
-            value(&answer, "roots"),
-            ObservationValue::Roots {
-                observed: Observed::Ok { value }
-            } if value.len() == 2
-        ));
-    }
-    assert_eq!(fs::read_to_string(&log).unwrap().lines().count(), 1);
+    let project = canonical(&worktree);
+    let worktree_main = canonical(&main);
+    fs::write(worktree.join(".gitignore"), "/target/\n").unwrap();
+    fs::create_dir(worktree.join("target")).unwrap();
+    fs::write(worktree.join("target/out"), "generated\n").unwrap();
+    let state_request = ObservationRequest::new(
+        request.version(),
+        request.request_id(),
+        request
+            .queries()
+            .iter()
+            .cloned()
+            .chain([
+                ObservationQuery::GitState {
+                    key: "state".into(),
+                    repository: Default::default(),
+                    filesystem_delete: true,
+                    requested: project.clone(),
+                    cwd_key: "cwd".into(),
+                    inspect_history: false,
+                    head_targets: vec![],
+                    pathspecs: vec![format!(":(literal,icase){project}/target")],
+                    pathspec_options: vec![],
+                    requires_no_replace_refs: false,
+                    restores: Some(GitRestoreSource::Tree("HEAD".into())),
+                    untracked: Some(GitCleanIgnored::Also),
+                    deleted_refs: vec![],
+                    revisions: vec![],
+                },
+                ObservationQuery::GitState {
+                    key: "unmerged-listing".into(),
+                    repository: Default::default(),
+                    filesystem_delete: false,
+                    requested: project.clone(),
+                    cwd_key: "cwd".into(),
+                    inspect_history: false,
+                    head_targets: vec![],
+                    pathspecs: vec![],
+                    pathspec_options: vec![],
+                    requires_no_replace_refs: false,
+                    restores: Some(GitRestoreSource::UnmergedListing {
+                        relative: false,
+                        spaces: GitUnmergedSpaces::Preserved,
+                        may_name_tree: false,
+                    }),
+                    untracked: None,
+                    deleted_refs: vec![],
+                    revisions: vec![],
+                },
+                ObservationQuery::GitState {
+                    key: "worktree-main".into(),
+                    repository: Default::default(),
+                    filesystem_delete: false,
+                    requested: worktree_main.clone(),
+                    cwd_key: "cwd".into(),
+                    inspect_history: false,
+                    head_targets: vec![],
+                    pathspecs: vec![],
+                    pathspec_options: vec![],
+                    requires_no_replace_refs: false,
+                    restores: None,
+                    untracked: None,
+                    deleted_refs: vec![],
+                    revisions: vec![],
+                },
+            ])
+            .collect(),
+    )
+    .expect("Git state request");
+    let git_runs = || fs::read_to_string(&log).unwrap().lines().count();
+    with_shell_script(&counting_git, || {
+        for _ in 0..3 {
+            let answer = observation.fulfill(&request).expect("observation");
+            let ObservationValue::Roots {
+                observed: Observed::Ok { value: roots },
+            } = value(&answer, "roots")
+            else {
+                panic!("expected project and main roots");
+            };
+            assert_eq!(roots.len(), 2);
+            assert!(roots.iter().any(|root| {
+                root.kind() == RootKind::Project && root.path().as_str() == project
+            }));
+            assert!(roots.iter().any(|root| {
+                root.kind() == RootKind::WorktreeMain && root.path().as_str() == worktree_main
+            }));
+        }
+        assert_eq!(git_runs(), 1);
 
-    let slow_git = temp.path().join("slow-git");
-    fs::write(&slow_git, "#!/bin/sh\nexec sleep 10\n").unwrap();
-    let pipe_holding_git = temp.path().join("pipe-holding-git");
+        let first = observation.fulfill(&state_request).expect("Git state");
+        assert!(matches!(
+            value(&first, "state"),
+            ObservationValue::GitState { observed: Observed::Ok { value } }
+                if value.ignored_untracked_directory()
+        ));
+        assert!(matches!(
+            value(&first, "unmerged-listing"),
+            ObservationValue::GitState { observed: Observed::Ok { value } }
+                if value.restores_nothing() == Some(true)
+        ));
+        assert_eq!(
+            fs::read_to_string(&log)
+                .unwrap()
+                .lines()
+                .filter(|line| line.ends_with("ls-files --full-name -v -s -z --"))
+                .count(),
+            1
+        );
+        assert!(matches!(
+            value(&first, "worktree-main"),
+            ObservationValue::GitState { observed: Observed::Ok { value } }
+                if value.top_level().as_str() == worktree_main
+        ));
+        assert_eq!(
+            fs::read_to_string(&log)
+                .unwrap()
+                .lines()
+                .filter(|line| line.ends_with("--verify --quiet refs/stash"))
+                .count(),
+            2
+        );
+        let runs_after_first = git_runs();
+        assert!(runs_after_first > 1);
+        let again = observation
+            .fulfill(&state_request)
+            .expect("reused Git state");
+        assert_eq!(value(&first, "state"), value(&again, "state"));
+        assert_eq!(
+            value(&first, "unmerged-listing"),
+            value(&again, "unmerged-listing")
+        );
+        assert_eq!(git_runs(), runs_after_first);
+    });
+}
+
+/// Distinct recursive deletes must keep their own loss facts, while Git's
+/// index, working-copy bytes and untracked listings are read together.
+#[cfg(unix)]
+#[test]
+fn recursive_delete_git_states_share_repository_reads() {
+    use crate::git_state::simulated::with_shell_script;
+    use nah_proto::observation::{
+        GitCleanIgnored, GitRestoreSource, ObservationQuery, ObservationRequest,
+    };
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let repo = temp.path().join("repo");
+    init_repo(&repo);
+    for parent in [
+        "clean",
+        "edited",
+        "staged",
+        "converted",
+        "generated",
+        "loose",
+        "empty",
+        "missing",
+        "untracked-parent",
+        "target",
+    ] {
+        fs::create_dir(repo.join(parent)).unwrap();
+        if parent != "missing" {
+            fs::create_dir(repo.join(parent).join("dist")).unwrap();
+        }
+    }
+    for parent in ["clean", "edited", "staged", "converted"] {
+        fs::write(repo.join(parent).join("dist/file"), "tracked\n").unwrap();
+    }
+    fs::write(repo.join(".gitignore"), "/generated/dist/\n/target/\n").unwrap();
+    fs::write(repo.join(".gitattributes"), "converted/dist/file text\n").unwrap();
+    run(git_command().args(["add", "-A"]).current_dir(&repo));
+    run(git_command()
+        .args([
+            "-c",
+            "user.name=Nah Test",
+            "-c",
+            "user.email=nah@example.invalid",
+            "commit",
+            "-qm",
+            "packages",
+        ])
+        .current_dir(&repo));
+    fs::write(repo.join("edited/dist/file"), "edited\n").unwrap();
+    fs::write(repo.join("staged/dist/file"), "staged\n").unwrap();
+    run(git_command()
+        .args(["add", "staged/dist/file"])
+        .current_dir(&repo));
+    fs::write(repo.join("generated/dist/out"), "generated\n").unwrap();
+    fs::write(repo.join("loose/dist/out"), "local\n").unwrap();
+    fs::write(repo.join("untracked-parent/local"), "outside selection\n").unwrap();
+    fs::write(repo.join("untracked-parent/dist/out"), "local\n").unwrap();
+    fs::create_dir(repo.join("target/data")).unwrap();
+    fs::write(repo.join("target/data/out"), "local\n").unwrap();
+
+    let project = canonical(&repo);
+    let base = request(&repo, &[]);
+    let mut queries = [
+        "clean",
+        "edited",
+        "staged",
+        "converted",
+        "generated",
+        "loose",
+        "empty",
+        "missing",
+        "untracked-parent",
+        "target",
+    ]
+    .map(|parent| {
+        let requested = format!("{project}/{parent}");
+        let name = if parent == "target" { "data" } else { "dist" };
+        ObservationQuery::GitState {
+            key: parent.into(),
+            repository: Default::default(),
+            filesystem_delete: parent != "staged",
+            pathspecs: vec![format!(":(literal,icase){requested}/{name}")],
+            requested,
+            cwd_key: "cwd".into(),
+            inspect_history: false,
+            head_targets: vec![],
+            pathspec_options: vec![],
+            requires_no_replace_refs: false,
+            restores: Some(GitRestoreSource::Tree("HEAD".into())),
+            untracked: (parent != "staged").then_some(GitCleanIgnored::Also),
+            deleted_refs: vec![],
+            revisions: vec![],
+        }
+    })
+    .to_vec();
+    let mut ancestor = queries
+        .iter()
+        .find(|query| query.key() == "target")
+        .unwrap()
+        .clone();
+    if let ObservationQuery::GitState {
+        key,
+        requested,
+        pathspecs,
+        ..
+    } = &mut ancestor
+    {
+        *key = "ignored-ancestor".into();
+        *requested = project.clone();
+        *pathspecs = vec![format!(":(literal,icase){project}/target")];
+    }
+    queries.push(ancestor);
+    // A separate, unborn repository still proves its ignored outputs, and
+    // a path outside any repository gets no repository fact.
+    let unborn = temp.path().join("unborn");
+    fs::create_dir(&unborn).unwrap();
+    run(git_command().args(["init", "-q"]).current_dir(&unborn));
+    fs::write(unborn.join(".gitignore"), "dist/\ntarget/\n").unwrap();
+    let outside = temp.path().join("outside");
+    fs::create_dir(&outside).unwrap();
+    for (parent, name, key) in [
+        (&unborn, "dist", "unborn-dist"),
+        (&unborn, "target", "unborn-target"),
+        (&outside, "dist", "outside"),
+    ] {
+        fs::create_dir(parent.join(name)).unwrap();
+        fs::write(parent.join(name).join("out"), "local\n").unwrap();
+        let requested = canonical(parent);
+        queries.push(ObservationQuery::GitState {
+            key: key.into(),
+            repository: Default::default(),
+            filesystem_delete: true,
+            pathspecs: vec![format!(":(literal,icase){requested}/{name}")],
+            requested,
+            cwd_key: "cwd".into(),
+            inspect_history: false,
+            head_targets: vec![],
+            pathspec_options: vec![],
+            requires_no_replace_refs: false,
+            restores: Some(GitRestoreSource::Tree("HEAD".into())),
+            untracked: Some(GitCleanIgnored::Also),
+            deleted_refs: vec![],
+            revisions: vec![],
+        });
+    }
+    let request_for = |selected: &[ObservationQuery]| {
+        ObservationRequest::new(
+            base.version(),
+            base.request_id(),
+            base.queries()
+                .iter()
+                .cloned()
+                .chain(selected.iter().cloned())
+                .collect(),
+        )
+        .unwrap()
+    };
+    let counting_git = temp.path().join("counting-git");
+    let log = temp.path().join("git-runs");
     fs::write(
-        &pipe_holding_git,
-        format!(
-            "#!/bin/sh\nsleep 10 &\nprintf '%s\\n' '{}' '{}'\nexec true\n",
-            canonical(&worktree),
-            canonical(&main.join(".git"))
-        ),
+        &counting_git,
+        "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"${0%/*}/git-runs\"\nexec git \"$@\"\n",
     )
     .unwrap();
-    for git in [slow_git, pipe_holding_git] {
-        fs::set_permissions(&git, fs::Permissions::from_mode(0o755)).unwrap();
-        let mut observation = DecisionObservation {
-            git,
-            wait: GitWait {
-                per_spawn: TEST_GIT_TIMEOUT,
-                deadline: Some(Instant::now() + Duration::from_secs(1)),
-            },
-            roots: None,
-        };
-        let started = Instant::now();
-        let answer = observation.fulfill(&request).expect("observation");
-        assert!(started.elapsed() < Duration::from_secs(3));
-        assert!(matches!(
-            value(&answer, "roots"),
+    with_shell_script(&counting_git, || {
+        let batch =
+            fulfill_with_git(&request_for(&queries), &counting_git, UNHURRIED_GIT_TIMEOUT).unwrap();
+        let calls = fs::read_to_string(&log).unwrap();
+        for query in &queries {
+            let ObservationQuery::GitState {
+                requested,
+                filesystem_delete,
+                pathspecs,
+                restores,
+                untracked,
+                ..
+            } = query
+            else {
+                unreachable!()
+            };
+            let single = crate::git_state::observe_git_state(
+                &mut None,
+                requested,
+                &Default::default(),
+                *filesystem_delete,
+                false,
+                pathspecs,
+                &[],
+                restores.as_ref(),
+                *untracked,
+                false,
+                &[],
+                &[],
+                &[],
+                Path::new("git"),
+                GitWait::per_spawn(UNHURRIED_GIT_TIMEOUT),
+            );
+            assert_eq!(
+                value(&batch, query.key()),
+                &ObservationValue::GitState { observed: single },
+                "{}",
+                query.key()
+            );
+        }
+        for (command, repositories) in [
+            ("ls-files --full-name -v -s -z", 2),
+            ("hash-object --no-filters --stdin-paths", 1),
+            ("diff-index --cached", 2),
+            ("check-ignore -z --stdin", 2),
+            ("--verify --quiet refs/stash", 2),
+        ] {
+            assert_eq!(
+                calls.lines().filter(|line| line.contains(command)).count(),
+                repositories,
+                "{command}: {calls}"
+            );
+        }
+    });
+}
+
+#[cfg(unix)]
+#[test]
+fn root_discovery_times_out_while_git_is_running() {
+    assert_git_deadline(crate::git_state::simulated::Wait::Child, "exec sleep 60\n");
+}
+
+#[cfg(unix)]
+#[test]
+fn root_discovery_keeps_timeout_when_git_has_exited_at_the_wait() {
+    assert_git_deadline(
+        crate::git_state::simulated::Wait::ChildAfterExit,
+        "exit 1\n",
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn root_discovery_times_out_while_draining_git_output() {
+    // Only the background process holds stdout. The script's removal on
+    // test exit releases it, and the loop has a limit if the test fails.
+    assert_git_deadline(
+        crate::git_state::simulated::Wait::Output,
+        r#"(n=0
+ while [ -e "$0" ] && [ "$n" -lt 60 ]; do
+     sleep 1
+     n=$((n + 1))
+ done) 2>/dev/null &
+printf '%s\n' "$2" .git
+"#,
+    );
+}
+
+#[cfg(unix)]
+fn assert_git_deadline(wait: crate::git_state::simulated::Wait, script: &str) {
+    use crate::git_state::simulated::expire_at;
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let repo = temp.path().join("repo");
+    fs::create_dir(&repo).unwrap();
+    fs::write(repo.join(".git"), "gitdir: elsewhere\n").unwrap();
+    let request = request(&repo, &[]);
+    let git = temp.path().join("git");
+    fs::write(&git, script).unwrap();
+    // Leave time for Git to start. The test advances the clock at the wait
+    // and checks that root discovery has reserved time to assemble its facts.
+    let deadline = Instant::now() + Duration::from_secs(120);
+    let cutoff = deadline - crate::times(crate::ASSEMBLY_COST.per_fact, request.queries().len());
+    let mut decision = DecisionObservation::until(deadline);
+    decision.git = git.clone();
+    decision.wait.per_spawn = Duration::from_secs(240);
+    let answer = expire_at(&git, wait, cutoff, || decision.fulfill(&request).unwrap());
+    let roots = value(&answer, "roots");
+    assert!(
+        matches!(
+            roots,
             ObservationValue::Roots {
                 observed: Observed::Error {
                     error: ObservationFailure::Timeout
                 }
             }
-        ));
-    }
+        ),
+        "{roots:?}"
+    );
 }

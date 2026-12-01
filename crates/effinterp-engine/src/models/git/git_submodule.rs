@@ -5,37 +5,26 @@
 use effinterp_proto::{AttrValue, ProvenanceRef, ResourceExpr};
 
 use crate::builder::PlanBuilder;
-use crate::models::args::FlagSpec;
+use crate::models::args::matches_long_option;
 use crate::models::common::{Attrs, arg_node, attrs};
 use crate::word::Word;
 
 use super::git_fetch::clone_destination;
-use super::git_options::{
-    git_controls_known, git_operands_are_not_options, git_operands_known, git_options,
-    parsed_effective_flag,
-};
+use super::git_options::{git_controls_known, git_operands_known};
 use super::git_pathspec::git_request_path;
 use super::git_repository::{discovers_from_worktree, root_uses_invocation_cwd};
-use super::{SubCtx, git_argument_boundary, git_runs_through_shell, request_attrs, string_list};
+use super::{
+    SubCtx, git_argument_boundary, git_argument_rejection, git_runs_through_shell, request_attrs,
+    string_list,
+};
 
 /// `git submodule add <repository> [<path>]` clones the repository
 /// into the path and stages it with `.gitmodules`.
 pub(super) fn submodule_add(builder: &mut PlanBuilder, s: &SubCtx) {
-    let parsed = git_options(
-        s,
-        &FlagSpec {
-            value_flags: &[
-                "-b",
-                "--branch",
-                "--name",
-                "--reference",
-                "--ref-format",
-                "--depth",
-            ],
-            known_flags: &["-f", "--force", "-q", "--quiet", "--progress"],
-            allow_abbreviation: true,
-        },
-    );
+    let parsed = s
+        .parsed()
+        .expect("submodule has an option table")
+        .effect_arguments();
     if !git_controls_known(&parsed) || !git_operands_known(&parsed) {
         git_argument_boundary(builder, s, "git submodule add options are not fully known");
     }
@@ -54,42 +43,69 @@ pub(super) fn submodule_add(builder: &mut PlanBuilder, s: &SubCtx) {
 /// `git submodule deinit` discards the working tree of each submodule
 /// it names, or of every submodule with `--all`.
 pub(super) fn submodule_deinit(builder: &mut PlanBuilder, s: &SubCtx) {
-    let parsed = git_options(
-        s,
-        &FlagSpec {
-            value_flags: &[],
-            known_flags: &[
-                "-f",
-                "--force",
-                "--no-force",
-                "--all",
-                "-q",
-                "--quiet",
-                "--cached",
-            ],
-            allow_abbreviation: true,
-        },
-    );
-    let (all, force, operands, controls_known) = match submodule_deinit_arguments(s) {
-        DeinitArguments::Usage => return,
-        DeinitArguments::Known {
-            all,
-            force,
-            operands,
-        } => (all, force, operands, true),
-        DeinitArguments::Unknown => {
-            let operands = s.operands(false);
-            let known = git_controls_known(&parsed) && git_operands_are_not_options(s, &operands);
-            (
-                parsed.has(&["--all"]),
-                parsed_effective_flag(&parsed, &["-f", "--force"], &["--no-force"]),
-                operands,
-                known,
-            )
+    let mut words = (s.rest_offset..).zip(s.rest);
+    let (mut all, mut force) = (false, false);
+    let mut before_action = true;
+    let mut rejected = false;
+    let mut uncertain = false;
+    let mut operands = Vec::new();
+    while let Some((index, word)) = words.next() {
+        let literal = word.as_literal();
+        if before_action {
+            if literal == Some("deinit") {
+                before_action = false;
+                continue;
+            }
+            // Only the quiet option belongs to the submodule wrapper. The
+            // deinit flags still describe the requested discard here.
+            rejected |= literal.is_some_and(|word| !matches!(word, "-q" | "--quiet"));
+            uncertain |= literal.is_none();
+            if literal.is_none_or(|word| !word.starts_with('-') || word == "--") {
+                continue;
+            }
         }
-    };
-    // Git rejects combining all submodules with an explicit pathspec.
-    if all && operands.len() > 1 && parsed.unknown_flags.is_empty() {
+        match literal {
+            Some("-f" | "--force") => force = true,
+            Some("-q" | "--quiet") => {}
+            Some("--all") => all = true,
+            Some("--") => {
+                operands.extend(words);
+                break;
+            }
+            Some(option) if option.starts_with('-') => {
+                rejected = true;
+                // Keep the flags named in a cluster or a unique long prefix.
+                let short = option.trim_start_matches('-');
+                if option.starts_with("--") {
+                    force |= !short.is_empty() && "force".starts_with(short);
+                    all |= !short.is_empty() && "all".starts_with(short);
+                } else if short.chars().all(|flag| matches!(flag, 'f' | 'q')) {
+                    force |= short.contains('f');
+                }
+            }
+            Some(_) => {
+                operands.push((index, word));
+                operands.extend(words);
+                break;
+            }
+            None => {
+                uncertain = true;
+                operands.push((index, word));
+            }
+        }
+    }
+    rejected |= all != operands.is_empty();
+    if rejected {
+        git_argument_rejection(builder, "Git rejects the submodule deinit arguments");
+    }
+    if uncertain {
+        git_argument_boundary(
+            builder,
+            s,
+            "git submodule deinit options are not fully known",
+        );
+    }
+    if !all && operands.is_empty() {
         return;
     }
     let mut a = attrs(&[("submodule", true), ("force", force)]);
@@ -112,103 +128,36 @@ pub(super) fn submodule_deinit(builder: &mut PlanBuilder, s: &SubCtx) {
         "discard_mode".into(),
         AttrValue::String("submodule_deinit".into()),
     );
+    let mut selection = Vec::new();
+    for (i, w) in &operands {
+        s.git_path_effect(builder, *i, w, "git.worktree_discard", a.clone());
+        selection.extend(git_request_path(s, w));
+    }
     if all {
         s.repo_effect(builder, "git.worktree_discard", a);
         request.insert("selection_complete".into(), AttrValue::Bool(true));
         request.insert("scope".into(), AttrValue::String("whole".into()));
         request.insert("broad".into(), AttrValue::Bool(true));
-        // `--all` deinitializes every submodule; naming one as well
-        // is a form git rejects.
-        if controls_known && operands.len() == 1 {
-            s.request_effect(builder, "git.worktree_discard_request", request);
-        }
     } else {
-        let mut selection = Vec::new();
-        for (i, w) in operands.iter().skip(1) {
-            s.git_path_effect(builder, *i, w, "git.worktree_discard", a.clone());
-            selection.extend(git_request_path(s, w));
-        }
         request.insert(
             "selection_complete".into(),
-            AttrValue::Bool(selection.len() + 1 == operands.len()),
+            AttrValue::Bool(selection.len() == operands.len()),
         );
         request.insert("scope".into(), AttrValue::String("selected".into()));
         request.insert("broad".into(), AttrValue::Bool(false));
         request.insert("selections".into(), string_list(&selection));
-        if controls_known && selection.len() + 1 == operands.len() {
-            s.request_effect(builder, "git.worktree_discard_request", request);
-        }
     }
-}
-
-/// How git-submodule(1)'s script reads `submodule ... deinit ...`.
-enum DeinitArguments<'a> {
-    /// The script prints its usage and deinitializes nothing.
-    Usage,
-    /// A dynamic word before the paths may be an option.
-    Unknown,
-    /// `operands` is the `deinit` word followed by every path.
-    Known {
-        all: bool,
-        force: bool,
-        operands: Vec<(u32, &'a Word)>,
-    },
-}
-
-/// The script reads `[-q | --quiet]... deinit`, then deinit's options one
-/// exact word at a time up to `--` or the first path, and prints its usage
-/// for any other option word: `--cached`, `--no-force`, an abbreviation or a
-/// cluster (`-qf`). It hands every later word to git as a pathspec, so
-/// `deinit lib --force` deinitializes `lib` unforced, together with any
-/// submodule registered at `--force`; git fails without deinitializing
-/// anything when a pathspec matches none, which the request's success path
-/// already covers. `--all` beside a path is a usage error too.
-fn submodule_deinit_arguments<'a>(s: &'a SubCtx<'a>) -> DeinitArguments<'a> {
-    let mut words = (s.rest_offset..).zip(s.rest);
-    let deinit = loop {
-        match words.next() {
-            Some((_, word)) if matches!(word.as_literal(), Some("-q" | "--quiet")) => {}
-            Some((index, word)) if word.as_literal() == Some("deinit") => break (index, word),
-            Some((_, word)) if word.as_literal().is_some() => return DeinitArguments::Usage,
-            _ => return DeinitArguments::Unknown,
-        }
-    };
-    let (mut all, mut force) = (false, false);
-    let mut operands = vec![deinit];
-    while let Some((index, word)) = words.next() {
-        match word.as_literal() {
-            Some("-f" | "--force") => force = true,
-            Some("-q" | "--quiet") => {}
-            Some("--all") => all = true,
-            Some("--") => {
-                operands.extend(words);
-                break;
-            }
-            Some(text) if text.starts_with('-') => return DeinitArguments::Usage,
-            Some(_) => {
-                operands.push((index, word));
-                operands.extend(words);
-                break;
-            }
-            None => return DeinitArguments::Unknown,
-        }
+    if uncertain {
+        request.insert("options_unknown".into(), AttrValue::Bool(true));
     }
-    if all && operands.len() > 1 {
-        return DeinitArguments::Usage;
-    }
-    DeinitArguments::Known {
-        all,
-        force,
-        operands,
-    }
+    s.request_effect(builder, "git.worktree_discard_request", request);
 }
 
 /// git-submodule(1) `foreach [--recursive] <command>` runs the command in
 /// each checked-out submodule, as git runs a shell alias: through the shell
 /// when it has shell syntax, directly otherwise. A lone command word also
 /// sees `$name`, `$sm_path`, `$displaypath`, `$sha1` and `$toplevel`. Which
-/// submodules exist and where is not observed. Returns false when the words
-/// before the command cannot be read.
+/// submodules exist and where is not observed.
 pub(super) fn submodule_foreach(builder: &mut PlanBuilder, s: &SubCtx) -> bool {
     let Some(action) = s
         .rest
@@ -217,12 +166,13 @@ pub(super) fn submodule_foreach(builder: &mut PlanBuilder, s: &SubCtx) -> bool {
     else {
         return false;
     };
-    if !s.rest[..action]
+    let mut rejected = s.rest[..action].iter().any(|word| {
+        word.as_literal()
+            .is_some_and(|option| !matches!(option, "-q" | "--quiet"))
+    });
+    let mut uncertain = s.rest[..action]
         .iter()
-        .all(|word| matches!(word.as_literal(), Some("-q" | "--quiet")))
-    {
-        return false;
-    }
+        .any(|word| word.as_literal().is_none());
     // Releases differ: 2.39's script takes `-q`, `--quiet` and
     // `--recursive` and prints its usage for any other option, `--`
     // included; later releases read them with parse-options, which also
@@ -236,11 +186,28 @@ pub(super) fn submodule_foreach(builder: &mut PlanBuilder, s: &SubCtx) -> bool {
                 break;
             }
             Some("-q") => start += 1,
+            Some("-h" | "--help") => return true,
             Some(text) if text.strip_prefix("--").is_some_and(foreach_option) => start += 1,
-            Some(text) if text.starts_with('-') => return false,
-            Some(_) => break,
-            None => return false,
+            Some(text) if text.starts_with('-') => {
+                rejected = true;
+                start += 1;
+            }
+            None if start + 1 < s.rest.len() => {
+                uncertain = true;
+                start += 1;
+            }
+            _ => break,
         }
+    }
+    if rejected {
+        git_argument_rejection(builder, "Git rejects a submodule foreach option");
+    }
+    if uncertain {
+        super::unmodeled_subcommand_boundary(
+            builder,
+            s,
+            "git submodule foreach command position is not statically known",
+        );
     }
     let command = &s.rest[start..];
     let Some(first) = command.first() else {
@@ -333,10 +300,11 @@ pub(super) fn submodule_foreach(builder: &mut PlanBuilder, s: &SubCtx) -> bool {
 /// A `submodule foreach` long option some release accepts: `--quiet`,
 /// `--recursive`, their `--no-` negations, or a unique prefix of one.
 fn foreach_option(name: &str) -> bool {
-    const NAMES: [&str; 4] = ["quiet", "recursive", "no-quiet", "no-recursive"];
     !name.is_empty()
-        && (NAMES.contains(&name)
-            || NAMES.iter().filter(|full| full.starts_with(name)).count() == 1)
+        && matches_long_option(
+            &format!("--{name}"),
+            &["--quiet", "--recursive", "--no-quiet", "--no-recursive"],
+        )
 }
 
 /// git's `local_repo_env`: the variables that select the repository a git

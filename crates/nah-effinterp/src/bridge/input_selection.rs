@@ -5,6 +5,7 @@
 use nah_proto::effects;
 use nah_proto::tool::ToolCallInput;
 
+use super::startup_code::StartupCode;
 use super::{AdapterRefusal, RefusalKind, adapter_refusal};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -27,11 +28,20 @@ pub enum SelectedInput<'a> {
         language: SourceLanguage,
     },
     Native(&'a ToolCallInput),
+    /// Code that `input` writes into a startup file or Git hook, analyzed as
+    /// the later invocation that can run it.
+    Startup {
+        input: &'a ToolCallInput,
+        code: &'a StartupCode,
+    },
 }
 impl SelectedInput<'_> {
     pub fn input(&self) -> &ToolCallInput {
         match self {
-            Self::Shell(input) | Self::Native(input) | Self::Source { input, .. } => input,
+            Self::Shell(input)
+            | Self::Native(input)
+            | Self::Source { input, .. }
+            | Self::Startup { input, .. } => input,
         }
     }
 }

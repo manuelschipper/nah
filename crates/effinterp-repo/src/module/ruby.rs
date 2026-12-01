@@ -4,7 +4,8 @@ use std::path::Path;
 use effinterp_engine::Lang;
 use effinterp_proto::content_digest;
 
-use super::{ModuleFile, ModuleRegistry, ruby_shebang};
+use super::source_admission::ruby_shebang;
+use super::{ModuleFile, ModuleRegistry};
 use crate::index::{CrawlLimits, IndexBudget};
 use crate::snapshot::InputRecord;
 use crate::{CRAWL_SKIP_DIRS, walked_repo_path};
@@ -436,7 +437,11 @@ impl ModuleRegistry {
         })
     }
 
-    pub(super) fn resolve_ruby(&self, importer: &ModuleFile, module: &str) -> Option<String> {
+    pub(super) fn resolve_ruby_import(
+        &self,
+        importer: &ModuleFile,
+        module: &str,
+    ) -> Option<String> {
         match self.ruby_require_candidates(importer, module).as_slice() {
             [(_, target)] => Some(target.clone()),
             _ => None,
@@ -604,7 +609,7 @@ mod tests {
         registry.reindex_ruby_sources(&mut IndexBudget::new(RepositoryLimits::default()));
         assert_eq!(registry.ruby_closure_load_paths.len(), 200);
         assert_eq!(
-            registry.resolve_ruby(&registry.files["f0.rb"], "f1"),
+            registry.resolve_ruby_import(&registry.files["f0.rb"], "f1"),
             Some("f1.rb".into())
         );
         for (limits, expected) in [

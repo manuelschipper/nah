@@ -260,7 +260,8 @@ fn python_domains(canon: &str, arity: Option<usize>) -> Domains {
             Some(1),
         ) => FILESYSTEM,
         ("shutil.chown", Some(1..=3)) => FILESYSTEM,
-        ("socket.create_connection", Some(1..=3)) => NETWORK,
+        // Its other parameters are keyword-only.
+        ("socket.create_server", Some(1)) => NETWORK,
         ("sqlite3.connect", Some(1..=8)) => DATABASE_FS,
         _ => ALL_DOMAINS,
     }
@@ -353,7 +354,7 @@ pub fn classify_python_call(canon: &str, arity: Option<usize>) -> Option<Externa
 }
 
 /// Ruby standard-library require names the frontend has effect models for
-/// (their calls are modeled arms in `lang/ruby.rs`), so requiring them is
+/// (their calls route through `lang/ruby/model.rs`), so requiring them is
 /// behaviorally covered.
 const RUBY_MODELED_REQUIRES: &[&str] = &["fileutils", "open3", "yaml", "net"];
 

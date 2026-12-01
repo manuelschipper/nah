@@ -7,22 +7,16 @@ use clap::ValueEnum;
 use crate::runtime::{FailurePolicy, Runtime};
 
 use super::{
-    amp_hook_status, amp_self_protection_paths, antigravity_hook_status,
-    antigravity_self_protection_paths, claude_hook_status, claude_self_protection_paths,
-    cline_hook_status, cline_self_protection_paths, codex_hook_status, codex_self_protection_paths,
-    copilot_hook_status, copilot_self_protection_paths, cursor_hook_status,
-    cursor_self_protection_paths, devin_hook_status, devin_self_protection_paths,
-    droid_hook_status, droid_self_protection_paths, hermes_hook_status,
-    hermes_self_protection_paths, installed_cline_hook_paths, kiro_hook_status,
-    kiro_self_protection_paths, mutate_amp_hook, mutate_antigravity_hook, mutate_claude_hook,
-    mutate_cline_hook, mutate_codex_hook, mutate_copilot_hook, mutate_cursor_hook,
-    mutate_devin_hook, mutate_droid_hook, mutate_hermes_hook, mutate_kiro_hook,
-    mutate_openclaw_hook, mutate_opencode_hook, mutate_pi_hook, openclaw_hook_status,
-    openclaw_self_protection_paths, opencode_hook_status, opencode_self_protection_paths,
-    pi_hook_status, pi_self_protection_paths,
+    antigravity_hook_status, antigravity_self_protection_paths, claude_hook_status,
+    claude_self_protection_paths, codex_hook_status, codex_self_protection_paths,
+    cursor_hook_status, cursor_self_protection_paths, hermes_hook_status,
+    hermes_self_protection_paths, mutate_antigravity_hook, mutate_claude_hook, mutate_codex_hook,
+    mutate_cursor_hook, mutate_hermes_hook, mutate_openclaw_hook, mutate_opencode_hook,
+    mutate_pi_hook, openclaw_hook_status, openclaw_self_protection_paths, opencode_hook_status,
+    opencode_self_protection_paths, pi_hook_status, pi_self_protection_paths,
 };
 
-type RuntimeInspector = fn() -> Result<RuntimeHookStatus, String>;
+type RuntimeInspector = fn(&nah_proto::ctx::AbsolutePath) -> Result<RuntimeHookStatus, String>;
 
 pub(super) fn reject_unsupported_windows_runtime(
     platform: nah_proto::ctx::Platform,
@@ -31,6 +25,15 @@ pub(super) fn reject_unsupported_windows_runtime(
         Err("runtime-platform-unsupported".into())
     } else {
         Ok(())
+    }
+}
+
+pub(crate) fn check_runtime_hook_platform(runtime: Runtime) -> Result<(), String> {
+    match runtime {
+        Runtime::Hermes | Runtime::OpenCode => {
+            reject_unsupported_windows_runtime(crate::live_state::host_platform())
+        }
+        _ => Ok(()),
     }
 }
 
@@ -68,6 +71,7 @@ pub(crate) struct RuntimeMutation {
     path: PathBuf,
     follow_up: Option<&'static str>,
     pub(super) coverage_notice: Option<&'static str>,
+    failure_policy: Option<FailurePolicy>,
 }
 
 impl RuntimeMutation {
@@ -87,7 +91,13 @@ impl RuntimeMutation {
             path,
             follow_up: if installed { follow_up } else { None },
             coverage_notice: None,
+            failure_policy: None,
         }
+    }
+
+    /// The failure policy an install wrote; `None` for an uninstall.
+    pub(crate) fn failure_policy(&self) -> Option<FailurePolicy> {
+        self.failure_policy
     }
 
     pub(crate) fn lines(&self) -> Vec<String> {
@@ -118,6 +128,78 @@ pub(crate) struct RuntimeEntry {
     pub(crate) docs_topic: &'static str,
     pub(crate) status: Result<RuntimeHookStatus, String>,
     pub(crate) coverage_notice: Option<&'static str>,
+    /// Set only on a managed machine whose managed marker names the runtime.
+    pub(crate) last_managed_decision: Option<LastManagedDecision>,
+    /// Why a user-level Nah hook of this runtime never decides here, whatever
+    /// its wiring: see [`user_wiring_ignored_reason`]. `None` leaves status
+    /// as a user install shows it.
+    pub(crate) user_wiring_ignored: Option<String>,
+}
+
+/// The last decision a managed runtime's managed wiring produced, read from
+/// the calling account's audit log: whether the managed hook is actually
+/// deciding. A shadowing vendor source stops managed decisions without any
+/// warning from the runtime, so this is the one signal Nah has.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum LastManagedDecision {
+    /// The record's RFC 3339 timestamp.
+    At(String),
+    Never,
+    /// The log could not be read; the audit error code.
+    Unreadable(String),
+}
+
+/// What the last managed decision line can and cannot show, printed beneath
+/// it.
+pub(crate) const LAST_MANAGED_DECISION_CAVEAT: &str = "a diagnostic, not proof: this account can edit its own audit log, a session that made no call leaves no record, and no record shows the runtime loaded Nah's managed file";
+
+impl LastManagedDecision {
+    /// The status line `nah hook <runtime> status` and the TUI show.
+    pub(crate) fn status_line(&self) -> String {
+        match self {
+            Self::At(timestamp) => {
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .ok()
+                    .map(|duration| duration.as_secs());
+                match now
+                    .zip(crate::records::timestamp_seconds(timestamp))
+                    .and_then(|(now, then)| now.checked_sub(then))
+                {
+                    Some(age) => format!(
+                        "last managed decision: {timestamp} ({})",
+                        crate::records::age(age)
+                    ),
+                    None => format!("last managed decision: {timestamp}"),
+                }
+            }
+            Self::Never => "last managed decision: never".to_owned(),
+            Self::Unreadable(error) => {
+                format!("last managed decision: unknown; the audit log could not be read: {error}")
+            }
+        }
+    }
+}
+
+/// The last managed decision of `runtime` when this machine's managed marker
+/// names it; `None` in user mode, which leaves status unchanged.
+fn last_managed_decision(runtime: Runtime) -> Option<LastManagedDecision> {
+    if !crate::managed_mode::machine_mode()
+        .marker()?
+        .manages(runtime)
+    {
+        return None;
+    }
+    let platform = crate::live_state::host_platform();
+    let read = crate::live_state::account_home(platform).and_then(|home| {
+        crate::records::last_managed_decision(&home, platform, runtime)
+            .map_err(|error| error.to_string())
+    });
+    Some(match read {
+        Ok(Some(timestamp)) => LastManagedDecision::At(timestamp),
+        Ok(None) => LastManagedDecision::Never,
+        Err(error) => LastManagedDecision::Unreadable(error),
+    })
 }
 
 pub(crate) fn runtime_entries() -> Vec<RuntimeEntry> {
@@ -129,23 +211,9 @@ pub(crate) fn runtime_entries() -> Vec<RuntimeEntry> {
 }
 
 pub(crate) fn runtime_entry(runtime: Runtime) -> RuntimeEntry {
-    let inspect: RuntimeInspector = match runtime {
-        Runtime::Amp => amp_hook_status,
-        Runtime::Antigravity => antigravity_hook_status,
-        Runtime::Claude => claude_hook_status,
-        Runtime::Cline => cline_hook_status,
-        Runtime::Codex => codex_hook_status,
-        Runtime::Copilot => copilot_hook_status,
-        Runtime::Cursor => cursor_hook_status,
-        Runtime::Devin => devin_hook_status,
-        Runtime::Droid => droid_hook_status,
-        Runtime::Hermes => hermes_hook_status,
-        Runtime::Kiro => kiro_hook_status,
-        Runtime::OpenClaw => openclaw_hook_status,
-        Runtime::OpenCode => opencode_hook_status,
-        Runtime::Pi => pi_hook_status,
-    };
-    let status = inspect();
+    let status = runtime_hook_status(runtime, || {
+        crate::live_state::session_home(crate::live_state::host_platform())
+    });
     let coverage_notice = if runtime == Runtime::Codex
         && status
             .as_ref()
@@ -161,7 +229,50 @@ pub(crate) fn runtime_entry(runtime: Runtime) -> RuntimeEntry {
         docs_topic: runtime.docs_topic(),
         status,
         coverage_notice,
+        last_managed_decision: last_managed_decision(runtime),
+        user_wiring_ignored: user_wiring_ignored_reason(runtime),
     }
+}
+
+/// Why a user-level Nah hook of `runtime` never decides on this machine,
+/// as one sentence that names the cause and its effect: Claude Code's
+/// managed file tier sets `allowManagedHooksOnly`, or Codex's system
+/// `requirements.toml` sets `allow_managed_hooks_only`, so the runtime skips
+/// user-level hooks (read on every machine, since an administrator's own
+/// managed file can set it); or this machine's managed marker names the
+/// runtime, so user wiring steps aside for the managed hook
+/// (`user_wiring_steps_aside` in `dispatch.rs`).
+fn user_wiring_ignored_reason(runtime: Runtime) -> Option<String> {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        let vendor = match runtime {
+            Runtime::Claude => super::claude_managed_hooks_only_source().map(|file| {
+                format!(
+                    "{} sets allowManagedHooksOnly: true, so Claude Code runs only managed hooks and skips user-level ones",
+                    file.display()
+                )
+            }),
+            Runtime::Codex => super::codex_managed_hooks_only_source().map(|file| {
+                format!(
+                    "{} sets allow_managed_hooks_only = true, so Codex runs only managed hooks and skips user-level ones",
+                    file.display()
+                )
+            }),
+            _ => None,
+        };
+        if vendor.is_some() {
+            return vendor;
+        }
+    }
+    crate::managed_mode::machine_mode()
+        .marker()
+        .is_some_and(|marker| marker.manages(runtime))
+        .then(|| {
+            format!(
+                "this machine's managed install runs Nah for {}, so a user-level Nah hook steps aside and records nothing",
+                runtime.display_name()
+            )
+        })
 }
 
 pub(crate) fn set_runtime_configured(
@@ -169,6 +280,19 @@ pub(crate) fn set_runtime_configured(
     install: bool,
     failure_policy: Option<FailurePolicy>,
 ) -> Result<RuntimeMutation, String> {
+    check_runtime_hook_platform(runtime)?;
+    // On a managed machine the managed hook of a runtime `managed.json`
+    // names decides, and a user install of it would only step aside.
+    if install
+        && crate::managed_mode::machine_mode()
+            .marker()
+            .is_some_and(|marker| marker.manages(runtime))
+    {
+        return Err(format!(
+            "user install refused: {} is managed on this machine, so its managed hook decides and a user install would never run: user-install-shadowed-by-managed",
+            runtime.display_name()
+        ));
+    }
     let failure_policy = match (install, failure_policy) {
         (true, Some(policy)) => policy,
         // Status is only a preservation hint. The installer still owns error
@@ -179,51 +303,50 @@ pub(crate) fn set_runtime_configured(
             .unwrap_or(FailurePolicy::Delegate),
         (false, _) => FailurePolicy::Delegate,
     };
-    match runtime {
-        Runtime::Amp => mutate_amp_hook(install, failure_policy),
+    let mutation = match runtime {
         Runtime::Antigravity => mutate_antigravity_hook(install, failure_policy),
         Runtime::Claude => mutate_claude_hook(install, failure_policy),
-        Runtime::Cline => mutate_cline_hook(install, failure_policy),
         Runtime::Codex => mutate_codex_hook(install, failure_policy),
-        Runtime::Copilot => mutate_copilot_hook(install, failure_policy),
         Runtime::Cursor => mutate_cursor_hook(install, failure_policy),
-        Runtime::Devin => mutate_devin_hook(install, failure_policy),
-        Runtime::Droid => mutate_droid_hook(install, failure_policy),
         Runtime::Hermes => mutate_hermes_hook(install, failure_policy),
-        Runtime::Kiro => mutate_kiro_hook(install, failure_policy),
         Runtime::OpenClaw => mutate_openclaw_hook(install, failure_policy),
         Runtime::OpenCode => mutate_opencode_hook(install, failure_policy),
         Runtime::Pi => mutate_pi_hook(install, failure_policy),
-    }
+    }?;
+    Ok(RuntimeMutation {
+        failure_policy: install.then_some(failure_policy),
+        ..mutation
+    })
 }
 
+/// The paths self-protection guards for a call `runtime` sends, under the
+/// account home of `ctx`. Where the session home differs from it, as when a
+/// managed install's caller moved `HOME`, the account's `.nah/` records are
+/// added too: self-protection's own `~/.nah` rule reads the session home.
 pub(crate) fn runtime_self_protection(
     runtime: Runtime,
+    ctx: &nah_proto::ctx::Ctx,
 ) -> Result<nah_proto::runtime_protection::SelfProtectionProjection, String> {
+    let home = ctx.account_home();
     // The deciding runtime keeps today's failure: a projection that cannot be
     // built is an evaluation failure. Every other runtime contributes only
     // when its hook is installed and its paths can be built. An absent Hermes
     // home, for example, stays NotConfigured and adds nothing, instead of
     // failing a Claude decision with `hermes-home-unavailable`.
-    let mut protected_paths = self_protection_path_bufs(runtime)?;
+    let mut protected_paths = self_protection_path_bufs(runtime, home)?;
     for other in Runtime::value_variants() {
         if *other == runtime {
             continue;
         }
-        // Cline's own status asks the OS where Documents is, which starts
-        // PowerShell on Windows and `xdg-user-dir` on Linux. Another
-        // runtime discovers Documents without a subprocess and keeps only
-        // recognized Nah hook files, including the CLI's fixed locations.
-        if *other == Runtime::Cline {
-            protected_paths.extend(installed_cline_hook_paths());
+        if !installed_hook(*other, home) {
             continue;
         }
-        if !installed_hook(*other) {
-            continue;
-        }
-        if let Ok(more) = self_protection_path_bufs(*other) {
+        if let Ok(more) = self_protection_path_bufs(*other, home) {
             protected_paths.extend(more);
         }
+    }
+    if home != ctx.home() {
+        protected_paths.push(PathBuf::from(home.as_str()).join(".nah"));
     }
     let platform = crate::live_state::host_platform();
     let protected_paths = protected_paths
@@ -240,32 +363,54 @@ pub(crate) fn runtime_self_protection(
     Ok(nah_proto::runtime_protection::SelfProtectionProjection::new(protected_paths))
 }
 
-fn self_protection_path_bufs(runtime: Runtime) -> Result<Vec<PathBuf>, String> {
+fn self_protection_path_bufs(
+    runtime: Runtime,
+    home: &nah_proto::ctx::AbsolutePath,
+) -> Result<Vec<PathBuf>, String> {
     match runtime {
-        Runtime::Amp => amp_self_protection_paths(),
-        Runtime::Antigravity => antigravity_self_protection_paths(),
-        Runtime::Claude => claude_self_protection_paths(),
-        Runtime::Cline => cline_self_protection_paths(),
-        Runtime::Codex => codex_self_protection_paths(),
-        Runtime::Copilot => copilot_self_protection_paths(),
-        Runtime::Cursor => cursor_self_protection_paths(),
-        Runtime::Devin => devin_self_protection_paths(),
-        Runtime::Droid => droid_self_protection_paths(),
-        Runtime::Hermes => hermes_self_protection_paths(),
-        Runtime::Kiro => kiro_self_protection_paths(),
-        Runtime::OpenClaw => openclaw_self_protection_paths(),
-        Runtime::OpenCode => opencode_self_protection_paths(),
-        Runtime::Pi => pi_self_protection_paths(),
+        Runtime::Antigravity => antigravity_self_protection_paths(home),
+        Runtime::Claude => claude_self_protection_paths(home),
+        Runtime::Codex => codex_self_protection_paths(home),
+        Runtime::Cursor => cursor_self_protection_paths(home),
+        Runtime::Hermes => hermes_self_protection_paths(home),
+        Runtime::OpenClaw => openclaw_self_protection_paths(home),
+        Runtime::OpenCode => opencode_self_protection_paths(home),
+        Runtime::Pi => pi_self_protection_paths(home),
     }
 }
 
-/// A hook Nah can see on disk. Status that cannot be read, and a runtime that
-/// was never installed, contribute no paths.
-fn installed_hook(runtime: Runtime) -> bool {
+/// A hook Nah can see on disk under `home`, the home self-protection
+/// projects from. Status that cannot be read, and a runtime that was never
+/// installed, contribute no paths.
+fn installed_hook(runtime: Runtime, home: &nah_proto::ctx::AbsolutePath) -> bool {
     matches!(
-        runtime_entry(runtime).status,
+        runtime_hook_status(runtime, || Ok(home.clone())),
         Ok(status) if status != RuntimeHookStatus::NotConfigured
     )
+}
+
+/// The user-level wiring of `runtime` under the home `home` gives. A
+/// runtime this platform does not support is not configured, whatever the
+/// home.
+fn runtime_hook_status(
+    runtime: Runtime,
+    home: impl FnOnce() -> Result<nah_proto::ctx::AbsolutePath, String>,
+) -> Result<RuntimeHookStatus, String> {
+    let inspect: RuntimeInspector = match runtime {
+        Runtime::Antigravity => antigravity_hook_status,
+        Runtime::Claude => claude_hook_status,
+        Runtime::Codex => codex_hook_status,
+        Runtime::Cursor => cursor_hook_status,
+        Runtime::Hermes => hermes_hook_status,
+        Runtime::OpenClaw => openclaw_hook_status,
+        Runtime::OpenCode => opencode_hook_status,
+        Runtime::Pi => pi_hook_status,
+    };
+    if check_runtime_hook_platform(runtime).is_ok() {
+        inspect(&home()?)
+    } else {
+        Ok(RuntimeHookStatus::NotConfigured)
+    }
 }
 
 #[cfg(test)]
@@ -300,15 +445,51 @@ mod tests {
         }
     }
 
+    /// On a managed machine whose caller moved `HOME`, self-protection
+    /// finds another runtime's wiring under the account home, where it
+    /// protects it, and protects the account's `.nah` records; nothing comes
+    /// from the session home.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn self_protection_finds_other_runtimes_under_the_account_home() {
+        let platform = crate::live_state::host_platform();
+        let homes = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+        let [session, account] = homes.each_ref().map(|home| {
+            let home = std::fs::canonicalize(home.path()).unwrap();
+            nah_proto::ctx::AbsolutePath::new(platform, home.to_str().unwrap()).unwrap()
+        });
+        let ctx = nah_proto::ctx::Ctx::new(platform, session.clone(), Default::default())
+            .and_then(|ctx| ctx.with_account_home(account.clone()))
+            .unwrap();
+        let extension = pi_self_protection_paths(&account).unwrap().remove(0);
+        std::fs::create_dir_all(extension.parent().unwrap()).unwrap();
+        // A Pi extension Nah wrote, from another Nah build.
+        std::fs::write(
+            &extension,
+            "// Managed by nah.\nnahExecutable, [\"hook\", \"pi\", \"run\"]\n",
+        )
+        .unwrap();
+        let projection = runtime_self_protection(Runtime::Claude, &ctx).unwrap();
+        let paths = projection
+            .protected_paths()
+            .iter()
+            .map(nah_proto::ctx::AbsolutePath::as_str)
+            .collect::<Vec<_>>();
+        assert!(paths.contains(&extension.to_str().unwrap()), "{paths:?}");
+        assert!(
+            paths.contains(&format!("{}/.nah", account.as_str()).as_str()),
+            "{paths:?}"
+        );
+        assert!(
+            !paths.iter().any(|path| path.starts_with(session.as_str())),
+            "{paths:?}"
+        );
+    }
+
     #[cfg(windows)]
     #[test]
     fn unsupported_windows_runtime_status_is_not_configured() {
-        for runtime in [
-            Runtime::Amp,
-            Runtime::Droid,
-            Runtime::Hermes,
-            Runtime::OpenCode,
-        ] {
+        for runtime in [Runtime::Hermes, Runtime::OpenCode] {
             assert_eq!(
                 runtime_entry(runtime).status,
                 Ok(RuntimeHookStatus::NotConfigured),

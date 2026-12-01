@@ -1,3 +1,6 @@
+use effinterp_engine::program_roles::{
+    ProgramCapability, ProgramMode, interpreter_mode, shell_has_capability, wrapper_has_capability,
+};
 use std::path::Path;
 
 use effinterp_proto::{SourceDialect, Subject};
@@ -60,54 +63,42 @@ pub(super) fn shebang_file(
     let Some(rest) = first.strip_prefix("#!") else {
         return;
     };
-    let interp = interpreter(rest);
-    let subject = match interp.as_deref() {
-        Some("sh" | "bash" | "dash" | "zsh") => Subject::Shell {
+    let Some(program) = interpreter(rest) else {
+        return;
+    };
+    let subject = if shell_has_capability(&program, ProgramCapability::BourneSource) {
+        Subject::Shell {
             source: content.to_string(),
             cwd: None,
             context: Default::default(),
-        },
-        Some("python" | "python3" | "python2") => Subject::Source {
-            dialect: None,
-            language: "python".into(),
-            source: content.to_string(),
-            cwd: None,
-            context: Default::default(),
-        },
-        Some("node" | "nodejs") => Subject::Source {
-            language: "js".into(),
-            source: content.to_string(),
-            dialect: Some(
-                match Path::new(relpath).extension().and_then(|ext| ext.to_str()) {
-                    Some("ts" | "mts" | "cts" | "tsx") => SourceDialect::Ts,
-                    _ => SourceDialect::Js,
-                },
+        }
+    } else {
+        let (language, dialect) = match interpreter_mode(&program, ProgramCapability::ScriptShebang)
+        {
+            Some(ProgramMode::Python | ProgramMode::Python2) => ("python", None),
+            Some(ProgramMode::Node) => (
+                "js",
+                Some(
+                    match Path::new(relpath).extension().and_then(|ext| ext.to_str()) {
+                        Some("ts" | "mts" | "cts" | "tsx") => SourceDialect::Ts,
+                        _ => SourceDialect::Js,
+                    },
+                ),
             ),
-            cwd: None,
-            context: Default::default(),
-        },
-        Some("tsx" | "ts-node" | "bun" | "deno") => Subject::Source {
-            language: "js".into(),
+            Some(ProgramMode::Typescript | ProgramMode::Bun | ProgramMode::Deno) => {
+                ("js", Some(SourceDialect::Ts))
+            }
+            Some(ProgramMode::Php) => ("php", None),
+            Some(ProgramMode::Ruby) => ("ruby", None),
+            _ => return,
+        };
+        Subject::Source {
+            language: language.into(),
             source: content.to_string(),
-            dialect: Some(SourceDialect::Ts),
+            dialect,
             cwd: None,
             context: Default::default(),
-        },
-        Some("ruby") => Subject::Source {
-            dialect: None,
-            language: "ruby".to_string(),
-            source: content.to_string(),
-            cwd: None,
-            context: Default::default(),
-        },
-        Some("php") => Subject::Source {
-            dialect: None,
-            language: "php".to_string(),
-            source: content.to_string(),
-            cwd: None,
-            context: Default::default(),
-        },
-        _ => return,
+        }
     };
     ctx.entrypoints.push(Entrypoint {
         id: relpath.to_string(),
@@ -131,7 +122,7 @@ pub(super) fn interpreter(rest: &str) -> Option<String> {
     let mut parts = rest.split_whitespace();
     let first = parts.next()?;
     let base = first.rsplit('/').next().unwrap_or(first);
-    if base == "env" {
+    if wrapper_has_capability(base, ProgramCapability::Shebang) {
         parts
             .next()
             .map(|p| p.rsplit('/').next().unwrap_or(p).to_string())

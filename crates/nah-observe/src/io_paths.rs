@@ -4,6 +4,7 @@ use nah_proto::ctx::{AbsolutePath, Platform};
 use nah_proto::observation::{ObservationFailure, Observed};
 use std::fs;
 use std::io;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 pub(crate) fn observed_path(result: io::Result<PathBuf>) -> Observed<AbsolutePath> {
@@ -55,6 +56,85 @@ pub fn normalize_windows_observed_path(path: &str) -> String {
         return remainder.to_owned();
     }
     path.to_owned()
+}
+
+/// Whether `flags`, an item's file flags, mark it a dataless File Provider
+/// item: one whose contents its provider has not fetched yet. Opening,
+/// listing or reading it asks the provider for them and waits however long
+/// that takes, which is without end where the provider does not answer;
+/// examining its metadata does not.
+#[cfg(target_os = "macos")]
+pub(crate) fn dataless_flags(flags: u32) -> bool {
+    /// `sys/stat.h`.
+    const SF_DATALESS: u32 = 0x4000_0000;
+    flags & SF_DATALESS != 0
+}
+
+/// Whether the item at `path`, with `metadata`, is a dataless File Provider
+/// item, which nothing that observes may open, list or read. Only macOS has
+/// them.
+pub(crate) fn dataless(path: &Path, metadata: &fs::Metadata) -> bool {
+    #[cfg(test)]
+    if simulated::dataless(path) {
+        return true;
+    }
+    let _ = (path, metadata);
+    #[cfg(target_os = "macos")]
+    return dataless_flags(std::os::macos::fs::MetadataExt::st_flags(metadata));
+    #[cfg(not(target_os = "macos"))]
+    false
+}
+
+/// Reads a regular file whole within a byte limit, following links. Checks
+/// the opened handle as well as the path, and never returns truncated bytes.
+/// The caller must run filesystem I/O within its observation deadline.
+pub fn read_regular_file(path: &Path, max_bytes: u64) -> io::Result<Vec<u8>> {
+    let check = |metadata: &fs::Metadata| {
+        if !metadata.is_file() || metadata.len() > max_bytes || dataless(path, metadata) {
+            Err(io::Error::from(io::ErrorKind::InvalidData))
+        } else {
+            Ok(())
+        }
+    };
+    check(&fs::metadata(path)?)?;
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // A path can be replaced between the metadata check and the open.
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    let file = options.open(path)?;
+    check(&file.metadata()?)?;
+    let mut bytes = Vec::new();
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok(bytes)
+}
+
+/// Items tests have read as dataless, whatever their flags say.
+#[cfg(test)]
+pub(crate) mod simulated {
+    use std::path::{Path, PathBuf};
+    use std::sync::Mutex;
+
+    static DATALESS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+    pub(crate) fn make_dataless(path: &Path) {
+        DATALESS.lock().expect("dataless").push(path.to_path_buf());
+    }
+
+    pub(crate) fn dataless(path: &Path) -> bool {
+        DATALESS
+            .lock()
+            .expect("dataless")
+            .iter()
+            .any(|marked| marked == path)
+    }
 }
 
 #[cfg(windows)]

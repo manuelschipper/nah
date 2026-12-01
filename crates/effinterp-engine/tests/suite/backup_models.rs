@@ -36,7 +36,6 @@ fn backup_safe_invalid_and_unknown_controls_do_not_invent_destruction() {
         "borg delete --stats --quick-stats /backups",
         "borg delete --cache-only /backups",
         "borg -r /backups repo-delete --dry-run",
-        "borg -r /backups repo-delete --yes",
         "borg -r /backups repo-delete --stats",
         "borg -r /backups delete",
         "borg delete --first 0 /backups",
@@ -50,11 +49,9 @@ fn backup_safe_invalid_and_unknown_controls_do_not_invent_destruction() {
         "borg prune --keep-daily nope /backups",
         "borg compact /backups",
         "BORG_REPO=/backups borg delete",
-        "borg delete --unknown /backups",
         "borg -r /backups repo-delete $FLAGS",
         "restic -r /backups forget --help abc123",
         "restic -r /backups forget --dry-run abc123",
-        "restic -r /backups forget --no-lock abc123",
         "restic -r /backups forget --unsafe-allow-remove-all=false --tag old",
         "restic -r /backups forget --unsafe-allow-remove-all=true",
         "restic -r /backups forget --unsafe-allow-remove-all=bogus --tag old",
@@ -82,7 +79,7 @@ fn backup_safe_invalid_and_unknown_controls_do_not_invent_destruction() {
         "velero backup delete --all=$ALL",
         "velero backup delete --all=invalid --all=true",
         "velero backup delete --all --confirm=invalid",
-        "velero backup delete --all --dry-run",
+        "velero --sample-option backup delete --all --help",
         "velero backup delete --all --selector app=api",
         "velero backup delete --all backup-1",
         "velero backup delete --selector app=api backup-1",
@@ -91,6 +88,15 @@ fn backup_safe_invalid_and_unknown_controls_do_not_invent_destruction() {
         "velero backup delete --selector app=$APP",
         "velero backup delete",
         "velero backup get --all",
+        "kopia --sample-option snapshot delete sample --all-snapshots-for-source",
+        "kopia --sample-option snapshot delete sample --delete --no-delete",
+        "kopia --sample-option snapshot delete sample --delete --help",
+        "kopia --help-full snapshot delete sample --delete",
+        "kopia snapshot --help-full delete sample --delete",
+        "kopia snapshot delete sample --delete --no-help",
+        "kopia snapshot delete sample --delete --help-long",
+        "kopia snapshot delete sample --delete --help-man",
+        "kopia --version snapshot delete sample --delete",
     ] {
         let plan = shell(source);
         assert!(
@@ -113,6 +119,9 @@ fn borg_repository_destruction_does_not_conflate_archive_selection() {
         ("borg delete --list /backups", true, None),
         ("borg -r /backups repo-delete --force", true, None),
         ("BORG_REPO=/backups borg repo-delete --force", true, None),
+        ("borg --example-option delete /backups", true, None),
+        ("borg delete --example-option=value /backups", true, None),
+        ("borg delete /backups --example-option", true, None),
         ("borg delete /backups::daily", false, Some("daily")),
         ("borg delete /backups daily", false, Some("daily")),
         ("borg delete -a 'daily-*' /backups", false, None),
@@ -148,6 +157,21 @@ fn borg_repository_destruction_does_not_conflate_archive_selection() {
 fn restic_preserves_effective_allow_all_without_claiming_repository_or_count() {
     for (source, allow, all) in [
         ("restic -r /backups forget abc123", false, false),
+        (
+            "restic --example-option -r /backups forget abc123",
+            false,
+            false,
+        ),
+        (
+            "restic -r /backups forget --example-option=value abc123",
+            false,
+            false,
+        ),
+        (
+            "restic -r /backups forget abc123 --example-option",
+            false,
+            false,
+        ),
         (
             "RESTIC_REPOSITORY=/backups restic forget abc123",
             false,
@@ -321,6 +345,18 @@ fn velero_all_is_a_request_and_confirmation_is_not_proof_of_removal() {
             "all_backups",
         ),
         (
+            "velero --sample-option backup delete --all=true --confirm=true",
+            true,
+            true,
+            "all_backups",
+        ),
+        (
+            "velero backup delete --all --dry-run",
+            true,
+            false,
+            "all_backups",
+        ),
+        (
             "velero backup delete --all=false --all=true --confirm=false",
             true,
             false,
@@ -375,10 +411,106 @@ fn velero_all_is_a_request_and_confirmation_is_not_proof_of_removal() {
 }
 
 #[test]
+fn kopia_unknown_option_keeps_source_selection_and_unresolved_backend() {
+    let plan = shell(
+        "kopia --sample-option snapshot delete ./sample --all-snapshots-for-source=true --delete",
+    );
+    let effects = backup_effects(&plan);
+    let [effect] = effects.as_slice() else {
+        panic!("{effects:?}")
+    };
+    assert_eq!(effect.operation.as_str(), "filesystem.delete");
+    assert!(matches!(effect.resource, ResourceExpr::Unresolved { .. }));
+    attr(effect, "snapshot", AttrValue::String("./sample".into()));
+    attr(effect, "all_requested", AttrValue::Bool(true));
+    assert!(
+        plan.boundaries
+            .iter()
+            .any(|boundary| boundary.reason.as_str() == "unrecognized_arguments")
+    );
+}
+
+#[test]
+fn backup_option_values_do_not_name_deletion_targets() {
+    for (source, attribute, selected, ambiguous) in [
+        (
+            "velero backup delete weekly-fixture --confirm --colorized false",
+            "backup",
+            "weekly-fixture",
+            false,
+        ),
+        (
+            "velero backup delete weekly-fixture --confirm --colorized=false",
+            "backup",
+            "weekly-fixture",
+            false,
+        ),
+        (
+            "kopia snapshot delete ./fixture --delete --metrics-push-job sample-job",
+            "snapshot",
+            "./fixture",
+            false,
+        ),
+        (
+            "kopia snapshot delete ./fixture --delete --metrics-push-job=sample-job",
+            "snapshot",
+            "./fixture",
+            false,
+        ),
+        (
+            "velero backup delete --sample-option value weekly-fixture --confirm",
+            "backup",
+            "weekly-fixture",
+            true,
+        ),
+        (
+            "kopia snapshot delete ./fixture --delete --sample-option value",
+            "snapshot",
+            "./fixture",
+            true,
+        ),
+        (
+            "kopia snapshot delete --sample-option=value ./fixture --delete",
+            "snapshot",
+            "./fixture",
+            false,
+        ),
+        (
+            "kopia snapshot delete ./fixture --delete --help-full",
+            "snapshot",
+            "./fixture",
+            false,
+        ),
+    ] {
+        let plan = shell(source);
+        let effects = backup_effects(&plan);
+        let [effect] = effects.as_slice() else {
+            panic!("{source}: {effects:?}")
+        };
+        attr(effect, attribute, AttrValue::String(selected.into()));
+        assert_eq!(
+            plan.boundaries
+                .iter()
+                .any(|boundary| boundary.reason.as_str() == "partial_analysis"),
+            ambiguous,
+            "{source}"
+        );
+    }
+
+    let plan = shell("velero backup delete --sample-option candidate --confirm");
+    assert!(backup_effects(&plan).is_empty());
+    assert!(
+        plan.boundaries
+            .iter()
+            .any(|boundary| boundary.reason.as_str() == "partial_analysis")
+    );
+}
+
+#[test]
 fn duplicity_removes_backup_sets_only_once_forced() {
     for (source, bucket, key) in [
         (
-            "duplicity remove-older-than 30D s3://bucket --force",
+            "duplicity --unknown remove-older-than 30D --timeout 20 --log-file ./backup.log s3://bucket --force",
             "bucket",
             None,
         ),
@@ -428,7 +560,7 @@ fn duplicity_removes_backup_sets_only_once_forced() {
         // Other backends and other commands are not typed here.
         "duplicity remove-older-than 30D scp://host/backups --force",
         "duplicity cleanup s3://bucket --force",
-        "duplicity --unknown remove-older-than 30D s3://bucket --force",
+        "duplicity --unknown remove-older-than 30D --log-file=./backup.log s3://bucket --force --dry-run",
     ] {
         let plan = shell(source);
         assert!(
@@ -437,6 +569,21 @@ fn duplicity_removes_backup_sets_only_once_forced() {
             plan.effects
         );
         assert!(!plan.boundaries.is_empty(), "{source}: unexplained plan");
+    }
+}
+
+#[test]
+fn pgbackrest_indexed_values_keep_expiration_and_preview() {
+    for option in ["--repo1-s3-service s3", "--repo1-s3-service=s3"] {
+        let source = format!("pgbackrest expire --stanza fixture --repo 1 {option}");
+        let plan = shell(&source);
+        let effects = backup_effects(&plan);
+        let [deletion] = effects.as_slice() else {
+            panic!("{source}: {effects:?}");
+        };
+        assert_eq!(deletion.operation.0, "filesystem.delete");
+        attr(deletion, "repository_index", AttrValue::String("1".into()));
+        assert!(backup_effects(&shell(&format!("{source} --dry-run"))).is_empty());
     }
 }
 

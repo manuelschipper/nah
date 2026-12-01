@@ -2,6 +2,7 @@
 //! scoped effects.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use effinterp_proto::{
     Bindings, Condition, ConditionKind, EffectId, EffectQuery, ExecutionAssurance,
@@ -102,7 +103,7 @@ fn same_resource_relates_equal_concrete_identities_in_one_realm() {
         closure: Some(Closure::DomainFullOrBoundaryFree {
             domain: "filesystem".into(),
         }),
-        assertion: Box::new(Assertion::RelatedEffect {
+        assertion: Arc::new(Assertion::RelatedEffect {
             binding: "read".into(),
             relationship,
             selector: selector("filesystem.move", ResourcePredicate::Any),
@@ -220,7 +221,7 @@ fn plan_order_relates_a_bound_move_to_the_reads_that_follow_it() {
         related: None,
         selector: selector("filesystem.read", ResourcePredicate::Any),
         closure: closure(),
-        assertion: Box::new(Assertion::BindEffect {
+        assertion: Arc::new(Assertion::BindEffect {
             name: "move".into(),
             related: Some(EffectRelation {
                 binding: "read".into(),
@@ -233,7 +234,7 @@ fn plan_order_relates_a_bound_move_to_the_reads_that_follow_it() {
             }),
             selector: selector("filesystem.move", ResourcePredicate::Any),
             closure: closure(),
-            assertion: Box::new(Assertion::RelatedEffect {
+            assertion: Arc::new(Assertion::RelatedEffect {
                 binding: "move".into(),
                 relationship: later,
                 selector: selector("filesystem.read", ResourcePredicate::Any),
@@ -310,7 +311,7 @@ fn plan_order_relates_a_bound_move_to_the_reads_that_follow_it() {
                 related: None,
                 selector: selector("filesystem.read", ResourcePredicate::Any),
                 closure: closure(),
-                assertion: Box::new(same_path_move(closure())),
+                assertion: Arc::new(same_path_move(closure())),
             },
         };
         let bindings = Bindings::from_subject(&plan.subject);
@@ -349,7 +350,7 @@ fn plan_order_relates_a_bound_move_to_the_reads_that_follow_it() {
     let Assertion::BindEffect { assertion, .. } = query(later) else {
         unreachable!()
     };
-    let Assertion::BindEffect { related, .. } = *assertion.clone() else {
+    let Assertion::BindEffect { related, .. } = assertion.as_ref() else {
         unreachable!()
     };
     let schema_four = Query {
@@ -359,12 +360,12 @@ fn plan_order_relates_a_bound_move_to_the_reads_that_follow_it() {
             related: None,
             selector: selector("filesystem.read", ResourcePredicate::Any),
             closure: closure(),
-            assertion: Box::new(Assertion::BindEffect {
+            assertion: Arc::new(Assertion::BindEffect {
                 name: "move".into(),
                 related: related.clone(),
                 selector: selector("filesystem.move", ResourcePredicate::Any),
                 closure: closure(),
-                assertion: Box::new(Assertion::Effect {
+                assertion: Arc::new(Assertion::Effect {
                     selector: selector("filesystem.read", ResourcePredicate::Any),
                     closure: closure(),
                 }),
@@ -376,8 +377,13 @@ fn plan_order_relates_a_bound_move_to_the_reads_that_follow_it() {
         Err(Refusal::InvalidInput(_))
     ));
     // A related binding must name an enclosing binding.
-    let unbound = Query::new(*assertion);
+    let unbound = Query::new(Arc::unwrap_or_clone(assertion));
     assert!(matches!(unbound.validate(), Err(Refusal::InvalidInput(_))));
+    // The first assertion binds "read" only for its own children.
+    let sibling = Query::new(Assertion::All {
+        assertions: vec![query(later), same_path_move(closure())],
+    });
+    assert!(matches!(sibling.validate(), Err(Refusal::InvalidInput(_))));
 }
 
 fn same_path_move(closure: Option<Closure>) -> Assertion {
@@ -424,7 +430,7 @@ fn scoped_effects_can_be_related_but_never_selected_or_bound() {
         related: None,
         selector: selector("filesystem.move", ResourcePredicate::Any),
         closure: None,
-        assertion: Box::new(Assertion::RelatedEffect {
+        assertion: Arc::new(Assertion::RelatedEffect {
             binding: "moved".into(),
             relationship: EffectRelationship {
                 same_execution: false,

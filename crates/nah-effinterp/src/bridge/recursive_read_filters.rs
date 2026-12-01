@@ -3,6 +3,23 @@
 //! az `--pattern`, and the hidden-entry, `--glob`, `--type` and ignore-file
 //! rules of a ripgrep-style search).
 
+/// A tar or zip model supplies the member name at the read's root. Match
+/// observed descendants in the archive's namespace, before labeling bytes.
+pub(super) fn skipped_by_archive_filters<'a>(
+    effect: &effinterp_proto::Effect,
+    root: &nah_proto::observation::PathObservation,
+    paths: &'a [nah_proto::ctx::AbsolutePath],
+) -> impl Iterator<Item = &'a nah_proto::ctx::AbsolutePath> {
+    let selection = effinterp_engine::ArchiveReadSelection::from_effect(effect);
+    paths.iter().filter(move |path| {
+        path_below_observed_root(root, path).is_some_and(|relative| {
+            selection
+                .as_ref()
+                .is_some_and(|selection| selection.skips(relative))
+        })
+    })
+}
+
 /// Whether a recursive read whose model states `excluded_names`, a list of
 /// whole names and `name*` prefixes (tar and rsync `--exclude`), skips
 /// `path`: a component of it below the observed `root` is one of those names
@@ -406,6 +423,7 @@ pub(super) fn ignore_rules_stand(
 /// Whether `plan` leaves the ignore files as `ignore_rules_stand` requires,
 /// where `kept` says whether a write to a path leaves the rule files the
 /// answer rests on.
+/// Excuse check: any filesystem, Git or process gap defeats it.
 fn ignore_rules_stand_beside(
     plan: &effinterp_proto::Plan,
     follows_links: bool,

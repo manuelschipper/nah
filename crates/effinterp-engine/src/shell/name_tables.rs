@@ -8,6 +8,13 @@ use std::rc::Rc;
 use super::function_definition::FnEntry;
 use super::shell_env::ShellEnv;
 
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct AliasDefinition {
+    pub(super) text: String,
+    pub(super) end: u32,
+    pub(super) from_subject: bool,
+}
+
 /// Paths kept for one command name that branches bind differently; past this
 /// the name keeps the last path's binding.
 const MAX_PATH_BINDINGS: usize = 16;
@@ -23,11 +30,14 @@ pub(super) type FunctionBinding = (Option<Rc<FnEntry>>, bool);
 /// The tables that decide what a command name runs, saved before a branch.
 #[derive(Clone)]
 pub(super) struct NameTables {
-    aliases: HashMap<String, (String, u32)>,
+    jobs: super::job_values::JobValues,
+    noclobber: bool,
+    glob_ascii_ranges: bool,
+    aliases: HashMap<String, AliasDefinition>,
     hashed: HashMap<String, String>,
     functions: HashMap<String, Rc<FnEntry>>,
     readonly_functions: BTreeSet<String>,
-    alias_alternatives: HashMap<String, PathBindings<Option<(String, u32)>>>,
+    alias_alternatives: HashMap<String, PathBindings<Option<AliasDefinition>>>,
     hash_alternatives: HashMap<String, PathBindings<Option<String>>>,
     function_alternatives: HashMap<String, PathBindings<FunctionBinding>>,
 }
@@ -35,6 +45,9 @@ pub(super) struct NameTables {
 impl ShellEnv {
     pub(super) fn name_tables(&self) -> NameTables {
         NameTables {
+            jobs: self.jobs.clone(),
+            noclobber: self.noclobber,
+            glob_ascii_ranges: self.glob_ascii_ranges,
             aliases: self.aliases.clone(),
             hashed: self.hashed.clone(),
             functions: self.functions.clone(),
@@ -46,6 +59,9 @@ impl ShellEnv {
     }
 
     pub(super) fn restore_name_tables(&mut self, tables: NameTables) {
+        self.jobs = tables.jobs;
+        self.noclobber = tables.noclobber;
+        self.glob_ascii_ranges = tables.glob_ascii_ranges;
         self.aliases = tables.aliases;
         self.hashed = tables.hashed;
         self.functions = tables.functions;
@@ -67,6 +83,11 @@ pub(super) fn merge_name_tables(
         return;
     };
     env.restore_name_tables(last.clone());
+    for (tables, _) in &paths {
+        env.jobs.join(&tables.jobs);
+        env.noclobber |= tables.noclobber;
+    }
+    env.glob_ascii_ranges = paths.iter().all(|(tables, _)| tables.glob_ascii_ranges);
     merge_name_table(
         &paths,
         |tables| {

@@ -10,6 +10,7 @@ use nah_proto::observation::{
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::fact_projection::EffectProjection;
+use super::gap_classes::GapCheck;
 use super::guard_host_facts::ReachedResource;
 use super::invocation_calls::add_gap;
 use super::resource_projection::{add_resource, convert_condition, convert_port, convert_realm};
@@ -39,7 +40,13 @@ pub(super) fn project_content_flow(
         ..
     } = effects;
     if let Some(causality) = &plan.causality.graph {
+        // Each occurrence binds the first effect of its operation, in plan
+        // order, that it describes and no earlier occurrence bound. Where
+        // each operation's effects start to hold an unbound one is kept, so
+        // occurrences that come in their effects' order, as the thousands of
+        // deletes of a listed cleanup do, search past no bound effect.
         let mut bound_effects = BTreeSet::new();
+        let mut first_unbound = BTreeMap::<&str, usize>::new();
         let ids = causality
             .nodes
             .iter()
@@ -55,11 +62,15 @@ pub(super) fn project_content_flow(
                     resource,
                     attributes,
                 } => {
-                    let matches = view
+                    let first = first_unbound.entry(operation.as_str()).or_default();
+                    let found = view
                         .effect_indices_exact(operation.as_str())
-                        .filter(|index| {
+                        .enumerate()
+                        .skip(*first)
+                        .find(|(_, index)| {
                             let effect = &plan.effects[*index];
-                            effect.operation == *operation
+                            !bound_effects.contains(index)
+                                && effect.operation == *operation
                                 && effect.resource == *resource
                                 && effect.attributes == *attributes
                                 && effect.realm == node.realm
@@ -67,13 +78,18 @@ pub(super) fn project_content_flow(
                                 && effect.condition == node.condition
                                 && effect.modality == node.modality
                                 && effect.provenance == node.provenance
-                        })
-                        .filter(|index| !bound_effects.contains(index))
-                        .collect::<Vec<_>>();
-                    let target = if let Some(index) = matches.first() {
-                        bound_effects.insert(*index);
-                        owning_fact = Some(effect_facts[*index]);
-                        effect_resources[*index]
+                        });
+                    let target = if let Some((position, index)) = found {
+                        bound_effects.insert(index);
+                        if position == *first {
+                            *first += 1 + view
+                                .effect_indices_exact(operation.as_str())
+                                .skip(position + 1)
+                                .take_while(|index| bound_effects.contains(index))
+                                .count();
+                        }
+                        owning_fact = Some(effect_facts[index]);
+                        effect_resources[index]
                     } else {
                         add_gap(
                             graph,
@@ -257,7 +273,7 @@ pub(super) fn project_content_flow(
                             || labels.selects_home == Reach::Yes
                             || labels.selects_home_folder == Reach::Yes
                             || nah_proto::labels::system_tree::selects_root_or_system_tree(
-                                path.as_str(),
+                                path.as_str(), view.path_identity(path.as_str()),
                             ))
                             && view
                                 .observed_path(path.as_str())
@@ -294,7 +310,27 @@ pub(super) fn project_content_flow(
                     .0
                     .get(&effinterp_proto::Domain::new("filesystem"))
                     .is_some_and(|claim| {
-                        claim.level == effinterp_proto::CoverageLevel::Full && claim.gaps.is_empty()
+                        // Danger check: only doubt about the move's own
+                        // reading withholds its paired deletion, and an
+                        // argument boundary from this model leaves other argv
+                        // readings open without retracting the transfer and
+                        // deletion this reading already established.
+                        if claim.gaps.is_empty() {
+                            return claim.level == effinterp_proto::CoverageLevel::Full;
+                        }
+                        claim.gaps.iter().all(|gap| {
+                            let boundary = &plan.boundaries[gap.0 as usize];
+                            !GapCheck::Danger.weighs(plan, effect, gap.0 as usize)
+                                || boundary.reason
+                                    == effinterp_proto::BoundaryReason::UNRECOGNIZED_ARGUMENTS
+                                    && boundary.class == effinterp_proto::BoundaryClass::Unmodeled
+                                    && boundary.scope == effinterp_proto::BoundaryScope::Invocation
+                                    && !boundary.provenance.is_empty()
+                                    && boundary
+                                        .provenance
+                                        .iter()
+                                        .all(|reference| effect.provenance.contains(reference))
+                        })
                     })
                 && graph.facts[fact_id].certainty == Certainty::Exact
                 && effect.attributes.get("recursive")
@@ -355,6 +391,11 @@ pub(super) fn project_content_flow(
                 }
             }
             if let [(resource, assurance, established, _)] = destinations.as_slice() {
+                if *established
+                    && graph.resources[resource.0 as usize].realm == graph.facts[fact_id].realm
+                {
+                    reach[index].move_landing = Some(*resource);
+                }
                 let own = &mut reach[index].own;
                 if !established {
                     *own = None;
@@ -494,29 +535,33 @@ pub(super) fn project_content_flow(
                     return None;
                 }
                 let authority = view.authority();
-                nah_proto::labels::tier::nah_protection_tier(
-                    nah_proto::action::FilesystemOperation::Write,
-                    path,
-                    match canonical {
-                        Known(canonical) => canonical,
-                        Unknown => path,
-                    },
-                    authority.observed_roots(),
-                    authority.trusted_roots(),
-                    authority.home(),
-                    authority.critical_paths(),
-                    authority.platform(),
-                    false,
-                    false,
-                )
-                .map(|tier| (*created_target, tier))
+                let tier_with = |critical_paths| {
+                    nah_proto::labels::nah_protection_tier::nah_protection_tier(
+                        nah_proto::action::FilesystemOperation::Write,
+                        path,
+                        match canonical {
+                            Known(canonical) => canonical,
+                            Unknown => path,
+                        },
+                        authority.observed_roots(),
+                        authority.home(),
+                        critical_paths,
+                        authority.platform(),
+                        false,
+                        false,
+                    )
+                };
+                let tier = tier_with(authority.critical_paths())?;
+                let self_rule = crate::annotate::self_rule(Some(tier), tier_with(&[]));
+                Some((*created_target, tier, self_rule))
             })
             .collect::<Vec<_>>();
-        for (created, tier) in hard_link_tiers {
+        for (created, tier, self_rule) in hard_link_tiers {
             if let Some(labels) = &mut graph.resources[created.0 as usize].labels
                 && !matches!(labels.protection, Known(Some(_)))
             {
                 labels.protection = Known(Some(tier));
+                labels.self_rule = self_rule;
             }
         }
         // An audited response-body binding establishes the direction of a
@@ -723,7 +768,9 @@ pub(super) fn name_disclosed_credentials(
                             value: EnvObservation::Value { text },
                         },
                 },
-            ) if !text.is_empty() && nah_proto::labels::is_credential_name(name) => {
+            ) if !text.is_empty()
+                && nah_proto::labels::credential_name::is_credential_name(name) =>
+            {
                 Some(name.clone())
             }
             _ => None,

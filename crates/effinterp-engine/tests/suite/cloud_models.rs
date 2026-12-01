@@ -316,8 +316,8 @@ fn managed_database_deletes_name_each_resource_in_its_containers() {
             "gcloud sql --no-log-http instances delete x",
             &["instance/x"],
         ),
-        // An option the model does not document keeps the named target, but
-        // the word after it may be its value and is never one.
+        // A word after an undocumented option can be its value. Use an
+        // unambiguous operand when present; a lone candidate is conservative.
         ("gcloud sql instances delete x --bogus", &["instance/x"]),
         (
             "gcloud bigtable instances delete --http-timeout 30 prod",
@@ -327,7 +327,7 @@ fn managed_database_deletes_name_each_resource_in_its_containers() {
             "gcloud bigtable instances delete --weird 30 prod staging",
             &["instance/prod", "instance/staging"],
         ),
-        ("gcloud sql instances delete --weird 30", &["unresolved"]),
+        ("gcloud sql instances delete --weird 30", &["instance/30"]),
         (
             "gcloud sql --universe-domain googleapis.com instances delete x",
             &["instance/x"],
@@ -1511,6 +1511,18 @@ fn ec2_lifecycle_verbs_preserve_ids_and_permission_check_modes() {
             effinterp_proto::RequestAssurance::Exact
         )]
     );
+    for command in [
+        "aws --example-option ec2 terminate-instances --instance-ids i-new",
+        "aws ec2 terminate-instances --example-option=value --instance-ids i-new",
+        "aws ec2 terminate-instances --instance-ids i-new --generate-cli-skeleton=bad",
+        "aws ec2 terminate-instances --instance-ids i-new --dry-run=true",
+    ] {
+        let plan = exec(&command.split_whitespace().collect::<Vec<_>>());
+        assert_eq!(deletes(&plan), deletes(&repeated), "{command}");
+        assert!(plan.boundaries.iter().any(|boundary| {
+            boundary.reason == effinterp_proto::BoundaryReason::UNRECOGNIZED_ARGUMENTS
+        }));
+    }
     for indirect in ["file://instances.json", r#"["i-one"]"#] {
         let plan = exec(&[
             "aws",
@@ -1746,6 +1758,48 @@ fn synchronizing_and_recursive_removals_delete_the_destination() {
     assert!(has_operation(&plan, "filesystem.delete"));
 }
 
+#[test]
+fn azcopy_uses_established_help_and_preview_values() {
+    let base = "azcopy sync ./stand-in https://fixture-848.blob.core.windows.net/site --delete-destination=true";
+    for (options, deletes) in [
+        ("--dry-run", false),
+        ("--dry-run \"$(fixture-option)\"", true),
+        ("--dry-run \"$(fixture-option)\" --dry-run=true", false),
+        ("--dry-run -- \"$(fixture-option)\"", false),
+        ("--dry-run --exclude-pattern \"$(fixture-option)\"", false),
+        ("-h=true", false),
+        ("-h=true --help=false", true),
+    ] {
+        let plan = shell(&format!("{base} {options}"));
+        assert_eq!(
+            has_operation(&plan, "cloud.object.write"),
+            deletes,
+            "{options}"
+        );
+        assert_eq!(
+            has_operation(&plan, "cloud.object.delete"),
+            deletes,
+            "{options}"
+        );
+        assert_eq!(
+            matches!(object(&plan, "cloud.object.delete"), Some(ResourceIdentity::ObjectStore { bucket, .. }) if bucket == "site"),
+            deletes,
+            "{options}: {:?}",
+            plan.effects,
+        );
+    }
+
+    let remove = shell(
+        "azcopy rm https://fixture-848.blob.core.windows.net/site --recursive \"$(fixture-option)\"",
+    );
+    assert_eq!(
+        effect(&remove, "cloud.object.delete")
+            .attributes
+            .get("recursive"),
+        Some(&AttrValue::Bool(true))
+    );
+}
+
 /// Snapshots, disks and storage accounts are deleted by their own identifier
 /// option rather than the instance-id list the lifecycle verbs share.
 #[test]
@@ -1931,5 +1985,46 @@ fn coverage_closes_only_for_a_request_read_whole() {
         for source in unread {
             assert!(bounded(source), "{source}");
         }
+    }
+}
+
+#[test]
+fn object_store_uploads_state_whether_a_local_source_follows_links() {
+    for (source, follows) in [
+        ("aws s3 cp --recursive data s3://b/p/", true),
+        ("aws s3 sync data s3://b/p/", true),
+        ("aws s3 sync --no-follow-symlinks data s3://b/p/", false),
+        (
+            "aws s3 cp --recursive --no-follow-symlinks --follow-symlinks data s3://b/p/",
+            true,
+        ),
+        ("gsutil cp -r data gs://b/p/", true),
+        ("gsutil -m rsync -r data gs://b/p/", true),
+        ("gsutil cp -r -e data gs://b/p/", false),
+        (
+            "azcopy copy --recursive data https://a.blob.core.windows.net/c",
+            false,
+        ),
+        (
+            "azcopy copy --recursive --follow-symlinks data https://a.blob.core.windows.net/c",
+            true,
+        ),
+    ] {
+        let plan = shell(source);
+        let read = plan
+            .effects
+            .iter()
+            .find(|effect| {
+                effect.operation.0 == "filesystem.read"
+                    && matches!(&effect.resource, ResourceExpr::Concrete {
+                        identity: ResourceIdentity::FsPath { path },
+                    } if path == "/w/data")
+            })
+            .unwrap_or_else(|| panic!("{source}: no read of the local source"));
+        assert_eq!(
+            read.attributes.get("follow_links"),
+            Some(&AttrValue::Bool(follows)),
+            "{source}"
+        );
     }
 }

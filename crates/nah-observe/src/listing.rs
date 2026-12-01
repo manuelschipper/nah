@@ -1,8 +1,11 @@
 //! Complete, bounded listings of a directory's entries for the engine's
 //! selection expansion.
 
+use std::collections::HashMap;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicUsize;
+use std::sync::{Arc, Mutex};
 
 use nah_proto::ctx::AbsolutePath;
 use nah_proto::effinterp_proto::{
@@ -11,18 +14,51 @@ use nah_proto::effinterp_proto::{
 };
 use nah_proto::observation::{self, Observed};
 
+use crate::directory_entries::{DirectoryEntry, entry_vanished, read_directory};
 use crate::io_paths::is_reparse_point;
 use crate::path_facts::observe_path;
+
+/// The directories one decision's listings read whole, by real path, with
+/// each entry's type. A `find` has the engine list the tree it searches and
+/// then a walk observe the descendants it deletes: the walk takes each
+/// directory the listing read from here rather than read it again.
+/// Clones share one store.
+#[derive(Clone, Default)]
+pub struct DecisionListings(Arc<Mutex<HashMap<PathBuf, Arc<[DirectoryEntry]>>>>);
+
+impl DecisionListings {
+    pub(crate) fn get(&self, directory: &Path) -> Option<Arc<[DirectoryEntry]>> {
+        self.lock().get(directory).cloned()
+    }
+
+    fn insert(&self, directory: PathBuf, entries: Arc<[DirectoryEntry]>) {
+        self.lock().insert(directory, entries);
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<PathBuf, Arc<[DirectoryEntry]>>> {
+        self.0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
 
 /// Every entry beneath the directory `requested` names, down to `depth`
 /// components below it, following its final component and nothing beneath
 /// it. The answer is complete or refused: an
 /// entry the walk cannot read or name, or a tree past the listing bounds,
 /// refuses the whole listing rather than omitting what it could not see.
+///
+/// An entry another process removes while the walk runs, named by a read of
+/// its directory and gone when the walk looks at it or reads it in turn, is
+/// absent rather than a refusal (`entry_vanished`).
+///
+/// Each directory read whole, every entry of it read, is left in
+/// `listings`, whether or not the listing is then refused.
 pub fn observe_listing(
     cwd: &AbsolutePath,
     requested: &str,
     depth: Option<u32>,
+    listings: &DecisionListings,
 ) -> Result<ListingFact, ObservationRefusal> {
     let root = match observe_path(cwd, requested) {
         Observed::Ok { value } => value,
@@ -42,11 +78,34 @@ pub fn observe_listing(
     let mut pending = vec![(PathBuf::from(directory.as_str()), String::new(), 0)];
     let asked = depth;
     while let Some((physical, relative, depth)) = pending.pop() {
-        let listed = fs::read_dir(&physical).map_err(|_| ObservationRefusal::Unobserved)?;
-        for entry in listed {
-            let entry = entry.map_err(|_| ObservationRefusal::Unobserved)?;
+        // The directory is read no further than one entry past the listing
+        // limit, which that entry then exceeds below.
+        let remaining = AtomicUsize::new(MAX_LISTING_ENTRIES - entries.len() + 1);
+        let listed = match read_directory(&physical, &remaining, &|| false, None) {
+            Ok(listed) => listed,
+            // A directory below the root that was removed after its parent
+            // was read holds nothing, and is no entry either.
+            Err(error) if entry_vanished(&error) && !relative.is_empty() => {
+                entries.retain(|entry: &ListedEntry| entry.path != relative);
+                continue;
+            }
+            Err(_) => return Err(ObservationRefusal::Unobserved),
+        };
+        if listed.whole && listed.entries.iter().all(Result::is_ok) {
+            listings.insert(
+                physical.clone(),
+                listed.entries.iter().flatten().cloned().collect(),
+            );
+        }
+        for entry in listed.entries {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(error) if entry_vanished(&error) => continue,
+                Err(_) => return Err(ObservationRefusal::Unobserved),
+            };
+            let entry_path = physical.join(&entry.name);
             let name = entry
-                .file_name()
+                .name
                 .into_string()
                 .map_err(|_| ObservationRefusal::Unobserved)?;
             let path = if relative.is_empty() {
@@ -63,8 +122,11 @@ pub fn observe_listing(
             if directory.as_str().len() + 1 + path.len() > MAX_OBSERVATION_PATH_BYTES {
                 return Err(limit("max_observation_path_bytes"));
             }
-            let metadata =
-                fs::symlink_metadata(entry.path()).map_err(|_| ObservationRefusal::Unobserved)?;
+            let metadata = match fs::symlink_metadata(&entry_path) {
+                Ok(metadata) => metadata,
+                Err(error) if entry_vanished(&error) => continue,
+                Err(_) => return Err(ObservationRefusal::Unobserved),
+            };
             // A reparse point can redirect beneath the directory to anywhere.
             if is_reparse_point(&metadata) {
                 return Err(ObservationRefusal::Ambiguous);
@@ -73,7 +135,7 @@ pub fn observe_listing(
             // An unbounded walk descends everywhere, so a tree past the
             // depth limit is refused above rather than cut short.
             if kind == PathKind::Directory && asked.is_none_or(|asked| depth + 1 < asked as usize) {
-                pending.push((entry.path(), path.clone(), depth + 1));
+                pending.push((entry_path, path.clone(), depth + 1));
             }
             entries.push(ListedEntry { path, kind });
         }

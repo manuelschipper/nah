@@ -5,8 +5,10 @@
 use effinterp_proto::{AttrValue, Boundary, BoundaryClass, BoundaryReason, BoundaryScope, Domain};
 
 use crate::builder::PlanBuilder;
+use crate::models::args::FlagSpec;
 use crate::models::common::{Attrs, arg_node};
 
+use super::git_options::{git_effect_options, git_options_known};
 use super::{ALL_DOMAINS, SubCtx, git_argument_boundary};
 
 /// `git merge-base`, `ls-tree`, `diff-tree` and `show-ref` read the
@@ -193,12 +195,39 @@ pub(super) fn archive(builder: &mut PlanBuilder, s: &SubCtx) {
 /// contents unless the mode asks only for its type, size or existence.
 /// The batch modes take their object selectors from stdin.
 pub(super) fn cat_file(builder: &mut PlanBuilder, s: &SubCtx) {
-    if matches!(s.rest, [mode] if mode.as_literal().is_some_and(|arg| {
-        matches!(
-            arg.split('=').next(),
-            Some("--batch" | "--batch-check" | "--batch-command")
-        )
-    })) {
+    let parsed = git_effect_options(
+        s,
+        &FlagSpec {
+            value_flags: &["--path"],
+            known_flags: &[
+                "-p",
+                "-t",
+                "-s",
+                "-e",
+                "--batch",
+                "--batch-check",
+                "--batch-command",
+                "--batch-all-objects",
+                "--allow-unknown-type",
+                "--filters",
+                "--textconv",
+                "--follow-symlinks",
+                "--buffer",
+                "--unordered",
+                "--use-mailmap",
+                "--mailmap",
+                "--no-use-mailmap",
+                "--no-mailmap",
+                "-z",
+                "-Z",
+            ],
+            allow_abbreviation: false,
+        },
+    );
+    let flags = &parsed.flags;
+    if matches!(flags.as_slice(), [flag] if matches!(flag.name, "--batch" | "--batch-check" | "--batch-command"))
+        && parsed.operands.is_empty()
+    {
         builder.boundary(Boundary {
             reason: BoundaryReason::INPUT_DETERMINED_ARGUMENTS,
             class: BoundaryClass::Unresolved,
@@ -212,7 +241,13 @@ pub(super) fn cat_file(builder: &mut PlanBuilder, s: &SubCtx) {
         });
         return;
     }
-    let [mode, object] = s.rest else {
+    let selection = match (flags.as_slice(), parsed.operands.as_slice()) {
+        ([], [(_, mode), (index, object)]) => mode.as_literal().map(|mode| (mode, *index, *object)),
+        ([flag], [(index, object)]) if flag.index < *index => Some((flag.name, *index, *object)),
+        _ => None,
+    };
+    let Some((mode, object_index, object)) = selection.filter(|_| git_options_known(&parsed))
+    else {
         crate::models::common::unrecognized_arguments_boundary(
             builder,
             s.model_node,
@@ -224,9 +259,10 @@ pub(super) fn cat_file(builder: &mut PlanBuilder, s: &SubCtx) {
         );
         return;
     };
-    let Some(mode @ ("blob" | "tree" | "commit" | "tag" | "-p" | "-t" | "-s" | "-e")) =
-        mode.as_literal()
-    else {
+    if !matches!(
+        mode,
+        "blob" | "tree" | "commit" | "tag" | "-p" | "-t" | "-s" | "-e"
+    ) {
         crate::models::common::unrecognized_arguments_boundary(
             builder,
             s.model_node,
@@ -237,11 +273,14 @@ pub(super) fn cat_file(builder: &mut PlanBuilder, s: &SubCtx) {
             )],
         );
         return;
-    };
+    }
+    let object_index = s.sub_index + object_index;
     let Some(object) = object.as_literal() else {
-        let node = arg_node(builder, s.ctx, s.rest_offset + 1);
+        // The object is data the read selects, as `--batch` selectors on
+        // stdin are, not code: a loop over object ids reads no hidden program.
+        let node = arg_node(builder, s.ctx, object_index);
         builder.boundary(Boundary {
-            reason: BoundaryReason::DYNAMIC_SOURCE,
+            reason: BoundaryReason::INPUT_DETERMINED_ARGUMENTS,
             class: BoundaryClass::Unresolved,
             scope: BoundaryScope::Invocation,
             affected_resource: Some(s.repo.clone()),
@@ -266,7 +305,7 @@ pub(super) fn cat_file(builder: &mut PlanBuilder, s: &SubCtx) {
     }
     s.object_read(
         builder,
-        s.rest_offset + 1,
+        object_index,
         object,
         attributes,
         if matches!(mode, "-t" | "-s" | "-e" | "tree") {

@@ -1,11 +1,15 @@
-#![allow(clippy::disallowed_methods, clippy::disallowed_types)]
+#![allow(
+    clippy::disallowed_macros,
+    clippy::disallowed_methods,
+    clippy::disallowed_types
+)]
 
 use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
 use nah_cli::DecisionResult;
-use nah_proto::ctx::{AbsolutePath, Ctx, Platform, SchemaVersion, TrustProjection};
+use nah_proto::ctx::{AbsolutePath, Ctx, GuardSettings, Platform, RuleSwitch, SchemaVersion};
 use nah_proto::effects::{
     EffectCall, EffectFact, EffectResource, FactPayload, FilesystemOperation, Knowledge,
 };
@@ -14,6 +18,12 @@ use nah_proto::observation::{
     ObservationValue, Observed,
 };
 use nah_proto::tool::ToolCallInput;
+
+#[cfg(unix)]
+#[path = "../../../../test-support/executable.rs"]
+mod executable;
+#[cfg(unix)]
+pub(crate) use executable::write_test_executable;
 
 /// Gives an operator command terminal stdin and stdout while preserving its
 /// output for assertions. Machine-facing calls keep using pipes.
@@ -138,33 +148,75 @@ pub(crate) fn bash_path(path: &Path) -> String {
 }
 
 pub(crate) fn ctx(home: &Path) -> Ctx {
-    Ctx::new(
-        host_platform(),
-        absolute(home),
-        nah_cli::all_shipped_guard_states_enabled(),
-        vec![],
-        TrustProjection::new(vec![]).unwrap(),
-    )
-    .unwrap()
+    settings_ctx(home, nah_cli::all_rules_enabled())
+}
+
+pub(crate) fn settings_ctx(home: &Path, settings: GuardSettings) -> Ctx {
+    Ctx::new(host_platform(), absolute(home), settings).unwrap()
 }
 
 pub(crate) fn factory_ctx(home: &Path) -> Ctx {
-    Ctx::new(
-        host_platform(),
-        absolute(home),
-        nah_cli::shipped_guard_states(),
-        vec![],
-        TrustProjection::new(vec![]).unwrap(),
-    )
-    .unwrap()
+    settings_ctx(home, GuardSettings::default())
+}
+
+/// Every rule off, with each listed rule switched on or off.
+pub(crate) fn only_rules(rules: &[(&str, bool)]) -> GuardSettings {
+    with_rules(nah_cli::all_rules_disabled(), rules)
+}
+
+/// `settings` with each listed rule switched on or off.
+pub(crate) fn with_rules(mut settings: GuardSettings, rules: &[(&str, bool)]) -> GuardSettings {
+    for (rule, on) in rules {
+        settings.set_rule(rule, Some(RuleSwitch::of(*on)));
+    }
+    settings
 }
 
 pub(crate) fn call(tool: &str, input: serde_json::Value, cwd: &Path) -> ToolCallInput {
     ToolCallInput::new(SchemaVersion::V1, tool, input, cwd.to_str().unwrap(), None).unwrap()
 }
 
+std::thread_local! {
+    static GIT_CONFIG_HOME: tempfile::TempDir = tempfile::tempdir().expect("test Git config home");
+}
+
+/// Keep the fixture Git and the Git started by Nah on the same configuration.
+pub(crate) fn isolated_command(program: impl AsRef<std::ffi::OsStr>) -> Command {
+    let mut command = Command::new(program);
+    command
+        .env(
+            "GIT_CONFIG_GLOBAL",
+            if cfg!(windows) { "NUL" } else { "/dev/null" },
+        )
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env_remove("GIT_CONFIG")
+        .env_remove("GIT_CONFIG_COUNT")
+        .env_remove("GIT_CONFIG_PARAMETERS")
+        .env_remove("GIT_CONFIG_SYSTEM");
+    // Git discovers git/ignore and git/attributes even with no global config.
+    GIT_CONFIG_HOME.with(|home| {
+        command.env("XDG_CONFIG_HOME", home.path());
+    });
+    command
+}
+
+pub(crate) fn git_command() -> Command {
+    let mut command = isolated_command("git");
+    command.args([
+        "-c",
+        "user.name=nah test",
+        "-c",
+        "user.email=nah@example.invalid",
+    ]);
+    command
+}
+
+pub(crate) fn nah_command() -> Command {
+    isolated_command(env!("CARGO_BIN_EXE_nah"))
+}
+
 pub(crate) fn git(directory: &Path, args: &[&str]) {
-    let status = Command::new("git")
+    let status = git_command()
         .arg("-C")
         .arg(directory)
         .args(args)
@@ -185,18 +237,7 @@ pub(crate) fn repo(temp: &Path) -> std::path::PathBuf {
     )
     .unwrap();
     git(&repo, &["add", "."]);
-    git(
-        &repo,
-        &[
-            "-c",
-            "user.name=nah test",
-            "-c",
-            "user.email=nah@example.invalid",
-            "commit",
-            "-qm",
-            "fixture",
-        ],
-    );
+    git(&repo, &["commit", "-qm", "fixture"]);
     repo
 }
 
@@ -206,17 +247,7 @@ pub(crate) fn repo(temp: &Path) -> std::path::PathBuf {
 pub(crate) fn repo_with_work(temp: &Path) -> std::path::PathBuf {
     let repo = repo(temp);
     std::fs::write(repo.join("src/lib.rs"), "pub fn stashed() {}\n").unwrap();
-    git(
-        &repo,
-        &[
-            "-c",
-            "user.name=nah test",
-            "-c",
-            "user.email=nah@example.invalid",
-            "stash",
-            "-q",
-        ],
-    );
+    git(&repo, &["stash", "-q"]);
     std::fs::write(repo.join("src/lib.rs"), "pub fn edited() {}\n").unwrap();
     std::fs::write(repo.join("notes.md"), "draft\n").unwrap();
     repo
@@ -230,7 +261,7 @@ pub(crate) fn nah(
     args: &[&str],
     stdin: Option<&str>,
 ) -> std::process::Output {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_nah"));
+    let mut command = nah_command();
     command
         .args(args)
         .current_dir(cwd)
@@ -244,7 +275,9 @@ pub(crate) fn nah(
         })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    if matches!(args, ["guard", "disable" | "reset", ..]) && !args.contains(&"--help") {
+    if matches!(args, ["guard" | "rule", "off", ..] | ["guards", "reset"])
+        && !args.contains(&"--help")
+    {
         return operator_output(&mut command);
     }
     let mut child = command.spawn().unwrap();
@@ -356,37 +389,94 @@ pub fn search_path(home: &Path, launchers: &[&str]) -> String {
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
     }
-    [home.join("decoy"), installed, tools]
-        .iter()
-        .map(|directory| directory.to_str().unwrap().to_owned())
-        .collect::<Vec<_>>()
-        .join(":")
+    std::env::join_paths([home.join("decoy"), installed, tools])
+        .unwrap()
+        .into_string()
+        .unwrap()
 }
 
-/// Fulfils an observation in process with the test git timeout, so git under
-/// parallel test load does not turn root facts unavailable.
+/// Observes the fixture in a child process with isolated Git settings.
 pub fn fulfill_observation(request: &ObservationRequest) -> Result<Observation, String> {
-    nah_observe::fulfill_with_git_timeout(request, nah_observe::TEST_GIT_TIMEOUT)
+    observe_in(request, None)
+}
+
+/// Supplies Git's default configuration discovery from an empty fixture home.
+pub fn observe_git_fixture(request: &ObservationRequest) -> Result<Observation, String> {
+    GIT_CONFIG_HOME.with(|home| observe_with_home(home.path(), request))
+}
+
+fn observe_in(request: &ObservationRequest, home: Option<&Path>) -> Result<Observation, String> {
+    let result = tempfile::NamedTempFile::new().map_err(|error| error.to_string())?;
+    let mut command = isolated_command(std::env::current_exe().map_err(|error| error.to_string())?);
+    if let Some(home) = home {
+        command
+            .env("HOME", home)
+            .env("USERPROFILE", home)
+            .env_remove("GIT_CONFIG_GLOBAL")
+            .env_remove("XDG_CONFIG_HOME");
+    }
+    let mut child = command
+        .args(["--exact", "support::observe_fixture", "--ignored"])
+        .env("NAH_TEST_OBSERVATION_RESULT", result.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|error| error.to_string())?;
+    serde_json::to_writer(child.stdin.take().unwrap(), request)
+        .map_err(|error| error.to_string())?;
+    let output = child
+        .wait_with_output()
+        .map_err(|error| error.to_string())?;
+    if !output.status.success() {
+        return Err(format!("fixture observation failed: {output:?}"));
+    }
+    serde_json::from_reader(result.reopen().map_err(|error| error.to_string())?)
         .map_err(|error| error.to_string())
 }
 
-/// Answers the PATH lookup with `path`: a bare command's PATH search then
-/// selects executables the test owns, not whatever this process inherited.
+#[test]
+#[ignore = "subprocess entry point for fixture observation"]
+fn observe_fixture() {
+    let Some(result) = std::env::var_os("NAH_TEST_OBSERVATION_RESULT") else {
+        return;
+    };
+    let request = serde_json::from_reader(std::io::stdin().lock()).unwrap();
+    let observation =
+        nah_observe::fulfill_with_git_timeout(&request, nah_observe::TEST_GIT_TIMEOUT).unwrap();
+    serde_json::to_writer(std::fs::File::create(result).unwrap(), &observation).unwrap();
+}
+
+/// Supplies the executable search path for a test's commands.
 pub fn observe_with_path(path: &str, request: &ObservationRequest) -> Result<Observation, String> {
+    observe_with_environment(&[("PATH", path)], request)
+}
+
+/// Supplies selected environment values for the modeled commands.
+pub fn observe_with_environment(
+    environment: &[(&str, &str)],
+    request: &ObservationRequest,
+) -> Result<Observation, String> {
     let observation = fulfill_observation(request)?;
     let facts = observation
         .facts()
         .iter()
         .map(|fact| {
-            let value = match fact.query() {
-                ObservationQuery::Env { name, .. } if name == "PATH" => ObservationValue::Env {
+            let fixture_value = match fact.query() {
+                ObservationQuery::Env { name, .. } => environment
+                    .iter()
+                    .find_map(|(key, value)| (*key == name).then_some(*value)),
+                _ => None,
+            };
+            let value = match fixture_value {
+                Some(text) => ObservationValue::Env {
                     observed: Observed::Ok {
                         value: EnvObservation::Value {
-                            text: path.to_owned(),
+                            text: text.to_owned(),
                         },
                     },
                 },
-                _ => fact.value().clone(),
+                None => fact.value().clone(),
             };
             ObservationFact::new(fact.query().clone(), value).unwrap()
         })
@@ -394,29 +484,64 @@ pub fn observe_with_path(path: &str, request: &ObservationRequest) -> Result<Obs
     Ok(Observation::new(request.version(), request.request_id(), facts).unwrap())
 }
 
-/// Answers the engine's home lookup with the context home: production builds
-/// the context from the home the engine observes, while this process keeps the
-/// developer's HOME and each test owns a temporary home.
+/// Observes the fixture with the home its test supplied.
 pub fn observe_with_home(home: &Path, request: &ObservationRequest) -> Result<Observation, String> {
-    let observation = fulfill_observation(request)?;
-    let facts = observation
-        .facts()
-        .iter()
-        .map(|fact| {
-            let value = match fact.query() {
-                ObservationQuery::Env { name, .. } if name == "HOME" || name == "USERPROFILE" => {
-                    ObservationValue::Env {
-                        observed: Observed::Ok {
-                            value: EnvObservation::Value {
-                                text: home.to_str().unwrap().to_owned(),
-                            },
-                        },
-                    }
-                }
-                _ => fact.value().clone(),
-            };
-            ObservationFact::new(fact.query().clone(), value).unwrap()
+    observe_in(request, Some(home))
+}
+
+/// Writes an active nap signed with a fixed key, as nap file `version`
+/// writes it: 3 is the current format, 2 is nah 1.x. `mode` is the stored
+/// JSON mode: `"self-protection"`, `"all"`, or `{"guards": [...]}`.
+pub(crate) fn write_signed_nap(
+    home: &Path,
+    version: u32,
+    mode: serde_json::Value,
+    started_at: u64,
+    expires_at: u64,
+) {
+    const KEY: [u8; 32] = [0x5a; 32];
+
+    let directory = home.join(".nah");
+    std::fs::create_dir_all(&directory).unwrap();
+    let key_path = directory.join("nap.key");
+    std::fs::write(&key_path, KEY).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    use hmac::Mac;
+
+    let mut mac = hmac::Hmac::<sha2::Sha256>::new_from_slice(&KEY).unwrap();
+    mac.update(b"nah nap state v2\0");
+    mac.update(&version.to_be_bytes());
+    if let Some(guards) = mode["guards"].as_array() {
+        mac.update(&[2]);
+        mac.update(&(guards.len() as u64).to_be_bytes());
+        for guard in guards {
+            let guard = guard.as_str().unwrap();
+            mac.update(&(guard.len() as u64).to_be_bytes());
+            mac.update(guard.as_bytes());
+        }
+    } else {
+        mac.update(&[if mode == "self-protection" { 0 } else { 1 }]);
+    }
+    mac.update(&started_at.to_be_bytes());
+    mac.update(&expires_at.to_be_bytes());
+    let bytes = mac.finalize().into_bytes();
+    let mut tag = [0; 32];
+    tag.copy_from_slice(&bytes);
+    std::fs::write(
+        directory.join("nap.json"),
+        serde_json::json!({
+            "v": version,
+            "mode": mode,
+            "started_at": started_at,
+            "expires_at": expires_at,
+            "mac": tag,
         })
-        .collect();
-    Ok(Observation::new(request.version(), request.request_id(), facts).unwrap())
+        .to_string(),
+    )
+    .unwrap();
 }

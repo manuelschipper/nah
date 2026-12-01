@@ -9,22 +9,30 @@
 #![allow(clippy::disallowed_macros, clippy::disallowed_types)]
 
 mod builder;
+mod condition_budget;
 mod control_flow;
+mod data_file;
 mod dependency_calls;
+mod embedded_archive;
+pub use embedded_archive::{
+    ArchiveInventory, ArchiveMember, archive_member_plan, read_archive_inventory,
+};
 mod exec;
 mod external;
 mod flow;
-mod guards;
+mod guard_regions;
 mod ir;
 mod js;
 mod lang;
 mod limits;
+mod locale_match;
 mod models;
 mod module_summary;
 mod nest;
 pub mod operand;
 mod paths;
 mod permission_mode;
+pub mod program_roles;
 pub use paths::SourcePattern;
 pub use shell::shell_rubylib_paths;
 mod python;
@@ -40,8 +48,14 @@ mod word;
 use std::collections::BTreeMap;
 
 pub use builder::PlanBuilder;
+/// The modeled creation evidence behind a content read's resolved link target.
+pub const FOLLOWED_CREATED_LINK_MODEL: &str = "filesystem/follow-created-link@v1";
 pub use control_flow::{CallContract, ControlFact, ControlFlow, Exn, Requirements, Symbol};
-pub use exec::{PATH_SEARCH_MODEL, UNRESOLVED_IDENTITY_MODEL};
+pub(crate) use exec::deferred_launch;
+pub use exec::{
+    DEFERRED_LAUNCH_MODEL, DETACHED_LAUNCH_MODEL, PATH_SEARCH_MODEL, UNRESOLVED_IDENTITY_MODEL,
+    executable_subject,
+};
 pub use external::{
     ALL_DOMAINS, Domains, ExternalCall, canonical_rust_std_type, classify_go_call,
     classify_java_call, classify_python_call, classify_ruby_require, classify_rust_call,
@@ -55,11 +69,22 @@ pub use lang::{RUST_DEFERRED_COMMAND, rust_is_entry_macro_line, scope_rust_branc
 pub use limits::{AnalysisLimits, LimitsError};
 pub use limits::{CpuClock, InvocationDeadline, SummaryBudget};
 pub use models::pkgmgr::{PACKAGE_BINARY_INFERENCE_MODEL, PACKAGE_LAUNCH_MODELS};
+pub use models::pyexec::{PythonLaunchSource, python_launch_source};
+pub use models::sysutils::process_signals::{literal_kill_pid, positive_pid};
 pub use models::{
-    Catalog, FrameworkLifecycle, GITHUB_ACTIONS_DRIVER, LIFECYCLE_CATALOG, LifecycleSig,
-    RegistryError, compile_registry, compile_registry_with_builtin,
+    ArchiveReadSelection, Catalog, FrameworkLifecycle, GITHUB_ACTIONS_DRIVER, LIFECYCLE_CATALOG,
+    LifecycleSig, RegistryError, SUDO_TARGET_PATH_BOUNDARY_DETAIL, SystemdTimerService,
+    compile_registry, compile_registry_with_builtin, executable_permission_mode,
+    git_boundary_options, git_config_settings, sed_substitution, systemd_private_tmp_value,
+    systemd_timer_service,
 };
-pub use shell::RUNTIME_HOME_SELECTORS;
+pub use shell::{
+    RUNTIME_HOME_SELECTORS, ShellCaptureUse, ShellCommandOrder, ShellLeftState,
+    bash_initial_syntax_error, literal_for_body_precedes, sequential_shell_command,
+    shell_capture_use, shell_command_rebindings, shell_commands_in_walk_cuts,
+    shell_disowned_commands, shell_left_state, shell_reported_background_pid,
+};
+pub use toolcall::patch::{patch_added_lines, patch_header_lines};
 // Model-document types named through the engine by crates that do not depend on
 // effinterp-model-schema, which owns them.
 pub use effinterp_model_schema::{DeclarationDocument, SigEvidence, SigRole};
@@ -71,7 +96,7 @@ pub use module_summary::{
 };
 pub use python::{python_external_method_effects, python_plugin_path_pattern};
 pub use registration::{Registration, RegistrationKind, registrations};
-pub use resource_transfer::TransferBinding;
+pub use resource_transfer::{TransferBinding, ln_target, resolved_symlink_target};
 pub(crate) use summary::replay_transfers;
 pub use summary::{Summary, substitute_resource_expr};
 pub use value::{
@@ -129,6 +154,13 @@ impl std::fmt::Display for EngineError {
 pub enum SourcePurpose {
     /// Source named directly by an analyzed invocation.
     InvocationInput,
+    /// The script file an interpreter launch runs as its program, named by
+    /// its operand. Its bytes decide what the launch does wherever it lives.
+    LaunchedScript,
+    /// The file a command named by its own path runs (`/opt/tools/x.sh`,
+    /// `./x.sh`). Like a launched script, its bytes decide what the launch
+    /// does wherever it lives, but it may also be a compiled binary.
+    LaunchedExecutable,
     /// Executable file selected by command, hook, wrapper, or tool lookup.
     ExecutableInput,
     /// Source discovered transitively from another source file.
@@ -166,6 +198,8 @@ pub enum UnavailableReason {
     Escapes,
     /// The requested path does not identify a regular file.
     NotAFile,
+    /// The filesystem did not permit the read.
+    PermissionDenied,
     /// Resolver policy forbids dependency traversal.
     DependencyDenied,
     /// Resolver policy cannot map the requested namespace.
@@ -182,6 +216,7 @@ impl UnavailableReason {
             Self::Missing => "missing",
             Self::Escapes => "escapes",
             Self::NotAFile => "not_a_file",
+            Self::PermissionDenied => "permission_denied",
             Self::DependencyDenied => "dependency_denied",
             Self::NamespaceDenied => "namespace_denied",
             Self::Stale => "stale",
@@ -222,6 +257,9 @@ pub struct ObservationBudget {
     pub expired: bool,
 }
 
+/// Maximum exact executable candidates in one Windows PATH folder request.
+pub const MAX_PATH_CANDIDATES_PER_BATCH: usize = 32;
+
 /// Supplies bounded facts about initial host state without letting the engine
 /// touch the filesystem itself. Answers are metadata only; file bytes stay on
 /// [`SourceResolver`]. The engine treats a resolver as an evidence authority:
@@ -235,16 +273,65 @@ pub trait ObservationResolver: Send + Sync {
         query: &effinterp_proto::ObservationQuery,
         budget: ObservationBudget,
     ) -> effinterp_proto::ObservationOutcome;
+
+    /// Answer the ordered exact path queries for one Windows PATH folder in
+    /// a bounded request. Each result has the same contract as `observe`;
+    /// no absence is inferred from an incomplete directory inventory.
+    fn observe_path_candidates(
+        &self,
+        paths: &[String],
+        budget: ObservationBudget,
+    ) -> Vec<effinterp_proto::ObservationOutcome> {
+        paths
+            .iter()
+            .map(|path| {
+                self.observe(
+                    &effinterp_proto::ObservationQuery::Path { path: path.clone() },
+                    budget,
+                )
+            })
+            .collect()
+    }
 }
 
 /// Supplies source bytes without letting the engine access files itself.
 pub trait SourceResolver: Send + Sync {
+    /// The known host project source boundary, when the resolver can supply it.
+    /// Its spelling is not evidence against aliases; use source disjointness
+    /// to prove a file is outside that boundary.
+    fn source_project_root(&self) -> Option<&str> {
+        None
+    }
+
+    /// Retain exact bytes for archive inspection by an offline consumer.
+    /// Ordinary planning does not collect a copy of the output.
+    fn record_archive_bytes(&self, _bytes: &[u8], _limits: &AnalysisLimits) -> Option<String> {
+        None
+    }
+
+    /// Whether replay retained a PID-valued file at call entry.
+    fn retains_pid_file(&self, _path: &str) -> bool {
+        false
+    }
+
+    fn records_archive_writes(&self) -> bool {
+        false
+    }
+
     /// Return all matching files; None means the bounded inventory is unavailable.
     fn matching(&self, _pattern: &SourcePattern) -> Option<Vec<String>> {
         None
     }
     /// Return exact bytes or a stable refusal for one typed source request.
     fn resolve(&self, request: SourceRequest<'_>) -> SourceResponse;
+    /// Exact bytes a preceding analysis established this file will hold.
+    /// The boolean marks bytes supplied by the same writing request.
+    fn predicted_source(
+        &self,
+        _request: SourceRequest<'_>,
+    ) -> Option<Result<(&str, bool), SourceRefusal>> {
+        None
+    }
     /// Prove a lexically disjoint mutation cannot alias this source or its
     /// ancestors. Live resolvers must account for filesystem identity; absent
     /// observations are not proof. Alias-free virtual namespaces may return true.
@@ -280,6 +367,8 @@ pub trait SourceResolver: Send + Sync {
 /// using its model catalog, analysis limits and optional source resolver.
 pub struct Engine {
     causality_detail: bool,
+    subject_from_request: bool,
+    shell_prompt_hooks: bool,
     catalog: Arc<Catalog>,
     limits: AnalysisLimits,
     resolver: Option<Box<dyn SourceResolver>>,
@@ -296,6 +385,11 @@ pub struct AnalysisStats {
     /// binding environments. Not a budget: it shows whether that work stays
     /// proportional to the bindings a scope actually changes.
     pub state_scan_entries: u64,
+    /// Execution edges examined while asking whether one launch sits under
+    /// another, as a pipeline stage asks of every effect it holds. Not a
+    /// budget: it shows whether that work stays proportional to how deep the
+    /// launches sit rather than to how much the stage launched.
+    pub execution_edges_examined: u64,
 }
 
 impl Engine {
@@ -306,6 +400,8 @@ impl Engine {
             resolver: None,
             cancel: None,
             causality_detail: false,
+            subject_from_request: true,
+            shell_prompt_hooks: false,
         }
     }
 
@@ -318,6 +414,8 @@ impl Engine {
             resolver: None,
             cancel: None,
             causality_detail: false,
+            subject_from_request: true,
+            shell_prompt_hooks: false,
         })
     }
 
@@ -333,6 +431,8 @@ impl Engine {
             resolver: None,
             cancel: None,
             causality_detail: false,
+            subject_from_request: true,
+            shell_prompt_hooks: false,
         })
     }
 
@@ -343,6 +443,8 @@ impl Engine {
             resolver: None,
             cancel: None,
             causality_detail: false,
+            subject_from_request: true,
+            shell_prompt_hooks: false,
         }
     }
 
@@ -357,6 +459,12 @@ impl Engine {
         self
     }
 
+    /// Include prompt hooks established by the root shell profile.
+    pub fn with_shell_prompt_hooks(mut self, shell_prompt_hooks: bool) -> Self {
+        self.shell_prompt_hooks = shell_prompt_hooks;
+        self
+    }
+
     /// Effective deterministic limits used for this engine's analyses.
     pub fn limits(&self) -> &AnalysisLimits {
         &self.limits
@@ -365,6 +473,13 @@ impl Engine {
     /// Publish causal graph detail after full analysis and validation.
     pub fn with_causality_detail(mut self, enabled: bool) -> Self {
         self.causality_detail = enabled;
+        self
+    }
+
+    /// Identify a subject supplied by the request when a consumer analyzes
+    /// recovered code as a separate subject.
+    pub fn with_subject_from_request(mut self, from_request: bool) -> Self {
+        self.subject_from_request = from_request;
         self
     }
 
@@ -396,6 +511,7 @@ impl Engine {
             runtime_cwd,
             Some(resolver),
             None,
+            true,
             None,
             None,
         )
@@ -447,6 +563,7 @@ impl Engine {
             runtime_cwd,
             self.resolver.as_deref(),
             None,
+            true,
             None,
             None,
         )
@@ -466,6 +583,7 @@ impl Engine {
             runtime_cwd,
             self.resolver.as_deref(),
             origin,
+            false,
             None,
             None,
         )
@@ -485,6 +603,7 @@ impl Engine {
             None,
             self.resolver.as_deref(),
             Some(&registration.file),
+            false,
             None,
             Some(registration),
         )
@@ -506,6 +625,7 @@ impl Engine {
             runtime_cwd,
             resolver.or(self.resolver.as_deref()),
             None,
+            true,
             Some(deadline),
             None,
         )
@@ -530,6 +650,7 @@ impl Engine {
             runtime_cwd,
             sources.or(self.resolver.as_deref()),
             None,
+            true,
             deadline,
             None,
             observations,
@@ -545,6 +666,7 @@ impl Engine {
         runtime_cwd: Option<&str>,
         resolver: Option<&dyn SourceResolver>,
         source_origin: Option<&str>,
+        inline_source: bool,
         deadline: Option<&InvocationDeadline>,
         registration: Option<&Registration>,
     ) -> Result<(Plan, AnalysisStats), EngineError> {
@@ -554,6 +676,7 @@ impl Engine {
             runtime_cwd,
             resolver,
             source_origin,
+            inline_source,
             deadline,
             registration,
             None,
@@ -568,6 +691,7 @@ impl Engine {
         runtime_cwd: Option<&str>,
         resolver: Option<&dyn SourceResolver>,
         source_origin: Option<&str>,
+        inline_source: bool,
         deadline: Option<&InvocationDeadline>,
         registration: Option<&Registration>,
         observations: Option<Arc<dyn ObservationResolver>>,
@@ -583,6 +707,10 @@ impl Engine {
             engine_version(),
             self.catalog.model_set_id(),
             self.limits.clone(),
+        );
+        builder.set_source_authorship(
+            effinterp_proto::ExecutionNodeRef(0),
+            (source_origin.is_none() && self.subject_from_request).into(),
         );
         if let Some(registration) = registration {
             let provenance: Vec<_> = registration
@@ -627,9 +755,11 @@ impl Engine {
             builder.control_allow_roots();
         }
         let budget = builder.budget();
-        let _condition_scope = guards::enter_budget(budget.clone());
+        let _condition_scope = condition_budget::enter_budget(budget.clone());
         let nest = Nest {
+            shell_prompt_hooks: self.shell_prompt_hooks,
             execute_umask_uncertain: std::cell::Cell::new(false),
+            search_path_unread_at_limit: std::cell::Cell::new(false),
             registration,
             path_platform: builder.path_platform(),
             script_origins: RefCell::new(vec![source_origin.map(str::to_string)]),
@@ -641,6 +771,12 @@ impl Engine {
             budget: &budget,
             resolver,
             source_origin,
+            follow_root_js_dependencies: inline_source
+                && matches!(subject, Subject::Source { language, .. } if language == "js"),
+            subject_source: match subject {
+                Subject::Shell { source, .. } if self.subject_from_request => Some(source),
+                _ => None,
+            },
             context: match subject {
                 Subject::Exec { context, .. }
                 | Subject::Shell { context, .. }
@@ -654,23 +790,37 @@ impl Engine {
             mounts: RefCell::new(vec![Vec::new()]),
             environments: RefCell::new(vec![BTreeMap::new()]),
             environment_nodes: RefCell::new(vec![BTreeMap::new()]),
+            // The host's absence of OLDPWD says nothing of the call's shell,
+            // which starts with it unknown (`shell::analyze_shell`), so only
+            // an unset the call makes itself, such as `env -u OLDPWD`, holds.
             environment_unsets: RefCell::new(vec![match subject {
                 Subject::Exec { context, .. }
                 | Subject::Shell { context, .. }
                 | Subject::Source { context, .. }
-                | Subject::ToolCall { context, .. } => context.env_unset.clone(),
+                | Subject::ToolCall { context, .. } => context
+                    .env_unset
+                    .iter()
+                    .filter(|name| *name != "OLDPWD")
+                    .cloned()
+                    .collect(),
                 Subject::Sql { .. } => Default::default(),
             }]),
             environment_concealed: RefCell::new(vec![std::collections::BTreeSet::new()]),
             environment_closed: RefCell::new(vec![false]),
+            independent_environment: Default::default(),
             source_resolution_disabled: Default::default(),
             selected_source_inputs: RefCell::new(Default::default()),
             resolved_invocation_sources: RefCell::new(Default::default()),
             probed_sources: Default::default(),
-            shell_arguments: RefCell::new(None),
+            shell_arguments: RefCell::new(match subject {
+                Subject::Shell { context, .. } if context.shell_arguments_empty => Some(Vec::new()),
+                _ => None,
+            }),
             shell_background_followup: Default::default(),
             physical_cwd: Default::default(),
             python_import_search: RefCell::new(None),
+            python_exec_imports: RefCell::new(None),
+            python_ignores_startup_environment: std::cell::Cell::new(false),
             python_imports: Default::default(),
             dependency_calls: Default::default(),
         };
@@ -705,6 +855,7 @@ impl Engine {
             steps: budget.steps(),
             retained_bytes: budget.retained_bytes(),
             state_scan_entries: budget.state_scan_entries(),
+            execution_edges_examined: budget.execution_edges_examined(),
         };
         Ok((plan, stats))
     }

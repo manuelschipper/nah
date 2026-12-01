@@ -4,7 +4,7 @@
 use crate::support;
 
 use std::io::Write;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 use serde_json::{Value, json};
 use support::repo;
@@ -45,7 +45,7 @@ fn run_hook_payload(
     hermes_home: Option<&std::path::Path>,
     payload: Value,
 ) -> Value {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_nah"));
+    let mut command = support::nah_command();
     command
         .args(["hook", "hermes", "run"])
         .current_dir(project)
@@ -79,7 +79,7 @@ fn dry_run(
     hermes_home: Option<&std::path::Path>,
     arguments: &[&str],
 ) -> Value {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_nah"));
+    let mut command = support::nah_command();
     command
         .args(["test", "--json"])
         .args(arguments)
@@ -183,7 +183,7 @@ fn hermes_adapter_maps_guards_and_malformed_input() {
         let decision = run_hook(home, &project, tool, input);
         assert_eq!(decision["decision"], "block", "{tool}: {decision}");
         assert!(
-            decision["reason"].as_str().unwrap().starts_with("nah - "),
+            decision["reason"].as_str().unwrap().starts_with("nah · "),
             "{tool}: {decision}"
         );
     }
@@ -371,7 +371,7 @@ fn hermes_python_reaches_exact_direct_effects_without_shell_rewriting() {
     // Code tools whose hooks identify them outside the tool input cannot be
     // expressed with --tool; the dry run refuses them instead of reporting the
     // opaque decision of a call the hook would have analyzed.
-    let output = Command::new(env!("CARGO_BIN_EXE_nah"))
+    let output = support::nah_command()
         .args([
             "test",
             "--runtime",

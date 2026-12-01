@@ -130,7 +130,15 @@ pub(super) fn validate_effect_graph(graph: &EffectGraph) -> Result<(), EvidenceE
                 labels.reach.len() <= crate::observation::MAX_DESCENDANT_PATHS + 4096,
                 EvidenceError::ExceedsLimit,
             )?;
-            unique(labels.reach.iter().map(|reach| &reach.identity))?;
+            // A recursive selection lists every observed descendant here, in
+            // identity order, and a strictly increasing list repeats none.
+            if !labels
+                .reach
+                .windows(2)
+                .all(|pair| pair[0].identity < pair[1].identity)
+            {
+                unique(labels.reach.iter().map(|reach| &reach.identity))?;
+            }
             require_evidence(
                 labels
                     .reach

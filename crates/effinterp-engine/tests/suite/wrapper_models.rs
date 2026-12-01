@@ -1,7 +1,8 @@
 use effinterp_engine::{Catalog, Engine};
 use effinterp_proto::{
-    AttrValue, CoverageLevel, Domain, ExecutionAssurance, ExecutionEdgeKind, ExecutionRealm,
-    OsDialect, Plan, RequestAssurance, ResourceExpr, ResourceIdentity, Subject, validate_plan,
+    AttrValue, BoundaryReason, CoverageLevel, Domain, ExecutionAssurance, ExecutionEdgeKind,
+    ExecutionRealm, OsDialect, Plan, RequestAssurance, ResourceExpr, ResourceIdentity, Subject,
+    validate_plan,
 };
 
 fn analyze(argv: &[&str]) -> Plan {
@@ -56,7 +57,7 @@ fn boundary(plan: &Plan, reason: &str) -> bool {
         .any(|boundary| boundary.reason.as_str() == reason)
 }
 
-fn assert_wrapped_delete(plan: &Plan) {
+fn assert_wrapped_delete(plan: &Plan, process_coverage: CoverageLevel) {
     let deletes = plan
         .effects
         .iter()
@@ -81,13 +82,64 @@ fn assert_wrapped_delete(plan: &Plan) {
     );
     assert!(has_op_on(plan, "process.exec", "rm"));
     assert!(!boundary(plan, "unmodeled_command"));
-    for domain in ["filesystem", "process"] {
+    for (domain, expected) in [
+        ("filesystem", CoverageLevel::Full),
+        ("process", process_coverage),
+    ] {
         assert_eq!(
             plan.coverage
                 .0
                 .get(&Domain::new(domain))
                 .map(|claim| &claim.level),
-            Some(&CoverageLevel::Full)
+            Some(&expected)
+        );
+    }
+}
+
+#[test]
+fn rtk_read_keeps_root_rejection_separate_from_raw_child_arguments() {
+    let root = analyze(&["rtk", "--sample", "read", "./data.txt"]);
+    assert!(has_op_on(&root, "process.exec", "--sample"));
+    assert!(!has_op_on(&root, "filesystem.read", "/w/data.txt"));
+    assert!(root.effects.iter().any(|effect| {
+        effect.operation.0 == "process.exec"
+            && render(&effect.resource) == "rtk"
+            && effect.attributes.contains_key("argument_rejection")
+    }));
+
+    let forwarded = analyze(&["rtk", "read", "./data.txt", "--sample"]);
+    assert!(has_op_on(&forwarded, "process.exec", "read"));
+    assert!(!has_op_on(&forwarded, "filesystem.read", "/w/data.txt"));
+
+    let operand = analyze(&["rtk", "read", "--", "--sample"]);
+    assert!(has_op_on(&operand, "filesystem.read", "/w/--sample"));
+    assert!(!has_op_on(&operand, "process.exec", "read"));
+    let operand = analyze(&["rtk", "read", "-m", "3", "./data.txt"]);
+    assert!(has_op_on(&operand, "filesystem.read", "/w/data.txt"));
+    assert!(!has_op_on(&operand, "process.exec", "read"));
+
+    for (options, external) in [
+        (&["--help", "--sample"][..], false),
+        (&["--sample", "--help"][..], true),
+        (&["-m", "three"][..], true),
+        (&["-mthree", "--help"][..], true),
+        (&["--help", "--max-lines=three"][..], false),
+        (&["-m", "--help"][..], true),
+        (&["--level", "other"][..], true),
+    ] {
+        let argv = ["rtk", "read", "./data.txt"]
+            .into_iter()
+            .chain(options.iter().copied())
+            .collect::<Vec<_>>();
+        let plan = analyze(&argv);
+        assert_eq!(
+            has_op_on(&plan, "process.exec", "read"),
+            external,
+            "{argv:?}"
+        );
+        assert!(
+            !has_op_on(&plan, "filesystem.read", "/w/data.txt"),
+            "{argv:?}"
         );
     }
 }
@@ -166,9 +218,20 @@ fn wrappers_expose_the_commands_they_run() {
             "env", "-u", "X", "exec", "nice", "-n", "5", "rm", "-rf", "/x",
         ][..],
     ] {
-        assert_wrapped_delete(&analyze(argv));
+        let plan = analyze(argv);
+        let process_coverage = if argv.contains(&"sudo") {
+            assert!(matches!(plan.boundaries.as_slice(), [boundary]
+                if boundary.reason == BoundaryReason::UNREAD_CONFIG));
+            CoverageLevel::Partial
+        } else {
+            CoverageLevel::Full
+        };
+        assert_wrapped_delete(&plan, process_coverage);
     }
-    assert_wrapped_delete(&analyze_shell("printf '/x\\n' | parallel rm -rf"));
+    assert_wrapped_delete(
+        &analyze_shell("printf '/x\\n' | parallel rm -rf"),
+        CoverageLevel::Full,
+    );
 
     // Each input is shell-quoted into the template, so it stays one operand.
     let quoted = analyze(&["parallel", "rm -rf {}", ":::", "/x y", "/it's"]);
@@ -228,16 +291,6 @@ fn transparent_wrappers_preserve_argv_and_nested_execution_context() {
 #[test]
 fn transparent_wrappers_do_not_guess_past_rejected_or_nonexecuting_options() {
     for argv in [
-        &["ltrace", "--unknown", "rm", "-rf", "/x"][..],
-        &["ltrace", "-u", "root", "rm", "-rf", "/x"][..],
-    ] {
-        let plan = analyze(argv);
-        assert!(boundary(&plan, "unrecognized_arguments"), "{argv:?}");
-        assert!(!has_op_on(&plan, "filesystem.delete", "/x"), "{argv:?}");
-        assert_eq!(plan.execution_graph.nodes.len(), 1, "{argv:?}");
-    }
-
-    for argv in [
         &["ltrace", "--help", "rm", "-rf", "/x"][..],
         &["ltrace", "--version", "rm", "-rf", "/x"][..],
     ] {
@@ -262,15 +315,13 @@ fn transparent_wrappers_do_not_guess_past_rejected_or_nonexecuting_options() {
         );
     }
 
-    // Sandbox options remap what the command sees, and these screen and
-    // prlimit options act on a running session or process instead.
+    // Sandbox options remap what the command sees, and these screen
+    // options act on a running session instead.
     for argv in [
         &["firejail", "--private", "rm", "-rf", "/x"][..],
         &["proot", "-r", "/srv/root", "rm", "-rf", "/x"][..],
         &["screen", "-d", "rm", "-rf", "/x"][..],
         &["screen", "-X", "stuff", "rm -rf /x"][..],
-        &["prlimit", "--pid", "1", "rm", "-rf", "/x"][..],
-        &["sg", "users", "rm", "-rf /x"][..],
     ] {
         let plan = analyze(argv);
         assert!(boundary(&plan, "unrecognized_arguments"), "{argv:?}");
@@ -278,17 +329,20 @@ fn transparent_wrappers_do_not_guess_past_rejected_or_nonexecuting_options() {
         assert_eq!(plan.execution_graph.nodes.len(), 1, "{argv:?}");
     }
 
-    // A busybox applet is that command, so its argv reaches the applet's
-    // model: the option that model rejects stops it before any deletion.
-    let applet = analyze(&["busybox", "rm", "--bogus", "-rf", "relative"]);
-    assert!(!has_op_on(&applet, "filesystem.delete", "/w/relative"));
-    assert!(boundary(&applet, "unrecognized_arguments"));
-    assert_eq!(applet.execution_graph.nodes.len(), 2);
+    let plan = analyze(&["prlimit", "--pid", "1", "rm", "-rf", "/x"]);
+    assert!(!has_op_on(&plan, "filesystem.delete", "/x"));
+    assert_eq!(plan.execution_graph.nodes.len(), 1);
 
     for source in [
         "parallel --help rm -rf /x",
         "parallel --version",
         "parallel --citation",
+        "parallel --dry-run 'rm -rf {}' ::: /x",
+        "parallel --delay 1 --dr 'rm -rf {}' ::: /x",
+        "parallel --shell-quote 'rm -rf {}' ::: /x",
+        "parallel --shellquote 'rm -rf {}' ::: /x",
+        "parallel --shell_quote 'rm -rf {}' ::: /x",
+        "parallel --quote 'rm -rf {}' ::: /x",
         "parallel -S host 'rm -rf {}' ::: /x",
         "parallel --pipe rm -rf /x",
         "parallel \"$CMD\" ::: /x",
@@ -312,7 +366,8 @@ fn transparent_wrappers_do_not_guess_past_rejected_or_nonexecuting_options() {
             plan.boundaries.is_empty(),
             source.contains("--help")
                 || source.contains("--version")
-                || source.contains("--citation"),
+                || source.contains("--dr")
+                || source.contains("--shell"),
             "{source}"
         );
     }
@@ -320,6 +375,316 @@ fn transparent_wrappers_do_not_guess_past_rejected_or_nonexecuting_options() {
     let missing_value = analyze(&["timeout", "--signal"]);
     assert!(!has_op_on(&missing_value, "filesystem.delete", "/x"));
     assert_eq!(missing_value.execution_graph.nodes.len(), 1);
+}
+
+#[test]
+fn timeout_distinguishes_verbosity_from_version() {
+    let ambiguous = analyze(&["timeout", "--ver", "1", "cat", "notes"]);
+    assert!(has_op_on(&ambiguous, "filesystem.read", "/w/notes"));
+    assert!(ambiguous.boundaries.iter().any(|boundary| {
+        boundary.reason == BoundaryReason::UNRECOGNIZED_ARGUMENTS
+            && boundary
+                .detail
+                .as_deref()
+                .is_some_and(|detail| detail.contains("--ver"))
+    }));
+    let verbose = analyze(&["timeout", "--verb", "1", "cat", "notes"]);
+    assert!(has_op_on(&verbose, "filesystem.read", "/w/notes"));
+    assert!(verbose.boundaries.is_empty());
+    let version = analyze(&["timeout", "--vers", "1", "cat", "notes"]);
+    assert!(!has_op_on(&version, "filesystem.read", "/w/notes"));
+    assert!(version.boundaries.is_empty());
+    let setsid_help = analyze(&["setsid", "--hel", "cat", "notes"]);
+    assert!(!has_op_on(&setsid_help, "filesystem.read", "/w/notes"));
+    assert!(setsid_help.boundaries.is_empty());
+    let setsid_fork = analyze(&["setsid", "--fo", "cat", "notes"]);
+    assert!(has_op_on(&setsid_fork, "filesystem.read", "/w/notes"));
+    assert!(setsid_fork.boundaries.is_empty());
+}
+
+#[test]
+fn parallel_value_options_keep_the_selected_job() {
+    for option in [
+        &["--delay", "1"][..],
+        &["--delay=1"][..],
+        &["--tagstring", "cat ./label.txt"][..],
+        &["--tag-string=cat ./label.txt"][..],
+        &["--joblog", "./jobs.log"][..],
+        &["--timeout", "5", "--retries", "2"][..],
+        &["--timeout=5", "--sshdelay=.5", "--termseq", "TERM,100"][..],
+        &["-kvj4", "--load", "60%", "--memfree=1G"][..],
+        &["--load=+2"][..],
+        &["--load", "1.5"][..],
+        &["--show-limits", "--nice", "-5", "--max-chars=4k"][..],
+    ] {
+        let argv = [&["parallel"][..], option, &["cat", "{}", ":::", "./notes"]].concat();
+        let plan = analyze(&argv);
+        assert!(has_op_on(&plan, "filesystem.read", "/w/notes"), "{argv:?}");
+        assert!(
+            !has_op_on(&plan, "filesystem.read", "label.txt"),
+            "{argv:?}"
+        );
+        assert!(plan.boundaries.is_empty(), "{argv:?}");
+    }
+    for (option, expected, reads) in [
+        ("--joblog=./jobs.log", true, true),
+        ("--jl=+./jobs.log", true, true),
+        ("--joblog=-", false, true),
+        ("--shell-quote --joblog ./jobs.log", true, false),
+        ("--joblog=./jobs.log --shell_quote", true, false),
+        ("--joblog=./jobs.log --dry-run", false, false),
+        ("--joblog=./jobs.log --shellquote --dr", false, false),
+    ] {
+        let plan = analyze_shell(&format!("parallel {option} cat {{}} ::: ./notes"));
+        assert_eq!(
+            has_op_on(&plan, "filesystem.write", "/w/jobs.log"),
+            expected,
+            "{option}"
+        );
+        assert_eq!(
+            has_op_on(&plan, "filesystem.read", "/w/notes"),
+            reads,
+            "{option}"
+        );
+    }
+
+    for option in [
+        "--tmpdir ./scratch",
+        "--results ./output",
+        "--basefile ./base",
+        "--load ./limits",
+    ] {
+        let plan = analyze_shell(&format!("parallel {option} cat {{}} ::: ./notes"));
+        assert!(has_op_on(&plan, "filesystem.read", "/w/notes"), "{option}");
+        assert!(boundary(&plan, "model_coverage"), "{option}");
+        assert!(!boundary(&plan, "unrecognized_arguments"), "{option}");
+    }
+    for option in [
+        "--sshloginfile hosts",
+        "-ahosts",
+        "--pipe-part",
+        "--env HOME",
+        "--workdir=./output",
+        "--tmuxpane",
+        "--shebang",
+        "--embed",
+    ] {
+        let plan = analyze_shell(&format!("parallel {option} cat {{}} ::: ./notes"));
+        assert!(boundary(&plan, "model_coverage"), "{option}");
+        assert!(!boundary(&plan, "unrecognized_arguments"), "{option}");
+    }
+    for (source, reads) in [
+        ("parallel -ij2 cat ./{} -- notes", true),
+        ("parallel -n2 cat -- ./notes ./other", true),
+        ("parallel --unknown -n2 cat -- ./notes ./other", true),
+        ("parallel -Zi cat ./{} -- notes", true),
+        ("parallel --unknown -h cat -- ./notes ./other", false),
+        ("parallel --dry-run cat -- ./notes", false),
+        ("parallel -- 'cat ./notes'", true),
+        ("parallel --dry-run -j2 cat {} ::: ./notes", false),
+        ("parallel --sshlogin host --dr cat {} ::: ./notes", false),
+        ("parallel --embed cat {} ::: ./notes", false),
+    ] {
+        let plan = analyze_shell(source);
+        assert_eq!(
+            has_op_on(&plan, "filesystem.read", "/w/notes"),
+            reads,
+            "{source}"
+        );
+    }
+
+    let shuffled = analyze_shell("parallel --shuf cat './{#}-{}.txt' ::: red blue");
+    for file in ["1-red.txt", "2-red.txt", "1-blue.txt", "2-blue.txt"] {
+        assert!(
+            has_op_on(&shuffled, "filesystem.read", &format!("/w/{file}")),
+            "{file}"
+        );
+    }
+    let citation = analyze_shell("printf 'will cite\\n' | parallel --bibtex");
+    assert!(boundary(&citation, "model_coverage"));
+    assert!(!has_op_on(&citation, "process.code_execution", "parallel"));
+}
+
+#[test]
+fn rejected_wrapper_options_preserve_the_selected_command() {
+    for flags in ["-rt", "-tr", "-r -t"] {
+        let plan = analyze_shell(&format!("printf '' | xargs {flags} touch ./report.txt"));
+        assert!(
+            !has_op_on(&plan, "filesystem.write", "/w/report.txt"),
+            "{flags}"
+        );
+        assert!(!boundary(&plan, "unrecognized_arguments"), "{flags}");
+    }
+    for source in [
+        "busybox --bogus /bin/rm -rf /x",
+        "busybox rm --bogus -rf /x",
+        "nice --adjustmentx rm -rf /x",
+        "parallel --bogus 'rm -rf {}' ::: /x",
+        "prlimit --bogus --nofile=1024:2048 -- rm -rf /x",
+        "sg --bogus -l users -c 'rm -rf /x'",
+        "xargs --bogus rm -rf /x <<< ''",
+    ] {
+        let plan = analyze_shell(source);
+        assert!(boundary(&plan, "unrecognized_arguments"), "{source}");
+        assert!(has_op_on(&plan, "filesystem.delete", "/x"), "{source}");
+    }
+
+    let plan = analyze(&["sg", "users", "-c", "rm -rf /x", "--bogus"]);
+    assert!(has_op_on(&plan, "filesystem.delete", "/x"));
+    let plan = analyze(&["sg", "users", "rm", "-rf /x"]);
+    assert!(!has_op_on(&plan, "filesystem.delete", "/x"));
+    assert!(
+        plan.execution_graph
+            .nodes
+            .iter()
+            .any(|node| { matches!(&node.subject, Subject::Exec { argv, .. } if argv == &["rm"]) })
+    );
+
+    for source in [
+        "busybox --list-full rm -rf /x",
+        "busybox --help rm -rf /x",
+        "prlimit --help rm -rf /x",
+        "prlimit -V -- rm -rf /x",
+        "xargs --help rm -rf /x",
+        "xargs --version rm -rf /x",
+        "xargs --hel rm -rf /x",
+        "xargs --vers rm -rf /x",
+    ] {
+        let plan = analyze_shell(source);
+        assert!(!has_op_on(&plan, "filesystem.delete", "/x"), "{source}");
+        assert!(plan.boundaries.is_empty(), "{source}");
+    }
+
+    let plan = analyze_shell("xargs --ver rm -rf /x <<< ''");
+    assert!(has_op_on(&plan, "filesystem.delete", "/x"));
+    assert!(boundary(&plan, "unrecognized_arguments"));
+}
+
+#[test]
+fn argument_rejection_retains_ltrace_program_and_trace_file() {
+    for options in [
+        &["-u", "sample-user", "--unknown"][..],
+        &["-fusample-user", "--unknown=value"][..],
+        &["--unknown", "-f", "-u", "sample-user"][..],
+    ] {
+        let argv = [
+            &["ltrace"][..],
+            options,
+            &["-o", "trace.txt", "--", "cat", "sample.txt"],
+        ]
+        .concat();
+        let plan = analyze(&argv);
+        assert!(boundary(&plan, "unrecognized_arguments"), "{argv:?}");
+        assert!(
+            has_op_on(&plan, "filesystem.read", "/w/sample.txt"),
+            "{argv:?}"
+        );
+        assert!(
+            has_op_on(&plan, "filesystem.write", "/w/trace.txt"),
+            "{argv:?}"
+        );
+        assert!(
+            plan.effects
+                .iter()
+                .any(|effect| effect.operation.0 == "process.exec"
+                    && effect.attributes.contains_key("argument_rejection")),
+            "{argv:?}"
+        );
+    }
+}
+
+#[test]
+fn argument_rejection_preserves_ltrace_config_path_roles() {
+    for argv in [
+        &["ltrace", "-F", "alpha.conf:beta.conf", "cat", "sample.txt"][..],
+        &[
+            "ltrace",
+            "--config=alpha.conf::beta.conf",
+            "cat",
+            "sample.txt",
+        ][..],
+        &[
+            "ltrace",
+            "-Falpha.conf",
+            "--config",
+            "beta.conf",
+            "cat",
+            "sample.txt",
+        ][..],
+        &[
+            "ltrace",
+            "--unknown",
+            "-F",
+            "alpha.conf:beta.conf",
+            "cat",
+            "sample.txt",
+        ][..],
+        &[
+            "ltrace",
+            "--help=invalid",
+            "-F",
+            "alpha.conf:beta.conf",
+            "cat",
+            "sample.txt",
+        ][..],
+    ] {
+        let plan = analyze(argv);
+        for path in ["/w/alpha.conf", "/w/beta.conf", "/w/sample.txt"] {
+            assert!(
+                has_op_on(&plan, "filesystem.read", path),
+                "{argv:?} missing {path}"
+            );
+        }
+        assert!(
+            !has_op_on(&plan, "filesystem.read", "/w/alpha.conf:beta.conf"),
+            "{argv:?}"
+        );
+    }
+    for flag in ["--help", "-V", "-Dh"] {
+        let plan = analyze(&[
+            "ltrace",
+            "-F",
+            "alpha.conf:beta.conf",
+            "-o",
+            "trace.txt",
+            flag,
+        ]);
+        assert!(
+            !has_op_on(&plan, "filesystem.read", "/w/alpha.conf"),
+            "{flag}"
+        );
+        assert!(
+            !has_op_on(&plan, "filesystem.read", "/w/beta.conf"),
+            "{flag}"
+        );
+        assert!(
+            has_op_on(&plan, "filesystem.write", "/w/trace.txt"),
+            "{flag}"
+        );
+    }
+}
+
+#[test]
+fn argument_rejection_retains_sbatch_wrap_and_script() {
+    for argv in [
+        &["sbatch", "--wrap=cat sample.txt", "./job.sh"][..],
+        &["sbatch", "--wrap", "cat sample.txt", "--", "./job.sh"][..],
+        &["sbatch", "-v", "--wrap=cat sample.txt", "./job.sh", "arg"][..],
+    ] {
+        let plan = analyze(argv);
+        assert!(
+            has_op_on(&plan, "filesystem.read", "/w/sample.txt"),
+            "{argv:?}"
+        );
+        assert!(has_op_on(&plan, "process.exec", "job.sh"), "{argv:?}");
+        assert!(
+            plan.effects
+                .iter()
+                .any(|effect| effect.operation.0 == "process.exec"
+                    && effect.attributes.contains_key("argument_rejection")),
+            "{argv:?}"
+        );
+    }
 }
 
 #[test]
@@ -353,6 +718,19 @@ fn wrapper_environment_and_cwd_reach_the_inner_command() {
     let other_user = analyze(&["pkexec", "--user", "www", "rm", "-rf", "data"]);
     assert!(!has_op_on(&other_user, "filesystem.delete", "/w/data"));
     assert!(!has_op_on(&other_user, "filesystem.delete", "/root/data"));
+    let option_shaped_user = analyze(&["pkexec", "-u", "--keep-cwd", "rm", "-rf", "data"]);
+    assert!(!has_op_on(
+        &option_shaped_user,
+        "filesystem.delete",
+        "/w/data"
+    ));
+    let option_shaped_program = analyze(&["pkexec", "--sample", "echo", "hello"]);
+    assert!(has_op_on(
+        &option_shaped_program,
+        "process.exec",
+        "--sample"
+    ));
+    assert!(!has_op_on(&option_shaped_program, "process.exec", "echo"));
 }
 
 #[test]
@@ -513,6 +891,9 @@ fn wrapper_command_names_have_the_expected_model_owners() {
         ("proot", "proot/proot@v0"),
         ("sg", "shadow/sg@v0"),
         ("screen", "gnu/screen@v0"),
+        ("srun", "slurm/srun@v0"),
+        ("sbatch", "slurm/sbatch@v0"),
+        ("salloc", "slurm/salloc@v0"),
     ] {
         assert_eq!(catalog.find(name).map(|owner| owner.id()), Some(model));
     }

@@ -1,0 +1,46 @@
+summary = "Blocks recursive deletes inside the project that would lose uncommitted, untracked or ignored work."
+
+replaces = []
+
+description = '''
+This rule stops a recursive delete inside the project, such as `rm -rf src`,
+`find src -delete`, a `find` from the project root that deletes some of it,
+`shutil.rmtree`, or `fs.rmSync` with `recursive`, when it reaches
+uncommitted, staged, untracked or ignored work,
+or when Nah cannot establish what it reaches. A delete loses nothing when Git
+shows that every file it reaches is committed and unchanged, or when it
+reaches only folders tools rebuild, such as `node_modules`, `target`,
+`build`, `dist`, or `.venv`. Deleting or locking the whole project is
+`work/project-delete`.
+'''
+
+limits = '''
+Nah asks Git what a delete reaches, so a path Git refuses, such as one beyond
+a link, counts as a loss. It recognizes rebuildable folders by name.
+Deleting one file or link is not a recursive delete.
+'''
+
+default_reason = '''
+It is off by default because clearing a folder the agent just generated is
+routine, and what it holds is often rebuilt. `work/project-delete` stays on
+for the whole project.
+'''
+
+kind = "mistake"
+
+next_step = "Commit or move what you want to keep in it first."
+
+passes = []
+
+[[blocks]]
+row = "fs-project-delete.changed-folder-blocks"
+why = "src holds an uncommitted change and an untracked file."
+tui = true
+
+[[blocks]]
+row = "fs-project-delete.python-rmtree-changed-folder-blocks"
+why = "rmtree deletes src, which holds work Git cannot bring back."
+
+[[blocks]]
+row = "fs-outside-workspace-delete.non-git-no-nested-repository-project-delete-blocks"
+why = "Outside Git, notes is inside the project and nothing else keeps its files."

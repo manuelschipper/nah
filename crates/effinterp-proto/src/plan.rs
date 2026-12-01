@@ -5,7 +5,8 @@ use std::fmt;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::effect::Effect;
-use crate::execution::ExecutionGraph;
+use crate::execution::{ExecutionGraph, ExecutionNodeRef};
+use crate::occurrence::ByteSpan;
 use crate::provenance::{ProvenanceNode, ProvenanceRef};
 use crate::subject::Subject;
 
@@ -129,6 +130,15 @@ pub enum AnalysisRefusalKind {
     NestingLimit,
     /// Step exhaustion left a function body or nested construct unread.
     StepLimit,
+    /// A nested execution sat past the execution depth, or a script an
+    /// interpreter launch runs was past the source size, so what it runs was
+    /// not read.
+    ExecutedInputLimit,
+    /// Code a shell runs is read from a file that a write of the same
+    /// command reaches at a point the analysis cannot order, such as a
+    /// process substitution racing the write, so which bytes run is not
+    /// known.
+    UnpinnedSource,
 }
 
 /// Identity of the analysis that produced a plan. The same subject, engine,
@@ -141,6 +151,19 @@ pub struct Analysis {
     pub limits: Limits,
     #[serde(default, skip_serializing_if = "AnalysisOutcome::is_complete")]
     pub outcome: AnalysisOutcome,
+    /// Regions of request-authored shell source left unentered by a work or
+    /// time limit, including nested source buffers. Later evidence limits do
+    /// not set this marker. Separate from `outcome` so a hard refusal is not lost.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub command_walk_cuts: Vec<CommandWalkCut>,
+}
+
+/// An unread region in the shell source held by its execution node.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CommandWalkCut {
+    pub execution: ExecutionNodeRef,
+    pub span: ByteSpan,
 }
 
 /// Index into a plan's `boundaries` list.
@@ -150,46 +173,77 @@ pub struct BoundaryRef(pub u32);
 
 /// Stable machine-readable reason code. The wire vocabulary remains open, but
 /// codes are canonical lower snake case and internal emitters use the named
-/// values below.
+/// values below. Coverage tiers are owned by `crates/effinterp-bench/src/invocation/tiers.rs`.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct BoundaryReason(Cow<'static, str>);
 
 impl BoundaryReason {
-    /// An agent CLI started with no operands opens a session whose actions a
-    /// model chooses at run time from prompts the invocation does not carry.
+    /// An operand-less agent CLI starts a session whose model chooses actions from prompts not supplied in the invocation.
     pub const AGENT_SESSION: Self = Self(Cow::Borrowed("agent_session"));
+    /// A nested execution or source region has no remaining invocation budget allocation.
     pub const BRANCH_STARVED: Self = Self(Cow::Borrowed("branch_starved"));
+    /// A chroot changes the filesystem root used to interpret its child command's paths.
     pub const CHROOT_REROOTS_FILESYSTEM: Self = Self(Cow::Borrowed("chroot_reroots_filesystem"));
+    /// A Kubernetes command depends on the live cluster API and its state.
     pub const CLUSTER_API: Self = Self(Cow::Borrowed("cluster_api"));
+    /// An import, external definition or registered callback is unavailable for composition across modules.
     pub const CROSS_MODULE: Self = Self(Cow::Borrowed("cross_module"));
+    /// Lifecycle callbacks remain pending when the bounded dispatch rounds end.
     pub const DISPATCH_ROUNDS_EXHAUSTED: Self = Self(Cow::Borrowed("dispatch_rounds_exhausted"));
+    /// A computed callee or callback value cannot be resolved to a function.
     pub const DYNAMIC_CALL: Self = Self(Cow::Borrowed("dynamic_call"));
+    /// A computed PHP class name cannot be resolved to a class.
     pub const DYNAMIC_CLASS: Self = Self(Cow::Borrowed("dynamic_class"));
+    /// A receiver, callable binding or registration has no established dispatch target set.
     pub const DYNAMIC_DISPATCH: Self = Self(Cow::Borrowed("dynamic_dispatch"));
+    /// A PHP include expression does not resolve to a source path.
     pub const DYNAMIC_INCLUDE: Self = Self(Cow::Borrowed("dynamic_include"));
+    /// A registration's identity or the composition of its registration set is unresolved.
     pub const DYNAMIC_REGISTRATION: Self = Self(Cow::Borrowed("dynamic_registration"));
+    /// An invocation's source or source-derived input is computed and cannot be recovered statically.
     pub const DYNAMIC_SOURCE: Self = Self(Cow::Borrowed("dynamic_source"));
+    /// Nested execution, model delegation or a shell function re-enters an active execution.
     pub const EXECUTION_CYCLE: Self = Self(Cow::Borrowed("execution_cycle"));
+    /// An execution walk or model delegation reaches its execution or analysis budget limit.
     pub const EXECUTION_LIMIT: Self = Self(Cow::Borrowed("execution_limit"));
+    /// Repository composition recognizes an external call as effect-free.
     pub const EXTERNAL_INERT: Self = Self(Cow::Borrowed("external_inert"));
+    /// Repository composition recognizes an external call covered by an effect model.
     pub const EXTERNAL_MODELED: Self = Self(Cow::Borrowed("external_modeled"));
+    /// An external API call or import has no applicable effect model.
     pub const EXTERNAL_UNMODELED: Self = Self(Cow::Borrowed("external_unmodeled"));
+    /// A language frontend or contributing repository scope reports incomplete effect coverage.
     pub const FRONTEND_PARTIAL: Self = Self(Cow::Borrowed("frontend_partial"));
+    /// The source parser cannot parse an invocation, source region or redirection.
     pub const PARSE_ERROR: Self = Self(Cow::Borrowed("parse_error"));
+    /// Operands or resource selections depend on contents of runtime input rather than the supplied arguments.
     pub const INPUT_DETERMINED_ARGUMENTS: Self = Self(Cow::Borrowed("input_determined_arguments"));
+    /// A PHP include would revisit a source already on the include stack.
     pub const INCLUDE_CYCLE: Self = Self(Cow::Borrowed("include_cycle"));
+    /// A command obtains its actions or required operands from interactive input.
     pub const INTERACTIVE_INPUT: Self = Self(Cow::Borrowed("interactive_input"));
+    /// Repository launch composition revisits an active entrypoint.
     pub const LAUNCH_CYCLE: Self = Self(Cow::Borrowed("launch_cycle"));
+    /// Framework lifecycle composition lacks an object origin, callback target or registration binding.
     pub const LIFECYCLE_UNBOUND: Self = Self(Cow::Borrowed("lifecycle_unbound"));
+    /// Analysis, composition or evidence construction has reached a configured bound.
     pub const LIMIT_SATURATED: Self = Self(Cow::Borrowed("limit_saturated"));
+    /// The patch parser rejects the supplied patch text.
     pub const PATCH_PARSE_FAILURE: Self = Self(Cow::Borrowed("patch_parse_failure"));
+    /// An invocation lacks a required operand or option value.
     pub const MISSING_REQUIRED_ARGUMENTS: Self = Self(Cow::Borrowed("missing_required_arguments"));
+    /// An invocation supplies more than one option from a mutually exclusive group.
     pub const MUTUALLY_EXCLUSIVE_ARGUMENTS: Self =
         Self(Cow::Borrowed("mutually_exclusive_arguments"));
+    /// A command model recognizes the invocation but leaves part of its behavior unmodeled.
     pub const MODEL_COVERAGE: Self = Self(Cow::Borrowed("model_coverage"));
+    /// The selected source has no resolved entrypoint to analyze.
     pub const NO_ENTRY_POINT: Self = Self(Cow::Borrowed("no_entry_point"));
+    /// A required host observation is absent, refused or otherwise unusable.
     pub const OBSERVATION_UNAVAILABLE: Self = Self(Cow::Borrowed("observation_unavailable"));
+    /// Package-management or publication actions may run project or dependency lifecycle code.
     pub const PACKAGE_SCRIPTS: Self = Self(Cow::Borrowed("package_scripts"));
+    /// A source region, callable summary or invocation is only partially analyzed.
     pub const PARTIAL_ANALYSIS: Self = Self(Cow::Borrowed("partial_analysis"));
     /// The daemon's transport and connection behavior depend on the runtime environment.
     pub const DAEMON_TRANSPORT: Self = Self(Cow::Borrowed("daemon_transport"));
@@ -201,58 +255,105 @@ impl BoundaryReason {
     pub const ENVIRONMENT_CONFIGURATION: Self = Self(Cow::Borrowed("environment_configuration"));
     /// A reviewed invocation surface leaves environmental behavior outside the model.
     pub const REVIEWED_COMMAND_SURFACE: Self = Self(Cow::Borrowed("reviewed_command_surface"));
+    /// An exported, inherited or required definition resolves to multiple origins.
     pub const REEXPORT_AMBIGUOUS: Self = Self(Cow::Borrowed("reexport_ambiguous"));
+    /// Following re-exports revisits the same module and export name.
     pub const REEXPORT_CYCLE: Self = Self(Cow::Borrowed("reexport_cycle"));
+    /// Following re-exports reaches the bounded export chase depth.
     pub const REEXPORT_LIMIT: Self = Self(Cow::Borrowed("reexport_limit"));
+    /// Analysis reaches a recursive call whose effects have not been composed to completion.
     pub const RECURSIVE_CALL: Self = Self(Cow::Borrowed("recursive_call"));
+    /// A command executes in a remote environment whose execution is not composed.
     pub const REMOTE_COMMAND: Self = Self(Cow::Borrowed("remote_command"));
-    /// A literal command or text reaches a terminal session this invocation
-    /// does not own; that session's directory, environment and whether it
-    /// submits the text are its own live state.
+    /// Text reaches a terminal session the invocation does not own, with live directory, environment and submission state.
     pub const TERMINAL_RECEIVER_STATE: Self = Self(Cow::Borrowed("terminal_receiver_state"));
+    /// A runtime receiver falls outside the callable's finite set of admitted types.
     pub const TYPE_NARROWING: Self = Self(Cow::Borrowed("type_narrowing"));
+    /// An async call is not known to be polled or awaited.
     pub const UNPOLLED_ASYNC: Self = Self(Cow::Borrowed("unpolled_async"));
+    /// A PHP database query call is retained in a summary without composing its query.
     pub const UNCOMPOSED_QUERY: Self = Self(Cow::Borrowed("uncomposed_query"));
+    /// A database API call's SQL cannot be composed into database effects.
     pub const UNCOMPOSED_SQL: Self = Self(Cow::Borrowed("uncomposed_sql"));
+    /// A subprocess launch is known but its child execution effects are not composed.
     pub const UNCOMPOSED_SUBPROCESS: Self = Self(Cow::Borrowed("uncomposed_subprocess"));
+    /// Rust analysis encounters a macro whose expansion is not available.
     pub const UNEXPANDED_MACRO: Self = Self(Cow::Borrowed("unexpanded_macro"));
+    /// An executable or directly launched source cannot be analyzed by an applicable command model.
     pub const UNMODELED_COMMAND: Self = Self(Cow::Borrowed("unmodeled_command"));
+    /// Registered archive-output reason; no current internal emitter.
     pub const UNMODELED_ARCHIVE_OUTPUT: Self = Self(Cow::Borrowed("unmodeled_archive_output"));
+    /// A recognized construct has runtime-dependent behavior or resources the model does not establish.
     pub const UNMODELED_DYNAMIC: Self = Self(Cow::Borrowed("unmodeled_dynamic"));
+    /// Dynamic evaluation, reflection or embedded code is outside the source model.
     pub const UNMODELED_DYNAMIC_CODE: Self = Self(Cow::Borrowed("unmodeled_dynamic_code"));
+    /// An invocation may run environment-selected VCS or build hooks whose effects are not modeled.
     pub const UNMODELED_HOOKS: Self = Self(Cow::Borrowed("unmodeled_hooks"));
+    /// A modeled command accepts inline program text without modeling all of its effects.
     pub const UNMODELED_INLINE_CODE: Self = Self(Cow::Borrowed("unmodeled_inline_code"));
+    /// An import's module or imported behavior has no analyzed source or applicable model.
     pub const UNMODELED_IMPORT: Self = Self(Cow::Borrowed("unmodeled_import"));
+    /// A recognized command has a subcommand without applicable effect modeling.
     pub const UNMODELED_SUBCOMMAND: Self = Self(Cow::Borrowed("unmodeled_subcommand"));
+    /// A command model recognizes an additional subprocess without modeling its invocation.
     pub const UNMODELED_SUBPROCESS: Self = Self(Cow::Borrowed("unmodeled_subprocess"));
+    /// A partitioning command's requested operations are not parsed.
     pub const UNPARSED_PARTITION_OPS: Self = Self(Cow::Borrowed("unparsed_partition_ops"));
+    /// A command's script or filter is not parsed sufficiently to establish its effects.
     pub const UNPARSED_SCRIPT: Self = Self(Cow::Borrowed("unparsed_script"));
+    /// Behavior depends on configuration whose contents are not established.
     pub const UNREAD_CONFIG: Self = Self(Cow::Borrowed("unread_config"));
+    /// An invocation's options or operand layout cannot be interpreted by the model.
     pub const UNRECOGNIZED_ARGUMENTS: Self = Self(Cow::Borrowed("unrecognized_arguments"));
+    /// Selected source cannot be analyzed using a supported language, format or source selection.
     pub const UNSUPPORTED_SOURCE: Self = Self(Cow::Borrowed("unsupported_source"));
+    /// Selected source bytes or other required input contents cannot be recovered.
     pub const UNRECOVERABLE_SOURCE: Self = Self(Cow::Borrowed("unrecoverable_source"));
+    /// A Git alias cannot be resolved to an invocation.
     pub const UNRESOLVED_ALIAS: Self = Self(Cow::Borrowed("unresolved_alias"));
+    /// A build invocation's selected project, manifest or target cannot be resolved.
     pub const UNRESOLVED_BUILD_TARGET: Self = Self(Cow::Borrowed("unresolved_build_target"));
+    /// A call target or its analyzable implementation cannot be resolved.
     pub const UNRESOLVED_CALL: Self = Self(Cow::Borrowed("unresolved_call"));
+    /// A command's executable name or invocation text cannot be resolved.
     pub const UNRESOLVED_COMMAND: Self = Self(Cow::Borrowed("unresolved_command"));
+    /// A CI workflow step cannot be resolved to an analyzable invocation.
     pub const UNRESOLVED_CI_STEP: Self = Self(Cow::Borrowed("unresolved_ci_step"));
+    /// A decorator's callable or effect on its decorated definition cannot be established.
     pub const UNRESOLVED_DECORATOR: Self = Self(Cow::Borrowed("unresolved_decorator"));
+    /// A Go interface method call lacks a resolved concrete implementation.
     pub const UNRESOLVED_INTERFACE: Self = Self(Cow::Borrowed("unresolved_interface"));
+    /// A selected PHP include path or its source cannot be resolved for analysis.
     pub const UNRESOLVED_INCLUDE: Self = Self(Cow::Borrowed("unresolved_include"));
+    /// A requested package script cannot be resolved to a script invocation.
     pub const UNRESOLVED_PACKAGE_SCRIPT: Self = Self(Cow::Borrowed("unresolved_package_script"));
+    /// A source path, input value or binding cannot be resolved from the analysis context.
     pub const UNRESOLVED_SOURCE: Self = Self(Cow::Borrowed("unresolved_source"));
+    /// The SQL text selected by a command or API call is unavailable for analysis.
     pub const UNRESOLVED_SQL: Self = Self(Cow::Borrowed("unresolved_sql"));
+    /// A transfer operand cannot be resolved to its local or remote target.
     pub const UNRESOLVED_TRANSFER_TARGET: Self = Self(Cow::Borrowed("unresolved_transfer_target"));
+    /// A native tool invocation names a path that cannot be resolved.
     pub const UNRESOLVED_TOOL_PATH: Self = Self(Cow::Borrowed("unresolved_tool_path"));
+    /// A shell trap's action cannot be recovered as source text.
     pub const UNRESOLVED_TRAP_ACTION: Self = Self(Cow::Borrowed("unresolved_trap_action"));
+    /// A SQL statement has no supported effect interpretation.
     pub const UNSUPPORTED_SQL: Self = Self(Cow::Borrowed("unsupported_sql"));
+    /// A shell construct, expansion or state operation cannot be interpreted by the shell frontend.
     pub const UNSUPPORTED_SHELL_SYNTAX: Self = Self(Cow::Borrowed("unsupported_shell_syntax"));
+    /// A native or MCP tool invocation has no applicable model.
     pub const UNSUPPORTED_TOOL: Self = Self(Cow::Borrowed("unsupported_tool"));
+    /// An unregistered effect operation has no typed resource contract.
     pub const UNTYPED_RESOURCE: Self = Self(Cow::Borrowed("untyped_resource"));
+    /// A callable is passed to a target whose invocation of it cannot be established.
     pub const ESCAPED_CALLABLE: Self = Self(Cow::Borrowed("escaped_callable"));
+    /// A Kubernetes resource's API schema or namespace scope cannot be resolved.
     pub const KUBERNETES_TARGET_API: Self = Self(Cow::Borrowed("kubernetes_target_api"));
+    /// A framework registration has unresolved surrounding lifecycle or dispatch context.
     pub const REGISTRATION_CONTEXT: Self = Self(Cow::Borrowed("registration_context"));
+    /// The IPython frontend encounters a magic command it does not recognize.
     pub const UNKNOWN_IPYTHON_MAGIC: Self = Self(Cow::Borrowed("unknown_ipython_magic"));
+    /// A set of Rust command candidates exceeds the value cardinality bound.
     pub const VALUE_WIDENED: Self = Self(Cow::Borrowed("value_widened"));
 
     pub fn new(reason: impl Into<String>) -> Self {
@@ -787,6 +888,141 @@ pub struct Plan {
 }
 
 impl Plan {
+    /// The source buffer a command walk cut's byte span addresses.
+    pub fn command_walk_source(&self, execution: ExecutionNodeRef) -> Option<&str> {
+        match &self
+            .execution_graph
+            .nodes
+            .get(execution.0 as usize)?
+            .subject
+        {
+            Subject::Shell { source, .. } => Some(source),
+            _ => None,
+        }
+    }
+
+    /// The execution the boundary at `index` belongs to: the graph node that
+    /// records it, such as an unobserved hook, or else the nearest execution
+    /// its provenance crosses. `None` when neither names one.
+    pub fn boundary_execution(&self, index: usize) -> Option<crate::ExecutionNodeRef> {
+        if let Some(node) = self.execution_graph.nodes.iter().position(|node| {
+            node.boundary
+                .is_some_and(|boundary| boundary.0 as usize == index)
+        }) {
+            return Some(crate::ExecutionNodeRef(node as u32));
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        let mut queue = self.boundaries[index]
+            .provenance
+            .iter()
+            .copied()
+            .collect::<std::collections::VecDeque<_>>();
+        while let Some(reference) = queue.pop_front() {
+            if !seen.insert(reference.0) {
+                continue;
+            }
+            let node = self.provenance.get(reference.0 as usize)?;
+            if let crate::ProvenanceKind::Execution { node } = node.kind {
+                return Some(crate::ExecutionNodeRef(node));
+            }
+            queue.extend(node.antecedents.iter().copied());
+        }
+        None
+    }
+
+    /// Whether the gap at boundary `index` is doubt about how the plan reads
+    /// the effects of `execution`: a boundary of that execution, of one that
+    /// launches it (a wrapper, or the shell that expands its words), or of
+    /// one it launches, such as its hooks. A boundary of a separate command
+    /// beside it does not count. Nor does one placed only at a part of the
+    /// request's script outside the commands that launch `execution`, such
+    /// as `source ./env.sh` or `eval "$(tool)"` before `mv /etc /tmp`. A
+    /// boundary that names neither an execution nor a script span, such as a
+    /// limit, may stand for any part of the call and counts.
+    pub fn boundary_doubts_execution(
+        &self,
+        index: usize,
+        execution: crate::ExecutionNodeRef,
+    ) -> bool {
+        match self.boundary_execution(index) {
+            Some(owner) => {
+                self.execution_launches(owner, execution)
+                    || self.execution_launches(execution, owner)
+            }
+            None => {
+                let spans = self.boundary_script_spans(index);
+                spans.is_empty()
+                    || self.launch_chain_spans(execution).iter().any(|launch| {
+                        spans
+                            .iter()
+                            .any(|span| span.start < launch.end && launch.start < span.end)
+                    })
+            }
+        }
+    }
+
+    /// The spans of the request's script that the provenance of boundary
+    /// `index` names.
+    fn boundary_script_spans(&self, index: usize) -> Vec<crate::ByteSpan> {
+        let mut seen = std::collections::BTreeSet::new();
+        let mut pending = self.boundaries[index].provenance.clone();
+        let mut spans = Vec::new();
+        while let Some(reference) = pending.pop() {
+            if !seen.insert(reference.0) {
+                continue;
+            }
+            let Some(node) = self.provenance.get(reference.0 as usize) else {
+                continue;
+            };
+            if let crate::ProvenanceKind::SourceSpan { start, end } = node.kind {
+                spans.push(crate::ByteSpan { start, end });
+            }
+            pending.extend(node.antecedents.iter().copied());
+        }
+        spans
+    }
+
+    /// The script spans of `execution` and of every execution that launches
+    /// it.
+    fn launch_chain_spans(&self, execution: crate::ExecutionNodeRef) -> Vec<crate::ByteSpan> {
+        self.launch_chain(execution)
+            .into_iter()
+            .filter_map(|node| self.execution_graph.nodes.get(node.0 as usize)?.source_span)
+            .collect()
+    }
+
+    /// Whether `ancestor` is `node` or launches it, directly or through
+    /// other executions.
+    fn execution_launches(
+        &self,
+        ancestor: crate::ExecutionNodeRef,
+        node: crate::ExecutionNodeRef,
+    ) -> bool {
+        self.launch_chain(node).contains(&ancestor)
+    }
+
+    /// `node` and every execution that launches it. Cycle edges re-enter an
+    /// active node and add no launcher.
+    fn launch_chain(
+        &self,
+        node: crate::ExecutionNodeRef,
+    ) -> std::collections::BTreeSet<crate::ExecutionNodeRef> {
+        let mut chain = std::collections::BTreeSet::new();
+        let mut pending = vec![node];
+        while let Some(current) = pending.pop() {
+            if chain.insert(current) {
+                pending.extend(
+                    self.execution_graph
+                        .edges
+                        .iter()
+                        .filter(|edge| edge.to == current && !edge.cycle)
+                        .map(|edge| edge.from),
+                );
+            }
+        }
+        chain
+    }
+
     /// Derive effect IDs in one batch. Check references before indexing and hash
     /// each referenced subject once; duplicate groups span the entire plan.
     pub fn expected_effect_ids(&self) -> Result<Vec<crate::EffectId>, Vec<crate::ValidationError>> {

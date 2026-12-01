@@ -1,125 +1,109 @@
 # Configuration
 
-nah keeps global guard state, trust, activations, records, caches, and user
-guard proposals under `~/.nah/`. Commands own its protected state; the
-`~/.nah/guards/` subtree is an inert proposal area agents may edit.
+nah keeps global guard state, nap state, records, and session ledgers under `~/.nah/`.
+Commands own that protected state. On a managed install, the guard and nap
+state are machine-wide and root-owned instead (`nah docs security`).
 
 Run `nah tui` in an interactive terminal for the same protected configuration
 surface. It has these screens:
 
-- **Guards** starts in Type view, which groups built-ins by semantic family and
-  custom guards by name. Press `f` to cycle through Type, applied State, and
-  current Project views. Changes remain staged across views until Enter.
-  Custom activation shows a bounded preview of covered files and pins the
-  displayed path, scope, and full bundle hash; changed bytes are refused until
-  reviewed again.
-- **Projects** trusts the current directory or revokes a selected trusted root.
+- **Guards** lists each guard with how many of its rules are on. Right shows
+  its rules. Space toggles a rule. On a guard row it turns every rule on if
+  any are off, or turns them all off if all are on. `self` has no switch.
+  `d` returns the selection to its defaults, `D` every rule, and `S` turns
+  every rule on. Enter applies.
 - **Runtimes** installs, refreshes, or removes nah-owned integration wiring.
 - **Log** keeps separate 200-row views for decisions and blocks. Rows name the
-  runtime; runtime, verdict, and `/` text filters compose. Details summarize
-  retained failures.
+  runtime and deciding rule. Runtime, outcome, and `/` text filters compose.
+  `s` summarizes recorded delegations, blocks and their guards, and evaluation
+  failures with any recorded verdicts.
 
 The TUI links to each runtime's `runtime-*` topic. `nah tui` is protected from
 invocation through agent tool calls.
 
 ## Built-in guards
 
-Factory defaults follow proven risk; context-dependent protections require
-opt-in.
-`nah guards` shows live state and `nah docs guards` adds defaults and examples:
+Each rule is on or off, with a default; a guard is the group its rules
+belong to. `self` has no permanent switch. The rules off by default block
+operations whose danger depends on context nah cannot see. `nah guards`
+shows live state and `nah docs guards` adds examples:
 
 ```sh
 nah guards
 nah docs guards
 ```
 
-A human can change one built-in or custom guard:
+A human turns one rule, or every rule of a guard, on or off, turns every
+rule on with the strict preset, or returns every rule to its default:
 
 ```sh
-nah guard disable git-hard-reset
-nah guard enable corp-api --user
+nah rule off work/changes-discard
+nah guard on work
+nah guards strict
+nah guards reset
 ```
 
-Disabling removes only that rule; another guard may still block, and otherwise
-the call delegates. Structural self-protection has no persistent switch. Scope
-same-named custom guards with `--user` or `--project <root>`; built-ins are
-global.
+Turning a rule off removes only that rule; another may still block. Built-in
+settings are per user, or machine-wide on a managed install: nothing in a
+repository changes what nah enforces.
 
-New default-on `secrets-store-destroy` is independent of optional
-`secrets-store-delete`: existing delete overrides do not disable permanent
-destruction protection after upgrading. Change or reset each by its own name.
-
-Global choices live in `~/.nah/built-ins.json`. V2 stores sorted explicit
-overrides; missing names use factory defaults. Nah reads v1 without rewriting
-and writes v2 on the next guard change. Retired guard names are unknown names:
-saved ones are ignored with a warning, and guard commands reject them.
-If the file cannot be read, is malformed or conflicting, or has an unsupported
-version, built-ins run at factory defaults and self-protection stays active. Saved
+On a user install, choices live in `~/.nah/built-ins.json`. A managed
+install keeps the same file in its root-owned directory, where only root
+repairs or changes it (`nah docs security`). V4 stores each rule switched
+away from its default. Unknown saved rules are ignored with a warning, and
+commands reject unknown names. If the file cannot be read, is malformed or
+conflicting, has an unsupported version, or a 1.x file cannot be converted,
+built-ins run at factory defaults and self-protection stays active. Saved
 opt-in choices are suspended until the file is repaired. Each call reports an
 evaluation failure to the runtime and records the filename and error code;
 `--fail-closed` blocks calls that would otherwise delegate. `nah guards` and
-guard changes reject invalid state. Repair the file to recover saved choices,
-or delete it and reapply your choices. TUI `D` restores built-in defaults and
-disables custom guards.
+guard changes, including reset, reject invalid state. Repair the file to
+recover saved choices, or delete it and reapply your choices.
 
-Configuration can only add or remove blocks; it cannot authorize a tool call.
+Configuration can only add or remove blocks, never authorize a call.
 
-## Tighten a project before trust
+## Upgrade from nah 1.x
 
-A repository may add `.nah/project.toml`:
+A managed install converts nothing and starts at shipped defaults. On a user
+install, the first 2.0 process to load nah's settings converts a 1.x
+`~/.nah/built-ins.json` and an active nap once, keeping `built-ins.json.1x`.
+Each choice becomes the rule states that block what it blocked. `nah guards`
+lists every choice that does not carry exactly, with its notice:
 
-```toml
-enable-guards = ["secrets-env", "git-hard-reset"]
-```
+- A rule that holds two 1.x guards set differently is on, so it still blocks
+  all both blocked; turn it off with `nah rule off`.
+- With `fs-outside-workspace-delete` on, a recursive delete inside a working
+  directory no Git repository holds no longer blocks: that directory is now
+  the project.
 
-This file can only enable named built-in guards. It cannot disable guards or
-define executable code. Unknown names warn on every affected decision. A
-malformed or unreadable file adds no project guards; the globally enabled
-guards still run. An explicit global operator disable wins over a project
-enablement. A default-off guard with no explicit global override may still be
-enabled by the project.
+Commands given a 1.x guard name reject it and name the rules it became.
 
-## Trust project guards
+nah 2.0 reads no `.nah/project.toml`. In a project that has one, the first
+hook reply that carries nah's notes, or the first `nah hook <runtime> status`,
+says once that it is not read. Turn on the rules it enabled for your user with
+`nah rule on <guard/rule>`.
 
-Project guards under `.nah/guards/` remain inert until a human runs the
-matching command:
+For each supported runtime, rerun `nah hook <runtime> install`. `status`
+reports `reinstall required` until the wiring includes 2.0's post-call hooks.
+In Codex, trust the new hooks in `/hooks`.
 
-```sh
-nah trust /absolute/project/root
-nah guard enable <name> --project /absolute/project/root
-```
-
-The home directory itself cannot be a project root because its
-`~/.nah/guards/` path belongs to user guards.
-
-Trust must be an out-of-band human action. nah blocks visible agent attempts
-to invoke `nah trust`, `nah untrust`, or mutate the trust database through
-guarded tools. Revoke a root and all enabled project guards tied to it with:
-
-```sh
-nah untrust /absolute/project/root
-```
-
-Activation pins the manifest, executable, and declared data. Changed bytes
-require re-enabling. An unreadable activation database, or an activated bundle
-that is missing, changed, untrusted, or cannot be cataloged, adds an evaluation
-failure. The decision still completes and delegates unless another guard or
-self-protection blocks. Malformed inactive proposals only warn. `nah nap all`
-skips custom guards with the rest of non-permanent enforcement.
-
-User guards live under `~/.nah/guards/<name>` and do not require project
-trust, but they still require activation. See `nah docs extending`. Use
-`nah guards` to inspect discovered and activated custom guard state without
-changing it.
+Nah 2.0 runs no custom guards, so a guard nah 1.x ran blocks nothing after the
+upgrade. While `~/.nah/activations.json` lists one, `nah guards`, the TUI's
+Guards tab and every `nah hook <runtime> install` name it and where its files
+are. Move what it protected into your agent runtime's own permission rules or
+another tool, then delete `~/.nah/activations.json` to clear the notice. nah
+never runs, changes or deletes those files.
 
 ## Temporary operator maintenance
 
-Run `nah nap` in a separate interactive terminal when you intentionally want
-an agent to change protected nah configuration. It pauses self-protection
+On a managed install, only root naps, for the accounts it names; see
+`nah docs security`. Otherwise, run `nah nap` in a separate interactive
+terminal when you intentionally want an agent to change protected nah
+configuration. It pauses self-protection
 globally for 10 minutes while guards remain active. Use
-`nah nap <guard>...` to pause only the named guards while self-protection and
-every other guard stay active, and `nah nap all` only when every non-permanent
-intercepted call should delegate to the runtime. Use `nah wake` to resume
+`nah nap <guard|guard/rule>...` to pause only those while
+self-protection and everything else stay active, and `nah nap all` only when
+every non-permanent intercepted call should delegate to the runtime. Use `nah wake` to resume
 immediately.
 
 The window applies to every project and concurrent session using the same
@@ -127,14 +111,34 @@ The window applies to every project and concurrent session using the same
 tampered nap state fails awake; see `nah docs security` for the protection
 boundary.
 
-While a nap is active, `nah tui` banners every screen with which enforcement or
-guards are paused and how long is left, and `w` there confirms the same wake. The TUI
-cannot start or extend a nap.
+While a nap is active, `nah tui` shows what is paused and how long is left.
+Expanded rule rows show `[z]` when paused. The banner shows pauses of
+self-protection. Press `w` to confirm ending the nap.
+
+## Tamper evidence
+
+An agent running as your account can edit `~/.nah`: the decision log, and
+the session ledgers whose loss resets session memory. `nah tamper-evidence
+on` (off by default; `off` needs an operator terminal) also writes each
+decision to journald (Linux) or the unified log (macOS), which only root can
+erase: its ID, outcome, runtime and the SHA-256 of its `audit.jsonl` line,
+not the command (`journalctl SYSLOG_IDENTIFIER=nah`). An edited line no
+longer matches its entry; a deleted one leaves an entry with no line in
+`audit.jsonl` or the `old_logs/` archives compaction moves lines to, as do
+lines past the archives' 64 MiB and records whose `~/.nah` append failed
+after the witness. It cannot protect session memory without root; a
+managed install keeps that append-only (`nah docs security`).
+
+Costs: administrators can read the system log, macOS puts it in diagnostic
+bundles, and it keeps days, not an archive. A failed write never changes a
+decision: the call's record says what failed, and `nah tamper-evidence` and
+`nah hook <runtime> status` report it. macOS does not tell a sender that a
+unified-log entry was lost.
 
 ## Runtime configuration
 
-`nah hook <runtime> install` changes only nah-owned integration entries and
-preserves unrelated runtime configuration. Each runtime has loading, trust,
+`nah hook <runtime> install` changes nah-owned wiring, including its consent
+entries in Hermes, and preserves unrelated configuration. Each runtime has loading, trust,
 and coverage limitations that nah cannot repair. Read `nah docs runtimes` and
 the selected `runtime-*` topic before relying on the hook.
 

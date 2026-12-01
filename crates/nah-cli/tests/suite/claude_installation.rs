@@ -45,7 +45,7 @@ fn is_nah_handler(handler: &Value) -> bool {
                 if hook == "hook"
                     && claude == "claude"
                     && run == "run"
-                    && strict == "--strict"
+                    && (strict == "--strict" || strict == "--settle")
         ))
 }
 
@@ -66,7 +66,7 @@ fn run_installed_hook(
     tool: &str,
     tool_input: Value,
 ) -> std::process::Output {
-    let mut child = Command::new(handler["command"].as_str().unwrap())
+    let mut child = crate::support::isolated_command(handler["command"].as_str().unwrap())
         .args(
             handler["args"]
                 .as_array()
@@ -105,6 +105,8 @@ fn install_runs_the_real_hook_and_uninstall_preserves_other_settings() {
     let home = support::test_temp_path(home_temp.path());
     let home = home.as_path();
     let project = repo(home);
+    // The secret file the read below must not disclose.
+    std::fs::write(project.join(".env"), "FAKE_KEY=not-a-real-secret\n").unwrap();
     let settings_path = home.join(".claude/settings.json");
     std::fs::create_dir_all(settings_path.parent().unwrap()).unwrap();
     let original = json!({
@@ -152,6 +154,22 @@ fn install_runs_the_real_hook_and_uninstall_preserves_other_settings() {
     assert!(installed_again.status.success(), "{installed_again:?}");
     assert_eq!(std::fs::read(&settings_path).unwrap(), first_bytes);
     assert_eq!(nah_handlers(&settings(home)).len(), 1);
+
+    let mut without_settlement = settings(home);
+    without_settlement["hooks"]
+        .as_object_mut()
+        .unwrap()
+        .remove("PostToolBatch");
+    std::fs::write(
+        &settings_path,
+        serde_json::to_vec_pretty(&without_settlement).unwrap(),
+    )
+    .unwrap();
+    let stale = nah(home, &["hook", "claude", "status"]);
+    assert!(String::from_utf8_lossy(&stale.stdout).contains("reinstall required"));
+    let reinstalled = nah(home, &["hook", "claude", "install"]);
+    assert!(reinstalled.status.success(), "{reinstalled:?}");
+    assert_eq!(std::fs::read(&settings_path).unwrap(), first_bytes);
 
     let mut narrowed = settings(home);
     let nah_group = narrowed["hooks"]["PreToolUse"]
@@ -416,6 +434,19 @@ fn install_and_uninstall_remove_nah_0x_hooks_without_touching_other_handlers() {
                 .iter()
                 .any(is_nah_handler)
         });
+    // The current post-call handlers replace the 0.x handlers.
+    let hooks = configured["hooks"].as_object_mut().unwrap();
+    for event in ["PostToolUse", "PostToolUseFailure", "PostToolBatch"] {
+        let post = hooks.remove(event).unwrap();
+        assert!(
+            post.as_array().unwrap().iter().all(|group| group["hooks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(is_nah_handler)),
+            "{post}"
+        );
+    }
     assert_eq!(configured, kept);
 
     std::fs::write(&settings_path, &original_bytes).unwrap();
@@ -508,4 +539,92 @@ fn install_rejects_a_symlinked_lock_file() {
     assert_eq!(installed.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&installed.stderr).contains("claude-hook-lock-failed"));
     assert_eq!(std::fs::read_to_string(&target).unwrap(), "unchanged\n");
+}
+
+/// `--managed` routes to the managed installer, which runs only as root and
+/// only for Claude Code here, and never falls through to the user install;
+/// its options are refused without it.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn managed_options_never_reach_the_user_install() {
+    let home_temp = tempfile::tempdir().unwrap();
+    let home = support::test_temp_path(home_temp.path());
+    let home = home.as_path();
+    // Run with no terminal, as root under MDM may: the managed commands are
+    // gated by root, not by the user installers' operator terminal.
+    let refusal = |args: &[&str], code: &str| {
+        let output = Command::new(env!("CARGO_BIN_EXE_nah"))
+            .args(args)
+            .env("HOME", home)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(2), "{args:?}: {stderr}");
+        assert!(
+            stderr.starts_with("nah: managed install refused: ")
+                && stderr.trim_end().ends_with(&format!(": {code}")),
+            "{args:?}: {stderr}"
+        );
+    };
+    // The test runs as an ordinary account, so it is never root.
+    refusal(
+        &["hook", "claude", "install", "--managed", "--user", "agent"],
+        "managed-not-root",
+    );
+    refusal(
+        &[
+            "hook",
+            "claude",
+            "install",
+            "--managed",
+            "--user",
+            "agent",
+            "--fail-open",
+        ],
+        "managed-not-root",
+    );
+    refusal(
+        &["hook", "claude", "uninstall", "--managed"],
+        "managed-not-root",
+    );
+    for runtime in ["cursor", "pi", "opencode", "amp"] {
+        refusal(
+            &["hook", runtime, "install", "--managed", "--user", "agent"],
+            "managed-unsupported-runtime",
+        );
+        refusal(
+            &["hook", runtime, "uninstall", "--managed"],
+            "managed-unsupported-runtime",
+        );
+    }
+    let output = nah(home, &["hook", "claude", "install", "--exclusive"]);
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("--managed"));
+    // Without `--managed`, `--user` names the one account whose own hook
+    // root changes, acting as that account; only root may.
+    let account_refusal = |args: &[&str], code: &str| {
+        let output = nah(home, args);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(4), "{args:?}: {stderr}");
+        assert!(
+            stderr.trim_end().ends_with(&format!(": {code}")),
+            "{args:?}: {stderr}"
+        );
+    };
+    for args in [
+        ["hook", "claude", "install", "--user", "agent"].as_slice(),
+        &["hook", "pi", "install", "--fail-open", "--user", "agent"],
+        &["hook", "codex", "uninstall", "--user", "agent"],
+        &["hook", "amp", "uninstall", "--user", "agent"],
+    ] {
+        account_refusal(args, "managed-not-root");
+    }
+    account_refusal(
+        &[
+            "hook", "pi", "install", "--user", "agent", "--user", "agent2",
+        ],
+        "hook-user-not-one",
+    );
+    assert!(!home.join(".claude").exists());
 }

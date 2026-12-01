@@ -1,6 +1,6 @@
 use super::accumulation::push_dependency;
-use super::{BoundCallable, Callbacks, Composition, CompositionWalk, InstanceEnv, find_import};
-use crate::linker::Resolution;
+use super::{BoundCallable, Callbacks, Composition, CompositionWalk, InstanceEnv};
+use crate::linker::{Resolution, find_import};
 use crate::module::{ModuleFile, ModuleRegistry};
 use effinterp_engine::{
     Assurance, CallEdge, CallableValue, ClassEntry, FunctionEntry, ObjectIdentity, ResolvedObject,
@@ -735,7 +735,7 @@ pub(super) fn bound_callable(
             });
         }
         if let Some((head, member)) = name.split_once('.')
-            && let Some(binding) = find_import(&importer.summary, head)
+            && let Some(binding) = find_import(importer, head)
         {
             return Some(BoundCallable::External {
                 module: binding.module.clone(),

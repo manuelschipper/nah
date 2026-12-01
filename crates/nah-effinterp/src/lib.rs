@@ -7,6 +7,8 @@ mod plan_view;
 // Recognizes runtime-CLI identity over the shared label classifiers.
 pub mod runtime_cli;
 
+pub use effinterp_engine::program_roles::package_manager;
+
 #[allow(clippy::disallowed_types)]
 mod path_observation;
 // Demanded source bytes for the engine. It serves the
@@ -16,12 +18,18 @@ mod path_observation;
 #[allow(clippy::disallowed_types)]
 mod source_observation;
 
-pub use {annotate::annotate_plan_effects, observation_request::plan_observation_request};
 pub use {
+    annotate::annotate_plan_effects,
+    annotate::listed_selection::{FolderLinks, LinkOut, links_leading_out},
+    observation_request::plan_observation_request,
+};
+pub use {
+    bridge::startup_code::{StartupCode, StartupProgram},
     bridge::{
-        AdapterRefusal, EvidenceBudget, GapOwner, ObservedHost, Projection, RefusalKind,
-        SelectedInput, ShippedGuardPolicy, SourceLanguage, observed_environment, observed_host,
-        plan_evidence, project_guard_evidence,
+        AdapterRefusal, DependencyLookalike, EvidenceBudget, GapOwner,
+        INSTALLED_PROGRAM_KEY_PREFIX, ObservedHost, Projection, RefusalKind, SelectedInput,
+        ShippedGuardPolicy, SourceLanguage, dependency_lookalikes, names_pathspec,
+        observed_environment, observed_host, plan_evidence, project_guard_evidence,
     },
     source_observation::{
         DeclaredSource, DeclaredSourceObservations, SourceObservation, SourceProvider,
@@ -32,4 +40,15 @@ pub fn producer_identity() -> &'static str {
     env!("NAH_EFFINTERP_PRODUCER_IDENTITY")
 }
 
-pub use effinterp_engine::{InvocationDeadline, ObservationBudget, ObservationResolver};
+pub use effinterp_engine::program_roles::{
+    ProgramCapability, ProgramMode, interpreter_mode, shell_has_capability, wrapper_has_capability,
+};
+
+pub use effinterp_engine::{
+    AnalysisLimits, ArchiveInventory, ArchiveMember, DEFERRED_LAUNCH_MODEL, DETACHED_LAUNCH_MODEL,
+    InvocationDeadline, ObservationBudget, ObservationResolver, ShellCommandOrder,
+    archive_member_plan, bash_initial_syntax_error, literal_kill_pid, positive_pid,
+    read_archive_inventory, resolved_symlink_target, sed_substitution, shell_commands_in_walk_cuts,
+    shell_disowned_commands, shell_reported_background_pid, systemd_private_tmp_value,
+    systemd_timer_service,
+};

@@ -1,0 +1,3 @@
+[
+  {"program":"pnpm","role":"folder_printer","source":"https://pnpm.io/cli/store#path; https://pnpm.io/10.x/settings; https://pnpm.io/10.x/npmrc; https://github.com/pnpm/pnpm/tree/v10.34.9","note":"The folder is stated for the pnpm package's own bin/pnpm.cjs launcher of releases 10.34.6 to 10.34.9 when an absolute or home-relative store folder comes from the command line, the workspace manifest, the npm_config_* environment or an npm-style configuration file, every configuration layer, including the two npm files in the installation of the Node.js that PATH selects, is known, and no pnpmfile, config dependency or pin of another release applies; the default store depends on which folder the project can hard link into.","cache_arguments":[["store","path"]]}
+]

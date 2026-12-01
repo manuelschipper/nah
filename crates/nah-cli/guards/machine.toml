@@ -1,0 +1,10 @@
+protects = "Nah won't let the agent wreck your computer: home and personal folders, system folders, disks, and the running system."
+
+description = '''
+`machine` covers the computer outside the project. By default it blocks
+recursive deletes under your home and outside the project, with temporary
+and cache exemptions. Recursive deletes outside home are opt-in. Its rules
+also stop changes to system files, writes to raw disks, shutdowns, and fork bombs.
+'''
+
+response = "Block. The message says what would be lost or stopped, and names a safer step the agent can take, or the operator's command."

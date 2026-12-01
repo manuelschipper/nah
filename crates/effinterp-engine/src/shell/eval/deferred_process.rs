@@ -13,7 +13,7 @@ use crate::models::StdinValue;
 use crate::nest::Transition;
 use crate::shell::lex::ShellSpan;
 use crate::shell::shell_env::{ArrayValue, DeferredProcess, ShellEnv};
-use crate::shell::{Converted, Shell, analyze_shell_with_env};
+use crate::shell::{CapturedName, Converted, Shell, analyze_shell_with_env};
 use crate::word::{Word, WordPart};
 
 use super::redirection::descriptor_word;
@@ -53,6 +53,8 @@ impl Shell<'_> {
             both: false,
             read_effect: None,
             write_effect: None,
+            alternative_reads: (0, 0),
+            alternative_writes: (0, 0),
         });
         child.stdout_channel = Some(stage);
         // What the body's builtins print into the channel is collected for
@@ -60,13 +62,15 @@ impl Shell<'_> {
         child.captured_values = Some(Rc::default());
         env.channel_bytes
             .borrow_mut()
-            .insert(stage, Some(Word::literal("")));
+            .insert(stage, Some((Word::literal(""), true)));
         env.deferred.push(DeferredProcess {
             source: source.into(),
             span,
             stage,
             child: Box::new(child),
             condition: builder.current_condition(),
+            code_reads_from: builder.code_read_count(),
+            pipeline_stage: None,
         });
         Some(stage)
     }
@@ -83,6 +87,7 @@ impl Shell<'_> {
         conditional: bool,
     ) {
         let source = &self.source[span.start as usize..span.end as usize];
+        env.jobs.launch(None, None);
         let Some(stage) = self.defer_process(builder, env, source, span) else {
             return;
         };
@@ -93,7 +98,11 @@ impl Shell<'_> {
         child.background_depth += 1;
         let Some(name) = name else {
             for array in env.arrays.values_mut() {
-                *array = ArrayValue::Unknown(Vec::new());
+                *array = ArrayValue::Unknown {
+                    read: Vec::new(),
+                    file_lines: false,
+                    precmd_tail: Vec::new(),
+                };
             }
             env.channel_bytes.borrow_mut().insert(stage, None);
             self.opaque_boundary(
@@ -129,6 +138,8 @@ impl Shell<'_> {
                 both: false,
                 read_effect: None,
                 write_effect: None,
+                alternative_reads: (0, 0),
+                alternative_writes: (0, 0),
             });
             elements.push(Converted {
                 word: descriptor_word(descriptor),
@@ -140,13 +151,20 @@ impl Shell<'_> {
                 pending_assigns: Vec::new(),
                 unresolved_default_override: false,
                 unquoted_substitution: false,
-                captured_name_hidden: false,
+                captured_name: CapturedName::Visible,
                 quoted_substitution: false,
+                expanded_writes: None,
             });
         }
         if conditional {
-            env.arrays
-                .insert(name.into(), ArrayValue::Unknown(Vec::new()));
+            env.arrays.insert(
+                name.into(),
+                ArrayValue::Unknown {
+                    read: Vec::new(),
+                    file_lines: false,
+                    precmd_tail: Vec::new(),
+                },
+            );
             self.opaque_boundary(
                 builder,
                 BoundaryReason::UNSUPPORTED_SHELL_SYNTAX,
@@ -162,10 +180,14 @@ impl Shell<'_> {
 
     /// Walk every deferred process recorded so far as a launched nested shell,
     /// under the condition it was deferred in, reading the bytes its channel was
-    /// given on standard input.
+    /// given on standard input. The body runs beside everything after its
+    /// start, which the walk has already met, so a write of the body that may
+    /// reach code read since then leaves the bytes that code ran unknown.
     pub(in crate::shell) fn finish_deferred(&self, builder: &mut PlanBuilder, env: &mut ShellEnv) {
         for mut process in std::mem::take(&mut env.deferred) {
             let node = self.span_node(builder, process.span);
+            let code_reads = process.code_reads_from..builder.code_read_count();
+            let writes_from = builder.source_write_count();
             if let Some(condition) = &process.condition {
                 builder.push_condition(condition.clone());
             }
@@ -184,21 +206,60 @@ impl Shell<'_> {
                     .get(&process.stage)
                     .cloned()
                     .flatten();
+                let spelled = content.as_ref().is_some_and(|(_, spelled)| *spelled);
                 process.child.stdin = Some(StdinValue {
+                    spelled,
+                    captured_file: None,
                     paths: None,
                     piped: true,
                     file: None,
-                    word: content.unwrap_or_else(|| Word::new(vec![WordPart::Unknown])),
+                    word: content
+                        .map(|(word, _)| word)
+                        .unwrap_or_else(|| Word::new(vec![WordPart::Unknown])),
                     provenance: vec![node],
                 });
-                analyze_shell_with_env(
-                    builder,
-                    self.nest,
-                    &process.source,
-                    &mut process.child,
-                    Some(frame.scope),
-                    self.depth + 1,
-                );
+                if let Some(position) = process.pipeline_stage {
+                    builder.push_pipeline_stage(position);
+                }
+                // A loop reading the paths the body prints asks for them.
+                let item_loop = env
+                    .channel_item_loops
+                    .borrow_mut()
+                    .remove(&process.stage)
+                    .filter(|_| {
+                        crate::shell::loop_values::producer_prints_to_loop(&process.source)
+                    });
+                let records = builder.stdout_path_record_count();
+                let previous_consumer = item_loop
+                    .as_ref()
+                    .map(|item_loop| builder.stdout_paths_consumer.replace(item_loop.consumer()));
+                let mut walk = |builder: &mut PlanBuilder| {
+                    analyze_shell_with_env(
+                        builder,
+                        self.nest,
+                        &process.source,
+                        &mut process.child,
+                        Some(frame.scope),
+                        self.depth + 1,
+                    )
+                };
+                match &item_loop {
+                    Some(item_loop) => item_loop.walk_producer(builder, self.nest.budget, walk),
+                    None => walk(builder),
+                };
+                if let Some(previous) = previous_consumer {
+                    builder.stdout_paths_consumer = previous;
+                }
+                if let Some(item_loop) = &item_loop
+                    && let Some(printed) = builder.sole_stdout_paths_since(records).cloned()
+                {
+                    crate::shell::loop_values::state_printed_item_deletes(
+                        builder, &printed, item_loop,
+                    );
+                }
+                if process.pipeline_stage.is_some() {
+                    builder.pop_pipeline_stage();
+                }
                 // The operand values `echo` and `printf` wrote, and what a
                 // program copied from a here-string: bytes of the channel no
                 // process of the body states. Whoever holds the descriptor
@@ -257,6 +318,19 @@ impl Shell<'_> {
                     });
                 }
                 frame.end(builder);
+            }
+            if builder.code_reads_rewritten(
+                code_reads,
+                writes_from..builder.source_write_count(),
+                |resource, path| self.nest.source_mutation_may_alias(resource, path),
+            ) {
+                self.opaque_boundary(
+                    builder,
+                    BoundaryReason::UNRECOVERABLE_SOURCE,
+                    BoundaryClass::Unresolved,
+                    "a process substitution may rewrite code read while it runs",
+                    process.span,
+                );
             }
             if process.condition.is_some() {
                 builder.pop_condition();

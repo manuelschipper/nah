@@ -5,6 +5,7 @@
 use effinterp_proto::SqlDialect;
 
 use super::sql_client_commands::ClientMetaGrammar;
+use super::sql_client_output::PrintedRows;
 use super::{MYSQL_SCHEMES, PG_SCHEMES};
 
 /// How a client reads its non-option operands.
@@ -81,6 +82,11 @@ pub(super) struct ClientSpec {
     pub(super) output: &'static [&'static str],
     /// Other value flags; they select nothing this model tracks.
     pub(super) values: &'static [&'static str],
+    /// Value flags inherited from the root command and accepted on either side of the verb.
+    pub(super) persistent_values: &'static [&'static str],
+    pub(super) persistent_switches: &'static [&'static str],
+    /// Whether the client reads pflag boolean and shorthand values.
+    pub(super) pflag: bool,
     pub(super) switches: &'static [&'static str],
     /// Flags that print usage or a version, and exit.
     pub(super) help: &'static [&'static str],
@@ -110,6 +116,12 @@ pub(super) struct ClientSpec {
     pub(super) region: &'static [&'static str],
     /// Flags selecting a named connection from the client's configuration.
     pub(super) named_connection: &'static [&'static str],
+    /// The layout the client prints query rows in by default, where this
+    /// model reproduces it.
+    pub(super) printed_rows: Option<PrintedRows>,
+    /// Options other than its SQL, script and connection options that leave
+    /// `printed_rows` as it is; any other option may change the layout.
+    pub(super) layout_kept_by: &'static [&'static str],
 }
 
 /// The empty client spec each SQL client spec starts from with
@@ -130,6 +142,9 @@ pub(super) const BASE_CLIENT_SPEC: ClientSpec = ClientSpec {
     url_schemes: &[],
     output: &[],
     values: &[],
+    persistent_values: &[],
+    persistent_switches: &[],
+    pflag: false,
     switches: &[],
     help: &[],
     attached_only: &[],
@@ -146,6 +161,8 @@ pub(super) const BASE_CLIENT_SPEC: ClientSpec = ClientSpec {
     account: &[],
     region: &[],
     named_connection: &[],
+    printed_rows: None,
+    layout_kept_by: &[],
 };
 
 impl ClientSpec {
@@ -163,6 +180,7 @@ impl ClientSpec {
             self.url,
             self.output,
             self.values,
+            self.persistent_values,
         ] {
             flags.extend_from_slice(group);
         }
@@ -174,12 +192,32 @@ impl ClientSpec {
         flags
     }
 
+    /// Whether `option` leaves the printed row layout as it is: an option
+    /// that selects SQL, a script or the connection, or one `layout_kept_by`
+    /// names.
+    pub(super) fn keeps_row_layout(&self, option: &str) -> bool {
+        [
+            self.sql,
+            self.startup_sql,
+            self.files,
+            self.startup_files,
+            self.db,
+            self.host,
+            self.port,
+            self.url,
+            self.layout_kept_by,
+        ]
+        .iter()
+        .any(|options| options.contains(&option))
+    }
+
     /// Every flag the argv scan reads as valueless: switches, help, and the
     /// flags whose value is only ever attached to the flag word.
     pub(super) fn known_flags(&self) -> Vec<&'static str> {
         let mut flags = Vec::new();
         for group in [
             self.switches,
+            self.persistent_switches,
             self.help,
             self.attached_only,
             self.no_stdin,
@@ -263,6 +301,24 @@ pub(super) const PSQL: ClientSpec = ClientSpec {
     scheme: Some("postgresql"),
     substitution: Substitution::Psql,
     single_command_args: true,
+    printed_rows: Some(PrintedRows::PsqlAligned),
+    layout_kept_by: &[
+        "-U",
+        "--username",
+        "-v",
+        "--set",
+        "--variable",
+        "-X",
+        "--no-psqlrc",
+        "-w",
+        "--no-password",
+        "-W",
+        "--password",
+        "-1",
+        "--single-transaction",
+        "-q",
+        "--quiet",
+    ],
     ..BASE_CLIENT_SPEC
 };
 
@@ -484,6 +540,23 @@ pub(super) const SQLITE: ClientSpec = ClientSpec {
     help: &["-help", "--help", "-version", "--version"],
     operands: Operands::FileThenSql,
     single_command_args: true,
+    printed_rows: Some(PrintedRows::SqliteList),
+    layout_kept_by: &[
+        "-bail",
+        "--bail",
+        "-batch",
+        "--batch",
+        "-list",
+        "--list",
+        "-noheader",
+        "--noheader",
+        "-nofollow",
+        "--nofollow",
+        "-readonly",
+        "--readonly",
+        "-safe",
+        "--safe",
+    ],
     ..BASE_CLIENT_SPEC
 };
 
@@ -576,6 +649,20 @@ pub(super) const COCKROACH_SQL: ClientSpec = ClientSpec {
         "--watch",
         "--cluster-name",
     ],
+    persistent_values: &[
+        "--log",
+        "--log-config-file",
+        "--log-config-vars",
+        "--log-dir",
+        "--log-file-max-size",
+        "--log-file-verbosity",
+        "--log-group-max-size",
+        "--no-color",
+        "--redactable-logs",
+        "--sql-audit-dir",
+    ],
+    persistent_switches: &["--logtostderr", "--verbose", "-v"],
+    pflag: true,
     switches: &[
         "--insecure",
         "--echo-sql",

@@ -9,7 +9,28 @@ use nah_proto::observation::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 
+use super::gap_classes::GapCheck;
+use super::git_content_selection::{change_leaves_add_candidates, stages_git_add_selection};
 use super::guard_host_facts::observed_git_root;
+use nah_proto::labels::Sensitivity;
+use nah_proto::labels::lexical_path::{lexically_contains, same_path};
+
+/// Whether the earlier staging change `change` writes or deletes `path`.
+fn staging_change_reaches(
+    change: &nah_proto::observation::StagingChange,
+    path: &str,
+    platform: nah_proto::ctx::Platform,
+) -> bool {
+    match change.operation {
+        nah_proto::observation::StagingOperation::Write { .. } => {
+            same_path(&change.path, path, platform)
+        }
+        nah_proto::observation::StagingOperation::Delete { recursive } => {
+            same_path(&change.path, path, platform)
+                || recursive && lexically_contains(&change.path, path, platform)
+        }
+    }
+}
 
 /// Nah's labels for the host filesystem selections the plan's effects make,
 /// answered from the observation this conversion binds: the path
@@ -39,6 +60,21 @@ pub(super) struct ObservedLabels<'a> {
         effinterp_proto::ResourceExpr,
         BTreeSet<effinterp_matcher::LabelId>,
     )>,
+    /// The labels each write leaves in the file it names, from what flows
+    /// into it, for a later Git staging selection that takes the file.
+    pub(super) written: BTreeMap<effinterp_proto::EffectId, Vec<nah_proto::labels::Sensitivity>>,
+}
+
+pub(super) fn file_content_labels(
+    observation: &Observation,
+) -> Option<&BTreeMap<nah_proto::ctx::AbsolutePath, nah_proto::labels::Sensitivity>> {
+    observation
+        .facts()
+        .iter()
+        .find_map(|fact| match fact.value() {
+            ObservationValue::CredentialFiles { labels } => Some(labels),
+            _ => None,
+        })
 }
 
 impl ObservedLabels<'_> {
@@ -64,7 +100,7 @@ impl ObservedLabels<'_> {
                         path,
                         &selected,
                         self.view.authority().home(),
-                        platform,
+                        self.view.path_identity(selected.as_str()),
                         false,
                     )])
                 }),
@@ -85,28 +121,227 @@ impl ObservedLabels<'_> {
         &self,
         id: &effinterp_proto::EffectId,
     ) -> Option<BTreeSet<effinterp_matcher::LabelId>> {
-        let effect = self
-            .view
+        let paths = self.git_content_paths(id, GapCheck::Danger)?;
+        Some(Self::sensitivity_label_ids(
+            &paths.into_values().flatten().collect::<Vec<_>>(),
+        ))
+    }
+
+    /// The names a staging block can tell the user to leave out.
+    pub(super) fn staged_secret_paths(&self) -> BTreeMap<usize, Vec<String>> {
+        self.view
             .plan()
             .effects
             .iter()
-            .find(|effect| &effect.id == id)?;
+            .enumerate()
+            .filter(|(_, effect)| stages_git_add_selection(effect))
+            .filter_map(|(index, effect)| {
+                let paths = self.git_content_paths(&effect.id, GapCheck::Danger)?;
+                Some((
+                    index,
+                    paths
+                        .into_iter()
+                        .filter_map(|(path, labels)| {
+                            labels
+                                .iter()
+                                .any(|label| {
+                                    matches!(
+                                        label,
+                                        Sensitivity::EnvironmentSecret
+                                            | Sensitivity::CredentialSecret
+                                            | Sensitivity::KeyMaterial
+                                    )
+                                })
+                                .then_some(path)
+                        })
+                        .collect(),
+                ))
+            })
+            .collect()
+    }
+
+    /// The staging selections that take only environment files Git already
+    /// holds, each with those files: a `git add`, commit or stash selection
+    /// that takes at least one file labelled `EnvironmentSecret`, where
+    /// every such file is one the `HEAD` commit holds
+    /// (`ObservationValue::CommittedFiles`) and no earlier step of the call
+    /// writes or deletes. Staging, committing or stashing a change to such a
+    /// file stores it where its earlier content already is. What the file
+    /// holds is not read for this. A call that also prints Git contents
+    /// (`git add -A && git diff --cached`, `git stash && git stash show -p`)
+    /// or holds a Git step Nah does not read gets none: what such a step
+    /// shows after the call's own staging is not observed, and it may print
+    /// the staged change.
+    /// Excuse check: any gap that can run before the selection, of any
+    /// domain, and any Git gap in the call, defeats it.
+    pub(super) fn staging_only_committed_environment_files(&self) -> BTreeMap<usize, Vec<String>> {
+        use super::git_content_selection::{may_precede, staging_changes};
+        use super::shell_order::shell_effects_spelled_in_order;
+        use super::startup_sources::file_mutation;
+        let Some(committed) = self
+            .observation
+            .facts()
+            .iter()
+            .find_map(|fact| match fact.value() {
+                ObservationValue::CommittedFiles { paths } => Some(paths),
+                _ => None,
+            })
+        else {
+            return BTreeMap::new();
+        };
+        let plan = self.view.plan();
+        let prints_environment_file = |effect: &effinterp_proto::Effect| {
+            effect.operation.as_str() == "git.read"
+                && effect.attributes.contains_key("disclosure")
+                && self
+                    .git_content_paths(&effect.id, GapCheck::Excuse)
+                    .is_none_or(|paths| {
+                        paths
+                            .values()
+                            .any(|labels| labels.contains(&Sensitivity::EnvironmentSecret))
+                    })
+        };
+        // A Git step Nah does not read, such as `git format-patch --stdout`,
+        // may print the staged change as well. A staging call takes its
+        // selection before anything else it does (`may_precede`), so a gap
+        // of its own (`git commit --no-edit`) cannot. The hooks a commit may
+        // run are a process gap, not a Git one.
+        let staging_calls = plan
+            .effects
+            .iter()
+            .filter(|effect| stages_git_add_selection(effect))
+            .map(|effect| effect.execution)
+            .collect::<BTreeSet<_>>();
+        if plan.effects.iter().any(prints_environment_file)
+            || plan.boundaries.iter().enumerate().any(|(index, boundary)| {
+                boundary
+                    .domains
+                    .iter()
+                    .any(|domain| domain.0.as_str() == "git")
+                    && plan
+                        .boundary_execution(index)
+                        .is_none_or(|execution| !staging_calls.contains(&execution))
+            })
+        {
+            return BTreeMap::new();
+        }
+        let platform = self.view.authority().platform();
+        plan.effects
+            .iter()
+            .enumerate()
+            // Pathspecs Nah could not read (`--pathspec-from-file=.env`,
+            // unknown magic) leave the selection's own reads unknown.
+            .filter(|(_, effect)| {
+                stages_git_add_selection(effect)
+                    && effect.attributes.get("content_pathspec_unknown")
+                        != Some(&effinterp_proto::AttrValue::Bool(true))
+            })
+            .filter_map(|(index, effect)| {
+                let paths = self.git_content_paths(&effect.id, GapCheck::Excuse)?;
+                // A step Nah cannot read that may run first may have put
+                // anything in the file, whatever the gap's domains say:
+                // `sops -d -i .env` and `op inject -o .env` leave only a
+                // credential or network gap.
+                if plan.boundaries.iter().enumerate().any(|(boundary, _)| {
+                    may_precede(plan, effect, plan.boundary_execution(boundary).map(|node| node.0))
+                }) {
+                    return None;
+                }
+                let (described, _) = staging_changes(plan, effect);
+                // Any earlier step that may change what the path holds,
+                // also one the staging changes do not describe, such as the
+                // hard link of `ln -f .env.local .env`.
+                let changed_first = |path: &str| {
+                    plan.effects.iter().any(|other| {
+                        file_mutation(other) && matches!(
+                            &other.resource,
+                            effinterp_proto::ResourceExpr::Concrete {
+                                identity: effinterp_proto::ResourceIdentity::FsPath { path: changed },
+                            } if same_path(changed, path, platform)
+                        ) && may_precede(plan, effect, Some(other.execution.0))
+                            && !shell_effects_spelled_in_order(plan, effect, other)
+                    })
+                };
+                let environment = paths
+                    .into_iter()
+                    .filter(|(_, labels)| labels.contains(&Sensitivity::EnvironmentSecret))
+                    .map(|(path, _)| path)
+                    .collect::<Vec<_>>();
+                (!environment.is_empty()
+                    && environment.iter().all(|path| {
+                        committed.iter().any(|held| held.as_str() == path)
+                            && !changed_first(path)
+                            && !described
+                                .iter()
+                                .any(|(_, change)| staging_change_reaches(change, path, platform))
+                    }))
+                .then_some((index, environment))
+            })
+            .collect()
+    }
+
+    /// The files a broad Git read takes, each with the labels its content
+    /// carries beyond its name. These filenames describe initial state.
+    /// Possible filesystem or Git changes leave which files the invocation
+    /// prints unestablished, except what a staging selection takes, which
+    /// the observer answers for after the writes and deletes earlier calls
+    /// make (`staging_changes`): a file one of them writes carries the labels
+    /// of what was written into it last, and of every write that may have
+    /// come after. Named-path evidence stands independently of this
+    /// observation. A change in a call that starts after this one, such as
+    /// the commit in `git add -A && git commit`, cannot alter what it
+    /// selected. `check` says how the caller reads the answer: as what the
+    /// selection stages (a danger check), or as proof that it leaves a
+    /// named file out (an excuse check).
+    fn git_content_paths(
+        &self,
+        id: &effinterp_proto::EffectId,
+        check: GapCheck,
+    ) -> Option<BTreeMap<String, Vec<nah_proto::labels::Sensitivity>>> {
+        use super::git_content_selection::{
+            earlier_changes, may_precede, observed_paths, ordered_intent, staging_changes,
+        };
+        let effect = self.view.effect_with_id(id)?;
         if !effect.attributes.contains_key("content_selection") {
             return None;
         }
         let unknown_pathspec = effect.attributes.get("content_pathspec_unknown")
             == Some(&effinterp_proto::AttrValue::Bool(true));
-        // These filenames describe initial state. Possible filesystem or Git
-        // changes leave which files the invocation prints unestablished;
-        // named-path evidence stands independently of this observation.
-        if self.view.plan().boundaries.iter().any(|boundary| {
-            // Unknown pathspec magic widens this read to repository candidates;
-            // its boundary must not erase the positive inclusion they add.
+        let plan = self.view.plan();
+        // What the selection stages is withheld by a gap that can come
+        // before it: as a danger, only one of the Git launch's own reading;
+        // as an excuse, any.
+        if plan.boundaries.iter().enumerate().any(|(index, boundary)| {
+            let execution = plan.boundary_execution(index).map(|node| node.0);
+            if !check.weighs(plan, effect, index) || !may_precede(plan, effect, execution) {
+                return false;
+            }
+            // The sudoers choice selects between separately modeled launches
+            // of this command. It does not change what this Git launch reads.
+            if sudo_target_choice(plan, index).is_some()
+                && plan.execution_graph.edges.iter().any(|edge| {
+                    Some(edge.from.0) == execution
+                        && edge.to == effect.execution
+                        && edge.kind == effinterp_proto::ExecutionEdgeKind::ToolModel
+                        && !edge.cycle
+                })
+            {
+                return false;
+            }
+            // Unknown pathspec magic, or pathspecs read from a file, widen this
+            // read to repository candidates; its boundary must not erase the
+            // positive inclusion they add.
             if unknown_pathspec
                 && boundary.reason == effinterp_proto::BoundaryReason::UNRECOGNIZED_ARGUMENTS
                 && boundary.domains == [effinterp_proto::Domain::new("git")]
                 && boundary.affected_resource.as_ref() == Some(&effect.resource)
-                && boundary.detail.as_deref() == Some("git pathspec magic is not observed")
+                && matches!(
+                    boundary.detail.as_deref(),
+                    Some(
+                        "git pathspec magic is not observed"
+                            | "git add pathspecs from a file are not observed"
+                    )
+                )
                 && boundary
                     .provenance
                     .iter()
@@ -118,30 +353,119 @@ impl ObservedLabels<'_> {
                 .domains
                 .iter()
                 .any(|domain| matches!(domain.0.as_str(), "filesystem" | "git" | "process"))
-        }) || self.view.plan().effects.iter().any(|candidate| {
-            matches!(
-                candidate.operation.as_str(),
-                "filesystem.write" | "filesystem.move" | "filesystem.delete"
-            ) || candidate.operation.as_str().starts_with("git.")
-                && candidate.operation.as_str() != "git.read"
         }) {
             return None;
         }
-        let paths = super::git_content_selection::observed_paths(self.observation, effect)?;
-        Some(Self::sensitivity_label_ids(
-            &paths
+        let (described, others) = if stages_git_add_selection(effect) {
+            staging_changes(plan, effect)
+        } else {
+            (Vec::new(), earlier_changes(plan, effect))
+        };
+        let paths = observed_paths(plan, self.observation, effect)?;
+        if !others.iter().all(|change| {
+            ordered_intent(plan, change, effect)
+                || change_leaves_add_candidates(plan, change, Some(paths))
+        }) {
+            return None;
+        }
+        let platform = self.view.authority().platform();
+        let observed_content = super::git_content_selection::selection_in(plan, effect)
+            .filter(|(_, selection)| selection.kind.takes_worktree_files())
+            .and_then(|_| file_content_labels(self.observation));
+        Some(
+            paths
                 .iter()
                 .map(|path| {
-                    nah_proto::labels::sensitivity::sensitivity(
-                        path.as_str(),
-                        path,
-                        self.view.authority().home(),
-                        self.view.authority().platform(),
-                        false,
-                    )
+                    let observed = observed_content.and_then(|content| content.get(path).copied());
+                    let mut labels = observed
+                        .filter(|label| *label != Sensitivity::None)
+                        .into_iter()
+                        .collect::<Vec<_>>();
+                    for (change, described) in &described {
+                        if !staging_change_reaches(described, path.as_str(), platform) {
+                            continue;
+                        }
+                        match described.operation {
+                            nah_proto::observation::StagingOperation::Write { append, .. } => {
+                                if described.certain
+                                    && !append
+                                    && !super::label_propagation::partial_file_write(change)
+                                {
+                                    labels.clear();
+                                }
+                                for label in self.written.get(&change.id).into_iter().flatten() {
+                                    if !labels.contains(label) {
+                                        labels.push(*label);
+                                    }
+                                }
+                            }
+                            // A delete that may not run leaves what was written.
+                            nah_proto::observation::StagingOperation::Delete { .. }
+                                if described.certain =>
+                            {
+                                labels.clear()
+                            }
+                            nah_proto::observation::StagingOperation::Delete { .. } => {}
+                        }
+                    }
+                    let home = self.view.authority().home();
+                    let named = if observed.is_some() {
+                        nah_proto::labels::sensitivity::sensitivity_with_observed_content(
+                            path.as_str(),
+                            path,
+                            home,
+                            self.view.path_identity(path.as_str()),
+                        )
+                    } else {
+                        nah_proto::labels::sensitivity::sensitivity(
+                            path.as_str(),
+                            path,
+                            home,
+                            self.view.path_identity(path.as_str()),
+                            false,
+                        )
+                    };
+                    if named != Sensitivity::None && !labels.contains(&named) {
+                        labels.push(named);
+                    }
+                    (path.as_str().to_owned(), labels)
                 })
-                .collect::<Vec<_>>(),
-        ))
+                .collect(),
+        )
+    }
+
+    /// Whether the file `path` that the `git add` read `effect` names is one
+    /// the add leaves out: what its own selection takes, once the call's
+    /// earlier changes have run, holds no secret file of that name. Git does not stage an ignored file it is
+    /// not forced to, an excluded one or one that already matches the index,
+    /// so the name alone stages no secret. Names are compared by file name,
+    /// so a differently spelled root still counts as staged.
+    /// Excuse check: any gap that can run before the add defeats it.
+    fn staging_leaves_out(&self, effect: &effinterp_proto::EffectId, path: &str) -> bool {
+        let (key, purpose) = nah_proto::observation::GIT_STAGING_PURPOSE;
+        let plan = self.view.plan();
+        let Some(read) = self.view.effect_with_id(effect) else {
+            return false;
+        };
+        if read.operation.as_str() != "filesystem.read"
+            || read.attributes.get(key) != Some(&effinterp_proto::AttrValue::String(purpose.into()))
+        {
+            return false;
+        }
+        let name = |path: &str| path.rsplit(['/', '\\']).next().unwrap_or(path).to_owned();
+        let identity = self.view.path_identity(path);
+        let named = name(path);
+        plan.effects
+            .iter()
+            .filter(|other| other.execution == read.execution && stages_git_add_selection(other))
+            .any(|selection| {
+                self.git_content_paths(&selection.id, GapCheck::Excuse)
+                    .is_some_and(|paths| {
+                        paths
+                            .keys()
+                            .all(|staged| !identity.same_name(&name(staged), &named))
+                    })
+            })
     }
 
     /// Record the labels `effect` resolved for one concrete path it selects.
@@ -175,6 +499,33 @@ impl ObservedLabels<'_> {
             .entry((effect.clone(), path.to_owned()))
             .or_default()
             .extend(Self::sensitivity_label_ids(content));
+    }
+
+    /// Record that `effect`'s link-following read of `selection` leaves it
+    /// and every project through a link (`NahLabel::LinkedOutsideTree`).
+    /// Like [`Self::record_labels_through_links`], it labels only this
+    /// effect's selection, after its other labels are recorded.
+    pub(super) fn record_linked_outside_tree(
+        &mut self,
+        effect: &effinterp_proto::EffectId,
+        selection: &effinterp_proto::ResourceExpr,
+    ) {
+        let label =
+            effinterp_matcher::LabelId(nah_proto::labels::NahLabel::LinkedOutsideTree.label_id());
+        if let effinterp_proto::ResourceExpr::Concrete {
+            identity: effinterp_proto::ResourceIdentity::FsPath { path },
+        } = selection
+        {
+            if let Some(labels) = self.paths.get_mut(&(effect.clone(), path.clone())) {
+                labels.insert(label);
+            }
+        } else if let Some((_, _, labels)) = self
+            .selections
+            .iter_mut()
+            .find(|(owner, recorded, _)| owner == effect && recorded == selection)
+        {
+            labels.insert(label);
+        }
     }
 
     /// Record the labels `effect` resolved for a pattern or subtree selection.
@@ -287,34 +638,31 @@ impl ObservedLabels<'_> {
 
 impl ObservedLabels<'_> {
     /// Which side of the observed Git root a Git discard's selection names:
-    /// each path in its `selections` is the root or a named path, and the top
-    /// `:/` names is the root. With no observed root every path is a named
-    /// path, and the top is unknown. A selection the engine could not list
-    /// is unknown.
+    /// each path in its `selections` is the observed or explicitly named
+    /// root or a named path, and `:/` names the top. With neither kind of
+    /// root established, every path is a named path and the top is unknown.
+    /// A selection the engine could not list is unknown.
     fn git_selection_labels(
         &self,
         effect: &effinterp_proto::EffectId,
     ) -> Option<BTreeSet<effinterp_matcher::LabelId>> {
         use nah_proto::labels::NahLabel;
-        let effect = self
-            .view
-            .plan()
-            .effects
-            .iter()
-            .find(|candidate| &candidate.id == effect)?;
+        let effect = self.view.effect_with_id(effect)?;
         if effect.operation.as_str() == "git.read" {
             let effinterp_proto::ResourceExpr::Concrete {
                 identity:
                     effinterp_proto::ResourceIdentity::GitRepository {
-                        worktree: Some(worktree),
-                        ..
+                        worktree, git_dir, ..
                     },
             } = &effect.resource
             else {
                 return None;
             };
             if let Some(effinterp_proto::AttrValue::String(path)) = effect.attributes.get("path") {
-                return self.git_tree_path_labels(worktree, path);
+                // A bare repository has no working tree. Its explicit metadata
+                // path anchors the logical tree path's name, not a host file.
+                return self
+                    .git_tree_path_labels(worktree.as_deref().or(git_dir.as_deref())?, path);
             }
             return None;
         }
@@ -323,7 +671,13 @@ impl ObservedLabels<'_> {
         else {
             return None;
         };
-        let root = observed_git_root(self.view, self.observation, self.invocation_cwd, effect);
+        // Naming a worktree establishes its root independently of which
+        // metadata directory or index Git reads. This labels the selection,
+        // not a state proof: an unknown repository still has no state fact.
+        let root = match effect.attributes.get("content_work_tree") {
+            Some(effinterp_proto::AttrValue::String(path)) => Some(path.clone()),
+            _ => observed_git_root(self.view, self.observation, self.invocation_cwd, effect),
+        };
         let label = |label: NahLabel| effinterp_matcher::LabelId(label.label_id());
         let mut labels = BTreeSet::new();
         if effect.attributes.get("selects_top") == Some(&effinterp_proto::AttrValue::Bool(true)) {
@@ -359,6 +713,20 @@ impl effinterp_matcher::LabelProvider for ObservedLabels<'_> {
                 if resource.realm.is_host() =>
             {
                 self.path_labels(effect, path, resource.selection)
+                    .map(|mut labels| {
+                        if self.staging_leaves_out(effect, path) {
+                            labels.retain(|label| {
+                                !Self::sensitivity_label_ids(&[
+                                    nah_proto::labels::Sensitivity::EnvironmentSecret,
+                                    nah_proto::labels::Sensitivity::CredentialSecret,
+                                    nah_proto::labels::Sensitivity::KeyMaterial,
+                                    nah_proto::labels::Sensitivity::OtherSensitive,
+                                ])
+                                .contains(label)
+                            });
+                        }
+                        labels
+                    })
             }
             (effinterp_proto::ResourceIdentity::GitRepository { .. }, Some(effect)) => {
                 self.git_selection_labels(effect)
@@ -463,11 +831,13 @@ impl effinterp_matcher::LabelProvider for ObservedLabels<'_> {
             SelectionTarget::GitTreePath {
                 repository:
                     effinterp_proto::ResourceIdentity::GitRepository {
-                        worktree: Some(worktree),
-                        ..
+                        worktree, git_dir, ..
                     },
                 path,
-            } if !path.is_empty() => self.git_tree_path_labels(worktree, path),
+            } if !path.is_empty() => worktree
+                .as_deref()
+                .or(git_dir.as_deref())
+                .and_then(|repository| self.git_tree_path_labels(repository, path)),
             SelectionTarget::GitTreePath { .. } => None,
             // A disclosed whole environment holds an environment secret when
             // the observation found a catalogued credential name with a value,
@@ -482,7 +852,7 @@ impl effinterp_matcher::LabelProvider for ObservedLabels<'_> {
                     else {
                         continue;
                     };
-                    if !nah_proto::labels::is_credential_name(name) {
+                    if !nah_proto::labels::credential_name::is_credential_name(name) {
                         continue;
                     }
                     match observed {
@@ -527,4 +897,16 @@ impl effinterp_matcher::LabelProvider for ObservedLabels<'_> {
             LabelStatus::Known(labels.into_iter().collect())
         })
     }
+}
+
+/// The sudo execution whose choice between the caller's PATH and sudoers
+/// `secure_path` the boundary at `index` leaves open. The engine models each
+/// choice as a launch of its own (a tool model edge from that execution), so
+/// the boundary hides no effect beyond the ones those launches state.
+pub(super) fn sudo_target_choice(plan: &effinterp_proto::Plan, index: usize) -> Option<u32> {
+    let boundary = &plan.boundaries[index];
+    (boundary.reason == effinterp_proto::BoundaryReason::UNREAD_CONFIG
+        && boundary.detail.as_deref() == Some(effinterp_engine::SUDO_TARGET_PATH_BOUNDARY_DETAIL))
+    .then(|| plan.boundary_execution(index).map(|node| node.0))
+    .flatten()
 }

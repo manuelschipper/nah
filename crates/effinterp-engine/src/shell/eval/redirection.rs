@@ -2,26 +2,30 @@
 //! descriptors, which files and sockets they reach, and the literal output a
 //! redirect is predicted to write.
 
+use crate::program_roles::{ProgramCapability, shell_has_capability};
 use std::collections::{BTreeMap, HashMap};
 
 use effinterp_proto::{
     AttrValue, Boundary, BoundaryClass, BoundaryReason, CoverageLevel, Domain, Effect,
-    ExecutionNodeRef, Modality, Operation, Port, ProvenanceKind, ResourceExpr, ResourceIdentity,
+    ExecutionNodeRef, Modality, ObservationOutcome, Operation, PathKind, Port, ProvenanceKind,
+    ResourceExpr, ResourceIdentity,
 };
 
 use crate::builder::{PlanBuilder, ScriptInterpreter, WrittenSource};
 use crate::flow::{Descriptor, FlowRef};
 use crate::models::StdinValue;
 use crate::shell::lex::{RedirKind, Seg, ShellDupTarget, ShellSpan, WordTok};
-use crate::shell::parse::Simple;
+use crate::shell::parse::ShellSimpleCommand;
 use crate::shell::saturation_memos::variable_saturation_key;
 use crate::shell::shell_env::{ShellEnv, VarEntry};
 use crate::shell::{Converted, Redirects, Shell, build_redirections, parse};
 use crate::value::unresolved_resource;
 use crate::word::{Word, WordPart};
 
+use super::command_substitution::spelled_text;
 use super::literal_output;
-use super::variable_binding::bind_var;
+use super::variable_binding::bind_scalar_variable;
+use super::word_expansion::pathname_expansion::dotglob_patterns;
 
 /// Parameter name an allocated descriptor keeps while it flows through a
 /// variable. It stands for one descriptor number the shell chose.
@@ -112,7 +116,10 @@ pub(super) fn names_own_process_entry(tok: &WordTok, at: usize, env: &ShellEnv) 
 /// own cwd before the command runs, so a wrapper that changes the command's
 /// cwd (`env -C dir`) does not move it. Unknown unless both the target and
 /// that cwd are concrete.
-pub(super) fn redirected_file(target: Option<&WordTok>, cwd: Option<ResourceExpr>) -> Box<Word> {
+pub(in crate::shell) fn redirected_file(
+    target: Option<&WordTok>,
+    cwd: Option<ResourceExpr>,
+) -> Box<Word> {
     let path = target.and_then(static_path_text).and_then(|text| {
         match crate::paths::resolve_fs_word_with_cwd(&Word::literal(text), cwd) {
             ResourceExpr::Concrete {
@@ -126,7 +133,7 @@ pub(super) fn redirected_file(target: Option<&WordTok>, cwd: Option<ResourceExpr
 
 /// A redirection target spelled only from text that no expansion changes:
 /// quoted text, or unquoted text without a glob, brace or tilde.
-fn static_path_text(w: &WordTok) -> Option<String> {
+pub(super) fn static_path_text(w: &WordTok) -> Option<String> {
     let mut text = String::new();
     for seg in &w.segs {
         match seg {
@@ -147,7 +154,7 @@ fn static_path_text(w: &WordTok) -> Option<String> {
 
 /// The descriptors a command's redirections change: each redirected number,
 /// or `None` for a `{name}` descriptor.
-pub(super) fn redirected_descriptors(redirs: &[parse::Redir]) -> Vec<Option<u32>> {
+pub(super) fn redirected_descriptors(redirs: &[parse::ShellRedirection]) -> Vec<Option<u32>> {
     let mut descriptors = Vec::new();
     for redir in redirs {
         if redir.named_fd.is_some() {
@@ -231,7 +238,7 @@ fn word_descriptors(word: &Word, env: &ShellEnv) -> Vec<Descriptor> {
     descriptors
 }
 
-pub(super) fn descriptor_read_producer<'a>(
+pub(in crate::shell) fn descriptor_read_producer<'a>(
     redirections: impl DoubleEndedIterator<Item = &'a crate::flow::Redirection>,
     mut descriptor: Descriptor,
 ) -> Option<FlowRef> {
@@ -285,13 +292,6 @@ pub(super) fn descriptor_file_read<'a>(
     None
 }
 
-/// Whether a redirection target names a bash `/dev/tcp` or `/dev/udp` path.
-fn dev_socket_path(word: &Word, source: &WordTok) -> bool {
-    let socket = |text: &str| text.starts_with("/dev/tcp/") || text.starts_with("/dev/udp/");
-    word.as_literal().is_some_and(socket)
-        || matches!(source.segs.first(), Some(Seg::Literal { text, .. }) if socket(text))
-}
-
 fn socket_target(
     builder: &PlanBuilder,
     execution: Option<ExecutionNodeRef>,
@@ -300,13 +300,22 @@ fn socket_target(
 ) -> Option<(ResourceExpr, BTreeMap<String, AttrValue>, bool)> {
     // The shell interpreting this script opens a redirection before it runs
     // the command, so `sh -i >&/dev/tcp/…` in a bash script is bash's socket
-    // and `sh -c 'bash </dev/tcp/…'` is sh's missing file.
+    // and `dash -c 'bash </dev/tcp/…'` is dash's missing file.
     match builder.script_interpreter() {
-        ScriptInterpreter::Root | ScriptInterpreter::Program("bash" | "ksh" | "mksh") => {}
-        // The caller reports an unresolved runtime shell's `/dev` socket
-        // paths as a boundary before asking.
-        ScriptInterpreter::Program("sh" | "dash" | "zsh" | "ash")
-        | ScriptInterpreter::Unresolved => {
+        // A shell Nah cannot name may be bash, which opens the socket; one
+        // without the device fails the open and runs nothing, so the
+        // redirection is a possible socket (its effects are `May`). A named
+        // `sh` is one of them: bash on macOS and several Linux
+        // distributions, dash or ash on others. Only a shell named as one
+        // without the device skips it.
+        ScriptInterpreter::Root
+        | ScriptInterpreter::Program("sh")
+        | ScriptInterpreter::Unresolved => {}
+        ScriptInterpreter::Program(shell)
+            if shell_has_capability(shell, ProgramCapability::SocketRedirection) => {}
+        ScriptInterpreter::Program(shell)
+            if shell_has_capability(shell, ProgramCapability::NoSocketRedirection) =>
+        {
             return None;
         }
         // A program such as tmux, or a nesting with no interpreter evidence,
@@ -321,7 +330,9 @@ fn socket_target(
                     .flatten()
                 })
             });
-            if !command.is_some_and(|shell| matches!(shell, "bash" | "ksh" | "mksh")) {
+            if !command.is_some_and(|shell| {
+                shell_has_capability(shell, ProgramCapability::SocketRedirection)
+            }) {
                 return None;
             }
         }
@@ -403,24 +414,62 @@ fn unresolved_socket(
     )
 }
 
+/// Whether the subject spells out every byte a literal `echo`, `printf` or
+/// `cat` prints: `cmd` is the subject's own text (`Shell::spells_subject`),
+/// every word that ran is the command's own word unchanged by expansion, so
+/// no variable, alias or substitution supplied a byte, and `cat`'s stdin is
+/// spelled too.
+pub(super) fn spelled_output(
+    spells_subject: bool,
+    cmd: &ShellSimpleCommand,
+    name: Option<&str>,
+    converted: &[Converted],
+    stdin: Option<&StdinValue>,
+) -> bool {
+    // Each word is one the subject spells; a word missing is an option the
+    // command is read without (`exec::rejected_words`).
+    let read = |token: &WordTok| converted.iter().any(|word| word.span == token.span);
+    spells_subject
+        && converted.iter().all(|word| {
+            cmd.words.iter().any(|token| {
+                token.span == word.span
+                    && spelled_text(token)
+                        .is_some_and(|text| word.word.as_literal() == Some(text.as_str()))
+            })
+        })
+        && cmd.words.iter().filter(|token| read(token)).count() == converted.len()
+        && cmd
+            .words
+            .iter()
+            .filter(|token| !read(token))
+            .all(|token| spelled_text(token).is_some_and(|text| text.starts_with('-')))
+        && match name.map(|name| literal_output::system_twin(name).unwrap_or(name)) {
+            Some("echo" | "printf") => true,
+            Some("cat") => stdin.is_some_and(|stdin| stdin.spelled),
+            _ => false,
+        }
+}
+
 /// Record the exact file content written by a literal `echo`, `printf`, or
 /// heredoc-fed `cat` whose only redirection sends stdout to one file. A
-/// script written this way and executed later is analyzed from these bytes.
+/// script written this way and executed later is analyzed from these bytes;
+/// `spelled` is its `spelled_output`.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn predict_redirected_output(
     builder: &mut PlanBuilder,
     nest: &crate::nest::Nest<'_>,
     env: &ShellEnv,
-    cmd: &Simple,
+    cmd: &ShellSimpleCommand,
     name: Option<&str>,
     converted: &[Converted],
     stdin: Option<&StdinValue>,
-    redir_binds: &[(Option<u32>, Option<u32>)],
+    redirections: &[crate::flow::Redirection],
+    spelled: bool,
 ) {
-    let [(redir, (None, Some(slot)))] = cmd
+    let [(redir, flow)] = cmd
         .redirs
         .iter()
-        .zip(redir_binds.iter().copied())
+        .zip(redirections)
         .filter(|(redir, _)| redir.kind != RedirKind::HereDoc)
         .collect::<Vec<_>>()[..]
     else {
@@ -430,16 +479,50 @@ pub(super) fn predict_redirected_output(
         || redir.fd.is_some_and(|fd| fd != 1)
         || redir.named_fd.is_some()
         || redir.both
+        || flow.read_effect.is_some()
+        || flow.write_effect.is_none()
     {
         return;
     }
+    let slots = flow.writes(builder).collect::<Vec<_>>();
     // jq object literals and plain member assignments establish JSON members,
     // without claiming exact output bytes or any unobserved input members.
     if name == Some("jq")
         && redir.kind == RedirKind::Out
         && let Some(fields) = jq_written_fields(builder, nest, env, converted, stdin)
     {
-        builder.predict_written_json_fields(slot, &fields);
+        for &slot in &slots {
+            builder.predict_written_json_fields(slot, &fields);
+        }
+    }
+    if redir.kind == RedirKind::Out
+        && (!env.noclobber || redir.force)
+        && converted.get(1..).is_some_and(|arguments| arguments.iter().any(|arg| {
+            arg.word.parts.iter().any(|part| {
+                matches!(part, WordPart::Value(value) if value.background_launch().is_some())
+            })
+        }))
+        && env.redirections.is_empty()
+        && name.is_some_and(|name| !env.may_redefine(name))
+        && let Some(output) = literal_output::render_pid_words(
+            name,
+            &converted[1..].iter().map(|arg| &arg.word).collect::<Vec<_>>(),
+            nest.limits.max_source_bytes,
+        )
+        && let [WordPart::Value(value), tail @ ..] = output.parts.as_slice()
+        && matches!(tail, [] | [WordPart::Literal(_) ])
+        && tail.iter().all(|part| matches!(part, WordPart::Literal(text) if !text.is_empty() && text.bytes().all(|byte| byte == b'\n')))
+        && let Some(launch) = value.background_launch()
+    {
+        let newlines = match tail {
+            [WordPart::Literal(text)] => text.len(),
+            _ => 0,
+        };
+        for &slot in &slots {
+            if !redirect_targets_nonfile(builder, slot) {
+                builder.predict_written_pid(slot, launch, newlines);
+            }
+        }
     }
     // A file holding NUL bytes is not predicted shell source.
     let Some(content) = literal_output(name, converted, stdin, nest.limits.max_source_bytes)
@@ -447,12 +530,233 @@ pub(super) fn predict_redirected_output(
     else {
         return;
     };
-    builder.predict_written_content(
-        slot,
-        content.as_bytes(),
-        redir.kind == RedirKind::Append,
-        |resource, path| nest.source_mutation_may_alias(resource, path),
-    );
+    for slot in slots {
+        builder.predict_written_content(
+            slot,
+            content.as_bytes(),
+            redir.kind == RedirKind::Append,
+            spelled,
+            |resource, path| nest.source_mutation_may_alias(resource, path),
+        );
+    }
+}
+
+/// A PID file needs a destination that can retain regular file contents.
+fn redirect_targets_nonfile(builder: &PlanBuilder, slot: u32) -> bool {
+    let Some(ResourceExpr::Concrete {
+        identity: ResourceIdentity::FsPath { path },
+    }) = builder
+        .effect_at(slot as usize)
+        .filter(|effect| effect.realm.is_host())
+        .map(|effect| &effect.resource)
+    else {
+        return false;
+    };
+    let ObservationOutcome::Path(fact) = builder.budget().observe_path(path) else {
+        return false;
+    };
+    let kind = fact
+        .followed
+        .known()
+        .and_then(|target| target.kind.known())
+        .copied()
+        .unwrap_or(fact.kind);
+    matches!(kind, PathKind::Directory | PathKind::Fifo | PathKind::Other)
+}
+
+/// Mark the one file a command's stdout is redirected to when what the
+/// command prints is a compressed or archived stream spelled in code the
+/// request supplies (`crate::embedded_archive`): `printf` of an escaped
+/// format or of `%b` and an escaped argument, `echo -e`, or `base64 -d`,
+/// `openssl base64 -d` and `xxd -r -p` of a literal here-document,
+/// here-string or echoed text. `authored` says the command's own text is
+/// the request's, as the root shell, an `eval` or a `sh -c` of request text
+/// is. The printed text must also be spelled in the request's own text
+/// (`request`), so a value a sourced project file assigned is not marked:
+/// its span carries no scope that would tell it from the request's.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn mark_embedded_output(
+    builder: &mut PlanBuilder,
+    nest: &crate::nest::Nest<'_>,
+    cmd: &ShellSimpleCommand,
+    name: Option<&str>,
+    converted: &[Converted],
+    stdin: Option<&StdinValue>,
+    redirections: &[crate::flow::Redirection],
+    authored: bool,
+) {
+    if !authored {
+        return;
+    }
+    let [(redir, flow)] = cmd
+        .redirs
+        .iter()
+        .zip(redirections)
+        .filter(|(redir, _)| !matches!(redir.kind, RedirKind::HereDoc | RedirKind::HereString))
+        .collect::<Vec<_>>()[..]
+    else {
+        return;
+    };
+    if !matches!(redir.kind, RedirKind::Out | RedirKind::Append)
+        || redir.fd.is_some_and(|fd| fd != 1)
+        || redir.named_fd.is_some()
+        || redir.both
+        || flow.read_effect.is_some()
+        || flow.write_effect.is_none()
+    {
+        return;
+    }
+    let spelled = |text: &str| {
+        nest.subject_source
+            .is_some_and(|request| request.contains(text.trim_end_matches('\n')))
+    };
+    let words = converted
+        .iter()
+        .skip(1)
+        .map(|word| word.word.as_literal().filter(|text| spelled(text)))
+        .collect::<Option<Vec<_>>>();
+    let literal_stdin = || {
+        stdin
+            .filter(|stdin| stdin.file.is_none() && stdin.captured_file.is_none())
+            .and_then(|stdin| stdin.word.as_literal())
+            .filter(|text| spelled(text))
+    };
+    let base64 = |text: &str| crate::embedded_archive::decode_base64(text.as_bytes(), false);
+    let name = name.map(|name| literal_output::system_twin(name).unwrap_or(name));
+    let bytes = match (name, words.as_deref()) {
+        (Some("printf"), Some([format])) => escaped_bytes(format, Escapes::Printf),
+        (Some("printf"), Some(["%b", text])) => escaped_bytes(text, Escapes::Echo),
+        (Some("echo"), Some(["-e" | "-ne" | "-en", text])) => escaped_bytes(text, Escapes::Echo),
+        (Some("base64"), Some(["-d" | "-D" | "--decode"])) => literal_stdin().and_then(base64),
+        (Some("openssl"), Some([command, options @ ..]))
+            if openssl_base64_decode(command, options) =>
+        {
+            literal_stdin().and_then(base64)
+        }
+        (
+            Some("xxd"),
+            Some(["-r", "-p"] | ["-p", "-r"] | ["-rp"] | ["-pr"] | ["-r", "-ps"] | ["-ps", "-r"]),
+        ) => literal_stdin().and_then(|text| crate::embedded_archive::decode_hex(text.as_bytes())),
+        _ => None,
+    };
+    if let Some(bytes) = bytes.as_deref() {
+        let slots = flow.writes(builder).collect::<Vec<_>>();
+        let format = crate::embedded_archive::format(bytes);
+        for slot in slots {
+            if let Some(format) = format {
+                builder.set_effect_string_attribute(
+                    slot as usize,
+                    crate::embedded_archive::ATTRIBUTE,
+                    format,
+                );
+            }
+            if redir.kind == RedirKind::Out {
+                crate::embedded_archive::retain_write(builder, nest, slot as usize, bytes);
+            }
+        }
+    }
+}
+
+/// `openssl base64 -d` or `openssl enc -base64 -d` (also `-a`), with `-A`
+/// for single-line input allowed among the options.
+fn openssl_base64_decode(command: &str, options: &[&str]) -> bool {
+    let allowed: &[&str] = match command {
+        "base64" => &["-d", "-A"],
+        "enc"
+            if options
+                .iter()
+                .any(|option| matches!(*option, "-base64" | "-a")) =>
+        {
+            &["-d", "-A", "-a", "-base64"]
+        }
+        _ => return false,
+    };
+    options.contains(&"-d") && options.iter().all(|option| allowed.contains(option))
+}
+
+/// Which backslash escapes a command decodes, as Bash's builtins do.
+#[derive(Clone, Copy, PartialEq)]
+enum Escapes {
+    /// A `printf` format: octal `\NNN` of one to three digits, and `%%`.
+    Printf,
+    /// `echo -e` and printf's `%b` argument: octal only as `\0NNN`, and
+    /// `\c` ends the output; a bare `\NNN` stays as written.
+    Echo,
+}
+
+/// The bytes `text` prints under `escapes`, including `\xHH`; an escape
+/// the command does not know stays as written. `None` for a `printf`
+/// conversion other than `%%`, or a Unicode escape.
+fn escaped_bytes(text: &str, escapes: Escapes) -> Option<Vec<u8>> {
+    let mut bytes = Vec::with_capacity(text.len());
+    let mut rest = text.as_bytes();
+    while let [first, tail @ ..] = rest {
+        rest = tail;
+        match first {
+            b'%' if escapes == Escapes::Printf => match rest {
+                [b'%', tail @ ..] => {
+                    bytes.push(b'%');
+                    rest = tail;
+                }
+                _ => return None,
+            },
+            b'\\' => {
+                let (radix, max) = match (rest, escapes) {
+                    ([b'x', tail @ ..], _) => {
+                        rest = tail;
+                        (16, 2)
+                    }
+                    ([b'0', tail @ ..], Escapes::Echo) => {
+                        rest = tail;
+                        (8, 3)
+                    }
+                    ([b'0'..=b'7', ..], Escapes::Printf) => (8, 3),
+                    ([b'c', ..], Escapes::Echo) => break,
+                    ([b'u' | b'U', ..], _) => return None,
+                    ([escape, tail @ ..], _) => {
+                        rest = tail;
+                        match escape {
+                            b'n' => bytes.push(b'\n'),
+                            b't' => bytes.push(b'\t'),
+                            b'r' => bytes.push(b'\r'),
+                            b'a' => bytes.push(0x07),
+                            b'b' => bytes.push(0x08),
+                            b'e' | b'E' => bytes.push(0x1b),
+                            b'f' => bytes.push(0x0c),
+                            b'v' => bytes.push(0x0b),
+                            b'\\' => bytes.push(b'\\'),
+                            b'"' | b'\'' | b'?' if escapes == Escapes::Printf => {
+                                bytes.push(*escape)
+                            }
+                            _ => bytes.extend([b'\\', *escape]),
+                        }
+                        continue;
+                    }
+                    ([], _) => {
+                        bytes.push(b'\\');
+                        continue;
+                    }
+                };
+                let digits = rest
+                    .iter()
+                    .take(max)
+                    .take_while(|digit| char::from(**digit).is_digit(radix))
+                    .count();
+                if digits == 0 && radix == 16 {
+                    bytes.extend(b"\\x");
+                    continue;
+                }
+                let value = std::str::from_utf8(&rest[..digits])
+                    .ok()
+                    .and_then(|digits| u32::from_str_radix(digits, radix).ok())
+                    .unwrap_or(0);
+                bytes.push(u8::try_from(value).ok()?);
+                rest = &rest[digits..];
+            }
+            byte => bytes.push(*byte),
+        }
+    }
+    Some(bytes)
 }
 
 /// Constant members of jq's object output, including a right-hand object
@@ -608,6 +912,13 @@ fn jq_written_fields(
         .then(|| serde_json::Value::Object(fields.clone()).to_string())
 }
 
+pub(super) struct CopiedSource {
+    destination: ResourceExpr,
+    path: String,
+    source: WrittenSource,
+    plain_copy: bool,
+}
+
 /// Snapshot a plain copy's input before its write invalidates the old
 /// destination. Later changes to the source cannot change these bytes.
 pub(super) fn copied_file_source(
@@ -616,18 +927,27 @@ pub(super) fn copied_file_source(
     env: &ShellEnv,
     name: Option<&str>,
     converted: &[Converted],
-) -> Option<(ResourceExpr, String, WrittenSource)> {
-    if let Some(name @ ("cp" | "mv" | "install")) = name.and_then(|name| name.rsplit('/').next())
+) -> Option<CopiedSource> {
+    let spelling = name?.rsplit('/').next()?;
+    let name = crate::models::utility_base(spelling);
+    let install = name == "install";
+    let apple = builder.is_host_realm()
+        && nest
+            .context
+            .is_some_and(|context| context.os_dialect == effinterp_proto::OsDialect::Macos);
+    let gnu_install = install && (spelling != name || !apple);
+    if matches!(name, "cp" | "mv" | "install")
         && converted
             .first()
             .is_some_and(|head| crate::exec::established_program(&head.word))
-        && !env.functions.contains_key(name)
-        && !env.aliases.contains_key(name)
-        && !env.function_alternatives.contains_key(name)
-        && !env.alias_alternatives.contains_key(name)
+        && !env.functions.contains_key(spelling)
+        && !env.aliases.contains_key(spelling)
+        && !env.function_alternatives.contains_key(spelling)
+        && !env.alias_alternatives.contains_key(spelling)
         && !env.unread_alias_names
-        && !env.unread_aliases.contains(name)
-        && let Some((source, destination, directory)) = copy_operands(converted, name == "install")
+        && !env.unread_aliases.contains(spelling)
+        && let Some((source, destination, directory)) =
+            copy_operands(converted, install, gnu_install)
         && source
             .word
             .as_literal()
@@ -666,13 +986,22 @@ pub(super) fn copied_file_source(
         } else {
             destination
         };
-        Some((destination, path, source))
+        Some(CopiedSource {
+            destination,
+            path,
+            source,
+            plain_copy: name != "mv",
+        })
     } else {
         None
     }
 }
 
-fn copy_operands(converted: &[Converted], install: bool) -> Option<(&Converted, Word, bool)> {
+fn copy_operands(
+    converted: &[Converted],
+    install: bool,
+    gnu_install: bool,
+) -> Option<(&Converted, Word, bool)> {
     let mut operands = converted.get(1..)?;
     let mut directory = None;
     while let Some(option) = operands.first()?.word.as_literal() {
@@ -683,28 +1012,29 @@ fn copy_operands(converted: &[Converted], install: bool) -> Option<(&Converted, 
         if !option.starts_with('-') {
             break;
         }
-        if install
-            && matches!(
-                option,
+        if install && option.starts_with("--") {
+            let (name, attached) = option
+                .split_once('=')
+                .map_or((option, None), |(name, value)| (name, Some(value)));
+            let name = if gnu_install {
+                crate::models::gnu_install_long_option(name)?
+            } else {
+                name
+            };
+            if !matches!(
+                name,
                 "--mode" | "--owner" | "--group" | "--target-directory"
-            )
-        {
-            let value = operands.get(1)?.word.clone();
-            if option == "--target-directory" {
+            ) {
+                return None;
+            }
+            let (value, consumed) = match attached {
+                Some(value) => (Word::literal(value), 1),
+                None => (operands.get(1)?.word.clone(), 2),
+            };
+            if name == "--target-directory" {
                 directory = Some(value);
             }
-            operands = operands.get(2..)?;
-            continue;
-        }
-        if install
-            && ["--mode=", "--owner=", "--group=", "--target-directory="]
-                .iter()
-                .any(|prefix| option.starts_with(prefix))
-        {
-            if let Some(path) = option.strip_prefix("--target-directory=") {
-                directory = Some(Word::literal(path));
-            }
-            operands = &operands[1..];
+            operands = operands.get(consumed..)?;
             continue;
         }
         let flags = option.strip_prefix('-')?;
@@ -750,11 +1080,16 @@ fn copy_operands(converted: &[Converted], install: bool) -> Option<(&Converted, 
 pub(super) fn predict_copied_output(
     builder: &mut PlanBuilder,
     nest: &crate::nest::Nest<'_>,
-    copied_source: (ResourceExpr, String, WrittenSource),
+    copied_source: CopiedSource,
     execution: Option<ExecutionNodeRef>,
     effect_start: usize,
 ) {
-    let (destination, source_path, source) = copied_source;
+    let CopiedSource {
+        destination,
+        path,
+        source,
+        plain_copy,
+    } = copied_source;
     let [slot] = (effect_start..builder.effects_len())
         .filter(|&effect| {
             builder.effect_execution(effect) == execution
@@ -765,23 +1100,22 @@ pub(super) fn predict_copied_output(
     else {
         return;
     };
-    builder.predict_copied_content(slot as u32, source_path, source, |resource, path| {
+    builder.predict_copied_content(slot as u32, path, source, plain_copy, |resource, path| {
         nest.source_mutation_may_alias(resource, path)
     });
 }
 
-/// The write effect of the file each descriptor names after `redirections`
-/// apply in order, following descriptor copies.
-fn descriptor_file_writes(
-    redirections: &[crate::flow::Redirection],
-) -> HashMap<Descriptor, Option<u32>> {
+/// Each descriptor's file open after applying redirects and descriptor copies.
+fn descriptor_write_redirects<'a>(
+    redirections: impl IntoIterator<Item = &'a crate::flow::Redirection>,
+) -> HashMap<Descriptor, Option<&'a crate::flow::Redirection>> {
     let mut table = HashMap::new();
     for redir in redirections {
         let write = match (&redir.role, &redir.dup) {
             (crate::flow::RedirRole::Out | crate::flow::RedirRole::Append, _)
-                if redir.read_effect.is_none() =>
+                if redir.read_effect.is_none() && redir.write_effect.is_some() =>
             {
-                redir.write_effect
+                Some(redir)
             }
             (
                 crate::flow::RedirRole::Dup,
@@ -807,37 +1141,47 @@ fn descriptor_file_writes(
 /// Bytes a literal `echo` or `printf` sends to a file through a descriptor
 /// a group or `exec N>file` left open extend the file's predicted content. Any
 /// other command running while such a descriptor is open may write to it,
-/// so the file's content becomes unknown.
+/// so the file's content becomes unknown. `spelled` is the output's
+/// `spelled_output`.
 pub(super) fn predict_descriptor_output(
     builder: &mut PlanBuilder,
     nest: &crate::nest::Nest<'_>,
     inherited: &[crate::flow::Redirection],
     local: &[crate::flow::Redirection],
     output: Option<&str>,
+    spelled: bool,
 ) {
-    let mut open: Vec<u32> = descriptor_file_writes(inherited)
-        .into_iter()
-        .filter_map(|(_, write)| write)
+    let mut open: Vec<u32> = descriptor_write_redirects(inherited)
+        .into_values()
+        .flatten()
+        .flat_map(|redir| redir.writes(builder))
         .collect();
     open.sort_unstable();
     open.dedup();
     if open.is_empty() {
         return;
     }
-    let stdout = descriptor_file_writes(&[inherited, local].concat())
+    let stdout = descriptor_write_redirects(inherited.iter().chain(local))
         .get(&Descriptor::Number(1))
         .copied()
         .flatten();
+    let directory_alternative =
+        stdout.is_some_and(|redir| redir.alternative_writes.0 != redir.alternative_writes.1);
+    let stdout = stdout
+        .map(|redir| redir.writes(builder).collect::<Vec<_>>())
+        .unwrap_or_default();
     let output = output.filter(|output| !output.contains('\0'));
     for slot in open {
         match output {
-            Some(output) if stdout == Some(slot) => {
-                builder.extend_written_content(slot, Some(output.as_bytes()), |resource, path| {
-                    nest.source_mutation_may_alias(resource, path)
-                })
-            }
+            Some(output) if stdout.contains(&slot) => builder.extend_written_content(
+                slot,
+                Some(output.as_bytes()),
+                spelled,
+                directory_alternative,
+                |resource, path| nest.source_mutation_may_alias(resource, path),
+            ),
             Some(_) => {}
-            None => builder.extend_written_content(slot, None, |resource, path| {
+            None => builder.extend_written_content(slot, None, false, false, |resource, path| {
                 nest.source_mutation_may_alias(resource, path)
             }),
         }
@@ -850,7 +1194,7 @@ impl Shell<'_> {
     /// the flow builder can bind a stage port to that effect.
     /// `{var}<...` opens a new descriptor and binds its identity to `var`.
     #[allow(clippy::too_many_arguments)]
-    fn allocate_descriptor(
+    pub(super) fn allocate_descriptor(
         &self,
         builder: &mut PlanBuilder,
         env: &mut ShellEnv,
@@ -872,7 +1216,7 @@ impl Shell<'_> {
                 env.unset.contains(name),
             ));
         }
-        bind_var(
+        bind_scalar_variable(
             builder,
             env,
             name.to_string(),
@@ -897,7 +1241,7 @@ impl Shell<'_> {
         &self,
         builder: &mut PlanBuilder,
         env: &mut ShellEnv,
-        cmd: &Simple,
+        cmd: &ShellSimpleCommand,
         persist_fds: bool,
         persist: bool,
         conditional: bool,
@@ -912,6 +1256,7 @@ impl Shell<'_> {
         let mut working = env.socket_fds.clone();
         let mut dup_sockets = HashMap::new();
         let mut scoped_variables = Vec::new();
+        let mut target_writes = Vec::new();
         for (index, redir) in cmd.redirs.iter().enumerate() {
             if redir.kind == RedirKind::HereDoc {
                 // `exec {var}<<EOF` and `exec 3<<EOF` leave the body readable
@@ -994,6 +1339,7 @@ impl Shell<'_> {
                     redirected_descriptors(&cmd.redirs[..index])
                 },
             );
+            let expanded_from = builder.source_write_count();
             let mut converted_target = redir
                 .target
                 .as_ref()
@@ -1003,9 +1349,10 @@ impl Shell<'_> {
                         .converted_targets
                         .remove(&(target.span.start, target.span.end))
                         .unwrap_or_else(|| {
-                            self.convert(builder, env, target, kind != RedirKind::Dup, true)
+                            self.convert_word(builder, env, target, kind != RedirKind::Dup, true)
                         })
                 });
+            target_writes.push((index, expanded_from..builder.source_write_count()));
             env.command_redirects = command_redirects;
             if persist && let Some(converted) = &mut converted_target {
                 self.apply_pending_assigns(builder, env, converted, conditional, guarded);
@@ -1018,7 +1365,7 @@ impl Shell<'_> {
                 if redir.dup == Some(ShellDupTarget::Close) {
                     let descriptor = env.vars.get(name).and_then(|entry| {
                         entry
-                            .word_in_condition(builder)
+                            .observed_word(builder, &env.chain_held)
                             .and_then(|word| word_descriptor(word, env))
                             .or_else(|| {
                                 entry
@@ -1041,16 +1388,25 @@ impl Shell<'_> {
                     };
                     descriptor
                 } else {
-                    self.allocate_descriptor(
+                    // An `exec {fd}<>…` that may not run leaves an unset name
+                    // unset, so a later `<&$fd` names no descriptor and fails
+                    // before its command runs: the binding is the only one
+                    // under which that command runs, as for zsh's `ztcp`.
+                    let unset = persist && !env.vars.contains_key(name.as_str());
+                    let descriptor = self.allocate_descriptor(
                         builder,
                         env,
                         name,
                         redir.span,
                         persist,
-                        conditional,
-                        guarded,
+                        conditional && !unset,
+                        guarded && !unset,
                         &mut scoped_variables,
-                    )
+                    );
+                    if unset && let Some(entry) = env.vars.get_mut(name.as_str()) {
+                        entry.word_condition = None;
+                    }
+                    descriptor
                 }
             } else {
                 Descriptor::Number(redir.fd.unwrap_or(default_fd))
@@ -1267,24 +1623,6 @@ impl Shell<'_> {
                 continue;
             };
             let converted = converted_target.unwrap();
-            // Whether a runtime's shell opens `/dev/tcp/…` as a socket or a
-            // file depends on which shell it is, and the runtime selected one
-            // Nah cannot recover.
-            if builder.script_interpreter() == ScriptInterpreter::Unresolved
-                && dev_socket_path(&converted.word, target)
-            {
-                self.opaque_boundary(
-                    builder,
-                    BoundaryReason::UNMODELED_DYNAMIC,
-                    BoundaryClass::Unresolved,
-                    "/dev socket redirection under a runtime shell Nah cannot resolve",
-                    redir.span,
-                );
-                working.remove(&fd);
-                dup_sockets.remove(&fd);
-                binds.push((None, None));
-                continue;
-            }
             let node = self.span_node(builder, target.span);
             if let Some((resource, attributes, dynamic)) =
                 socket_target(builder, execution, &converted.word, target)
@@ -1362,13 +1700,104 @@ impl Shell<'_> {
             working.remove(&fd);
             dup_sockets.remove(&fd);
             builder.declare_coverage(Domain::new("filesystem"), CoverageLevel::Full);
-            let resolved =
-                crate::paths::resolve_fs_word_with_cwd(&converted.word, env.cwd_resource.clone());
+            // A glob still needs its path selection so the observer can
+            // follow links to any protected file the redirect opens.
+            let resolve = |cwd: Option<&ResourceExpr>| {
+                (!matches!(converted.word.parts.as_slice(), [WordPart::Glob(_)]))
+                    .then(|| crate::paths::bound_shell_path(&converted.word, cwd))
+                    .flatten()
+                    .unwrap_or_else(|| {
+                        crate::paths::resolve_fs_word_with_cwd(&converted.word, cwd.cloned())
+                    })
+            };
+            let cwd_alternatives = match env.cwd_resource.as_ref() {
+                Some(ResourceExpr::Union { alternatives })
+                    if crate::paths::fs_word_uses_cwd(&converted.word)
+                        && crate::paths::directory_alternatives(alternatives) =>
+                {
+                    alternatives.as_slice()
+                }
+                _ => &[],
+            };
             // An unknown HOME beside the account home is one union. Each
             // alternative is its own open: a union is not labeled as the
             // protected file, and only a concrete path can be followed.
+            let mut resources = if cwd_alternatives.is_empty() {
+                crate::paths::separate_unresolved_path_union(resolve(env.cwd_resource.as_ref()))
+                    .into_iter()
+                    .map(|resource| (resource, None))
+                    .collect::<Vec<_>>()
+            } else {
+                cwd_alternatives
+                    .iter()
+                    .enumerate()
+                    .flat_map(|(arm, cwd)| {
+                        let condition = self.directory_arm_condition(
+                            builder,
+                            env,
+                            cwd,
+                            redir.span,
+                            arm,
+                            cwd_alternatives.len(),
+                        );
+                        crate::paths::separate_unresolved_path_union(resolve(Some(cwd)))
+                            .into_iter()
+                            .map(move |resource| (resource, Some(condition.clone())))
+                    })
+                    .collect()
+            };
+            let separate_cwds = !cwd_alternatives.is_empty();
+            // Under `dotglob` the one file a pattern names may be hidden: the
+            // open reads one of the pattern's readings, each an effect of its
+            // own. The pattern itself comes last, as the one the
+            // redirection's read and write stand for; its hidden readings'
+            // reads are `alternative_reads`.
+            let mut hidden_readings = 0;
+            if env.dotglob
+                && let [
+                    (
+                        ResourceExpr::Pattern {
+                            pattern: effinterp_proto::ResourcePattern::FsPath { glob, narrowing },
+                        },
+                        None,
+                    ),
+                ] = resources.as_slice()
+                && let Some(globs) = dotglob_patterns(glob)
+            {
+                hidden_readings = globs.len() - 1;
+                let narrowing = narrowing.clone();
+                resources = globs
+                    .into_iter()
+                    .rev()
+                    .map(|glob| {
+                        (
+                            ResourceExpr::Pattern {
+                                pattern: effinterp_proto::ResourcePattern::FsPath {
+                                    glob,
+                                    narrowing: narrowing.clone(),
+                                },
+                            },
+                            None,
+                        )
+                    })
+                    .collect();
+            }
+            let alternatives_start = builder.effects_len() as u32;
             let (mut read, mut write) = (None, None);
-            for mut resource in crate::paths::separate_unresolved_path_union(resolved) {
+            let last = resources.len().saturating_sub(1);
+            for (reading, (mut resource, condition)) in resources.into_iter().enumerate() {
+                if reading == hidden_readings || separate_cwds && reading == last {
+                    flows[index].alternative_reads =
+                        (alternatives_start, builder.effects_len() as u32);
+                }
+                if separate_cwds && reading == last {
+                    flows[index].alternative_writes =
+                        (alternatives_start, builder.effects_len() as u32);
+                }
+                let conditional_open = condition.is_some();
+                if let Some(condition) = condition {
+                    builder.push_condition(condition);
+                }
                 let observation =
                     crate::models::common::follow_final_link(builder, &mut resource, &[node]);
                 // A quoted variable or positional parameter is not expanded as a
@@ -1436,6 +1865,9 @@ impl Shell<'_> {
                         }
                     }
                 }
+                if conditional_open {
+                    builder.pop_condition();
+                }
             }
             // `exec N>file` leaves the file open for later literal writes, which
             // extend the content it holds right after the open.
@@ -1445,12 +1877,24 @@ impl Shell<'_> {
                 && (!conditional || cmd.compound_redirects)
                 && (cmd.compound_redirects || !matches!(fd, Descriptor::Number(0..=2)))
             {
-                builder.predict_written_content(
-                    write,
-                    b"",
-                    kind == RedirKind::Append,
-                    |resource, path| self.nest.source_mutation_may_alias(resource, path),
-                );
+                let (start, end) = flows[index].alternative_writes;
+                let slots = (start..end)
+                    .filter(|slot| {
+                        builder.effect_operation(*slot as usize) == Some("filesystem.write")
+                    })
+                    .chain([write])
+                    .collect::<Vec<_>>();
+                for write in slots {
+                    builder.predict_written_content(
+                        write,
+                        b"",
+                        kind == RedirKind::Append,
+                        // No byte is written yet; each later one keeps the mark
+                        // only if spelled too.
+                        true,
+                        |resource, path| self.nest.source_mutation_may_alias(resource, path),
+                    );
+                }
             }
             binds.push((read, write));
         }
@@ -1563,6 +2007,10 @@ impl Shell<'_> {
             builder.effects_len(),
             false,
         );
-        Redirects { binds, flows }
+        Redirects {
+            binds,
+            flows,
+            target_writes,
+        }
     }
 }

@@ -3,6 +3,7 @@
 //! launched and then changed by literal writes Nah can replay. Any other use
 //! of `sys.argv` leaves the vector unknown.
 
+use effinterp_proto::ResourceExpr;
 use rustpython_parser::ast::{self, Constant, Expr, Ranged, Stmt, UnaryOp};
 use rustpython_parser::text_size::TextRange;
 use rustpython_parser::{Mode, Parse, Tok, lexer::lex};
@@ -109,6 +110,28 @@ pub(super) fn argument_vector(
 
 fn is_argv(imports: &PythonImportNames, expr: &Expr) -> bool {
     imports.resolve_callee(expr).as_deref() == Some("sys.argv")
+}
+
+/// One launch word, when the caller has established that preceding code
+/// cannot change or expose the argument vector.
+pub(super) fn launch_word<'a>(
+    imports: &PythonImportNames,
+    expr: &Expr,
+    launch: &'a [ResourceExpr],
+) -> Option<&'a str> {
+    let Expr::Subscript(index) = expr else {
+        return None;
+    };
+    if !is_argv(imports, &index.value) {
+        return None;
+    }
+    let len = i64::try_from(launch.len().checked_sub(1)?).ok()?;
+    let index = index_literal(&index.slice)?;
+    let index = if index < 0 { index + len } else { index };
+    match launch.get(1..)?.get(usize::try_from(index).ok()?)? {
+        ResourceExpr::Literal { value } => Some(value),
+        _ => None,
+    }
 }
 
 enum Write {

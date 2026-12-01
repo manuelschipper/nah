@@ -10,8 +10,9 @@ use nah_proto::tool::CallSite;
 
 pub(crate) const CWD_KEY: &str = "effinterp-cwd";
 const ROOTS_KEY: &str = "effinterp-roots";
-const GUARDS_KEY: &str = "effinterp-project-guards";
 const SEARCH_PATH_KEY: &str = "effinterp-search-path";
+const SEARCH_PATHEXT_KEY: &str = "effinterp-search-pathext";
+const SEARCH_CURRENT_DIR_KEY: &str = "effinterp-search-current-directory";
 /// Ends the key of the link-following listing asked beside a path's
 /// no-follow one.
 pub(crate) const FOLLOWED_KEY_SUFFIX: &str = "-followed";
@@ -19,8 +20,10 @@ pub(crate) const FOLLOWED_KEY_SUFFIX: &str = "-followed";
 /// Request the stable host facts needed to annotate every effect in a plan.
 pub fn plan_observation_request(plan: &Plan, call_site: &CallSite) -> ObservationRequest {
     // Each path's answer: whether it lists descendants, whether an effect
-    // reads through the links below the path, and whether a move names it.
-    let mut paths = BTreeMap::<String, (bool, bool, bool)>::new();
+    // reads through the links below the path, whether a move names it, and
+    // whether a recursive delete selects through wildcard directories below
+    // it.
+    let mut paths = BTreeMap::<String, (bool, bool, bool, bool)>::new();
     for effect in &plan.effects {
         if !effect.realm.is_host() || effect.operation.domain() != "filesystem" {
             continue;
@@ -67,13 +70,14 @@ pub fn plan_observation_request(plan: &Plan, call_site: &CallSite) -> Observatio
             entry.0 |= inspect_descendants;
             entry.1 |= opens_through_links(plan, effect, resource);
             entry.2 |= effect.operation.as_str() == "filesystem.move";
+            entry.3 |= deletes_through_wildcard_directories(effect, resource);
         }
     }
     // An executed path whose arguments would change nah's own state is
     // identified through its host observation (`annotate::executed_identity`).
     // One the engine found no path for is identified by its PATH search, which
-    // needs the PATH the call inherits. That search reads a POSIX PATH, so a
-    // Windows call (its cwd is drive-anchored) is not asked. A command
+    // needs the PATH the call inherits. Windows additionally needs PATHEXT
+    // for shells that search extensions. A command
     // delivered to another terminal runs on that session's PATH, which this
     // call's does not describe; the engine reads the session's then-unknown
     // PATH as an unresolvable search that would hide what the delivered
@@ -81,16 +85,27 @@ pub fn plan_observation_request(plan: &Plan, call_site: &CallSite) -> Observatio
     let delivers_to_terminal = plan.effects.iter().any(|effect| {
         effect.attributes.get("delivery") == Some(&AttrValue::String("terminal".into()))
     });
+    let windows = nah_proto::ctx::AbsolutePath::new(
+        nah_proto::ctx::Platform::Windows,
+        call_site.requested_cwd().as_str(),
+    )
+    .is_ok();
     let mut search_path = false;
+    let mut search_extensions = false;
     let mut identifies_path = false;
     for effect in &plan.effects {
+        let bare = bare_host_command(effect);
+        let cache_only = effect.attributes.get("cache_query_path") == Some(&AttrValue::Bool(true));
+        // Keep ambient PATH requests scoped as on POSIX. A cache-only
+        // lookup still needs Windows extension evidence for its own search.
+        search_extensions |= windows && bare && cache_only;
         match nah_control_executable(plan, effect) {
             Some(Some(path)) => {
                 paths.entry(path.to_owned()).or_default();
                 identifies_path = true;
             }
             Some(None) => search_path = true,
-            None => {}
+            None => search_path |= unmodeled_bare_command(plan, effect),
         }
     }
     // A copy puts Nah on such a path only when it lands, which takes an
@@ -120,18 +135,26 @@ pub fn plan_observation_request(plan: &Plan, call_site: &CallSite) -> Observatio
             key: ROOTS_KEY.into(),
             cwd_key: CWD_KEY.into(),
         },
-        ObservationQuery::ProjectGuards {
-            key: GUARDS_KEY.into(),
-            roots_key: ROOTS_KEY.into(),
-        },
     ];
-    if search_path && !delivers_to_terminal && call_site.requested_cwd().as_str().starts_with('/') {
+    if search_path && !delivers_to_terminal {
         queries.push(ObservationQuery::Env {
             key: SEARCH_PATH_KEY.into(),
             name: "PATH".into(),
         });
     }
-    for (index, (requested, (inspect_descendants, follow_links, moved))) in
+    // A cache query keeps its PATH scoped to that launch, but its Windows
+    // executable search still needs the actual extension order.
+    if windows && (search_path || search_extensions) && !delivers_to_terminal {
+        queries.push(ObservationQuery::Env {
+            key: SEARCH_PATHEXT_KEY.into(),
+            name: "PATHEXT".into(),
+        });
+        queries.push(ObservationQuery::Env {
+            key: SEARCH_CURRENT_DIR_KEY.into(),
+            name: "NoDefaultCurrentDirectoryInExePath".into(),
+        });
+    }
+    for (index, (requested, (inspect_descendants, follow_links, moved, wildcard_delete))) in
         paths.into_iter().enumerate()
     {
         let follows = inspect_descendants && follow_links;
@@ -140,8 +163,12 @@ pub fn plan_observation_request(plan: &Plan, call_site: &CallSite) -> Observatio
         // without following links, and a reader beside the move cannot
         // change what the move is shown to take. The effects that open what
         // the links lead to read a second listing of that path, which
-        // follows them (`PlanView::observed_path_for`).
-        if follows && moved {
+        // follows them (`PlanView::observed_path_for`). A delete takes a
+        // link as a link too, but the shell expands its wildcard directories
+        // through the links they meet, so such a delete reads where they
+        // lead from that second listing as well (`PlanView::followed_listing`).
+        let listing_follows = follows && !moved;
+        if !listing_follows && (follows || wildcard_delete) {
             queries.push(ObservationQuery::Path {
                 key: format!("{key}{FOLLOWED_KEY_SUFFIX}"),
                 requested: requested.clone(),
@@ -158,7 +185,7 @@ pub fn plan_observation_request(plan: &Plan, call_site: &CallSite) -> Observatio
             inspect_descendants,
             // A read through links takes what they name, so the listing
             // below its root follows them too.
-            symlink_traversal: if follows && !moved {
+            symlink_traversal: if listing_follows {
                 SymlinkTraversal::All
             } else {
                 SymlinkTraversal::None
@@ -167,7 +194,7 @@ pub fn plan_observation_request(plan: &Plan, call_site: &CallSite) -> Observatio
         });
     }
     for (index, effect) in plan.effects.iter().enumerate() {
-        if let Some(search) = crate::bridge::grep_non_matching::supported_search(plan, effect)
+        if let Some(search) = crate::bridge::grep_non_matching::content_grep_search(plan, effect)
             && let Some((path, _)) = observation_bound(&effect.resource)
             && let Some(query) = queries.iter().find(|query| {
                 matches!(query,
@@ -193,10 +220,45 @@ pub fn plan_observation_request(plan: &Plan, call_site: &CallSite) -> Observatio
         .expect("effinterp observation query graph is valid")
 }
 
+/// Whether a recursive delete selects `resource` through a wildcard
+/// directory component (`/tmp/a/*/T`, `/tmp/a/@(link)/T`), which the shell
+/// expands through the directory links it meets: what the delete takes then
+/// lies where those links lead. A wildcard is any opener the pattern bound
+/// stops at (`nah_proto::action::pattern_bound`), extglob groups included.
+/// A glob ending in a separator (`/tmp/a/*/`) counts as well: its last
+/// component is a directory too (`follows_final_link`).
+pub(crate) fn deletes_through_wildcard_directories(
+    effect: &effinterp_proto::Effect,
+    resource: &ResourceExpr,
+) -> bool {
+    effect.operation.as_str() == "filesystem.delete"
+        && effect.attributes.get("recursive") == Some(&AttrValue::Bool(true))
+        && matches!(resource, ResourceExpr::Pattern { .. })
+        && (follows_final_link(resource)
+            || observation_bound(resource).is_some_and(|(_, suffix)| {
+                suffix.rsplit_once('/').is_some_and(|(directories, _)| {
+                    nah_proto::action::pattern_bound(directories) != directories
+                })
+            }))
+}
+
+/// Whether a glob's last component is taken through the links it matches:
+/// a glob that ends in a separator selects only directories and links to
+/// them, which `effinterp_proto` keeps as exactly that narrowing once it
+/// drops the separator, and `rm -r link/` takes the directory the link
+/// leads to (macOS's `rm` removes it, GNU's empties it).
+pub(crate) fn follows_final_link(resource: &ResourceExpr) -> bool {
+    use effinterp_proto::FsEntryKind::{Directory, Symlink};
+    subtree_root(resource).is_none()
+        && selection_narrowing(resource)
+            .is_some_and(|narrowing| narrowing.kinds == [Directory, Symlink])
+}
+
 /// Whether an effect opens what the links it meets lead to: its model says it
 /// follows links, or, when the model says nothing, it is a content read that
 /// does not recurse, which opens each entry it names. Keep this identical to
-/// `reads_through_links` in effinterp-matcher's `evaluate.rs`.
+/// `reads_through_links` in effinterp-matcher's `evaluate/byte_flow/state_transitions.rs`
+/// for filesystem reads.
 pub(crate) fn reads_through_links(effect: &effinterp_proto::Effect) -> bool {
     match effect.attributes.get("follow_links") {
         Some(AttrValue::Bool(follows)) => *follows,
@@ -284,6 +346,32 @@ fn nah_control_executable<'a>(
             .all(|argument| matches!(argument, ResourceExpr::Literal { .. }))
         && crate::annotate::process_protection::nah_control(plan, effect, argv).is_some())
     .then_some(path.as_deref())
+}
+
+/// Whether an effect launches a host executable whose path the engine has not found.
+fn bare_host_command(effect: &effinterp_proto::Effect) -> bool {
+    effect.realm.is_host()
+        && effect.operation.as_str() == "process.exec"
+        && matches!(&effect.resource, ResourceExpr::Concrete {
+            identity: ResourceIdentity::Process { executable, path: None, .. },
+        } if !executable.contains(['/', '\\']))
+}
+
+/// Whether an effect launches a bare command name no model describes. The
+/// engine finds the file such a name runs by searching PATH, and analyzes a
+/// script found there as it would `./script`; without PATH the name stays
+/// unmodeled.
+/// Reads only the launch's own boundary, to ask for the evidence a danger check needs.
+fn unmodeled_bare_command(plan: &Plan, effect: &effinterp_proto::Effect) -> bool {
+    bare_host_command(effect)
+        && effect.attributes.get("cache_query_path") != Some(&AttrValue::Bool(true))
+        && plan.boundaries.iter().any(|boundary| {
+            boundary.reason == effinterp_proto::BoundaryReason::UNMODELED_COMMAND
+                && boundary
+                    .provenance
+                    .iter()
+                    .any(|node| effect.provenance.contains(node))
+        })
 }
 
 fn process_descriptor_path(path: &str) -> bool {
@@ -535,7 +623,8 @@ pub(crate) fn recorded_path(
             .transpose()
             .ok()?,
         kind(fact.kind),
-    );
+    )
+    .with_folds_case(fact.folds_case);
     if let Some(target_kind) = target.and_then(|target| target.kind.known())
         && fact.kind == effinterp_proto::PathKind::Symlink
     {
@@ -547,6 +636,85 @@ pub(crate) fn recorded_path(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // The first unobserved plan on Windows must ask for both the path and
+    // its extension order: otherwise native search never gets to run.
+    #[test]
+    fn windows_bare_launch_requests_path_and_pathext() {
+        let site = CallSite::new(nah_proto::ctx::Platform::Windows, r"C:\Work").unwrap();
+        let mut plan = effinterp_engine::Engine::new()
+            .analyze(&effinterp_proto::Subject::Source {
+                language: "powershell".into(),
+                dialect: None,
+                source: "DemoTool".into(),
+                cwd: Some(site.requested_cwd().as_str().into()),
+                context: effinterp_proto::HostContext {
+                    os_dialect: effinterp_proto::OsDialect::Windows,
+                    ..Default::default()
+                },
+            })
+            .unwrap();
+        let request = plan_observation_request(&plan, &site);
+        let names = request
+            .queries()
+            .iter()
+            .filter_map(|query| match query {
+                ObservationQuery::Env { name, .. } => Some(name.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert!(names.contains(&"PATH"));
+        assert!(names.contains(&"PATHEXT"));
+        for effect in plan
+            .effects
+            .iter_mut()
+            .filter(|effect| bare_host_command(effect))
+        {
+            effect
+                .attributes
+                .insert("cache_query_path".into(), AttrValue::Bool(true));
+        }
+        let scoped = plan_observation_request(&plan, &site);
+        assert!(
+            scoped.queries().iter().any(
+                |query| matches!(query, ObservationQuery::Env { name, .. } if name == "PATHEXT")
+            )
+        );
+        assert!(
+            !scoped
+                .queries()
+                .iter()
+                .any(|query| matches!(query, ObservationQuery::Env { name, .. } if name == "PATH"))
+        );
+    }
+
+    #[test]
+    fn windows_modeled_calls_do_not_request_ambient_path() {
+        let site = CallSite::new(nah_proto::ctx::Platform::Windows, r"C:\Work").unwrap();
+        let context = effinterp_proto::HostContext {
+            os_dialect: effinterp_proto::OsDialect::Windows,
+            ..Default::default()
+        };
+        let cwd = Some(site.requested_cwd().as_str().to_owned());
+        for subject in [
+            effinterp_proto::Subject::Source {
+                language: "powershell".into(),
+                dialect: None,
+                source: "git status".into(),
+                cwd: cwd.clone(),
+                context: context.clone(),
+            },
+            effinterp_proto::Subject::Shell {
+                source: "ls; cat README.md".into(),
+                cwd,
+                context,
+            },
+        ] {
+            let plan = effinterp_engine::Engine::new().analyze(&subject).unwrap();
+            let request = plan_observation_request(&plan, &site);
+            assert!(!request.queries().iter().any(|query| matches!(query, ObservationQuery::Env { name, .. } if name == "PATH" || name == "PATHEXT")), "{subject:?}");
+        }
+    }
 
     #[test]
     fn only_complete_root_and_descendant_unions_share_an_observation() {

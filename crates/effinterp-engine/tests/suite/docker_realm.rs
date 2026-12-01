@@ -1070,12 +1070,8 @@ fn compose_down_records_container_remove_with_volumes() {
 
     let plan = analyze(&["docker", "compose", "down", "--future"]);
     assert!(has_unrecognized_arguments(&plan));
-    assert!(
-        !plan
-            .effects
-            .iter()
-            .any(|effect| effect.operation.0 == "container.remove")
-    );
+    effect(&plan, "container.remove");
+    effect(&plan, "container.stop");
     assert_eq!(
         plan.coverage
             .0
@@ -1167,7 +1163,6 @@ fn lifecycle_operations_distinguish_signals_suspension_and_removal() {
         vec!["--all=false"],
         vec!["--all", "--all=false"],
         vec!["--all=invalid"],
-        vec!["--all", "--time"],
         vec!["--all", "app"],
         vec!["--filter", "label=selected", "app"],
         vec!["--filter", "invalid"],
@@ -1190,6 +1185,14 @@ fn lifecycle_operations_distinguish_signals_suspension_and_removal() {
             assert!(has_unrecognized_arguments(&plan), "{argv:?}");
         }
     }
+    let missing_time = analyze(&["podman", "stop", "--all", "--time"]);
+    assert_eq!(
+        effect(&missing_time, "container.stop")
+            .attributes
+            .get("all"),
+        Some(&AttrValue::Bool(true))
+    );
+    assert!(has_unrecognized_arguments(&missing_time));
     for args in [
         vec!["--", "--all"],
         vec!["--all=false", "app"],
@@ -1320,17 +1323,18 @@ fn lifecycle_operations_distinguish_signals_suspension_and_removal() {
                 assert!(has_unrecognized_arguments(&plan));
                 assert!(!plan.effects.iter().any(|e| e.operation.0 == operation));
             }
-            for args in [
-                vec!["--dry-run", "app"],
-                vec!["--time"],
-                vec!["--unknown", "value", "app"],
+            for (args, keeps_operand) in [
+                (vec!["--dry-run", "app"], true),
+                (vec!["--time"], false),
+                (vec!["--unknown", "value", "app"], true),
             ] {
                 let mut argv = vec![manager, verb];
                 argv.extend(args);
                 let plan = analyze(&argv);
                 assert!(has_unrecognized_arguments(&plan), "{argv:?}");
-                assert!(
-                    !plan.effects.iter().any(|e| e.operation.0 == operation),
+                assert_eq!(
+                    plan.effects.iter().any(|e| e.operation.0 == operation),
+                    keeps_operand,
                     "{argv:?}"
                 );
             }
@@ -1712,7 +1716,14 @@ fn docker_image_and_buildx_verbs_have_effects_without_subcommand_boundaries() {
         );
         let effect = effect(&plan, operation);
         assert_eq!(effect.realm, ExecutionRealm::Host);
-        assert!(matches!(&effect.resource, ResourceExpr::Literal { value } if value == target));
+        // A pull downloads from the registry its reference names.
+        if operation == "network.download" {
+            assert!(matches!(&effect.resource,
+                ResourceExpr::Concrete { identity: ResourceIdentity::NetworkEndpoint { host, path, .. } }
+                    if host == "ghcr.io" && path.as_deref() == Some("/x/y:1")));
+        } else {
+            assert!(matches!(&effect.resource, ResourceExpr::Literal { value } if value == target));
+        }
     }
     let plan = analyze(&[
         "docker",
@@ -1752,6 +1763,45 @@ fn docker_image_and_buildx_verbs_have_effects_without_subcommand_boundaries() {
                 .effects
                 .iter()
                 .any(|e| e.operation.0 == "network.download")
+        );
+    }
+    let image = "registry.example.invalid/team/sample";
+    let ordinary = analyze(&["docker", "pull", image]);
+    for (flag, rejects) in [
+        ("--help=false", false),
+        ("--version=0", false),
+        ("--url=tcp://fixture.example:2375", true),
+        ("--connection=fixture", true),
+    ] {
+        let plan = analyze(&["docker", flag, "pull", image]);
+        assert_eq!(
+            effect(&plan, "network.download").resource,
+            effect(&ordinary, "network.download").resource,
+            "{flag}"
+        );
+        assert_eq!(
+            effect(&plan, "process.exec")
+                .attributes
+                .contains_key("argument_rejection"),
+            rejects,
+            "{flag}"
+        );
+        assert!(
+            !plan
+                .effects
+                .iter()
+                .any(|effect| effect.operation.0 == "network.connect"),
+            "{flag}"
+        );
+    }
+    for flag in ["--help=true", "--version", "-h", "-v"] {
+        let plan = analyze(&["docker", flag, "pull", image]);
+        assert!(
+            !plan
+                .effects
+                .iter()
+                .any(|effect| effect.operation.0 == "network.download"),
+            "{flag}"
         );
     }
 }
@@ -1844,6 +1894,7 @@ fn docker_cleanup_option_spellings_reach_the_prune() {
             &["docker", "volume", "--help=false", "prune", "--all"][..],
             true,
         ),
+        (&["docker", "volume", "prune", "-af=maybe"][..], true),
         (
             &[
                 "docker",
@@ -1867,19 +1918,13 @@ fn docker_cleanup_option_spellings_reach_the_prune() {
             Some(&AttrValue::Bool(true))
         );
     }
-    for argv in [
-        &["docker", "volume", "--help", "prune", "--all"][..],
-        &["docker", "volume", "prune", "-af=maybe"][..],
-    ] {
-        let plan = analyze(argv);
-        assert!(
-            !plan
-                .effects
-                .iter()
-                .any(|e| e.operation.0 == "container.remove"),
-            "{argv:?}"
-        );
-    }
+    let help = analyze(&["docker", "volume", "--help", "prune", "--all"]);
+    assert!(
+        !help
+            .effects
+            .iter()
+            .any(|effect| effect.operation.0 == "container.remove")
+    );
 }
 
 #[test]

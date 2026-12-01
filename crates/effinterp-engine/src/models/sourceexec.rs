@@ -21,6 +21,8 @@ use crate::nest::{SourceResolution, Transition};
 use crate::value::unresolved_resource;
 use crate::word::Word;
 
+pub(super) mod go_build_cache;
+
 pub(super) fn sourceexec_models() -> Vec<Box<dyn CommandModel>> {
     vec![Box::new(GoRun), Box::new(JavaSource), Box::new(RustScript)]
 }
@@ -631,7 +633,22 @@ fn go_verb(builder: &mut PlanBuilder, ctx: &InvocationCtx<'_>, model_node: Prove
             );
         }
         "env" => {
-            let resource = go_env_path(ctx, "GOENV", home, ".config/go/env");
+            // The file `go env -w` writes lies in the user configuration
+            // folder: `~/Library/Application Support` on macOS, else
+            // `$XDG_CONFIG_HOME` or `~/.config`.
+            let (base, file) = match (
+                ctx.os_dialect(builder),
+                ctx.environment_value("XDG_CONFIG_HOME"),
+            ) {
+                (effinterp_proto::OsDialect::Macos, _) => {
+                    (home, "Library/Application Support/go/env")
+                }
+                (_, Some(ResourceExpr::Literal { value })) if value.starts_with('/') => {
+                    (ResourceExpr::Literal { value }, "go/env")
+                }
+                _ => (home, ".config/go/env"),
+            };
+            let resource = go_env_path(ctx, "GOENV", base, file);
             arg_effect(
                 builder,
                 ctx,
@@ -993,7 +1010,7 @@ pub(crate) fn nest(
     let resolved = ctx
         .script_operand_path(script)
         .map_or(SourceResolution::Unavailable, |path| {
-            ctx.resolve_source_operand(builder, &path, SourcePurpose::InvocationInput)
+            ctx.resolve_source_operand(builder, &path, SourcePurpose::LaunchedScript)
         });
     match resolved {
         SourceResolution::Source {
@@ -1049,7 +1066,7 @@ fn nest_go(
     let resolved = source_path
         .or_else(|| operand.as_literal())
         .map_or(SourceResolution::Unavailable, |path| {
-            ctx.resolve_source_operand(builder, path, SourcePurpose::InvocationInput)
+            ctx.resolve_source_operand(builder, path, SourcePurpose::LaunchedScript)
         });
     match resolved {
         SourceResolution::Source {

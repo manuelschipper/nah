@@ -43,7 +43,7 @@ rows or lowering branches.
 - Create a branch from `main`.
 - Keep changes focused.
 - Add or update tests when behavior changes.
-- Update docs and `CHANGELOG.md` when user-visible behavior changes.
+- Update affected docs and follow the [changelog guidance](AGENTS.md#keep-the-changelog-curated).
 - Run the relevant tests before submitting.
 
 ## Project conventions

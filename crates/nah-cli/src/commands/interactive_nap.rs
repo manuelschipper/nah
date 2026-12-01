@@ -1,93 +1,90 @@
-//! The interactive `nah nap` command: which argument lists start a nap, which
-//! guards the nap pauses, and the typed confirmation the operator must give.
+//! The guards or rules an interactive `nah nap` pauses and the confirmation it requires.
 
 use std::collections::BTreeSet;
 use std::io::Write;
 
 use nah_proto::decision::ExitCode;
+use time::{OffsetDateTime, UtcOffset};
 
-use crate::args::{Cli, Command, parse_from};
+use nah_proto::ctx::Guard;
+
+use crate::args::NapArgs;
 use crate::catalog::NAP_ALL;
 use crate::live_state;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+use crate::managed_mode::ManagedAccount;
 use crate::nap::{self, NapMode};
 
-use super::custom_guard_entries;
-
-/// Every argument list the grammar accepts as `nah nap` takes the interactive
-/// path, returning its requested guard names. Help and usage errors fall
-/// through to the ordinary dispatcher, which prints them without starting a
-/// nap.
-pub(crate) fn interactive_nap_request(args: &[String]) -> Option<Vec<String>> {
-    match parse_from(std::iter::once("nah".to_owned()).chain(args.iter().cloned())) {
-        Ok(Cli {
-            command: Command::Nap(nap),
-        }) => Some(nap.guards),
-        _ => None,
-    }
-}
-
-/// Resolves `nah nap` arguments against the guards `nah guards` lists.
-/// `custom` yields one name per listed custom guard, so a name listed in
-/// several scopes is ambiguous, as it is for `nah guard disable`; it is read
-/// only when guard names were given.
-pub(crate) fn nap_mode(
-    requested: Vec<String>,
-    shipped: &[&str],
-    custom: impl FnOnce() -> Result<Vec<String>, String>,
-) -> Result<NapMode, String> {
+/// Resolves `nah nap` arguments against what `nah guards` lists: a guard or a
+/// rule (`guard/rule`). `self` alone is the bare nap.
+fn nap_mode(requested: Vec<String>, rules: &[&str]) -> Result<NapMode, String> {
     let requested = requested.into_iter().collect::<BTreeSet<_>>();
     if requested.is_empty() {
         return Ok(NapMode::SelfProtection);
     }
-    if requested.contains(NAP_ALL) {
-        return if requested.len() == 1 {
-            Ok(NapMode::All)
-        } else {
-            Err(format!("`{NAP_ALL}` cannot be combined with guard names"))
-        };
-    }
-    let custom = custom()?;
-    for name in &requested {
-        match custom.iter().filter(|custom| *custom == name).count() {
-            0 if shipped.contains(&name.as_str()) => {}
-            0 => {
-                let valid = shipped
-                    .iter()
-                    .map(|name| (*name).to_owned())
-                    .chain(custom)
-                    .collect::<BTreeSet<_>>()
-                    .into_iter()
-                    .collect::<Vec<_>>();
-                return Err(format!(
-                    "unknown guard `{name}`; valid guards: {}",
-                    valid.join(", ")
-                ));
+    for whole in [NAP_ALL, Guard::SelfProtection.name()] {
+        if requested.contains(whole) {
+            if requested.len() > 1 {
+                return Err(format!("`{whole}` cannot be combined with other names"));
             }
-            1 => {}
-            _ => return Err(format!("guard name `{name}` is ambiguous across scopes")),
+            return Ok(if whole == NAP_ALL {
+                NapMode::All
+            } else {
+                NapMode::SelfProtection
+            });
         }
+    }
+    for name in &requested {
+        if Guard::from_name(name).is_some() || rules.contains(&name.as_str()) {
+            continue;
+        }
+        if let Some(error) = crate::catalog::legacy_name_error(name) {
+            return Err(error);
+        }
+        return Err(format!(
+            "unknown guard or rule `{name}`; run `nah guards` to list them"
+        ));
     }
     Ok(NapMode::Guards(requested.into_iter().collect()))
 }
 
-pub(crate) fn live_custom_guard_names() -> Result<Vec<String>, String> {
-    Ok(custom_guard_entries()?
-        .into_iter()
-        .map(|entry| entry.target.name().to_owned())
-        .collect())
+/// Where a confirmed nap is written, and whom it pauses.
+enum NapWriter {
+    /// A user install's `~/.nah/nap.json`, for every session of that home.
+    User,
+    /// The managed nap, written by root for the named agent accounts.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    Managed {
+        root: crate::managed_authority::ManagedRoot<'static>,
+        accounts: Vec<ManagedAccount>,
+    },
 }
 
+/// `nah nap`: resolves what to pause and for whom, asks the operator to
+/// confirm, and writes the nap. `arguments` are the command's words, which a
+/// managed refusal repeats as the `sudo` command to run.
 pub(crate) fn run_interactive_nap<R: std::io::BufRead, W: Write, E: Write>(
-    mode: NapMode,
+    args: NapArgs,
+    arguments: &[String],
     stdin: &mut R,
     stdout: &mut W,
     stderr: &mut E,
 ) -> u8 {
-    let scope = nap_prompt(&mode);
-    let _ = writeln!(
-        stdout,
-        "Pause nah globally for 10 minutes?\n{scope}\nThis affects every session using this nah installation.\nPersistent changes remain after the nap expires.\nIf nah or its hook is removed, expiration cannot restore it.\n\nType nap to continue:"
-    );
+    let mode = match nap_mode(args.guards, crate::catalog::rule_ids()) {
+        Ok(mode) => mode,
+        Err(error) => {
+            let _ = writeln!(stderr, "nah: {error}");
+            return ExitCode::USAGE.value();
+        }
+    };
+    let writer = match nap_writer(&args.users, arguments) {
+        Ok(writer) => writer,
+        Err(error) => {
+            let _ = writeln!(stderr, "nah: {error}");
+            return ExitCode::USAGE.value();
+        }
+    };
+    let _ = writeln!(stdout, "{}", nap_prompt(&mode, &applies_to(&writer)));
     let _ = stdout.flush();
     let mut input = String::new();
     if stdin.read_line(&mut input).is_err() {
@@ -99,14 +96,26 @@ pub(crate) fn run_interactive_nap<R: std::io::BufRead, W: Write, E: Write>(
         return ExitCode::COMMAND_FAILURE.value();
     }
     let platform = live_state::host_platform();
-    let result = live_state::home(platform)
-        .and_then(|home| nap::start(&home, platform, mode).map_err(|error| error.to_string()));
+    let result = match &writer {
+        NapWriter::User => live_state::account_home(platform)
+            .and_then(|home| nap::start(&home, platform, mode).map_err(|error| error.to_string())),
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        NapWriter::Managed { root, accounts } => nap::start_managed(
+            root,
+            mode,
+            accounts.iter().map(|account| account.uid).collect(),
+        )
+        .map_err(|error| error.to_string()),
+    };
     match result {
-        Ok(active) => {
+        Ok((active, replaced_other_version)) => {
+            if replaced_other_version {
+                let _ = writeln!(stdout, "replaced a nap written by another Nah version");
+            }
             let _ = writeln!(
                 stdout,
-                "nah {} is napping for 10 minutes\nrun `nah wake` to resume sooner",
-                active.mode().scope()
+                "{}",
+                nap_result(active.mode(), active.expires_at(), &end_early(&writer))
             );
             0
         }
@@ -117,23 +126,144 @@ pub(crate) fn run_interactive_nap<R: std::io::BufRead, W: Write, E: Write>(
     }
 }
 
+/// The writer this machine's mode gives a nap for `users` (`--user`), which
+/// only a managed install takes.
+fn nap_writer(users: &[String], arguments: &[String]) -> Result<NapWriter, String> {
+    use crate::managed_mode::{MachineMode, machine_mode};
+
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    let _ = arguments;
+
+    match machine_mode() {
+        MachineMode::User if users.is_empty() => Ok(NapWriter::User),
+        MachineMode::User => Err(
+            "`--user` names an agent account of a managed install, and this machine has none"
+                .to_owned(),
+        ),
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        MachineMode::Managed(install) => {
+            let root = crate::managed_authority::require_managed_root(install, arguments)?;
+            let accounts = nap_accounts(users, &install.marker().accounts)?;
+            Ok(NapWriter::Managed { root, accounts })
+        }
+        MachineMode::Broken(error) => Err(error.to_string()),
+    }
+}
+
+/// The agent accounts a managed nap pauses: those `users` names, each of
+/// which the managed install must name, or every account it names. A name
+/// it does not name is refused rather than looked up: the operator named the
+/// agent accounts at install, and a typo must not pause nobody.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn nap_accounts(users: &[String], named: &[ManagedAccount]) -> Result<Vec<ManagedAccount>, String> {
+    if named.is_empty() {
+        return Err(
+            "managed install refused: the managed install names no agent account for a nap to pause: managed-user-required"
+                .to_owned(),
+        );
+    }
+    if users.is_empty() {
+        return Ok(named.to_vec());
+    }
+    let mut accounts = Vec::new();
+    for user in users {
+        let Some(account) = named.iter().find(|account| account.name == *user) else {
+            let names = named
+                .iter()
+                .map(|account| account.name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            return Err(format!(
+                "managed install refused: `--user {user}` is not an agent account of the managed install ({names}): managed-user-not-named"
+            ));
+        };
+        if !accounts.contains(account) {
+            accounts.push(account.clone());
+        }
+    }
+    Ok(accounts)
+}
+
+/// Whom the nap applies to, as the confirmation states it.
+fn applies_to(writer: &NapWriter) -> String {
+    match writer {
+        NapWriter::User => "every session using this Nah installation".to_owned(),
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        NapWriter::Managed { accounts, .. } => format!(
+            "the hooks of {}",
+            accounts
+                .iter()
+                .map(|account| format!("{} (uid {})", account.name, account.uid))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+    }
+}
+
+/// How the nap can end before it expires.
+fn end_early(writer: &NapWriter) -> String {
+    match writer {
+        NapWriter::User => "`nah wake`".to_owned(),
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        NapWriter::Managed { root, .. } => {
+            let every =
+                crate::managed_authority::operator_command(root.install(), &["wake".to_owned()])
+                    .map_or_else(
+                        |_| String::new(),
+                        |command| format!(", or `{command}` for every account"),
+                    );
+            format!("`nah wake` in a paused account, for that account{every}")
+        }
+    }
+}
+
 fn nap_confirmation(input: &str) -> bool {
     input
         .trim_end_matches(['\r', '\n'])
         .eq_ignore_ascii_case("nap")
 }
 
-fn nap_prompt(mode: &NapMode) -> String {
-    match mode {
-        NapMode::SelfProtection => "Self-protection will pause; guards remain active.".to_owned(),
-        NapMode::All => {
-            "All non-permanent enforcement will pause; other calls will delegate to their runtime."
-                .to_owned()
-        }
-        NapMode::Guards(_) => format!(
-            "Only {} will pause; self-protection and every other guard remain active.",
-            mode.scope()
+fn nap_prompt(mode: &NapMode, applies_to: &str) -> String {
+    let scope = nap_scope(mode);
+    let (detail, stays_on) = match mode {
+        NapMode::SelfProtection => (
+            " (Nah's files, hooks and settings)",
+            "enabled guard rules and protection for the nap itself",
         ),
+        NapMode::All => (
+            "",
+            "protection for the nap itself\n              `nah nap` and `nah wake` remain available",
+        ),
+        NapMode::Guards(_) => ("", "self-protection and other enabled rules"),
+    };
+    let delegation = if *mode == NapMode::All {
+        "  Other calls go to your agent runtime's own permission checks.\n"
+    } else {
+        ""
+    };
+    format!(
+        "nah nap (10 minutes)\n\n  applies to  {applies_to}\n  pauses      {scope}{detail}\n  stays on    {stays_on}\n\n{delegation}  Changes made during the nap stay in place.\n  If Nah or its hook is removed, ending the nap cannot restore it.\n\nType nap to continue:"
+    )
+}
+
+fn nap_result(mode: &NapMode, expires_at: u64, end_early: &str) -> String {
+    let expiry = i64::try_from(expires_at)
+        .ok()
+        .and_then(|seconds| OffsetDateTime::from_unix_timestamp(seconds).ok())
+        .and_then(|utc| utc.checked_to_offset(UtcOffset::local_offset_at(utc).ok()?));
+    let until = expiry.map_or_else(String::new, |local| {
+        format!(" until {:02}:{:02}", local.hour(), local.minute())
+    });
+    format!(
+        "Napping{until}\n  paused      {}\n  end early   {end_early}",
+        nap_scope(mode)
+    )
+}
+
+fn nap_scope(mode: &NapMode) -> String {
+    match mode {
+        NapMode::All => "every guard and non-permanent self-protection".to_owned(),
+        _ => mode.scope(),
     }
 }
 
@@ -142,74 +272,79 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_exact_nap_shapes_enter_the_interactive_path() {
-        let request = |args: &[&str]| {
-            interactive_nap_request(&args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>())
-        };
-        assert_eq!(request(&["nap"]), Some(vec![]));
-        assert_eq!(request(&["nap", "all"]), Some(vec!["all".into()]));
-        assert_eq!(
-            request(&["nap", "fs-home", "no-such-guard"]),
-            Some(vec!["fs-home".into(), "no-such-guard".into()])
-        );
-        for help_or_usage_error in [
-            &["nap", "--help"][..],
-            &["nap", "-h"],
-            &["nap", "fs-home", "--help"],
-            &["nap", "--all"],
-            &["nap", "--bogus"],
-            &["wake"],
-        ] {
-            assert_eq!(
-                request(help_or_usage_error),
-                None,
-                "{help_or_usage_error:?}"
-            );
-        }
-
-        let shipped = ["fs-home", "git-history"];
-        let custom = || Ok(vec!["corp".to_owned(), "shared".into(), "shared".into()]);
-        let unread = || -> Result<Vec<String>, String> { panic!("custom guards were read") };
+    fn nap_mode_resolves_guard_and_rule_names() {
+        let rules = ["work/stash-clear", "machine/system-halt"];
         let names = |names: &[&str]| names.iter().map(|name| (*name).to_owned()).collect();
+        assert_eq!(nap_mode(vec![], &rules), Ok(NapMode::SelfProtection));
         assert_eq!(
-            nap_mode(vec![], &shipped, unread),
+            nap_mode(names(&["self"]), &rules),
             Ok(NapMode::SelfProtection)
         );
+        assert_eq!(nap_mode(names(&["all", "all"]), &rules), Ok(NapMode::All));
         assert_eq!(
-            nap_mode(names(&["all", "all"]), &shipped, unread),
-            Ok(NapMode::All)
+            nap_mode(names(&["work", "machine/system-halt"]), &rules),
+            Ok(NapMode::Guards(names(&["machine/system-halt", "work"])))
         );
         assert_eq!(
-            nap_mode(
-                names(&["git-history", "corp", "git-history"]),
-                &shipped,
-                custom
-            ),
-            Ok(NapMode::Guards(names(&["corp", "git-history"])))
+            nap_mode(names(&["work/stash-clear", "work/stash-clear"]), &rules),
+            Ok(NapMode::Guards(names(&["work/stash-clear"])))
         );
-        assert!(nap_mode(names(&["all", "fs-home"]), &shipped, custom).is_err());
-        let unknown = nap_mode(names(&["fs-home", "nope"]), &shipped, custom).unwrap_err();
+        assert!(nap_mode(names(&["all", "work"]), &rules).is_err());
+        assert!(nap_mode(names(&["self", "work"]), &rules).is_err());
+        let unknown = nap_mode(names(&["work", "nope"]), &rules).unwrap_err();
         assert!(unknown.contains("nope"), "{unknown}");
-        for valid in ["corp", "fs-home", "git-history", "shared"] {
-            assert!(unknown.contains(valid), "{unknown}");
-        }
-        let ambiguous = nap_mode(names(&["shared"]), &shipped, custom).unwrap_err();
-        assert!(ambiguous.contains("ambiguous"), "{ambiguous}");
+        // A 1.x name names the rules it became.
+        let legacy = nap_mode(names(&["git-hard-reset"]), &rules).unwrap_err();
+        assert!(legacy.contains("work/changes-discard"), "{legacy}");
+        assert!(nap_mode(names(&["custom/corp"]), &rules).is_err());
     }
 
     #[test]
     fn confirmation_copy_distinguishes_self_and_all() {
-        let guards = NapMode::Guards(vec!["corp".into(), "fs-home".into()]);
+        let guards = NapMode::Guards(vec!["secrets".into(), "work".into()]);
         let scopes = [
-            nap_prompt(&NapMode::SelfProtection),
-            nap_prompt(&NapMode::All),
-            nap_prompt(&guards),
+            nap_prompt(&NapMode::SelfProtection, "every session"),
+            nap_prompt(&NapMode::All, "every session"),
+            nap_prompt(&guards, "every session"),
         ];
         for (index, scope) in scopes.iter().enumerate() {
             assert!(!scope.trim().is_empty());
             assert!(!scopes[..index].contains(scope));
         }
-        assert!(scopes[2].contains("corp") && scopes[2].contains("fs-home"));
+        assert!(scopes[2].contains("secrets") && scopes[2].contains("work"));
+    }
+
+    /// A managed nap pauses the agent accounts the managed install names,
+    /// all of them by default; a name it does not name is refused, never
+    /// looked up.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn managed_nap_accounts_come_from_the_managed_install() {
+        let account = |name: &str, uid| ManagedAccount {
+            name: name.to_owned(),
+            uid,
+        };
+        let named = [account("agents", 502), account("builder", 503)];
+        let users = |names: &[&str]| {
+            names
+                .iter()
+                .map(|name| (*name).to_owned())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(nap_accounts(&[], &named), Ok(named.to_vec()));
+        assert_eq!(
+            nap_accounts(&users(&["builder", "builder"]), &named),
+            Ok(vec![account("builder", 503)])
+        );
+        let unknown = nap_accounts(&users(&["agents", "root"]), &named).unwrap_err();
+        assert!(unknown.starts_with("managed install refused:"), "{unknown}");
+        assert!(unknown.ends_with(": managed-user-not-named"), "{unknown}");
+        assert!(unknown.contains("root"), "{unknown}");
+        assert!(
+            nap_accounts(&[], &[])
+                .unwrap_err()
+                .ends_with(": managed-user-required")
+        );
     }
 
     #[test]

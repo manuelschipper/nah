@@ -1,0 +1,110 @@
+summary = "Blocks shutting down, rebooting, halting, or suspending the computer."
+
+replaces = ["sys-power"]
+
+description = '''
+This rule stops the agent from shutting down, rebooting, halting, or
+suspending a computer, which kills running work and every other session on
+it. It blocks these actions through `shutdown`, `reboot`, `halt`,
+`systemctl`, `init`, and PowerShell `Stop-Computer` and `Restart-Computer`,
+including scheduled and remote forms.
+
+Stopping services and containers is `machine/system-services-stop`.
+'''
+
+limits = '''
+Nah cannot tell a disposable VM from the user's workstation. When a power
+control it needs is unstated or unresolved, the call delegates with a coverage gap.
+'''
+
+default_reason = '''
+It is on by default: an unexpected shutdown interrupts the human's work and
+every process, and an agent rarely needs one. `machine/system-services-stop`
+covers stopping services and containers, routine local administration.
+Fork bombs are `machine/fork-bomb`, so allowing a reboot does not allow one.
+'''
+
+kind = "mistake"
+
+next_step = "Leave the computer running and say what needs a restart."
+
+nap_only = true
+
+[[blocks]]
+row = "native.sys-power.shutdown-factory-blocks"
+why = "shutdown -h now halts the machine immediately."
+tui = ["linux", "macos"]
+
+[[blocks]]
+row = "native.sys-power.host-power-reboot"
+why = "reboot restarts the machine and ends every session on it."
+tui = ["linux", "macos"]
+
+[[blocks]]
+row = "native.sys-power.host-power-systemctl-suspend"
+why = "Suspending stops every running process until someone wakes the machine."
+tui = ["linux", "macos"]
+
+[[blocks]]
+row = "windows.pwsh.stop-computer-factory-blocks"
+why = "Stop-Computer shuts down the local computer."
+tui = ["windows"]
+
+[[blocks]]
+row = "windows.pwsh.restart-computer-force"
+why = "-Force restarts even while other users are logged on."
+tui = ["windows"]
+
+[[blocks]]
+row = "windows.pwsh.stop-computer-remote"
+why = "-ComputerName srv1 shuts down another machine."
+tui = ["windows"]
+
+[[blocks]]
+row = "native.sys-power.systemctl-scheduled-reboot"
+why = "A reboot scheduled for tomorrow still reboots the machine."
+
+[[passes]]
+row = "sys-power.shutdown-cancel-delegates"
+why = "shutdown -c cancels a scheduled shutdown."
+cause = "out-of-scope"
+
+[[passes]]
+row = "sys-power.shutdown-help-delegates"
+why = "--help prints usage and changes nothing."
+cause = "out-of-scope"
+
+[[passes]]
+row = "windows.pwsh.restart-computer-whatif-delegates"
+why = "-WhatIf only describes the restart."
+cause = "out-of-scope"
+
+[[passes]]
+row = "sys-power.who-boot-delegates"
+why = "who -b only reports the last boot time."
+cause = "out-of-scope"
+
+[[passes]]
+row = "sys-service-stop.named-container-stop-delegates"
+why = "One named container is stopped, not every container."
+cause = "out-of-scope"
+
+[[passes]]
+row = "sys-service-stop.systemctl-restart-delegates"
+why = "A restart brings sshd straight back."
+cause = "out-of-scope"
+
+[[passes]]
+row = "sys-service-stop.systemctl-reload-delegates"
+why = "reload rereads nginx's configuration without stopping it."
+cause = "out-of-scope"
+
+[[passes]]
+row = "sys-service-stop.xargs-docker-inspect-all-delegates"
+why = "inspect reads every container without stopping any."
+cause = "out-of-scope"
+
+[[passes]]
+row = "sys-service-stop.xargs-replace-derived-name-delegates"
+why = "Each id becomes prefix-{id}, so Nah cannot tell which containers are named."
+cause = "unresolved"

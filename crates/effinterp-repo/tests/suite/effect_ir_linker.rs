@@ -49,12 +49,60 @@ fn composer_semantics_do_not_dispatch_on_source_language() {
             include_str!("../../src/compose/function.rs"),
         ),
         (
+            "compose/callable_value.rs",
+            include_str!("../../src/compose/callable_value.rs"),
+        ),
+        (
+            "compose/callback_arguments.rs",
+            include_str!("../../src/compose/callback_arguments.rs"),
+        ),
+        (
+            "compose/function/body_calls.rs",
+            include_str!("../../src/compose/function/body_calls.rs"),
+        ),
+        (
+            "compose/function/decorator_gate.rs",
+            include_str!("../../src/compose/function/decorator_gate.rs"),
+        ),
+        (
+            "compose/function/missing_summary.rs",
+            include_str!("../../src/compose/function/missing_summary.rs"),
+        ),
+        (
+            "compose/function/results.rs",
+            include_str!("../../src/compose/function/results.rs"),
+        ),
+        (
+            "compose/function/summary_effects.rs",
+            include_str!("../../src/compose/function/summary_effects.rs"),
+        ),
+        (
+            "compose/recursion_fixpoint.rs",
+            include_str!("../../src/compose/recursion_fixpoint.rs"),
+        ),
+        (
             "compose/accumulation.rs",
             include_str!("../../src/compose/accumulation.rs"),
         ),
         (
             "compose/budget.rs",
             include_str!("../../src/compose/budget.rs"),
+        ),
+        (
+            "compose/call_edge.rs",
+            include_str!("../../src/compose/call_edge.rs"),
+        ),
+        (
+            "compose/call_resolution_evidence.rs",
+            include_str!("../../src/compose/call_resolution_evidence.rs"),
+        ),
+        (
+            "compose/execution_roots.rs",
+            include_str!("../../src/compose/execution_roots.rs"),
+        ),
+        (
+            "compose/external_call.rs",
+            include_str!("../../src/compose/external_call.rs"),
         ),
         (
             "compose/instance.rs",
@@ -73,6 +121,18 @@ fn composer_semantics_do_not_dispatch_on_source_language() {
         (
             "compose/lifecycle.rs",
             include_str!("../../src/compose/lifecycle.rs"),
+        ),
+        (
+            "compose/process_template_effects.rs",
+            include_str!("../../src/compose/process_template_effects.rs"),
+        ),
+        (
+            "compose/receiver_dispatch.rs",
+            include_str!("../../src/compose/receiver_dispatch.rs"),
+        ),
+        (
+            "compose/root_effects.rs",
+            include_str!("../../src/compose/root_effects.rs"),
         ),
         ("linker/mod.rs", include_str!("../../src/linker/mod.rs")),
         (

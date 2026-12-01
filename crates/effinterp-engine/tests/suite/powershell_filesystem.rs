@@ -1163,20 +1163,31 @@ fn power_cmdlets_bind_what_if_values_and_a_remote_computer() {
     // Prompting and common parameters do not change the transition.
     assert_eq!(powers("Stop-Computer -Confirm:$false -ErrorAction Stop"), 1);
     assert_eq!(powers("Stop-Computer -Confirm:$false -WhatIf"), 0);
-    // PowerShell rejects -Delay outside 1..32767 and waiting parameters
-    // without -Wait, and -Wait never restarts the local computer.
-    assert_eq!(powers("Restart-Computer -Force -Delay 0"), 0);
-    assert_eq!(powers("Restart-Computer -Force -Delay 5"), 0);
-    assert_eq!(powers("Restart-Computer -Wait -Delay 5"), 0);
+    let redirected = plan(&[
+        "pwsh",
+        "-Command",
+        r"Stop-Computer -WhatIf > C:\fixture\out",
+    ]);
+    assert!(paths(&redirected, "filesystem.write").contains(&"C:/fixture/out"));
+    assert!(
+        !redirected
+            .effects
+            .iter()
+            .any(|effect| effect.operation.0 == "system.power")
+    );
+    // Binding and local-wait refusals still name the requested power action.
+    assert_eq!(powers("Restart-Computer -Force -Delay 0"), 1);
+    assert_eq!(powers("Restart-Computer -Force -Delay 5"), 1);
+    assert_eq!(powers("Restart-Computer -Wait -Delay 5"), 1);
     assert_eq!(
         powers("Restart-Computer -ComputerName srv1 -Wait -For PowerShell -Delay 5"),
         1
     );
     assert_eq!(
         powers("Restart-Computer -ComputerName srv1 -Wait -Delay 0"),
-        0
+        1
     );
-    assert_eq!(powers("Stop-Computer -Wait"), 0);
+    assert_eq!(powers("Stop-Computer -Wait"), 1);
     // Values bind as PowerShell literals: a signed number and a quoted
     // number are the numbers they spell.
     assert_eq!(
@@ -1189,21 +1200,21 @@ fn power_cmdlets_bind_what_if_values_and_a_remote_computer() {
     );
     assert_eq!(
         powers("Restart-Computer -ComputerName srv1 -Wait -Delay '0'"),
-        0
+        1
     );
     // Binding rejects a value outside a parameter's closed set or type.
     assert_eq!(powers("Stop-Computer -WsmanAuthentication Kerberos"), 1);
-    assert_eq!(powers("Stop-Computer -WsmanAuthentication garbage"), 0);
-    assert_eq!(powers("Stop-Computer -ErrorAction garbage"), 0);
-    assert_eq!(powers("Stop-Computer -OutBuffer garbage"), 0);
+    assert_eq!(powers("Stop-Computer -WsmanAuthentication garbage"), 1);
+    assert_eq!(powers("Stop-Computer -ErrorAction garbage"), 1);
+    assert_eq!(powers("Stop-Computer -OutBuffer garbage"), 1);
     // A quoted local name, alone or in a list, is still the local computer.
     assert_eq!(
         powers("Restart-Computer -ComputerName \"localhost\" -Wait"),
-        0
+        1
     );
     assert_eq!(
         powers("Restart-Computer -ComputerName 'localhost','.' -Wait"),
-        0
+        1
     );
     assert_eq!(
         powers("Restart-Computer -ComputerName \"srv1\",'localhost' -Wait"),

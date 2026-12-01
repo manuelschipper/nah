@@ -45,6 +45,102 @@ pub(crate) fn program_output_attrs() -> Attrs {
     BTreeMap::from([("disclosure".into(), AttrValue::String("contents".into()))])
 }
 
+/// Evidence for a download whose output names are remote-selected. A directory
+/// is retained only when the invocation names it, with the same parent
+/// resolution as filesystem effects.
+pub(crate) fn unnamed_download_attrs(
+    builder: &PlanBuilder,
+    ctx: &InvocationCtx,
+    directory: Option<&Word>,
+    recursive: bool,
+) -> Attrs {
+    let mut attrs = Attrs::new();
+    if !builder.is_host_realm() {
+        return attrs;
+    }
+    let here = Word::literal(".");
+    if let Some(path) = concrete_fs_path(&ctx.resolve_fs_word(directory.unwrap_or(&here))) {
+        let pattern = format!("{}/*", path.trim_end_matches('/'));
+        let directory = resolved_pattern_name(&builder.budget(), &pattern)
+            .and_then(|p| p.strip_suffix("/*").map(str::to_owned))
+            .filter(|p| !p.is_empty())
+            .unwrap_or(path);
+        attrs.insert(
+            effinterp_proto::UNNAMED_DOWNLOAD_DIRECTORY.into(),
+            AttrValue::String(directory),
+        );
+        if recursive {
+            attrs.insert(
+                effinterp_proto::UNNAMED_DOWNLOAD_RECURSIVE.into(),
+                AttrValue::Bool(true),
+            );
+        }
+    }
+    attrs
+}
+
+/// Record bytes written under a directory by a downloader that does not
+/// state a local filename. This is an ordinary transfer to an unresolved
+/// filesystem resource; resource transitions decide which file it reaches.
+pub(crate) fn emit_unnamed_download_write(
+    builder: &mut PlanBuilder,
+    ctx: &InvocationCtx,
+    model_node: ProvenanceRef,
+    index: u32,
+    directory: &Word,
+    attrs: Attrs,
+    download: u32,
+) {
+    if let Some(write) = fs_arg_effect(
+        builder,
+        ctx,
+        model_node,
+        index,
+        directory,
+        "filesystem.write",
+        ResourceExpr::Property {
+            base: Box::new(ctx.resolve_fs_word(directory)),
+            name: "remote_selected_filename".into(),
+        },
+        attrs,
+    ) {
+        builder.transfer_binding(crate::resource_transfer::TransferBinding::new(
+            download, write,
+        ));
+    }
+}
+
+/// Derive an unresolved download output from the declarative model's write,
+/// retaining its provenance and using the already parsed directory.
+pub(crate) fn emit_unnamed_download_from_write(
+    builder: &mut PlanBuilder,
+    ctx: &InvocationCtx,
+    download: usize,
+    mut write: Effect,
+    directory: &Word,
+    recursive: bool,
+) {
+    write.resource = ResourceExpr::Property {
+        base: Box::new(ctx.resolve_fs_word(directory)),
+        name: "remote_selected_filename".into(),
+    };
+    write.attributes = unnamed_download_attrs(builder, ctx, Some(directory), recursive);
+    if let Some(output) = builder.effect(write) {
+        builder.transfer_binding(crate::resource_transfer::TransferBinding::new(
+            download as u32,
+            output,
+        ));
+    }
+}
+
+/// The output attributes of a write that leaves members of an archive
+/// ([`ARCHIVE_MEMBERS`]).
+pub(crate) fn archive_member_output_attrs() -> Attrs {
+    let mut attributes = program_output_attrs();
+    attributes.insert(ARCHIVE_MEMBERS.into(), AttrValue::Bool(true));
+    attributes
+}
+
 /// Retain a configuration lookup even when its current value is absent, so
 /// callers can observe the named input before relying on the analyzed route.
 pub(crate) fn environment_input(
@@ -82,10 +178,51 @@ pub(crate) fn environment_input(
     );
 }
 
+/// The value of `name` this invocation sees: `Some(Some(text))` when it is
+/// set to known text, `Some(None)` when it is known unset, and `None` when
+/// the host has not said, which an environment read asks it.
+pub(crate) fn known_environment_value(
+    builder: &mut PlanBuilder,
+    ctx: &InvocationCtx,
+    model_node: ProvenanceRef,
+    name: &str,
+) -> Option<Option<String>> {
+    match ctx.environment_value(name) {
+        Some(ResourceExpr::Literal { value }) => return Some(Some(value)),
+        Some(_) => return None,
+        None => {}
+    }
+    if ctx.nest.environment_is_closed()
+        || ctx.nest.current_environment_unsets().contains(name)
+        || ctx
+            .nest
+            .host_environment_context()
+            .is_some_and(|context| context.env_unset.contains(name))
+    {
+        return Some(None);
+    }
+    arg_effect(
+        builder,
+        ctx,
+        model_node,
+        0,
+        "environment.read",
+        ResourceExpr::Concrete {
+            identity: ResourceIdentity::EnvironmentVariable { name: name.into() },
+        },
+        Default::default(),
+    );
+    None
+}
+
 /// Frontend used for one runtime-selected byte buffer.
 #[derive(Clone, Copy)]
 pub(crate) enum RuntimeSourceLanguage {
     Shell,
+    /// A shell startup file the shell itself selects, such as a login
+    /// shell's `/etc/profile` or `~/.profile`. Like a launched script, its
+    /// bytes decide what the launch does wherever it lives.
+    StartupShell,
     Python,
     PythonModule,
     JavaScript(SourceDialect),
@@ -107,6 +244,8 @@ impl RuntimeSourceLanguage {
     fn purpose(self) -> SourcePurpose {
         if matches!(self, Self::Executable | Self::ShellExecutable) {
             SourcePurpose::ExecutableInput
+        } else if matches!(self, Self::StartupShell) {
+            SourcePurpose::LaunchedScript
         } else {
             SourcePurpose::InvocationInput
         }
@@ -242,8 +381,15 @@ pub(crate) fn runtime_searched_source(
     language: RuntimeSourceLanguage,
     record_missing: bool,
 ) -> RuntimeSourceOutcome {
+    let foreign_path = !builder.is_host_realm() && selector == ExecutionSelector::SearchPath;
     let component = runtime_component(ctx);
-    let purpose = language.purpose();
+    let windows_path = selector == ExecutionSelector::SearchPath
+        && ctx.os_dialect(builder) == effinterp_proto::OsDialect::Windows;
+    let purpose = if windows_path {
+        SourcePurpose::LaunchedExecutable
+    } else {
+        language.purpose()
+    };
     let mut input = ctx.nest.source_input(
         builder,
         request,
@@ -257,9 +403,27 @@ pub(crate) fn runtime_searched_source(
     input.phase = phase;
     input.selector = selector;
     let mut seen = std::collections::BTreeSet::new();
+    let mut unmapped = false;
     let candidates = candidates
         .into_iter()
-        .filter_map(|candidate| crate::paths::join_source_path(ctx.runtime_cwd, &candidate))
+        .map(|candidate| {
+            if foreign_path {
+                ctx.executable_source_location(builder, &candidate)
+            } else if windows_path {
+                // The executable search already resolved these Windows
+                // candidates to absolute host paths in the launcher's syntax.
+                Some((crate::SourceNamespace::Host, candidate))
+            } else {
+                crate::paths::join_source_path(ctx.runtime_cwd, &candidate)
+            }
+        })
+        // A candidate outside the served namespace might exist. It prevents
+        // a later candidate from being selected as the first executable.
+        .take_while(|candidate| {
+            unmapped = foreign_path && candidate.is_none();
+            !unmapped
+        })
+        .flatten()
         .filter(|(_, path)| seen.insert(path.clone()))
         .collect::<Vec<_>>();
     if candidates.is_empty() {
@@ -286,17 +450,47 @@ pub(crate) fn runtime_searched_source(
             )
         })
         .cloned();
-    let (resolved, exhausted) =
-        ctx.nest
-            .resolve_execution_search(builder, candidates, purpose, input, record_missing);
+    let (resolved, exhausted) = ctx.nest.resolve_execution_search(
+        builder,
+        candidates,
+        purpose,
+        input,
+        record_missing && !unmapped,
+    );
     if exhausted {
+        if unmapped {
+            runtime_unobserved_input(
+                builder,
+                ctx,
+                request,
+                role,
+                phase,
+                ExecutionSelector::SearchPath,
+                ExecutionInputReason::NamespaceDenied,
+            );
+            return RuntimeSourceOutcome::Boundary;
+        }
         return RuntimeSourceOutcome::Missing;
     }
     match resolved {
-        SourceResolution::Source { .. } => {
+        SourceResolution::Source { ref source, .. } => {
+            // A mounted executable's bytes can establish a script. Opaque
+            // bytes do not establish which implementation of the tool runs.
+            let opaque = foreign_path
+                && crate::exec::executable_subject(
+                    source,
+                    ctx.cwd,
+                    matches!(language, RuntimeSourceLanguage::ShellExecutable),
+                )
+                .is_none();
             analyze_runtime_source(builder, ctx, model_node, phase, language, resolved);
-            RuntimeSourceOutcome::Selected
+            if opaque {
+                RuntimeSourceOutcome::Boundary
+            } else {
+                RuntimeSourceOutcome::Selected
+            }
         }
+        SourceResolution::UnsupportedEncoding if foreign_path => RuntimeSourceOutcome::Boundary,
         SourceResolution::UnsupportedEncoding | SourceResolution::AlreadySelected => {
             RuntimeSourceOutcome::Selected
         }
@@ -397,7 +591,7 @@ fn analyze_runtime_source(
     }
     let mut launch_argv = Vec::new();
     let subject = match language {
-        RuntimeSourceLanguage::Shell => Subject::Shell {
+        RuntimeSourceLanguage::Shell | RuntimeSourceLanguage::StartupShell => Subject::Shell {
             source,
             cwd: ctx.cwd.map(str::to_string),
             context: Default::default(),
@@ -424,11 +618,20 @@ fn analyze_runtime_source(
             context: Default::default(),
         },
         RuntimeSourceLanguage::Executable | RuntimeSourceLanguage::ShellExecutable => {
-            let selected = crate::exec::executable_subject(
-                &source,
-                ctx.cwd,
-                matches!(language, RuntimeSourceLanguage::ShellExecutable),
-            );
+            let selected = if ctx.os_dialect(builder) == effinterp_proto::OsDialect::Windows {
+                crate::exec::windows_executable_subject(
+                    &origin,
+                    &source,
+                    ctx.cwd,
+                    matches!(language, RuntimeSourceLanguage::ShellExecutable),
+                )
+            } else {
+                crate::exec::executable_subject(
+                    &source,
+                    ctx.cwd,
+                    matches!(language, RuntimeSourceLanguage::ShellExecutable),
+                )
+            };
             let Some((subject, _, interpreter)) = selected else {
                 ctx.nest.record_unsupported_source(builder, &origin);
                 return true;
@@ -623,6 +826,27 @@ pub(crate) fn system_full(builder: &mut PlanBuilder) {
     builder.declare_coverage(Domain::new("system"), CoverageLevel::Full);
 }
 
+/// Whether the program `argv0` runs is established to be in the system
+/// program directories, which on macOS hold Apple's own tools: `argv0` is a
+/// path there, or it is a bare name whose `PATH` search the host
+/// observation certified to one there. Otherwise a bare name may find a GNU
+/// tool (Homebrew's gnubin) first, so a claim that Apple's tool does less
+/// does not hold.
+pub(crate) fn system_directory_program(builder: &PlanBuilder, argv0: &Word) -> bool {
+    let Some(spelled) = argv0.as_literal() else {
+        return false;
+    };
+    let path = if spelled.contains('/') {
+        spelled
+    } else {
+        match builder.certified_executable.as_deref() {
+            Some(path) => path,
+            None => return false,
+        }
+    };
+    path.contains('/') && crate::exec::established_program(&Word::literal(path))
+}
+
 pub(crate) fn fs_full_no_spawn(builder: &mut PlanBuilder) {
     builder.declare_coverage(Domain::new("filesystem"), CoverageLevel::Full);
     builder.declare_coverage(Domain::new("process"), CoverageLevel::Full);
@@ -638,10 +862,24 @@ pub(crate) fn shell_launch_arguments(
         .iter()
         .enumerate()
         .map(|(offset, word)| {
-            (
-                word.clone(),
-                arg_node(builder, ctx, (start + offset) as u32),
-            )
+            let index = start + offset;
+            let provenance = if let Some(computation) =
+                ctx.nest.budget.argv_request_computation(ctx.argv, index)
+            {
+                let mut origins = ctx.arg_antecedents(index as u32);
+                if !origins.contains(&computation) {
+                    origins.push(computation);
+                }
+                builder.node(
+                    ProvenanceKind::Argument {
+                        index: index as u32,
+                    },
+                    &origins,
+                )
+            } else {
+                arg_node(builder, ctx, index as u32)
+            };
+            (word.clone(), provenance)
         })
         .collect()
 }
@@ -675,6 +913,14 @@ pub(crate) fn follow_final_link(
     let (mut nodes, observe_host) = builder.follow_created_content_identity(resource);
     if !observe_host {
         return nodes;
+    }
+    if !nodes.is_empty() {
+        nodes.push(builder.node(
+            ProvenanceKind::ModelApplication {
+                model: crate::FOLLOWED_CREATED_LINK_MODEL.into(),
+            },
+            &nodes,
+        ));
     }
     let budget = builder.budget();
     // No channel: the engine asks nothing, claims no identity, and leaves the
@@ -777,6 +1023,76 @@ pub(crate) fn follow_final_link(
 /// The attribute a filesystem effect carries when its resource was renamed
 /// from the path the command spelled ([`resolved_entry_name`]): that spelling.
 pub(crate) const SPELLED_PATH: &str = "spelled_path";
+
+/// Marks a write that leaves members of an archive the extraction reads,
+/// whatever the extractor: each entry it writes holds the bytes of one member,
+/// not the archive's own bytes. Set on every write an extraction makes, its
+/// directory-wide write and a write of one named member alike.
+pub(crate) const ARCHIVE_MEMBERS: &str = "archive_members";
+
+/// Marks an archive extraction's directory-wide write whose every member the
+/// command names and the model states as a write of its own: the directory
+/// gains no entry beyond those.
+pub(crate) const MEMBERS_STATED: &str = "members_stated";
+
+/// Names the local archive file whose every member an extraction's
+/// directory-wide write puts below the directory, at the member's own name.
+pub(crate) const EXTRACTS_ARCHIVE: &str = "extracts_archive";
+
+/// Names the local archive file some of whose members an extraction's
+/// directory-wide write puts below the directory, at their own names: those
+/// the command selects by a pattern or a list. Its members bound what the
+/// write puts there, though not which of them it writes.
+pub(crate) const EXTRACTS_FROM_ARCHIVE: &str = "extracts_from_archive";
+
+/// How a member can land outside the extraction directory. "absolute"
+/// preserves rooted names and "parent" allows climbing relative names.
+/// Both keep the directory as the base for relative members.
+pub(crate) const ARCHIVE_PATH_MODE: &str = "archive_path_mode";
+
+/// Marks an [`EXTRACTS_ARCHIVE`] write that puts each member at its last
+/// component, as `unzip -j` does.
+pub(crate) const JUNK_PATHS: &str = "junk_paths";
+
+/// The number of leading components an [`EXTRACTS_ARCHIVE`] or
+/// [`EXTRACTS_FROM_ARCHIVE`] write strips from each member's name
+/// (`tar --strip-components`); a member with no more components is not
+/// extracted.
+pub(crate) const STRIP_COMPONENTS: &str = "strip_components";
+
+/// bsdtar's `-s` rules, as spelled, that an [`EXTRACTS_ARCHIVE`] or
+/// [`EXTRACTS_FROM_ARCHIVE`] write applies to each member's name before it
+/// strips components.
+pub(crate) const MEMBER_SUBSTITUTIONS: &str = "member_substitutions";
+
+/// Marks an [`EXTRACTS_ARCHIVE`] write whose extractor reads only a ZIP file
+/// the way the member listing does: 7-Zip unpacks a gzip file as the one file
+/// it compresses, not as the tar archive inside.
+pub(crate) const LISTS_ZIP_ONLY: &str = "lists_zip_only";
+
+/// The members of an [`EXTRACTS_ARCHIVE`] or [`EXTRACTS_FROM_ARCHIVE`]
+/// write's archive that it leaves out, by their exact listed names: the
+/// literal exclusion patterns of `tar --exclude` or `unzip -x`, each of
+/// which drops at least the member of its own name. A pattern that drops
+/// more is not widened, so a member left listed may still be dropped.
+pub(crate) const EXCLUDED_MEMBERS: &str = "excluded_members";
+
+/// Stored names selected by the extractor, before it rewrites their paths.
+/// The selection's match mode also describes whether wildcards cross slashes
+/// and whether matching a directory selects the names below it.
+pub(crate) const ARCHIVE_MEMBER_INCLUDES: &str = "archive_member_includes";
+pub(crate) const ARCHIVE_MEMBER_EXCLUDES: &str = "archive_member_excludes";
+pub(crate) const ARCHIVE_MEMBER_MATCH: &str = "archive_member_match";
+
+/// The path of a concrete filesystem resource.
+pub(crate) fn concrete_fs_path(resource: &ResourceExpr) -> Option<String> {
+    match resource {
+        ResourceExpr::Concrete {
+            identity: ResourceIdentity::FsPath { path },
+        } => Some(path.clone()),
+        _ => None,
+    }
+}
 
 /// `path` named by its entry: every parent directory resolved, the final
 /// component kept as spelled. `None` when the host establishes no such name.
@@ -979,8 +1295,9 @@ pub(crate) fn physical_directory(
 }
 
 /// What the host shows at a path a `cd` may enter.
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DirectoryEntry {
-    /// A directory, or a link to one: a change there succeeds.
+    /// A directory, or a link to one. Access can still prevent entry.
     Directory,
     /// Missing, or not a directory: a change there fails.
     NotDirectory,
@@ -988,7 +1305,7 @@ pub(crate) enum DirectoryEntry {
     Unknown,
 }
 
-/// Ask the host whether `path` is a directory a `cd` can enter. Only a
+/// Ask the host whether `path` names a directory. Only a
 /// concrete absolute host path is askable, as for [`physical_directory`]. A
 /// path this command created or moved is refused as stale, so it stays
 /// unknown rather than taking the initial snapshot's answer.
@@ -1020,8 +1337,10 @@ pub(crate) fn directory_entry(
         (PathKind::Symlink, Fact::Unavailable(_)) => return DirectoryEntry::Unknown,
         _ => false,
     };
-    if directory {
-        return DirectoryEntry::Directory;
+    // An earlier extraction may have made the directory the host did not
+    // show, as `tar -xzf src.tar.gz && cd src` enters it.
+    if !directory && builder.budget().may_be_extracted(path) {
+        return DirectoryEntry::Unknown;
     }
     // The plan records the fact its cwd rests on, so the observation manifest
     // re-checks it.
@@ -1032,7 +1351,33 @@ pub(crate) fn directory_entry(
         },
         use_site,
     );
-    DirectoryEntry::NotDirectory
+    if directory {
+        DirectoryEntry::Directory
+    } else {
+        DirectoryEntry::NotDirectory
+    }
+}
+
+/// [`follow_parent_links`] for an operand of `operation`. A delete takes the
+/// entry as the host showed it or, where an earlier step removed it,
+/// nothing: a removal never makes an entry, so the host's facts that a
+/// removal leaves standing still bound what the delete reaches (as for
+/// `find`'s start path, [`crate::nest::Budget::through_removals`]).
+pub(crate) fn follow_operand_links(
+    builder: &mut PlanBuilder,
+    ctx: &InvocationCtx,
+    operation: &str,
+    operand: &Word,
+    resource: &mut ResourceExpr,
+    use_site: &[ProvenanceRef],
+) -> bool {
+    if operation == "filesystem.delete" {
+        builder
+            .budget()
+            .through_removals(|| follow_parent_links(builder, ctx, operand, resource, use_site))
+    } else {
+        follow_parent_links(builder, ctx, operand, resource, use_site)
+    }
 }
 
 /// Resolve the `..` components of an absolute literal operand through the
@@ -1226,7 +1571,15 @@ pub(crate) fn follow_parent_links(
         },
         CoverageLevel::Partial,
     );
-    *resource = unresolved_resource("filesystem");
+    // A limit says nothing about the host: the spelled path, collapsed as it
+    // is without a host to ask, stays one reading beside the unknown one.
+    *resource = if matches!(refusal, ObservationRefusal::Limit { .. }) {
+        ResourceExpr::Union {
+            alternatives: vec![resource.clone(), unresolved_resource("filesystem")],
+        }
+    } else {
+        unresolved_resource("filesystem")
+    };
     true
 }
 
@@ -1371,7 +1724,7 @@ pub(crate) fn fs_arg_effect(
     attributes: Attrs,
 ) -> Option<u32> {
     let arg = fs_arg_node(builder, ctx, index, operand);
-    builder.effect(Effect {
+    let effect = Effect {
         request_assurance: effinterp_proto::RequestAssurance::Conservative,
         id: Default::default(),
         operation: Operation::new(operation),
@@ -1382,10 +1735,11 @@ pub(crate) fn fs_arg_effect(
         condition: None,
         execution: effinterp_proto::ExecutionNodeRef(0),
         provenance: vec![arg, model_node],
-    })
+    };
+    builder.path_operand_effect(effect, operand)
 }
 
-/// One filesystem effect per operand word, resolved against cwd. The returned
+/// Filesystem effects for an operand word resolved against cwd. The returned
 /// slot lets a transfer emitter pair the endpoint it just produced.
 pub(crate) fn operand_effect(
     builder: &mut PlanBuilder,
@@ -1397,12 +1751,22 @@ pub(crate) fn operand_effect(
     attributes: Attrs,
 ) -> Option<u32> {
     let arg = fs_arg_node(builder, ctx, index, operand);
-    let mut resource = ctx.resolve_fs_word(operand);
+    let mut resource = if matches!(operation, "filesystem.read" | "filesystem.write") {
+        ctx.resolve_fs_content_word(operand)
+    } else {
+        ctx.resolve_fs_word(operand)
+    };
+    if operation == "filesystem.read"
+        && resource.is_bound_shell_path()
+        && !builder.has_bound_shell_write(&resource)
+    {
+        resource = ctx.resolve_fs_word(operand);
+    }
     let provenance = vec![arg, model_node];
-    if !follow_parent_links(builder, ctx, operand, &mut resource, &provenance) {
+    if !follow_operand_links(builder, ctx, operation, operand, &mut resource, &provenance) {
         return None;
     }
-    builder.effect(Effect {
+    let effect = Effect {
         request_assurance: effinterp_proto::RequestAssurance::Conservative,
         id: Default::default(),
         operation: Operation::new(operation),
@@ -1413,7 +1777,8 @@ pub(crate) fn operand_effect(
         condition: None,
         execution: effinterp_proto::ExecutionNodeRef(0),
         provenance,
-    })
+    };
+    builder.path_operand_effect(effect, operand)
 }
 
 /// A syntax-check mode reads a file operand without executing it.
@@ -1438,6 +1803,60 @@ pub(crate) fn syntax_check_operand(
         script,
         "filesystem.read",
         BTreeMap::new(),
+    );
+}
+
+/// The input an invocation model selects as a program, rather than as data.
+pub(crate) enum CodeInput {
+    Argument(u32),
+    File(Option<u32>),
+    Stdin,
+    /// Build control files may select code elsewhere in the project.
+    Project {
+        argument: u32,
+        read: Option<u32>,
+    },
+}
+
+/// Declare that the selected input supplies code, even when its bytes cannot
+/// be recovered. The flow planner binds the selected argument, read or stdin
+/// to the execution, and the policy decides which sources are trusted.
+pub(crate) fn declare_code_input(
+    builder: &mut PlanBuilder,
+    ctx: &InvocationCtx<'_>,
+    model_node: ProvenanceRef,
+    input: CodeInput,
+) {
+    let (source, argument) = match input {
+        CodeInput::File(read) => return file_code_execution(builder, ctx, model_node, read),
+        CodeInput::Argument(index) => ("argument", Some(index)),
+        CodeInput::Stdin => ("stdin", None),
+        CodeInput::Project { argument, read } => {
+            let execute = arg_effect(
+                builder,
+                ctx,
+                model_node,
+                argument,
+                "process.code_execution",
+                code_execution_resource(ctx),
+                [("source".into(), AttrValue::String("project".into()))].into(),
+            );
+            if let (Some(read), Some(execute)) = (read, execute) {
+                builder.transfer_binding(crate::resource_transfer::TransferBinding::new(
+                    read, execute,
+                ));
+            }
+            return;
+        }
+    };
+    code_execution(
+        effinterp_proto::RequestAssurance::Conservative,
+        builder,
+        ctx,
+        model_node,
+        argument,
+        source,
+        Attrs::new(),
     );
 }
 
@@ -1530,6 +1949,11 @@ pub(crate) fn unrecognized_arguments_boundary(
     if unknown.is_empty() {
         return;
     }
+    for (index, name) in unknown {
+        if name.starts_with('-') {
+            builder.reject_argument(model_node, *index);
+        }
+    }
     let (flags, operands): (Vec<&str>, Vec<&str>) = unknown
         .iter()
         .map(|(_, name)| name.as_str())
@@ -1549,6 +1973,31 @@ pub(crate) fn unrecognized_arguments_boundary(
         domains,
         &details.join("; "),
     );
+}
+
+/// Record the options a model proved its program rejects, at their argv
+/// positions (`exec::rejected_words` reads the command without them).
+pub(super) fn record_rejected_options(
+    builder: &mut PlanBuilder,
+    model_node: ProvenanceRef,
+    rejected: &[(u32, String)],
+) {
+    if !rejected.is_empty() {
+        for (index, _) in rejected {
+            builder.reject_argument(model_node, *index);
+        }
+        builder.argument_rejection(
+            model_node,
+            &format!(
+                "unknown options: {}",
+                rejected
+                    .iter()
+                    .map(|(_, word)| word.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+        );
+    }
 }
 
 /// Record a model-level gap without changing the model's coverage declarations.

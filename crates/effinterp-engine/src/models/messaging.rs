@@ -96,9 +96,9 @@ fn topic_effect(
         apply_messaging_scope(builder, ctx, &mut provenance, &mut scoped);
     }
     let endpoint = match &scoped {
-        ResourceExpr::Concrete { identity } => {
-            identity.scope().map(crate::models::scope::network_resource)
-        }
+        ResourceExpr::Concrete { identity } => identity
+            .scope()
+            .map(crate::models::resource_scope_options::network_resource),
         _ => None,
     }
     .unwrap_or_else(|| unresolved_resource("network"));
@@ -242,7 +242,7 @@ impl CommandModel for RabbitmqCtl {
             return;
         }
         // rabbitmqctl [global opts] SUBCOMMAND [QUEUE]
-        let i = crate::models::scope::command_position(
+        let i = crate::models::resource_scope_options::command_position(
             ctx.argv,
             &["-n", "--node", "-p", "--vhost", "-t", "--timeout"],
         );
@@ -311,7 +311,7 @@ impl CommandModel for RabbitmqAdmin {
             return;
         }
         // rabbitmqadmin <verb> <object> [key=value ...]
-        let i = crate::models::scope::command_position(
+        let i = crate::models::resource_scope_options::command_position(
             ctx.argv,
             &[
                 "-H",
@@ -447,7 +447,7 @@ impl CommandModel for Nats {
         ) {
             return;
         }
-        let i = crate::models::scope::command_position(
+        let i = crate::models::resource_scope_options::command_position(
             ctx.argv,
             &[
                 "-s",
@@ -508,11 +508,13 @@ impl CommandModel for RedisCli {
 
     fn apply(&self, builder: &mut PlanBuilder, ctx: &InvocationCtx, model_node: ProvenanceRef) {
         // redis-cli [-h host -p port ...] COMMAND args
-        let plan =
-            super::datastore::redis_plan(ctx.argv, ctx.stdin.map(|stdin| stdin.word.as_literal()));
+        let plan = super::datastore::redis_cli_plan(
+            ctx.argv,
+            ctx.stdin.map(|stdin| stdin.word.as_literal()),
+        );
         // An exact plan is every command the invocation runs, so it leaves no
         // messaging operation for the blanket boundary to disclaim.
-        if plan.exact() {
+        if plan.only_exact_redis_flushes() {
             for domain in ["messaging", "network", "process"] {
                 builder.declare_coverage(Domain::new(domain), CoverageLevel::Full);
             }
@@ -522,7 +524,7 @@ impl CommandModel for RedisCli {
         if plan.help {
             return;
         }
-        super::datastore::emit_redis_plan(builder, ctx, model_node, &plan);
+        super::datastore::emit_redis_keyspace_effects(builder, ctx, model_node, &plan);
         let Some(i) = plan.command else {
             return;
         };
@@ -563,7 +565,9 @@ fn apply_messaging_scope(
     provenance: &mut Vec<ProvenanceRef>,
     resource: &mut ResourceExpr,
 ) {
-    use crate::models::scope::{access_value, endpoint_evidence, scope_boundary, scope_option};
+    use crate::models::resource_scope_options::{
+        access_value, endpoint_evidence, scope_boundary, scope_option,
+    };
     use effinterp_proto::{ScopeDimension, ScopeEvidenceKind, ScopeValue};
     let ResourceExpr::Concrete {
         identity: ResourceIdentity::MessageTopic { system, scope, .. },
@@ -776,7 +780,7 @@ fn apply_messaging_scope(
             }
         }
         Some("redis") => {
-            let position = super::datastore::redis_plan(ctx.argv, None)
+            let position = super::datastore::redis_cli_plan(ctx.argv, None)
                 .command
                 .unwrap_or(ctx.argv.len());
             let cmd = ctx
@@ -851,7 +855,7 @@ fn apply_messaging_scope(
         }
         _ => {}
     }
-    crate::models::scope::unmodeled_scope_options(
+    crate::models::resource_scope_options::unmodeled_scope_options(
         builder,
         ctx,
         provenance,
@@ -935,7 +939,9 @@ fn host_port_scope(
     port_flags: &[&str],
     equals: bool,
 ) {
-    use crate::models::scope::{access_value, endpoint_evidence, scope_boundary, scope_option};
+    use crate::models::resource_scope_options::{
+        access_value, endpoint_evidence, scope_boundary, scope_option,
+    };
     use effinterp_proto::{ScopeEvidenceKind, ScopeValue};
     let host = scope_option(builder, ctx, provenance, host_flags, equals, "messaging");
     let port = scope_option(builder, ctx, provenance, port_flags, equals, "messaging");

@@ -7,11 +7,130 @@
 //! (`wait`, `disown`) that decide whether a started job is reaped. A shape
 //! this module cannot read off the tree is inconclusive, not a fork bomb.
 
-use super::lex::Seg;
-use super::parse::{self, GroupKind, ShellItem, Simple};
+use crate::word::Word;
+use effinterp_proto::ByteSpan;
+
+use super::lex::{self, RedirKind, Seg, WordTok};
+use super::parse::{self, ShellGroupKind, ShellItem, ShellSimpleCommand};
 
 /// Bound on recursion into nested groups while reading a loop body.
 const MAX_DEPTH: u32 = 32;
+
+/// The direct background command whose PID a two-command shell call prints.
+pub fn shell_reported_background_pid(source: &str) -> Option<ByteSpan> {
+    let items = job_items(source)?;
+    let [start, report] = items.as_slice() else {
+        return None;
+    };
+    let started = simple_background(start)?;
+    let report = simple_foreground(report)?;
+    if !report.redirs.is_empty()
+        || started.redirs.iter().any(|redir| {
+            redir.named_fd.is_some()
+                || match redir.kind {
+                    RedirKind::Dup => redir.dup.is_none(),
+                    RedirKind::Out | RedirKind::Append | RedirKind::ReadWrite => {
+                        redir.target.as_ref().is_none_or(|target| {
+                            target.segs.iter().any(|segment| {
+                                !matches!(segment, Seg::Literal { text, quoted }
+                                    if *quoted || !text.contains(['*', '?', '[', '{', '~']))
+                            })
+                        })
+                    }
+                    _ => false,
+                }
+        })
+    {
+        return None;
+    }
+    let (head, arguments) = report.words.split_first()?;
+    match (parse::unquoted_literal_text(head)?.as_str(), arguments) {
+        ("echo", [pid]) if last_background_pid(pid, source) => {}
+        ("printf", [format, pid])
+            if matches!(format.segs.as_slice(), [Seg::Literal { text, .. }] if text == "%s\\n")
+                && last_background_pid(pid, source) => {}
+        _ => return None,
+    }
+    Some(ByteSpan {
+        start: started.span.start,
+        end: started.span.end,
+    })
+}
+
+/// Simple jobs immediately followed by a disown of the last background PID.
+pub fn shell_disowned_commands(source: &str) -> Vec<ByteSpan> {
+    let Some(items) = job_items(source) else {
+        return Vec::new();
+    };
+    items
+        .windows(2)
+        .filter_map(|pair| {
+            let started = simple_background(&pair[0])?;
+            let disown = simple_foreground(&pair[1])?;
+            let (head, arguments) = disown.words.split_first()?;
+            (disown.redirs.is_empty()
+                && parse::unquoted_literal_text(head).as_deref() == Some("disown")
+                && match arguments {
+                    [] => items
+                        .first()
+                        .is_some_and(|item| std::ptr::eq(item, &pair[0])),
+                    [pid] => last_background_pid(pid, source),
+                    _ => false,
+                })
+            .then_some(ByteSpan {
+                start: started.span.start,
+                end: started.span.end,
+            })
+        })
+        .collect()
+}
+
+fn job_items(source: &str) -> Option<Vec<ShellItem>> {
+    if source.len() > 16 * 1024 {
+        return None;
+    }
+    let lexed = lex::lex(source);
+    lexed
+        .error
+        .is_none()
+        .then(|| parse::parse_shell_items(&lexed.toks, source.len() as u32))
+}
+
+fn simple_background(item: &ShellItem) -> Option<&ShellSimpleCommand> {
+    let ShellItem::Group {
+        kind: ShellGroupKind::Background,
+        items,
+    } = item
+    else {
+        return None;
+    };
+    let [item] = items.as_slice() else {
+        return None;
+    };
+    simple_foreground(item)
+}
+
+fn simple_foreground(item: &ShellItem) -> Option<&ShellSimpleCommand> {
+    let ShellItem::Pipeline {
+        cmds,
+        conditional: false,
+        short_circuit: None,
+    } = item
+    else {
+        return None;
+    };
+    let [command] = cmds.as_slice() else {
+        return None;
+    };
+    command.assignments.is_empty().then_some(command)
+}
+
+fn last_background_pid(word: &WordTok, source: &str) -> bool {
+    matches!(
+        source.get(word.span.start as usize..word.span.end as usize),
+        Some("$!" | "\"$!\"" | "${!}" | "\"${!}\"")
+    )
+}
 
 /// Whether `while`/`until` with this condition and body spawns without bound.
 /// `until` inverts the condition's polarity.
@@ -29,7 +148,7 @@ pub(crate) fn condition_head(cond: &[ShellItem]) -> Option<String> {
     let [cmd] = cmds.as_slice() else {
         return None;
     };
-    cmd.words.first().and_then(parse::literal_text)
+    cmd.words.first().and_then(parse::unquoted_literal_text)
 }
 
 /// Whether a loop body that always repeats spawns background jobs without
@@ -112,13 +231,13 @@ fn scan_jobs(items: &[ShellItem], jobs: &mut Jobs, depth: u32) {
     for item in items {
         match item {
             ShellItem::Group {
-                kind: GroupKind::Background,
+                kind: ShellGroupKind::Background,
                 ..
             } => jobs.events.push(JobEvent::Start),
             // A subshell owns the jobs it starts. Ones it leaves running
             // outlive it, and no `wait` in this shell can reach them.
             ShellItem::Group {
-                kind: GroupKind::Subshell,
+                kind: ShellGroupKind::Subshell,
                 items,
             } => {
                 let mut inner = Jobs::default();
@@ -129,7 +248,8 @@ fn scan_jobs(items: &[ShellItem], jobs: &mut Jobs, depth: u32) {
             // A brace group runs in this shell; `if` and `case` reach the
             // parser as their condition followed by the arms inside one.
             ShellItem::Group {
-                kind: GroupKind::Brace | GroupKind::Redirected,
+                kind:
+                    ShellGroupKind::Brace | ShellGroupKind::Case { .. } | ShellGroupKind::Redirected,
                 items,
             } => scan_alternatives(items, jobs, depth + 1),
             // Loop bodies, short-circuit operands, and pipeline stages run on
@@ -160,7 +280,7 @@ fn scan_jobs(items: &[ShellItem], jobs: &mut Jobs, depth: u32) {
             }
             // A definition starts nothing until it is called.
             ShellItem::Function { .. } => {}
-            ShellItem::UnboundedSpawn { .. } => {}
+            ShellItem::UnboundedSpawn { .. } | ShellItem::CaseMatch { .. } => {}
             ShellItem::Unsupported { .. }
             | ShellItem::UnwalkedExpansion { .. }
             | ShellItem::ParseError { .. } => jobs.unknown = true,
@@ -204,17 +324,19 @@ enum JobBuiltin {
 
 /// The job-control builtin a foreground pipeline runs, if any. Only a single
 /// command carries the builtin's effect on this shell's job table.
-fn job_builtin(cmds: &[Simple]) -> Option<JobBuiltin> {
+fn job_builtin(cmds: &[ShellSimpleCommand]) -> Option<JobBuiltin> {
     let [cmd] = cmds else {
         return None;
     };
-    let head = cmd.words.first().and_then(parse::literal_text)?;
+    let head = cmd.words.first().and_then(parse::unquoted_literal_text)?;
     match head.as_str() {
         "wait" => Some(
-            if cmd.words[1..]
-                .iter()
-                .all(|word| matches!(parse::literal_text(word).as_deref(), Some("-f" | "--")))
-            {
+            if cmd.words[1..].iter().all(|word| {
+                matches!(
+                    parse::unquoted_literal_text(word).as_deref(),
+                    Some("-f" | "--")
+                )
+            }) {
                 JobBuiltin::WaitAll
             } else {
                 JobBuiltin::WaitOne
@@ -243,12 +365,12 @@ pub(super) fn constant_status(items: &[ShellItem]) -> Option<bool> {
         // `(( EXPR ))` reaches the parser as a doubled subshell around the
         // expression's words.
         ShellItem::Group {
-            kind: GroupKind::Subshell,
+            kind: ShellGroupKind::Subshell,
             items,
         } => match items.as_slice() {
             [
                 ShellItem::Group {
-                    kind: GroupKind::Subshell,
+                    kind: ShellGroupKind::Subshell,
                     items,
                 },
             ] => arithmetic_status(items),
@@ -258,12 +380,12 @@ pub(super) fn constant_status(items: &[ShellItem]) -> Option<bool> {
     }
 }
 
-pub(super) fn command_status(cmd: &Simple) -> Option<bool> {
+pub(super) fn command_status(cmd: &ShellSimpleCommand) -> Option<bool> {
     if !cmd.assignments.is_empty() || !cmd.redirs.is_empty() {
         return None;
     }
     let (head, rest) = cmd.words.split_first()?;
-    let head = parse::literal_text(head)?;
+    let head = parse::unquoted_literal_text(head)?;
     // An operand is fixed text when quoted, or unquoted without a character
     // the shell expands; `test -n ""` tests the empty string.
     let rest = rest
@@ -299,6 +421,52 @@ pub(super) fn command_status(cmd: &Simple) -> Option<bool> {
         },
         "test" => test_status(rest),
         "[[" => {
+            let negations = rest.iter().take_while(|word| *word == "!").count();
+            let operands = &rest[negations..];
+            (1..=2)
+                .contains(&operands.len())
+                .then(|| test_status(operands))
+                .flatten()
+                .map(|status| status ^ (negations % 2 == 1))
+        }
+        _ => None,
+    }
+}
+
+/// The status of `test`, `[` or `[[` from the words it ran with, where each
+/// is known text the request itself supplied: `X=; [ -z "$X" ]` is true. An
+/// operand any environment value flowed into is not decided, since the
+/// agent's shell may hold a variable the host does not show (`[ -n "$CI" ]`).
+/// `[` and `test` take their operands after field splitting, which the words
+/// are. `[[` does not split, so its words are read only where each operand
+/// stayed one word; then only its string tests and their negations are
+/// decided, as from its syntax.
+pub(super) fn expanded_test_status(
+    cmd: &ShellSimpleCommand,
+    words: &[Word],
+    producers: &[Vec<crate::flow::FlowRef>],
+) -> Option<bool> {
+    if !cmd.assignments.is_empty()
+        || !cmd.redirs.is_empty()
+        || producers.iter().any(|producers| !producers.is_empty())
+    {
+        return None;
+    }
+    // The head is read from the syntax: an unquoted `[` expands as a pattern.
+    let head = parse::unquoted_literal_text(cmd.words.first()?)?;
+    let rest = words
+        .get(1..)?
+        .iter()
+        .map(|word| word.as_literal().map(str::to_string))
+        .collect::<Option<Vec<_>>>()?;
+    let rest = rest.as_slice();
+    match head.as_str() {
+        "[" => match rest {
+            [operands @ .., closer] if closer == "]" => test_status(operands),
+            _ => None,
+        },
+        "test" => test_status(rest),
+        "[[" if words.len() == cmd.words.len() => {
             let negations = rest.iter().take_while(|word| *word == "!").count();
             let operands = &rest[negations..];
             (1..=2)
@@ -363,7 +531,7 @@ fn arithmetic_status(items: &[ShellItem]) -> Option<bool> {
     let [word] = cmd.words.as_slice() else {
         return None;
     };
-    Some(parse::literal_text(word)?.parse::<i64>().ok()? != 0)
+    Some(parse::unquoted_literal_text(word)?.parse::<i64>().ok()? != 0)
 }
 
 /// A cycle through these bodies cannot terminate by changing a predicate or
@@ -378,7 +546,7 @@ pub(super) fn invariant_recursion(items: &[ShellItem], in_cycle: &dyn Fn(&str) -
                     || matches!(
                         item,
                         ShellItem::Group {
-                            kind: GroupKind::Background,
+                            kind: ShellGroupKind::Background,
                             ..
                         }
                     ))
@@ -393,19 +561,20 @@ pub(super) fn invariant_recursion(items: &[ShellItem], in_cycle: &dyn Fn(&str) -
                                 && cmd
                                     .words
                                     .iter()
-                                    .all(|word| parse::literal_text(word).is_some())
+                                    .all(|word| parse::unquoted_literal_text(word).is_some())
                                 && cmd
                                     .words
                                     .first()
-                                    .and_then(parse::literal_text)
+                                    .and_then(parse::unquoted_literal_text)
                                     .is_some_and(|name| in_cycle(&name))
                         }),
                         ShellItem::Group {
                             kind:
-                                GroupKind::Brace
-                                | GroupKind::Redirected
-                                | GroupKind::Background
-                                | GroupKind::Coprocess { .. },
+                                ShellGroupKind::Brace
+                                | ShellGroupKind::Case { .. }
+                                | ShellGroupKind::Redirected
+                                | ShellGroupKind::Background
+                                | ShellGroupKind::Coprocess { .. },
                             items,
                         } => scan(items, depth + 1, in_cycle),
                         _ => false,

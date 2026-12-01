@@ -39,8 +39,8 @@ impl Shell<'_> {
             child.close_coprocess_descriptors();
             child
         });
-        let consumer_entry =
-            (!consumer.is_empty() && !env.lastpipe).then(|| Box::new(self.child_env(env)));
+        let consumer_entry = (!consumer.is_empty() && !env.keeps_last_pipeline_stage())
+            .then(|| Box::new(self.child_env(env)));
         let caller = &mut *env;
         let env: &mut ShellEnv = match producer.as_deref_mut() {
             Some(producer) => producer,
@@ -64,8 +64,10 @@ impl Shell<'_> {
             both: false,
             read_effect: None,
             write_effect: None,
+            alternative_reads: (0, 0),
+            alternative_writes: (0, 0),
         };
-        let channel = parse::items_span(consumer).map(|span| {
+        let channel = parse::shell_items_span(consumer).map(|span| {
             let node = self.span_node(builder, span);
             let stage = builder.pending_flow_stage(FlowStage {
                 execution: None,
@@ -84,7 +86,7 @@ impl Shell<'_> {
             // consumer can read them as a stage would.
             env.channel_bytes
                 .borrow_mut()
-                .insert(stage, Some(Word::literal("")));
+                .insert(stage, Some((Word::literal(""), true)));
             (stage, node)
         });
         // The body and its consumer are the pipeline's two stages.
@@ -134,21 +136,21 @@ impl Shell<'_> {
         {
             let bindings = redirected
                 .iter()
-                .filter_map(|redir| {
-                    let port = match redir.fd {
-                        Descriptor::Number(1) => Port::Stdout,
-                        Descriptor::Number(2) => Port::Stderr,
-                        _ => return None,
-                    };
-                    Some(PortBinding {
+                .filter_map(|redir| match redir.fd {
+                    Descriptor::Number(1) => Some((redir, Port::Stdout)),
+                    Descriptor::Number(2) => Some((redir, Port::Stderr)),
+                    _ => None,
+                })
+                .flat_map(|(redir, port)| {
+                    redir.writes(builder).map(move |effect| PortBinding {
                         assurance: effinterp_proto::CausalAssurance::Exact,
-                        from: BindEnd::Port(port),
-                        to: BindEnd::Effect(redir.write_effect?),
+                        from: BindEnd::Port(port.clone()),
+                        to: BindEnd::Effect(effect),
                     })
                 })
                 .collect::<Vec<_>>();
             if !bindings.is_empty() {
-                let node = parse::items_span(std::slice::from_ref(redirect))
+                let node = parse::shell_items_span(std::slice::from_ref(redirect))
                     .map(|span| self.span_node(builder, span));
                 let stage = builder.pending_flow_stage(FlowStage {
                     execution: Some(builder.current_execution()),
@@ -164,7 +166,7 @@ impl Shell<'_> {
         }
         env.stdin = None;
         if let Some((_, producers)) = compound_stdin
-            && let Some(span) = parse::items_span(items)
+            && let Some(span) = parse::shell_items_span(items)
         {
             self.wire_code_producers(
                 builder,
@@ -212,7 +214,9 @@ impl Shell<'_> {
             .get(&stage)
             .cloned()
             .flatten()
-            .map(|bytes| StdinValue {
+            .map(|(bytes, spelled)| StdinValue {
+                spelled,
+                captured_file: None,
                 paths: None,
                 piped: true,
                 file: None,

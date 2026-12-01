@@ -6,21 +6,22 @@ mod declarative;
 mod fact_assertion;
 mod lifecycle;
 mod option_scopes;
+mod program_roles;
 pub use declarative::{
     ApiRouteConditionDeclaration, ApiRouteSegmentDeclaration, ApiRouteSegmentKind,
-    ApiRouteShapeDeclaration, ApplicabilityDeclaration, AssignmentValueKind, AssuranceDeclaration,
-    AttributeDeclaration, AuthorKind, BehaviorDeclaration, BindingEndDeclaration,
-    BoundaryDeclaration, CANDIDATE_SCHEMA_V1, COMPILER_SCHEMA_V2, CallableTargetDeclaration,
-    CandidateDocument, CausalBindingDeclaration, CommandDeclaration, DashedOperandDeclaration,
-    Declaration, DeclarationDocument, EffectDeclaration, EffectRuleDeclaration, EffectSelection,
-    EffectSourceDeclaration, EffectiveMutuallyExclusiveConditionDeclaration,
-    EnvironmentGateDeclaration, EvidenceDeclaration, FixtureDeclaration, FlagDeclaration,
-    FlagOccurrenceDeclaration, FlagValueAssignmentConditionDeclaration,
-    FlagValueConditionDeclaration, FlagValueEqualsDeclaration,
-    FlagValueKeysUniqueConditionDeclaration, JqEnvironmentRead, LauncherAttachmentDeclaration,
-    LauncherFrontendDeclaration, LauncherGrammarDeclaration, LauncherOperandRoleDeclaration,
-    LauncherOptionClassDeclaration, LauncherOptionDeclaration, LibraryApiDeclaration,
-    LibraryApiSymbolDeclaration, LifecycleDeclaration, LifecycleLanguage,
+    ApiRouteShapeDeclaration, ApplicabilityDeclaration, ArchiveProjectInput, AssignmentValueKind,
+    AssuranceDeclaration, AttributeDeclaration, AuthorKind, BehaviorDeclaration,
+    BindingEndDeclaration, BoundaryDeclaration, CANDIDATE_SCHEMA_V1, COMPILER_SCHEMA_V2,
+    CallableTargetDeclaration, CandidateDocument, CausalBindingDeclaration, CommandDeclaration,
+    DashedOperandDeclaration, Declaration, DeclarationDocument, EffectDeclaration,
+    EffectRuleDeclaration, EffectSelection, EffectSourceDeclaration,
+    EffectiveMutuallyExclusiveConditionDeclaration, EnvironmentGateDeclaration,
+    EvidenceDeclaration, FixtureDeclaration, FlagDeclaration, FlagOccurrenceDeclaration,
+    FlagValueAssignmentConditionDeclaration, FlagValueConditionDeclaration,
+    FlagValueEqualsDeclaration, FlagValueKeysUniqueConditionDeclaration, JqEnvironmentRead,
+    LauncherAttachmentDeclaration, LauncherFrontendDeclaration, LauncherGrammarDeclaration,
+    LauncherOperandRoleDeclaration, LauncherOptionClassDeclaration, LauncherOptionDeclaration,
+    LibraryApiDeclaration, LibraryApiSymbolDeclaration, LifecycleDeclaration, LifecycleLanguage,
     LifecycleSignatureDeclaration, LiteralShapeDeclaration, LiteralValueConditionDeclaration,
     MODEL_SCHEMA_V1, McpArgumentConditionDeclaration, McpArgumentShape, McpBoundaryDeclaration,
     McpConditionDeclaration, McpEffectRuleDeclaration, McpNestedSqlDeclaration,
@@ -40,6 +41,9 @@ pub use fact_assertion::{
 };
 pub use lifecycle::{SigEvidence, SigRole};
 pub use option_scopes::{CommandOptionScope, command_option_scopes};
+pub use program_roles::{
+    ProgramCapability, ProgramMode, ProgramModel, ProgramRoleDeclaration, ProgramRoleKind,
+};
 
 fn normalized_document(document: &DeclarationDocument) -> DeclarationDocument {
     let mut document = document.clone();

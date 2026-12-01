@@ -7,6 +7,18 @@ use crate::realm::ExecutionRealm;
 use crate::resource::ResourceExpr;
 use crate::{Condition, DispatchIdentity, ExecutionNodeRef, FactId, FactIdentity, OccurrenceId};
 
+/// Directory of a download's filesystem write when the remote filename is not known.
+pub const UNNAMED_DOWNLOAD_DIRECTORY: &str = "unnamed_download_directory";
+
+/// An unnamed download may place files in subdirectories of its destination.
+pub const UNNAMED_DOWNLOAD_RECURSIVE: &str = "unnamed_download_recursive";
+
+/// A remote-selected filename must match at least one of these basename globs.
+pub const UNNAMED_DOWNLOAD_NAME_GLOBS: &str = "unnamed_download_name_globs";
+
+/// A remote-selected filename cannot match any of these basename globs.
+pub const UNNAMED_DOWNLOAD_REJECT_GLOBS: &str = "unnamed_download_reject_globs";
+
 /// A typed operation such as `filesystem.delete`: lowercase dot-separated
 /// segments, at least two, where the first segment is the effect domain.
 /// Open-ended so consumers can retain operations newer than this crate.

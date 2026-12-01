@@ -13,15 +13,17 @@
 //! free names it prints or stores, so a call binds the environment it is
 //! given the way it binds any argument.
 
-use effinterp_proto::{ResourceExpr, ResourceIdentity};
+use effinterp_proto::{AttrValue, ResourceExpr, ResourceIdentity};
 use rustpython_parser::ast::{self, Expr, Stmt};
 use rustpython_parser::text_size::TextRange;
 
 use super::dataflow_capture::{is_local_container, written_container};
-use super::{
-    PythonBoundArgument, PythonWalker, call_arguments, control, free_origin_parts, int_literal,
-    print_emitted, rebound_body_names, rebound_target_names, text_parts,
-};
+use super::literal_values::int_literal;
+use super::name_bindings::{rebound_body_names, rebound_target_names};
+use super::summary_application::{PythonBoundArgument, call_arguments};
+use super::summary_capture::free_origin_parts;
+use super::text_flow::{print_emitted, text_parts};
+use super::{PythonWalker, control};
 
 /// How deep a printed expression is read for the environment it carries.
 const MAX_DEPTH: u32 = 16;
@@ -221,7 +223,7 @@ fn pair_slice(slice: &ast::ExprSlice) -> Option<(bool, bool)> {
     Some((lower <= 0 && upper > 0, lower <= 1 && upper > 1))
 }
 
-impl super::PythonSummaryCapture {
+impl super::summary_capture::PythonSummaryCapture {
     /// What the body does with the environment under each shape it may be
     /// given.
     pub(super) fn environment_summary(&self) -> EnvironmentSummary {
@@ -443,6 +445,44 @@ impl PythonWalker<'_, '_> {
             capture.environment.0.sort_unstable();
             capture.environment.0.dedup();
         }
+    }
+
+    /// Every variable in this execution's environment reaches stdout, including
+    /// any a wrapper such as `doppler run` injected, so their values flow into
+    /// the read the way they do for `env`.
+    fn print_environ(&mut self, span: TextRange) {
+        let node = self.span_node(span);
+        let effect = self.emit_request(
+            "environment.read",
+            ResourceExpr::Pattern {
+                pattern: effinterp_proto::ResourcePattern::EnvironmentVariable {
+                    name_glob: "*".into(),
+                },
+            },
+            std::collections::BTreeMap::from([(
+                "output".to_string(),
+                AttrValue::String("stdout".to_string()),
+            )]),
+            node,
+            None,
+        );
+        let Some(effect) = effect.filter(|_| self.capture.is_none()) else {
+            return;
+        };
+        let unsets = self.nest.current_environment_unsets();
+        let mut values = self
+            .nest
+            .environments
+            .borrow()
+            .last()
+            .into_iter()
+            .flat_map(|environment| environment.keys())
+            .filter(|name| !unsets.contains(*name))
+            .filter_map(|name| self.nest.current_environment_node(name))
+            .collect::<Vec<_>>();
+        values.extend(self.nest.injected_environment_node());
+        self.builder
+            .bind_environment_value_producers(effect, &values);
     }
 
     /// What `call` prints of the values a call may give the summarized
@@ -882,7 +922,7 @@ impl PythonWalker<'_, '_> {
             },
             PythonBoundArgument::Free => match self.capture.as_ref() {
                 Some(capture) => {
-                    let key = self.holder(capture, source);
+                    let key = self.capture_free_binding(capture, source);
                     match self.environment_holds.get(&key) {
                         Some(held) => Some(held.clone()),
                         // A binding this body has not touched holds what

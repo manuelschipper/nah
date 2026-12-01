@@ -6,11 +6,17 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::Arc;
 
+use super::derived_dependencies::{derived_dependencies, entrypoint_dependencies};
+use super::entrypoint_analysis::{analyze_entrypoint, repo_engine};
+use super::go_root_effects::go_root_effects_all;
+use super::launch_composition::{
+    LAUNCH_COMPOSITION_PREFIX, launch_composition_key, limit_launch_wrappers,
+};
+use super::skipped_dependencies::skipped_dependencies;
+use super::snapshot_state::snapshot_state;
 use super::{
-    AnalyzedEntrypoint, EntrypointOutcome, IndexBudget, IndexLimits, LAUNCH_COMPOSITION_PREFIX,
-    RepoIndex, RepositoryLimits, SkipCategory, SkippedPath, analyze_entrypoint, build_index,
-    derived_dependencies, entrypoint_dependencies, go_root_effects_all, launch_composition_key,
-    limit_launched_entrypoints, registry_roots, repo_engine, skipped_dependencies, snapshot_state,
+    AnalyzedEntrypoint, EntrypointOutcome, IndexBudget, IndexLimits, RepoIndex, RepositoryLimits,
+    SkipCategory, SkippedPath, build_index, registry_roots,
 };
 use crate::compose::{compose_callable, compose_with_package_init};
 use crate::discover::discover;
@@ -404,7 +410,7 @@ fn apply_changes_in_place(
         }),
         &discovery.launch_edges,
     );
-    let (materialized, materialization_skips) = index.registry.refresh_python_closure(
+    let (materialized, materialization_skips) = index.registry.refresh_python_import_closure(
         root,
         &manifest,
         &roots,
@@ -502,7 +508,7 @@ fn apply_changes_in_place(
         .collect();
     for file in launched_sources {
         if let Err(limit) = budget.charge(0, 0) {
-            limit_launched_entrypoints(
+            limit_launch_wrappers(
                 &mut index.entrypoints,
                 &discovery.launch_edges,
                 &mut index.composed,
@@ -543,7 +549,7 @@ fn apply_changes_in_place(
             index.composed.insert(key, composition);
         }
         if let Some(limit) = budget.saturated {
-            limit_launched_entrypoints(
+            limit_launch_wrappers(
                 &mut index.entrypoints,
                 &discovery.launch_edges,
                 &mut index.composed,

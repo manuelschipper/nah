@@ -1,0 +1,1299 @@
+{
+  "github_cli": "0cf1092493af067646fc5f3db9421c6a6ec9c938",
+  "go_toolchain": "go1.27.1",
+  "sources": [
+    "https://github.com/cli/cli/blob/0cf1092493af067646fc5f3db9421c6a6ec9c938/pkg/cmd/secret/delete/delete.go",
+    "https://github.com/cli/cli/blob/0cf1092493af067646fc5f3db9421c6a6ec9c938/pkg/cmd/cache/delete/delete.go",
+    "https://github.com/cli/cli/blob/0cf1092493af067646fc5f3db9421c6a6ec9c938/pkg/cmd/issue/shared/lookup.go",
+    "https://github.com/cli/cli/blob/0cf1092493af067646fc5f3db9421c6a6ec9c938/pkg/cmd/ssh-key/delete/delete.go",
+    "https://github.com/cli/cli/blob/0cf1092493af067646fc5f3db9421c6a6ec9c938/pkg/cmd/gpg-key/delete/delete.go",
+    "https://github.com/cli/cli/blob/0cf1092493af067646fc5f3db9421c6a6ec9c938/go.mod",
+    "https://github.com/golang/go/blob/go1.27.1/src/net/url/url.go",
+    "https://github.com/cli/cli/blob/529111a21612ff1e29dc45e567a157df24e0e243/go.mod#L50-L51",
+    "https://github.com/cli/cli/blob/529111a21612ff1e29dc45e567a157df24e0e243/pkg/cmd/root/root.go#L102-L110",
+    "https://github.com/spf13/cobra/blob/v1.10.2/command.go#L674-L776",
+    "https://github.com/spf13/cobra/blob/v1.10.2/command.go#L916-L936",
+    "https://github.com/spf13/pflag/blob/v1.1.0/flag.go#L1071-L1255",
+    "https://cli.github.com/manual/gh_help_reference"
+  ],
+  "inventory_version": "v2.106.0",
+  "inventory_commit": "529111a21612ff1e29dc45e567a157df24e0e243",
+  "commands": [
+    {
+      "path": "api",
+      "aliases": [],
+      "project_repo": true,
+      "source": "https://github.com/cli/cli/blob/529111a21612ff1e29dc45e567a157df24e0e243/pkg/cmd/api/api.go#L81",
+      "declared": true
+    },
+    {
+      "path": "auth",
+      "aliases": [],
+      "project_repo": false,
+      "source": "https://github.com/cli/cli/blob/529111a21612ff1e29dc45e567a157df24e0e243/pkg/cmd/auth/auth.go#L19",
+      "declared": false
+    },
+    {
+      "path": "auth git-credential",
+      "aliases": [],
+      "project_repo": false,
+      "source": "https://github.com/cli/cli/blob/529111a21612ff1e29dc45e567a157df24e0e243/pkg/cmd/auth/gitcredential/helper.go#L43",
+      "declared": false
+    },
+    {
+      "path": "auth login",
+      "aliases": [],
+      "project_repo": true,
+      "source": "https://github.com/cli/cli/blob/529111a21612ff1e29dc45e567a157df24e0e243/pkg/cmd/auth/login/login.go#L72",
+      "declared": true
+    },
+    {
+      "path": "auth logout",
+      "aliases": [],
+      "project_repo": true,
+      "source": "https://github.com/cli/cli/blob/529111a21612ff1e29dc45e567a157df24e0e243/pkg/cmd/auth/logout/logout.go#L47",
+      "declared": true
+    },
+    {
+      "path": "auth refresh",
+      "aliases": [],
+      "project_repo": true,
+      "source": "https://github.com/cli/cli/blob/529111a21612ff1e29dc45e567a157df24e0e243/pkg/cmd/auth/refresh/refresh.go#L62",
+      "declared": true
+    },
+    {
+      "path": "auth setup-git",
+      "aliases": [],
+      "project_repo": true,
+      "source": "https://github.com/cli/cli/blob/529111a21612ff1e29dc45e567a157df24e0e243/pkg/cmd/auth/setupgit/setupgit.go#L34",
+      "declared": true
+    },
+    {
+      "path": "auth status",
+      "aliases": [],
+      "project_repo": true,
+      "source": "https://github.com/cli/cli/blob/529111a21612ff1e29dc45e567a157df24e0e243/pkg/cmd/auth/status/status.go#L216",
+      "declared": true
+    },
+    {
+      "path": "auth switch",
+      "aliases": [],
+      "project_repo": false,
+      "source": "https://github.com/cli/cli/blob/529111a21612ff1e29dc45e567a157df24e0e243/pkg/cmd/auth/switch/switch.go#L32",
+      "declared": false
+    },
+    {
+      "path": "auth token",
+      "aliases": [],
+      "project_repo": false,
+      "source": "https://github.com/cli/cli/blob/529111a21612ff1e29dc45e567a157df24e0e243/pkg/cmd/auth/token/token.go#L32",
+      "declared": false
+    },
+    {
+      "path": "cache",
+      "aliases": [],
+      "project_repo": false,
+      "source": "https://github.com/cli/cli/blob/529111a21612ff1e29dc45e567a157df24e0e243/pkg/cmd/cache/cache.go#L13",
+      "declared": false
+    },
+    {
+      "path": "cache delete",
+      "aliases": [],
+      "project_repo": true,
+      "source": "https://github.com/cli/cli/blob/529111a21612ff1e29dc45e567a157df24e0e243/pkg/cmd/cache/delete/delete.go#L38",
+      "declared": true
+    },
+    {
+      "path": "cache list",
+      "aliases": [
+        "ls"
+      ],
+      "project_repo": false,
+      "source": "https://github.com/cli/cli/blob/529111a21612ff1e29dc45e567a157df24e0e243/pkg/cmd/cache/list/list.go#L41",
+      "declared": false
+    },
+    {
+      "path": "codespace",
+      "aliases": [
+        "cs"
+      ],
+      "project_repo": false,
+      "source": "https://github.com/cli/cli/blob/529111a21612ff1e29dc45e567a157df24e0e243/pkg/cmd/codespace/root.go#L20",
+      "declared": false
+    },
+    {
+      "path": "codespace code",
+      "aliases": [],
+      "project_repo": false,
+      "source": "https://github.com/cli/cli/blob/529111a21612ff1e29dc45e567a157df24e0e243/pkg/cmd/codespace/code.go#L19",
+      "declared": false
+    },
+    {
+      "path": "codespace cp",
+      "aliases": [],
+      "project_repo": false,
+      "source": "https://github.com/cli/cli/blob/529111a21612ff1e29dc45e567a157df24e0e243/pkg/cmd/codespace/ssh.go#L714",
+      "declared": false
+    },
+    {
+      "path": "codespace create",
+      "aliases": [],
+      "project_repo": false,
+      "source": "https://github.com/cli/cli/blob/529111a21612ff1e29dc45e567a157df24e0e243/pkg/cmd/codespace/create.go#L88",
+      "declared": false
+    },
+    {
+      "path": "codespace delete",
+      "aliases": [],
+      "project_repo": false,
+      "source": "https://github.com/cli/cli/blob/529111a21612ff1e29dc45e567a157df24e0e243/pkg/cmd/codespace/delete.go#L49",
+      "declared": false
+    },
+    {
+      "path": "codespace edit",
+      "aliases": [],
+      "project_repo": false,
+      "source": "https://github.com/cli/cli/blob/529111a21612ff1e29dc45e567a157df24e0e243/pkg/cmd/codespace/edit.go#L23",
+      "declared": false
+    },
+    {
+      "path": "codespace jupyter",
+      "aliases": [],
+      "project_repo": false,
+      "source": "https://github.com/cli/cli/blob/529111a21612ff1e29dc45e567a157df24e0e243/pkg/cmd/codespace/jupyter.go#L19",
+      "declared": false
+    },
+    {
+      "path": "codespace list",
+      "aliases": [
+        "ls"
+      ],
+      "project_repo": false,
+      "source": "https://github.com/cli/cli/blob/529111a21612ff1e29dc45e567a157df24e0e243/pkg/cmd/codespace/list.go#L28",
+      "declared": false
+    },
+    {
+      "path": "codespace logs",
+      "aliases": [],
+      "project_repo": false,
+      "source": "https://github.com/cli/cli/blob/529111a21612ff1e29dc45e567a157df24e0e243/pkg/cmd/codespace/logs.go#L20",
+      "declared": false
+    },
+    {
+      "path": "codespace ports",
+      "aliases": [],
+      "project_repo": false,
+      "source": "https://github.com/cli/cli/blob/529111a21612ff1e29dc45e567a157df24e0e243/pkg/cmd/codespace/ports.go#L35",
+      "declared": false
+    },
+    {
+      "path": "codespace ports forward",
+      "aliases": [],
+      "project_repo": false,
+      "source": "https://github.com/cli/cli/blob/529111a21612ff1e29dc45e567a157df24e0e243/pkg/cmd/codespace/ports.go#L306",
+      "declared": false
+    },
+    {
+      "path": "codespace ports visibility",
+      "aliases": [],
+      "project_repo": false,
+      "source": "https://github.com/cli/cli/blob/529111a21612ff1e29dc45e567a157df24e0e243/pkg/cmd/codespace/ports.go#L222",
+      "declared": false
+    },
+    {
+      "path": "codespace rebuild",
+      "aliases": [],
+      "project_repo": false,
+      "source": "https://github.com/cli/cli/blob/529111a21612ff1e29dc45e567a157df24e0e243/pkg/cmd/codespace/rebuild.go#L22",
+      "declared": false
+    },
+    {
+      "path": "codespace select",
+      "aliases": [],
+      "project_repo": false,
+      "source": "https://github.com/cli/cli/blob/529111a21612ff1e29dc45e567a157df24e0e243/pkg/cmd/codespace/select.go#L22",
+      "hidden": true,
+      "declared": false
+    },
+    {
+      "path": "codespace ssh",
+      "aliases": [],
+      "project_repo": false,
+      "source": "https://github.com/cli/cli/blob/529111a21612ff1e29dc45e567a157df24e0e243/pkg/cmd/codespace/ssh.go#L53",
+      "declared": false
+    },
+    {
+      "path": "codespace stop",
+      "aliases": [],
+      "project_repo": false,
+      "source": "https://github.com/cli/cli/blob/529111a21612ff1e29dc45e567a157df24e0e243/pkg/cmd/codespace/stop.go#L23",
+      "declared": false
+    },
+    {
+      "path": "codespace view",
+      "aliases": [],
+      "project_repo": false,
+      "source": "https://github.com/cli/cli/blob/529111a21612ff1e29dc45e567a157df24e0e243/pkg/cmd/codespace/view.go#L29",
+      "declared": false
+    },
+    {
+      "path": "extension",
+      "aliases": [
+        "ext",
+        "extensions"
+      ],
+      "project_repo": false,
+      "source": "https://github.com/cli/cli/blob/529111a21612ff1e29dc45e567a157df24e0e243/pkg/cmd/extension/command.go#L38",
+      "declared": false
+    },
+    {
+      "path": "extension browse",
+      "aliases": [],
+      "project_repo": false,
+      "source": "https://github.com/cli/cli/blob/529111a21612ff1e29dc45e567a157df24e0e243/pkg/cmd/extension/command.go#L480",
+      "declared": false
+    },
+    {
+      "path": "extension create",
+      "aliases": [],
+      "project_repo": false,
+      "source": "https://github.com/cli/cli/blob/529111a21612ff1e29dc45e567a157df24e0e243/pkg/cmd/extension/command.go#L581",
+      "declared": false
+    },
+    {
+      "path": "extension exec",
+      "aliases": [],
+      "project_repo": false,
+      "source": "https://github.com/cli/cli/blob/529111a21612ff1e29dc45e567a157df24e0e243/pkg/cmd/extension/command.go#L543",
+      "declared": true
+    },
+    {
+      "path": "extension install",
+      "aliases": [],
+      "project_repo": true,
+      "source": "https://github.com/cli/cli/blob/529111a21612ff1e29dc45e567a157df24e0e243/pkg/cmd/extension/command.go#L302",
+      "declared": true
+    },
+    {
+      "path": "extension list",
+      "aliases": [
+        "ls"
+      ],
+      "project_repo": false,
+      "source": "https://github.com/cli/cli/blob/529111a21612ff1e29dc45e567a157df24e0e243/pkg/cmd/extension/command.go#L264",
+      "declared": false
+    },
+    {
+      "path": "extension remove",
+      "aliases": [
+        "uninstall"
+      ],
+      "project_repo": true,
+      "source": "https://github.com/cli/cli/blob/529111a21612ff1e29dc45e567a157df24e0e243/pkg/cmd/extension/command.go#L460",
+      "declared": true
+    },
+    {
+      "path": "extension search",
+      "aliases": [],
+      "project_repo": false,
+      "source": "https://github.com/cli/cli/blob/529111a21612ff1e29dc45e567a157df24e0e243/pkg/cmd/extension/command.go#L97",
+      "declared": false
+    },
+    {
+      "path": "extension upgrade",
+      "aliases": [],
+      "project_repo": true,
+      "source": "https://github.com/cli/cli/blob/529111a21612ff1e29dc45e567a157df24e0e243/pkg/cmd/extension/command.go#L429",
+      "declared": true
+    },
+    {
+      "path": "gist",
+      "aliases": [],
+      "project_repo": false,
+      "source": "https://github.com/cli/cli/blob/529111a21612ff1e29dc45e567a157df24e0e243/pkg/cmd/gist/gist.go#L18",
+      "declared": false
+    },
+    {
+      "path": "gist clone",
+      "aliases": [],
+      "project_repo": false,
+      "source": "https://github.com/cli/cli/blob/529111a21612ff1e29dc45e567a157df24e0e243/pkg/cmd/gist/clone/clone.go#L40",
+      "declared": false
+    },
+    {
+      "path": "gist create",
+      "aliases": [
+        "new"
+      ],
+      "project_repo": true,
+      "source": "https://github.com/cli/cli/blob/529111a21612ff1e29dc45e567a157df24e0e243/pkg/cmd/gist/create/create.go#L51",
+      "declared": true
+    },
+    {
+      "path": "gist delete",
+      "aliases": [],
+      "project_repo": true,
+      "source": "https://github.com/cli/cli/blob/529111a21612ff1e29dc45e567a157df24e0e243/pkg/cmd/gist/delete/delete.go#L39",
+      "declared": true
+    },
+    {
+      "path": "gist edit",
+      "aliases": [],
+      "project_repo": true,
+      "source": "https://github.com/cli/cli/blob/529111a21612ff1e29dc45e567a157df24e0e243/pkg/cmd/gist/edit/edit.go#L61",
+      "declared": true
+    },
+    {
+      "path": "gist list",
+      "aliases": [
+        "ls"
+      ],
+      "project_repo": true,
+      "source": "https://github.com/cli/cli/blob/529111a21612ff1e29dc45e567a157df24e0e243/pkg/cmd/gist/list/list.go#L43",
+      "declared": true
+    },
+    {
+      "path": "gist rename",
+      "aliases": [],
+      "project_repo": false,
+      "source": "https://github.com/cli/cli/blob/529111a21612ff1e29dc45e567a157df24e0e243/pkg/cmd/gist/rename/rename.go#L39",
+      "declared": false
+    },
+    {
+      "path": "gist view",
+      "aliases": [],
+      "project_repo": true,
+      "source": "https://github.com/cli/cli/blob/529111a21612ff1e29dc45e567a157df24e0e243/pkg/cmd/gist/view/view.go#L52",
+      "declared": true
+    },
+    {
+      "path": "gpg-key",
+      "aliases": [],
+      "project_repo": false,
+      "source": "https://github.com/cli/cli/blob/529111a21612ff1e29dc45e567a157df24e0e243/pkg/cmd/gpg-key/gpg_key.go#L13",
+      "declared": false
+    },
+    {
+      "path": "gpg-key add",
+      "aliases": [],
+      "project_repo": true,
+      "source": "https://github.com/cli/cli/blob/529111a21612ff1e29dc45e567a157df24e0e243/pkg/cmd/gpg-key/add/add.go#L34",
+      "declared": true
+    },
+    {
+      "path": "gpg-key delete",
+      "aliases": [],
+      "project_repo": true,
+      "source": "https://github.com/cli/cli/blob/529111a21612ff1e29dc45e567a157df24e0e243/pkg/cmd/gpg-key/delete/delete.go#L34",
+      "declared": true
+    },
+    {
+      "path": "gpg-key list",
+      "aliases": [
+        "ls"
+      ],
+      "project_repo": false,
+      "source": "https://github.com/cli/cli/blob/529111a21612ff1e29dc45e567a157df24e0e243/pkg/cmd/gpg-key/list/list.go#L30",
+      "declared": false
+    },
+    {
+      "path": "issue",
+      "aliases": [],
+      "project_repo": false,
+      "source": "https://github.com/cli/cli/blob/529111a21612ff1e29dc45e567a157df24e0e243/pkg/cmd/issue/issue.go#L27",
+      "declared": false
+    },
+    {
+      "path": "issue artifact",
+      "aliases": [],
+      "project_repo": false,
+      "source": "https://github.com/cli/cli/blob/529111a21612ff1e29dc45e567a157df24e0e243/pkg/cmd/issue/artifact/artifact.go#L23",
+      "declared": false
+    },
+    {
+      "path": "issue artifact create",
+      "aliases": [
+        "new"
+      ],
+      "project_repo": false,
+      "source": "https://github.com/cli/cli/blob/529111a21612ff1e29dc45e567a157df24e0e243/pkg/cmd/issue/artifact/create/create.go#L108",
+      "declared": false
+    },
+    {
+      "path": "issue artifact delete",
+      "aliases": [],
+      "project_repo": false,
+      "source": "https://github.com/cli/cli/blob/529111a21612ff1e29dc45e567a157df24e0e243/pkg/cmd/issue/artifact/delete/delete.go#L44",
+      "declared": false
+    },
+    {
+      "path": "issue artifact download",
+      "aliases": [],
+      "project_repo": false,
+      "source": "https://github.com/cli/cli/blob/529111a21612ff1e29dc45e567a157df24e0e243/pkg/cmd/issue/artifact/download/download.go#L56",
+      "declared": false
+    },
+    {
+      "path": "issue artifact edit",
+      "aliases": [],
+      "project_repo": false,
+      "source": "https://github.com/cli/cli/blob/529111a21612ff1e29dc45e567a157df24e0e243/pkg/cmd/issue/artifact/edit/edit.go#L57",
+      "declared": false
+    },
+    {
+      "path": "issue artifact list",
+      "aliases": [
+        "ls"
+      ],
+      "project_repo": false,
+      "source": "https://github.com/cli/cli/blob/529111a21612ff1e29dc45e567a157df24e0e243/pkg/cmd/issue/artifact/list/list.go#L43",
+      "declared": false
+    },
+    {
+      "path": "issue artifact view",
+      "aliases": [],
+      "project_repo": false,
+      "source": "https://github.com/cli/cli/blob/529111a21612ff1e29dc45e567a157df24e0e243/pkg/cmd/issue/artifact/view/view.go#L49",
+      "declared": false
+    },
+    {
+      "path": "issue close",
+      "aliases": [],
+      "project_repo": true,
+      "source": "https://github.com/cli/cli/blob/529111a21612ff1e29dc45e567a157df24e0e243/pkg/cmd/issue/close/close.go#L36",
+      "declared": true
+    },
+    {
+      "path": "issue comment",
+      "aliases": [],
+      "project_repo": true,
+      "source": "https://github.com/cli/cli/blob/529111a21612ff1e29dc45e567a157df24e0e243/pkg/cmd/issue/comment/comment.go#L30",
+      "declared": true
+    },
+    {
+      "path": "issue create",
+      "aliases": [
+        "new"
+      ],
+      "project_repo": true,
+      "source": "https://github.com/cli/cli/blob/529111a21612ff1e29dc45e567a157df24e0e243/pkg/cmd/issue/create/create.go#L79",
+      "declared": true
+    },
+    {
+      "path": "issue delete",
+      "aliases": [],
+      "project_repo": true,
+      "source": "https://github.com/cli/cli/blob/529111a21612ff1e29dc45e567a157df24e0e243/pkg/cmd/issue/delete/delete.go#L41",
+      "declared": true
+    },
+    {
+      "path": "issue develop",
+      "aliases": [],
+      "project_repo": false,
+      "source": "https://github.com/cli/cli/blob/529111a21612ff1e29dc45e567a157df24e0e243/pkg/cmd/issue/develop/develop.go#L50",
+      "declared": false
+    },
+    {
+      "path": "issue edit",
+      "aliases": [],
+      "project_repo": true,
+      "source": "https://github.com/cli/cli/blob/529111a21612ff1e29dc45e567a157df24e0e243/pkg/cmd/issue/edit/edit.go#L77",
+      "declared": true
+    },
+    {
+      "path": "issue list",
+      "aliases": [
+        "ls"
+      ],
+      "project_repo": true,
+      "source": "https://github.com/cli/cli/blob/529111a21612ff1e29dc45e567a157df24e0e243/pkg/cmd/issue/list/list.go#L60",
+      "declared": true
+    },
+    {
+      "path": "issue lock",
+      "aliases": [],
+      "project_repo": false,
+      "source": "https://github.com/cli/cli/blob/529111a21612ff1e29dc45e567a157df24e0e243/pkg/cmd/issue/lock/lock.go#L142",
+      "declared": false
+    },
+    {
+      "path": "issue pin",
+      "aliases": [],
+      "project_repo": true,
+      "source": "https://github.com/cli/cli/blob/529111a21612ff1e29dc45e567a157df24e0e243/pkg/cmd/issue/pin/pin.go#L35",
+      "declared": true
+    },
+    {
+      "path": "issue reopen",
+      "aliases": [],
+      "project_repo": true,
+      "source": "https://github.com/cli/cli/blob/529111a21612ff1e29dc45e567a157df24e0e243/pkg/cmd/issue/reopen/reopen.go#L36",
+      "declared": true
+    },
+    {
+      "path": "issue status",
+      "aliases": [],
+      "project_repo": true,
+      "source": "https://github.com/cli/cli/blob/529111a21612ff1e29dc45e567a157df24e0e243/pkg/cmd/issue/status/status.go#L35",
+      "declared": true
+    },
+    {
+      "path": "issue transfer",
+      "aliases": [],
+      "project_repo": true,
+      "source": "https://github.com/cli/cli/blob/529111a21612ff1e29dc45e567a157df24e0e243/pkg/cmd/issue/transfer/transfer.go#L35",
+      "declared": true
+    },
+    {
+      "path": "issue unlock",
+      "aliases": [],
+      "project_repo": false,
+      "source": "https://github.com/cli/cli/blob/529111a21612ff1e29dc45e567a157df24e0e243/pkg/cmd/issue/lock/lock.go#L187",
+      "declared": false
+    },
+    {
+      "path": "issue unpin",
+      "aliases": [],
+      "project_repo": false,
+      "source": "https://github.com/cli/cli/blob/529111a21612ff1e29dc45e567a157df24e0e243/pkg/cmd/issue/unpin/unpin.go#L36",
+      "declared": false
+    },
+    {
+      "path": "issue view",
+      "aliases": [],
+      "project_repo": true,
+      "source": "https://github.com/cli/cli/blob/529111a21612ff1e29dc45e567a157df24e0e243/pkg/cmd/issue/view/view.go#L51",
+      "declared": true
+    },
+    {
+      "path": "label",
+      "aliases": [],
+      "project_repo": false,
+      "source": "https://github.com/cli/cli/blob/529111a21612ff1e29dc45e567a157df24e0e243/pkg/cmd/label/label.go#L10",
+      "declared": false
+    },
+    {
+      "path": "label clone",
+      "aliases": [],
+      "project_repo": true,
+      "source": "https://github.com/cli/cli/blob/529111a21612ff1e29dc45e567a157df24e0e243/pkg/cmd/label/clone.go#L35",
+      "declared": true
+    },
+    {
+      "path": "label create",
+      "aliases": [],
+      "project_repo": true,
+      "source": "https://github.com/cli/cli/blob/529111a21612ff1e29dc45e567a157df24e0e243/pkg/cmd/label/create.go#L59",
+      "declared": true
+    },
+    {
+      "path": "label delete",
+      "aliases": [],
+      "project_repo": false,
+      "source": "https://github.com/cli/cli/blob/529111a21612ff1e29dc45e567a157df24e0e243/pkg/cmd/label/delete.go#L37",
+      "declared": true
+    },
+    {
+      "path": "label edit",
+      "aliases": [],
+      "project_repo": true,
+      "source": "https://github.com/cli/cli/blob/529111a21612ff1e29dc45e567a157df24e0e243/pkg/cmd/label/edit.go#L35",
+      "declared": true
+    },
+    {
+      "path": "label list",
+      "aliases": [
+        "ls"
+      ],
+      "project_repo": true,
+      "source": "https://github.com/cli/cli/blob/529111a21612ff1e29dc45e567a157df24e0e243/pkg/cmd/label/list.go#L36",
+      "declared": true
+    },
+    {
+      "path": "pr",
+      "aliases": [],
+      "project_repo": false,
+      "source": "https://github.com/cli/cli/blob/529111a21612ff1e29dc45e567a157df24e0e243/pkg/cmd/pr/pr.go#L29",
+      "declared": false
+    },
+    {
+      "path": "pr checkout",
+      "aliases": [
+        "co"
+      ],
+      "project_repo": true,
+      "source": "https://github.com/cli/cli/blob/529111a21612ff1e29dc45e567a157df24e0e243/pkg/cmd/pr/checkout/checkout.go#L51",
+      "declared": true
+    },
+    {
+      "path": "pr checks",
+      "aliases": [],
+      "project_repo": true,
+      "source": "https://github.com/cli/cli/blob/529111a21612ff1e29dc45e567a157df24e0e243/pkg/cmd/pr/checks/checks.go#L62",
+      "declared": true
+    },
+    {
+      "path": "pr close",
+      "aliases": [],
+      "project_repo": true,
+      "source": "https://github.com/cli/cli/blob/529111a21612ff1e29dc45e567a157df24e0e243/pkg/cmd/pr/close/close.go#L40",
+      "declared": true
+    },
+    {
+      "path": "pr comment",
+      "aliases": [],
+      "project_repo": true,
+      "source": "https://github.com/cli/cli/blob/529111a21612ff1e29dc45e567a157df24e0e243/pkg/cmd/pr/comment/comment.go#L28",
+      "declared": true
+    },
+    {
+      "path": "pr create",
+      "aliases": [
+        "new"
+      ],
+      "project_repo": true,
+      "source": "https://github.com/cli/cli/blob/529111a21612ff1e29dc45e567a157df24e0e243/pkg/cmd/pr/create/create.go#L222",
+      "declared": true
+    },
+    {
+      "path": "pr diff",
+      "aliases": [],
+      "project_repo": true,
+      "source": "https://github.com/cli/cli/blob/529111a21612ff1e29dc45e567a157df24e0e243/pkg/cmd/pr/diff/diff.go#L56",
+      "declared": true
+    },
+    {
+      "path": "pr edit",
+      "aliases": [],
+      "project_repo": true,
+      "source": "https://github.com/cli/cli/blob/529111a21612ff1e29dc45e567a157df24e0e243/pkg/cmd/pr/edit/edit.go#L65",
+      "declared": true
+    },
+    {
+      "path": "pr list",
+      "aliases": [
+        "ls"
+      ],
+      "project_repo": true,
+      "source": "https://github.com/cli/cli/blob/529111a21612ff1e29dc45e567a157df24e0e243/pkg/cmd/pr/list/list.go#L57",
+      "declared": true
+    },
+    {
+      "path": "pr lock",
+      "aliases": [],
+      "project_repo": true,
+      "source": "https://github.com/cli/cli/blob/529111a21612ff1e29dc45e567a157df24e0e243/pkg/cmd/issue/lock/lock.go#L142",
+      "declared": true
+    },
+    {
+      "path": "pr merge",
+      "aliases": [],
+      "project_repo": true,
+      "source": "https://github.com/cli/cli/blob/529111a21612ff1e29dc45e567a157df24e0e243/pkg/cmd/pr/merge/merge.go#L79",
+      "declared": true
+    },
+    {
+      "path": "pr ready",
+      "aliases": [],
+      "project_repo": true,
+      "source": "https://github.com/cli/cli/blob/529111a21612ff1e29dc45e567a157df24e0e243/pkg/cmd/pr/ready/ready.go#L33",
+      "declared": true
+    },
+    {
+      "path": "pr reopen",
+      "aliases": [],
+      "project_repo": true,
+      "source": "https://github.com/cli/cli/blob/529111a21612ff1e29dc45e567a157df24e0e243/pkg/cmd/pr/reopen/reopen.go#L32",
+      "declared": true
+    },
+    {
+      "path": "pr revert",
+      "aliases": [],
+      "project_repo": false,
+      "source": "https://github.com/cli/cli/blob/529111a21612ff1e29dc45e567a157df24e0e243/pkg/cmd/pr/revert/revert.go#L39",
+      "declared": false
+    },
+    {
+      "path": "pr review",
+      "aliases": [],
+      "project_repo": true,
+      "source": "https://github.com/cli/cli/blob/529111a21612ff1e29dc45e567a157df24e0e243/pkg/cmd/pr/review/review.go#L51",
+      "declared": true
+    },
+    {
+      "path": "pr status",
+      "aliases": [],
+      "project_repo": true,
+      "source": "https://github.com/cli/cli/blob/529111a21612ff1e29dc45e567a157df24e0e243/pkg/cmd/pr/status/status.go#L53",
+      "declared": true
+    },
+    {
+      "path": "pr unlock",
+      "aliases": [],
+      "project_repo": true,
+      "source": "https://github.com/cli/cli/blob/529111a21612ff1e29dc45e567a157df24e0e243/pkg/cmd/issue/lock/lock.go#L187",
+      "declared": true
+    },
+    {
+      "path": "pr update-branch",
+      "aliases": [],
+      "project_repo": false,
+      "source": "https://github.com/cli/cli/blob/529111a21612ff1e29dc45e567a157df24e0e243/pkg/cmd/pr/update-branch/update_branch.go#L38",
+      "declared": false
+    },
+    {
+      "path": "pr view",
+      "aliases": [],
+      "project_repo": true,
+      "source": "https://github.com/cli/cli/blob/529111a21612ff1e29dc45e567a157df24e0e243/pkg/cmd/pr/view/view.go#L52",
+      "declared": true
+    },
+    {
+      "path": "release",
+      "aliases": [],
+      "project_repo": false,
+      "source": "https://github.com/cli/cli/blob/529111a21612ff1e29dc45e567a157df24e0e243/pkg/cmd/release/release.go#L20",
+      "declared": false
+    },
+    {
+      "path": "release create",
+      "aliases": [
+        "new"
+      ],
+      "project_repo": true,
+      "source": "https://github.com/cli/cli/blob/529111a21612ff1e29dc45e567a157df24e0e243/pkg/cmd/release/create/create.go#L81",
+      "declared": true
+    },
+    {
+      "path": "release delete",
+      "aliases": [],
+      "project_repo": true,
+      "source": "https://github.com/cli/cli/blob/529111a21612ff1e29dc45e567a157df24e0e243/pkg/cmd/release/delete/delete.go#L44",
+      "declared": true
+    },
+    {
+      "path": "release delete-asset",
+      "aliases": [],
+      "project_repo": true,
+      "source": "https://github.com/cli/cli/blob/529111a21612ff1e29dc45e567a157df24e0e243/pkg/cmd/release/delete-asset/delete_asset.go#L40",
+      "declared": true
+    },
+    {
+      "path": "release download",
+      "aliases": [],
+      "project_repo": true,
+      "source": "https://github.com/cli/cli/blob/529111a21612ff1e29dc45e567a157df24e0e243/pkg/cmd/release/download/download.go#L55",
+      "declared": true
+    },
+    {
+      "path": "release edit",
+      "aliases": [],
+      "project_repo": true,
+      "source": "https://github.com/cli/cli/blob/529111a21612ff1e29dc45e567a157df24e0e243/pkg/cmd/release/edit/edit.go#L42",
+      "declared": true
+    },
+    {
+      "path": "release list",
+      "aliases": [
+        "ls"
+      ],
+      "project_repo": true,
+      "source": "https://github.com/cli/cli/blob/529111a21612ff1e29dc45e567a157df24e0e243/pkg/cmd/release/list/list.go#L39",
+      "declared": true
+    },
+    {
+      "path": "release upload",
+      "aliases": [],
+      "project_repo": true,
+      "source": "https://github.com/cli/cli/blob/529111a21612ff1e29dc45e567a157df24e0e243/pkg/cmd/release/upload/upload.go#L40",
+      "declared": true
+    },
+    {
+      "path": "release verify",
+      "aliases": [],
+      "project_repo": false,
+      "source": "https://github.com/cli/cli/blob/529111a21612ff1e29dc45e567a157df24e0e243/pkg/cmd/release/verify/verify.go#L44",
+      "declared": false
+    },
+    {
+      "path": "release verify-asset",
+      "aliases": [],
+      "project_repo": false,
+      "source": "https://github.com/cli/cli/blob/529111a21612ff1e29dc45e567a157df24e0e243/pkg/cmd/release/verify-asset/verify_asset.go#L42",
+      "declared": false
+    },
+    {
+      "path": "release view",
+      "aliases": [],
+      "project_repo": true,
+      "source": "https://github.com/cli/cli/blob/529111a21612ff1e29dc45e567a157df24e0e243/pkg/cmd/release/view/view.go#L45",
+      "declared": true
+    },
+    {
+      "path": "repo",
+      "aliases": [],
+      "project_repo": false,
+      "source": "https://github.com/cli/cli/blob/529111a21612ff1e29dc45e567a157df24e0e243/pkg/cmd/repo/repo.go#L31",
+      "declared": false
+    },
+    {
+      "path": "repo archive",
+      "aliases": [],
+      "project_repo": true,
+      "source": "https://github.com/cli/cli/blob/529111a21612ff1e29dc45e567a157df24e0e243/pkg/cmd/repo/archive/archive.go#L39",
+      "declared": true
+    },
+    {
+      "path": "repo autolink",
+      "aliases": [],
+      "project_repo": false,
+      "source": "https://github.com/cli/cli/blob/529111a21612ff1e29dc45e567a157df24e0e243/pkg/cmd/repo/autolink/autolink.go#L15",
+      "declared": false
+    },
+    {
+      "path": "repo autolink create",
+      "aliases": [
+        "new"
+      ],
+      "project_repo": false,
+      "source": "https://github.com/cli/cli/blob/529111a21612ff1e29dc45e567a157df24e0e243/pkg/cmd/repo/autolink/create/create.go#L38",
+      "declared": false
+    },
+    {
+      "path": "repo autolink delete",
+      "aliases": [],
+      "project_repo": false,
+      "source": "https://github.com/cli/cli/blob/529111a21612ff1e29dc45e567a157df24e0e243/pkg/cmd/repo/autolink/delete/delete.go#L39",
+      "declared": false
+    },
+    {
+      "path": "repo autolink list",
+      "aliases": [
+        "ls"
+      ],
+      "project_repo": false,
+      "source": "https://github.com/cli/cli/blob/529111a21612ff1e29dc45e567a157df24e0e243/pkg/cmd/repo/autolink/list/list.go#L39",
+      "declared": false
+    },
+    {
+      "path": "repo autolink view",
+      "aliases": [],
+      "project_repo": false,
+      "source": "https://github.com/cli/cli/blob/529111a21612ff1e29dc45e567a157df24e0e243/pkg/cmd/repo/autolink/view/view.go#L35",
+      "declared": false
+    },
+    {
+      "path": "repo clone",
+      "aliases": [],
+      "project_repo": true,
+      "source": "https://github.com/cli/cli/blob/529111a21612ff1e29dc45e567a157df24e0e243/pkg/cmd/repo/clone/clone.go#L43",
+      "declared": true
+    },
+    {
+      "path": "repo create",
+      "aliases": [
+        "new"
+      ],
+      "project_repo": true,
+      "source": "https://github.com/cli/cli/blob/529111a21612ff1e29dc45e567a157df24e0e243/pkg/cmd/repo/create/create.go#L82",
+      "declared": true
+    },
+    {
+      "path": "repo credits",
+      "aliases": [],
+      "project_repo": false,
+      "source": "https://github.com/cli/cli/blob/529111a21612ff1e29dc45e567a157df24e0e243/pkg/cmd/repo/credits/credits.go#L43",
+      "declared": false
+    },
+    {
+      "path": "repo delete",
+      "aliases": [],
+      "project_repo": true,
+      "source": "https://github.com/cli/cli/blob/529111a21612ff1e29dc45e567a157df24e0e243/pkg/cmd/repo/delete/delete.go#L43",
+      "declared": true
+    },
+    {
+      "path": "repo deploy-key",
+      "aliases": [],
+      "project_repo": false,
+      "source": "https://github.com/cli/cli/blob/529111a21612ff1e29dc45e567a157df24e0e243/pkg/cmd/repo/deploy-key/deploy-key.go#L13",
+      "declared": false
+    },
+    {
+      "path": "repo deploy-key add",
+      "aliases": [],
+      "project_repo": false,
+      "source": "https://github.com/cli/cli/blob/529111a21612ff1e29dc45e567a157df24e0e243/pkg/cmd/repo/deploy-key/add/add.go#L33",
+      "declared": false
+    },
+    {
+      "path": "repo deploy-key delete",
+      "aliases": [],
+      "project_repo": true,
+      "source": "https://github.com/cli/cli/blob/529111a21612ff1e29dc45e567a157df24e0e243/pkg/cmd/repo/deploy-key/delete/delete.go#L28",
+      "declared": true
+    },
+    {
+      "path": "repo deploy-key list",
+      "aliases": [
+        "ls"
+      ],
+      "project_repo": false,
+      "source": "https://github.com/cli/cli/blob/529111a21612ff1e29dc45e567a157df24e0e243/pkg/cmd/repo/deploy-key/list/list.go#L38",
+      "declared": false
+    },
+    {
+      "path": "repo edit",
+      "aliases": [],
+      "project_repo": true,
+      "source": "https://github.com/cli/cli/blob/529111a21612ff1e29dc45e567a157df24e0e243/pkg/cmd/repo/edit/edit.go#L110",
+      "declared": true
+    },
+    {
+      "path": "repo fork",
+      "aliases": [],
+      "project_repo": true,
+      "source": "https://github.com/cli/cli/blob/529111a21612ff1e29dc45e567a157df24e0e243/pkg/cmd/repo/fork/fork.go#L78",
+      "declared": true
+    },
+    {
+      "path": "repo gitignore",
+      "aliases": [],
+      "project_repo": false,
+      "source": "https://github.com/cli/cli/blob/529111a21612ff1e29dc45e567a157df24e0e243/pkg/cmd/repo/gitignore/gitignore.go#L12",
+      "declared": false
+    },
+    {
+      "path": "repo gitignore list",
+      "aliases": [
+        "ls"
+      ],
+      "project_repo": false,
+      "source": "https://github.com/cli/cli/blob/529111a21612ff1e29dc45e567a157df24e0e243/pkg/cmd/repo/gitignore/list/list.go#L29",
+      "declared": false
+    },
+    {
+      "path": "repo gitignore view",
+      "aliases": [],
+      "project_repo": false,
+      "source": "https://github.com/cli/cli/blob/529111a21612ff1e29dc45e567a157df24e0e243/pkg/cmd/repo/gitignore/view/view.go#L33",
+      "declared": false
+    },
+    {
+      "path": "repo license",
+      "aliases": [],
+      "project_repo": false,
+      "source": "https://github.com/cli/cli/blob/529111a21612ff1e29dc45e567a157df24e0e243/pkg/cmd/repo/license/license.go#L12",
+      "declared": false
+    },
+    {
+      "path": "repo license list",
+      "aliases": [
+        "ls"
+      ],
+      "project_repo": false,
+      "source": "https://github.com/cli/cli/blob/529111a21612ff1e29dc45e567a157df24e0e243/pkg/cmd/repo/license/list/list.go#L30",
+      "declared": false
+    },
+    {
+      "path": "repo license view",
+      "aliases": [],
+      "project_repo": false,
+      "source": "https://github.com/cli/cli/blob/529111a21612ff1e29dc45e567a157df24e0e243/pkg/cmd/repo/license/view/view.go#L37",
+      "declared": false
+    },
+    {
+      "path": "repo list",
+      "aliases": [
+        "ls"
+      ],
+      "project_repo": true,
+      "source": "https://github.com/cli/cli/blob/529111a21612ff1e29dc45e567a157df24e0e243/pkg/cmd/repo/list/list.go#L56",
+      "declared": true
+    },
+    {
+      "path": "repo read-dir",
+      "aliases": [],
+      "project_repo": false,
+      "source": "https://github.com/cli/cli/blob/529111a21612ff1e29dc45e567a157df24e0e243/pkg/cmd/repo/read-dir/read_dir.go#L52",
+      "declared": false
+    },
+    {
+      "path": "repo read-file",
+      "aliases": [],
+      "project_repo": false,
+      "source": "https://github.com/cli/cli/blob/529111a21612ff1e29dc45e567a157df24e0e243/pkg/cmd/repo/read-file/read_file.go#L60",
+      "declared": false
+    },
+    {
+      "path": "repo rename",
+      "aliases": [],
+      "project_repo": true,
+      "source": "https://github.com/cli/cli/blob/529111a21612ff1e29dc45e567a157df24e0e243/pkg/cmd/repo/rename/rename.go#L51",
+      "declared": true
+    },
+    {
+      "path": "repo set-default",
+      "aliases": [],
+      "project_repo": true,
+      "source": "https://github.com/cli/cli/blob/529111a21612ff1e29dc45e567a157df24e0e243/pkg/cmd/repo/setdefault/setdefault.go#L63",
+      "declared": true
+    },
+    {
+      "path": "repo sync",
+      "aliases": [],
+      "project_repo": true,
+      "source": "https://github.com/cli/cli/blob/529111a21612ff1e29dc45e567a157df24e0e243/pkg/cmd/repo/sync/sync.go#L46",
+      "declared": true
+    },
+    {
+      "path": "repo unarchive",
+      "aliases": [],
+      "project_repo": true,
+      "source": "https://github.com/cli/cli/blob/529111a21612ff1e29dc45e567a157df24e0e243/pkg/cmd/repo/unarchive/unarchive.go#L38",
+      "declared": true
+    },
+    {
+      "path": "repo view",
+      "aliases": [],
+      "project_repo": true,
+      "source": "https://github.com/cli/cli/blob/529111a21612ff1e29dc45e567a157df24e0e243/pkg/cmd/repo/view/view.go#L46",
+      "declared": true
+    },
+    {
+      "path": "ruleset",
+      "aliases": [
+        "rs"
+      ],
+      "project_repo": false,
+      "source": "https://github.com/cli/cli/blob/529111a21612ff1e29dc45e567a157df24e0e243/pkg/cmd/ruleset/ruleset.go#L14",
+      "declared": false
+    },
+    {
+      "path": "ruleset check",
+      "aliases": [],
+      "project_repo": false,
+      "source": "https://github.com/cli/cli/blob/529111a21612ff1e29dc45e567a157df24e0e243/pkg/cmd/ruleset/check/check.go#L45",
+      "declared": false
+    },
+    {
+      "path": "ruleset list",
+      "aliases": [
+        "ls"
+      ],
+      "project_repo": false,
+      "source": "https://github.com/cli/cli/blob/529111a21612ff1e29dc45e567a157df24e0e243/pkg/cmd/ruleset/list/list.go#L41",
+      "declared": false
+    },
+    {
+      "path": "ruleset view",
+      "aliases": [],
+      "project_repo": false,
+      "source": "https://github.com/cli/cli/blob/529111a21612ff1e29dc45e567a157df24e0e243/pkg/cmd/ruleset/view/view.go#L45",
+      "declared": false
+    },
+    {
+      "path": "run",
+      "aliases": [],
+      "project_repo": false,
+      "source": "https://github.com/cli/cli/blob/529111a21612ff1e29dc45e567a157df24e0e243/pkg/cmd/run/run.go#L17",
+      "declared": false
+    },
+    {
+      "path": "run cancel",
+      "aliases": [],
+      "project_repo": true,
+      "source": "https://github.com/cli/cli/blob/529111a21612ff1e29dc45e567a157df24e0e243/pkg/cmd/run/cancel/cancel.go#L38",
+      "declared": true
+    },
+    {
+      "path": "run delete",
+      "aliases": [],
+      "project_repo": false,
+      "source": "https://github.com/cli/cli/blob/529111a21612ff1e29dc45e567a157df24e0e243/pkg/cmd/run/delete/delete.go#L40",
+      "declared": true
+    },
+    {
+      "path": "run download",
+      "aliases": [],
+      "project_repo": true,
+      "source": "https://github.com/cli/cli/blob/529111a21612ff1e29dc45e567a157df24e0e243/pkg/cmd/run/download/download.go#L47",
+      "declared": true
+    },
+    {
+      "path": "run list",
+      "aliases": [
+        "ls"
+      ],
+      "project_repo": true,
+      "source": "https://github.com/cli/cli/blob/529111a21612ff1e29dc45e567a157df24e0e243/pkg/cmd/run/list/list.go#L58",
+      "declared": true
+    },
+    {
+      "path": "run rerun",
+      "aliases": [],
+      "project_repo": true,
+      "source": "https://github.com/cli/cli/blob/529111a21612ff1e29dc45e567a157df24e0e243/pkg/cmd/run/rerun/rerun.go#L44",
+      "declared": true
+    },
+    {
+      "path": "run view",
+      "aliases": [],
+      "project_repo": true,
+      "source": "https://github.com/cli/cli/blob/529111a21612ff1e29dc45e567a157df24e0e243/pkg/cmd/run/view/view.go#L118",
+      "declared": true
+    },
+    {
+      "path": "run watch",
+      "aliases": [],
+      "project_repo": true,
+      "source": "https://github.com/cli/cli/blob/529111a21612ff1e29dc45e567a157df24e0e243/pkg/cmd/run/watch/watch.go#L53",
+      "declared": true
+    },
+    {
+      "path": "secret",
+      "aliases": [],
+      "project_repo": false,
+      "source": "https://github.com/cli/cli/blob/529111a21612ff1e29dc45e567a157df24e0e243/pkg/cmd/secret/secret.go#L14",
+      "declared": false
+    },
+    {
+      "path": "secret delete",
+      "aliases": [
+        "remove"
+      ],
+      "project_repo": true,
+      "source": "https://github.com/cli/cli/blob/529111a21612ff1e29dc45e567a157df24e0e243/pkg/cmd/secret/delete/delete.go#L40",
+      "declared": true
+    },
+    {
+      "path": "secret list",
+      "aliases": [
+        "ls"
+      ],
+      "project_repo": true,
+      "source": "https://github.com/cli/cli/blob/529111a21612ff1e29dc45e567a157df24e0e243/pkg/cmd/secret/list/list.go#L60",
+      "declared": true
+    },
+    {
+      "path": "secret set",
+      "aliases": [],
+      "project_repo": true,
+      "source": "https://github.com/cli/cli/blob/529111a21612ff1e29dc45e567a157df24e0e243/pkg/cmd/secret/set/set.go#L62",
+      "declared": true
+    },
+    {
+      "path": "ssh-key",
+      "aliases": [],
+      "project_repo": false,
+      "source": "https://github.com/cli/cli/blob/529111a21612ff1e29dc45e567a157df24e0e243/pkg/cmd/ssh-key/ssh_key.go#L13",
+      "declared": false
+    },
+    {
+      "path": "ssh-key add",
+      "aliases": [],
+      "project_repo": true,
+      "source": "https://github.com/cli/cli/blob/529111a21612ff1e29dc45e567a157df24e0e243/pkg/cmd/ssh-key/add/add.go#L34",
+      "declared": true
+    },
+    {
+      "path": "ssh-key delete",
+      "aliases": [],
+      "project_repo": true,
+      "source": "https://github.com/cli/cli/blob/529111a21612ff1e29dc45e567a157df24e0e243/pkg/cmd/ssh-key/delete/delete.go#L33",
+      "declared": true
+    },
+    {
+      "path": "ssh-key list",
+      "aliases": [
+        "ls"
+      ],
+      "project_repo": false,
+      "source": "https://github.com/cli/cli/blob/529111a21612ff1e29dc45e567a157df24e0e243/pkg/cmd/ssh-key/list/list.go#L34",
+      "declared": false
+    },
+    {
+      "path": "variable",
+      "aliases": [],
+      "project_repo": false,
+      "source": "https://github.com/cli/cli/blob/529111a21612ff1e29dc45e567a157df24e0e243/pkg/cmd/variable/variable.go#L15",
+      "declared": false
+    },
+    {
+      "path": "variable delete",
+      "aliases": [
+        "remove"
+      ],
+      "project_repo": true,
+      "source": "https://github.com/cli/cli/blob/529111a21612ff1e29dc45e567a157df24e0e243/pkg/cmd/variable/delete/delete.go#L37",
+      "declared": true
+    },
+    {
+      "path": "variable get",
+      "aliases": [],
+      "project_repo": false,
+      "source": "https://github.com/cli/cli/blob/529111a21612ff1e29dc45e567a157df24e0e243/pkg/cmd/variable/get/get.go#L40",
+      "declared": false
+    },
+    {
+      "path": "variable list",
+      "aliases": [
+        "ls"
+      ],
+      "project_repo": true,
+      "source": "https://github.com/cli/cli/blob/529111a21612ff1e29dc45e567a157df24e0e243/pkg/cmd/variable/list/list.go#L46",
+      "declared": true
+    },
+    {
+      "path": "variable set",
+      "aliases": [],
+      "project_repo": true,
+      "source": "https://github.com/cli/cli/blob/529111a21612ff1e29dc45e567a157df24e0e243/pkg/cmd/variable/set/set.go#L53",
+      "declared": true
+    },
+    {
+      "path": "workflow",
+      "aliases": [],
+      "project_repo": false,
+      "source": "https://github.com/cli/cli/blob/529111a21612ff1e29dc45e567a157df24e0e243/pkg/cmd/workflow/workflow.go#L15",
+      "declared": false
+    },
+    {
+      "path": "workflow disable",
+      "aliases": [],
+      "project_repo": true,
+      "source": "https://github.com/cli/cli/blob/529111a21612ff1e29dc45e567a157df24e0e243/pkg/cmd/workflow/disable/disable.go#L40",
+      "declared": true
+    },
+    {
+      "path": "workflow enable",
+      "aliases": [],
+      "project_repo": true,
+      "source": "https://github.com/cli/cli/blob/529111a21612ff1e29dc45e567a157df24e0e243/pkg/cmd/workflow/enable/enable.go#L40",
+      "declared": true
+    },
+    {
+      "path": "workflow list",
+      "aliases": [
+        "ls"
+      ],
+      "project_repo": true,
+      "source": "https://github.com/cli/cli/blob/529111a21612ff1e29dc45e567a157df24e0e243/pkg/cmd/workflow/list/list.go#L42",
+      "declared": true
+    },
+    {
+      "path": "workflow run",
+      "aliases": [],
+      "project_repo": true,
+      "source": "https://github.com/cli/cli/blob/529111a21612ff1e29dc45e567a157df24e0e243/pkg/cmd/workflow/run/run.go#L59",
+      "declared": true
+    },
+    {
+      "path": "workflow view",
+      "aliases": [],
+      "project_repo": true,
+      "source": "https://github.com/cli/cli/blob/529111a21612ff1e29dc45e567a157df24e0e243/pkg/cmd/workflow/view/view.go#L55",
+      "declared": true
+    }
+  ]
+}

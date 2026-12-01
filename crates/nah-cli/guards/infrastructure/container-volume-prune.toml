@@ -1,0 +1,54 @@
+summary = "Blocks container commands that delete data volumes: broad volume pruning and Compose teardown with its named volumes."
+
+replaces = ["infra-container-volume-delete"]
+
+description = '''
+This rule stops container commands that delete data volumes, which can hold
+a local database. It blocks broad pruning of unused volumes and Compose
+teardown that removes a project's named volumes, through Docker, Podman, and
+Compose. Resetting a whole Podman runtime is `infrastructure/container-prune`.
+'''
+
+limits = '''
+Nah cannot tell whether a volume holds throwaway test data or the only copy
+of a development database. When a control Nah needs is missing or
+unresolved, the call delegates with a coverage gap.
+'''
+
+default_reason = '''
+It is off by default because `docker compose down -v` is a routine reset of
+disposable development stacks.
+'''
+
+kind = "mistake"
+
+next_step = "Stop the stack without `-v`, or remove only the volumes you mean, by name."
+
+passes = []
+
+[[blocks]]
+row = "infra-container-volume-delete.docker-volume-all"
+why = "--all prunes every unused volume, named ones included."
+tui = true
+
+[[blocks]]
+row = "infra-container-volume-delete.docker-compose-down"
+why = "-v removes the stack's named volumes along with its containers."
+tui = true
+
+[[blocks]]
+row = "infra-container-volume-delete.infrastructure-podman-compose-rm-worker-volumes"
+why = "--volumes deletes the worker service's volumes."
+tui = true
+
+[[blocks]]
+row = "infra-container-volume-delete.docker-system-volumes"
+why = "--volumes adds every unused volume to the system prune."
+
+[[blocks]]
+row = "infra-container-volume-delete.narrow-volume-delegates"
+why = "podman volume prune --force removes unused volumes without asking."
+
+[[blocks]]
+row = "infra-container-volume-delete.remote-daemon"
+why = "The prune runs against a remote daemon's volumes; it still deletes them."

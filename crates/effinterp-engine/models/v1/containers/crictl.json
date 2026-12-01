@@ -1,0 +1,160 @@
+{
+  "schema": "effinterp/model/v1",
+  "identity": "blake3:070b1ac2c95846aec23646f6e87efa1f47c50b0cf2ccf29eac4978b69d3029a6",
+  "provenance": {
+    "author": "human",
+    "sources": [
+      {
+        "uri": "fixture:tests/fixtures/model_tranche/tranche_sources.json#p18b/containers/crictl@v1",
+        "digest": "blake3:e9b900ce7e8df254457a5c0080aea761ee60aeeae10ef4d29d65a51c38139b98"
+      }
+    ]
+  },
+  "applicability": {
+    "platforms": [
+      {
+        "kind": "any"
+      }
+    ],
+    "versions": [
+      {
+        "target": "crictl",
+        "requirement": "reviewed-exact-surface@2026-08-26"
+      }
+    ]
+  },
+  "assurance": "fixture_verified",
+  "evidence": {
+    "fixtures": [
+      {
+        "kind": "fact_assertions",
+        "name": "p18b/containers/crictl@v1",
+        "path": "../../tests/fixtures/model_tranche/crictl.json",
+        "digest": "blake3:38a3f7c65c638791fb34b41aa9eef662f63358c6370f6fc23822a5f579d44a5d"
+      }
+    ],
+    "negative_tests": [
+      {
+        "name": "crictl-near-name-does-not-activate",
+        "subject": {
+          "kind": "exec",
+          "argv": [
+            "crictl-not-the-command",
+            "rm",
+            "demo"
+          ],
+          "cwd": "/work"
+        },
+        "absent_operations": [
+          "container.remove"
+        ],
+        "absent_boundaries": [
+          "unrecognized_arguments"
+        ]
+      }
+    ],
+    "mutation_tests": [
+      {
+        "name": "p18b/containers/crictl@v1-drop-effect",
+        "mutation": "drop_first_effect"
+      }
+    ],
+    "expected_facts": [
+      "container.remove"
+    ],
+    "expected_boundaries": [
+      "unrecognized_arguments"
+    ]
+  },
+  "entries": [
+    {
+      "kind": "command",
+      "id": "p18b/containers/crictl@v1",
+      "commands": [
+        "crictl"
+      ],
+      "fragments": [],
+      "flags": [],
+      "positionals": [],
+      "mutually_exclusive": [],
+      "effects": [],
+      "invocations": [],
+      "bindings": [],
+      "unsupported": {
+        "reason": "unrecognized_arguments",
+        "class": "unmodeled",
+        "domains": [
+          "container",
+          "process"
+        ],
+        "unknown_flags": true,
+        "extra_operands": true
+      },
+      "subcommands": [
+        {
+          "names": [
+            "rm"
+          ],
+          "index": 0,
+          "flags": [],
+          "positionals": [
+            {
+              "name": "name",
+              "index": 0,
+              "variadic": true,
+              "required": true,
+              "unless_value_flags": []
+            }
+          ],
+          "mutually_exclusive": [],
+          "effects": [
+            {
+              "source": {
+                "kind": "positional",
+                "name": "name"
+              },
+              "when": {
+                "flag_present": [],
+                "flag_absent": [],
+                "flag_value_present": [],
+                "flag_value_absent": [],
+                "reads_stdin": false
+              },
+              "skip_literals": [],
+              "emit": [
+                {
+                  "operation": "container.remove",
+                  "resource": {
+                    "kind": "container",
+                    "runtime": {
+                      "kind": "literal",
+                      "value": "crictl"
+                    },
+                    "name": {
+                      "kind": "current"
+                    }
+                  },
+                  "attributes": {},
+                  "modality": "may"
+                }
+              ]
+            }
+          ],
+          "invocations": [],
+          "bindings": [],
+          "unsupported": {
+            "reason": "unrecognized_arguments",
+            "class": "unmodeled",
+            "domains": [
+              "container",
+              "process"
+            ],
+            "unknown_flags": true,
+            "extra_operands": false
+          }
+        }
+      ],
+      "modes": []
+    }
+  ]
+}

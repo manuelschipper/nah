@@ -12,11 +12,11 @@ use crate::word::Word;
 
 use super::git_config::{config_value, config_values, git_bool};
 use super::git_options::{
-    git_controls_known, git_help_requested, git_options, parsed_effective_flag,
+    git_controls_known, git_effect_options, git_help_requested, parsed_effective_flag,
 };
-use super::git_repository::empty_repository_global;
 use super::{
-    SubCtx, dispatch, git_argument_boundary, request_attrs, unmodeled_subcommand_boundary,
+    SubCtx, dispatch, git_argument_boundary, git_argument_rejection, request_attrs,
+    unmodeled_subcommand_boundary,
 };
 
 /// Expiry selectors that expire everything at once, whatever its age. Git
@@ -40,23 +40,10 @@ fn empty_option_value(parsed: &Scanned<'_>) -> bool {
 /// The prune expiry, from the last `--prune` or `--no-prune` or else
 /// `gc.pruneExpire`, decides whether the collection is immediate.
 pub(super) fn gc(builder: &mut PlanBuilder, s: &SubCtx) {
-    let parsed = git_options(
-        s,
-        &FlagSpec {
-            value_flags: &["--prune"],
-            // Reporting does not select what is pruned, so it leaves
-            // the recovery request exact.
-            known_flags: &[
-                "--no-prune",
-                "--aggressive",
-                "--no-aggressive",
-                "--auto",
-                "--force",
-                "--quiet",
-            ],
-            allow_abbreviation: true,
-        },
-    );
+    let parsed = s
+        .parsed()
+        .expect("gc has an option table")
+        .effect_arguments();
     // git-gc(1) keeps only the last `--prune[=<date>]` or
     // `--no-prune` and refuses an empty final date before collecting
     // anything; an empty date a later option overrides is never read.
@@ -74,12 +61,11 @@ pub(super) fn gc(builder: &mut PlanBuilder, s: &SubCtx) {
     // git reads the configured expiry before any option and refuses
     // an empty one, even when `--prune` or `--no-prune` overrides it.
     let configured = config_values(s.globals, "gc.pruneExpire");
-    if git_help_requested(&parsed)
-        || empty_expiry
-        || empty_repository_global(s)
-        || configured.certain() == Some(Some(""))
-    {
+    if git_help_requested(&parsed) {
         return;
+    }
+    if empty_expiry || configured.certain() == Some(Some("")) {
+        git_argument_rejection(builder, "Git gc rejects an empty expiry");
     }
     // When executions may leave different expiries, one some path
     // leaves immediate is the collection planned, with a boundary.
@@ -97,18 +83,26 @@ pub(super) fn gc(builder: &mut PlanBuilder, s: &SubCtx) {
         .flatten();
     let configured_expiry = match possible_immediate {
         Some(value) => Some(Some(value)),
-        None if configured.values.is_empty() => None,
+        None if configured.values.is_empty() || configured.certain() == Some(Some("")) => None,
         None => Some(configured.certain().flatten()),
     };
     // `--no-prune` keeps every unreachable object, overriding the
     // configured expiry and any earlier `--prune`.
-    let no_prune = parsed
-        .flags
-        .iter()
-        .rev()
-        .find(|flag| matches!(flag.name, "--prune" | "--no-prune"))
-        .is_some_and(|flag| flag.name == "--no-prune");
-    let explicit_prune = s.flag_with_prefix("--prune=");
+    let prune_option = parsed.flags.iter().rev().find(|flag| {
+        matches!(flag.name, "--prune" | "--no-prune")
+            && !(flag.value_index == Some(flag.index)
+                && flag.value.as_ref().and_then(Word::as_literal) == Some(""))
+    });
+    let no_prune = prune_option.is_some_and(|flag| flag.name == "--no-prune");
+    let explicit_prune = if empty_expiry {
+        prune_option
+            .filter(|flag| flag.value_index == Some(flag.index))
+            .and_then(|flag| flag.value.as_ref())
+            .and_then(Word::as_literal)
+            .map(str::to_string)
+    } else {
+        s.attached_value(&["--prune", "--no-prune"])
+    };
     if possible_immediate.is_some() && explicit_prune.is_none() && !no_prune {
         git_argument_boundary(
             builder,
@@ -133,6 +127,7 @@ pub(super) fn gc(builder: &mut PlanBuilder, s: &SubCtx) {
     // `--aggressive` repacks more aggressively, rewriting the object
     // store rather than only collecting it.
     let aggressive = parsed_effective_flag(&parsed, &["--aggressive"], &["--no-aggressive"]);
+    let force = parsed_effective_flag(&parsed, &["--force"], &["--no-force"]);
     let valid_operands = s.operands(false).is_empty();
     // Without pruning, gc still expires reflog entries past
     // gc.reflogExpire and repacks, so it still destroys recovery data.
@@ -147,6 +142,9 @@ pub(super) fn gc(builder: &mut PlanBuilder, s: &SubCtx) {
             ("recovery", true),
             ("aggressive", aggressive),
         ]);
+        if force {
+            request.insert("ignore_concurrent_gc".into(), AttrValue::Bool(true));
+        }
         request.insert(
             "scope".into(),
             AttrValue::String(if prune_now { "whole" } else { "named" }.into()),
@@ -162,32 +160,10 @@ pub(super) fn gc(builder: &mut PlanBuilder, s: &SubCtx) {
 /// `git reflog expire`, `delete` and `drop` remove reflog entries; the
 /// reflog expiry and `--all` decide whether every reflog goes at once.
 pub(super) fn reflog(builder: &mut PlanBuilder, s: &SubCtx) {
-    let parsed = git_options(
-        s,
-        &FlagSpec {
-            value_flags: &["--expire", "--expire-unreachable"],
-            // `--single-worktree` (expire and drop only) skips only
-            // the other worktrees' own HEAD logs: the current
-            // worktree's ref store also yields every shared branch
-            // log, so `--all` stays whole.
-            known_flags: if matches!(
-                s.rest.first().and_then(Word::as_literal),
-                Some("expire" | "drop")
-            ) {
-                &[
-                    "delete",
-                    "expire",
-                    "--all",
-                    "--single-worktree",
-                    "-n",
-                    "--dry-run",
-                ]
-            } else {
-                &["delete", "expire", "--all", "-n", "--dry-run"]
-            },
-            allow_abbreviation: true,
-        },
-    );
+    let parsed = s
+        .parsed()
+        .expect("reflog has an option table")
+        .effect_arguments();
     // git reports an empty ref as pointing nowhere and goes on to the
     // next one, so only a list of nothing but empty refs, without
     // `--all`, leaves every reflog alone.
@@ -197,10 +173,11 @@ pub(super) fn reflog(builder: &mut PlanBuilder, s: &SubCtx) {
             .iter()
             .skip(1)
             .all(|(_, word)| word.as_literal() == Some(""));
-    if empty_option_value(&parsed)
-        || empty_repository_global(s)
-        || only_empty_refs && !s.scanned(&["--all"]).has(&["--all"])
-    {
+    let empty_expiry = empty_option_value(&parsed);
+    if empty_expiry || only_empty_refs {
+        git_argument_rejection(builder, "Git reflog rejects an empty expiry or ref");
+    }
+    if only_empty_refs && !parsed.has(&["--all"]) {
         return;
     }
     // is_read_form filtered `reflog [show|list]`; the actions that
@@ -208,12 +185,24 @@ pub(super) fn reflog(builder: &mut PlanBuilder, s: &SubCtx) {
     // reflogs, every entry whatever its age, as an immediate expiry
     // does.
     let drop = s.rest.first().and_then(Word::as_literal) == Some("drop");
+    let expiry = |name| {
+        if empty_expiry {
+            parsed
+                .values_of(&[name])
+                .into_iter()
+                .rev()
+                .filter_map(|(_, value)| value.as_literal())
+                .find(|value| !value.is_empty())
+                .map(str::to_string)
+        } else {
+            s.attached_value(&[name])
+        }
+    };
     let immediate = drop
-        || s.flag_with_prefix("--expire=")
-            .or_else(|| s.flag_with_prefix("--expire-unreachable="))
-            .map(|v| immediate_expiry(&v))
-            .unwrap_or(false);
-    let dry_run = parsed.has(&["-n", "--dry-run"]);
+        || expiry("--expire")
+            .or_else(|| expiry("--expire-unreachable"))
+            .is_some_and(|value| immediate_expiry(&value));
+    let dry_run = parsed_effective_flag(&parsed, &["-n", "--dry-run"], &["--no-dry-run"]);
     let mut attributes = attrs(&[("immediate", immediate), ("reflog", true)]);
     if let Some(action @ ("expire" | "delete")) = s.rest.first().and_then(Word::as_literal) {
         attributes.insert("action".into(), AttrValue::String(action.into()));
@@ -244,7 +233,7 @@ pub(super) fn reflog(builder: &mut PlanBuilder, s: &SubCtx) {
                 s.rest.first().and_then(Word::as_literal),
                 Some("expire" | "delete" | "drop")
             );
-        let all_refs = s.scanned(&["--all"]).has(&["--all"]);
+        let all_refs = parsed.has(&["--all"]);
         let target_complete = operands
             .iter()
             .skip(1)
@@ -291,7 +280,10 @@ pub(super) fn reflog(builder: &mut PlanBuilder, s: &SubCtx) {
         // `drop` refuses refs named beside `--all` ("references
         // specified along with --all").
         let drop_usage = drop && all_refs && operands.len() > 1;
-        if valid_operands && !(keeps_every_entry && selected) && !drop_usage {
+        if drop_usage {
+            git_argument_rejection(builder, "Git reflog drop rejects --all with named refs");
+        }
+        if valid_operands && !(keeps_every_entry && selected) {
             s.request_effect(builder, "git.recovery_destroy_request", request);
         }
     }
@@ -300,108 +292,110 @@ pub(super) fn reflog(builder: &mut PlanBuilder, s: &SubCtx) {
 /// `git stash drop` and `git stash clear` destroy stash entries; every
 /// other stash action writes the working tree.
 pub(super) fn stash(builder: &mut PlanBuilder, s: &SubCtx) {
-    let parsed = git_options(
-        s,
-        &FlagSpec {
-            value_flags: &[],
-            known_flags: &["-q", "--quiet"],
-            allow_abbreviation: true,
-        },
-    );
+    let parsed = s
+        .parsed()
+        .expect("stash has an option table")
+        .effect_arguments();
     let action = s
         .operands(false)
         .first()
         .and_then(|(_, w)| w.as_literal())
         .unwrap_or("push");
     match action {
-        // git refuses an empty stash entry ("is not a valid
-        // reference") before dropping anything.
-        "drop" | "clear"
-            if empty_repository_global(s)
-                || action == "drop"
-                    && s.operands(false).get(1).and_then(|(_, w)| w.as_literal()) == Some("") => {}
         "drop" | "clear" => {
             s.repo_effect(builder, "git.recovery_destroy", attrs(&[("stash", true)]));
-            if git_controls_known(&parsed) {
-                let operands = s.operands(false);
-                let valid_operands = match action {
-                    "clear" => operands.len() == 1,
-                    "drop" => operands.len() <= 2,
-                    _ => false,
-                };
-                let target_complete = operands
-                    .iter()
-                    .skip(1)
-                    .all(|(_, word)| word.as_literal().is_some());
-                let mut request = request_attrs(&[("stash", true)]);
-                request.insert("target_complete".into(), AttrValue::Bool(target_complete));
-                request.insert(
-                    "scope".into(),
-                    AttrValue::String(
-                        if action == "clear" {
-                            "whole"
-                        } else {
-                            "selected"
-                        }
-                        .into(),
-                    ),
-                );
-                request.insert("broad".into(), AttrValue::Bool(action == "clear"));
-                if target_complete
-                    && let Some((_, target)) = operands.get(1)
-                    && let Some(target) = target.as_literal()
-                {
-                    request.insert("target".into(), AttrValue::String(target.into()));
-                }
-                if valid_operands {
-                    s.request_effect(builder, "git.recovery_destroy_request", request.clone());
-                    request.insert("delete".into(), AttrValue::Bool(true));
-                    request.insert("ref".into(), AttrValue::String("refs/stash".into()));
-                    request.insert(
-                        "selection_complete".into(),
-                        AttrValue::Bool(target_complete),
-                    );
-                    if target_complete {
-                        s.request_effect(builder, "git.ref_delete_request", request);
+            let options_unknown = !git_controls_known(&parsed);
+            let operands = s.operands(false);
+            let target = (action == "drop")
+                .then(|| operands.get(1))
+                .flatten()
+                .map(|(_, target)| target);
+            if target.and_then(|word| word.as_literal()) == Some("")
+                || operands.len() > if action == "clear" { 1 } else { 2 }
+            {
+                git_argument_rejection(builder, "Git rejects the stash arguments");
+            }
+            let target_complete = target.is_none_or(|word| word.as_literal().is_some());
+            let mut request = request_attrs(&[("stash", true)]);
+            request.insert("target_complete".into(), AttrValue::Bool(target_complete));
+            request.insert(
+                "scope".into(),
+                AttrValue::String(
+                    if action == "clear" {
+                        "whole"
                     } else {
-                        git_argument_boundary(
-                            builder,
-                            s,
-                            "git stash entry is dynamic and may change option parsing",
-                        );
+                        "selected"
                     }
-                }
+                    .into(),
+                ),
+            );
+            request.insert("broad".into(), AttrValue::Bool(action == "clear"));
+            if options_unknown {
+                request.insert("options_unknown".into(), AttrValue::Bool(true));
+            }
+            if target_complete
+                && let Some(target) = target.and_then(|word| word.as_literal())
+                && !target.is_empty()
+            {
+                request.insert("target".into(), AttrValue::String(target.into()));
+            }
+            s.request_effect(builder, "git.recovery_destroy_request", request.clone());
+            request.insert("delete".into(), AttrValue::Bool(true));
+            request.insert("ref".into(), AttrValue::String("refs/stash".into()));
+            request.insert(
+                "selection_complete".into(),
+                AttrValue::Bool(target_complete),
+            );
+            // A drop of an entry Nah cannot tell may drop any of them.
+            s.request_effect(builder, "git.ref_delete_request", request);
+            if !target_complete && !options_unknown {
+                git_argument_boundary(
+                    builder,
+                    s,
+                    "git stash entry is dynamic and may change option parsing",
+                );
             }
         }
-        _ => s.repo_effect(builder, "git.worktree_write", attrs(&[("stash", true)])),
+        _ => {
+            // A stash captures worktree bytes as Git objects. Push and save
+            // also roll the changes back, while create only records an object.
+            if let Some(mut selection) =
+                super::git_content_selection::content_selection(builder, "stash-capture", s)
+            {
+                selection.extend(crate::models::common::program_input_attrs());
+                selection.extend(attrs(&[("stash", true)]));
+                s.repo_effect(builder, "git.read", selection);
+            }
+            if s.rest.first().and_then(Word::as_literal) != Some("create") {
+                s.repo_effect(builder, "git.worktree_write", attrs(&[("stash", true)]));
+            }
+        }
     }
 }
 
 /// `git prune` removes unreachable objects: every one unless a prune
 /// expiry (`--expire`) keeps the recent ones.
 pub(super) fn prune(builder: &mut PlanBuilder, s: &SubCtx) {
-    let parsed = git_options(
-        s,
-        &FlagSpec {
-            value_flags: &["--expire"],
-            known_flags: &["-n", "--dry-run"],
-            allow_abbreviation: true,
-        },
-    );
-    if empty_option_value(&parsed) || empty_repository_global(s) {
-        return;
+    let parsed = s
+        .parsed()
+        .expect("prune has an option table")
+        .effect_arguments();
+    if empty_option_value(&parsed) {
+        git_argument_rejection(builder, "Git prune rejects an empty expiry");
     }
     // A bare `git prune` has no grace period and removes every
     // unreachable object. `--expire` restricts that set by age.
-    if s.scanned(&["-n", "--dry-run"]).has(&["-n", "--dry-run"]) {
+    if parsed_effective_flag(&parsed, &["-n", "--dry-run"], &["--no-dry-run"]) {
         s.repo_effect(builder, "git.read", Attrs::new());
     } else {
         let valid_operands = parsed.operands.is_empty();
-        let immediate = parsed
-            .value_of(&["--expire"])
-            .and_then(Word::as_literal)
-            .map(immediate_expiry)
-            .unwrap_or(!parsed.has(&["--expire"]));
+        let expiry = parsed.values_of(&["--expire"]);
+        let immediate = expiry
+            .iter()
+            .rev()
+            .find(|(_, value)| value.as_literal() != Some(""))
+            .map(|(_, value)| value.as_literal().is_some_and(immediate_expiry))
+            .unwrap_or(!parsed.has(&["--expire"]) || !expiry.is_empty());
         s.repo_effect(
             builder,
             "git.recovery_destroy",
@@ -427,7 +421,7 @@ pub(super) fn prune(builder: &mut PlanBuilder, s: &SubCtx) {
 /// unmodeled-subcommand boundary: other actions, `--schedule`, and dynamic
 /// task names.
 pub(super) fn maintenance(builder: &mut PlanBuilder, s: &SubCtx) -> bool {
-    let parsed = git_options(
+    let parsed = git_effect_options(
         s,
         &FlagSpec {
             value_flags: &["--task", "--schedule"],
@@ -469,12 +463,11 @@ pub(super) fn maintenance(builder: &mut PlanBuilder, s: &SubCtx) -> bool {
             "git maintenance tasks selected by configuration or the default strategy are not observed",
         );
     }
-    if names
-        .iter()
-        .enumerate()
-        .any(|(index, name)| names[..index].contains(name))
-    {
-        return true;
+    let mut seen = std::collections::HashSet::new();
+    let before = names.len();
+    names.retain(|name| seen.insert(name.clone()));
+    if names.len() != before {
+        git_argument_rejection(builder, "Git maintenance rejects duplicate tasks");
     }
     // Every task some git release defines; a name outside them may still
     // be one a later release adds.
@@ -492,7 +485,6 @@ pub(super) fn maintenance(builder: &mut PlanBuilder, s: &SubCtx) -> bool {
         )
     }) {
         unmodeled_subcommand_boundary(builder, s, &format!("git maintenance task {name:?}"));
-        return true;
     }
     for name in names {
         if name != "gc" {
@@ -552,6 +544,7 @@ pub(super) fn maintenance(builder: &mut PlanBuilder, s: &SubCtx) -> bool {
             model_stack: s.ctx.model_stack.clone(),
         };
         let gc = SubCtx {
+            command: "gc",
             globals: s.globals,
             ctx: &ctx,
             model_node: s.model_node,
@@ -560,6 +553,7 @@ pub(super) fn maintenance(builder: &mut PlanBuilder, s: &SubCtx) -> bool {
             rest: &argv[offset..],
             rest_offset: s.rest_offset,
             sub_index: s.sub_index,
+            unmodeled_option: s.unmodeled_option,
         };
         dispatch(builder, "gc", &gc);
     }
@@ -577,7 +571,7 @@ pub(super) fn maintenance(builder: &mut PlanBuilder, s: &SubCtx) -> bool {
 /// the unmodeled-subcommand boundary, for every form that does not certainly
 /// destroy them, including the combinations git refuses.
 pub(super) fn repack(builder: &mut PlanBuilder, s: &SubCtx) -> bool {
-    let parsed = git_options(
+    let parsed = git_effect_options(
         s,
         &FlagSpec {
             value_flags: &[
@@ -620,7 +614,7 @@ pub(super) fn repack(builder: &mut PlanBuilder, s: &SubCtx) -> bool {
             allow_abbreviation: true,
         },
     );
-    if git_help_requested(&parsed) || empty_repository_global(s) {
+    if git_help_requested(&parsed) {
         return true;
     }
     if !git_controls_known(&parsed) || !parsed.operands.is_empty() || !parsed.has(&["-d"]) {

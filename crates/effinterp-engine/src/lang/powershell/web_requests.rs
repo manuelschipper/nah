@@ -12,7 +12,9 @@ use crate::nest::Nest;
 use crate::resource_transfer::TransferBinding;
 use crate::value::unresolved_resource;
 
-use super::cmdlet_parameters::{PsBoundParameters, WEB_REQUEST, bind_cmdlet_parameters};
+use super::cmdlet_parameters::{
+    PsBoundParameters, WEB_REQUEST, bind_cmdlet_parameters, read_cmdlet_parameters,
+};
 use super::path_resolution::{filesystem_effect, resolved_path};
 use super::ps_words::{PsWord, ps_statement_words, ps_word};
 use super::{
@@ -31,7 +33,7 @@ pub(super) fn web_request(
     location: Option<&str>,
     node: ProvenanceRef,
 ) -> bool {
-    let bound = match bind_cmdlet_parameters(arguments, &WEB_REQUEST) {
+    let bound = match bind_cmdlet_parameters(builder, node, arguments, &WEB_REQUEST) {
         Ok(bound) => bound,
         Err(detail) => {
             powershell_boundary(builder, node, detail);
@@ -365,8 +367,9 @@ pub(super) fn remote_content(
     }
     // A request that sends a body keeps the upload grammar, and one that
     // stores the response in a file returns none of it.
-    let bound = bind_cmdlet_parameters(arguments, &WEB_REQUEST).ok()?;
+    let bound = read_cmdlet_parameters(arguments, &WEB_REQUEST).ok()?;
     if bound.unbound > 0
+        || bound.has_unknown()
         || ["OutFile", "InFile", "Body"]
             .iter()
             .any(|name| bound.bound(name))

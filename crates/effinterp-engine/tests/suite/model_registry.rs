@@ -15,6 +15,62 @@ use serde_json::{Value, json};
 const COMMAND_DECLARATIONS: &str = include_str!("../../models/v1/builtin.json");
 const REGISTRY_SOURCE: &str = include_str!("../../src/models/registry.rs");
 
+#[test]
+fn protected_agent_subcommands_keep_their_writes_without_starting_a_session() {
+    let engine = Engine::new();
+    for command in [
+        "amp --future plugins add example-plugin",
+        "amp plugins add --future example-plugin --target=workspace",
+        "amp plugins add example-plugin --help=false",
+        "droid --future plugin remove example-plugin",
+        "droid plugin remove example-plugin -s project --future",
+        "droid plugin remove example-plugin --help=false",
+        "hermes --future config unset display.example",
+        "hermes hooks revoke --future example-command",
+        "hermes hooks revoke example-command --help=false",
+    ] {
+        let plan = v2_analyze(&engine, command, HostContext::default());
+        assert!(
+            plan.effects
+                .iter()
+                .any(|effect| effect.operation.as_str() == "filesystem.write"),
+            "{command}"
+        );
+        assert!(
+            !plan
+                .effects
+                .iter()
+                .any(|effect| effect.operation.as_str() == "network.connect"),
+            "{command}"
+        );
+    }
+    let alternative = v2_analyze(
+        &engine,
+        "amp --future future-value plugins add example-plugin",
+        HostContext::default(),
+    );
+    assert!(
+        alternative
+            .effects
+            .iter()
+            .any(|effect| effect.operation.as_str() == "filesystem.write")
+    );
+    for command in [
+        "amp plugins add example-plugin --help",
+        "droid plugin remove example-plugin --help",
+        "hermes hooks revoke example-command --help",
+    ] {
+        let plan = v2_analyze(&engine, command, HostContext::default());
+        assert!(
+            !plan
+                .effects
+                .iter()
+                .any(|effect| effect.operation.as_str() == "filesystem.write"),
+            "{command}"
+        );
+    }
+}
+
 fn promoted_document_identities() -> Vec<String> {
     fn collect(directory: &std::path::Path, identities: &mut Vec<String>) {
         for entry in std::fs::read_dir(directory).unwrap() {
@@ -55,6 +111,49 @@ fn command(id: &str, name: &str, operation: &str) -> Value {
 
 fn document(entries: Vec<Value>) -> String {
     document_with_fragments(entries, json!({}))
+}
+
+#[test]
+fn declared_case_comparison_flag_emits_a_fact_independently_of_model_id() {
+    let mut declaration = command("test/case-fold@v7", "case-fold", "filesystem.read");
+    declaration["flags"] = json!([{
+        "names": ["--fold"],
+        "takes_value": false,
+        "case_insensitive_match_kind": "test_case_fold"
+    }]);
+    let source = document(vec![declaration]);
+    let registry = compile_registry(&[&source]).unwrap();
+    let engine = Engine::with_catalog(Catalog::from_registry(registry).unwrap());
+    for (arguments, compares) in [
+        (vec!["case-fold", "--fold", "names.txt"], true),
+        (vec!["case-fold", "--", "--fold"], false),
+    ] {
+        let plan = engine
+            .analyze(&Subject::Exec {
+                argv: arguments.into_iter().map(str::to_owned).collect(),
+                cwd: Some("/work".into()),
+                context: HostContext {
+                    env: [("LC_ALL".into(), "C".into())].into(),
+                    ..Default::default()
+                },
+            })
+            .unwrap();
+        validate_plan(&plan).unwrap();
+        assert_eq!(
+            plan.provenance.iter().any(|node| matches!(
+                &node.kind,
+                ProvenanceKind::CaseInsensitiveMatch {
+                    match_kind, locale: Some(locale), locale_established: true, ..
+                } if match_kind == "test_case_fold" && locale == "C"
+            )),
+            compares
+        );
+        assert!(
+            plan.effects
+                .iter()
+                .all(|effect| effect.operation.as_str() != "environment.read")
+        );
+    }
 }
 
 fn document_with_fragments(entries: Vec<Value>, fragments: Value) -> String {
@@ -1833,6 +1932,10 @@ fn declaration_generated_operand_flag_and_unsupported_cases_conform() {
                     let expected_attributes = emission
                         .attributes
                         .iter()
+                        .filter(|(name, _)| {
+                            // The generated rm options put -i after -f.
+                            command.id != "coreutils/rm@v1" || name.as_str() != "force"
+                        })
                         .map(|(name, declaration)| {
                             let declaration = serde_json::to_value(declaration).unwrap();
                             let value = match declaration["kind"].as_str().unwrap() {
@@ -1878,11 +1981,20 @@ fn declaration_generated_operand_flag_and_unsupported_cases_conform() {
                     "operand-a".into(),
                     "operand-b".into(),
                 ]);
-                assert!(
-                    plan.boundaries.iter().any(|boundary| {
-                        boundary.reason == BoundaryReason::UNRECOGNIZED_ARGUMENTS
-                    })
-                );
+                let unrecognized = plan
+                    .boundaries
+                    .iter()
+                    .any(|boundary| boundary.reason == BoundaryReason::UNRECOGNIZED_ARGUMENTS);
+                if command.id == "coreutils/mv@v1" {
+                    // The literal long switch is rejected by both dialects.
+                    assert!(plan.effects.iter().any(|effect| {
+                        effect.operation.0 == "process.exec"
+                            && effect.attributes.contains_key("argument_rejection")
+                    }));
+                    assert!(!unrecognized);
+                } else {
+                    assert!(unrecognized, "{} ({executable})", command.id);
+                }
             }
         }
     }
@@ -1928,6 +2040,8 @@ fn declared_short_boolean_equals_belongs_to_the_final_cluster_flag() {
         assert_eq!(serde_json::to_value(&effect.attributes).unwrap(), expected);
     }
 
+    // A cluster the parser refuses is an unknown word: the read the operand
+    // names stays, beside the unrecognized-arguments boundary.
     for flag in ["-iy=maybe", "-ixy=false"] {
         let plan = engine
             .analyze(&Subject::Exec {
@@ -1937,8 +2051,7 @@ fn declared_short_boolean_equals_belongs_to_the_final_cluster_flag() {
             })
             .unwrap();
         assert!(
-            !plan
-                .effects
+            plan.effects
                 .iter()
                 .any(|effect| effect.operation.0 == "filesystem.read"),
             "{flag}"
@@ -1954,8 +2067,12 @@ fn long_flags_never_alias_declared_short_flags() {
             vec!["rm", "--recursive", "file"],
             json!({"recursive": true}),
         ),
-        // A bare `--interactive` leaves `file` an operand; its value is only attached.
-        (vec!["rm", "--interactive", "file"], json!({})),
+        // A bare `--interactive` leaves `file` an operand; an explicit
+        // policy is attached with '=' even when the name is abbreviated.
+        (
+            vec!["rm", "--interactive", "file"],
+            json!({"interactive": true}),
+        ),
         (vec!["rm", "--inter=never", "file"], json!({})),
         (vec!["rm", "--verbose", "file"], json!({})),
         (vec!["rm", "--preserve-root", "file"], json!({})),
@@ -2830,6 +2947,46 @@ fn repeatable_go_options_keep_every_value() {
     };
     assert_ne!(writes(false), 0);
     assert_eq!(writes(true), 0);
+}
+
+#[test]
+fn unlisted_informational_options_keep_the_named_operand_effect() {
+    let mut entry = command("test/value@v1", "value-test", "filesystem.write");
+    entry["flags"] = json!([{"names": ["--format"], "takes_value": true}]);
+    entry["unsupported"] = json!({
+        "reason": "unrecognized_arguments",
+        "class": "unmodeled",
+        "domains": ["filesystem"],
+        "unknown_flags": true,
+        "extra_operands": false
+    });
+    let engine = v2_engine(vec![entry]);
+    for source in [
+        "value-test ./sample.txt",
+        "value-test ./sample.txt --help",
+        "value-test ./sample.txt --version",
+    ] {
+        let plan = v2_analyze(&engine, source, HostContext::default());
+        let writes = plan
+            .effects
+            .iter()
+            .filter(|effect| effect.operation.as_str() == "filesystem.write")
+            .map(|effect| &effect.resource)
+            .collect::<Vec<_>>();
+        assert!(
+            matches!(writes.as_slice(), [ResourceExpr::Concrete {
+            identity: ResourceIdentity::FsPath { path }
+        }] if path == "/work/sample.txt"),
+            "{source}: {writes:?}"
+        );
+        assert_eq!(
+            plan.boundaries
+                .iter()
+                .any(|boundary| { boundary.reason == BoundaryReason::UNRECOGNIZED_ARGUMENTS }),
+            source.contains(" --"),
+            "{source}"
+        );
+    }
 }
 
 #[test]

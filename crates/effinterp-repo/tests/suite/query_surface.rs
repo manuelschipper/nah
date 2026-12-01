@@ -277,7 +277,9 @@ fn reach_keeps_cross_domain_source_boundaries_without_effect_hits() {
     let root = repo_test_fixture(
         Path::new(env!("CARGO_TARGET_TMPDIR")),
         "qs-reach-cross-domain-source",
-        &[("Makefile", "all:\n\t@echo ready\n")],
+        // The recipe runs a script the repository does not hold, whose
+        // effects are then unrecoverable in every domain.
+        &[("Makefile", "all:\n\t@sh ./setup.sh\n")],
     );
     let index = live(&root);
     let all: Vec<_> = index
@@ -350,7 +352,7 @@ fn every_non_full_domain_is_explained_by_a_retained_boundary() {
         "qs-nonredundant-reasons",
         &[(
             "app.py",
-            "#!/usr/bin/env python\nimport socket\nsocket.create_connection((\"db\", 5432))\n",
+            "#!/usr/bin/env python\nimport socket\nsocket.create_server((\"\", 5432))\n",
         )],
     );
     let idx = live(&root);

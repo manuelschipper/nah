@@ -4,7 +4,7 @@
 use crate::support;
 
 use std::io::Write;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 use serde_json::{Value, json};
 use support::repo;
@@ -27,7 +27,7 @@ fn run_hook_with_kinds(
     tool_kind: Option<&str>,
     tool_input_kind: Option<&str>,
 ) -> Value {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_nah"))
+    let mut child = support::nah_command()
         .args(["hook", "openclaw", "run"])
         .env("HOME", home)
         .env("USERPROFILE", home)
@@ -99,7 +99,7 @@ fn openclaw_adapter_maps_guards_and_opaque_code_mode() {
     ] {
         let decision = run_hook(home, &project, tool, input, None);
         assert_eq!(decision["block"], true, "{tool}: {decision}");
-        assert!(decision["reason"].as_str().unwrap().starts_with("nah - "));
+        assert!(decision["reason"].as_str().unwrap().starts_with("nah · "));
     }
     for (tool, input) in [
         (
@@ -125,12 +125,7 @@ fn openclaw_adapter_maps_guards_and_opaque_code_mode() {
     ] {
         let decision = run_hook(home, &project, tool, input, None);
         assert_eq!(decision["block"], true, "{tool}: {decision}");
-        assert!(
-            decision["reason"]
-                .as_str()
-                .unwrap()
-                .contains("do not retry")
-        );
+        assert!(decision["reason"].as_str().unwrap().contains("· self/"));
     }
 
     let source = "await tools.read({path: '.env'})";

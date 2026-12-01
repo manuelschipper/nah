@@ -3,6 +3,7 @@
 //! its argument producers are wired to the effects it states; a structurally
 //! saturated walk keeps only the command head (`record_process_exec`).
 
+use crate::program_roles::{ProgramCapability, interpreter_mode};
 use std::collections::{BTreeMap, BTreeSet};
 
 use effinterp_proto::{
@@ -16,20 +17,23 @@ use crate::flow::Descriptor;
 use crate::models::StdinValue;
 use crate::nest::{Transition, word_resource};
 use crate::paths::process_identity_with_cwd;
+use crate::shell::captured_file::{
+    CapturedOperands, attached_capture, quoted_capture, stdin_after_assignments,
+};
 use crate::shell::lex::{RedirKind, Seg};
-use crate::shell::parse::Simple;
+use crate::shell::parse::ShellSimpleCommand;
 use crate::shell::saturation_memos::{CommandHeadKey, resource_key, word_key};
 use crate::shell::shell_env::ShellEnv;
 use crate::shell::{
-    Converted, EFFECTLESS_BUILTINS, MAX_SATURATED_COMMAND_HEADS, MAX_SATURATED_UNRESOLVED_HEADS,
-    RUNTIME_HOME_SELECTORS, Shell, parse,
+    CapturedName, Converted, EFFECTLESS_BUILTINS, MAX_SATURATED_COMMAND_HEADS,
+    MAX_SATURATED_UNRESOLVED_HEADS, RUNTIME_HOME_SELECTORS, Shell, parse,
 };
 use crate::value::unresolved_resource;
 use crate::word::{Word, WordPart};
 
 use super::redirection::descriptor_path;
 use super::source_and_eval::note_launched_command;
-use super::word_expansion::var_node;
+use super::word_expansion::variable_expansion::variable_provenance_node;
 
 impl Shell<'_> {
     /// Analyze `converted` as an external command whose head word is the
@@ -40,7 +44,7 @@ impl Shell<'_> {
         &self,
         builder: &mut PlanBuilder,
         env: &mut ShellEnv,
-        cmd: &Simple,
+        cmd: &ShellSimpleCommand,
         converted: &[Converted],
         stdin: Option<&StdinValue>,
     ) -> (Option<ExecutionNodeRef>, bool) {
@@ -69,6 +73,7 @@ impl Shell<'_> {
                 }
                 let mut child = self.child_env(env);
                 child.pid_is_own = env.pid_is_own;
+                child.restrict_directory(&condition, self.nest.limits);
                 for name in &env.exported {
                     if let Some(entry) = child.vars.get_mut(name)
                         && entry.value.is_none()
@@ -117,6 +122,7 @@ impl Shell<'_> {
                     break;
                 }
                 let mut child = self.child_env(env);
+                child.restrict_directory(&branch.condition, self.nest.limits);
                 let entry = child.vars.get_mut("PATH").unwrap();
                 entry.value = Some(branch.value);
                 entry.branches.clear();
@@ -133,8 +139,60 @@ impl Shell<'_> {
             }
             return (None, false);
         }
+        // File and repository discovery need a concrete process cwd, as do
+        // models that resolve a relative operand through host observations.
+        if let Some(ResourceExpr::Union { alternatives }) = &env.cwd_resource
+            && crate::paths::directory_alternatives(alternatives)
+            && !self.structural_saturated(builder, env)
+        {
+            let arms = alternatives.len();
+            let mut model_eligible = true;
+            for (arm, resource) in alternatives.iter().enumerate() {
+                if !self.charge(
+                    builder,
+                    1,
+                    env.vars.len() as u64 * crate::limits::NODE_BYTES,
+                    cmd.span,
+                ) {
+                    model_eligible = false;
+                    break;
+                }
+                let mut child = self.child_env(env);
+                child.pid_is_own = env.pid_is_own;
+                child.select_directory_resource(resource.clone());
+                let stdin = stdin.cloned().map(|mut stdin| {
+                    if let Some(file) = &mut stdin.file {
+                        file.select_directory(resource);
+                    }
+                    stdin
+                });
+                builder.push_condition(
+                    self.directory_arm_condition(builder, env, resource, cmd.span, arm, arms),
+                );
+                let (_, modeled) =
+                    self.run_command_with_head(builder, &mut child, cmd, converted, stdin.as_ref());
+                builder.pop_condition();
+                model_eligible &= modeled;
+            }
+            // The same model may bind the stage's effects even though it has
+            // several mutually exclusive executions.
+            return (None, model_eligible);
+        }
         let span_node = self.span_node(builder, cmd.span);
         let mut antecedents = vec![span_node];
+        // The shell does not wait for a background job at its end, so the
+        // command may still run once the call returns.
+        if env.background_depth > 0 {
+            antecedents.push(builder.node(
+                ProvenanceKind::ModelApplication {
+                    model: crate::DETACHED_LAUNCH_MODEL.to_string(),
+                },
+                &[span_node],
+            ));
+        }
+        if builder.waited() {
+            antecedents.push(builder.delayed_launch());
+        }
         let tracks_host_context = self.nest.tracks_host_context_environment();
         if !tracks_host_context {
             for c in converted {
@@ -148,7 +206,15 @@ impl Shell<'_> {
             }
             process_antecedents.extend(env.cwd_node);
         }
-        let words: Vec<Word> = converted.iter().map(|c| c.word.clone()).collect();
+        let words: Vec<Word> = converted
+            .iter()
+            .map(|converted| {
+                let mut word = converted.word.clone();
+                word.depends_on_absence |=
+                    builder.value_depends_on_absence(&converted.assign_nodes);
+                word
+            })
+            .collect();
         let display_argv: Vec<String> = converted.iter().map(|c| c.raw.clone()).collect();
         if self.structural_saturated(builder, env) {
             // The structural limit stops nested model work, not the command
@@ -161,12 +227,15 @@ impl Shell<'_> {
         let mut environment_unsets = env.unexported.clone();
         let mut environment_concealed = BTreeSet::new();
         for name in env.exported.clone() {
+            // An export that may not have run leaves the name possibly absent
+            // from the launch's environment.
+            let export_holds = env.export_holds(builder, &name);
             let Some(entry) = env.vars.get_mut(&name) else {
                 continue;
             };
             // A concealed captured name (`export X=$(which rm)`) keeps its
             // concealment when the child shell imports the exported value.
-            if entry.captured_name_hidden {
+            if entry.captured_name != CapturedName::Visible {
                 environment_concealed.insert(name.clone());
             }
             // An exported name is set even when its value is unknown
@@ -174,10 +243,16 @@ impl Shell<'_> {
             // imported from a parent shell). `None` is reserved for the
             // unsets recorded below.
             let value = entry
-                .value
-                .clone()
-                .map(|value| ResourceExpr::Literal { value })
-                .or_else(|| entry.word_in_condition(builder).map(word_resource))
+                .literal_in_condition(builder, &env.chain_held)
+                .map(|value| ResourceExpr::Literal {
+                    value: value.to_string(),
+                })
+                .or_else(|| {
+                    entry
+                        .observed_word(builder, &env.chain_held)
+                        .map(word_resource)
+                })
+                .filter(|_| export_holds)
                 .unwrap_or_else(|| {
                     let mut alternatives = vec![unresolved_resource("value")];
                     alternatives.extend(
@@ -194,7 +269,10 @@ impl Shell<'_> {
                     }
                 });
             environment.insert(name.clone(), Some(value));
-            environment_nodes.insert(name, var_node(builder, self.scope, entry, &env.chain_held));
+            environment_nodes.insert(
+                name,
+                variable_provenance_node(builder, self.scope, entry, &env.chain_held),
+            );
         }
         for name in &env.exported_functions {
             let Some(entry) = env.functions.get(name) else {
@@ -230,14 +308,15 @@ impl Shell<'_> {
             } else if let Some(entry) = env.vars.get_mut(name) {
                 environment_nodes.insert(
                     name.clone(),
-                    var_node(builder, self.scope, entry, &env.chain_held),
+                    variable_provenance_node(builder, self.scope, entry, &env.chain_held),
                 );
             }
         }
         let mut assigned_command_search_path = None;
+        let assignments_from = builder.source_write_count();
         for assignment in &cmd.assignments {
-            let value = self.convert(builder, env, &assignment.value, false, true);
-            let concealed = value.captured_name_hidden;
+            let value = self.convert_word(builder, env, &assignment.value, false, true);
+            let concealed = value.captured_name != CapturedName::Visible;
             let mut assignment_antecedents = self.scope.iter().copied().collect::<Vec<_>>();
             assignment_antecedents.extend(&value.assign_nodes);
             let node = builder.node(
@@ -248,11 +327,16 @@ impl Shell<'_> {
                 &assignment_antecedents,
             );
             builder.register_environment_value_producers(node, &value.producers);
-            let value = word_resource(&value.word);
             // A prefix assignment through a nameref names the target variable.
             let name = env
                 .reference_target(&assignment.name)
                 .unwrap_or_else(|| assignment.name.clone());
+            crate::flow::observe_shell_values(
+                builder,
+                effinterp_proto::Port::Property(name.clone()),
+                value.producers.iter(),
+            );
+            let value = word_resource(&value.word);
             environment.insert(name.clone(), Some(value.clone()));
             environment_nodes.insert(name.clone(), node);
             environment_unsets.remove(&name);
@@ -268,6 +352,8 @@ impl Shell<'_> {
                 assigned_command_search_path = Some(value);
             }
         }
+        let recaptured = stdin_after_assignments(stdin, assignments_from, self.nest, builder);
+        let stdin = recaptured.as_ref().or(stdin);
         // After the prefix assignments: bash rejects one to a readonly name
         // and still runs the command, and what is readonly is not known here.
         if env.runtime_homes_unknown {
@@ -288,20 +374,32 @@ impl Shell<'_> {
             *home =
                 word_resource(&self.home_alternatives(builder, crate::nest::argument_word(home)));
         }
-        let command_search_path = assigned_command_search_path.or_else(|| {
-            if env.unset.contains("PATH") {
-                Some(unresolved_resource("value"))
-            } else {
-                env.vars.get_mut("PATH").map(|entry| {
-                    entry
-                        .value
-                        .clone()
-                        .map(|value| ResourceExpr::Literal { value })
-                        .or_else(|| entry.word_in_condition(builder).map(word_resource))
-                        .unwrap_or(unresolved_resource("value"))
-                })
-            }
-        });
+        let command_search_path = assigned_command_search_path
+            .or_else(|| {
+                if env.unset.contains("PATH") {
+                    Some(unresolved_resource("value"))
+                } else {
+                    env.vars.get_mut("PATH").map(|entry| {
+                        entry
+                            .value
+                            .clone()
+                            .map(|value| ResourceExpr::Literal { value })
+                            .or_else(|| {
+                                entry
+                                    .observed_word(builder, &env.chain_held)
+                                    .map(word_resource)
+                            })
+                            .unwrap_or(unresolved_resource("value"))
+                    })
+                }
+            })
+            .or_else(|| {
+                // Unread sourced code could have changed the search path. Keep
+                // the unsearched basename effects of an unknown ambient PATH,
+                // but do not let a cache-only observation certify this lookup.
+                env.unread_source
+                    .then(crate::exec::host_configured_search_path)
+            });
         let Some(frame) = self.nest.begin(
             builder,
             Transition::exec(words.iter().map(word_resource).collect(), words.to_vec())
@@ -328,7 +426,16 @@ impl Shell<'_> {
                     .flatten()
             })
             .collect();
+        let retain_script_spelling = words
+            .first()
+            .and_then(Word::as_literal)
+            .is_some_and(|name| {
+                let name = name.rsplit('/').next().unwrap();
+                name == "sed"
+                    || interpreter_mode(name, ProgramCapability::RetainsScriptSpelling).is_some()
+            });
         let argv_provenance = (tracks_host_context
+            || retain_script_spelling
             || converted.iter().any(|value| {
                 !value.producers.is_empty() && crate::models::assignment(&value.word).is_some()
             }))
@@ -337,6 +444,17 @@ impl Shell<'_> {
                 .iter()
                 .map(|converted| {
                     let mut provenance = converted.assign_nodes.clone();
+                    if retain_script_spelling
+                        && let Some(token) =
+                            cmd.words.iter().find(|token| token.span == converted.span)
+                        && super::command_substitution::spelled_text(token)
+                            .is_some_and(|text| converted.word.as_literal() == Some(&text))
+                    {
+                        let node = self.span_node(builder, converted.span);
+                        if builder.mark_request_computation(node) {
+                            provenance.push(node);
+                        }
+                    }
                     if !converted.producers.is_empty()
                         && crate::models::assignment(&converted.word).is_some()
                     {
@@ -402,6 +520,80 @@ impl Shell<'_> {
             .nest
             .budget
             .replace_descriptor_sources(descriptor_sources);
+        // An operand spelled `"$(cat FILE)"` holds FILE's bytes, which a model
+        // that runs the operand as code (`sh -c`) or as a script name takes.
+        let operands = converted
+            .iter()
+            .enumerate()
+            .filter_map(|(index, word)| {
+                let tok = cmd.words.iter().find(|tok| tok.span == word.span)?;
+                Some((index, quoted_capture(env, &tok.segs, word.expanded_writes)?))
+            })
+            .collect::<BTreeMap<_, _>>();
+        let attached = converted
+            .iter()
+            .enumerate()
+            .filter_map(|(index, word)| {
+                let tok = cmd.words.iter().find(|tok| tok.span == word.span)?;
+                Some((
+                    index,
+                    attached_capture(env, &tok.segs, word.expanded_writes)?,
+                ))
+            })
+            .collect::<BTreeMap<_, _>>();
+        let request_computations = converted
+            .iter()
+            .enumerate()
+            .filter_map(|(index, word)| {
+                Some((index, builder.request_computation(&word.assign_nodes)?))
+            })
+            .collect::<BTreeMap<_, _>>();
+        let fixed_fields = converted
+            .iter()
+            .enumerate()
+            .filter_map(|(index, field)| {
+                if field.word.as_literal().is_some()
+                    || field
+                        .word
+                        .parts
+                        .iter()
+                        .any(|part| matches!(part, WordPart::Glob(_) | WordPart::Union(_)))
+                {
+                    return None;
+                }
+                let token = cmd.words.iter().find(|token| token.span == field.span)?;
+                token
+                    .segs
+                    .iter()
+                    .all(|seg| {
+                        matches!(
+                            seg,
+                            Seg::Literal { .. }
+                                | Seg::Env { quoted: true, .. }
+                                | Seg::CommandSub { quoted: true, .. }
+                        )
+                    })
+                    .then_some(index)
+            })
+            .collect::<BTreeSet<_>>();
+        let captured_operands = self
+            .nest
+            .budget
+            .replace_captured_operands(CapturedOperands {
+                argv: if operands.is_empty()
+                    && request_computations.is_empty()
+                    && attached.is_empty()
+                    && fixed_fields.is_empty()
+                {
+                    Vec::new()
+                } else {
+                    words.clone()
+                },
+                operands,
+                request_computations,
+                attached,
+                fixed_fields,
+            });
         // A shell this command starts inherits a PWD that `cd` resolved.
         let physical_cwd = self.nest.physical_cwd.replace(env.physical_depth.is_some());
         let background_followup = self
@@ -446,6 +638,8 @@ impl Shell<'_> {
             env.runtime_cwd.as_deref(),
             command_search_path,
             true,
+            crate::exec::WindowsSearchShell::Bash,
+            false,
             Some(nested_node),
             env.cwd_node,
             self.depth + 1,
@@ -457,6 +651,9 @@ impl Shell<'_> {
         self.nest
             .budget
             .replace_descriptor_sources(descriptor_sources);
+        self.nest
+            .budget
+            .replace_captured_operands(captured_operands);
         if cmd
             .words
             .first()
@@ -488,7 +685,7 @@ impl Shell<'_> {
         &self,
         builder: &mut PlanBuilder,
         env: &ShellEnv,
-        cmd: &Simple,
+        cmd: &ShellSimpleCommand,
         converted: &[Converted],
         scope: ProvenanceRef,
     ) {
@@ -619,7 +816,7 @@ impl Shell<'_> {
         &self,
         builder: &mut PlanBuilder,
         env: &mut ShellEnv,
-        cmd: &Simple,
+        cmd: &ShellSimpleCommand,
         converted: &[Converted],
         stdin: Option<&StdinValue>,
     ) -> (Option<ExecutionNodeRef>, bool) {
@@ -635,7 +832,7 @@ impl Shell<'_> {
         &self,
         builder: &mut PlanBuilder,
         env: &mut ShellEnv,
-        cmd: &Simple,
+        cmd: &ShellSimpleCommand,
         converted: &[Converted],
         stdin: Option<&StdinValue>,
     ) -> (Option<ExecutionNodeRef>, bool) {

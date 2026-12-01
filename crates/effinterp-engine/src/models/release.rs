@@ -15,7 +15,9 @@ use std::collections::BTreeMap;
 
 use effinterp_proto::{AttrValue, BoundaryReason, ProvenanceRef, RequestAssurance};
 
-use super::artifact::{artifact_boundary, artifact_environment_boundary, mutation, unknown};
+use super::artifact::{
+    artifact_boundary, artifact_environment_boundary, emit_artifact_mutation, unresolved_artifact,
+};
 use crate::builder::PlanBuilder;
 use crate::exec::dispatch_program_name;
 use crate::models::common::{Attrs, arg_effect, reviewed_source_node};
@@ -560,14 +562,14 @@ pub(super) fn release_publication(
     if let Some(ecosystem) = release.ecosystem {
         attrs.insert("ecosystem".into(), AttrValue::String(ecosystem.into()));
     }
-    mutation(
+    emit_artifact_mutation(
         builder,
         ctx,
         node,
         None,
         release.start - 1,
         "artifact.publish",
-        unknown(),
+        unresolved_artifact(),
         attrs,
         Some(RequestAssurance::Exact),
     );

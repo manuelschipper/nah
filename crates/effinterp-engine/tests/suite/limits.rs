@@ -48,6 +48,80 @@ fn words(count: usize) -> String {
 }
 
 #[test]
+fn command_walk_cut_distinguishes_unentered_text_from_later_limits() {
+    let subject = shell("echo first; echo second");
+    let plan = with("max_analysis_steps", 0).analyze(&subject).unwrap();
+    assert!(saturated(&plan, "max_analysis_steps"));
+    assert_eq!(
+        plan.analysis.command_walk_cuts,
+        vec![effinterp_proto::CommandWalkCut {
+            execution: plan.execution_graph.entry,
+            span: effinterp_proto::ByteSpan { start: 0, end: 23 },
+        }]
+    );
+    assert_eq!(
+        effinterp_engine::shell_commands_in_walk_cuts(
+            "echo first; echo second",
+            &[plan.analysis.command_walk_cuts[0].span]
+        ),
+        vec!["echo first", "echo second"]
+    );
+    let mut invalid = plan.clone();
+    invalid.analysis.command_walk_cuts[0].execution = effinterp_proto::ExecutionNodeRef(u32::MAX);
+    assert!(validate_plan(&invalid).is_err());
+    assert!(effinterp_proto::validate_redacted(&effinterp_proto::redact_plan(&invalid)).is_err());
+
+    let plan = Engine::new().analyze(&subject).unwrap();
+    assert!(plan.analysis.command_walk_cuts.is_empty());
+    let plan = with("max_causal_nodes", 0).analyze(&subject).unwrap();
+    assert!(plan.analysis.command_walk_cuts.is_empty());
+}
+
+#[test]
+fn nested_request_command_walk_cuts_keep_their_own_source_coordinates() {
+    // Use a reduced work budget and harmless literal commands. The source
+    // walker enters the nested buffer, but cannot finish its loop body.
+    let body = format!(
+        "while read line; do {} done < input.txt",
+        "echo hi; ".repeat(256)
+    );
+    for command in [
+        format!("bash -c '{body}'"),
+        format!("eval '{body}'"),
+        format!("bash <<'SCRIPT'\n{body}\nSCRIPT\n"),
+    ] {
+        let subject = shell(&command);
+        let engine = with("max_analysis_steps", 512);
+        let plan = engine.analyze(&subject).unwrap();
+        let cuts = &plan.analysis.command_walk_cuts;
+        assert!(
+            !cuts.is_empty(),
+            "literal nested source cut must be reported"
+        );
+        assert!(
+            cuts.iter()
+                .all(|cut| cut.execution != plan.execution_graph.entry)
+        );
+        assert!(cuts.iter().any(|cut| {
+            plan.command_walk_source(cut.execution)
+                .is_some_and(|source| {
+                    source.trim_end() == body
+                        && effinterp_engine::shell_commands_in_walk_cuts(source, &[cut.span])
+                            .contains(&"echo hi")
+                })
+        }));
+        validate_plan(&plan).unwrap();
+        effinterp_proto::validate_redacted(&effinterp_proto::redact_plan(&plan)).unwrap();
+
+        let external = engine
+            .with_subject_from_request(false)
+            .analyze(&subject)
+            .unwrap();
+        assert!(external.analysis.command_walk_cuts.is_empty());
+    }
+}
+
+#[test]
 fn max_effects_zero_is_bounded() {
     let plan = with("max_effects", 0)
         .analyze(&shell("rm -rf /a /b /c"))

@@ -4,7 +4,10 @@
 
 use std::path::Path;
 
-use effinterp_engine::Engine;
+use effinterp_engine::program_roles::{
+    ProgramCapability, ProgramMode, interpreter_mode, shell_has_capability,
+};
+use effinterp_engine::{Engine, PythonLaunchSource, python_launch_source};
 use effinterp_proto::{
     ProvenanceKind, ProvenanceRef, ResourceExpr, ResourceIdentity, SourceDialect, Subject,
 };
@@ -67,7 +70,8 @@ pub(super) fn launch_local_sources(ctx: &mut EntrypointCrawl, root: &Path) -> Ve
                         specs.push((spec.to_string(), true, false, false, true, true, Vec::new()));
                     }
                     LaunchedSource::Literal(spec) => {
-                        let direct = !engine_nests_source(executable);
+                        let direct = interpreter_mode(executable, ProgramCapability::ScriptOperand)
+                            .is_none();
                         specs.push((
                             spec.to_string(),
                             false,
@@ -104,7 +108,7 @@ pub(super) fn launch_local_sources(ctx: &mut EntrypointCrawl, root: &Path) -> Ve
                             continue;
                         };
                         let Some((file, package_inits)) =
-                            python_module_program(ctx, root, from_dir, module)
+                            python_module_program(ctx, root, from_dir, &module)
                         else {
                             continue;
                         };
@@ -193,7 +197,7 @@ enum LaunchedSource<'a> {
     Resolved(&'a str),
     Literal(&'a str),
     Dynamic { argument: usize },
-    PythonModule(&'a str),
+    PythonModule(String),
 }
 
 fn launched_sources<'a>(
@@ -210,13 +214,27 @@ fn launched_sources<'a>(
     {
         return vec![LaunchedSource::Literal(spec)];
     }
-    if matches!(executable, "python" | "python2" | "python3")
+    let Some(mode) = interpreter_mode(executable, ProgramCapability::ScriptOperand) else {
+        return Vec::new();
+    };
+    if mode == ProgramMode::Python {
+        return match python_launch_source(executable, argv) {
+            Some(PythonLaunchSource::Module(module)) => vec![LaunchedSource::PythonModule(module)],
+            Some(PythonLaunchSource::File(argument)) => match literal(&argv[argument]) {
+                Some(value) if value.ends_with(".py") => vec![LaunchedSource::Literal(value)],
+                Some(_) => Vec::new(),
+                None => vec![LaunchedSource::Dynamic { argument }],
+            },
+            None => Vec::new(),
+        };
+    }
+    if mode == ProgramMode::Python2
         && let Some(module) = python_module_operand(argv)
     {
-        return vec![LaunchedSource::PythonModule(module)];
+        return vec![LaunchedSource::PythonModule(module.into())];
     }
-    let (operand, expected) = match executable {
-        "python" | "python2" | "python3" => (
+    let (operand, expected) = match mode {
+        ProgramMode::Python2 => (
             program_operand(
                 argv,
                 &["-W", "-X", "--check-hash-based-pycs"],
@@ -224,7 +242,7 @@ fn launched_sources<'a>(
             ),
             &["py"][..],
         ),
-        "node" | "nodejs" | "iojs" => (
+        ProgramMode::Node => (
             program_operand(
                 argv,
                 &[
@@ -240,11 +258,11 @@ fn launched_sources<'a>(
             ),
             &["js", "mjs", "cjs", "ts", "mts", "cts", "tsx", "jsx"][..],
         ),
-        "tsx" | "ts-node" | "bun" => (
+        ProgramMode::Typescript | ProgramMode::Bun => (
             program_operand(argv, &[], &[]),
             &["js", "mjs", "cjs", "ts", "mts", "cts", "tsx", "jsx"][..],
         ),
-        "deno" if argv.first().and_then(literal) == Some("run") => (
+        ProgramMode::Deno if argv.first().and_then(literal) == Some("run") => (
             program_operand(
                 &argv[1..],
                 &[
@@ -264,7 +282,7 @@ fn launched_sources<'a>(
             .map(|(index, value)| (index + 1, value)),
             &["js", "mjs", "cjs", "ts", "mts", "cts", "tsx", "jsx"][..],
         ),
-        "php" | "php7" | "php8" => {
+        ProgramMode::Php => {
             if argv.first().and_then(literal) == Some("-f") {
                 (argv.get(1).map(|value| (1, literal(value))), &["php"][..])
             } else {
@@ -278,7 +296,7 @@ fn launched_sources<'a>(
                 )
             }
         }
-        "ruby" | "irb" => (
+        ProgramMode::Ruby => (
             program_operand(
                 argv,
                 &["-I", "-r", "-E", "--encoding"],
@@ -286,7 +304,7 @@ fn launched_sources<'a>(
             ),
             &["rb"][..],
         ),
-        "go" if argv.first().and_then(literal) == Some("run") => {
+        ProgramMode::Go if argv.first().and_then(literal) == Some("run") => {
             let Some((argument, value)) = program_operand(
                 &argv[1..],
                 &[
@@ -325,7 +343,7 @@ fn launched_sources<'a>(
                 None => vec![LaunchedSource::Dynamic { argument }],
             };
         }
-        "java" => (
+        ProgramMode::Java => (
             program_operand(
                 argv,
                 &[
@@ -340,7 +358,7 @@ fn launched_sources<'a>(
             ),
             &["java"][..],
         ),
-        "rust-script" => (program_operand(argv, &[], &[]), &["rs"][..]),
+        ProgramMode::RustScript => (program_operand(argv, &[], &[]), &["rs"][..]),
         _ => return Vec::new(),
     };
     let Some((argument, value)) = operand else {
@@ -383,30 +401,6 @@ fn python_module_operand(argv: &[ResourceExpr]) -> Option<&str> {
         }
     }
     None
-}
-
-fn engine_nests_source(executable: &str) -> bool {
-    matches!(
-        executable,
-        "python"
-            | "python2"
-            | "python3"
-            | "node"
-            | "nodejs"
-            | "iojs"
-            | "tsx"
-            | "ts-node"
-            | "bun"
-            | "deno"
-            | "php"
-            | "php7"
-            | "php8"
-            | "ruby"
-            | "irb"
-            | "go"
-            | "java"
-            | "rust-script"
-    )
 }
 
 fn program_operand<'a>(
@@ -487,16 +481,16 @@ fn static_source_specs(
     executable: &str,
     argument: usize,
 ) -> Vec<StaticSourceSpec> {
-    let expected = match executable {
-        "python" | "python2" | "python3" => &["py"][..],
-        "node" | "nodejs" | "iojs" | "tsx" | "ts-node" | "bun" | "deno" => {
-            &["js", "mjs", "cjs", "ts", "mts", "cts", "tsx", "jsx"][..]
-        }
-        "php" | "php7" | "php8" => &["php"][..],
-        "ruby" | "irb" => &["rb"][..],
-        "go" => &["go"][..],
-        "java" => &["java"][..],
-        "rust-script" => &["rs"][..],
+    let expected = match interpreter_mode(executable, ProgramCapability::ScriptOperand) {
+        Some(ProgramMode::Python | ProgramMode::Python2) => &["py"][..],
+        Some(
+            ProgramMode::Node | ProgramMode::Typescript | ProgramMode::Bun | ProgramMode::Deno,
+        ) => &["js", "mjs", "cjs", "ts", "mts", "cts", "tsx", "jsx"][..],
+        Some(ProgramMode::Php) => &["php"][..],
+        Some(ProgramMode::Ruby) => &["rb"][..],
+        Some(ProgramMode::Go) => &["go"][..],
+        Some(ProgramMode::Java) => &["java"][..],
+        Some(ProgramMode::RustScript) => &["rs"][..],
         _ => return Vec::new(),
     };
     let roots = program_assignment_roots(plan, roots, source, argument);
@@ -807,13 +801,16 @@ pub(super) fn source_language(path: &str) -> Option<&'static str> {
 fn source_language_evidence(path: &str, source: &str) -> Option<&'static str> {
     source_language(path).or_else(|| {
         let shebang = source.lines().next()?.strip_prefix("#!")?;
-        match interpreter(shebang)?.as_str() {
-            "sh" | "bash" | "dash" | "zsh" => Some("shell"),
-            "python" | "python2" | "python3" => Some("python"),
-            "node" | "nodejs" => Some("js"),
-            "tsx" | "ts-node" | "bun" | "deno" => Some("ts"),
-            "php" => Some("php"),
-            "ruby" => Some("ruby"),
+        let program = interpreter(shebang)?;
+        if shell_has_capability(&program, ProgramCapability::BourneSource) {
+            return Some("shell");
+        }
+        match interpreter_mode(&program, ProgramCapability::ScriptShebang)? {
+            ProgramMode::Python | ProgramMode::Python2 => Some("python"),
+            ProgramMode::Node => Some("js"),
+            ProgramMode::Typescript | ProgramMode::Bun | ProgramMode::Deno => Some("ts"),
+            ProgramMode::Php => Some("php"),
+            ProgramMode::Ruby => Some("ruby"),
             _ => None,
         }
     })

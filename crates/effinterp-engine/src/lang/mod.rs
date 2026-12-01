@@ -14,6 +14,7 @@ mod lua;
 pub(crate) mod perl;
 pub(crate) mod php;
 mod powershell;
+pub(crate) use powershell::ps_words::{PsWord, ps_statement_words};
 mod r;
 pub(crate) mod ruby;
 pub(crate) mod rust;
@@ -139,7 +140,7 @@ pub(crate) fn analyze(
         Lang::Rust => frontend::run(&rust::RustFrontend, builder, nest, input),
         Lang::Java => frontend::run(&java::JavaFrontend, builder, nest, input),
         Lang::Php => frontend::run(
-            &php::PhpFrontend::new(&mut php::IncludeState::default()),
+            &php::PhpFrontend::new(&mut php::PhpSourceState::default()),
             builder,
             nest,
             input,

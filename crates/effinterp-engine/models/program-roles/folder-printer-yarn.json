@@ -1,0 +1,3 @@
+[
+  {"program":"yarn","role":"folder_printer","source":"https://classic.yarnpkg.com/lang/en/docs/cli/cache/; https://classic.yarnpkg.com/lang/en/docs/yarnrc/; https://github.com/yarnpkg/yarn/tree/v1.22.22/src","note":"Only Yarn Classic has this query; Yarn 2 and later print an error to stdout instead. The folder is stated for Yarn's own launcher of releases 1.22.4 to 1.22.19, 1.22.21 and 1.22.22 when the launcher's rc files are known and the command line, an rc argument, the environment, or the project or user .yarnrc sets the cache folder; the default folder depends on which candidate Yarn can write.","cache_arguments":[["cache","dir"]]}
+]

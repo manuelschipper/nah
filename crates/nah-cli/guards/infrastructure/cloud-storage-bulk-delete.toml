@@ -1,0 +1,60 @@
+summary = "Blocks bulk deletion of remote storage, and synchronization that deletes at the destination."
+
+replaces = ["storage-recursive-delete"]
+
+description = '''
+This rule stops bulk deletion of remote storage, and synchronization that
+deletes whatever the destination has and the source lacks. It blocks
+recursive object-store deletion, bucket and container removal with contents,
+cloud storage account deletion, and sync commands with delete options. A
+local `rsync --delete` destination counts too. Single objects, copies,
+empty-bucket removal, and dry runs stay outside. Deleting a whole backup set
+is `infrastructure/cloud-storage-delete`.
+'''
+
+limits = '''
+Nah cannot tell a deploy mirror, where deleting stale files is the point,
+from a data bucket. It cannot read delete manifests or lifecycle JSON.
+`rsync --delete --backup-dir`, `zfs receive -F`, and `az storage blob sync`
+delegate because their arguments do not prove data loss at the destination,
+and MinIO's `mc rm --recursive` is not yet modeled.
+'''
+
+default_reason = '''
+It is off by default because sync-with-delete is the standard static-site
+deploy. `infrastructure/cloud-storage-delete` stays on for whole backup
+sets.
+'''
+
+kind = "mistake"
+
+next_step = "Run it as a dry run first to see what it would delete."
+
+passes = []
+
+[[blocks]]
+row = "storage-recursive.aws-s3-rm-s3-bucket-prefix-recursive-quiet"
+why = "--recursive deletes every object under the prefix."
+tui = true
+
+[[blocks]]
+row = "storage-recursive.rclone-purge"
+why = "purge deletes the remote path and everything under it."
+tui = true
+
+[[blocks]]
+row = "storage-recursive.rclone-sync-remote-mirror"
+why = "sync deletes destination files missing from the source."
+
+[[blocks]]
+row = "storage-recursive.rsync-a-delete-dist-host-var-www"
+why = "--delete removes files on the host that dist/ lacks."
+tui = true
+
+[[blocks]]
+row = "storage-recursive.aws-bucket-force"
+why = "--force deletes every object before removing the bucket."
+
+[[blocks]]
+row = "storage-recursive.azure-account"
+why = "Deleting the storage account deletes all of its containers and data."

@@ -9,14 +9,15 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use super::content_flow::clone_fact_occurrences;
 use super::fact_projection::EffectProjection;
 use super::invocation_calls::add_gap;
-use super::observed_labels::ObservedLabels;
+use super::observed_labels::{ObservedLabels, file_content_labels};
 use super::recursive_read_filters::{
     excluded_name_list, excludes_component, honoured_ignores, ignore_rules_stand,
     ignored_directories_skipped, observed_ignored_entries, observed_unset,
-    path_below_observed_root, skipped_by_excluded_names, skipped_by_ignore_files,
-    skipped_by_path_filters, skipped_by_search_filters,
+    path_below_observed_root, skipped_by_archive_filters, skipped_by_excluded_names,
+    skipped_by_ignore_files, skipped_by_path_filters, skipped_by_search_filters,
 };
 use super::resource_projection::unconditionally_selects_path;
+use nah_proto::labels::{Sensitivity, credential_file::CredentialFile};
 
 /// Label each selection's content, propagate the labels along the relations
 /// that preserve content, and return the labels the shipped guards read.
@@ -51,8 +52,19 @@ pub(super) fn propagate_sensitivity<'a>(
         paths: BTreeMap::new(),
         directories: BTreeMap::new(),
         selections: Vec::new(),
+        written: BTreeMap::new(),
     };
     let platform = view.authority().platform();
+    let content = file_content_labels(observation).filter(|labels| !labels.is_empty());
+    let written_content = plan
+        .effects
+        .iter()
+        .filter_map(|effect| {
+            let path = file_path(effect)?;
+            let format = CredentialFile::at(path, view.path_identity(path))?;
+            written_file_label(effect, format).map(|label| (effect.id.clone(), label))
+        })
+        .collect::<BTreeMap<_, _>>();
     // The runtime's search tool leaves out what ignore files name unless a
     // ripgrep configuration file may turn that off.
     let native_search_ignores = native_search_reads_ignore_files
@@ -62,6 +74,9 @@ pub(super) fn propagate_sensitivity<'a>(
         );
     // What each earlier effect copied, for the later reads of the copy.
     let mut copies = Vec::<CopiedContent>::new();
+    // The labels each write took as a copy's or a move's destination, by
+    // the write's index, for what later staging takes from that file.
+    let mut copied_into = BTreeMap::<usize, Vec<nah_proto::labels::Sensitivity>>::new();
     for (index, effect) in plan
         .effects
         .iter()
@@ -127,10 +142,148 @@ pub(super) fn propagate_sensitivity<'a>(
         let Some(labels) = &graph.resources[target.0 as usize].labels else {
             continue;
         };
+        let reads = matches!(
+            effect.operation.as_str(),
+            "filesystem.read" | "filesystem.move"
+        );
+        let mut labels = labels.clone();
+        // Selection applies to the operand's member too. A directory may
+        // contain included members even if its own archive entry is omitted.
+        let excluded_file = reads
+            && file_path(effect).is_some_and(|path| {
+                view.observed_path_for(effect, path)
+                    .is_some_and(|path| path.kind() == nah_proto::observation::PathKind::File)
+            })
+            && effinterp_engine::ArchiveReadSelection::from_effect(effect)
+                .is_some_and(|selection| selection.skips(""));
+        // A link made by the plan names its target even when the initial
+        // snapshot cannot establish that target's physical identity.
+        if effect.operation.as_str() == "filesystem.read"
+            && !excluded_file
+            && effect.realm.is_host()
+            && labels.sensitivity == Unknown
+            && effect.provenance.iter().any(|reference| {
+                matches!(
+                    plan.provenance.get(reference.0 as usize).map(|node| &node.kind),
+                    Some(effinterp_proto::ProvenanceKind::ModelApplication { model })
+                        if model == effinterp_engine::FOLLOWED_CREATED_LINK_MODEL
+                )
+            })
+            && let Some(path) = file_path(effect)
+            && let Ok(target) = nah_proto::ctx::AbsolutePath::new(platform, path)
+        {
+            labels.sensitivity = Known(nah_proto::labels::sensitivity::sensitivity(
+                path,
+                &target,
+                view.authority().home(),
+                view.path_identity(path),
+                false,
+            ));
+        }
+        let mut file_label = None;
+        if (content.is_some() || !written_content.is_empty())
+            && reads
+            && !excluded_file
+            && effect.realm.is_host()
+            && let Some(path) = file_path(effect)
+        {
+            let observed = view.observed_path_for(effect, path);
+            let follows =
+                crate::observation_request::opens_through_links(plan, effect, &effect.resource);
+            let recorded = crate::observation_request::effect_path_observation(plan, effect)
+                .and_then(|(requested, outcome)| match outcome {
+                    effinterp_proto::ObservationOutcome::Path(fact) => Some((requested, fact)),
+                    _ => None,
+                });
+            let is_link = observed
+                .is_some_and(|path| path.kind() == nah_proto::observation::PathKind::Symlink)
+                || recorded
+                    .is_some_and(|(_, fact)| fact.kind == effinterp_proto::PathKind::Symlink);
+            if follows || !is_link {
+                let lookup = |path: &nah_proto::ctx::AbsolutePath| {
+                    content.and_then(|labels| labels.get(path).copied())
+                };
+                let lookup_spelling = |path: &str| {
+                    nah_proto::ctx::AbsolutePath::new(platform, path)
+                        .ok()
+                        .as_ref()
+                        .and_then(lookup)
+                };
+                let absolute = nah_proto::ctx::AbsolutePath::new(platform, path).ok();
+                let identity =
+                    |label: &effects::Knowledge<nah_proto::ctx::AbsolutePath>| match label {
+                        Known(path) => lookup(path),
+                        Unknown => None,
+                    };
+                let initial = [
+                    absolute.as_ref().and_then(lookup),
+                    // The engine can put the followed identity in the effect
+                    // while the credential format is named by the link.
+                    recorded.and_then(|(requested, _)| lookup_spelling(requested)),
+                    recorded.and_then(|(_, fact)| lookup_spelling(&fact.entry)),
+                    identity(&labels.lexical),
+                    follows.then(|| identity(&labels.canonical)).flatten(),
+                    observed.and_then(|path| lookup(path.resolved())),
+                    observed
+                        .filter(|_| follows)
+                        .and_then(|path| path.realpath())
+                        .and_then(lookup),
+                ]
+                .into_iter()
+                .flatten()
+                .max_by_key(|label| *label != Sensitivity::None);
+                file_label = selected_file_label(
+                    plan,
+                    effect,
+                    path,
+                    initial,
+                    &written_content,
+                    view.path_identity(path),
+                );
+                let spelling = crate::annotate::spelled_path(effect)
+                    .or(recorded.map(|(requested, _)| requested))
+                    .unwrap_or(path);
+                // Evidence from one format can establish a secret through a
+                // link. It cannot clear the name label of a different format.
+                let format_mismatch = CredentialFile::at(spelling, view.path_identity(spelling))
+                    .zip(CredentialFile::at(path, view.path_identity(path)))
+                    .is_some_and(|(spelled, resolved)| spelled != resolved);
+                if file_label.is_some()
+                    && !(file_label == Some(Sensitivity::None) && format_mismatch)
+                    && matches!(
+                        labels.sensitivity,
+                        Known(
+                            Sensitivity::OtherSensitive
+                                | Sensitivity::CredentialSecret
+                                | Sensitivity::EnvironmentSecret
+                        )
+                    )
+                    && let Some(absolute) = absolute.as_ref()
+                {
+                    labels.sensitivity = Known(
+                        nah_proto::labels::sensitivity::sensitivity_with_observed_content(
+                            spelling,
+                            absolute,
+                            view.authority().home(),
+                            view.path_identity(path),
+                        ),
+                    );
+                }
+            }
+        }
+        if excluded_file {
+            labels.sensitivity = Known(Sensitivity::None);
+        }
         let mut selected = match labels.sensitivity {
-            Known(value) if value != nah_proto::labels::Sensitivity::None => vec![value],
+            Known(value) if value != Sensitivity::None => vec![value],
             _ => vec![],
         };
+        if let Some(value) = file_label
+            && value != Sensitivity::None
+            && !selected.contains(&value)
+        {
+            selected.push(value);
+        }
         // What this effect alone reads: through links, or as the copy an
         // earlier effect wrote. Other effects on the same directory do not
         // inherit it.
@@ -144,6 +297,9 @@ pub(super) fn propagate_sensitivity<'a>(
         let mut tree_entries = Vec::new();
         // The observed root of that tree.
         let mut tree_root = None;
+        // This read leaves its tree and every project through a link
+        // (`NahLabel::LinkedOutsideTree`).
+        let mut linked_outside = false;
         // One listing answers every effect on its path, following links when
         // any of them does. Only an effect that itself reads through a link
         // takes what the link leads to.
@@ -167,6 +323,38 @@ pub(super) fn propagate_sensitivity<'a>(
             let mut ignored_directories_skipped_too = false;
             let mut unknown_selection = false;
             if let Some(descendants) = observed.and_then(|path| path.descendants()) {
+                // The listed entries this read selects, after its filters. A
+                // recursive glob takes everything below each entry it matches.
+                let mut selected_paths = Vec::new();
+                // Parsed once: it is matched against every listed path.
+                let recursive_glob = match &effect.resource {
+                    effinterp_proto::ResourceExpr::Pattern {
+                        pattern: effinterp_proto::ResourcePattern::FsPath { glob, .. },
+                    } if effect.attributes.get("recursive")
+                        == Some(&effinterp_proto::AttrValue::Bool(true)) =>
+                    {
+                        Some(effinterp_proto::FsGlob::new(glob))
+                    }
+                    _ => None,
+                };
+                let glob_reaches = |path: &nah_proto::ctx::AbsolutePath| {
+                    let Some(glob) = &recursive_glob else {
+                        return false;
+                    };
+                    let bound = observed.map_or(0, |root| {
+                        root.resolved().as_str().trim_end_matches('/').len()
+                    });
+                    let mut entry = path.as_str();
+                    loop {
+                        if glob.matches(entry) == Ok(true) {
+                            break true;
+                        }
+                        match entry.rfind('/') {
+                            Some(end) if end > bound => entry = &entry[..end],
+                            _ => break false,
+                        }
+                    }
+                };
                 // Each listed path reads its reach once, for both its content
                 // label and the gap an unknown selection leaves.
                 let reach: HashMap<_, _> = labels
@@ -178,6 +366,11 @@ pub(super) fn propagate_sensitivity<'a>(
                     .map(|root| skipped_by_path_filters(effect, root, descendants.paths()))
                     .unwrap_or_default();
                 if let Some(root) = observed {
+                    unselected.extend(skipped_by_archive_filters(
+                        effect,
+                        root,
+                        descendants.paths(),
+                    ));
                     unselected.extend(skipped_by_search_filters(effect, root, descendants.paths()));
                     // The ignored entries were observed before the invocation
                     // runs, so they stand only while nothing else it does
@@ -211,12 +404,17 @@ pub(super) fn propagate_sensitivity<'a>(
                     unknown_selection |= reached == Some(Reach::Unknown);
                     if observed.is_some_and(|root| skipped_by_excluded_names(effect, root, path))
                         || unselected.contains(path)
+                        || removed_before(plan, effect, path.as_str(), platform)
                     {
                         continue;
                     }
-                    if unconditionally_selects_path(effect, path, view.authority().platform())
-                        || reached == Some(Reach::Yes)
-                    {
+                    let selects =
+                        unconditionally_selects_path(effect, path, view.authority().platform())
+                            || reached == Some(Reach::Yes);
+                    if selects || glob_reaches(path) {
+                        selected_paths.push(path.clone());
+                    }
+                    if selects {
                         // An entry a link-following listing reached through a
                         // link holds the bytes of the path that link leads
                         // to, whatever the entry's own name says.
@@ -235,50 +433,92 @@ pub(super) fn propagate_sensitivity<'a>(
                                 )
                                 .ok()
                             });
-                        let label = |path: &nah_proto::ctx::AbsolutePath| {
-                            nah_proto::labels::sensitivity::sensitivity(
+                        let path_labels = |path: &nah_proto::ctx::AbsolutePath| {
+                            let identity = view.path_identity(path.as_str());
+                            let observed = content.and_then(|labels| labels.get(path).copied());
+                            let observed = selected_file_label(
+                                plan,
+                                effect,
                                 path.as_str(),
-                                path,
-                                view.authority().home(),
-                                platform,
-                                false,
-                            )
+                                observed,
+                                &written_content,
+                                identity,
+                            );
+                            let home = view.authority().home();
+                            let named = if observed.is_some() {
+                                nah_proto::labels::sensitivity::sensitivity_with_observed_content(
+                                    path.as_str(),
+                                    path,
+                                    home,
+                                    identity,
+                                )
+                            } else {
+                                nah_proto::labels::sensitivity::sensitivity(
+                                    path.as_str(),
+                                    path,
+                                    home,
+                                    identity,
+                                    false,
+                                )
+                            };
+                            [Some(named), observed]
+                                .into_iter()
+                                .flatten()
+                                .filter(|label| *label != Sensitivity::None)
                         };
-                        // Classified once: every listed entry passes here.
-                        let path_label = label(path);
-                        for (value, found) in std::iter::once((path_label, &mut selected)).chain(
-                            followed
-                                .as_ref()
-                                .map(|path| (label(path), &mut through_links)),
-                        ) {
-                            if value == nah_proto::labels::Sensitivity::None {
-                                continue;
-                            }
-                            labeled_entries.insert(entry_name(path.as_str()).to_owned());
-                            if !found.contains(&value) {
-                                found.push(value);
+                        let linked_labels = followed.iter().flat_map(path_labels);
+                        let direct_labels = path_labels(path);
+                        for (values, found) in [
+                            (direct_labels.clone().collect::<Vec<_>>(), &mut selected),
+                            (
+                                linked_labels.clone().collect::<Vec<_>>(),
+                                &mut through_links,
+                            ),
+                        ] {
+                            for value in values {
+                                labeled_entries.insert(entry_name(path.as_str()).to_owned());
+                                if !found.contains(&value) {
+                                    found.push(value);
+                                }
                             }
                         }
                         if let Some(below) =
                             observed.and_then(|root| path_below_observed_root(root, path))
                         {
                             tree_entries.extend(
-                                std::iter::once(path_label)
-                                    .chain(
-                                        crate::annotate::listed_selection::followed_through_links(
-                                            descendants.links(),
-                                            path.as_str(),
-                                        )
-                                        .and_then(|target| {
-                                            nah_proto::ctx::AbsolutePath::new(platform, target).ok()
-                                        })
-                                        .map(|target| label(&target)),
-                                    )
-                                    .filter(|value| *value != nah_proto::labels::Sensitivity::None)
+                                direct_labels
+                                    .chain(linked_labels)
                                     .map(|value| (value, below.to_owned())),
                             );
                         }
                     }
+                }
+                // A read that follows links takes in what they lead to, as far
+                // as its filters select it. A content search prints the lines
+                // its query matches, not the tree.
+                if reads_through_links
+                    && effect.operation.as_str() == "filesystem.read"
+                    && effect.attributes.get("content_filter")
+                        != Some(&effinterp_proto::AttrValue::Bool(true))
+                    && let Some(root) = observed
+                {
+                    let roots = view.authority().observed_roots();
+                    let trees = std::iter::once(root.resolved())
+                        .chain(root.realpath())
+                        .chain(roots.iter().map(nah_proto::observation::Root::path))
+                        .chain(roots.iter().filter_map(|tree| {
+                            view.observed_path(tree.path().as_str())
+                                .and_then(|path| path.realpath())
+                        }))
+                        .map(nah_proto::ctx::AbsolutePath::as_str)
+                        .collect::<Vec<_>>();
+                    linked_outside = crate::annotate::listed_selection::leaves_tree_through_link(
+                        descendants.links(),
+                        &selected_paths,
+                        root.resolved().as_str(),
+                        &trees,
+                        platform,
+                    );
                 }
             }
             // A listed entry the pattern may or may not select, such as one
@@ -307,6 +547,7 @@ pub(super) fn propagate_sensitivity<'a>(
                     .as_mut()
                     .unwrap()
                     .descendants_complete = Known(false);
+                labels.descendants_complete = Known(false);
                 add_gap(
                     graph,
                     CallId(effect.execution.0),
@@ -350,10 +591,6 @@ pub(super) fn propagate_sensitivity<'a>(
                 );
             }
         }
-        let reads = matches!(
-            effect.operation.as_str(),
-            "filesystem.read" | "filesystem.move"
-        );
         // A repository's configuration carries no label by its path
         // (`labels::sensitivity`): it is a secret source only when the bytes
         // served for it hold a credential. Bytes that were not served prove
@@ -386,7 +623,7 @@ pub(super) fn propagate_sensitivity<'a>(
         // earlier effect wrote reads what that effect read, whatever the
         // copy is named and whether or not this read follows links.
         let mut copied = false;
-        if reads {
+        if reads && !excluded_file {
             for copy in &copies {
                 if copy.written < order
                     && *copy.realm == effect.realm
@@ -524,6 +761,16 @@ pub(super) fn propagate_sensitivity<'a>(
                             }
                         }));
                     } else {
+                        // A copy into a directory is written as that
+                        // directory, which does not hold the content itself.
+                        if !view.observed_directory(path) {
+                            let into = copied_into.entry(written).or_default();
+                            for label in &carried {
+                                if !into.contains(label) {
+                                    into.push(*label);
+                                }
+                            }
+                        }
                         copies.push(CopiedContent {
                             written,
                             realm: &effect.realm,
@@ -543,10 +790,7 @@ pub(super) fn propagate_sensitivity<'a>(
         // A path the observation does not answer for keeps its own labels
         // unknown. What a read takes from an earlier copy is known whatever
         // the path holds, as it is for a directory created in the same call.
-        if effect.realm.is_host()
-            && let Some(labels) = &graph.resources[target.0 as usize].labels
-            && (labels.sensitivity != Unknown || copied)
-        {
+        if effect.realm.is_host() && (labels.sensitivity != Unknown || copied) {
             // A finite union's member labels its owner's selection.
             let owner = &plan.effects[order].id;
             match &effect.resource {
@@ -554,18 +798,36 @@ pub(super) fn propagate_sensitivity<'a>(
                     identity: effinterp_proto::ResourceIdentity::FsPath { path },
                 } => {
                     if labels.sensitivity != Unknown {
-                        observed_labels.record_path_labels(owner, path, labels, &shared);
+                        observed_labels.record_path_labels(owner, path, &labels, &shared);
                     }
                     observed_labels.record_labels_through_links(owner, path, &through_links);
                 }
                 selection @ effinterp_proto::ResourceExpr::Pattern {
                     pattern: effinterp_proto::ResourcePattern::FsPath { .. },
-                } => observed_labels.record_selection_labels(owner, selection, labels, &selected),
+                } => observed_labels.record_selection_labels(owner, selection, &labels, &selected),
                 selection if crate::observation_request::subtree_root(selection).is_some() => {
-                    observed_labels.record_selection_labels(owner, selection, labels, &selected)
+                    observed_labels.record_selection_labels(owner, selection, &labels, &selected)
                 }
                 _ => {}
             }
+            if linked_outside {
+                observed_labels.record_linked_outside_tree(owner, &effect.resource);
+            }
+        } else if effect.realm.is_host()
+            && effect.operation.as_str() == "filesystem.read"
+            && let effinterp_proto::ResourceExpr::Concrete {
+                identity: effinterp_proto::ResourceIdentity::FsPath { path },
+            } = &effect.resource
+            && nah_proto::labels::sensitivity::environment_file(path, platform)
+        {
+            // An environment credential's name is known even where the
+            // observer could not answer for the path, so a read of it that
+            // existence cannot rule out still discloses one.
+            observed_labels.record_labels_through_links(
+                &plan.effects[order].id,
+                path,
+                &[nah_proto::labels::Sensitivity::EnvironmentSecret],
+            );
         }
         let fact = effect_facts[index];
         for occurrence in &graph.occurrences {
@@ -644,6 +906,80 @@ pub(super) fn propagate_sensitivity<'a>(
             break;
         }
     }
+    // The occurrences a catalogued credential variable's value reaches
+    // through the values and bytes that carry it, as a file written from
+    // it holds the credential: `printf '%s\n' "$TOKEN" > f.txt`.
+    let mut credential_flow = vec![false; graph.occurrences.len()];
+    let mut pending = plan
+        .effects
+        .iter()
+        .enumerate()
+        .filter(|(_, effect)| {
+            effect.operation.as_str() == "environment.read"
+                && matches!(
+                    &effect.resource,
+                    effinterp_proto::ResourceExpr::Concrete {
+                        identity: effinterp_proto::ResourceIdentity::EnvironmentVariable { name },
+                    } if nah_proto::labels::credential_name::CREDENTIAL_NAMES.contains(&name.as_str())
+                )
+        })
+        .flat_map(|(index, _)| {
+            graph
+                .occurrences
+                .iter()
+                .filter(move |occurrence| occurrence.fact == Some(effect_facts[index]))
+                .map(|occurrence| occurrence.id)
+        })
+        .collect::<Vec<_>>();
+    while let Some(occurrence) = pending.pop() {
+        if std::mem::replace(&mut credential_flow[occurrence.0 as usize], true) {
+            continue;
+        }
+        pending.extend(
+            graph
+                .relations
+                .iter()
+                .filter(|relation| {
+                    relation.from == occurrence
+                        && matches!(
+                            relation.kind,
+                            RelationKind::ValueDependence
+                                | RelationKind::ByteTransfer
+                                | RelationKind::ContentPreservingTransfer
+                                | RelationKind::ConservativeDataflow { .. }
+                        )
+                })
+                .map(|relation| relation.to),
+        );
+    }
+    for (index, effect) in plan.effects.iter().enumerate() {
+        if effect.operation.as_str() != "filesystem.write" {
+            continue;
+        }
+        let mut labels = copied_into.remove(&index).unwrap_or_default();
+        if let Some(&label) = written_content.get(&effect.id)
+            && label != Sensitivity::None
+            && !labels.contains(&label)
+        {
+            labels.push(label);
+        }
+        if graph.occurrences.iter().any(|occurrence| {
+            occurrence.fact == Some(effect_facts[index])
+                && credential_flow[occurrence.id.0 as usize]
+        }) {
+            labels.push(nah_proto::labels::Sensitivity::EnvironmentSecret);
+        }
+        for occurrence in &graph.occurrences {
+            if occurrence.fact == Some(effect_facts[index]) {
+                for value in &sensitivities[occurrence.id.0 as usize] {
+                    if !labels.contains(value) {
+                        labels.push(*value);
+                    }
+                }
+            }
+        }
+        observed_labels.written.insert(effect.id.clone(), labels);
+    }
     for (id, mut selected) in selected_sensitivities {
         let original = graph.facts[id.0 as usize].clone();
         let FactPayload::FilesystemAccess {
@@ -685,6 +1021,79 @@ pub(super) fn propagate_sensitivity<'a>(
         }
     }
     observed_labels
+}
+
+fn file_path(effect: &effinterp_proto::Effect) -> Option<&str> {
+    match &effect.resource {
+        effinterp_proto::ResourceExpr::Concrete {
+            identity: effinterp_proto::ResourceIdentity::FsPath { path },
+        } => Some(path),
+        _ => None,
+    }
+}
+
+/// Whether a file write leaves some of its initial bytes in place without
+/// specifying the whole result.
+pub(super) fn partial_file_write(effect: &effinterp_proto::Effect) -> bool {
+    use effinterp_proto::AttrValue;
+    let flag = |name, value| effect.attributes.get(name) == Some(&AttrValue::Bool(value));
+    !effect.attributes.contains_key("resulting_content")
+        && (flag("append", true) || flag("in_place", true) || flag("truncate", false))
+}
+
+/// A whole-file literal the engine knows the write leaves.
+fn written_file_label(
+    effect: &effinterp_proto::Effect,
+    format: CredentialFile,
+) -> Option<Sensitivity> {
+    use effinterp_proto::AttrValue;
+    if !effect.realm.is_host()
+        || effect.operation.as_str() != "filesystem.write"
+        || partial_file_write(effect)
+    {
+        return None;
+    }
+    let content = effect
+        .attributes
+        .get("resulting_content")
+        .or_else(|| effect.attributes.get("written_content"));
+    match content {
+        Some(AttrValue::String(text)) => format.sensitivity(text.as_bytes()),
+        _ => None,
+    }
+}
+
+fn selected_file_label(
+    plan: &effinterp_proto::Plan,
+    read: &effinterp_proto::Effect,
+    path: &str,
+    mut label: Option<Sensitivity>,
+    written: &BTreeMap<effinterp_proto::EffectId, Sensitivity>,
+    identity: nah_proto::labels::lexical_path::PathIdentity,
+) -> Option<Sensitivity> {
+    use super::git_content_selection::{earlier_changes, finishes_before};
+    use nah_proto::labels::lexical_path::same_path;
+    if label.is_none() && (written.is_empty() || CredentialFile::at(path, identity).is_none()) {
+        return None;
+    }
+    for change in earlier_changes(plan, read) {
+        if !change.realm.is_host() || change.id == read.id {
+            continue;
+        }
+        let Some(changed) = file_path(change) else {
+            continue;
+        };
+        if !same_path(changed, path, identity) {
+            continue;
+        }
+        let next = written.get(&change.id).copied();
+        if next.is_some_and(|next| next != Sensitivity::None)
+            || !partial_file_write(change) && finishes_before(plan, change, read)
+        {
+            label = next;
+        }
+    }
+    label
 }
 
 /// The content one effect's read transferred into a path it wrote, with the
@@ -759,6 +1168,7 @@ impl CopiedContent<'_> {
                     == Some(&effinterp_proto::AttrValue::Bool(true))
                     || effect.operation.as_str() == "filesystem.move";
                 let excluded = excluded_name_list(effect).unwrap_or_default();
+                let archive_selection = effinterp_engine::ArchiveReadSelection::from_effect(effect);
                 through_unlisted_link(path, recursive)
                     || destinations().any(|destination| {
                         // The engine ties a read of a copied file to its write
@@ -777,13 +1187,20 @@ impl CopiedContent<'_> {
                         // on the way down to it.
                         let reaches = |entry: &String| {
                             let entry_path = copied_entry_path(destination, entry);
-                            nah_proto::labels::lexically_contains(path, &entry_path, platform)
-                                && !(self.tree
-                                    && entry_path
-                                        .strip_prefix(path.trim_end_matches('/'))
-                                        .unwrap_or(entry)
-                                        .split('/')
-                                        .any(|component| excludes_component(&excluded, component)))
+                            if !nah_proto::labels::lexically_contains(path, &entry_path, platform) {
+                                return false;
+                            }
+                            let relative = entry_path
+                                .strip_prefix(path.trim_end_matches('/'))
+                                .unwrap_or(entry)
+                                .trim_start_matches('/');
+                            !(self.tree
+                                && relative
+                                    .split('/')
+                                    .any(|component| excludes_component(&excluded, component))
+                                || archive_selection
+                                    .as_ref()
+                                    .is_some_and(|selection| selection.skips(relative)))
                         };
                         respelled
                             || self.entries.iter().any(|entry| {
@@ -835,4 +1252,50 @@ fn copied_entry_path(destination: &str, entry: &str) -> String {
 /// The final component of a path.
 fn entry_name(path: &str) -> &str {
     path.rsplit(['/', '\\']).next().unwrap_or(path)
+}
+
+/// Whether an earlier command in the call surely removed the listed entry
+/// `path` before `read` takes it, and nothing put it back: the last change
+/// at it is a delete, of it or of a directory above it, that
+/// `finishes_before` the read. A move's delete is not one, since what it
+/// moves may land back in the tree.
+fn removed_before(
+    plan: &effinterp_proto::Plan,
+    read: &effinterp_proto::Effect,
+    path: &str,
+    platform: nah_proto::ctx::Platform,
+) -> bool {
+    use nah_proto::labels::lexical_path::{lexically_contains, same_path};
+    let mut removed = false;
+    for change in plan
+        .effects
+        .iter()
+        .take_while(|change| change.id != read.id)
+    {
+        let effinterp_proto::ResourceExpr::Concrete {
+            identity: effinterp_proto::ResourceIdentity::FsPath { path: changed },
+        } = &change.resource
+        else {
+            continue;
+        };
+        let recursive =
+            change.attributes.get("recursive") == Some(&effinterp_proto::AttrValue::Bool(true));
+        let reaches = same_path(changed, path, platform)
+            || recursive && lexically_contains(changed, path, platform);
+        if !change.realm.is_host() || !reaches {
+            continue;
+        }
+        match change.operation.as_str() {
+            "filesystem.delete" => {
+                removed = !plan.effects.iter().any(|other| {
+                    other.execution == change.execution
+                        && other.operation.as_str() == "filesystem.move"
+                        && other.resource == change.resource
+                }) && super::git_content_selection::finishes_before(plan, change, read)
+            }
+            "filesystem.write" | "filesystem.move" | "filesystem.create" => removed = false,
+            _ => {}
+        }
+    }
+    removed
 }

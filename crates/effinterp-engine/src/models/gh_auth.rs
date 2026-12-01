@@ -1,186 +1,57 @@
 //! GitHub CLI commands that explicitly print the authentication token. Their
 //! `-t` means show-token, unlike the template option on other gh commands.
 
-use effinterp_proto::{AttrValue, ResourceExpr, ResourceIdentity};
+use effinterp_proto::{
+    AttrValue, BoundaryClass, BoundaryReason, ProvenanceRef, ResourceExpr, ResourceIdentity,
+};
 
 use crate::builder::PlanBuilder;
-use crate::models::args::{FlagSpec, Scanned, scan_with_named_values};
-use crate::models::common::{Attrs, arg_node, unrecognized_arguments_boundary};
+use crate::models::artifact::github_release_options::GhArguments;
+use crate::models::common::{Attrs, arg_node, boundary};
 use crate::models::{InvocationCtx, ModelBindingEnd, ModelCausalBinding};
-use crate::word::{Word, WordPart};
+use crate::word::Word;
 
-const VALUE_FLAGS: &[&str] = &[
-    "--hostname",
-    "-h",
-    "--user",
-    "-u",
-    "--json",
-    "--jq",
-    "--template",
-];
-
-fn enabled(argv: &[Word], parsed: &Scanned<'_>, names: &[&str]) -> bool {
-    parsed
-        .flags
-        .iter()
-        .enumerate()
-        .rev()
-        .find(|(_, flag)| names.contains(&flag.name))
-        .is_some_and(|(position, flag)| {
-            // An equals value belongs only to the last shorthand in its
-            // cluster: -ta=false keeps t enabled and disables a.
-            if parsed
-                .flags
-                .get(position + 1)
-                .is_some_and(|next| next.index == flag.index)
-            {
-                return true;
-            }
-            !matches!(
-                argv[flag.index as usize]
-                    .as_literal()
-                    .and_then(|word| word.split_once('='))
-                    .map(|(_, value)| value),
-                Some("0" | "f" | "F" | "false" | "FALSE" | "False")
-            )
-        })
-}
-
-fn token_command(argv: &[Word]) -> Option<Scanned<'_>> {
-    let mut parsed = scan_with_named_values(
-        argv,
-        &FlagSpec {
-            allow_abbreviation: false,
-            value_flags: VALUE_FLAGS,
-            known_flags: &["--show-token", "-t", "--active", "-a", "--help"],
-        },
-        false,
-        false,
-        &[],
-        true,
-    );
-    // pflag consumes =VALUE on the last Boolean in a shorthand cluster.
-    // The generic scanner stops at '=', so admit that suffix only after
-    // establishing every shorthand before it and validating its value.
-    for (position, flag) in parsed.flags.iter().enumerate() {
-        if !matches!(
-            flag.name,
-            "--show-token" | "-t" | "--active" | "-a" | "--help"
-        ) || parsed
-            .flags
-            .get(position + 1)
-            .is_some_and(|next| next.index == flag.index)
+// pflag accumulates the first CSV record of each --json value. Status
+// permits only `hosts`, so every exported field must be that exact name.
+fn status_json_includes_hosts(args: &GhArguments<'_>) -> Option<bool> {
+    let mut includes_hosts = false;
+    for flag in args.flags.iter().filter(|flag| flag.name == "--json") {
+        let value = flag.value.as_ref()?.as_literal()?;
+        if value.is_empty() {
+            continue;
+        }
+        let record = value.lines().find(|line| !line.is_empty())?;
+        if !record
+            .split(',')
+            .all(|field| matches!(field, "hosts" | "\"hosts\""))
         {
-            continue;
-        }
-        let Some((prefix, value)) = argv[flag.index as usize]
-            .as_literal()
-            .and_then(|word| word.split_once('='))
-        else {
-            continue;
-        };
-        if !prefix.starts_with("--") {
-            let cluster = format!(
-                "-{}",
-                parsed
-                    .flags
-                    .iter()
-                    .filter(|other| other.index == flag.index)
-                    .map(|other| &other.name[1..])
-                    .collect::<String>()
-            );
-            if prefix != cluster {
-                continue;
-            }
-        }
-        if !matches!(
-            value,
-            "0" | "1"
-                | "f"
-                | "F"
-                | "t"
-                | "T"
-                | "false"
-                | "FALSE"
-                | "False"
-                | "true"
-                | "TRUE"
-                | "True"
-        ) {
             return None;
         }
-        parsed
-            .unknown_flags
-            .retain(|(index, _)| *index != flag.index);
+        includes_hosts = true;
     }
-    let command = parsed
-        .operands
-        .iter()
-        .take(3)
-        .map(|(_, word)| word.as_literal())
-        .collect::<Vec<_>>();
-    (matches!(command.as_slice(), [Some("auth"), Some("token")])
-        || matches!(
-            command.as_slice(),
-            [Some("auth"), Some("git-credential"), Some("get")]
-        )
-        || matches!(command.as_slice(), [Some("auth"), Some("status")])
-            && enabled(argv, &parsed, &["--show-token", "-t"]))
-    .then_some(parsed)
+    Some(includes_hosts)
 }
 
-/// Leave status's authentication work to the generic model without handing
-/// it the display switches it reads as template options on other commands.
-/// Original indices keep the remaining words tied to their shell sources.
-pub(super) fn status_model_argv(argv: &[Word]) -> Option<Vec<(usize, Word)>> {
-    let parsed = token_command(argv)?;
-    if parsed.operands[1].1.as_literal() != Some("status") {
-        return None;
+fn prints_token(args: &GhArguments<'_>, argv: &[Word]) -> bool {
+    if args.informational || !args.invalid.is_empty() {
+        return false;
     }
-    Some(
-        argv.iter()
-            .enumerate()
-            .filter_map(|(index, word)| {
-                let flags = || {
-                    parsed
-                        .flags
-                        .iter()
-                        .filter(|flag| flag.index as usize == index)
-                };
-                if parsed
-                    .unknown_flags
-                    .iter()
-                    .any(|(i, _)| *i as usize == index)
-                    || !flags().any(|flag| {
-                        matches!(flag.name, "--show-token" | "-t" | "--active" | "-a" | "-h")
-                    })
-                {
-                    return Some((index, word.clone()));
-                }
-                let flag = flags()
-                    .find(|flag| matches!(flag.name, "--hostname" | "-h" | "--user" | "-u"))?;
-                let name = if matches!(flag.name, "--hostname" | "-h") {
-                    "--hostname"
-                } else {
-                    "--user"
-                };
-                let word = if flag.value_index == Some(index as u32) {
-                    Word::new(
-                        std::iter::once(WordPart::Literal(format!("{name}=")))
-                            .chain(flag.value.as_ref()?.parts.clone())
-                            .collect(),
-                    )
-                } else {
-                    Word::literal(name)
-                };
-                Some((index, word))
-            })
-            .collect(),
-    )
+    match (args.path, args.operands.as_slice()) {
+        ("auth token", []) => true,
+        ("auth git-credential", [verb]) => argv[*verb].as_literal() == Some("get"),
+        ("auth status", []) if args.enabled("--show-token") => {
+            if args.last("--json").is_some() {
+                status_json_includes_hosts(args) == Some(true)
+            } else {
+                args.last("--jq").is_none() && args.last("--template").is_none()
+            }
+        }
+        _ => false,
+    }
 }
 
-pub(super) fn bindings(argv: &[Word]) -> Vec<ModelCausalBinding> {
-    if token_command(argv).is_none() {
+pub(super) fn bindings(args: &GhArguments<'_>, argv: &[Word]) -> Vec<ModelCausalBinding> {
+    if !prints_token(args, argv) {
         return Vec::new();
     }
     vec![ModelCausalBinding {
@@ -196,31 +67,38 @@ pub(super) fn bindings(argv: &[Word]) -> Vec<ModelCausalBinding> {
 pub(super) fn apply(
     builder: &mut PlanBuilder,
     ctx: &InvocationCtx,
-    node: effinterp_proto::ProvenanceRef,
-) {
-    let Some(parsed) = token_command(ctx.argv) else {
-        return;
-    };
-    unrecognized_arguments_boundary(builder, node, &["credential"], &parsed.unknown_flags);
-    if enabled(ctx.argv, &parsed, &["--help"])
-        || parsed.operands.len()
-            != if parsed.operands[1].1.as_literal() == Some("git-credential") {
-                3
-            } else {
-                2
-            }
-        || parsed
-            .flags
-            .iter()
-            .any(|flag| VALUE_FLAGS.contains(&flag.name) && flag.value.is_none())
-    {
-        return;
+    node: ProvenanceRef,
+    args: &GhArguments<'_>,
+) -> bool {
+    if args.path == "auth status" && status_json_includes_hosts(args).is_none() {
+        boundary(
+            builder,
+            node,
+            BoundaryReason::MODEL_COVERAGE,
+            BoundaryClass::Unresolved,
+            &["credential", "network"],
+            "gh --json: status requires the known hosts field before emitting credentials",
+        );
+        return true;
     }
+    if !prints_token(args, ctx.argv) {
+        return false;
+    }
+    let token = args.path == "auth token";
     builder.declare_coverage(
         effinterp_proto::Domain::new("credential"),
         effinterp_proto::CoverageLevel::Full,
     );
-    let argument = arg_node(builder, ctx, parsed.operands[1].0);
+    let argument = arg_node(builder, ctx, args.command_indices[1] as u32);
+    let hostname = args.last("--hostname").and_then(|flag| flag.value.as_ref());
+    let store = if token && hostname.is_none_or(|word| word.as_literal() == Some("")) {
+        match super::credential::client_output::config_environment(builder, ctx, node, "GH_HOST") {
+            Some(ResourceExpr::Literal { value }) if !value.is_empty() => Some(value),
+            _ => None,
+        }
+    } else {
+        hostname.and_then(Word::as_literal).map(str::to_owned)
+    };
     builder.effect(effinterp_proto::Effect {
         id: Default::default(),
         operation: effinterp_proto::Operation::new("credential.read_request"),
@@ -228,12 +106,10 @@ pub(super) fn apply(
         resource: ResourceExpr::Concrete {
             identity: ResourceIdentity::CredentialStore {
                 provider: "gh".into(),
-                store: parsed
-                    .value_of(&["--hostname", "-h"])
-                    .and_then(Word::as_literal)
-                    .map(str::to_owned),
-                path: parsed
-                    .value_of(&["--user", "-u"])
+                store,
+                path: args
+                    .last("--user")
+                    .and_then(|flag| flag.value.as_ref())
                     .and_then(Word::as_literal)
                     .map(str::to_owned),
             },
@@ -249,4 +125,5 @@ pub(super) fn apply(
         condition: None,
         provenance: vec![node, argument],
     });
+    token
 }

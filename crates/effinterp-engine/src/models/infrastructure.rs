@@ -1,6 +1,11 @@
-use super::{CommandModel, InvocationCtx, common::arg_node};
+use super::{CommandModel, InvocationCtx, common::arg_node, common::concrete_fs_path};
 use crate::value::unresolved_resource;
-use crate::{SourcePurpose, builder::PlanBuilder, nest::SourceResolution, word::Word};
+use crate::{
+    SourcePurpose,
+    builder::PlanBuilder,
+    nest::SourceResolution,
+    word::{Word, WordPart},
+};
 use effinterp_proto::{
     Boundary, BoundaryClass, BoundaryReason, BoundaryScope, Domain, Effect, ExecutionNodeRef,
     ExecutionRealm, Modality, Operation, ProvenanceRef, ResourceExpr, ResourceIdentity,
@@ -222,6 +227,8 @@ fn env_cli_args(
     provenance: &[ProvenanceRef],
 ) -> Option<Vec<Word>> {
     let verb_name = format!("TF_CLI_ARGS_{verb}");
+    // The launchers insert each variable directly after the command, with
+    // the command-specific insertion second. Explicit argv stays last.
     let names = [verb_name.clone(), "TF_CLI_ARGS".to_string()];
     let mut injected = Vec::new();
     for name in names {
@@ -281,92 +288,118 @@ fn env_cli_args(
     Some(injected)
 }
 
-/// What terraform's `-chdir` pre-pass made of the command line. `main.go`
-/// scans the leading options for `-chdir=DIR`, keeps the last one, and removes
-/// only that token; a bare `-chdir` or an empty `-chdir=` fails before the
-/// command line is merged with the `TF_CLI_ARGS` environment.
-enum ChdirOption {
-    Absent,
-    Directory(Word),
-    Invalid,
-}
-
-fn extract_chdir(argv: &mut Vec<Word>) -> ChdirOption {
-    let mut found = None;
-    for (index, word) in argv.iter().enumerate().skip(1) {
+/// Terraform's launcher requires `-chdir=DIR`. OpenTofu's root command
+/// also accepts a detached value. The last directory is the selected root.
+fn extract_chdir(argv: &mut Vec<Word>, tofu: bool) -> Option<Word> {
+    let mut selected = None;
+    let mut consumed = Vec::new();
+    let mut index = 1;
+    while let Some(word) = argv.get(index) {
         let raw = word.render_raw();
-        if !raw.starts_with('-') {
+        if raw == "--" || !raw.starts_with('-') {
             break;
         }
-        if raw == "-chdir" || raw == "-chdir=" {
-            return ChdirOption::Invalid;
+        if let Some((flag, value)) = word.split_assignment()
+            && (flag == "-chdir" || tofu && flag == "--chdir")
+            && (tofu || value.as_literal() != Some(""))
+        {
+            selected = Some((index..index + 1, value));
+            consumed.push(index);
+        } else if tofu
+            && matches!(raw.as_str(), "-chdir" | "--chdir")
+            && let Some(value) = argv.get(index + 1)
+        {
+            selected = Some((index..index + 2, value.clone()));
+            consumed.extend([index, index + 1]);
+            index += 1;
         }
-        if raw.starts_with("-chdir=") {
-            found = word.split_assignment().map(|(_, value)| (index, value));
-        }
+        index += 1;
     }
-    match found {
-        Some((index, value)) => {
-            argv.remove(index);
-            ChdirOption::Directory(value)
-        }
-        None => ChdirOption::Absent,
+    let (range, directory) = selected?;
+    if tofu {
+        let mut consumed = consumed.into_iter().peekable();
+        let mut index = 0;
+        argv.retain(|_| {
+            let removed = consumed.next_if_eq(&index).is_some();
+            index += 1;
+            !removed
+        });
+    } else {
+        argv.drain(range);
     }
-}
-
-/// An option before the subcommand that terraform's command runner refuses
-/// ("Invalid flags before the subcommand") instead of passing on. Help and
-/// version flags are recognized by the runner itself.
-fn rejected_global_option(word: &Word) -> bool {
-    let raw = word.render_raw();
-    raw.starts_with('-')
-        && raw != "--"
-        && !matches!(
-            raw.as_str(),
-            "-h" | "-help" | "--help" | "-v" | "-version" | "--version"
-        )
-}
-
-/// terraform rewrites any command line carrying a version flag into the
-/// `version` subcommand, after the `TF_CLI_ARGS` environment is merged in.
-fn version_shortcut(argv: &[Word]) -> bool {
-    argv.iter()
-        .skip(1)
-        .any(|word| matches!(word.render_raw().as_str(), "-v" | "-version" | "--version"))
+    directory.nonempty().map(std::borrow::Cow::into_owned)
 }
 
 fn verb_index(argv: &[Word]) -> Option<usize> {
-    let mut i = 1;
-    while i < argv.len() {
-        let raw = argv[i].render_raw();
-        if raw == "-chdir" {
-            i += 2;
-            continue;
-        }
-        if raw.starts_with("-chdir=") {
-            i += 1;
-            continue;
-        }
-        if !raw.starts_with('-') {
-            return Some(i);
-        }
-        i += 1;
+    argv.iter()
+        .enumerate()
+        .skip(1)
+        .take_while(|(_, word)| word.as_literal() != Some("--"))
+        .find(|(_, word)| {
+            let raw = word.render_raw();
+            !raw.is_empty() && !raw.starts_with('-')
+        })
+        .map(|(index, _)| index)
+}
+
+fn option_bool(value: Option<&Word>) -> Option<bool> {
+    match value {
+        None => Some(true),
+        Some(value) => match value.as_literal()? {
+            "1" | "t" | "T" | "true" | "True" | "TRUE" => Some(true),
+            "0" | "f" | "F" | "false" | "False" | "FALSE" => Some(false),
+            _ => None,
+        },
     }
-    None
+}
+
+fn tofu_root_information(argv: &[Word]) -> bool {
+    let mut help = false;
+    let mut version = false;
+    for word in argv
+        .iter()
+        .take_while(|word| word.as_literal() != Some("--"))
+    {
+        let (flag, value) = match word.split_assignment() {
+            Some((flag, value)) => (flag, Some(value)),
+            None => (word.as_literal().unwrap_or_default(), None),
+        };
+        let enabled = match option_bool(value.as_ref()) {
+            Some(enabled) => enabled,
+            // A symbolic value could unset a previously enabled flag.
+            None if value
+                .as_ref()
+                .is_some_and(|value| value.as_literal().is_none()) =>
+            {
+                false
+            }
+            None => continue,
+        };
+        match flag {
+            "-h" | "-help" | "--help" => help = enabled,
+            "-v" | "-version" | "--version" => version = enabled,
+            _ => {}
+        }
+    }
+    help || version
 }
 
 fn literal_is_bool(value: Option<&Word>) -> bool {
-    value.is_none_or(|value| matches!(value.as_literal(), Some("true" | "false")))
+    option_bool(value).is_some()
 }
 
-/// A Go `time.ParseDuration` value without a sign: `0`, or a sequence of
+/// A Go `time.ParseDuration` value: signed zero or a sequence of
 /// decimal numbers each followed by a unit, such as `1h30m` or `1.5s`.
 fn literal_is_duration(value: Option<&Word>) -> bool {
     let Some(mut rest) = value.and_then(Word::as_literal) else {
         return false;
     };
+    rest = rest.strip_prefix(['-', '+']).unwrap_or(rest);
     if rest == "0" {
         return true;
+    }
+    if rest.is_empty() {
+        return false;
     }
     while !rest.is_empty() {
         let number = rest
@@ -439,6 +472,116 @@ fn literal_is_positive_integer(value: Option<&Word>) -> bool {
     valid && i64::from_str_radix(&digits.replace('_', ""), radix).is_ok_and(|value| value > 0)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum InfrastructureAddress {
+    Target,
+    Replacement,
+    Action,
+}
+
+enum SelectorValue<'a> {
+    Address(&'a str),
+    Rejected,
+    Unknown,
+}
+
+fn selector_value(
+    value: Option<&Word>,
+    selection: InfrastructureAddress,
+    tofu: bool,
+) -> SelectorValue<'_> {
+    let Some(word) = value else {
+        return SelectorValue::Rejected;
+    };
+    match word.as_literal().filter(|_| !word.depends_on_absence) {
+        Some(address) if infrastructure_address(address, selection, tofu) => {
+            SelectorValue::Address(address)
+        }
+        Some(_) => SelectorValue::Rejected,
+        None => SelectorValue::Unknown,
+    }
+}
+
+fn selector_glob_assignment(word: &Word, tofu: bool) -> Option<(&str, Word)> {
+    let [WordPart::Glob(pattern)] = word.parts.as_slice() else {
+        return None;
+    };
+    let (flag, pattern) = pattern.split_once('=')?;
+    (matches!(flag, "-target" | "--target" | "-replace" | "--replace")
+        || tofu && matches!(flag, "-exclude" | "--exclude"))
+    .then(|| (flag, Word::new(vec![WordPart::Glob(pattern.to_string())])))
+}
+
+/// Parse a resource or action address, including any module instance prefix.
+fn infrastructure_address(value: &str, selection: InfrastructureAddress, tofu: bool) -> bool {
+    use hcl::expr::TraversalOperator::{FullSplat, GetAttr, Index};
+
+    let Ok(hcl::Expression::Traversal(traversal)) = value.parse::<hcl::Expression>() else {
+        return false;
+    };
+    let hcl::Expression::Variable(root) = &traversal.expr else {
+        return false;
+    };
+    let mut kind = root.as_str();
+    let mut operators = traversal.operators.iter().peekable();
+    let action = selection == InfrastructureAddress::Action;
+    loop {
+        if !matches!(operators.next(), Some(GetAttr(_))) {
+            return false;
+        }
+        let non_managed = matches!(kind, "data" | "ephemeral") || !tofu && kind == "list";
+        if (non_managed || !tofu && kind == "resource" || action && kind == "action")
+            && !matches!(operators.next(), Some(GetAttr(_)))
+        {
+            return false;
+        }
+        match operators.peek() {
+            Some(Index(index)) => {
+                if !matches!(index, hcl::Expression::String(_))
+                    && !matches!(index, hcl::Expression::Number(number) if number.as_u64().is_some())
+                {
+                    return false;
+                }
+                operators.next();
+            }
+            Some(FullSplat) if action => {
+                // Terraform accepts [*] as an action or module instance key.
+                operators.next();
+            }
+            _ => {}
+        }
+        if kind != "module" {
+            // Terraform only accepts these resource types with the
+            // explicit resource prefix. OpenTofu has no such prefix.
+            let reserved = !tofu
+                && matches!(
+                    kind,
+                    "count"
+                        | "each"
+                        | "local"
+                        | "path"
+                        | "self"
+                        | "terraform"
+                        | "var"
+                        | "template"
+                        | "lazy"
+                        | "arg"
+                );
+            let selects_kind = match selection {
+                InfrastructureAddress::Target => !reserved,
+                InfrastructureAddress::Replacement => !reserved && !non_managed && kind != "action",
+                InfrastructureAddress::Action => kind == "action",
+            };
+            return selects_kind && operators.next().is_none();
+        }
+        match operators.next() {
+            Some(GetAttr(next)) => kind = next.as_str(),
+            None => return selection == InfrastructureAddress::Target,
+            _ => return false,
+        }
+    }
+}
+
 pub(super) fn read_input(
     builder: &mut PlanBuilder,
     ctx: &InvocationCtx,
@@ -496,7 +639,22 @@ pub(super) fn read_input(
         );
         return None;
     };
-    match ctx.resolve_source_operand(builder, path, SourcePurpose::InvocationInput) {
+    // A manifest is data the cluster acts on, not code this host runs. When
+    // an earlier step of this call left bytes there the planner cannot read,
+    // such as a download, it is not selected as a source either, which
+    // would make the file a program waiting to run: it stays unexpanded,
+    // as the manifest a URL names does.
+    let unread = concrete_fs_path(&ctx.resolve_fs_word(file)).is_some_and(|host_path| {
+        builder.unstated_bytes_written_before_invocation(&host_path, |resource, path| {
+            ctx.nest.source_mutation_may_alias(resource, path)
+        })
+    });
+    let resolution = if unread {
+        SourceResolution::Unavailable
+    } else {
+        ctx.resolve_source_operand(builder, path, SourcePurpose::InvocationInput)
+    };
+    match resolution {
         SourceResolution::Source { source, origin } => {
             let node = source_evidence(builder, provenance, &origin, &source);
             Some((source, node))
@@ -647,10 +805,22 @@ fn terragrunt_forward(
         let raw = word.render_raw();
         if !separated && raw == "--" {
             separated = true;
-            index += 1;
-            continue;
+            if verb.is_none() {
+                index += 1;
+                continue;
+            }
         }
         if !separated {
+            if matches!(
+                word.as_literal(),
+                Some("--help" | "-h" | "--version" | "-v")
+            ) {
+                if verb.is_some() {
+                    forwarded.push(word.clone());
+                    break;
+                }
+                return Ok(None);
+            }
             let (flag, attached) = word
                 .split_assignment()
                 .map_or((raw.as_str(), None), |(flag, value)| (flag, Some(value)));
@@ -702,7 +872,8 @@ fn terragrunt_forward(
                     BoundaryReason::UNRECOGNIZED_ARGUMENTS,
                     "Terragrunt option semantics are unresolved",
                 );
-                return Err(());
+                index += 1;
+                continue;
             }
             if run && raw == "--all" {
                 multiple_units = true;
@@ -720,6 +891,15 @@ fn terragrunt_forward(
                 Some("destroy") => {
                     verb = Some("destroy");
                     forwarded.push(word.clone());
+                }
+                _ if !separated && raw.starts_with('-') && raw != "-" => {
+                    gap(
+                        builder,
+                        provenance,
+                        &["cloud", "process"],
+                        BoundaryReason::UNRECOGNIZED_ARGUMENTS,
+                        "Terragrunt option semantics are unresolved",
+                    );
                 }
                 _ => return Ok(None),
             }
@@ -835,39 +1015,36 @@ impl CommandModel for Infrastructure {
             provenance.push(arg_node(builder, ctx, i as u32));
         }
         let mut argv = ctx.argv.to_vec();
-        let mut chdir_directory = None;
-        if self.0 == "terraform" {
-            match extract_chdir(&mut argv) {
-                // The tool exits before it merges the environment or reaches a command.
-                ChdirOption::Invalid => return,
-                ChdirOption::Directory(directory) => chdir_directory = Some(directory),
-                ChdirOption::Absent => {}
-            }
-        }
-        let mut env_grammar_known = true;
-        if let Some(index) = verb_index(&argv)
+        let tofu = self.0 == "tofu";
+        let chdir_directory = extract_chdir(&mut argv, tofu);
+        let verb_index = verb_index(&argv);
+        let mut selection_known = true;
+        if let Some(index) = verb_index
             && let Some(verb) = argv[index].as_literal()
         {
             match env_cli_args(ctx, verb, builder, &provenance) {
                 Some(injected) => {
                     argv.splice(index + 1..index + 1, injected);
                 }
-                None => env_grammar_known = false,
+                None => selection_known = false,
             }
         }
-        if self.0 == "terraform" {
-            // A version flag anywhere replaces the command line with `version`,
-            // and any other surviving leading option stops the runner before a
-            // command runs. Neither reaches configuration or provider I/O.
-            if version_shortcut(&argv)
-                || argv
+        // Terraform scans raw argv after inserting the environment. OpenTofu
+        // selects version in the root command before inserting those flags.
+        let version =
+            |word: &Word| matches!(word.as_literal(), Some("-v" | "-version" | "--version"));
+        let raw_help = |word: &Word| matches!(word.as_literal(), Some("-h" | "-help" | "--help"));
+        let global = &argv[1..verb_index.unwrap_or(argv.len())];
+        if if tofu {
+            tofu_root_information(global)
+        } else {
+            argv[1..].iter().any(version)
+                || argv[1..]
                     .iter()
-                    .skip(1)
-                    .take_while(|word| word.render_raw().starts_with('-'))
-                    .any(rejected_global_option)
-            {
-                return;
-            }
+                    .take_while(|word| word.as_literal() != Some("--"))
+                    .any(raw_help)
+        } {
+            return;
         }
         let mut root = ".".to_string();
         if let Some(directory) = chdir_directory {
@@ -883,7 +1060,27 @@ impl CommandModel for Infrastructure {
             };
             root = literal.to_string();
         }
-        let mut verb = None;
+        let verb = verb_index.and_then(|index| argv[index].as_literal());
+        if !matches!(verb, Some("plan" | "apply" | "destroy")) {
+            gap(
+                builder,
+                &provenance,
+                &["cloud", "filesystem", "network", "process"],
+                BoundaryReason::PARTIAL_ANALYSIS,
+                "Infrastructure subcommand is unresolved",
+            );
+            return;
+        }
+        let verb_index = verb_index.unwrap();
+        if verb_index > 1 {
+            gap(
+                builder,
+                &provenance,
+                &["cloud", "process"],
+                BoundaryReason::UNRECOGNIZED_ARGUMENTS,
+                "Infrastructure global option is unresolved",
+            );
+        }
         let mut saved_plan = None;
         let mut destroy = false;
         let mut refresh_only = false;
@@ -894,106 +1091,79 @@ impl CommandModel for Infrastructure {
         let mut targeting_files = Vec::new();
         let mut targeting = false;
         let mut selectors = Vec::new();
+        let mut unknown_selector = false;
         let mut replace = false;
-        let mut help = false;
         let mut json = false;
+        let mut help = false;
         let mut json_into = None;
         let mut allow_deferral = false;
-        let mut grammar_known = env_grammar_known;
-        let mut chdir_seen = false;
         let mut flags_done = false;
         let mut option_parser_active = true;
-        let mut i = 1;
+        let mut i = verb_index + 1;
         while i < argv.len() {
             let word = &argv[i];
             let raw = word.render_raw();
             if raw == "--" && !flags_done {
-                if verb.is_none() {
-                    grammar_known = false;
-                    gap(
-                        builder,
-                        &provenance,
-                        &["cloud"],
-                        BoundaryReason::PARTIAL_ANALYSIS,
-                        "Terraform option terminator precedes the subcommand",
-                    );
-                }
                 flags_done = true;
                 option_parser_active = false;
                 i += 1;
                 continue;
             }
-            if flags_done || !raw.starts_with('-') {
-                if verb.is_none() {
-                    verb = word.as_literal();
+            if flags_done || raw == "-" || !raw.starts_with('-') {
+                flags_done |= !tofu;
+                option_parser_active = false;
+                if verb == Some("apply") && saved_plan.is_none() {
+                    saved_plan = Some(word.clone());
                 } else {
-                    option_parser_active = false;
-                    if verb == Some("apply") && saved_plan.is_none() {
-                        saved_plan = Some(word.clone());
-                    } else {
-                        grammar_known = false;
-                        gap(
-                            builder,
-                            &provenance,
-                            &["cloud"],
-                            BoundaryReason::PARTIAL_ANALYSIS,
-                            "Infrastructure command operands are unresolved",
-                        );
-                    }
+                    selection_known = false;
+                    gap(
+                        builder,
+                        &provenance,
+                        &["cloud"],
+                        BoundaryReason::PARTIAL_ANALYSIS,
+                        "Infrastructure command operands are unresolved",
+                    );
                 }
                 i += 1;
                 continue;
             }
             let (mut flag, assigned) = word
                 .split_assignment()
+                .or_else(|| selector_glob_assignment(word, tofu))
                 .map_or((raw.as_str(), None), |(flag, value)| (flag, Some(value)));
-            let prepass_only_long = matches!(flag, "--no-color" | "--compact-warnings")
-                || self.0 == "tofu"
-                    && matches!(
-                        flag,
-                        "--concise"
-                            | "--consolidate-errors"
-                            | "--consolidate-warnings"
-                            | "--deprecation"
-                    );
-            if verb.is_some() && flag.starts_with("--") && !prepass_only_long {
+            let prepass_only_long = !tofu && matches!(flag, "--no-color" | "--compact-warnings");
+            if flag.starts_with("--") && !prepass_only_long {
                 flag = &flag[1..];
             }
             let needs_value = matches!(
                 flag,
-                "-out"
-                    | "-backup"
+                "-backup"
                     | "-state"
                     | "-state-out"
-                    | "-input"
-                    | "-refresh"
-                    | "-lock"
                     | "-lock-timeout"
                     | "-var"
                     | "-var-file"
                     | "-target"
                     | "-replace"
                     | "-parallelism"
-                    | "-json-into"
-            ) || self.0 == "terraform" && flag == "-policies"
-                || self.0 == "tofu"
-                    && matches!(
+            ) || verb == Some("plan")
+                && matches!(flag, "-out" | "-generate-config-out")
+                || self.0 == "terraform" && matches!(flag, "-policies" | "-invoke")
+                || tofu
+                    && (matches!(
                         flag,
-                        "-lint" | "-exclude" | "-target-file" | "-exclude-file"
-                    );
-            let value = if needs_value {
-                if assigned.is_some() {
-                    assigned.clone()
-                } else if let Some(next) =
-                    argv.get(i + 1).filter(|v| !v.render_raw().starts_with('-'))
-                {
+                        "-exclude"
+                            | "-target-file"
+                            | "-exclude-file"
+                            | "-json-into"
+                            | "-deprecation"
+                    ) || flag == "-lint" && verb != Some("destroy"));
+            let value = if needs_value && assigned.is_none() {
+                if let Some(next) = argv.get(i + 1) {
                     i += 1;
                     Some(next.clone())
                 } else {
-                    if !matches!(flag, "-input" | "-refresh" | "-lock") {
-                        option_parser_active = false;
-                    }
-                    grammar_known = false;
+                    option_parser_active = false;
                     gap(
                         builder,
                         &provenance,
@@ -1007,45 +1177,10 @@ impl CommandModel for Infrastructure {
                 assigned.clone()
             };
             match flag {
-                "-chdir" if verb.is_none() => {
-                    if assigned.is_none() {
-                        grammar_known = false;
-                        gap(
-                            builder,
-                            &provenance,
-                            &["cloud"],
-                            BoundaryReason::PARTIAL_ANALYSIS,
-                            "Terraform -chdir requires an equals sign",
-                        );
-                    } else if chdir_seen {
-                        grammar_known = false;
-                        gap(
-                            builder,
-                            &provenance,
-                            &["cloud"],
-                            BoundaryReason::PARTIAL_ANALYSIS,
-                            "Terraform -chdir was repeated",
-                        );
-                    } else if let Some(value) =
-                        value.and_then(|v| v.as_literal().map(str::to_string))
-                    {
-                        chdir_seen = true;
-                        root = value;
-                    } else {
-                        gap(
-                            builder,
-                            &provenance,
-                            &["filesystem", "cloud"],
-                            BoundaryReason::PARTIAL_ANALYSIS,
-                            "Infrastructure configuration root is symbolic",
-                        );
-                        return;
-                    }
-                }
-                "-out" => output = value,
+                "-out" if verb == Some("plan") => output = value,
+                "-detailed-exitcode" if verb == Some("plan") => {}
                 "-backup" | "-state" | "-state-out" => {
                     if value.as_ref().and_then(Word::as_literal).is_none() {
-                        grammar_known = false;
                         gap(
                             builder,
                             &provenance,
@@ -1056,40 +1191,31 @@ impl CommandModel for Infrastructure {
                     }
                 }
                 "-destroy" | "-refresh-only" => {
-                    let enabled = match value.as_ref() {
-                        None => true,
-                        Some(value) => match value.as_literal() {
-                            Some("true") => true,
-                            Some("false") => false,
-                            _ => {
-                                if value.as_literal().is_some() {
-                                    option_parser_active = false;
-                                }
-                                grammar_known = false;
-                                gap(
-                                    builder,
-                                    &provenance,
-                                    &["cloud"],
-                                    BoundaryReason::PARTIAL_ANALYSIS,
-                                    "Infrastructure mode flag is symbolic or invalid",
-                                );
-                                false
-                            }
-                        },
-                    };
-                    if flag == "-destroy" {
-                        destroy = enabled;
+                    if let Some(enabled) = option_bool(value.as_ref()) {
+                        if flag == "-destroy" {
+                            destroy = enabled;
+                        } else {
+                            refresh_only = enabled;
+                        }
                     } else {
-                        refresh_only = enabled;
+                        if value.as_ref().and_then(Word::as_literal).is_some() {
+                            option_parser_active = false;
+                        } else if verb == Some("apply") {
+                            selection_known = false;
+                        }
+                        gap(
+                            builder,
+                            &provenance,
+                            &["cloud"],
+                            BoundaryReason::PARTIAL_ANALYSIS,
+                            "Infrastructure mode flag is symbolic or invalid",
+                        );
                     }
                 }
                 "-minimal-refresh" if self.0 == "terraform" => {
                     if literal_is_bool(value.as_ref()) {
-                        minimal_refresh = value
-                            .as_ref()
-                            .is_none_or(|value| value.as_literal() == Some("true"));
+                        minimal_refresh = option_bool(value.as_ref()).unwrap();
                     } else {
-                        grammar_known = false;
                         gap(
                             builder,
                             &provenance,
@@ -1099,13 +1225,10 @@ impl CommandModel for Infrastructure {
                         );
                     }
                 }
-                "-policies"
-                    if self.0 == "terraform" && matches!(verb, Some("apply" | "destroy")) =>
-                {
+                "-policies" if self.0 == "terraform" => {
                     if let Some(value) = value.filter(|value| value.as_literal().is_some()) {
                         var_files.push(value);
                     } else {
-                        grammar_known = false;
                         gap(
                             builder,
                             &provenance,
@@ -1115,10 +1238,9 @@ impl CommandModel for Infrastructure {
                         );
                     }
                 }
-                "-lint" if self.0 == "tofu" => {
+                "-lint" if tofu && verb != Some("destroy") => {
                     // Lint diagnostics do not change the requested planning mode.
                     if value.as_ref().and_then(Word::as_literal).is_none() {
-                        grammar_known = false;
                         gap(
                             builder,
                             &provenance,
@@ -1131,7 +1253,6 @@ impl CommandModel for Infrastructure {
                 "-var-file" => {
                     if let Some(value) = value {
                         if value.as_literal().is_none() {
-                            grammar_known = false;
                             gap(
                                 builder,
                                 &provenance,
@@ -1143,69 +1264,73 @@ impl CommandModel for Infrastructure {
                         var_files.push(value);
                     }
                 }
-                "-target" | "-exclude" if flag == "-target" || self.0 == "tofu" => {
-                    targeting = true;
-                    if let Some(value) = value
+                "-target" | "-replace" | "-exclude" if flag != "-exclude" || tofu => {
+                    let replacement = flag == "-replace";
+                    let selection = if replacement {
+                        InfrastructureAddress::Replacement
+                    } else {
+                        InfrastructureAddress::Target
+                    };
+                    match selector_value(value.as_ref(), selection, tofu) {
+                        SelectorValue::Address(_) if replacement => replace = true,
+                        SelectorValue::Address(address) => {
+                            targeting = true;
+                            selectors.push((flag[1..].to_string(), address.to_string()));
+                        }
+                        SelectorValue::Rejected if replacement => {}
+                        state => {
+                            if matches!(state, SelectorValue::Unknown) {
+                                unknown_selector = true;
+                                targeting |= !replacement;
+                            }
+                            gap(
+                                builder,
+                                &provenance,
+                                &["cloud"],
+                                BoundaryReason::PARTIAL_ANALYSIS,
+                                "Infrastructure resource selector is symbolic, missing or not a resource address",
+                            );
+                        }
+                    }
+                }
+                "-invoke" if self.0 == "terraform" => {
+                    // Only an accepted action address replaces normal planning.
+                    if value
                         .as_ref()
                         .and_then(Word::as_literal)
-                        .filter(|value| {
-                            use hcl::expr::TraversalOperator::{GetAttr, Index};
-                            let Ok(hcl::Expression::Traversal(traversal)) = value.parse::<hcl::Expression>() else {
-                                return false;
-                            };
-                            let hcl::Expression::Variable(root) = traversal.expr else {
-                                return false;
-                            };
-                            let mut kind = root.to_string();
-                            let mut operators = traversal.operators.iter().peekable();
-                            loop {
-                                if !matches!(operators.next(), Some(GetAttr(_))) {
-                                    return false;
-                                }
-                                if kind == "data" && !matches!(operators.next(), Some(GetAttr(_))) {
-                                    return false;
-                                }
-                                if let Some(Index(index)) = operators.peek() {
-                                    if !matches!(index, hcl::Expression::String(_))
-                                        && !matches!(index, hcl::Expression::Number(number) if number.as_u64().is_some()) {
-                                        return false;
-                                    }
-                                    operators.next();
-                                }
-                                if kind != "module" || operators.peek().is_none() {
-                                    return operators.next().is_none();
-                                }
-                                let Some(GetAttr(next)) = operators.next() else { return false; };
-                                kind = next.to_string();
-                            }
+                        .is_some_and(|value| {
+                            infrastructure_address(value, InfrastructureAddress::Action, tofu)
                         })
                     {
-                        selectors.push((flag[1..].to_string(), value.to_string()));
-                    } else {
-                        grammar_known = false;
+                        targeting = true;
+                    } else if value.is_some() {
                         gap(
                             builder,
                             &provenance,
                             &["cloud"],
                             BoundaryReason::PARTIAL_ANALYSIS,
-                            "Infrastructure resource selector is symbolic, missing or not a resource address",
+                            "Terraform action selector is symbolic or invalid",
                         );
                     }
                 }
-                "-replace" => replace = true,
                 "-target-file" | "-exclude-file" if self.0 == "tofu" => {
                     targeting = true;
                     if let Some(value) = value {
                         targeting_files.push(value);
+                    } else {
+                        selection_known = false;
                     }
                 }
-                "-help" | "--help" | "-h" => help = true,
-                "-auto-approve" => {
+                "-help" | "-h" if tofu => {
+                    if let Some(enabled) = option_bool(value.as_ref()) {
+                        help = enabled;
+                    }
+                }
+                "-auto-approve" if verb != Some("plan") => {
                     if !literal_is_bool(assigned.as_ref()) {
                         if assigned.as_ref().and_then(Word::as_literal).is_some() {
                             option_parser_active = false;
                         }
-                        grammar_known = false;
                         gap(
                             builder,
                             &provenance,
@@ -1217,10 +1342,9 @@ impl CommandModel for Infrastructure {
                 }
                 // Both are stripped from the command line before option
                 // parsing, so only the exact word is accepted.
-                "-no-color" | "-compact-warnings" => {
+                "-no-color" | "-compact-warnings" if !tofu => {
                     if assigned.is_some() {
                         option_parser_active = false;
-                        grammar_known = false;
                         gap(
                             builder,
                             &provenance,
@@ -1232,15 +1356,12 @@ impl CommandModel for Infrastructure {
                 }
                 "-input" | "-refresh" | "-lock" => {
                     if flag == "-refresh" {
-                        refresh = value
-                            .as_ref()
-                            .is_none_or(|value| value.as_literal() != Some("false"));
+                        refresh = option_bool(value.as_ref()).unwrap_or(refresh);
                     }
                     if !literal_is_bool(value.as_ref()) {
                         if value.as_ref().and_then(Word::as_literal).is_some() {
                             option_parser_active = false;
                         }
-                        grammar_known = false;
                         gap(
                             builder,
                             &provenance,
@@ -1255,7 +1376,6 @@ impl CommandModel for Infrastructure {
                         if value.as_ref().and_then(Word::as_literal).is_some() {
                             option_parser_active = false;
                         }
-                        grammar_known = false;
                         gap(
                             builder,
                             &provenance,
@@ -1270,7 +1390,6 @@ impl CommandModel for Infrastructure {
                         if value.as_ref().and_then(Word::as_literal).is_some() {
                             option_parser_active = false;
                         }
-                        grammar_known = false;
                         gap(
                             builder,
                             &provenance,
@@ -1282,7 +1401,6 @@ impl CommandModel for Infrastructure {
                 }
                 "-var" => {
                     if !literal_is_var(value.as_ref()) {
-                        grammar_known = false;
                         gap(
                             builder,
                             &provenance,
@@ -1296,14 +1414,11 @@ impl CommandModel for Infrastructure {
                 // enabled deferral once options are parsed.
                 "-allow-deferral" if self.0 == "terraform" => {
                     if literal_is_bool(value.as_ref()) {
-                        allow_deferral = value
-                            .as_ref()
-                            .is_none_or(|value| value.as_literal() == Some("true"));
+                        allow_deferral = option_bool(value.as_ref()).unwrap();
                     } else {
                         if value.as_ref().and_then(Word::as_literal).is_some() {
                             option_parser_active = false;
                         }
-                        grammar_known = false;
                         gap(
                             builder,
                             &provenance,
@@ -1318,7 +1433,6 @@ impl CommandModel for Infrastructure {
                         if value.as_ref().and_then(Word::as_literal).is_some() {
                             option_parser_active = false;
                         }
-                        grammar_known = false;
                         gap(
                             builder,
                             &provenance,
@@ -1328,40 +1442,31 @@ impl CommandModel for Infrastructure {
                         );
                     }
                 }
-                "-concise" if self.0 == "tofu" => {
-                    if assigned.is_some() {
-                        option_parser_active = false;
-                        grammar_known = false;
-                        gap(
-                            builder,
-                            &provenance,
-                            &["cloud"],
-                            BoundaryReason::PARTIAL_ANALYSIS,
-                            "OpenTofu concise option value is invalid",
-                        );
-                    }
-                }
-                "-consolidate-errors" | "-consolidate-warnings" if self.0 == "tofu" => {
+                "-no-color"
+                | "-compact-warnings"
+                | "-concise"
+                | "-consolidate-errors"
+                | "-consolidate-warnings"
+                    if tofu =>
+                {
                     if !literal_is_bool(value.as_ref()) {
                         option_parser_active = false;
-                        grammar_known = false;
                         gap(
                             builder,
                             &provenance,
                             &["cloud"],
                             BoundaryReason::PARTIAL_ANALYSIS,
-                            "OpenTofu consolidation option value is invalid",
+                            "OpenTofu view option value is invalid",
                         );
                     }
                 }
                 "-deprecation" if self.0 == "tofu" => {
-                    if !assigned
+                    if !value
                         .as_ref()
                         .and_then(Word::as_literal)
                         .is_some_and(|value| value.starts_with("module:"))
                     {
                         option_parser_active = false;
-                        grammar_known = false;
                         gap(
                             builder,
                             &provenance,
@@ -1376,7 +1481,6 @@ impl CommandModel for Infrastructure {
                         if value.as_ref().and_then(Word::as_literal).is_some() {
                             option_parser_active = false;
                         }
-                        grammar_known = false;
                         gap(
                             builder,
                             &provenance,
@@ -1386,12 +1490,11 @@ impl CommandModel for Infrastructure {
                         );
                     }
                 }
-                "-json" if self.0 == "tofu" => {
+                "-json" => {
                     if !literal_is_bool(value.as_ref()) {
                         if value.as_ref().and_then(Word::as_literal).is_some() {
                             option_parser_active = false;
                         }
-                        grammar_known = false;
                         gap(
                             builder,
                             &provenance,
@@ -1400,9 +1503,7 @@ impl CommandModel for Infrastructure {
                             "OpenTofu JSON option value is invalid",
                         );
                     } else {
-                        json = value
-                            .as_ref()
-                            .is_none_or(|value| value.as_literal() == Some("true"));
+                        json = option_bool(value.as_ref()).unwrap();
                     }
                 }
                 "-json-into" if self.0 == "tofu" => {
@@ -1411,7 +1512,6 @@ impl CommandModel for Infrastructure {
                         .and_then(Word::as_literal)
                         .is_none_or(str::is_empty)
                     {
-                        grammar_known = false;
                         gap(
                             builder,
                             &provenance,
@@ -1426,7 +1526,6 @@ impl CommandModel for Infrastructure {
                 }
                 _ => {
                     option_parser_active = false;
-                    grammar_known = false;
                     gap(
                         builder,
                         &provenance,
@@ -1438,8 +1537,10 @@ impl CommandModel for Infrastructure {
             }
             i += 1;
         }
+        if help {
+            return;
+        }
         if allow_deferral {
-            grammar_known = false;
             gap(
                 builder,
                 &provenance,
@@ -1449,7 +1550,6 @@ impl CommandModel for Infrastructure {
             );
         }
         if minimal_refresh && (!refresh || refresh_only) {
-            grammar_known = false;
             gap(
                 builder,
                 &provenance,
@@ -1458,18 +1558,16 @@ impl CommandModel for Infrastructure {
                 "Terraform minimal-refresh conflicts with refresh mode",
             );
         }
-        if verb == Some("destroy") && destroy {
-            grammar_known = false;
+        if verb == Some("destroy") && (destroy || refresh_only) {
             gap(
                 builder,
                 &provenance,
                 &["cloud"],
                 BoundaryReason::PARTIAL_ANALYSIS,
-                "Terraform destroy does not accept enabled -destroy",
+                "Infrastructure destroy does not accept a planning mode override",
             );
         }
         if json && json_into.is_some() {
-            grammar_known = false;
             gap(
                 builder,
                 &provenance,
@@ -1478,28 +1576,16 @@ impl CommandModel for Infrastructure {
                 "OpenTofu json and json-into are mutually exclusive",
             );
         }
-        if !matches!(verb, Some("plan" | "apply" | "destroy")) {
-            gap(
-                builder,
-                &provenance,
-                &["cloud", "filesystem", "network", "process"],
-                BoundaryReason::PARTIAL_ANALYSIS,
-                "Infrastructure subcommand is unresolved",
-            );
-            return;
-        }
-        if help {
-            return;
-        }
         if replace && (verb == Some("destroy") || destroy || refresh_only) {
+            // A valid replacement selection is incompatible with these modes.
+            selection_known = false;
             gap(
                 builder,
                 &provenance,
                 &["cloud", "filesystem", "network", "process"],
                 BoundaryReason::PARTIAL_ANALYSIS,
-                "Infrastructure replacement is incompatible with destroy or refresh-only mode; configuration and backend I/O before rejection are unresolved",
+                "Infrastructure replacement is incompatible with destroy or refresh-only mode",
             );
-            return;
         }
         environment_gap(
             builder,
@@ -1586,7 +1672,8 @@ impl CommandModel for Infrastructure {
             );
             return;
         }
-        let operations: &[&str] = if verb == Some("plan") || refresh_only {
+        let destroy_request = verb == Some("destroy") || destroy;
+        let operations: &[&str] = if verb == Some("plan") || refresh_only && !destroy_request {
             &[]
         } else if verb == Some("destroy") || destroy {
             &["cloud.resource.delete"]
@@ -1597,11 +1684,15 @@ impl CommandModel for Infrastructure {
                 "cloud.resource.delete",
             ]
         };
-        let destroy_request = verb == Some("destroy") || destroy;
-        let whole_stack_destroy = destroy_request && !targeting && grammar_known;
+        // Syntax diagnostics do not erase a teardown when its mode, root and
+        // selection are still established.
+        let unknown_scope_destroy = destroy_request && selection_known && unknown_selector;
+        let whole_stack_destroy =
+            destroy_request && !targeting && selection_known && !unknown_selector;
         let scoped_destroy = destroy_request
             && targeting
-            && grammar_known
+            && selection_known
+            && !unknown_selector
             && targeting_files.is_empty()
             && !selectors.is_empty()
             && selectors.iter().all(|(kind, _)| kind == &selectors[0].0);
@@ -1692,7 +1783,9 @@ impl CommandModel for Infrastructure {
                                                 effinterp_proto::RequestAssurance::Exact,
                                             );
                                         } else if *operation != "cloud.resource.delete"
-                                            || (!targeting && (!destroy_request || grammar_known))
+                                            || (!targeting
+                                                && (!destroy_request
+                                                    || selection_known && !unknown_selector))
                                         {
                                             emit(builder, &provenance, operation, resource.clone());
                                         }
@@ -1728,7 +1821,8 @@ impl CommandModel for Infrastructure {
         }
         for operation in operations {
             if *operation == "cloud.resource.delete"
-                && (targeting && !scoped_destroy || destroy_request && !grammar_known)
+                && !unknown_scope_destroy
+                && (targeting && !scoped_destroy || destroy_request && !selection_known)
             {
                 continue;
             }
@@ -1754,7 +1848,9 @@ impl CommandModel for Infrastructure {
                     destroy_attributes(),
                     effinterp_proto::RequestAssurance::Exact,
                 );
-            } else if *operation == "cloud.resource.delete" && scoped_destroy {
+            } else if *operation == "cloud.resource.delete"
+                && (scoped_destroy || unknown_scope_destroy)
+            {
                 // The selector denotes a set, including dependency closure. It is
                 // not a concrete provider object or a whole-stack request.
                 let mut attributes = destroy_attributes();
@@ -1764,17 +1860,23 @@ impl CommandModel for Infrastructure {
                 );
                 attributes.insert(
                     "selection".into(),
-                    effinterp_proto::AttrValue::String(selectors[0].0.clone()),
+                    effinterp_proto::AttrValue::String(if scoped_destroy {
+                        selectors[0].0.clone()
+                    } else {
+                        "unknown".into()
+                    }),
                 );
-                attributes.insert(
-                    "selectors".into(),
-                    effinterp_proto::AttrValue::String(
-                        serde_json::to_string(
-                            &selectors.iter().map(|(_, value)| value).collect::<Vec<_>>(),
-                        )
-                        .unwrap(),
-                    ),
-                );
+                if scoped_destroy {
+                    attributes.insert(
+                        "selectors".into(),
+                        effinterp_proto::AttrValue::String(
+                            serde_json::to_string(
+                                &selectors.iter().map(|(_, value)| value).collect::<Vec<_>>(),
+                            )
+                            .unwrap(),
+                        ),
+                    );
+                }
                 emit_with_attributes(builder, &provenance, operation, resource, attributes);
             } else {
                 emit(builder, &provenance, operation, resource);

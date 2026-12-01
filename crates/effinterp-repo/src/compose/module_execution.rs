@@ -6,14 +6,17 @@ use std::collections::{HashMap, HashSet};
 use effinterp_engine::{CallEdge, ExternalCall, ImportBinding};
 use effinterp_proto::{BoundaryReason, CalleeReference};
 
-use super::accumulation::{push_composed_boundary, push_dependency};
-use super::budget::{all_domains, owned_domains};
+use super::accumulation::{
+    push_composed_boundary, push_composed_effect_slot, push_dependency, replay_summary_transfers,
+};
+use super::budget::{all_domains, owned_domains, reserve_effect};
+use super::call_edge::follow_call_edge;
 use super::function::enter_function;
 use super::{
-    BoundaryOccurrence, Composition, CompositionWalk, InstanceEnv, ReceiverContext, ResolvedCall,
-    find_import, follow, push_module_effects,
+    BoundaryOccurrence, Composition, CompositionWalk, EffectOccurrence, InstanceEnv,
+    ReceiverContext, ResolvedCall,
 };
-use crate::linker::join_module;
+use crate::linker::{find_import, join_module};
 use crate::module::{ModuleFile, ModuleRegistry};
 
 /// Execute imported modules' top-level call edges (Python import semantics),
@@ -177,7 +180,7 @@ fn run_module_toplevel(
         // name still wins, matching resolve_callee.
         if !edge.callee.contains('.')
             && edge.receiver.is_none()
-            && find_import(&file.summary, &edge.callee).is_none()
+            && find_import(file, &edge.callee).is_none()
             && file.function(&edge.callee).is_some()
         {
             CompositionWalk::run(registry, file, out, (&next, stack, &mut env), |walk| {
@@ -194,7 +197,7 @@ fn run_module_toplevel(
             continue;
         }
         CompositionWalk::run(registry, file, out, (&next, stack, &mut env), |walk| {
-            follow(walk, file, edge, &no_callbacks)
+            follow_call_edge(walk, file, edge, &no_callbacks)
         });
     }
     // The imported module's own top-level DIRECT effects (an
@@ -289,4 +292,61 @@ fn local_callee(entry: &ModuleFile, callee: &str) -> Option<String> {
         return None;
     }
     entry.function(callee).map(|_| callee.to_string())
+}
+
+/// Copy module-level boundaries with the file identity that frontend retraction uses.
+pub(super) fn push_module_boundaries(file: &ModuleFile, path: &[String], out: &mut Composition) {
+    for boundary in &file.summary.module_boundaries {
+        push_composed_boundary(
+            out,
+            BoundaryOccurrence {
+                class: boundary.class,
+                reason: boundary.reason.clone(),
+                detail: boundary.detail.clone().unwrap_or_default(),
+                source_file: Some(file.path.clone()),
+                callee: boundary.callee.clone(),
+                domains: boundary
+                    .domains
+                    .iter()
+                    .map(|domain| domain.0.clone())
+                    .collect(),
+                affected_resource: boundary.affected_resource.clone(),
+                limit: boundary.limit.clone(),
+                path: path.to_vec(),
+                via_dispatch: out.walk_via_dispatch.clone(),
+            },
+        );
+    }
+}
+
+/// Replay module effects and boundaries where the entrypoint plan has no view of the file.
+pub(super) fn push_module_effects(file: &ModuleFile, path: &[String], out: &mut Composition) {
+    if out.budget.saturated.is_some() {
+        return;
+    }
+    push_module_boundaries(file, path, out);
+    push_module_effect_list(file, path, out);
+}
+
+/// A module's own top-level effects, with the transfer pairings the frontend
+/// recorded among them.
+fn push_module_effect_list(file: &ModuleFile, path: &[String], out: &mut Composition) {
+    let mut slots: Vec<Option<usize>> = Vec::with_capacity(file.summary.module_effects.len());
+    for effect in &file.summary.module_effects {
+        if !reserve_effect(out, path) {
+            break;
+        }
+        let (_, occurrence) = push_composed_effect_slot(
+            out,
+            EffectOccurrence {
+                effect: effect.clone(),
+                source_file: file.path.clone(),
+                path: path.to_vec(),
+                assurance: out.walk_assurance,
+                via_dispatch: out.walk_via_dispatch.clone(),
+            },
+        );
+        slots.push(occurrence);
+    }
+    replay_summary_transfers(out, &file.summary.module_transfers, &slots);
 }

@@ -1255,6 +1255,12 @@ pub(crate) fn local_steps(
                     .get(*node as usize)
                     .and_then(|execution| execution.selected_source_path().map(str::to_string)),
             },
+            // Locale selection belongs to the invocation plan.
+            ProvenanceKind::CaseInsensitiveMatch { .. }
+            | ProvenanceKind::SedPosixModeRequest { .. }
+            | ProvenanceKind::SedLineEdits { .. } => {
+                return;
+            }
         });
     }
 

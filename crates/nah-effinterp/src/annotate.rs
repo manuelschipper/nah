@@ -1,4 +1,11 @@
-// Attaches nah identity labels to effect plans.
+//! The annotation of each host plan effect (`EffectAnnotation`): for a
+//! filesystem effect, the path label of its selection
+//! (`annotate_path_relation`), with its scope, sensitivity, self-protection
+//! tier and host-integrity class; for a `process.exec`, the runtime CLI it
+//! launches (`runtime_cli`, from
+//! `process_protection::annotate_process_with_authority`). `PlanView`
+//! computes and caches the annotations; `annotate_plan_effects` is the public
+//! entry. The submodules answer the questions an annotation depends on.
 
 use effinterp_proto::{AttrValue, Effect, Plan, ResourceExpr, ResourceIdentity};
 use nah_proto::action::FilesystemOperation;
@@ -9,17 +16,24 @@ use nah_proto::observation::{
 };
 use nah_proto::runtime_protection::SelfProtectionProjection;
 
-use nah_proto::labels::PathScope;
+use nah_proto::labels::home_selection::{selects_home, selects_home_folder};
 use nah_proto::labels::host_integrity::host_integrity_class;
+use nah_proto::labels::lexical_path::{PathIdentity, lexically_contains, same_path};
+use nah_proto::labels::nah_protection_tier::{self, NahProtectionTier};
 use nah_proto::labels::scope::path_scope;
 use nah_proto::labels::sensitivity::sensitivity;
-use nah_proto::labels::tier;
-use nah_proto::labels::{selects_home, selects_home_folder};
+use nah_proto::labels::{HostIntegrityClass, PathScope};
 
 use crate::observation_request::observation_bound;
 use crate::plan_view::{PathSelection, PlanView};
 
 mod executed_identity;
+mod folder_write;
+pub(crate) use folder_write::{
+    archive_grants_executable_privilege, archive_input, archive_member_components,
+    archive_member_landing, archive_paths_can_escape, archive_paths_overlap,
+    external_archive_landings, listed_archive_members,
+};
 pub(crate) mod listed_selection;
 pub(crate) mod process_protection;
 
@@ -32,19 +46,18 @@ pub fn annotate_plan_effects(
     observation: &Observation,
     ctx: &Ctx,
     self_protection: &SelfProtectionProjection,
-) -> Result<Vec<EffectAnnotation>, nah_proto::ctx::CtxError> {
-    let view = PlanView::new(plan, observation, ctx, self_protection)?;
-    Ok(view.annotations())
+) -> Vec<EffectAnnotation> {
+    PlanView::new(plan, observation, ctx, self_protection).annotations()
 }
 
 /// The host facts a path label is judged against: the platform, the home
-/// directory, the roots the user trusts and the paths self-protection holds
-/// critical.
+/// directory, the paths self-protection holds critical, and the plan's view,
+/// which shows what a write into a folder carries there.
 pub(crate) struct PathLabelContext<'a> {
     pub(crate) platform: Platform,
     pub(crate) home: &'a AbsolutePath,
-    pub(crate) trusted_roots: &'a [AbsolutePath],
     pub(crate) critical_paths: &'a [AbsolutePath],
+    pub(crate) view: &'a PlanView<'a>,
 }
 
 /// The path label of the selection one filesystem effect makes: its scope,
@@ -69,8 +82,8 @@ pub(crate) fn annotate_path_relation(
     let PathLabelContext {
         platform,
         home,
-        trusted_roots,
         critical_paths,
+        view,
     } = context;
     let (requested, pattern) = match &effect.resource {
         ResourceExpr::Concrete {
@@ -155,6 +168,7 @@ pub(crate) fn annotate_path_relation(
         (requested, path)
     };
     let access_control = access_control_change(effect);
+    let revokes_directory_access = directory_install_may_remove_search(effect, platform);
     let operation = filesystem_operation(effect);
     let selection = selection.unwrap_or_else(|| {
         if !pattern && operation == FilesystemOperation::Delete && path.kind() == PathKind::Symlink
@@ -168,7 +182,12 @@ pub(crate) fn annotate_path_relation(
         PathSelection::Entry => path.resolved().clone(),
         PathSelection::FollowedTarget => path.realpath().unwrap_or_else(|| path.resolved()).clone(),
     };
-    let scope = path_scope(&target, roots, home, platform);
+    let identity = PathIdentity::new(
+        platform,
+        path.folds_case()
+            .or_else(|| observed.and_then(PathObservation::folds_case)),
+    );
+    let scope = path_scope(&target, roots, home, identity);
     let recursive = effect.attributes.get("recursive") == Some(&AttrValue::Bool(true));
     // The observed directory bounds a pattern; it is not itself selected.
     // Retain the suffix when labeling the canonical spelling so HOME/* does
@@ -219,7 +238,7 @@ pub(crate) fn annotate_path_relation(
         Some(_) => requested,
         None => spelled_path(effect).unwrap_or(requested),
     };
-    let sensitivity = sensitivity(spelled, &selected_target, home, platform, pattern);
+    let sensitivity = sensitivity(spelled, &selected_target, home, identity, pattern);
     // Recursive metadata mutation takes the whole container: a stated
     // access-control action (chmod -R, chown -R), one applied to a directory
     // and its whole subtree (find DIR -exec chmod ... {}), or a metadata write.
@@ -233,6 +252,7 @@ pub(crate) fn annotate_path_relation(
     let whole_container = operation == FilesystemOperation::Delete
         || operation == FilesystemOperation::Write && recursive
         || access_control && (recursive || subtree)
+        || revokes_directory_access
         || recursive && effect.attributes.get("metadata") == Some(&AttrValue::Bool(true));
     let unnarrowed = effinterp_proto::FsNarrowing::default();
     let narrowing =
@@ -250,43 +270,60 @@ pub(crate) fn annotate_path_relation(
             && !crate::observation_request::removes_entries_only(plan, effect)
         || effect.operation.as_str() == "filesystem.move"
         || access_control && !keeps_enclosed_access(effect)
+        || revokes_directory_access
     {
         &unnarrowed
     } else {
         narrowing
     };
-    let tier_of = |operation| {
-        tier::nah_narrowed_protection_tier(
-            operation,
-            &selected_target,
-            &selected_target,
-            roots,
-            trusted_roots,
-            home,
-            critical_paths,
-            platform,
-            pattern,
-            whole_container,
-            applied_narrowing,
-        )
-    };
-    // Revoking access to a directory takes away everything inside it, so an
-    // access-control change carries the tier of the paths it encloses as well
-    // as its own, unless its literal mode provably keeps them usable.
-    let protection = if access_control {
-        let enclosed = (recursive || subtree || pattern || !keeps_enclosed_access(effect))
-            .then(|| tier_of(FilesystemOperation::Delete))
-            .flatten();
-        strongest_protection(tier_of(operation), enclosed)
-    } else {
-        tier_of(operation)
+    // The tier the selection itself reaches. `critical_paths` are the agent
+    // runtime's protected paths; the same evaluation without them tells
+    // Nah's own state from the runtime's wiring.
+    let installed_executables = view.authority().installed_executables();
+    let selected_protection = |critical_paths: &[AbsolutePath]| {
+        let tier_of = |operation| {
+            nah_protection_tier::nah_narrowed_protection_tier(
+                operation,
+                &selected_target,
+                &selected_target,
+                roots,
+                home,
+                critical_paths,
+                installed_executables,
+                identity,
+                pattern,
+                whole_container,
+                applied_narrowing,
+            )
+        };
+        // The delete classifier leaves removing the whole home to the
+        // machine guard. Losing search access cuts off Nah's state too.
+        if !pattern
+            && platform != Platform::Windows
+            && same_path(home.as_str(), selected_target.as_str(), identity)
+            && (revokes_directory_access || access_control && may_remove_home_access(effect))
+        {
+            return Some(NahProtectionTier::Critical);
+        }
+        // An access-control change also carries the tier of the paths it
+        // encloses, unless its literal mode provably keeps them usable.
+        if revokes_directory_access {
+            strongest_protection(tier_of(operation), tier_of(FilesystemOperation::Delete))
+        } else if access_control {
+            let enclosed = (recursive || subtree || pattern || !keeps_enclosed_access(effect))
+                .then(|| tier_of(FilesystemOperation::Delete))
+                .flatten();
+            strongest_protection(tier_of(operation), enclosed)
+        } else {
+            tier_of(operation)
+        }
     };
     let host_integrity = host_integrity_class(
         operation,
         spelled,
         &selected_target,
         home,
-        platform,
+        identity,
         pattern,
         recursive,
     );
@@ -309,7 +346,7 @@ pub(crate) fn annotate_path_relation(
                 let below = format!("{}/**", target.as_str().trim_end_matches('/'));
                 let selected = AbsolutePath::new(platform, below.as_str()).ok()?;
                 host_integrity_class(
-                    operation, &below, &selected, home, platform, true, recursive,
+                    operation, &below, &selected, home, identity, true, recursive,
                 )
             })
             .flatten(),
@@ -340,66 +377,220 @@ pub(crate) fn annotate_path_relation(
             )
         })
         .flatten();
-    let (protection, host_integrity) = match &selection_listing {
+    let protection_with = |critical_paths: &[AbsolutePath]| match &selection_listing {
         Some((whole, members)) => {
-            let (listed_protection, listed_host_integrity) = (
-                members
-                    .iter()
-                    .map(|member| {
-                        let tier_of = |operation| {
-                            tier::nah_protection_tier(
-                                operation,
-                                member,
-                                member,
-                                roots,
-                                trusted_roots,
-                                home,
-                                critical_paths,
-                                platform,
-                                false,
-                                whole_container,
-                            )
-                        };
-                        if access_control {
-                            strongest_protection(
-                                tier_of(operation),
-                                tier_of(FilesystemOperation::Delete),
-                            )
-                        } else {
-                            tier_of(operation)
-                        }
-                    })
-                    .fold(None, strongest_protection),
-                members
-                    .iter()
-                    .filter_map(|member| {
-                        host_integrity_class(
+            let listed = members
+                .iter()
+                .map(|member| {
+                    let tier_of = |operation| {
+                        nah_protection_tier::nah_narrowed_protection_tier(
                             operation,
-                            member.as_str(),
                             member,
+                            member,
+                            roots,
                             home,
-                            platform,
+                            critical_paths,
+                            installed_executables,
+                            identity,
                             false,
-                            recursive,
+                            whole_container,
+                            &unnarrowed,
                         )
-                    })
-                    .max(),
-            );
+                    };
+                    if access_control {
+                        strongest_protection(
+                            tier_of(operation),
+                            tier_of(FilesystemOperation::Delete),
+                        )
+                    } else {
+                        tier_of(operation)
+                    }
+                })
+                .fold(None, strongest_protection);
             // Every entry below the bound stays reached by the pattern itself;
             // the listing adds what its links lead to.
             if *whole {
-                (
-                    strongest_protection(protection, listed_protection),
-                    host_integrity.max(listed_host_integrity),
-                )
+                strongest_protection(selected_protection(critical_paths), listed)
             } else {
-                (listed_protection, listed_host_integrity)
+                listed
             }
         }
-        None => (protection, host_integrity),
+        None => selected_protection(critical_paths),
     };
+    let host_integrity = match &selection_listing {
+        Some((whole, members)) => {
+            let listed = members
+                .iter()
+                .filter_map(|member| {
+                    host_integrity_class(
+                        operation,
+                        member.as_str(),
+                        member,
+                        home,
+                        identity,
+                        false,
+                        recursive,
+                    )
+                })
+                .max();
+            if *whole {
+                host_integrity.max(listed)
+            } else {
+                listed
+            }
+        }
+        None => host_integrity,
+    };
+    let archive = folder_write::archive_extraction(effect);
+    let archive_write = archive_member_write(effect);
+    let archive_missing = archive && crate::bridge::extraction_archive_missing(view, effect);
+    let archive_directory = spelled
+        .strip_suffix(selection_suffix)
+        .unwrap_or(query_path.as_ref());
+    let archive_members = archive
+        .then(|| folder_write::listed_archive_members(view, effect, false))
+        .flatten();
+    let unlisted_archive_write = archive_write && archive_members.is_none();
+    let host_integrity = if archive_missing {
+        None
+    } else if archive {
+        let mut complete = archive_members.is_some();
+        let mut strongest = None;
+        for member in archive_members.iter().flatten() {
+            if platform != Platform::Windows && member.name.contains('\\') {
+                complete = false;
+                continue;
+            }
+            let Some(spelling) =
+                folder_write::archive_member_landing(effect, member, archive_directory, platform)
+            else {
+                complete = false;
+                continue;
+            };
+            if spelling.is_empty() {
+                continue;
+            }
+            let Some(landing) =
+                folder_write::archive_member_landing(effect, member, target.as_str(), platform)
+            else {
+                complete = false;
+                continue;
+            };
+            let Ok(landing) = AbsolutePath::new(platform, landing) else {
+                complete = false;
+                continue;
+            };
+            strongest = strongest.max(host_integrity_class(
+                operation, &spelling, &landing, home, identity, false, false,
+            ));
+        }
+        if complete {
+            strongest
+        } else if host_integrity == Some(HostIntegrityClass::StartupPersistence) {
+            // An install prefix may contain a startup directory. An unlisted
+            // extraction establishes a startup write only when its destination
+            // is itself a startup path.
+            strongest.max(host_integrity_class(
+                operation,
+                archive_directory,
+                &target,
+                home,
+                identity,
+                false,
+                false,
+            ))
+        } else {
+            strongest.max(host_integrity)
+        }
+    } else {
+        host_integrity
+    };
+    // A write of the folder that holds Nah's installed program reaches the
+    // program when the entries it writes can carry the program's name, and,
+    // where nothing shows their names, when the program is installed there:
+    // an archive downloaded into that folder may replace it. A change of the
+    // folder's own metadata, or its creation, puts no entry there.
+    let mut unlisted_archive_at_nah_install = false;
+    let places_nah = effect.operation.as_str() == "filesystem.write" && {
+        let programs = if archive_write {
+            nah_proto::labels::lexical_path::installed_binary_paths(home.as_str(), platform)
+                .into_iter()
+                .chain(
+                    installed_executables
+                        .iter()
+                        .map(|program| program.as_str().to_owned()),
+                )
+                .filter(|program| lexically_contains(target.as_str(), program, identity))
+                .collect()
+        } else {
+            nah_protection_tier::installed_nah_in_written_folder(
+                selected_target.as_str(),
+                home,
+                identity,
+                pattern,
+            )
+            .into_iter()
+            .collect::<Vec<_>>()
+        };
+        programs.into_iter().any(|program| {
+            let folder = program.rsplit_once(['/', '\\']).map(|(folder, _)| folder);
+            let folder_identity = PathIdentity::new(
+                platform,
+                folder
+                    .and_then(|folder| view.observed_path(folder))
+                    .or(observed)
+                    .and_then(PathObservation::folds_case),
+            );
+            let entries = folder_write::written_entries(
+                view,
+                effect,
+                target.as_str(),
+                &program,
+                folder_identity,
+            );
+            match entries {
+                folder_write::FolderEntries::Named => true,
+                folder_write::FolderEntries::Others => false,
+                // An install path the host did not answer for may hold it.
+                folder_write::FolderEntries::Unknown => {
+                    let may_replace_nah = view
+                        .observed_path(&program)
+                        .is_none_or(|observed| observed.kind() != PathKind::Missing);
+                    unlisted_archive_at_nah_install = may_replace_nah
+                        && archive
+                        && !effect.attributes.contains_key("members_stated")
+                        && !effect.attributes.contains_key("extracts_from_archive")
+                        && folder
+                            .is_some_and(|folder| same_path(folder, target.as_str(), identity));
+                    may_replace_nah
+                }
+            }
+        })
+    };
+    let protection_for = |paths| {
+        let mut protection = protection_with(paths);
+        // Named entries of an unlisted archive still leave link targets
+        // unknown, so keep the destination's protection.
+        if unlisted_archive_write {
+            for directory in [target.as_str(), archive_directory] {
+                protection = strongest_protection(
+                    protection,
+                    nah_protection_tier::unlisted_archive_protection_tier(
+                        directory, home, paths, identity,
+                    ),
+                );
+            }
+        }
+        strongest_protection(
+            protection,
+            places_nah.then_some(NahProtectionTier::Critical),
+        )
+    };
+    let protection = protection_for(critical_paths);
+    let nah_state = protection_for(&[]);
     let protection =
-        hook_configuration_protection(effect, spelled, &target, platform, pattern, protection);
+        hook_configuration_protection(effect, spelled, &target, identity, pattern, protection);
+    let self_rule = self_rule(protection, nah_state);
     // A write through a matched link changes the file the link leads to, so
     // it carries that file's sensitivity as a write to the named link does.
     let sensitivity = match &selection_listing {
@@ -414,7 +605,7 @@ pub(crate) fn annotate_path_relation(
                         member.as_str(),
                         member,
                         home,
-                        platform,
+                        identity,
                         false,
                     )
                 })
@@ -423,11 +614,18 @@ pub(crate) fn annotate_path_relation(
         }
         _ => sensitivity,
     };
-    let selects_root = matches!(&scope, PathScope::Project { root } if root == &target);
-    let selects_home = selects_home(target.as_str(), home.as_str(), platform, false)
-        || selects_home(spelled, home.as_str(), platform, pattern);
-    let selects_home_folder = selects_home_folder(target.as_str(), home.as_str(), platform, false)
-        || selects_home_folder(spelled, home.as_str(), platform, pattern);
+    // The missing input releases user-file guards. Self-protection keeps
+    // the destination's tier because the input can appear after the decision.
+    let sensitivity = if archive_missing {
+        nah_proto::labels::Sensitivity::None
+    } else {
+        sensitivity
+    };
+    let selects_root = matches!(&scope, PathScope::Project { root } if same_path(root.as_str(), target.as_str(), identity));
+    let selects_home = selects_home(target.as_str(), home.as_str(), identity, false)
+        || selects_home(spelled, home.as_str(), identity, pattern);
+    let selects_home_folder = selects_home_folder(target.as_str(), home.as_str(), identity, false)
+        || selects_home_folder(spelled, home.as_str(), identity, pattern);
     (
         selection,
         PathLabel::Resolved {
@@ -435,12 +633,30 @@ pub(crate) fn annotate_path_relation(
             scope,
             sensitivity,
             protection,
+            self_rule,
+            unlisted_archive_at_nah_install,
             host_integrity,
             selects_root,
             selects_home,
             selects_home_folder,
         },
     )
+}
+
+/// The `self` rule a blocking `protection` falls under: Nah's own state when
+/// `nah_state`, the tier reached without the agent runtime's protected paths
+/// or hook configuration, still blocks; the runtime's wiring otherwise.
+pub(crate) fn self_rule(
+    protection: Option<NahProtectionTier>,
+    nah_state: Option<NahProtectionTier>,
+) -> Option<nah_proto::labels::SelfRule> {
+    use NahProtectionTier::{Critical, Permanent};
+    use nah_proto::labels::SelfRule::{AgentConfigChange, NahConfigChange};
+    match (protection, nah_state) {
+        (Some(Critical | Permanent), Some(Critical | Permanent)) => Some(NahConfigChange),
+        (Some(Critical | Permanent), _) => Some(AgentConfigChange),
+        _ => None,
+    }
 }
 
 /// The path the command spelled, where the engine renamed the effect's
@@ -450,6 +666,11 @@ pub(crate) fn spelled_path(effect: &Effect) -> Option<&str> {
         Some(AttrValue::String(path)) => Some(path),
         _ => None,
     }
+}
+
+fn archive_member_write(effect: &Effect) -> bool {
+    folder_write::archive_extraction(effect)
+        || effect.attributes.get("archive_members") == Some(&AttrValue::Bool(true))
 }
 
 /// The host-integrity class a concrete path effect reaches by its spelling
@@ -487,10 +708,10 @@ fn hook_configuration_protection(
     effect: &Effect,
     spelled: &str,
     target: &AbsolutePath,
-    platform: Platform,
+    identity: PathIdentity,
     pattern: bool,
-    protection: Option<nah_proto::labels::NahProtectionTier>,
-) -> Option<nah_proto::labels::NahProtectionTier> {
+    protection: Option<NahProtectionTier>,
+) -> Option<NahProtectionTier> {
     if filesystem_operation(effect) != FilesystemOperation::Write {
         return protection;
     }
@@ -501,9 +722,10 @@ fn hook_configuration_protection(
                     path,
                     content,
                     whole_document,
+                    identity,
                 )
                 || !pattern
-                    && nah_proto::runtime_protection::is_claude_settings_path(path, platform)
+                    && nah_proto::runtime_protection::is_claude_settings_path(path, identity)
                     && nah_proto::runtime_protection::claude_settings_disable_hooks(content)
         })
     };
@@ -520,26 +742,22 @@ fn hook_configuration_protection(
             }),
     };
     if disabled {
-        strongest_protection(
-            protection,
-            Some(nah_proto::labels::NahProtectionTier::Critical),
-        )
+        strongest_protection(protection, Some(NahProtectionTier::Critical))
     } else {
         protection
     }
 }
 
-/// The stronger of two protection tiers: Permanent over Critical over
-/// Proposal. `NahProtectionTier` declares no order of its own.
+/// The stronger of two protection tiers: Permanent over Critical.
+/// `NahProtectionTier` declares no order of its own.
 fn strongest_protection(
-    left: Option<nah_proto::labels::NahProtectionTier>,
-    right: Option<nah_proto::labels::NahProtectionTier>,
-) -> Option<nah_proto::labels::NahProtectionTier> {
-    use nah_proto::labels::NahProtectionTier::{Critical, Permanent, Proposal};
+    left: Option<NahProtectionTier>,
+    right: Option<NahProtectionTier>,
+) -> Option<NahProtectionTier> {
+    use NahProtectionTier::{Critical, Permanent};
     match (left, right) {
         (Some(Permanent), _) | (_, Some(Permanent)) => Some(Permanent),
         (Some(Critical), _) | (_, Some(Critical)) => Some(Critical),
-        (Some(Proposal), _) | (_, Some(Proposal)) => Some(Proposal),
         (None, None) => None,
     }
 }
@@ -554,6 +772,31 @@ pub(crate) fn access_control_change(effect: &Effect) -> bool {
             Some(AttrValue::String(action))
                 if matches!(action.as_str(), "chmod" | "chown" | "chgrp" | "chattr" | "setfacl")
         )
+}
+
+fn may_remove_home_access(effect: &Effect) -> bool {
+    use nah_proto::labels::permission_mode::chmod_removes_directory_search;
+
+    effect.attributes.get("acl_edit") == Some(&AttrValue::Bool(true))
+        || matches!(effect.attributes.get("action"), Some(AttrValue::String(action))
+            if matches!(action.as_str(), "chown" | "chgrp"))
+        || matches!((effect.attributes.get("action"), effect.attributes.get("spec")),
+            (Some(AttrValue::String(action)), Some(AttrValue::String(spec)))
+                if action == "chmod" && chmod_removes_directory_search(spec))
+}
+
+fn directory_install_may_remove_search(effect: &Effect, platform: Platform) -> bool {
+    use nah_proto::labels::permission_mode::install_removes_directory_search;
+
+    platform != Platform::Windows
+        && effect.operation.as_str() == "filesystem.create"
+        && effect.attributes.get("directory") == Some(&AttrValue::Bool(true))
+        && match effect.attributes.get("mode") {
+            Some(AttrValue::String(mode)) => {
+                install_removes_directory_search(mode, platform == Platform::Macos)
+            }
+            _ => effect.attributes.get("mode_specified") == Some(&AttrValue::Bool(true)),
+        }
 }
 
 /// Whether a chmod's literal octal `spec` leaves the entries a directory
@@ -579,7 +822,7 @@ fn keeps_enclosed_access(effect: &Effect) -> bool {
 /// The filesystem operation a path effect is labeled as. A stated
 /// access-control change is a write, a bare metadata effect a read, and any
 /// operation that is neither a read nor a delete a write.
-fn filesystem_operation(effect: &Effect) -> FilesystemOperation {
+pub(super) fn filesystem_operation(effect: &Effect) -> FilesystemOperation {
     if access_control_change(effect) {
         return FilesystemOperation::Write;
     }

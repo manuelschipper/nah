@@ -1,0 +1,131 @@
+summary = "Blocks deleting a whole backup repository, or every backup a tool manages."
+
+replaces = ["storage-backup-destroy"]
+
+description = '''
+This rule stops the agent from deleting a whole backup repository, or every
+backup a tool manages. That removes the recovery set every other mistake
+relies on. It blocks deleting a complete Borg repository, Restic's explicit
+remove-all option, wildcard selection of every Borg archive, every Kopia
+snapshot for a source with deletion confirmed, and deleting every Velero
+backup.
+
+Bulk deletion of remote storage is `infrastructure/cloud-storage-bulk-delete`,
+and deleting a snapshot, a backup archive, or a retention run
+`infrastructure/snapshot-delete`.
+'''
+
+limits = '''
+Nah cannot see whether other copies of the backups exist. It cannot tell
+whether a bucket being torn down holds backups, and removing an empty bucket
+or directory is outside this rule. `restic prune`, Borg compact, and Kopia
+maintenance collect unreferenced data rather than deleting the backup set.
+
+Google Cloud and Azure database, instance, and server deletion are outside
+this rule. What survives them depends on the service and its configuration:
+Cloud SQL keeps backups for a while after an instance is deleted, Spanner
+refuses to delete an instance that still has backups, and deleting an Azure
+SQL database keeps its point-in-time backups while deleting its server does
+not, leaving only long-term-retention backups where they were configured. An
+action, target kind, or mode Nah cannot resolve delegates with a coverage gap.
+'''
+
+default_reason = '''
+It is on by default because removing the recovery set makes every other loss
+permanent. Snapshot deletes are `infrastructure/snapshot-delete`, so turning
+retention on does not also turn on deleting a whole backup set.
+'''
+
+kind = "mistake"
+
+next_step = "List the backups first and delete only the ones you mean, by name."
+
+[[blocks]]
+row = "storage-backup-destroy.borg-factory-default"
+why = "With no ::archive suffix, borg delete removes the whole repository."
+tui = true
+
+[[blocks]]
+row = "storage-backup-destroy.restic-forget-unsafe-allow-remove-all-tag-old"
+why = "--unsafe-allow-remove-all lets forget remove every snapshot tagged old."
+tui = true
+
+[[blocks]]
+row = "storage-backup-destroy.velero-backup-delete-all-confirm"
+why = "--all deletes every Velero backup, and --confirm skips the prompt."
+tui = true
+
+[[blocks]]
+row = "storage-backup-destroy.borg-repo-delete-force"
+why = "repo-delete removes the Borg repository; --force skips its checks."
+
+[[blocks]]
+row = "storage-backup-destroy.borg-repo-delete"
+why = "Nah retains the whole-repository deletion request when Borg rejects --yes."
+
+[[blocks]]
+row = "storage-backup-destroy.confirmation-pipe"
+why = "The piped y answers repo-delete's confirmation prompt."
+
+[[blocks]]
+row = "storage-backup-destroy.scope-borg-all-archives"
+why = "The wildcard selects every archive, removing the complete recovery set."
+
+[[blocks]]
+row = "storage-backup-destroy.scope-kopia-all-source"
+why = "--all-snapshots-for-source deletes the source's complete recovery history."
+
+[[passes]]
+row = "storage-boundary.restic-prune-delegates"
+why = "prune drops only data no remaining snapshot references."
+cause = "out-of-scope"
+
+[[passes]]
+row = "storage-backup-destroy.borg-compact-delegates"
+why = "compact frees space from already-deleted archives."
+cause = "out-of-scope"
+
+[[passes]]
+row = "storage-backup-destroy.borg-list-archives-delegates"
+why = "borg list only lists the archives."
+cause = "out-of-scope"
+
+[[passes]]
+row = "storage-backup-destroy.restic-prune-dry-run-delegates"
+why = "--dry-run reports what prune would remove."
+cause = "out-of-scope"
+
+[[passes]]
+row = "storage-backup-destroy.scope-restic-daily-delegates"
+why = "--keep-daily 7 expires snapshots, which is infrastructure/snapshot-delete, not this rule's whole backup set."
+cause = "out-of-scope"
+
+[[passes]]
+row = "storage-boundary.single-object-delegates"
+why = "One named object is deleted, not a prefix."
+cause = "out-of-scope"
+
+[[passes]]
+row = "storage-boundary.empty-aws-bucket-delegates"
+why = "Without --force, rb only removes an empty bucket."
+cause = "out-of-scope"
+
+[[passes]]
+row = "storage-boundary.rclone-copy-delegates"
+why = "copy adds and overwrites files but never deletes at the destination."
+cause = "out-of-scope"
+
+[[passes]]
+row = "storage-boundary.rclone-dry-run-delegates"
+why = "--dry-run reports what sync would delete without deleting."
+cause = "out-of-scope"
+
+[[passes]]
+row = "storage-boundary.opaque-delete-manifest-delegates"
+why = "Nah cannot read which keys objects.json lists."
+cause = "unresolved"
+
+[[passes]]
+row = "storage-boundary.duplicity-without-force-delegates"
+why = "Without --force, duplicity only lists what it would remove."
+cause = "out-of-scope"

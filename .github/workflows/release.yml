@@ -52,11 +52,29 @@ jobs:
       - name: Build
         run: cargo build --release --locked -p nah-cli --target ${{ matrix.target }}
 
+      - name: Strip Unix binary
+        if: runner.os != 'Windows'
+        run: strip target/${{ matrix.target }}/release/nah || true
+
+      # After strip, which would invalidate a signature. The hardened runtime
+      # makes dyld ignore DYLD_INSERT_LIBRARIES; a managed install on macOS
+      # refuses a program an identity signed without it. Sign as
+      # crates/nah-cli/src/commands/hardened_runtime.rs does: --options
+      # runtime and no entitlements.
+      - name: Sign macOS binary with the hardened runtime
+        if: runner.os == 'macOS'
+        env:
+          # The signing identity: "-" signs ad hoc. A Developer ID Application
+          # identity replaces it here, and notarization follows this step.
+          CODESIGN_IDENTITY: "-"
+        run: >-
+          codesign --force --sign "$CODESIGN_IDENTITY" --options runtime
+          target/${{ matrix.target }}/release/nah
+
       - name: Package Unix archive
         if: runner.os != 'Windows'
         run: |
           BIN=target/${{ matrix.target }}/release/nah
-          strip "$BIN" || true
           mkdir -p pkg
           cp "$BIN" LICENSE pkg/
           tar -C pkg -czf nah-${{ matrix.target }}.tar.gz nah LICENSE
@@ -108,10 +126,6 @@ jobs:
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: release-assets
-
-      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
-        with:
-          python-version: "3.x"
 
       - name: Install Pester
         shell: pwsh
@@ -166,6 +180,13 @@ jobs:
             NAH_INSTALL_DIR="$PWD/installed" NAH_VERSION="$GITHUB_REF_NAME" \
             sh homepage/install.sh
           test "$(installed/nah --version)" = "nah ${GITHUB_REF_NAME#v}"
+
+      - name: Check the macOS binary carries the hardened runtime
+        if: runner.os == 'macOS'
+        run: |
+          codesign --verify --strict installed/nah
+          codesign --display --verbose=1 installed/nah 2>&1 |
+            grep -E '^CodeDirectory .* flags=0x[0-9a-f]+\([^)]*runtime'
 
   release:
     needs: [ci, windows-acceptance, unix-acceptance]

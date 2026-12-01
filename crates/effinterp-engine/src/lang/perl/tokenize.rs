@@ -7,13 +7,15 @@ use super::PerlFailure;
 /// cannot establish is `Unknown` with its refusal reason.
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum PerlToken {
-    Text(String),
+    Text(String, Vec<String>),
     Name(String),
     Variable(String),
     Number(String),
     Punct(char),
     /// A backtick string: its interpolated text runs as shell source.
     Command(String),
+    /// A command whose Perl interpolation must be resolved by the compiler.
+    InterpolatedCommand(String),
     /// A string or variable whose value is runtime-selected, and why.
     Unknown(String),
     /// A punctuation variable such as `$/`.
@@ -88,12 +90,12 @@ pub(super) fn tokenize(
         } else if matches!(c, '`' | '\'' | '"') {
             rest = &rest[1..];
             match quoted(&mut rest, c, max_bytes - string_bytes, env) {
-                Ok(Ok(text)) => {
+                Ok(Ok((text, names))) => {
                     string_bytes += text.len();
                     tokens.push(if c == '`' {
                         PerlToken::Command(text)
                     } else {
-                        PerlToken::Text(text)
+                        PerlToken::Text(text, names)
                     });
                 }
                 Ok(Err(detail)) => {
@@ -103,7 +105,12 @@ pub(super) fn tokenize(
                             "Perl interpolated code may declare compile-time code or subs".into(),
                         );
                     }
-                    tokens.push(PerlToken::Unknown(detail));
+                    if c == '`' {
+                        let end = unlexed.len() - rest.len() - 1;
+                        tokens.push(PerlToken::InterpolatedCommand(unlexed[1..end].into()));
+                    } else {
+                        tokens.push(PerlToken::Unknown(detail));
+                    }
                 }
                 Err(PerlFailure::Refused(detail)) => break Some(detail),
                 Err(failure) => return Err(failure),
@@ -142,7 +149,7 @@ pub(super) fn tokenize(
                     return Err(PerlFailure::SourceBytes);
                 }
                 string_bytes += value.len();
-                tokens.push(PerlToken::Text(value));
+                tokens.push(PerlToken::Text(value, vec![name.into()]));
                 continue;
             }
             let end = rest
@@ -218,10 +225,9 @@ pub(super) fn tokenize(
                     Some('=') => !next[1..].starts_with('>'),
                     Some(c) => !(c.is_alphanumeric() || matches!(c, '_' | ',' | ';' | ')' | '}')),
                 };
-                // A word list is data: one token, never statements. So is a
-                // `q` or `qq` string in bracketing delimiters.
+                // Quoted words, strings and commands each occupy a single token.
                 if delimited
-                    && (name == "qw"
+                    && (matches!(name, "qw" | "qx")
                         || matches!(name, "q" | "qq") && next.starts_with(['(', '{', '[', '<']))
                 {
                     let open = next.chars().next().unwrap();
@@ -262,7 +268,25 @@ pub(super) fn tokenize(
                         });
                     };
                     let text = &body[..end];
-                    if name == "qw" {
+                    if name == "qx" {
+                        if open == '\'' || !text.contains(['$', '@']) {
+                            break Some(
+                                "Perl qx quote-like operator is outside the bounded literal grammar"
+                                    .into(),
+                            );
+                        }
+                        if compile_time_word(text) {
+                            return Err(
+                                "Perl interpolated code may declare compile-time code or subs"
+                                    .into(),
+                            );
+                        }
+                        if text.len() > max_bytes - string_bytes {
+                            return Err(PerlFailure::SourceBytes);
+                        }
+                        string_bytes += text.len();
+                        tokens.push(PerlToken::InterpolatedCommand(text.into()));
+                    } else if name == "qw" {
                         tokens.push(PerlToken::Words(
                             text.split_whitespace().map(str::to_string).collect(),
                         ));
@@ -284,7 +308,7 @@ pub(super) fn tokenize(
                             return Err(PerlFailure::SourceBytes);
                         }
                         string_bytes += text.len();
-                        tokens.push(PerlToken::Text(text.into()));
+                        tokens.push(PerlToken::Text(text.into(), Vec::new()));
                     }
                     rest = &body[end + close.len_utf8()..];
                     continue;
@@ -395,15 +419,18 @@ fn pod_tail(source: &str) -> Result<&str, String> {
 
 /// The string up to the closing `quote`, or why its value is runtime-selected.
 /// Only an unterminated string or the byte limit fails.
+type QuotedText = (String, Vec<String>);
+
 fn quoted(
     rest: &mut &str,
     quote: char,
     max_bytes: usize,
     env: &mut impl FnMut(&str) -> Option<String>,
-) -> Result<Result<String, String>, PerlFailure> {
+) -> Result<Result<QuotedText, String>, PerlFailure> {
     // Without `use utf8`, Perl source strings and hex escapes are bytes.
     // Upgrade-to-Unicode operations remain outside this grammar.
     let mut value = Vec::new();
+    let mut names = Vec::new();
     let mut unknown = None;
     while let Some(c) = rest.chars().next() {
         *rest = &rest[c.len_utf8()..];
@@ -414,6 +441,7 @@ fn quoted(
             return Ok(match unknown {
                 Some(detail) => Err(detail),
                 None => String::from_utf8(value)
+                    .map(|text| (text, names))
                     .map_err(|_| "Perl path contains non-UTF-8 bytes".to_string()),
             });
         }
@@ -492,6 +520,7 @@ fn quoted(
             if expansion.len() > max_bytes.saturating_sub(value.len()) {
                 return Err(PerlFailure::SourceBytes);
             }
+            names.push(name.into());
             value.extend_from_slice(expansion.as_bytes());
         } else if quote != '\'' && c == '@' {
             unknown.get_or_insert_with(|| "Perl array interpolation is runtime-selected".into());

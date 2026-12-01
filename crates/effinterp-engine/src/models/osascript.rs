@@ -4,7 +4,7 @@
 //! bindings of those pieces, and `(system attribute "NAME")` is nested shell
 //! source; any other argument stays a boundary. JavaScript for Automation
 //! (`-l JavaScript`) nests a literal `$.system(...)` the same way. Every other
-//! command stays unmodeled, so the program always keeps a boundary, as does a
+//! command except a standalone clipboard read stays unmodeled, as does a
 //! program file or stdin.
 
 use std::collections::HashMap;
@@ -15,7 +15,9 @@ use effinterp_proto::{
 };
 
 use crate::builder::{KNOWN_DOMAINS, PlanBuilder};
-use crate::models::common::{arg_node, code_execution, operand_effect};
+use crate::models::common::{
+    CodeInput, arg_node, code_execution, declare_code_input, operand_effect,
+};
 use crate::models::{CommandModel, InvocationCtx};
 use crate::word::Word;
 
@@ -38,16 +40,24 @@ impl CommandModel for Osascript {
         let mut statements: Vec<(u32, Word)> = Vec::new();
         let mut applescript = true;
         let mut interactive = false;
+        let mut incomplete = false;
         let mut i = 1;
         while let Some(word) = ctx.argv.get(i) {
             let Some(text) = word.as_literal() else {
+                // A word that cannot start with `-`, such as `<(curl URL)`,
+                // is the program file.
+                let prefix = word.literal_prefix();
+                if !prefix.is_empty() && !prefix.starts_with('-') {
+                    break;
+                }
                 osascript_boundary(
                     builder,
                     model_node,
                     BoundaryClass::Unresolved,
                     "osascript option is not a literal",
                 );
-                return;
+                incomplete = true;
+                break;
             };
             if text == "--" {
                 i += 1;
@@ -63,7 +73,9 @@ impl CommandModel for Osascript {
                     BoundaryClass::Unresolved,
                     &format!("osascript option {text:?} is not modeled"),
                 );
-                return;
+                builder.argument_rejection(model_node, "osascript may reject a script option");
+                i += 1;
+                continue;
             };
             let value = if matches!(flag, "-e" | "-l" | "-s") && attached.is_empty() {
                 i += 1;
@@ -87,20 +99,24 @@ impl CommandModel for Osascript {
                         BoundaryClass::Unresolved,
                         &format!("osascript option {text:?} is not modeled"),
                     );
-                    return;
+                    builder.argument_rejection(model_node, "osascript may reject a script option");
+                    incomplete |= matches!(flag, "-e" | "-l" | "-s");
                 }
             }
             i += 1;
         }
 
         let Some((first, _)) = statements.first() else {
+            if incomplete {
+                return;
+            }
             // Without `-e` the program is the file operand, or stdin.
             let file = ctx
                 .argv
                 .get(i)
                 .filter(|word| word.as_literal() != Some("-"));
-            if let Some(file) = file {
-                operand_effect(
+            let input = match file {
+                Some(file) => CodeInput::File(operand_effect(
                     builder,
                     ctx,
                     model_node,
@@ -108,17 +124,10 @@ impl CommandModel for Osascript {
                     file,
                     "filesystem.read",
                     Default::default(),
-                );
-            }
-            code_execution(
-                RequestAssurance::Conservative,
-                builder,
-                ctx,
-                model_node,
-                file.map(|_| i as u32),
-                if file.is_some() { "file" } else { "stdin" },
-                Default::default(),
-            );
+                )),
+                None => CodeInput::Stdin,
+            };
+            declare_code_input(builder, ctx, model_node, input);
             osascript_boundary(
                 builder,
                 model_node,
@@ -175,6 +184,10 @@ impl CommandModel for Osascript {
                     );
                 }
                 "osascript program in a language other than AppleScript"
+            }
+            Some(source) if source.trim().eq_ignore_ascii_case("the clipboard") => {
+                super::clipboard::clipboard_stdout(builder, ctx, model_node);
+                return;
             }
             Some(source) => {
                 let mut dynamic = false;

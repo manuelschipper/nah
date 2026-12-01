@@ -1,0 +1,34 @@
+summary = "Blocks adding a dependency one typing slip from a package the project already has, at any version."
+
+replaces = []
+
+description = '''
+This rule stops the agent from adding a dependency whose name is one typing
+slip from a package the project has, whatever version it names or none. It
+reads the same installs and manifests, and uses the same comparison and
+exemptions, as `untrusted-code/lookalike-package`, which blocks only a
+lookalike at a version the project has of the package it imitates.
+'''
+
+limits = '''
+Many real packages sit one edit from a popular one (`react` and `preact`,
+`cookie` and `cookies`), so this rule also blocks real packages the user
+asked for. The limits of `untrusted-code/lookalike-package` apply.
+'''
+
+default_reason = '''
+It is off by default because of those real neighbours: of the 389 pairs of
+real packages one edit apart among the 5,000 most downloaded on PyPI and on
+npm (November 2026), 133 would block on their names alone.
+'''
+
+kind = "mistake"
+
+next_step = "Check the spelling against the package the project already has; it is probably that one."
+
+passes = []
+
+[[blocks]]
+row = "lookalike-package.pip-install-unpinned-typo-strict"
+why = "`reqeusts` imitates the installed `requests`, with no version."
+tui = true

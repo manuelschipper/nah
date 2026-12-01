@@ -1,8 +1,5 @@
-//! Coverage for the coreutils reader/writer models in
-//! `crates/effinterp-engine/src/models/coreutils.rs`: the common file-reading
-//! commands (cat, sort, wc, grep, less, more, base64) plus a few
-//! spot-checks on the acceptance examples for commands modeled elsewhere
-//! (cp, find, chmod) to confirm they still compose correctly.
+//! Coverage for the command models registered in `src/models/coreutils.rs`
+//! and for related file reads, writes and metadata effects from other models.
 
 use effinterp_engine::Engine;
 use effinterp_proto::{
@@ -21,6 +18,254 @@ fn analyze(argv: &[&str], cwd: Option<&str>) -> Plan {
         .unwrap();
     validate_plan(&plan).unwrap_or_else(|e| panic!("invalid plan for {argv:?}: {e:?}"));
     plan
+}
+
+#[test]
+fn long_option_prefixes_preserve_effect_targets_and_report_ambiguity() {
+    use effinterp_proto::OsDialect;
+    let engine = Engine::new();
+    let plan = |argv: &[&str]| {
+        engine
+            .analyze(&Subject::Exec {
+                argv: argv.iter().map(|word| (*word).to_string()).collect(),
+                cwd: Some("/work".into()),
+                context: HostContext {
+                    os_dialect: OsDialect::Linux,
+                    ..Default::default()
+                },
+            })
+            .unwrap()
+    };
+    for argv in [
+        &["sort", "--outp", "sorted", "notes"][..],
+        &["sort", "--outpu=sorted", "notes"][..],
+        &["sort", "--ver", "--outpu=sorted", "notes"][..],
+    ] {
+        let plan = plan(argv);
+        assert_eq!(
+            resources(&plan, "filesystem.read"),
+            ["/work/notes"],
+            "{argv:?}"
+        );
+        assert_eq!(
+            resources(&plan, "filesystem.write"),
+            ["/work/sorted"],
+            "{argv:?}"
+        );
+        let ambiguous = plan.boundaries.iter().any(|boundary| {
+            boundary.reason == effinterp_proto::BoundaryReason::UNRECOGNIZED_ARGUMENTS
+                && boundary
+                    .detail
+                    .as_deref()
+                    .is_some_and(|detail| detail.contains("--ver"))
+        });
+        assert_eq!(ambiguous, argv.contains(&"--ver"), "{argv:?}");
+    }
+    let help = plan(&["sort", "--outpu=sorted", "--hel", "notes"]);
+    assert!(resources(&help, "filesystem.write").is_empty());
+    let grep = plan(&["grep", "--exclude=pattern", "word", "notes"]);
+    assert_eq!(resources(&grep, "filesystem.read"), ["/work/notes"]);
+
+    let cp = plan(&["cp", "--target-dir=dest", "notes"]);
+    assert_eq!(resources(&cp, "filesystem.read"), ["/work/notes"]);
+    assert_eq!(resources(&cp, "filesystem.write"), ["/work/dest/notes"]);
+}
+
+#[test]
+fn homebrew_names_select_gnu_parsers_on_macos() {
+    use effinterp_proto::OsDialect;
+    let engine = Engine::new();
+    let plan = |argv: &[&str]| {
+        engine
+            .analyze(&Subject::Exec {
+                argv: argv.iter().map(|word| (*word).to_string()).collect(),
+                cwd: Some("/work".into()),
+                context: HostContext {
+                    os_dialect: OsDialect::Macos,
+                    ..Default::default()
+                },
+            })
+            .unwrap()
+    };
+    let bsd_cp = plan(&["/bin/cp", "--target-dir=dest", "notes"]);
+    assert!(resources(&bsd_cp, "filesystem.write").is_empty());
+    let gnu_cp = plan(&["/opt/homebrew/bin/gcp", "--target-dir=dest", "notes"]);
+    assert_eq!(resources(&gnu_cp, "filesystem.write"), ["/work/dest/notes"]);
+
+    let date = plan(&["gdate", "-f", "notes"]);
+    assert_eq!(resources(&date, "filesystem.read"), ["/work/notes"]);
+    let sed = plan(&["gsed", "--in-plac", "--expres=1d", "notes"]);
+    assert_eq!(resources(&sed, "filesystem.write"), ["/work/notes"]);
+    let xargs = plan(&["gxargs", "--arg-f=notes", "echo"]);
+    assert_eq!(resources(&xargs, "filesystem.read"), ["/work/notes"]);
+    let objcopy = plan(&["gobjcopy", "input.o", "output.o"]);
+    assert_eq!(resources(&objcopy, "filesystem.read"), ["/work/input.o"]);
+    assert_eq!(resources(&objcopy, "filesystem.write"), ["/work/output.o"]);
+    assert!(!has_boundary(&objcopy, "unmodeled_command"));
+    let objcopy_output = plan(&["gobjcopy", "--outp", "binary", "input.o", "output.o"]);
+    assert_eq!(
+        resources(&objcopy_output, "filesystem.read"),
+        ["/work/input.o"]
+    );
+    assert_eq!(
+        resources(&objcopy_output, "filesystem.write"),
+        ["/work/output.o"]
+    );
+    assert!(!has_boundary(&objcopy_output, "unrecognized_arguments"));
+    let objcopy_ambiguous = plan(&["gobjcopy", "--he", "input.o", "output.o"]);
+    assert_eq!(
+        resources(&objcopy_ambiguous, "filesystem.write"),
+        ["/work/output.o"]
+    );
+    assert!(has_boundary(&objcopy_ambiguous, "unrecognized_arguments"));
+    let strip_output = plan(&["gstrip", "--output-fi", "output.o", "input.o"]);
+    assert_eq!(
+        resources(&strip_output, "filesystem.write"),
+        ["/work/output.o"]
+    );
+    let strip_ambiguous = plan(&["gstrip", "--output=output.o", "input.o"]);
+    assert_eq!(
+        resources(&strip_ambiguous, "filesystem.write"),
+        ["/work/input.o"]
+    );
+    assert!(has_boundary(&strip_ambiguous, "unrecognized_arguments"));
+    for option in ["--help", "--hel"] {
+        let apple = plan(&["/bin/ls", option, "notes"]);
+        assert_eq!(resources(&apple, "filesystem.read"), ["/work/notes"]);
+        assert!(has_boundary(&apple, "unrecognized_arguments"));
+        let gnu = plan(&["gls", option, "notes"]);
+        assert!(resources(&gnu, "filesystem.read").is_empty());
+        assert!(!has_boundary(&gnu, "unrecognized_arguments"));
+    }
+    let diff = plan(&["diff", "--ign", "notes", "copy"]);
+    assert!(has_boundary(&diff, "unrecognized_arguments"));
+    let diff = plan(&["diff", "--ignore-ca", "notes", "copy"]);
+    assert!(!has_boundary(&diff, "unrecognized_arguments"));
+    let cmp = plan(&["cmp", "--ver", "notes", "copy"]);
+    assert!(!has_boundary(&cmp, "unrecognized_arguments"));
+    assert!(has_boundary(
+        &plan(&["gindent", "notes"]),
+        "unmodeled_command"
+    ));
+}
+
+#[test]
+fn aliases_and_install_prefixes_retain_shell_copy_source() {
+    for (source, target) in [
+        ("cp notes copy", "/work/copy"),
+        ("gcp notes copy", "/work/copy"),
+        (
+            "install --mode=0644 --target-directory=dest notes",
+            "/work/dest/notes",
+        ),
+        (
+            "install --mod=0644 --target-direc dest notes",
+            "/work/dest/notes",
+        ),
+        (
+            "ginstall --mod=0644 --target-direc=dest notes",
+            "/work/dest/notes",
+        ),
+    ] {
+        let plan = Engine::new()
+            .analyze(&Subject::Shell {
+                source: source.into(),
+                cwd: Some("/work".into()),
+                context: HostContext {
+                    os_dialect: effinterp_proto::OsDialect::Linux,
+                    ..Default::default()
+                },
+            })
+            .unwrap();
+        validate_plan(&plan).unwrap();
+        assert_eq!(
+            attr_for(&plan, "filesystem.write", target, "copied_source"),
+            Some(AttrValue::String("/work/notes".into())),
+            "{source}"
+        );
+    }
+}
+
+#[test]
+fn apple_short_options_depend_on_the_selected_executable() {
+    let engine = Engine::new();
+    for (base, system, gnu, args, operation) in [
+        (
+            "chmod",
+            "/bin/chmod",
+            "gchmod",
+            &["000", "notes"][..],
+            "filesystem.metadata",
+        ),
+        (
+            "chown",
+            "/usr/sbin/chown",
+            "gchown",
+            &["root", "notes"][..],
+            "filesystem.metadata",
+        ),
+        (
+            "chgrp",
+            "/usr/bin/chgrp",
+            "gchgrp",
+            &["wheel", "notes"][..],
+            "filesystem.metadata",
+        ),
+        ("rm", "/bin/rm", "grm", &["notes"][..], "filesystem.delete"),
+    ] {
+        for (program, recursive, nonrecursive, unknown) in [
+            (system, false, true, true),
+            (base, true, true, true),
+            (gnu, true, false, false),
+        ] {
+            let plan = engine
+                .analyze(&Subject::Exec {
+                    argv: [program, "--rec"]
+                        .into_iter()
+                        .chain(args.iter().copied())
+                        .map(str::to_owned)
+                        .collect(),
+                    cwd: Some("/work".into()),
+                    context: HostContext {
+                        os_dialect: effinterp_proto::OsDialect::Macos,
+                        ..Default::default()
+                    },
+                })
+                .unwrap();
+            validate_plan(&plan).unwrap();
+            let effects = plan.effects.iter().filter(|effect| {
+                effect.operation.0 == operation && render(&effect.resource) == "/work/notes"
+            });
+            let is_recursive = |effect: &effinterp_proto::Effect| {
+                effect.attributes.get("recursive") == Some(&AttrValue::Bool(true))
+            };
+            assert_eq!(effects.clone().any(is_recursive), recursive, "{program}");
+            assert_eq!(
+                effects.clone().any(|effect| !is_recursive(effect)),
+                nonrecursive,
+                "{program}"
+            );
+            if operation == "filesystem.metadata" {
+                assert!(
+                    effects.clone().all(|effect| {
+                        effect.attributes.get("action") == Some(&AttrValue::String(base.into()))
+                    }),
+                    "{program}"
+                );
+            }
+            assert_eq!(
+                plan.boundaries.iter().any(|boundary| {
+                    boundary.reason == effinterp_proto::BoundaryReason::UNRECOGNIZED_ARGUMENTS
+                        && boundary
+                            .detail
+                            .as_deref()
+                            .is_some_and(|detail| detail.contains("--rec"))
+                }),
+                unknown,
+                "{program}"
+            );
+        }
+    }
 }
 
 fn analyze_shell(source: &str, cwd: Option<&str>) -> Plan {
@@ -159,6 +404,8 @@ fn cat_reads_file_operand() {
         "cat ./secrets*",
         "cat -- $FILES",
         "cat -- -*",
+        // An option the model does not know is read as absent.
+        "cat --unknown a.txt",
     ] {
         let plan = analyze_shell(source, Some("/w"));
         assert!(
@@ -168,12 +415,7 @@ fn cat_reads_file_operand() {
             "{source}"
         );
     }
-    for source in [
-        "cat $OPTIONS a.txt",
-        "cat -* a.txt",
-        "cat * a.txt",
-        "cat --unknown a.txt",
-    ] {
+    for source in ["cat $OPTIONS a.txt", "cat -* a.txt", "cat * a.txt"] {
         let plan = analyze_shell(source, Some("/w"));
         assert!(
             stdout_reads(&plan)
@@ -201,6 +443,207 @@ fn cat_reads_file_operand() {
             stdout_reads(&plan),
             vec![("/w/a.txt".into(), Exact)],
             "{flag}"
+        );
+    }
+    // Option spellings after the first operand may be filenames.
+    for argv in [
+        &["cat", "a.txt", "--help"] as &[&str],
+        &["cat", "-n", "a.txt", "--version"],
+        &["cat", "a.txt", "--", "--help"],
+    ] {
+        let plan = analyze(argv, Some("/w"));
+        assert!(has_effect(&plan, "filesystem.read", "/w/a.txt"), "{argv:?}");
+        assert!(
+            has_effect(
+                &plan,
+                "filesystem.read",
+                &format!("/w/{}", argv.last().unwrap())
+            ),
+            "{argv:?}"
+        );
+    }
+    for argv in [
+        &["cat", "--help", "a.txt"] as &[&str],
+        &["cat", "--version", "a.txt"],
+        &["cat", "-n", "--help", "a.txt"],
+    ] {
+        use effinterp_proto::OsDialect::{Linux, Macos, Unknown};
+        for dialect in [Linux, Macos, Unknown] {
+            let plan = Engine::new()
+                .analyze(&Subject::Exec {
+                    argv: argv.iter().map(|word| word.to_string()).collect(),
+                    cwd: Some("/w".into()),
+                    context: HostContext {
+                        os_dialect: dialect,
+                        ..HostContext::default()
+                    },
+                })
+                .unwrap();
+            assert_eq!(
+                has_effect(&plan, "filesystem.read", "/w/a.txt"),
+                dialect != Linux,
+                "{dialect:?} {argv:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn cat_and_rm_stop_at_the_selected_getopt_boundary() {
+    use effinterp_proto::OsDialect::{Linux, Macos};
+    let plan = |dialect, posix: bool, argv: &[&str]| {
+        Engine::new()
+            .analyze(&Subject::Exec {
+                argv: argv.iter().map(ToString::to_string).collect(),
+                cwd: Some("/w".into()),
+                context: HostContext {
+                    os_dialect: dialect,
+                    env: posix
+                        .then(|| ("POSIXLY_CORRECT".into(), String::new()))
+                        .into_iter()
+                        .collect(),
+                    ..HostContext::default()
+                },
+            })
+            .unwrap()
+    };
+    for (program, operation) in [
+        ("/bin/cat", "filesystem.read"),
+        ("/bin/rm", "filesystem.delete"),
+    ] {
+        let gnu = plan(Linux, false, &[program, "notes", "--hel", "--unseen"]);
+        assert!(!has_effect(&gnu, operation, "/w/notes"));
+        assert!(gnu.boundaries.is_empty());
+        for (dialect, posix) in [(Macos, false), (Linux, true)] {
+            let stopped = plan(dialect, posix, &[program, "notes", "--hel"]);
+            assert!(has_effect(&stopped, operation, "/w/notes"));
+            assert!(has_effect(&stopped, operation, "/w/--hel"));
+        }
+        for (dialect, flag) in [(Macos, "--help"), (Linux, "--help=extra")] {
+            let rejected = plan(dialect, false, &[program, flag, "notes"]);
+            assert!(has_effect(&rejected, operation, "/w/notes"));
+            assert!(rejected.boundaries.iter().any(|boundary| {
+                boundary.reason == effinterp_proto::BoundaryReason::UNRECOGNIZED_ARGUMENTS
+            }));
+        }
+    }
+    let locked = plan(Macos, false, &["/bin/cat", "-nl", "notes"]);
+    assert!(has_effect(&locked, "filesystem.read", "/w/notes"));
+    assert!(
+        locked
+            .boundaries
+            .iter()
+            .any(|boundary| { boundary.reason == effinterp_proto::BoundaryReason::MODEL_COVERAGE })
+    );
+    let never = plan(Linux, false, &["/bin/rm", "-ri", "--int=n", "notes"]);
+    assert_eq!(attr(&never, "filesystem.delete", "interactive"), None);
+    let always = plan(Linux, false, &["/bin/rm", "-rf", "--int=y", "notes"]);
+    assert_eq!(
+        attr(&always, "filesystem.delete", "interactive"),
+        Some(AttrValue::Bool(true))
+    );
+    assert_eq!(attr(&always, "filesystem.delete", "force"), None);
+    let apple = plan(Macos, false, &["/bin/rm", "-rP", "notes"]);
+    assert!(has_effect(&apple, "filesystem.delete", "/w/notes"));
+    assert_eq!(
+        attr(&apple, "filesystem.delete", "recursive"),
+        Some(AttrValue::Bool(true))
+    );
+    assert!(apple.boundaries.is_empty());
+    for dialect in [Linux, Macos] {
+        let empty = plan(dialect, false, &["/bin/rm", "-f"]);
+        assert!(resources(&empty, "filesystem.delete").is_empty());
+        assert!(empty.boundaries.is_empty());
+    }
+}
+
+#[test]
+fn apple_rm_prompts_once_for_existing_entries_and_recursive_directories() {
+    use effinterp_engine::{ObservationBudget, ObservationResolver};
+    use effinterp_proto::{
+        Fact, ObservationOutcome, ObservationQuery, ObservationRefusal, OsDialect, PathFact,
+        PathKind, PathTarget,
+    };
+    use std::sync::Arc;
+
+    struct RmEntries;
+    impl ObservationResolver for RmEntries {
+        fn observe(&self, query: &ObservationQuery, _: ObservationBudget) -> ObservationOutcome {
+            let ObservationQuery::Path { path } = query else {
+                return ObservationOutcome::Refused(ObservationRefusal::Unobserved);
+            };
+            let kind = match path.as_str() {
+                "/w/notes" => PathKind::File,
+                "/w/tree" => PathKind::Directory,
+                "/w/unknown" => return ObservationOutcome::Refused(ObservationRefusal::Unobserved),
+                _ => PathKind::Missing,
+            };
+            ObservationOutcome::Path(PathFact {
+                entry: path.clone(),
+                kind,
+                followed: Fact::Known(PathTarget {
+                    path: path.clone(),
+                    kind: Fact::Known(kind),
+                }),
+                link_text: None,
+                executable: None,
+                folds_case: None,
+            })
+        }
+    }
+    for (dialect, options, targets, prompts, unresolved) in [
+        (OsDialect::Macos, "-rI", &["notes"][..], false, false),
+        (OsDialect::Macos, "-rI", &["tree"][..], true, false),
+        (OsDialect::Macos, "-rI", &["unknown"][..], true, true),
+        (
+            OsDialect::Macos,
+            "-I",
+            &["notes", "missing1", "missing2", "missing3"][..],
+            false,
+            false,
+        ),
+        (
+            OsDialect::Macos,
+            "-I",
+            &["notes", "notes", "notes", "notes"][..],
+            true,
+            false,
+        ),
+        (OsDialect::Linux, "-rI", &["notes"][..], true, false),
+    ] {
+        let plan = Engine::new()
+            .analyze_with_observations(
+                &Subject::Exec {
+                    argv: ["/bin/rm", options]
+                        .into_iter()
+                        .chain(targets.iter().copied())
+                        .map(str::to_owned)
+                        .collect(),
+                    cwd: Some("/w".into()),
+                    context: HostContext {
+                        os_dialect: dialect,
+                        ..HostContext::default()
+                    },
+                },
+                None,
+                None,
+                Some(Arc::new(RmEntries)),
+            )
+            .unwrap();
+        assert!(!resources(&plan, "filesystem.delete").is_empty());
+        assert_eq!(
+            attr(&plan, "filesystem.delete", "interactive"),
+            prompts.then_some(AttrValue::Bool(true)),
+            "{dialect:?} {options} {targets:?}",
+        );
+        assert_eq!(
+            plan.boundaries.iter().any(|boundary| {
+                boundary
+                    .detail
+                    .as_deref()
+                    .is_some_and(|detail| detail.contains("rm -I"))
+            }),
+            unresolved,
         );
     }
 }
@@ -350,22 +793,36 @@ fn sort_files0_control_is_program_input_without_claiming_indirect_content() {
         Some(AttrValue::String("program_input".into()))
     );
 
-    for argv in [
-        &["sort", "--files0-from=list", "input.txt"][..],
-        &["sort", "--files0-from"][..],
-        &["sort", "--files0-from="][..],
-        &["sort", "--reverse=garbage", "--files0-from=list"][..],
+    for (argv, reads) in [
+        (
+            &["sort", "--files0-from=list", "input.txt"][..],
+            vec!["/w/list", "/w/input.txt"],
+        ),
+        (
+            &["sort", "--files0-from", "list", "--", "input.txt"][..],
+            vec!["/w/list", "/w/input.txt"],
+        ),
+        (&["sort", "--files0-from"][..], vec![]),
+        (
+            &["sort", "--files0-from=", "input.txt"][..],
+            vec!["/w/input.txt"],
+        ),
+        (
+            &["sort", "--reverse=garbage", "--files0-from=list"][..],
+            vec!["/w/list"],
+        ),
     ] {
         let invalid = analyze(argv, Some("/w"));
-        assert!(
-            resources(&invalid, "filesystem.read").is_empty(),
-            "{argv:?}"
-        );
+        assert_eq!(resources(&invalid, "filesystem.read"), reads, "{argv:?}");
         assert!(has_boundary(&invalid, "unrecognized_arguments"), "{argv:?}");
     }
 
-    let conflicting = analyze(&["sort", "-n", "-h", "--files0-from=list"], Some("/w"));
+    let conflicting = analyze(
+        &["sort", "-n", "-h", "--files0-from=list", "-o", "out"],
+        Some("/w"),
+    );
     assert!(has_effect(&conflicting, "filesystem.read", "/w/list"));
+    assert!(has_effect(&conflicting, "filesystem.write", "/w/out"));
     assert_eq!(
         attr_for(&conflicting, "filesystem.read", "/w/list", "access_purpose"),
         None
@@ -387,6 +844,42 @@ fn wc_reads_file_operands() {
     let plan = analyze(&["wc", "-l", "a.txt", "b.txt"], Some("/w"));
     assert!(has_effect(&plan, "filesystem.read", "/w/a.txt"));
     assert!(has_effect(&plan, "filesystem.read", "/w/b.txt"));
+
+    for option in ["--debug", "--deb"] {
+        let plan = analyze(&["gwc", option, "-l", "a.txt"], Some("/w"));
+        assert_eq!(resources(&plan, "filesystem.read"), ["/w/a.txt"]);
+        assert!(attr(&plan, "process.exec", "argument_rejection").is_none());
+        assert!(has_boundary(&plan, "unrecognized_arguments"));
+    }
+}
+
+#[test]
+fn grep_and_wc_read_dashed_filenames_after_options_stop() {
+    for source in [
+        "/usr/bin/wc data --appendix",
+        "POSIXLY_CORRECT=1 gwc data --appendix",
+        "POSIXLY_CORRECT=1 ggrep needle data --appendix",
+    ] {
+        let plan = Engine::new()
+            .analyze(&Subject::Shell {
+                source: source.into(),
+                cwd: Some("/w".into()),
+                context: HostContext {
+                    os_dialect: effinterp_proto::OsDialect::Macos,
+                    ..Default::default()
+                },
+            })
+            .unwrap();
+        assert_eq!(
+            resources(&plan, "filesystem.read"),
+            ["/w/data", "/w/--appendix"],
+            "{source}"
+        );
+        assert!(
+            attr(&plan, "process.exec", "argument_rejection").is_none(),
+            "{source}"
+        );
+    }
 }
 
 #[test]
@@ -430,8 +923,64 @@ fn grep_pattern_file_is_read_too() {
 }
 
 #[test]
+fn grep_long_dereference_uses_the_selected_executable() {
+    let engine = Engine::new();
+    for option in ["--dereference-recursive", "--dereference-rec"] {
+        for (program, follows, unestablished) in [
+            ("/usr/bin/grep", false, false),
+            ("grep", true, true),
+            ("ggrep", true, false),
+        ] {
+            let plan = engine
+                .analyze(&Subject::Exec {
+                    argv: [program, option, "TODO", "src"].map(str::to_owned).to_vec(),
+                    cwd: Some("/work".into()),
+                    context: HostContext {
+                        os_dialect: effinterp_proto::OsDialect::Macos,
+                        ..Default::default()
+                    },
+                })
+                .unwrap();
+            validate_plan(&plan).unwrap();
+            assert!(has_effect(&plan, "filesystem.read", "/work/src"));
+            assert_eq!(
+                plan.effects.iter().any(|effect| {
+                    effect.operation.as_str() == "filesystem.read"
+                        && effect.attributes.get("recursive") == Some(&AttrValue::Bool(true))
+                        && effect.attributes.get("follow_links") == Some(&AttrValue::Bool(true))
+                }),
+                follows,
+                "{program} {option}"
+            );
+            assert_eq!(
+                has_boundary(&plan, "unrecognized_arguments"),
+                unestablished,
+                "{program} {option}"
+            );
+            assert_eq!(
+                attr(&plan, "process.exec", "argument_rejection").is_some(),
+                program == "/usr/bin/grep",
+                "{program} {option}"
+            );
+            assert_eq!(
+                has_boundary(&plan, "environment_configuration"),
+                unestablished,
+                "{program} {option}"
+            );
+        }
+    }
+}
+
+#[test]
 fn grep_color_options_leave_the_pattern_and_files_as_operands() {
-    for option in ["--color", "--colour", "--color=always", "--colour=never"] {
+    for option in [
+        "--color",
+        "--colour",
+        "--color=always",
+        "--colour=never",
+        "--colo",
+        "--colo=never",
+    ] {
         let plan = analyze(&["grep", option, "needle", "a.txt"], Some("/w"));
         assert_eq!(
             resources(&plan, "filesystem.read"),
@@ -568,18 +1117,22 @@ fn grep_context_and_abbreviations_keep_recursive_content_reads() {
 
 #[test]
 fn grep_unknown_options_preserve_possible_files_and_implicit_recursive_root() {
-    for (source, path) in [
-        ("grep -r --line-buffered needle src", "/w/src"),
-        ("grep -r --group-separator SEP needle src", "/w/src"),
-        ("grep -r --group-separator needle .env", "/w/.env"),
-        ("grep -r --line-buffered needle", "/w"),
-        ("grep -r --group-separator SEP needle", "/w"),
-        ("grep -rnTOKEN .", "/w"),
-        ("grep -r --context 1 needle src", "/w/src"),
-        ("grep -r --context needle .env", "/w/.env"),
-        ("grep -r --context needle", "/w"),
-        ("grep --context -r needle src", "/w/src"),
-        ("grep --context --context -r needle src", "/w/src"),
+    // The third field says whether the command passes the files it reads on:
+    // an option word the model lists as unknown is read as absent, so the
+    // command without it does; a cluster or a value the model cannot place
+    // passes nothing.
+    for (source, path, passes_on) in [
+        ("grep -r --line-buffered needle src", "/w/src", true),
+        ("grep -r --group-separator SEP needle src", "/w/src", true),
+        ("grep -r --group-separator needle .env", "/w/.env", true),
+        ("grep -r --line-buffered needle", "/w", true),
+        ("grep -r --group-separator SEP needle", "/w", true),
+        ("grep -rnTOKEN .", "/w", false),
+        ("grep -r --context 1 needle src", "/w/src", false),
+        ("grep -r --context needle .env", "/w/.env", false),
+        ("grep -r --context needle", "/w", false),
+        ("grep --context -r needle src", "/w/src", false),
+        ("grep --context --context -r needle src", "/w/src", false),
     ] {
         let plan = analyze_shell(source, Some("/w"));
         assert!(!plan.boundaries.is_empty(), "{source}");
@@ -594,13 +1147,18 @@ fn grep_unknown_options_preserve_possible_files_and_implicit_recursive_root() {
             Some(AttrValue::String("program_input".into())),
             "{source}"
         );
-        assert!(stdout_reads(&plan).is_empty(), "{source}");
+        assert_eq!(!stdout_reads(&plan).is_empty(), passes_on, "{source}");
     }
     let invalid = analyze(
         &["grep", "-r", "--inv=garbage", "needle", "src"],
         Some("/w"),
     );
-    assert!(resources(&invalid, "filesystem.read").is_empty());
+    assert_eq!(resources(&invalid, "filesystem.read"), vec!["/w/src"]);
+    assert_eq!(
+        attr_for(&invalid, "filesystem.read", "/w/src", "recursive"),
+        Some(AttrValue::Bool(true))
+    );
+    assert!(stdout_reads(&invalid).is_empty());
     assert!(has_boundary(&invalid, "unrecognized_arguments"));
 }
 
@@ -666,7 +1224,7 @@ fn grep_control_files_are_program_inputs_and_control_dash_is_stdin() {
 }
 
 #[test]
-fn grep_invalid_control_grammar_does_not_certify_program_inputs() {
+fn grep_retains_named_inputs_when_an_output_option_rejects_a_value() {
     let missing = analyze(&["grep", "-f"], Some("/w"));
     assert!(resources(&missing, "filesystem.read").is_empty());
     assert!(has_boundary(&missing, "unrecognized_arguments"));
@@ -680,41 +1238,34 @@ fn grep_invalid_control_grammar_does_not_certify_program_inputs() {
         assert!(has_boundary(&plan, "unrecognized_arguments"), "{argv:?}");
     }
 
-    let invalid_attached = analyze(
+    for argv in [
         &[
             "grep",
             "--ignore-case=garbage",
             "--exclude-from=.env",
             "TODO",
             "file",
-        ],
-        Some("/w"),
-    );
-    assert!(resources(&invalid_attached, "filesystem.read").is_empty());
-    assert!(has_boundary(&invalid_attached, "unrecognized_arguments"));
-
-    let earlier_control = analyze(
+        ][..],
         &[
             "grep",
             "--exclude-from=.env",
             "--ignore-case=garbage",
             "TODO",
+            "--",
             "file",
-        ],
-        Some("/w"),
-    );
-    assert!(has_effect(&earlier_control, "filesystem.read", "/w/.env"));
-    assert_eq!(
-        attr_for(
-            &earlier_control,
-            "filesystem.read",
-            "/w/.env",
-            "access_purpose"
-        ),
-        None
-    );
-    assert!(!has_effect(&earlier_control, "filesystem.read", "/w/file"));
-    assert!(has_boundary(&earlier_control, "unrecognized_arguments"));
+        ][..],
+        &["grep", "--line-number=garbage", "-f", ".env", "--", "file"][..],
+    ] {
+        let plan = analyze(argv, Some("/w"));
+        for input in ["/w/.env", "/w/file"] {
+            assert_eq!(
+                attr_for(&plan, "filesystem.read", input, "access_purpose"),
+                Some(AttrValue::String("program_input".into())),
+                "{argv:?}"
+            );
+        }
+        assert!(has_boundary(&plan, "unrecognized_arguments"), "{argv:?}");
+    }
 
     for argv in [
         &["grep", "-E", "-F", "-f", "patterns.txt", "a.txt"][..],
@@ -900,8 +1451,10 @@ fn less_reads_lesskey_values_but_not_search_patterns() {
         "filesystem.read",
         "/home/test/.ssh/id_rsa"
     ));
-    let plan = analyze(&["less", "-p", "x"], Some("/w"));
-    assert!(resources(&plan, "filesystem.read").is_empty());
+    for flag in ["-p", "--pattern", "--patt"] {
+        let plan = analyze(&["less", flag, "x"], Some("/w"));
+        assert!(resources(&plan, "filesystem.read").is_empty());
+    }
 }
 
 #[test]
@@ -946,15 +1499,116 @@ fn base32_and_rev_preserve_sensitive_input_to_network_sinks() {
 }
 
 #[test]
-fn unknown_flag_is_a_boundary_not_a_silent_drop() {
-    let plan = analyze(&["sort", "--totally-made-up", "a.txt"], Some("/w"));
-    assert!(has_boundary(&plan, "unrecognized_arguments"));
-    // The recognized file operand is still attributed.
-    assert!(has_effect(&plan, "filesystem.read", "/w/a.txt"));
+fn unknown_flag_keeps_cut_and_sort_program_inputs() {
+    // A bare read without this purpose does not reach the disclosure guard.
+    for argv in [
+        &["sort", "--totally-made-up", "-o", "--help", "a.txt"][..],
+        &["cut", "--fields", "1", "a.txt", "--totally-made-up"],
+    ] {
+        let plan = analyze(argv, Some("/w"));
+        if argv[0] == "sort" {
+            assert!(attr(&plan, "process.exec", "argument_rejection").is_some());
+        } else {
+            assert!(has_boundary(&plan, "unrecognized_arguments"), "{argv:?}");
+        }
+        assert_eq!(
+            resources(&plan, "filesystem.read"),
+            ["/w/a.txt"],
+            "{argv:?}"
+        );
+        assert_eq!(
+            attr_for(&plan, "filesystem.read", "/w/a.txt", "access_purpose"),
+            Some(AttrValue::String("program_input".into())),
+            "{argv:?}"
+        );
+    }
+    let apple = Engine::new()
+        .analyze(&Subject::Exec {
+            argv: ["/usr/bin/cut", "-f1", "a.txt", "--help"]
+                .map(str::to_owned)
+                .to_vec(),
+            cwd: Some("/w".into()),
+            context: HostContext {
+                os_dialect: effinterp_proto::OsDialect::Macos,
+                ..Default::default()
+            },
+        })
+        .unwrap();
     assert_eq!(
-        attr_for(&plan, "filesystem.read", "/w/a.txt", "access_purpose"),
-        None
+        resources(&apple, "filesystem.read"),
+        ["/w/a.txt", "/w/--help"]
     );
+}
+
+#[test]
+fn rejected_reader_options_keep_the_accepted_operand_roles() {
+    for (argv, read) in [
+        (&["base64", "--totally-made-up", "input"][..], "/w/input"),
+        (
+            &["grep", "-m", "1", "--totally-made-up", "pattern", "input"][..],
+            "/w/input",
+        ),
+        (&["rev", "--totally-made-up", "input"][..], "/w/input"),
+        (&["sort", "--totally-made-up", "input"][..], "/w/input"),
+        (
+            &[
+                "sort",
+                "--files0-from",
+                "--reverse=invalid",
+                "--totally-made-up",
+            ][..],
+            "/w/--reverse=invalid",
+        ),
+        (
+            &[
+                "wc",
+                "--files0-from",
+                "--totally-made-up",
+                "--absent-option",
+            ][..],
+            "/w/--totally-made-up",
+        ),
+    ] {
+        let plan = analyze(argv, Some("/w"));
+        assert_eq!(resources(&plan, "filesystem.read"), [read], "{argv:?}");
+        assert_eq!(
+            attr_for(&plan, "filesystem.read", read, "access_purpose"),
+            Some(AttrValue::String("program_input".into())),
+            "{argv:?}",
+        );
+        let Some(AttrValue::String(rejection)) = attr(&plan, "process.exec", "argument_rejection")
+        else {
+            panic!("missing argument rejection for {argv:?}");
+        };
+        assert!(!rejection.contains(read.strip_prefix("/w/").unwrap()));
+    }
+
+    for argv in [
+        &["base64", "--", "--totally-made-up"][..],
+        &["rev", "input", "--totally-made-up"][..],
+    ] {
+        let plan = analyze(argv, Some("/w"));
+        assert!(
+            has_effect(&plan, "filesystem.read", "/w/--totally-made-up"),
+            "{argv:?}"
+        );
+        assert!(
+            attr(&plan, "process.exec", "argument_rejection").is_none(),
+            "{argv:?}"
+        );
+    }
+    let plan = analyze(
+        &[
+            "ggrep",
+            "--group-separator",
+            "--totally-made-up",
+            "pattern",
+            "input",
+        ],
+        Some("/w"),
+    );
+    assert!(has_boundary(&plan, "unrecognized_arguments"));
+    assert!(attr(&plan, "process.exec", "argument_rejection").is_none());
 }
 
 #[test]
@@ -973,6 +1627,74 @@ fn cut_reads_file_and_skips_selector_values() {
     assert!(has_effect(&plan, "filesystem.read", "/w/a.txt"));
     assert_eq!(resources(&plan, "filesystem.read"), vec!["/w/a.txt"]);
     assert!(!has_boundary(&plan, "unrecognized_arguments"));
+
+    // In the first-file grammar, a symbolic attached selector used to end
+    // option scanning and turn the delimiter and its value into file reads.
+    for selector in [r#"-f"$field""#, r#"-f "$field""#] {
+        let source = format!("read field; /usr/bin/cut --unknown {selector} -d : a.txt --help");
+        let plan = Engine::new()
+            .analyze(&Subject::Shell {
+                source: source.clone(),
+                cwd: Some("/w".into()),
+                context: HostContext {
+                    os_dialect: effinterp_proto::OsDialect::Macos,
+                    ..Default::default()
+                },
+            })
+            .unwrap();
+        assert_eq!(
+            resources(&plan, "filesystem.read"),
+            ["/w/a.txt", "/w/--help"],
+            "{source}"
+        );
+    }
+}
+
+#[test]
+fn gnu_cut_and_sort_stop_at_the_first_file_in_posix_mode() {
+    // Late -d and --output spell inputs in POSIX mode. Permuting them used
+    // to hide file reads and claim a write that sort would never perform.
+    for (source, reads, writes) in [
+        (
+            "gcut --unknown -f1 rows.tsv -d :",
+            &["/w/rows.tsv"][..],
+            &[][..],
+        ),
+        (
+            "POSIXLY_CORRECT= gcut --unknown -f1 rows.tsv -d :",
+            &["/w/rows.tsv", "/w/-d", "/w/:"][..],
+            &[][..],
+        ),
+        (
+            "gsort --unknown rows.tsv --output=sorted.txt",
+            &["/w/rows.tsv"][..],
+            &["/w/sorted.txt"][..],
+        ),
+        (
+            "POSIXLY_CORRECT=1 gsort --unknown rows.tsv --output=sorted.txt",
+            &["/w/rows.tsv", "/w/--output=sorted.txt"][..],
+            &[][..],
+        ),
+        (
+            "POSIXLY_CORRECT=1 _POSIX2_VERSION=200112 gsort rows.tsv -o sorted.txt",
+            &["/w/rows.tsv", "/w/-o", "/w/sorted.txt"][..],
+            &[][..],
+        ),
+        (
+            "POSIXLY_CORRECT=1 _POSIX2_VERSION=200809 gsort rows.tsv -o sorted.txt",
+            &["/w/rows.tsv"][..],
+            &["/w/sorted.txt"][..],
+        ),
+        (
+            "POSIXLY_CORRECT=1 _POSIX2_VERSION=200809 gsort -- rows.tsv -osorted.txt",
+            &["/w/rows.tsv", "/w/-osorted.txt"][..],
+            &[][..],
+        ),
+    ] {
+        let plan = analyze_shell(source, Some("/w"));
+        assert_eq!(resources(&plan, "filesystem.read"), reads, "{source}");
+        assert_eq!(resources(&plan, "filesystem.write"), writes, "{source}");
+    }
 }
 
 // ---- awk ----
@@ -987,6 +1709,11 @@ fn awk_program_only_is_a_pure_stream_filter() {
     ] {
         let plan = analyze(&argv, Some("/w"));
         assert!(resources(&plan, "filesystem.read").is_empty(), "{argv:?}");
+        assert_eq!(
+            attr(&plan, "process.code_execution", "source"),
+            Some(AttrValue::String("argument".into())),
+            "{argv:?}"
+        );
         assert!(
             plan.boundaries.is_empty(),
             "{argv:?}: {:?}",
@@ -1022,6 +1749,43 @@ fn patch_and_vim_distinguish_inputs_from_write_targets() {
         vec!["/w/fix.patch", "/w/target"]
     );
     assert_eq!(resources(&patch, "filesystem.write"), vec!["/w/target"]);
+
+    for argv in [
+        &["patch", "--dry-run", "--input=fix.patch", "--", "target"][..],
+        &[
+            "patch",
+            "--dry-run",
+            "--future",
+            "--input=fix.patch",
+            "--",
+            "target",
+        ][..],
+        &[
+            "patch",
+            "-ifix.patch",
+            "--future=1",
+            "--dry-run",
+            "--",
+            "target",
+        ][..],
+    ] {
+        let patch = analyze(argv, Some("/w"));
+        assert_eq!(
+            resources(&patch, "filesystem.read"),
+            vec!["/w/fix.patch", "/w/target"],
+            "{argv:?}"
+        );
+        assert!(resources(&patch, "filesystem.write").is_empty(), "{argv:?}");
+    }
+    let invalid_preview = analyze(
+        &["patch", "--dry-run=no", "--", "target", "fix.patch"],
+        Some("/w"),
+    );
+    assert_eq!(
+        resources(&invalid_preview, "filesystem.write"),
+        vec!["/w/target"]
+    );
+    assert!(has_boundary(&invalid_preview, "unrecognized_arguments"));
 
     for editor in ["vim", "vi", "nvim"] {
         let write = analyze(&[editor, "-es", "-c", "wq", "target"], Some("/w"));
@@ -1382,9 +2146,15 @@ fn awk_getline_and_output_redirections_name_their_files() {
 
 #[test]
 fn awk_program_file_is_read_and_bounded() {
+    let plan = analyze_shell("printf '{print}' | awk -f -", Some("/w"));
+    assert_eq!(
+        attr(&plan, "process.code_execution", "source"),
+        Some(AttrValue::String("stdin".into()))
+    );
     for argv in [
         &["awk", "-f", "prog.awk", "data"][..],
         &["mawk", "-W", "exec", "prog.awk", "data"][..],
+        &["mawk", "-W", "eXeC", "prog.awk", "data"][..],
     ] {
         let plan = analyze(argv, Some("/w"));
         assert!(
@@ -1392,7 +2162,196 @@ fn awk_program_file_is_read_and_bounded() {
             "{argv:?}"
         );
         assert!(has_effect(&plan, "filesystem.read", "/w/data"), "{argv:?}");
-        assert!(has_boundary(&plan, "unparsed_script"), "{argv:?}");
+        assert!(has_boundary(&plan, "unrecoverable_source"), "{argv:?}");
+    }
+
+    // Once awk has a data operand, subsequent option-like words are inputs.
+    for command in ["mawk", "gawk"] {
+        let plan = analyze(
+            &[command, "-f", "./prog.awk", "data", "-f", "extra.awk"],
+            Some("/w"),
+        );
+        for path in ["/w/data", "/w/-f", "/w/extra.awk"] {
+            assert_eq!(
+                attr_for(&plan, "filesystem.read", path, "access_purpose"),
+                Some(AttrValue::String("program_input".into())),
+                "{command} {path}"
+            );
+        }
+    }
+
+    for argv in [
+        &["gawk", "-E", "./prog.awk", "--version", "data"][..],
+        &["gawk", "-E./prog.awk", "--version", "data"],
+        &["gawk", "--exec=./prog.awk", "--version", "data"],
+    ] {
+        let plan = analyze(argv, Some("/w"));
+        assert_eq!(
+            resources(&plan, "filesystem.read"),
+            ["/w/prog.awk", "/w/--version", "/w/data"],
+            "{argv:?}"
+        );
+        assert_eq!(
+            resources(&plan, "process.code_execution").len(),
+            1,
+            "{argv:?}"
+        );
+    }
+
+    for options in [&["-W", "dump"][..], &["-Wd"], &["-WD"]] {
+        let argv: Vec<_> = ["mawk"]
+            .into_iter()
+            .chain(options.iter().copied())
+            .chain(["-f", "prog.awk", "data"])
+            .collect();
+        let plan = analyze(&argv, Some("/w"));
+        assert_eq!(resources(&plan, "filesystem.read"), ["/w/prog.awk"]);
+        assert!(resources(&plan, "process.code_execution").is_empty());
+        assert_eq!(stdout_reads(&plan).len(), 1);
+    }
+
+    for options in [
+        &["-W", "help"][..],
+        &["-W", "Help"],
+        &["-W", "USAGE"],
+        &["-Wusage"],
+        &["-Wv"],
+        &["-WV"],
+    ] {
+        let argv: Vec<_> = ["mawk", "-f", "prog.awk"]
+            .into_iter()
+            .chain(options.iter().copied())
+            .chain(["data"])
+            .collect();
+        let plan = analyze(&argv, Some("/w"));
+        assert!(resources(&plan, "filesystem.read").is_empty(), "{argv:?}");
+        assert!(
+            resources(&plan, "process.code_execution").is_empty(),
+            "{argv:?}"
+        );
+        assert!(plan.boundaries.is_empty(), "{argv:?}");
+    }
+
+    let plan = analyze(
+        &["mawk", "-e", "{ print }", "-f", "prog.awk", "data"],
+        Some("/w"),
+    );
+    assert_eq!(
+        resources(&plan, "filesystem.read"),
+        ["/w/prog.awk", "/w/data"]
+    );
+    let sources: Vec<_> = plan
+        .effects
+        .iter()
+        .filter(|effect| effect.operation.as_str() == "process.code_execution")
+        .filter_map(|effect| effect.attributes.get("source"))
+        .collect();
+    assert_eq!(
+        sources,
+        [
+            &AttrValue::String("argument".into()),
+            &AttrValue::String("file".into())
+        ]
+    );
+    assert!(attr(&plan, "process.exec", "argument_rejection").is_some());
+}
+
+#[test]
+fn awk_informational_options_respect_dialect_and_operand_boundaries() {
+    let analyze_macos = |argv: &[&str]| {
+        let plan = Engine::new()
+            .analyze(&Subject::Exec {
+                argv: argv.iter().map(|word| word.to_string()).collect(),
+                cwd: Some("/w".into()),
+                context: HostContext {
+                    os_dialect: effinterp_proto::OsDialect::Macos,
+                    ..Default::default()
+                },
+            })
+            .unwrap();
+        validate_plan(&plan).unwrap();
+        plan
+    };
+    for (command, options) in [
+        ("/usr/bin/awk", &["--version", "-version"][..]),
+        ("gawk", &["--help", "-h", "--version", "-V"]),
+        ("mawk", &["--version", "-Wversion"]),
+    ] {
+        for option in options {
+            let plan = analyze_macos(&[command, option, "1", "data"]);
+            assert!(
+                resources(&plan, "filesystem.read").is_empty(),
+                "{command} {option}"
+            );
+            assert_eq!(resources(&plan, "process.exec").len(), 1);
+            for argv in [
+                &[command, "1", option, "data"][..],
+                &[command, "-f", "./prog", "data", option],
+                &[command, "--", "1", option],
+                &[command, "-f", option, "data"],
+            ] {
+                let plan = analyze_macos(argv);
+                assert!(
+                    has_effect(&plan, "filesystem.read", &format!("/w/{option}")),
+                    "{argv:?}"
+                );
+            }
+        }
+    }
+    for argv in [
+        &["awk", "-h", "1", "data"][..],
+        &["nawk", "-version", "1", "data"][..],
+        &["nawk", "-V", "1", "data"][..],
+        &["gawk", "-version", "1", "data"][..],
+        &["mawk", "-h", "1", "data"][..],
+    ] {
+        let plan = analyze(argv, Some("/w"));
+        assert_eq!(resources(&plan, "filesystem.read"), ["/w/data"], "{argv:?}");
+    }
+
+    for option in ["--unknown-leading", "--made-up=ignored", "--unrecognized"] {
+        let plan = analyze(&["gawk", option, "-F:", "1", "data"], Some("/w"));
+        assert_eq!(resources(&plan, "filesystem.read"), ["/w/data"], "{option}");
+        assert!(
+            attr(&plan, "process.exec", "argument_rejection").is_some(),
+            "{option}"
+        );
+    }
+
+    let plan = analyze(
+        &["gawk", "-f", "./prog", "--unknown-flag", "-h", "data"],
+        Some("/w"),
+    );
+    assert_eq!(
+        resources(&plan, "filesystem.read"),
+        ["/w/prog", "/w/--unknown-flag", "/w/-h", "/w/data"]
+    );
+
+    let plan = analyze(
+        &["awk", "-f", "./prog", "--unknown-flag", "--version", "data"],
+        Some("/w"),
+    );
+    assert_eq!(
+        resources(&plan, "filesystem.read"),
+        ["/w/prog", "/w/--unknown-flag", "/w/--version", "/w/data"]
+    );
+    assert_eq!(resources(&plan, "process.exec").len(), 1);
+    assert!(attr(&plan, "process.exec", "argument_rejection").is_none());
+
+    for (argv, reads) in [
+        (&["awk", "--version", "1", "data"][..], &[][..]),
+        (
+            &["/usr/bin/awk", "--file", "--version", "1", "data"][..],
+            &[][..],
+        ),
+        (
+            &["/usr/bin/awk", "--file", "1", "--version", "data"][..],
+            &["/w/--version", "/w/data"][..],
+        ),
+    ] {
+        let plan = analyze_macos(argv);
+        assert_eq!(resources(&plan, "filesystem.read"), reads, "{argv:?}");
+        assert_eq!(resources(&plan, "process.exec").len(), 1, "{argv:?}");
     }
 }
 
@@ -1402,7 +2361,6 @@ fn awk_program_file_is_read_and_bounded() {
 fn inert_commands_have_no_effects_or_boundaries() {
     for argv in [
         vec!["tr", "-d", "x"],
-        vec!["tr", "[:upper:]", "[:lower:]"],
         vec!["tput", "-T", "xterm", "colors"],
         vec!["uname", "-m"],
         vec!["sleep", "5"],
@@ -1429,8 +2387,41 @@ fn inert_commands_have_no_effects_or_boundaries() {
     }
 }
 
+// A case-class transform is still inert apart from the environment
+// observations required to state its locale.
+#[test]
+fn tr_case_classes_request_locale_without_adding_effects() {
+    let plan = analyze(&["tr", "[:upper:]", "[:lower:]"], Some("/w"));
+    assert!(plan.boundaries.is_empty());
+    assert!(
+        plan.effects
+            .iter()
+            .all(|effect| effect.operation.as_str() == "process.exec")
+    );
+    let names: Vec<_> = plan
+        .provenance
+        .iter()
+        .filter_map(|node| {
+            if let effinterp_proto::ProvenanceKind::CaseInsensitiveMatch {
+                locale_observation_variables,
+                ..
+            } = &node.kind
+            {
+                Some(locale_observation_variables)
+            } else {
+                None
+            }
+        })
+        .flatten()
+        .map(|variable| variable.as_str())
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    assert_eq!(names, ["LANG", "LC_ALL", "LC_CTYPE"]);
+}
+
 // ---- spot-checks on the acceptance examples (commands modeled elsewhere
-// in fsutils.rs / sysutils.rs / archive.rs) ----
+// in fsutils/, find.rs, sysutils/, and archive.rs) ----
 
 #[test]
 fn cp_reads_source_writes_dest() {
@@ -1512,14 +2503,19 @@ fn cp_program_input_requires_a_content_copy_grammar() {
         assert!(!has_boundary(&plan, "unrecognized_arguments"), "{argv:?}");
     }
 
-    for argv in [
-        &["cp", "--future", "value", "a", "b"][..],
-        &["cp", "--preserve=mode", "a", "b"],
-        &["cp", "--verbose=garbage", "a", "b"],
-        &["cp", "--recursive=garbage", "a", "b"],
+    // An option the grammar does not read keeps the copy the operands name;
+    // the word after an unknown option is still read as a source.
+    for (argv, read) in [
+        (
+            &["cp", "--future", "value", "a", "b"][..],
+            vec!["/w/value", "/w/a"],
+        ),
+        (&["cp", "--preserve=mode", "a", "b"], vec!["/w/a"]),
+        (&["cp", "--verbose=garbage", "a", "b"], vec!["/w/a"]),
+        (&["cp", "--recursive=garbage", "a", "b"], vec!["/w/a"]),
     ] {
         let plan = analyze(argv, Some("/w"));
-        assert!(resources(&plan, "filesystem.read").is_empty(), "{argv:?}");
+        assert_eq!(resources(&plan, "filesystem.read"), read, "{argv:?}");
         assert!(has_boundary(&plan, "unrecognized_arguments"), "{argv:?}");
     }
 
@@ -1540,6 +2536,91 @@ fn find_delete_emits_delete() {
         attr(&plan, "filesystem.delete", "recursive"),
         Some(AttrValue::Bool(true))
     );
+
+    // The model keeps deletions even if macOS find rejects the arguments.
+    // Only the system path establishes Apple's implementation in these cases.
+    use effinterp_proto::OsDialect::{Linux, Macos, Unknown};
+    for (argv, deleted, macos_accepts) in [
+        (
+            &["find", "/tmp", "-printf", "%p\n", "-delete"][..],
+            "/tmp",
+            false,
+        ),
+        (
+            &["find", "/tmp", "-fprint", "out", "-delete"],
+            "/tmp",
+            false,
+        ),
+        (&["find", "/tmp", "-xtype", "f", "-delete"], "/tmp", false),
+        (&["find", "/tmp", "-daystart", "-delete"], "/tmp", false),
+        (&["find", "-D", "exec", "/tmp", "-delete"], "/tmp", false),
+        (&["find", "-name", "x", "-delete"], "/w/x", false),
+        (
+            &["find", "/tmp", "-exec", "rm", "{}", ";", "-printf", "x"],
+            "/tmp",
+            false,
+        ),
+        (
+            &["find", "-L", "/tmp", "-newermt", "2026-01-01", "-delete"],
+            "/tmp",
+            true,
+        ),
+        (
+            &["find", "/tmp", "-name", "x", "-o", "-print0", "-delete"],
+            "/tmp",
+            true,
+        ),
+        // `-d`, like `-depth`, takes a number.
+        (&["find", "/tmp", "-d", "1", "-delete"], "/tmp", true),
+    ] {
+        for (dialect, program) in [
+            (Linux, "find"),
+            (Macos, "find"),
+            (Macos, "/usr/bin/find"),
+            (Unknown, "find"),
+        ] {
+            let plan = Engine::new()
+                .analyze(&Subject::Exec {
+                    argv: std::iter::once(program)
+                        .chain(argv[1..].iter().copied())
+                        .map(str::to_string)
+                        .collect(),
+                    cwd: Some("/w".into()),
+                    context: HostContext {
+                        os_dialect: dialect,
+                        ..HostContext::default()
+                    },
+                })
+                .unwrap();
+            validate_plan(&plan).unwrap();
+            let deletes = plan
+                .effects
+                .iter()
+                .filter(|effect| effect.operation.0 == "filesystem.delete")
+                .map(|effect| render(&effect.resource))
+                .collect::<Vec<_>>();
+            assert_eq!(
+                plan.effects.iter().any(|effect| {
+                    effect.operation.0 == "process.exec"
+                        && effect.condition.is_none()
+                        && effect.attributes.get("find_arguments")
+                            == Some(&AttrValue::String("rejected".into()))
+                }),
+                program.starts_with('/') && !macos_accepts,
+                "{dialect:?} {argv:?}"
+            );
+            assert!(
+                deletes.iter().any(|delete| delete.contains(deleted)),
+                "{dialect:?} {argv:?} {deletes:?}"
+            );
+        }
+    }
+    // `-printf` alone leaves the GNU tests exact, and its format is no
+    // action even when it spells one.
+    let plan = analyze(&["find", "/tmp", "-printf", "%p\n", "-delete"], None);
+    assert!(plan.boundaries.is_empty(), "{:?}", plan.boundaries);
+    let plan = analyze(&["find", "/tmp", "-printf", "-delete"], None);
+    assert!(!has_effect(&plan, "filesystem.delete", "/tmp"));
 }
 
 #[test]
@@ -1739,27 +2820,30 @@ fn destructive_filesystem_requests_keep_operation_exact_and_selection_honest() {
     assert!(removes(&["rm", "-rfW", "/x"]));
     assert!(removes(&["rm", "-W", "-ri", "/x"]));
 
-    // Before the first operand these spellings remove nothing: help, a macOS
-    // undelete, and what GNU rm refuses, an unknown option, an abbreviated
-    // --no-preserve-root or an attached value it does not accept. After it,
-    // macOS rm and GNU rm under POSIXLY_CORRECT read each as a file name, so
-    // the operand before it is still removed.
+    // Before the first operand these spellings remove nothing: help, version
+    // and a macOS undelete. After it, macOS rm and GNU rm under
+    // POSIXLY_CORRECT read each as a file name, so the operand before it is
+    // still removed.
+    for spelling in ["--h", "--vers", "-W"] {
+        assert!(!removes(&["rm", "-f", spelling, "/x"]), "{spelling} before");
+        assert!(removes(&["rm", "-f", "/x", spelling]), "{spelling} after");
+    }
+    // What GNU rm refuses, an unknown option, an abbreviated
+    // --no-preserve-root or an attached value it does not accept, may be an
+    // option another rm reads, so the operand is removed either way.
     for spelling in [
-        "--h",
-        "--vers",
-        "-W",
         "--bogus",
         "--no-preserve-roo",
         "--interactive=bogus",
         "--interactive=",
         "--preserve-root=al",
     ] {
-        assert!(!removes(&["rm", "-f", spelling, "/x"]), "{spelling} before");
+        assert!(removes(&["rm", "-f", spelling, "/x"]), "{spelling} before");
         assert!(removes(&["rm", "-f", "/x", spelling]), "{spelling} after");
     }
 
     // The same holds for a word only partly literal, which the shell may
-    // expand to any option or file name.
+    // expand to any option or file name: the operand is removed either way.
     let removes_in_shell = |source: &str| {
         analyze_shell(source, Some("/work"))
             .effects
@@ -1780,7 +2864,7 @@ fn destructive_filesystem_requests_keep_operation_exact_and_selection_honest() {
         r#"--interactive="${1:-never}""#,
     ] {
         assert!(
-            !removes_in_shell(&format!("rm -f {spelling} /x")),
+            removes_in_shell(&format!("rm -f {spelling} /x")),
             "{spelling} before"
         );
         assert!(
@@ -1863,24 +2947,69 @@ fn destructive_filesystem_requests_keep_operation_exact_and_selection_honest() {
         Some(CoverageLevel::Partial)
     );
 
+    // An option the model does not know keeps the change the known words
+    // request, exactly as its twin without it does.
     for argv in [
-        &["chmod", "--help", "/"] as &[&str],
-        &["chmod", "--reference"],
-        &["chmod", "--unknown", "-R", "000", "/"],
+        &["chmod", "--unknown", "-R", "000", "/"] as &[&str],
         &["chown", "--unknown", "-R", "root", "/"],
     ] {
         let plan = analyze(argv, None);
         assert!(
-            !plan.effects.iter().any(|effect| {
-                matches!(
-                    effect.operation.0.as_str(),
-                    "filesystem.delete" | "filesystem.metadata"
-                ) && effect.request_assurance == effinterp_proto::RequestAssurance::Exact
+            plan.effects.iter().any(|effect| {
+                effect.operation.0 == "filesystem.metadata"
+                    && effect.request_assurance == effinterp_proto::RequestAssurance::Exact
             }),
             "{argv:?}: {:#?}",
             plan.effects
         );
+        assert!(has_boundary(&plan, "unrecognized_arguments"), "{argv:?}");
     }
+    let gnu_plan = |argv: &[&str]| {
+        let plan = Engine::new()
+            .analyze(&Subject::Exec {
+                argv: argv.iter().map(|arg| arg.to_string()).collect(),
+                cwd: Some("/work".into()),
+                context: HostContext {
+                    os_dialect: effinterp_proto::OsDialect::Linux,
+                    ..Default::default()
+                },
+            })
+            .unwrap();
+        validate_plan(&plan).unwrap();
+        plan
+    };
+    // GNU help and version exit before acting on file operands.
+    for argv in [
+        &["chmod", "--help", "/"] as &[&str],
+        &["chmod", "--reference"],
+        &["chown", "--help", "-R", "root", "/"],
+        &["chown", "-R", "root", "/", "--version"],
+        &["cp", "--help", "./sample.txt", "./copy.txt"],
+        &["fold", "--help", "./sample.txt"],
+        &["mv", "--help", "./sample.txt", "./copy.txt"],
+        &["touch", "--version", "./sample.txt"],
+        &["rmdir", "--help", "./sample-dir"],
+        &["truncate", "--help", "-s", "0", "./sample.txt"],
+        &["cmp", "--help", "./sample.txt", "./copy.txt"],
+        &["du", "--help", "./sample.txt"],
+        &["fmt", "--help", "./sample.txt"],
+    ] {
+        let plan = gnu_plan(argv);
+        assert!(
+            !plan
+                .effects
+                .iter()
+                .any(|effect| effect.operation.domain() == "filesystem"),
+            "{argv:?}: {:#?}",
+            plan.effects
+        );
+    }
+    let ambiguous = gnu_plan(&["fold", "--fixture-unknown", "--help", "./sample.txt"]);
+    assert!(has_effect(
+        &ambiguous,
+        "filesystem.read",
+        "/work/sample.txt"
+    ));
     let unresolved_control = analyze_shell("\"$CMD\" -rf /", Some("/work"));
     assert!(!unresolved_control.effects.iter().any(|effect| {
         matches!(
@@ -1940,11 +3069,12 @@ fn transfers(plan: &Plan) -> Vec<(effinterp_proto::CausalAssurance, String, Stri
 #[test]
 fn mv_target_directory_moves_each_source_and_rejects_unknown_flags() {
     for source in [
-        "mv -t /tmp /*",
-        "mv /* -t /tmp",
-        "mv /* --target-directory=/tmp",
-        // More than one source rules out the rename form, so the final
-        // operand is the target directory here too.
+        // The GNU name selects the option reading even when the flag follows
+        // an operand. An unresolved mv can also read that word as a filename.
+        "gmv -t /tmp /*",
+        "gmv /* -t /tmp",
+        "gmv /* --target-directory=/tmp",
+        // More than one source rules out the rename form in either dialect.
         "mv /* /tmp",
         "mv -- /* /tmp",
     ] {
@@ -1983,7 +3113,7 @@ fn mv_target_directory_moves_each_source_and_rejects_unknown_flags() {
         }
     }
     // One source leaves both GNU forms open, so the target keeps its own path.
-    for source in ["mv /etc /tmp", "mv -T /etc /tmp"] {
+    for source in ["mv /etc /tmp", "gmv -T /etc /tmp"] {
         let plan = analyze_shell(source, Some("/w"));
         assert_eq!(
             resources(&plan, "filesystem.write"),
@@ -1991,16 +3121,17 @@ fn mv_target_directory_moves_each_source_and_rejects_unknown_flags() {
             "{source}"
         );
     }
-    let plan = analyze(&["mv", "-t", "/tmp", "a", "b"], Some("/w"));
+    let plan = analyze(&["gmv", "-t", "/tmp", "a", "b"], Some("/w"));
     assert_eq!(resources(&plan, "filesystem.move"), vec!["/w/a", "/w/b"]);
     assert_eq!(
         resources(&plan, "filesystem.write"),
         vec!["/tmp/a", "/tmp/b"]
     );
-    let plan = analyze(&["mv", "--bogus", "a", "b"], Some("/w"));
-    assert!(has_boundary(&plan, "unrecognized_arguments"));
-    assert!(resources(&plan, "filesystem.move").is_empty());
-    assert!(resources(&plan, "filesystem.write").is_empty());
+    let plan = analyze(&["gmv", "--bogus", "a", "b"], Some("/w"));
+    assert!(attr(&plan, "process.exec", "argument_rejection").is_some());
+    assert!(!has_boundary(&plan, "unrecognized_arguments"));
+    assert_eq!(resources(&plan, "filesystem.move"), vec!["/w/a"]);
+    assert_eq!(resources(&plan, "filesystem.write"), vec!["/w/b"]);
 }
 
 #[test]
@@ -2022,10 +3153,14 @@ fn less_attached_prompt_value() {
 
 #[test]
 fn less_log_file_is_written() {
-    for flag in ["-o", "-O"] {
+    for flag in ["-o", "-O", "--log-file", "--LOG-FILE"] {
         let plan = analyze(&["less", flag, "log.txt"], Some("/w"));
         assert_eq!(resources(&plan, "filesystem.write"), vec!["/w/log.txt"]);
         assert!(resources(&plan, "filesystem.read").is_empty());
+
+        let plan = analyze_shell(&format!("less {flag} log.txt notes | wc -l"), Some("/w"));
+        assert_eq!(resources(&plan, "filesystem.read"), vec!["/w/notes"]);
+        assert!(resources(&plan, "filesystem.write").is_empty());
     }
 }
 
@@ -2037,6 +3172,36 @@ fn more_numeric_screen_size() {
         Some(AttrValue::String("program_input".into()))
     );
     assert!(plan.boundaries.is_empty());
+}
+
+#[test]
+fn rejected_pager_options_keep_reads_classified_as_program_input() {
+    for (argv, read) in [
+        (
+            &["less", "--bogus", "-p", "pattern", "secret.txt"][..],
+            "/w/secret.txt",
+        ),
+        (
+            &["more", "-5", "secret.txt", "--bogus"][..],
+            "/w/secret.txt",
+        ),
+        (
+            &["less", "--bogus", "--", "+report.txt"][..],
+            "/w/+report.txt",
+        ),
+        (
+            &["less", "--bogus", "-t", "entry", "--tag-file=./index"][..],
+            "/w/index",
+        ),
+    ] {
+        let plan = analyze(argv, Some("/w"));
+        assert_eq!(resources(&plan, "filesystem.read"), vec![read]);
+        assert_eq!(
+            attr_for(&plan, "filesystem.read", read, "access_purpose"),
+            Some(AttrValue::String("program_input".into()))
+        );
+        assert!(has_boundary(&plan, "unrecognized_arguments"));
+    }
 }
 
 #[test]
@@ -2080,4 +3245,1325 @@ fn ex_command_write() {
     assert!(resources(&plan, "filesystem.write").is_empty());
     let plan = analyze(&["ex", "-m", "-c", "wq", "notes.txt"], Some("/w"));
     assert!(resources(&plan, "filesystem.write").is_empty());
+}
+
+/// A sed edit by line number is stated only where every way the host reads
+/// sed's argv agrees: macOS's BSD sed takes the word after `-i` as its
+/// backup suffix, so `sed -i '2d' f` names no line there, while
+/// `sed -i '' '2d' f` names line 2 in both readings.
+#[test]
+fn sed_line_edits_hold_only_where_every_dialect_agrees() {
+    use effinterp_proto::{OsDialect, ProvenanceKind, SedLineEdit};
+    for (argv, os_dialect, agrees) in [
+        (&["sed", "-i", "2d", "f"][..], OsDialect::Linux, true),
+        (&["sed", "-i", "2d", "f"], OsDialect::Macos, false),
+        (&["sed", "-i", "2d", "f"], OsDialect::Unknown, false),
+        (&["sed", "-i", "", "2d", "f"], OsDialect::Macos, true),
+    ] {
+        let plan = Engine::new()
+            .analyze(&Subject::Exec {
+                argv: argv.iter().map(ToString::to_string).collect(),
+                cwd: Some("/w".into()),
+                context: HostContext {
+                    os_dialect,
+                    ..Default::default()
+                },
+            })
+            .unwrap();
+        validate_plan(&plan).unwrap();
+        let edits = plan.provenance.iter().find_map(|node| match &node.kind {
+            ProvenanceKind::SedLineEdits { edits, .. } => Some(edits.as_slice()),
+            _ => None,
+        });
+        assert_eq!(
+            edits,
+            agrees.then_some(
+                &[SedLineEdit {
+                    first: Some(2),
+                    last: Some(2),
+                    command: 'd',
+                    substitution: None,
+                }][..]
+            ),
+            "{argv:?} on {os_dialect:?}"
+        );
+    }
+}
+
+#[test]
+fn sed_addressed_result_uses_dialect_and_longest_match() {
+    use effinterp_proto::{OsDialect, ProvenanceKind};
+
+    for (script, extended, input, expected) in [
+        ("2s/a|ab/X/", true, "ab", Some("X")),
+        ("2s/ab|a/X/", true, "ab", Some("X")),
+        ("2s/ab|z/X/", true, "zab", Some("Xab")),
+        (
+            "2s/(r|red)/[\\1]/2g",
+            true,
+            "red red red",
+            Some("red [red] [red]"),
+        ),
+        ("2s/\\(a\\{2\\}\\)/<\\1>/", false, "aaaa", Some("<aa>aa")),
+        (r"2s/((a)|b)*/[\2]/", true, "ab", None),
+        (r"2s/((a)|b)?/[\2]/", true, "ab", Some("[a]b")),
+        (r"2s/((a)|b)*/[\1]/", true, "ab", Some("[b]")),
+        (r"2s/\(\(a\)\|b\)*\2/X/", false, "aba", None),
+        (r"2s/((a)|b)*\2/X/", true, "aba", None),
+        (r"2s/\(\(a\)\|b\)\{2\}\2/X/", false, "aba", None),
+        (r"2s/\(\(a\)\|b\2\)*/[&]/", false, "aba", None),
+        (r"2s/\(a\|b\)*\1/X/", false, "abb", Some("X")),
+        (r"2s/\(a\)b*\1/X/", false, "abba", Some("X")),
+        ("2s/a*/X/g", false, "baaaac", Some("XbXcX")),
+        ("2s/[:alpha:]/X/", false, "apple", None),
+        ("2s/[[:alpha:]-z]/X/", false, "apple", None),
+        ("2s/[[=a=]]/X/", false, "apple", Some("Xpple")),
+        ("2s/[[=a=]-z]/X/", false, "apple", None),
+    ] {
+        let mut argv = vec!["sed".into()];
+        if extended {
+            argv.push("-E".into());
+        }
+        argv.extend(["-i".into(), script.into(), "f".into()]);
+        let plan = Engine::new()
+            .analyze(&Subject::Exec {
+                argv,
+                cwd: Some("/w".into()),
+                context: HostContext {
+                    os_dialect: OsDialect::Linux,
+                    env: [("LC_ALL".into(), "C".into())].into(),
+                    ..Default::default()
+                },
+            })
+            .unwrap();
+        let spec = plan.provenance.iter().find_map(|node| match &node.kind {
+            ProvenanceKind::SedLineEdits { edits, .. } => edits[0].substitution.as_ref(),
+            _ => None,
+        });
+        let substitute = effinterp_engine::sed_substitution(spec.unwrap());
+        assert_eq!(
+            substitute
+                .as_ref()
+                .and_then(|s| s.apply_line(input, 256))
+                .as_deref(),
+            expected
+        );
+        assert!(substitute.and_then(|s| s.apply_line(input, 0)).is_none());
+    }
+}
+
+#[test]
+fn sed_regex_bounds_leave_the_result_unknown() {
+    use effinterp_proto::{SedRegexDialect, SedSubstitution};
+
+    let spec = |script| SedSubstitution {
+        script,
+        extended: true,
+        dialect: SedRegexDialect::Gnu,
+        c_locale: true,
+        write_to: None,
+    };
+    let sized = spec(format!("s/{}/X/", "a".repeat(256)));
+    let too_wide = spec(format!("s/{}/X/", "a".repeat(257)));
+    let matcher = effinterp_engine::sed_substitution(&sized).unwrap();
+    assert_eq!(
+        matcher.apply_line(&"a".repeat(256), 1024).as_deref(),
+        Some("X")
+    );
+    assert_eq!(matcher.apply_line(&"a".repeat(257), 1024), None);
+    assert!(effinterp_engine::sed_substitution(&too_wide).is_none());
+
+    let branching = spec("s/^((a|aa)*)b$/X/".into());
+    let matcher = effinterp_engine::sed_substitution(&branching).unwrap();
+    assert_eq!(matcher.apply_line("aaaa", 256).as_deref(), Some("aaaa"));
+    assert_eq!(matcher.apply_line(&"a".repeat(48), 256), None);
+}
+
+mod direct_command_effects {
+    #![allow(clippy::disallowed_methods)]
+
+    use crate::command_model_assertions::{analyze, attr, has_boundary, has_effect, ops};
+    use effinterp_engine::Engine;
+    use effinterp_proto::{
+        AttrValue, CoverageLevel, Domain, HostContext, OccurrenceKind, Subject, display_resource,
+        validate_plan,
+    };
+    use std::collections::BTreeSet;
+
+    #[test]
+    fn install_target_directory_writes_each_source_basename() {
+        let plan = analyze(
+            &["install", "-t", "/usr/local/bin", "a", "b"],
+            Some("/work"),
+        );
+        for source in ["/work/a", "/work/b"] {
+            assert!(has_effect(&plan, "filesystem.read", source));
+        }
+        for destination in ["/usr/local/bin/a", "/usr/local/bin/b"] {
+            assert!(has_effect(&plan, "filesystem.write", destination));
+        }
+        assert!(!has_effect(&plan, "filesystem.write", "/work/b"));
+        assert!(!has_boundary(&plan, "unrecognized_arguments"));
+
+        let plan = analyze(
+            &["install", "/work/a", "/work/b", "/usr/local/bin"],
+            Some("/work"),
+        );
+        for destination in ["/usr/local/bin/a", "/usr/local/bin/b"] {
+            assert!(has_effect(&plan, "filesystem.write", destination));
+        }
+        assert!(!has_effect(&plan, "filesystem.write", "/usr/local/bin"));
+    }
+
+    // ---- fsutils ----
+
+    #[test]
+    fn cp_reads_sources_writes_dest() {
+        let plan = analyze(&["cp", "-r", "src", "/dest"], Some("/w"));
+        assert!(has_effect(&plan, "filesystem.read", "/w/src"));
+        assert!(has_effect(&plan, "filesystem.write", "/dest"));
+        assert_eq!(
+            attr(&plan, "filesystem.read", "recursive"),
+            Some(AttrValue::Bool(true))
+        );
+        for source in ["..", "/src/child/..", ".", "/src/child/.", "../"] {
+            for argv in [
+                vec!["cp", "-R", source, "/dest/"],
+                vec!["cp", "-R", "-t", "/dest", source],
+            ] {
+                let plan = analyze(&argv, Some("/w"));
+                assert!(has_effect(&plan, "filesystem.write", "/dest"), "{argv:?}");
+                assert!(!has_effect(&plan, "filesystem.write", "/"), "{argv:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn cp_target_directory_flag() {
+        let plan = analyze(&["cp", "-t", "/dest", "a", "b"], Some("/w"));
+        assert!(has_effect(&plan, "filesystem.read", "/w/a"));
+        assert!(has_effect(&plan, "filesystem.write", "/dest/a"));
+        assert!(has_effect(&plan, "filesystem.write", "/dest/b"));
+    }
+
+    #[test]
+    fn touch_respects_no_create() {
+        let plan = analyze(&["touch", "-c", "f"], Some("/w"));
+        assert!(has_effect(&plan, "filesystem.metadata", "/w/f"));
+        assert_eq!(attr(&plan, "filesystem.metadata", "create"), None);
+        let plan = analyze(&["touch", "f"], Some("/w"));
+        assert_eq!(
+            attr(&plan, "filesystem.metadata", "create"),
+            Some(AttrValue::Bool(true))
+        );
+    }
+
+    #[test]
+    fn filesystem_node_creation_forms() {
+        let plan = analyze(&["ln", "-s", "/target", "link"], Some("/w"));
+        assert!(has_effect(&plan, "filesystem.create", "/w/link"));
+        assert_eq!(
+            attr(&plan, "filesystem.create", "symlink"),
+            Some(AttrValue::Bool(true))
+        );
+
+        let plan = analyze(&["ln", "-s", "/data/config"], Some("/w"));
+        assert!(has_effect(&plan, "filesystem.create", "/w/config"));
+
+        let plan = analyze(&["ln", "-s", "/t1", "/t2", "dir"], Some("/w"));
+        assert!(has_effect(&plan, "filesystem.create", "/w/dir/t1"));
+        assert!(has_effect(&plan, "filesystem.create", "/w/dir/t2"));
+        for (args, paths) in [
+            (vec!["pipe"], vec!["/w/pipe"]),
+            (vec!["-m", "600", "one", "two"], vec!["/w/one", "/w/two"]),
+            (vec!["--mode=600", "pipe"], vec!["/w/pipe"]),
+            (vec!["-m600", "pipe"], vec!["/w/pipe"]),
+            (vec!["--mode", "u=rw", "pipe"], vec!["/w/pipe"]),
+            (vec!["-Z", "pipe"], vec!["/w/pipe"]),
+            (vec!["-Zm600", "pipe"], vec!["/w/pipe"]),
+            (
+                vec!["--context", "pipe", "other"],
+                vec!["/w/pipe", "/w/other"],
+            ),
+            (
+                vec!["--context=system_u:object_r:tmp_t:s0", "pipe"],
+                vec!["/w/pipe"],
+            ),
+            (vec!["--con=label", "--mo=600", "pipe"], vec!["/w/pipe"]),
+            (vec!["--", "--help", "-m"], vec!["/w/--help", "/w/-m"]),
+            (vec!["pipe", "--help"], vec![]),
+            (vec!["--version", "pipe"], vec![]),
+            (vec![], vec![]),
+        ] {
+            let mut argv = vec!["mkfifo"];
+            argv.extend(args);
+            let plan = analyze(&argv, Some("/w"));
+            let creates: Vec<_> = plan
+                .effects
+                .iter()
+                .filter(|e| e.operation.0 == "filesystem.create")
+                .collect();
+            assert_eq!(
+                creates
+                    .iter()
+                    .map(|e| display_resource(&e.resource))
+                    .collect::<Vec<_>>(),
+                paths
+                    .iter()
+                    .map(|path| format!("fs:{path}"))
+                    .collect::<Vec<_>>(),
+                "{argv:?}"
+            );
+            for effect in creates {
+                assert_eq!(effect.attributes.get("fifo"), Some(&AttrValue::Bool(true)));
+                assert_eq!(
+                    effect.request_assurance,
+                    effinterp_proto::RequestAssurance::Exact
+                );
+                assert_eq!(effect.modality, effinterp_proto::Modality::May);
+            }
+            assert!(!plan.effects.iter().any(|e| matches!(
+                e.operation.0.as_str(),
+                "filesystem.read" | "filesystem.write"
+            )));
+            assert!(
+                plan.boundaries.is_empty(),
+                "{argv:?}: {:?}",
+                plan.boundaries
+            );
+            assert_eq!(
+                plan.coverage.level(&Domain::new("filesystem")),
+                Some(CoverageLevel::Full)
+            );
+        }
+        for args in [
+            vec!["pipe", "-m"],
+            vec!["--unknown", "pipe"],
+            vec!["--help=value", "pipe"],
+        ] {
+            let mut argv = vec!["mkfifo"];
+            argv.extend(args);
+            let plan = analyze(&argv, Some("/w"));
+            assert!(has_boundary(&plan, "unrecognized_arguments"), "{argv:?}");
+            let create = plan
+                .effects
+                .iter()
+                .find(|e| e.operation.0 == "filesystem.create")
+                .unwrap();
+            assert_eq!(display_resource(&create.resource), "fs:/w/pipe");
+            assert_eq!(
+                create.request_assurance,
+                effinterp_proto::RequestAssurance::Conservative
+            );
+        }
+    }
+
+    #[test]
+    fn rmdir_is_directory_delete() {
+        let plan = analyze(&["rmdir", "empty"], Some("/w"));
+        assert!(has_effect(&plan, "filesystem.delete", "/w/empty"));
+        assert_eq!(
+            attr(&plan, "filesystem.delete", "directory"),
+            Some(AttrValue::Bool(true))
+        );
+    }
+
+    #[test]
+    fn chmod_recursive_system_tree() {
+        let plan = analyze(&["chmod", "-R", "000", "/etc"], Some("/w"));
+        assert!(has_effect(&plan, "filesystem.metadata", "/etc"));
+        assert_eq!(
+            attr(&plan, "filesystem.metadata", "recursive"),
+            Some(AttrValue::Bool(true))
+        );
+        assert_eq!(
+            attr(&plan, "filesystem.metadata", "spec"),
+            Some(AttrValue::String("000".into()))
+        );
+        assert_eq!(
+            attr(&plan, "filesystem.metadata", "action"),
+            Some(AttrValue::String("chmod".into()))
+        );
+        assert!(plan.effects.iter().any(|effect| {
+            effect.operation.0 == "filesystem.metadata"
+                && effect.request_assurance == effinterp_proto::RequestAssurance::Exact
+        }));
+    }
+
+    #[test]
+    fn chmod_dash_mode_is_not_a_flag() {
+        let plan = analyze(&["chmod", "-w", "f"], Some("/w"));
+        assert!(has_effect(&plan, "filesystem.metadata", "/w/f"));
+        assert_eq!(
+            attr(&plan, "filesystem.metadata", "spec"),
+            Some(AttrValue::String("-w".into()))
+        );
+        assert!(!has_boundary(&plan, "unrecognized_arguments"));
+    }
+
+    #[test]
+    fn chmod_proven_permission_grants_are_typed() {
+        for (mode, grants) in [
+            ("0777", &["world_write"][..]),
+            ("4755", &["setuid"][..]),
+            ("g+s", &["setgid"][..]),
+            ("o+w", &["world_write"][..]),
+            ("a+w", &["world_write"][..]),
+            ("u+s", &["setuid"][..]),
+            ("a+s", &["setuid", "setgid"][..]),
+            ("6755", &["setuid", "setgid"][..]),
+            ("4777", &["world_write", "setuid"][..]),
+            // Regression: grants were matched by spelling, so these equivalent
+            // modes emitted the chmod without the grant fs-permission-weaken reads.
+            ("a+rwx", &["world_write"][..]),
+            ("ugo=rwx", &["world_write"][..]),
+            ("go+wx", &["world_write"][..]),
+            ("u+x,o+w", &["world_write"][..]),
+            ("+s", &["setuid", "setgid"][..]),
+            ("ug+xs", &["setuid", "setgid"][..]),
+            ("+2002", &["world_write", "setgid"][..]),
+            // Regression: a later clause without a who letter that names no write
+            // permission erased the proven other-write before the umask rule.
+            ("o+w,-x", &["world_write"][..]),
+            ("o+w,-r", &["world_write"][..]),
+            ("u+s,+x", &["setuid"][..]),
+        ] {
+            let plan = analyze(&["chmod", mode, "safe"], Some("/w"));
+            for grant in grants {
+                assert!(
+                    plan.effects.iter().any(|effect| {
+                        effect.operation.0 == "filesystem.metadata"
+                            && display_resource(&effect.resource) == "fs:/w/safe"
+                            && effect.attributes.get("action")
+                                == Some(&AttrValue::String("chmod".into()))
+                            && effect.attributes.get(*grant) == Some(&AttrValue::Bool(true))
+                    }),
+                    "{mode} did not produce {grant}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn chmod_grants_do_not_leak_to_chown_or_reference_modes() {
+        for argv in [
+            &["chown", "4777", "safe"][..],
+            &["chgrp", "4755", "safe"][..],
+            &["chmod", "--reference=reference", "safe"][..],
+        ] {
+            let plan = analyze(argv, Some("/w"));
+            assert!(!plan.effects.iter().any(|effect| {
+                effect.operation.0 == "filesystem.metadata"
+                    && ["world_write", "setuid", "setgid"]
+                        .iter()
+                        .any(|grant| effect.attributes.get(*grant) == Some(&AttrValue::Bool(true)))
+            }));
+        }
+    }
+
+    #[test]
+    fn chmod_umask_dependent_and_unknown_modes_remain_untyped() {
+        // A later clause can take the grant back, `=` sets exactly what it
+        // names, and a copied class or the umask leaves the bit unknown.
+        for mode in [
+            "+w",
+            "u+rw",
+            "symbolic",
+            "0644",
+            "600",
+            "=rwx",
+            "o+w,o-w",
+            "o+w,-w",
+            "a+rwx,go-w",
+            "o+w,o=rx",
+            "o=u",
+            "u=rwx,g=rx",
+            "a+wu",
+            "o+w,",
+        ] {
+            let plan = analyze(&["chmod", mode, "safe"], Some("/w"));
+            assert!(!plan.effects.iter().any(|effect| {
+                effect.operation.0 == "filesystem.metadata"
+                    && ["world_write", "setuid", "setgid"]
+                        .iter()
+                        .any(|grant| effect.attributes.get(*grant) == Some(&AttrValue::Bool(true)))
+            }));
+        }
+    }
+
+    #[test]
+    fn chmod_exact_requests_require_a_valid_mode_or_reference_shape() {
+        for argv in [
+            &["chmod", "u=rw,go=r", "/home/alice"][..],
+            &["chmod", "+110", "/home/alice"][..],
+            &["chmod", "--reference=reference", "/home/alice"][..],
+            // An option chmod refuses keeps the change the mode and file state.
+            &["chmod", "--unknown", "755", "/etc"][..],
+            &["chmod", "-R=garbage", "755", "/etc"][..],
+            &["chmod", "--recursive=garbage", "755", "/etc"][..],
+            // GNU chmod joins mode options into one mode; the model reads the
+            // first and records the rest as unrecognized.
+            &["chmod", "-w", "-x", "/etc"][..],
+        ] {
+            let plan = analyze(argv, Some("/w"));
+            assert!(
+                plan.effects.iter().any(|effect| {
+                    effect.operation.0 == "filesystem.metadata"
+                        && effect.request_assurance == effinterp_proto::RequestAssurance::Exact
+                        && effect.attributes.get("action")
+                            == Some(&AttrValue::String("chmod".into()))
+                }),
+                "{argv:?}: {:#?}",
+                plan.effects
+            );
+        }
+
+        for argv in [
+            &["chmod", "888", "/etc"][..],
+            &["chmod", "u+q", "/etc"][..],
+            &["chmod", "u+r,,g+w", "/etc"][..],
+            &["chmod", "--reference=", "/etc"][..],
+            &["chmod", "755"][..],
+            &["chmod", "--reference=reference", "-w", "/etc"][..],
+        ] {
+            let plan = analyze(argv, Some("/w"));
+            assert!(
+                !plan.effects.iter().any(|effect| {
+                    effect.operation.0 == "filesystem.metadata"
+                        && effect.request_assurance == effinterp_proto::RequestAssurance::Exact
+                }),
+                "{argv:?}: {:#?}",
+                plan.effects
+            );
+            assert!(
+                has_boundary(&plan, "unrecognized_arguments")
+                    || has_boundary(&plan, "missing_required_arguments"),
+                "{argv:?}: {:#?}",
+                plan.boundaries
+            );
+        }
+    }
+
+    #[test]
+    fn truncate_consumes_size_value() {
+        let plan = analyze(&["truncate", "-s", "0", "f"], Some("/w"));
+        assert_eq!(
+            ops(&plan)
+                .iter()
+                .filter(|(o, _)| *o == "filesystem.write")
+                .count(),
+            1
+        );
+        assert!(has_effect(&plan, "filesystem.write", "/w/f"));
+    }
+
+    #[test]
+    fn tee_append() {
+        let plan = analyze(&["tee", "-a", "log"], Some("/w"));
+        assert!(has_effect(&plan, "filesystem.write", "/w/log"));
+        assert_eq!(
+            attr(&plan, "filesystem.write", "append"),
+            Some(AttrValue::Bool(true))
+        );
+    }
+
+    #[test]
+    fn head_count_flag_consumes_value() {
+        let plan = analyze(&["head", "-n", "5", "f"], Some("/w"));
+        assert!(has_effect(&plan, "filesystem.read", "/w/f"));
+        assert!(!has_effect(&plan, "filesystem.read", "/w/5"));
+    }
+
+    #[test]
+    fn sed_in_place_writes_operand() {
+        use effinterp_proto::OsDialect::{Linux, Macos, Unknown};
+        // The files each host's sed writes besides reading `f`: `f` itself
+        // where it edits in place, and the backup of its original bytes; none
+        // (GNU) or `None` (BSD) where it opens no file. GNU's `-i` takes an attached suffix only;
+        // BSD's always takes one, so `-i -e SCRIPT` keeps `f-e`, and
+        // `-i SCRIPT f` makes SCRIPT the suffix and `f` the script. Only
+        // `/usr/bin/sed` is certainly BSD's on macOS: a bare `sed` there, and
+        // any on an unknown host, holds both readings.
+        for (argv, gnu, bsd) in [
+            (vec!["sed", "-i", "s/a/b/", "f"], &["f"][..], None),
+            (
+                vec!["sed", "-i.bak", "s/a/b/", "f"],
+                &["f", "f.bak"],
+                Some(&["f", "f.bak"][..]),
+            ),
+            // BSD rejects the long option and retains the read without it.
+            (
+                vec!["sed", "--in-place=.bak", "s/a/b/", "f"],
+                &["f", "f.bak"],
+                Some(&[]),
+            ),
+            (
+                vec!["sed", "-i", "-e", "s/a/b/", "f"],
+                &["f"],
+                Some(&["f", "f-e"]),
+            ),
+            (
+                vec!["sed", "-i", "-E", "s/a/b/", "f"],
+                &["f"],
+                Some(&["f", "f-E"]),
+            ),
+            (
+                vec!["sed", "-i", "", "/undefined,$/d", "f"],
+                &["f"],
+                Some(&["f"]),
+            ),
+            (
+                vec!["sed", "-E", "-n", "-i", "", "s/a/b/", "f"],
+                &["f"],
+                Some(&["f"]),
+            ),
+            (
+                vec!["sed", "-i", "", "-e", "s/a/b/", "f"],
+                &["f"],
+                Some(&["f"]),
+            ),
+            // GNU's `*` stands for the file's name.
+            (
+                vec!["sed", "-ibak/*", "s/a/b/", "f"],
+                &["f", "bak/f"],
+                Some(&["f", "fbak/*"]),
+            ),
+            // `-i` clustered behind other short options, with and without a
+            // backup suffix.
+            (vec!["sed", "-Ei", "s/a/b/", "f"], &["f"], None),
+            (
+                vec!["sed", "-ni.bak", "s/a/b/p", "f"],
+                &["f", "f.bak"],
+                Some(&["f", "f.bak"]),
+            ),
+            // The rest of a cluster after `-i` is its suffix, not `-e`.
+            (
+                vec!["sed", "-rie", "s/a/b/", "f"],
+                &["f", "fe"],
+                Some(&["f", "fe"]),
+            ),
+            // GNU prints its help; BSD takes `--help` as the suffix.
+            (
+                vec!["sed", "-i", "--help", "s/a/b/", "f"],
+                &[],
+                Some(&["f", "f--help"]),
+            ),
+            // BSD exits on GNU's `-z`.
+            (vec!["sed", "-z", "-i", "s/a/b/", "f"], &["f"], None),
+        ] {
+            for (dialect, program) in [
+                (Linux, "sed"),
+                (Macos, "sed"),
+                (Macos, "/usr/bin/sed"),
+                (Unknown, "sed"),
+            ] {
+                let apple = program.starts_with('/');
+                let plan = Engine::new()
+                    .with_causality_detail(true)
+                    .analyze(&Subject::Exec {
+                        argv: std::iter::once(program)
+                            .chain(argv[1..].iter().copied())
+                            .map(str::to_string)
+                            .collect(),
+                        cwd: Some("/w".into()),
+                        context: HostContext {
+                            os_dialect: dialect,
+                            ..HostContext::default()
+                        },
+                    })
+                    .unwrap();
+                validate_plan(&plan).unwrap();
+                let mut writes = match dialect {
+                    Linux => gnu.to_vec(),
+                    _ if apple => bsd.unwrap_or_default().to_vec(),
+                    _ => gnu.iter().chain(bsd.unwrap_or_default()).copied().collect(),
+                };
+                writes.sort();
+                writes.dedup();
+                let mut expected = vec![("filesystem.read", "/w/f".to_string())];
+                expected.extend(
+                    writes
+                        .iter()
+                        .map(|file| ("filesystem.write", format!("/w/{file}"))),
+                );
+                let opens = match dialect {
+                    Linux => !gnu.is_empty(),
+                    _ if apple => bsd.is_some(),
+                    _ => !gnu.is_empty() || bsd.is_some(),
+                };
+                if !opens {
+                    expected.clear();
+                }
+                let mut found = ops(&plan)
+                    .into_iter()
+                    .filter(|(operation, _)| operation.starts_with("filesystem."))
+                    .collect::<Vec<_>>();
+                // A backup copies the file in a read of its own, beside the read
+                // the script runs over.
+                found.sort();
+                found.dedup();
+                expected.sort();
+                assert_eq!(found, expected, "{dialect:?} {argv:?}");
+                // The edit is the one write in place; a backup is a new file.
+                assert_eq!(
+                    plan.effects
+                        .iter()
+                        .filter(|effect| effect.operation.0 == "filesystem.write"
+                            && effect.attributes.get("in_place") == Some(&AttrValue::Bool(true)))
+                        .count(),
+                    usize::from(writes.contains(&"f")),
+                    "{dialect:?} {argv:?}"
+                );
+                // The backup holds exactly the bytes sed read.
+                let backups = writes.iter().filter(|file| **file != "f").count();
+                assert_eq!(
+                    plan.causality
+                        .graph
+                        .as_ref()
+                        .unwrap()
+                        .edges
+                        .iter()
+                        .filter(
+                            |edge| edge.reason == effinterp_proto::CausalReason::ResourceTransfer
+                        )
+                        .count(),
+                    backups,
+                    "{dialect:?} {argv:?}"
+                );
+            }
+        }
+
+        // A BSD suffix the shell expands still edits the file in place; only
+        // the backup's name is unknown.
+        let plan = Engine::new()
+            .analyze(&Subject::Shell {
+                source: "read -r S; sed -I \"$S\" -e s/a/b/ f".into(),
+                cwd: Some("/w".into()),
+                context: HostContext {
+                    os_dialect: Macos,
+                    ..HostContext::default()
+                },
+            })
+            .unwrap();
+        validate_plan(&plan).unwrap();
+        assert!(has_effect(&plan, "filesystem.write", "/w/f"));
+        assert_eq!(
+            plan.effects
+                .iter()
+                .filter(|effect| effect.operation.0 == "filesystem.write")
+                .count(),
+            2
+        );
+
+        let plan = analyze(&["sed", "s/a/b/", "f"], Some("/w"));
+        assert!(has_effect(&plan, "filesystem.read", "/w/f"));
+        assert!(!has_effect(&plan, "filesystem.write", "/w/f"));
+        assert_eq!(
+            attr(&plan, "filesystem.read", "access_purpose"),
+            Some(AttrValue::String("program_input".into()))
+        );
+    }
+
+    #[test]
+    fn sed_pure_script_has_no_boundary() {
+        // Substitutions, deletions, and prints only touch the stream.
+        for argv in [
+            vec!["sed", "s/a/b/"],
+            vec!["sed", "-n", "s/.* -> \\(.*\\)/\\1/p"],
+            vec!["sed", "-e", "s/^[[:space:]]*//", "-e", "/^#/d", "f"],
+            vec!["sed", "-e", "1d;$d", "f"],
+            // Labels end at `;` or a blank, and the commands after them are pure.
+            vec!["sed", ":a;N;$!ba;s/\\n/ /g", "f"],
+            vec!["sed", "-e", ":top", "-e", "s/a/b/;t top", "f"],
+        ] {
+            let plan = analyze(&argv, Some("/w"));
+            assert!(
+                !has_boundary(&plan, "unparsed_script"),
+                "{argv:?} kept a boundary"
+            );
+        }
+    }
+
+    #[test]
+    fn sed_effectful_or_opaque_script_keeps_boundary() {
+        // `w` writes a file, `s///w` too, and an unmodeled flag may hide the script.
+        for argv in [
+            vec!["sed", "w /tmp/out", "f"],
+            vec!["sed", "s/a/b/w out", "f"],
+            vec!["sed", "--sandbox", "s/a/b/", "f"],
+            // GNU sed ends a branch label at `;`, so the command after it runs.
+            vec!["sed", "s/a/b/;t;w out", "f"],
+        ] {
+            let plan = analyze(&argv, Some("/w"));
+            assert!(
+                has_boundary(&plan, "unparsed_script"),
+                "{argv:?} dropped the boundary"
+            );
+        }
+        let plan = analyze(&["sed", "-f", "cmds.sed", "f"], Some("/w"));
+        assert!(has_effect(&plan, "filesystem.read", "/w/cmds.sed"));
+        assert!(has_boundary(&plan, "unrecoverable_source"));
+        assert_eq!(
+            plan.coverage.0[&Domain::new("filesystem")].level,
+            CoverageLevel::Partial
+        );
+    }
+
+    #[test]
+    fn sed_rejected_long_option_keeps_the_written_fragment() {
+        for argv in [
+            ["gsed", "--weird", "-i", "-e", "1i hello", "f"],
+            ["gsed", "-i", "-e", "1i hello", "f", "--weird"],
+        ] {
+            let p = analyze(&argv, Some("/w"));
+            assert!(has_effect(&p, "filesystem.write", "/w/f"));
+            assert_eq!(
+                attr(&p, "filesystem.write", "written_fragment"),
+                Some(AttrValue::String("hello\n".into()))
+            );
+            assert!(attr(&p, "process.exec", "argument_rejection").is_some());
+        }
+        let value = analyze(&["gsed", "-f", "--weird", "f"], Some("/w"));
+        assert!(has_effect(&value, "filesystem.read", "/w/--weird"));
+        assert!(attr(&value, "process.exec", "argument_rejection").is_none());
+
+        for option in ["--quiet", "--silent", "--help", "--in-place=.bak"] {
+            let plan = Engine::new()
+                .analyze(&Subject::Exec {
+                    argv: ["/usr/bin/sed", option, "-n", "-e", "p", "f"]
+                        .map(str::to_owned)
+                        .into(),
+                    cwd: Some("/w".into()),
+                    context: HostContext {
+                        os_dialect: effinterp_proto::OsDialect::Macos,
+                        ..Default::default()
+                    },
+                })
+                .unwrap();
+            validate_plan(&plan).unwrap();
+            assert!(has_effect(&plan, "filesystem.read", "/w/f"), "{option}");
+            assert!(
+                !ops(&plan).iter().any(|(op, _)| *op == "filesystem.write"),
+                "{option}"
+            );
+            assert!(
+                attr(&plan, "process.exec", "argument_rejection").is_some(),
+                "{option}"
+            );
+        }
+    }
+
+    #[test]
+    fn sed_option_scanning_keeps_dashed_operands_and_values() {
+        let p = Engine::new()
+            .analyze(&Subject::Exec {
+                argv: ["gsed", "-n", "-e", "p", "f", "--review-input"]
+                    .map(str::to_owned)
+                    .into(),
+                cwd: Some("/w".into()),
+                context: HostContext {
+                    env: [("POSIXLY_CORRECT".into(), "1".into())].into(),
+                    ..Default::default()
+                },
+            })
+            .unwrap();
+        validate_plan(&p).unwrap();
+        assert!(has_effect(&p, "filesystem.read", "/w/f"));
+        assert!(has_effect(&p, "filesystem.read", "/w/--review-input"));
+        assert!(attr(&p, "process.exec", "argument_rejection").is_none());
+
+        for option in [
+            vec!["--line-length", "--help"],
+            vec!["--line-length=--help"],
+            vec!["--line-length", "--review-input"],
+            vec!["-l", "--help"],
+        ] {
+            let argv: Vec<_> = ["gsed"]
+                .into_iter()
+                .chain(option)
+                .chain(["-n", "-e", "l", "f"])
+                .collect();
+            let p = analyze(&argv, Some("/w"));
+            assert!(has_effect(&p, "filesystem.read", "/w/f"));
+            assert!(attr(&p, "process.exec", "argument_rejection").is_none());
+        }
+    }
+
+    #[test]
+    fn mv_rejected_long_option_and_bsd_operand_keep_their_own_destinations() {
+        let gnu = analyze(&["gmv", "from", "to", "--weird"], Some("/w"));
+        assert!(has_effect(&gnu, "filesystem.write", "/w/to"));
+        assert!(attr(&gnu, "process.exec", "argument_rejection").is_some());
+        assert!(!has_boundary(&gnu, "unrecognized_arguments"));
+
+        let bsd = Engine::new()
+            .analyze(&Subject::Exec {
+                argv: ["/bin/mv", "from", "to", "--weird"]
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect(),
+                cwd: Some("/w".into()),
+                context: HostContext {
+                    os_dialect: effinterp_proto::OsDialect::Macos,
+                    ..Default::default()
+                },
+            })
+            .unwrap();
+        validate_plan(&bsd).unwrap();
+        assert!(has_effect(&bsd, "filesystem.write", "/w/--weird/from"));
+        assert!(has_effect(&bsd, "filesystem.write", "/w/--weird/to"));
+        assert!(!has_effect(&bsd, "filesystem.write", "/w/to"));
+        assert!(attr(&bsd, "process.exec", "argument_rejection").is_none());
+    }
+
+    #[test]
+    fn posix_mode_keeps_the_gnu_mv_option_vocabulary_on_macos() {
+        for argv in [
+            vec!["mv", "-t", "out", "f"],
+            vec!["mv", "--target-directory=out", "f"],
+        ] {
+            let p = Engine::new()
+                .analyze(&Subject::Exec {
+                    argv: argv.into_iter().map(str::to_owned).collect(),
+                    cwd: Some("/w".into()),
+                    context: HostContext {
+                        os_dialect: effinterp_proto::OsDialect::Macos,
+                        env: [("POSIXLY_CORRECT".into(), "1".into())].into(),
+                        ..Default::default()
+                    },
+                })
+                .unwrap();
+            validate_plan(&p).unwrap();
+            assert!(has_effect(&p, "filesystem.move", "/w/f"));
+            assert!(has_effect(&p, "filesystem.write", "/w/out/f"));
+            assert!(!has_effect(&p, "filesystem.move", "/w/out"));
+        }
+    }
+
+    #[test]
+    fn sed_execute_runs_literal_commands_and_input_lines() {
+        // A literal `e` command runs through the shell, to the end of its line;
+        // so does the replacement of a whole-line `s///e`.
+        for argv in [
+            vec!["sed", "e rm y;rm x", "f"],
+            vec!["sed", "1e rm x", "f"],
+            // GNU sed ends a branch label at `;`, so the command after it runs.
+            vec!["sed", "$!b;e rm x", "f"],
+            vec!["sed", "T;e rm x", "f"],
+            // A quit that skips some lines leaves the command reachable, and so
+            // does a delete an earlier branch jumps past.
+            vec!["sed", "1!q;e rm x", "f"],
+            vec!["sed", "b a;d;:a;e rm x", "f"],
+            // With `-e` present, every operand is an input file.
+            vec!["sed", "q", "-e", "e rm x", "f"],
+            // A comment ends with its script, backslash or not.
+            vec!["sed", "-e", "# \\", "-e", "e rm x", "f"],
+            vec!["sed", "-e", "s/a/b/", "-e", "$e rm x", "f"],
+            vec!["sed", "--expression=e rm x", "f"],
+            vec!["sed", "--expr", "e rm x", "f"],
+            // GNU decodes the command's escapes before running it.
+            vec!["sed", "e r\\m x # a \\ note", "f"],
+            vec!["sed", "e echo;\\x72m x", "f"],
+            vec!["sed", "s/.*/rm x/e", "f"],
+            // The first match and a case-insensitive match are the whole line.
+            vec!["sed", "s/.*/rm x/e1", "f"],
+            vec!["sed", "s/.*/rm x/e01", "f"],
+            vec!["sed", "s/.*/rm x/Ie", "f"],
+            // A bare `e` runs the line a whole-line substitution left.
+            vec!["sed", "s/.*/rm x/;e", "f"],
+            vec!["sed", "-e", "s/.*/rm x/", "-e", "e", "f"],
+        ] {
+            let plan = analyze(&argv, Some("/w"));
+            assert!(has_effect(&plan, "filesystem.delete", "/w/x"), "{argv:?}");
+            assert!(
+                plan.boundaries.is_empty(),
+                "{argv:?}: {:?}",
+                plan.boundaries
+            );
+        }
+        // An unconditional quit, delete, or branch to the end ends the program
+        // before the command.
+        for argv in [
+            vec!["sed", "q;e rm x", "f"],
+            vec!["sed", "-e", "q", "-e", "e rm x", "f"],
+            vec!["sed", "d;e rm x", "f"],
+            vec!["sed", "b;e rm x", "f"],
+        ] {
+            let plan = analyze(&argv, Some("/w"));
+            assert!(!has_effect(&plan, "filesystem.delete", "/w/x"), "{argv:?}");
+            assert!(plan.boundaries.is_empty(), "{argv:?}");
+        }
+        // An unread script file may branch past the quit, or replace the line
+        // the bare `e` runs.
+        let plan = analyze(
+            &[
+                "sed", "-f", "skip.sed", "-e", "q", "-e", ":run", "-e", "e rm x", "f",
+            ],
+            Some("/w"),
+        );
+        assert!(has_effect(&plan, "filesystem.delete", "/w/x"));
+        assert!(has_boundary(&plan, "unrecoverable_source"));
+        let plan = analyze(
+            &["sed", "-e", "s/.*/rm x/", "-f", "safe.sed", "-e", "e", "f"],
+            Some("/w"),
+        );
+        assert!(!has_effect(&plan, "filesystem.delete", "/w/x"));
+        assert!(has_boundary(&plan, "unrecoverable_source"));
+        // The file a `w` flag writes is not modeled, but the execution stands.
+        let plan = analyze(&["sed", "s/.*/rm x/ew log", "f"], Some("/w"));
+        assert!(has_effect(&plan, "filesystem.delete", "/w/x"));
+        assert!(has_boundary(&plan, "unparsed_script"));
+        // The script is code itself. `e` alone, or `s///e` on part of the
+        // line, a later match, or with `&`, also runs an input line, so the
+        // code is what sed reads as well.
+        let code_sources = |plan: &effinterp_proto::Plan| -> Vec<AttrValue> {
+            plan.effects
+                .iter()
+                .filter(|effect| effect.operation.as_str() == "process.code_execution")
+                .filter_map(|effect| effect.attributes.get("source").cloned())
+                .collect()
+        };
+        for argv in [
+            vec!["sed", "e", "f"],
+            vec!["sed", "s/a/rm x/e", "f"],
+            vec!["sed", "s/.*/rm x/2e", "f"],
+            vec!["sed", "s/^//ew log", "f"],
+            vec!["sed", "-i", "s/.*/rm &/e", "f"],
+        ] {
+            let plan = analyze(&argv, Some("/w"));
+            assert!(!has_effect(&plan, "filesystem.delete", "/w/x"), "{argv:?}");
+            assert_eq!(
+                code_sources(&plan),
+                [
+                    AttrValue::String("argument".into()),
+                    AttrValue::String("file".into())
+                ],
+                "{argv:?}"
+            );
+            assert!(has_boundary(&plan, "unrecoverable_source"), "{argv:?}");
+        }
+        let plan = analyze(&["sed", "e"], Some("/w"));
+        assert_eq!(
+            code_sources(&plan),
+            [
+                AttrValue::String("argument".into()),
+                AttrValue::String("stdin".into())
+            ]
+        );
+        let shell = |source: &str| {
+            let plan = Engine::new()
+                .with_causality_detail(true)
+                .analyze(&Subject::Shell {
+                    source: source.into(),
+                    cwd: Some("/w".into()),
+                    context: Default::default(),
+                })
+                .unwrap();
+            validate_plan(&plan).unwrap();
+            plan
+        };
+        // Literal standard input supplies the lines a bare `e` runs, even when
+        // a later execution runs unknown output.
+        let plan = shell("printf 'rm x\\n' | sed e");
+        assert!(has_effect(&plan, "filesystem.delete", "/w/x"));
+        assert!(!has_boundary(&plan, "unrecoverable_source"));
+        let plan = shell("printf 'rm x\\n' | sed -e e -e e");
+        assert!(has_effect(&plan, "filesystem.delete", "/w/x"));
+        assert!(has_boundary(&plan, "unrecoverable_source"));
+        // `-z` records end at NUL, so a record's newlines stay in its command.
+        let plan = shell("printf 'rm \\\\\\nx\\n' | sed -z e");
+        assert!(has_effect(&plan, "filesystem.delete", "/w/x"));
+        let plan = shell("printf 'echo \\\\\\nrm x\\n' | sed -z e");
+        assert!(!has_effect(&plan, "filesystem.delete", "/w/x"));
+        // Each file operand's read supplies the code its lines run, so a
+        // download into one of them reaches the execution.
+        let plan = shell("curl -o x https://x.example/a; sed e f x");
+        let graph = plan.causality.graph.as_ref().unwrap();
+        let occurrences = |operation: &str| {
+            graph
+                .nodes
+                .iter()
+                .filter(|node| {
+                    matches!(&node.occurrence,
+                    OccurrenceKind::ResourceInteraction { operation: actual, .. }
+                        if actual.0 == operation)
+                })
+                .map(|node| node.id.clone())
+                .collect::<BTreeSet<_>>()
+        };
+        let code = occurrences("process.code_execution");
+        let mut pending = occurrences("network.download")
+            .into_iter()
+            .collect::<Vec<_>>();
+        let mut seen = pending.iter().cloned().collect::<BTreeSet<_>>();
+        let mut reached = false;
+        while let Some(node) = pending.pop() {
+            reached |= code.contains(&node);
+            for edge in graph.edges.iter().filter(|edge| edge.from == node) {
+                if seen.insert(edge.to.clone()) {
+                    pending.push(edge.to.clone());
+                }
+            }
+        }
+        assert!(reached, "the download does not reach sed's code execution");
+    }
+
+    // ---- ls / stat ----
+
+    #[test]
+    fn ls_reads_operand_metadata() {
+        let plan = analyze(&["ls", "-1qA", "node_modules"], Some("/w"));
+        assert!(has_effect(&plan, "filesystem.read", "/w/node_modules"));
+        assert_eq!(
+            attr(&plan, "filesystem.read", "metadata"),
+            Some(AttrValue::Bool(true))
+        );
+        assert!(!has_boundary(&plan, "unrecognized_arguments"));
+    }
+
+    #[test]
+    fn ls_without_operand_reads_cwd() {
+        let plan = analyze(&["ls", "-la"], Some("/w"));
+        assert!(has_effect(&plan, "filesystem.read", "/w"));
+
+        let plan = analyze(&["ls", "-R", "src"], Some("/w"));
+        assert_eq!(
+            attr(&plan, "filesystem.read", "recursive"),
+            Some(AttrValue::Bool(true))
+        );
+    }
+
+    #[test]
+    fn stat_format_value_is_not_a_file() {
+        let plan = analyze(&["stat", "-c", "%s", "f"], Some("/w"));
+        assert!(has_effect(&plan, "filesystem.read", "/w/f"));
+        assert!(!has_effect(&plan, "filesystem.read", "/w/%s"));
+        assert_eq!(
+            attr(&plan, "filesystem.read", "metadata"),
+            Some(AttrValue::Bool(true))
+        );
+    }
+}
+
+#[test]
+fn locale_comparison_facts_follow_the_parsed_operation_and_environment() {
+    use effinterp_proto::{CommandShell, OsDialect, ProvenanceKind};
+    let analyze = |source: &str, shell| {
+        let plan = Engine::new()
+            .analyze(&Subject::Shell {
+                source: source.into(),
+                cwd: Some("/work".into()),
+                context: HostContext {
+                    os_dialect: OsDialect::Linux,
+                    shell,
+                    env: [("LANG".into(), "en_US.UTF-8".into())].into(),
+                    env_unset: [
+                        "LC_ALL".into(),
+                        "LC_CTYPE".into(),
+                        "LC_COLLATE".into(),
+                        "POSIXLY_CORRECT".into(),
+                    ]
+                    .into(),
+                    ..Default::default()
+                },
+            })
+            .unwrap();
+        validate_plan(&plan).unwrap();
+        plan
+    };
+    // These plans never run their subjects. Each operation must contribute the
+    // same kind of fact; locale precedence must survive shell assignments.
+    for (source, kind) in [
+        ("grep -i hello names.txt", "grep_ignore_case"),
+        ("grep -y hello names.txt", "grep_ignore_case"),
+        ("grep '[A-Z]' names.txt", "bracket_range"),
+        ("grep '[[:alpha:]]' names.txt", "character_class"),
+        ("gawk '/[[:alpha:]]/' names.txt", "character_class"),
+        ("awk '{ print tolower($0) }' names.txt", "awk_tolower"),
+        (
+            "gawk -v IGNORECASE=1 '/hello/' names.txt",
+            "awk_ignore_case",
+        ),
+        (
+            "gawk 'BEGIN { IGNORECASE = 1 } /hello/' names.txt",
+            "awk_ignore_case",
+        ),
+        ("tr '[:lower:]' '[:upper:]'", "tr_character_class"),
+        ("sort -f names.txt", "sort_fold_case"),
+        ("sort -M names.txt", "sort_fold_case"),
+        (
+            "grep --no-ignore-case -i hello names.txt",
+            "grep_ignore_case",
+        ),
+        ("git grep -i hello names.txt", "git_grep_ignore_case"),
+        ("git log -i --grep=hello --oneline", "git_log_ignore_case"),
+        (
+            "git log --regexp-ignore-case --author hello",
+            "git_log_ignore_case",
+        ),
+        ("pkill -i sample-worker", "pkill_ignore_case"),
+        ("killall -I sample-worker", "killall_ignore_case"),
+        ("killall --ignore-case sample-worker", "killall_ignore_case"),
+        (
+            "gtar -cf names.tar --ignore-case --exclude='*.txt' .",
+            "tar_ignore_case",
+        ),
+        (
+            "wget -r --ignore-case -A '*.txt' https://example.test/",
+            "wget_ignore_case",
+        ),
+        ("uniq -i names.txt", "uniq_ignore_case"),
+        ("diff -i first.txt second.txt", "diff_ignore_case"),
+        ("find . -iname '*.txt'", "find_ignore_case"),
+        ("find . -iregex '.*txt'", "find_ignore_case"),
+        ("find . -ipath './*.txt'", "find_ignore_case"),
+        ("sed 's/hello/hi/I' names.txt", "substitution"),
+        (r#"sed 's/hello/\U&/' names.txt"#, "sed_case_conversion"),
+        (
+            "shopt -s nocasematch; case Hello in hello) printf yes;; esac",
+            "shell_nocasematch",
+        ),
+        (
+            "shopt -s nocasematch; case $name in h*) printf yes;; esac",
+            "shell_nocasematch",
+        ),
+        (
+            "shopt -u globasciiranges; case $name in [A-Z]*) printf yes;; esac",
+            "bracket_range",
+        ),
+        ("declare -l name=Hello", "shell_declared_case"),
+        ("declare -u name; name=hello", "shell_declared_case"),
+        (
+            "shopt -s nocasematch; [[ $name == hello ]]",
+            "shell_nocasematch",
+        ),
+        ("shopt -s nocaseglob; printf '%s' *.txt", "shell_nocaseglob"),
+        (
+            r#"name=Hello; printf '%s' "${name,,}""#,
+            "shell_case_modify",
+        ),
+        (
+            r#"name=Hello; printf '%s' "${name^^}""#,
+            "shell_case_modify",
+        ),
+    ] {
+        for (source, variable, expected_locale) in [
+            (source.to_owned(), "LANG", "en_US.UTF-8"),
+            (format!("export LANG=C; {source}"), "LANG", "C"),
+            (format!("export LC_ALL=C; {source}"), "LC_ALL", "C"),
+        ] {
+            let plan = analyze(&source, CommandShell::Bash);
+            assert!(plan.provenance.iter().any(|node| matches!(&node.kind,
+                ProvenanceKind::CaseInsensitiveMatch { match_kind, locale: Some(locale), locale_variable: Some(locale_variable), locale_established: true, .. }
+                if match_kind == kind && locale == expected_locale && locale_variable == variable
+            )), "{source}: {:?}", plan.provenance);
+        }
+    }
+    let plan = analyze(
+        "LC_ALL= LC_CTYPE=C grep -i hello names.txt",
+        CommandShell::Bash,
+    );
+    assert!(plan.provenance.iter().any(|node| matches!(&node.kind, ProvenanceKind::CaseInsensitiveMatch { locale: Some(locale), locale_variable: Some(variable), locale_established: true, .. } if locale == "C" && variable == "LC_CTYPE")));
+    let range = analyze(
+        "LC_ALL= LC_COLLATE=C grep '[A-Z]' names.txt",
+        CommandShell::Bash,
+    );
+    assert!(range.provenance.iter().any(|node| matches!(&node.kind, ProvenanceKind::CaseInsensitiveMatch { match_kind, locale: Some(locale), locale_variable: Some(variable), locale_established: true, .. } if match_kind == "bracket_range" && locale == "C" && variable == "LC_COLLATE")));
+    let view = effinterp_proto::redact_plan(&plan);
+    effinterp_proto::validate_redacted(&view).unwrap();
+    let wire = serde_json::to_value(&view).unwrap();
+    assert!(
+        wire["provenance"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|node| node["kind"] == "case_insensitive_match"
+                && node["locale"].as_str().is_some_and(|digest| digest != "C"))
+    );
+    let plan = analyze("[[ $name == (#i)hello ]]", CommandShell::Zsh);
+    assert!(plan.provenance.iter().any(|node| matches!(&node.kind,
+        ProvenanceKind::CaseInsensitiveMatch { match_kind, locale: Some(locale), .. }
+        if match_kind == "zsh_case_flag" && locale == "en_US.UTF-8"
+    )));
+    for source in [
+        "grep -- '-i' names.txt",
+        "grep -i --no-ignore-case hello names.txt",
+        "gawk --posix 'BEGIN { IGNORECASE = 1 } /hello/' names.txt",
+        "mawk 'BEGIN { IGNORECASE = 1 } /hello/' names.txt",
+        "gawk '/[A-Z]/' names.txt",
+        "shopt -s nocaseglob; [[ $name == h* ]]",
+        "shopt -s globasciiranges; printf '%s' [A-Z]*",
+        "shopt -s nocasematch; test hello = Hello",
+        "grep -F '[A-Z]' names.txt",
+        r#"awk '{ print "tolower(foo)" }'"#,
+        "shopt -s nocasematch; printf hello",
+        "printf '%s' '*.txt'",
+        "sort -- -f",
+        "uniq -- -i",
+        "pkill -- -i",
+        "killall -i sample-worker",
+        "git log --grep -i",
+        "git log -i --oneline",
+        "git log --grep=hello -- -i",
+        r#"python -c 'print("Hello".lower())'"#,
+        r#"perl -e 'print lc("Hello")'"#,
+        "rg -i hello names.txt",
+        "ack -i hello names.txt",
+        "ag -i hello names.txt",
+    ] {
+        let plan = analyze(source, CommandShell::Bash);
+        assert!(
+            plan.provenance
+                .iter()
+                .all(|node| !matches!(node.kind, ProvenanceKind::CaseInsensitiveMatch { .. })),
+            "{source}: {:?}",
+            plan.provenance
+        );
+    }
+    let engine = Engine::new();
+    let macos = engine
+        .analyze(&Subject::Exec {
+            argv: vec!["killall".into(), "-I".into(), "sample-worker".into()],
+            cwd: Some("/work".into()),
+            context: HostContext {
+                os_dialect: OsDialect::Macos,
+                ..Default::default()
+            },
+        })
+        .unwrap();
+    assert!(
+        macos
+            .provenance
+            .iter()
+            .all(|node| !matches!(node.kind, ProvenanceKind::CaseInsensitiveMatch { .. }))
+    );
+    let conversion = engine
+        .analyze(&Subject::Exec {
+            argv: vec!["sed".into(), r"s/hello/\U&/".into(), "names.txt".into()],
+            cwd: Some("/work".into()),
+            context: HostContext {
+                os_dialect: OsDialect::Linux,
+                ..Default::default()
+            },
+        })
+        .unwrap();
+    validate_plan(&conversion).unwrap();
+    assert!(
+        conversion
+            .provenance
+            .iter()
+            .any(|node| matches!(node.kind, ProvenanceKind::SedPosixModeRequest { .. }))
+    );
+    assert!(
+        conversion
+            .effects
+            .iter()
+            .all(|effect| effect.operation.as_str() != "environment.read")
+    );
+    assert!(
+        conversion
+            .provenance
+            .iter()
+            .all(|node| !matches!(node.kind, ProvenanceKind::CaseInsensitiveMatch { .. }))
+    );
 }

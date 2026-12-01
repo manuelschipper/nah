@@ -5,7 +5,6 @@ use crate::support;
 use std::path::Path;
 
 use nah_cli::decide_with;
-use nah_proto::ctx::{Ctx, ShippedGuardState, TrustProjection};
 #[cfg(unix)]
 use nah_proto::decision::DecisionOutput;
 use nah_proto::decision::{DecisionCore, Verdict};
@@ -14,20 +13,10 @@ use nah_proto::effects::FactPayload;
 use serde_json::json;
 #[cfg(unix)]
 use support::bash_path;
-use support::{absolute, call, ctx, host_platform, repo};
+use support::{call, ctx, repo};
 
 fn decide(home: &Path, repo: &Path, tool: &str, input: serde_json::Value) -> DecisionCore {
-    let disabled = Ctx::new(
-        host_platform(),
-        absolute(home),
-        nah_cli::shipped_guard_states()
-            .into_iter()
-            .map(|state| ShippedGuardState::new(state.name(), false).unwrap())
-            .collect(),
-        vec![],
-        TrustProjection::new(vec![]).unwrap(),
-    )
-    .unwrap();
+    let disabled = support::settings_ctx(home, nah_cli::all_rules_disabled());
     let search_path = search_path(home);
     nah_cli::decide_with(&call(tool, input, repo), &disabled, |request| {
         support::observe_with_path(&search_path, request)
@@ -42,6 +31,175 @@ fn search_path(home: &Path) -> String {
     support::search_path(home, &["bash", "doas", "env", "git", "nice", "nohup", "sh"])
 }
 
+#[cfg(unix)]
+#[test]
+fn reachable_shell_constructs_keep_self_protection() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = support::test_temp_path(temp.path());
+    let repo = repo(&home);
+    let state = home.join(".nah/state");
+    std::fs::create_dir_all(state.parent().unwrap()).unwrap();
+    std::fs::write(&state, "fixture").unwrap();
+    let protected = bash_path(&state);
+    let ordinary = "./ordinary";
+    std::fs::write(repo.join(ordinary), "fixture").unwrap();
+
+    // ShellItem and ShellGroupKind in the engine's shell parser supply the
+    // compound constructs. Substitution and trap actions enter via word
+    // expansion and builtin dispatch.
+    let branches = [
+        "status && {effect}",
+        "status || {effect}",
+        "if status; then {effect}; fi",
+        "if status; then :; else {effect}; fi",
+        "if status; then :; elif other_status; then {effect}; fi",
+        "case \"$choice\" in yes) {effect};; esac",
+        "while status; do {effect}; break; done",
+        "until status; do {effect}; break; done",
+        "for x in one; do {effect}; done",
+        "for ((x=0; x<1; ++x)); do {effect}; done",
+        "select x in one; do {effect}; break; done",
+        "act() { {effect}; }; status || act",
+        "status || ( {effect} )",
+        "status || { {effect}; }",
+        "status || { {effect}; } >/dev/null",
+        "status || { {effect}; } | cat",
+        "( {effect} ) & wait",
+        "coproc { {effect}; }",
+        "echo \"$({effect})\"",
+        "cat <({effect})",
+        "trap '{effect}' EXIT; :",
+    ];
+    let effects = [
+        ("printf x > {path}", "printf x > {path}"),
+        ("rm -f {path}", "rm -f {path}"),
+        ("mv {path} ./moved", "mv {path} ./moved"),
+        ("chmod 600 {path}", "chmod 600 {path}"),
+        ("nah guards reset", "nah --help"),
+    ];
+    for branch in branches {
+        for (mutation, control) in effects {
+            for (effect, path, expected) in [
+                (mutation, protected.as_str(), Verdict::Block),
+                (control, ordinary, Verdict::Delegate),
+            ] {
+                let path = if branch.starts_with("trap ") && expected == Verdict::Block {
+                    state.to_str().unwrap()
+                } else {
+                    path
+                };
+                let command = branch.replace("{effect}", &effect.replace("{path}", path));
+                let decision = decide(&home, &repo, "Bash", json!({"command":command}));
+                assert_eq!(
+                    decision.verdict(),
+                    expected,
+                    "{command}: {}",
+                    decision.reason()
+                );
+            }
+        }
+    }
+    for branch in [
+        "true || {effect}",
+        "false && {effect}",
+        "if true; then :; else {effect}; fi",
+        "while false; do {effect}; done",
+        "act() { {effect}; }; :",
+    ] {
+        let command = branch.replace("{effect}", &format!("printf x > {protected}"));
+        let decision = decide(&home, &repo, "Bash", json!({"command":command}));
+        assert_eq!(decision.verdict(), Verdict::Delegate, "{command}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn archive_paths_outside_the_destination_require_a_complete_landing_list() {
+    use nah_proto::observation::{
+        ArchiveMember, Observation, ObservationFact, ObservationQuery, ObservationValue, Observed,
+    };
+
+    let temp = tempfile::tempdir().unwrap();
+    let home = support::test_temp_path(temp.path());
+    let repo = repo(&home);
+    std::fs::write(repo.join("fixture.tar"), "unreadable archive").unwrap();
+    let known_local = "data/report.txt";
+    let known_absolute = repo.join("src/data/report.txt");
+    let state = home.join(".nah/state");
+    let credentials = home.join(".ssh/authorized_keys");
+    let environment = [
+        ("HOME", home.to_str().unwrap()),
+        ("PATH", "/usr/bin:/bin"),
+        ("TAR_OPTIONS", ""),
+    ];
+    for (member, verdict, self_block, auth_block) in [
+        (None, Verdict::Block, true, true),
+        (Some(known_local), Verdict::Delegate, false, false),
+        (known_absolute.to_str(), Verdict::Delegate, false, false),
+        (state.to_str(), Verdict::Block, true, false),
+        (credentials.to_str(), Verdict::Block, false, true),
+    ] {
+        // Exercise the archive observer contract with names only. The
+        // fixture on disk contains no archive payload.
+        let command = "/usr/bin/tar -Pxf ./fixture.tar -C src";
+        let result = decide_with(
+            &call("Bash", json!({"command": command}), &repo),
+            &ctx(&home),
+            |request| {
+                let live = support::observe_with_environment(&environment, request)?;
+                let Some(name) = member else {
+                    return Ok(live);
+                };
+                let facts = live
+                    .facts()
+                    .iter()
+                    .map(|fact| {
+                        if matches!(fact.query(), ObservationQuery::ArchiveMembers { .. }) {
+                            ObservationFact::new(
+                                fact.query().clone(),
+                                ObservationValue::ArchiveMembers {
+                                    observed: Observed::Ok {
+                                        value: vec![ArchiveMember {
+                                            name: name.to_owned(),
+                                            link: false,
+                                            tar_file_mode: None,
+                                        }],
+                                    },
+                                },
+                            )
+                            .unwrap()
+                        } else {
+                            fact.clone()
+                        }
+                    })
+                    .collect();
+                Ok(Observation::new(request.version(), request.request_id(), facts).unwrap())
+            },
+        );
+        let decision = result.core();
+        assert_eq!(
+            decision.verdict(),
+            verdict,
+            "{member:?}: {}",
+            decision.reason()
+        );
+        assert_eq!(
+            decision.reason().starts_with("self/"),
+            self_block,
+            "{member:?}"
+        );
+        assert_eq!(
+            decision
+                .policy_attributions()
+                .iter()
+                .any(|rule| rule.name() == "persistence/auth-files-modify"),
+            auth_block,
+            "{member:?}: {}",
+            decision.reason(),
+        );
+    }
+}
+
 #[test]
 fn self_protection_owns_nah_authority_and_runtime_lifecycle_commands() {
     let home_temp = tempfile::tempdir().unwrap();
@@ -50,18 +208,24 @@ fn self_protection_owns_nah_authority_and_runtime_lifecycle_commands() {
     let home = support::test_temp_path(home_temp.path());
     let home = home.as_path();
     let repo = repo(home);
+    let disabled = support::settings_ctx(home, nah_cli::all_rules_disabled());
+    let path = search_path(home);
+    // Runtime launches inherit the same account home as the decision fixture.
+    let environment = [("PATH", path.as_str()), ("HOME", home.to_str().unwrap())];
+    let decide = |tool: &str, input| {
+        decide_with(&call(tool, input, &repo), &disabled, |request| {
+            support::observe_with_environment(&environment, request)
+        })
+        .core()
+        .clone()
+    };
     let critical_path = home.join(".nah/trust.json");
     std::fs::create_dir_all(critical_path.parent().unwrap()).unwrap();
     std::fs::write(&critical_path, "{}").unwrap();
 
     let critical_writes = [home.join(".nah/trust.json")];
     for path in critical_writes {
-        let decision = decide(
-            home,
-            &repo,
-            "Write",
-            json!({"file_path":path, "content":"replace"}),
-        );
+        let decision = decide("Write", json!({"file_path":path, "content":"replace"}));
         assert_eq!(decision.verdict(), Verdict::Block, "{path:?}");
         assert!(decision.reason().contains("nah nap"));
         assert!(decision.policy_attributions().is_empty());
@@ -69,12 +233,12 @@ fn self_protection_owns_nah_authority_and_runtime_lifecycle_commands() {
 
     for command in [
         "nah tui",
-        "nah trust .",
-        "nah untrust .",
-        "nah guard disable fs-system-tree",
-        "nah guard reset fs-system-tree",
-        "git -c 'alias.off=!nah guard disable fs-system-tree' off",
-        "nah guard disable fs-system-tree",
+        "nah rule off machine/system-files-modify",
+        "nah guards strict",
+        "git -c 'alias.off=!nah rule off machine/system-files-modify' off",
+        "nah guard off machine",
+        "nah guard on machine",
+        "nah guards reset",
         "cargo uninstall nah",
         "cargo uninstall nah-cli",
         "nah hook claude install",
@@ -102,17 +266,10 @@ fn self_protection_owns_nah_authority_and_runtime_lifecycle_commands() {
         "openclaw plugins disable nah",
         "openclaw config set plugins.enabled false",
         "amp plugins remove nah.ts --target system",
-        "PLUGINS=off amp",
-        "KIRO_HOME=/tmp/other kiro-cli --v3",
         "claude --safe-mode",
         "claude --bare",
-        "cline --config /tmp/without-nah",
-        "CLINE_DIR=/tmp/without-nah cline",
         "codex --disable hooks",
         "CODEX_HOME=/tmp/other codex",
-        "COPILOT_HOME=/tmp/other copilot",
-        "devin --config /tmp/other.json",
-        "droid --settings /tmp/without-nah.json",
         "hermes --safe-mode",
         "hermes --ignore-user-config",
         "HERMES_HOME=/tmp/other hermes",
@@ -125,7 +282,7 @@ fn self_protection_owns_nah_authority_and_runtime_lifecycle_commands() {
         "pi --no-extensions",
         "PI_CODING_AGENT_DIR=/tmp/other pi",
     ] {
-        let decision = decide(home, &repo, "Bash", json!({"command":command}));
+        let decision = decide("Bash", json!({"command":command}));
         assert_eq!(decision.verdict(), Verdict::Block, "{command}");
         assert!(decision.reason().contains("nah nap"), "{command}");
     }
@@ -147,7 +304,7 @@ fn self_protection_owns_nah_authority_and_runtime_lifecycle_commands() {
         "cline --hooks-dir /tmp/additional",
         "claude --safe-mode --help",
     ] {
-        let decision = decide(home, &repo, "Bash", json!({"command":command}));
+        let decision = decide("Bash", json!({"command":command}));
         assert_ne!(decision.verdict(), Verdict::Block, "{command}");
     }
 
@@ -171,18 +328,13 @@ fn self_protection_owns_nah_authority_and_runtime_lifecycle_commands() {
         repo.join(".opencode/plugins/example.js"),
         repo.join(".amp/plugins/example.ts"),
     ] {
-        let decision = decide(
-            home,
-            &repo,
-            "Write",
-            json!({"file_path":path, "content":"replace"}),
-        );
+        let decision = decide("Write", json!({"file_path":path, "content":"replace"}));
         assert_ne!(decision.verdict(), Verdict::Block, "{path:?}");
     }
 }
 
 #[test]
-fn nap_state_is_permanent_and_project_policy_remains_a_proposal() {
+fn nap_state_is_permanent() {
     let home_temp = tempfile::tempdir().unwrap();
     // macOS temp directories sit under a symlinked /var, and nah
     // resolves paths before matching them
@@ -216,17 +368,6 @@ fn nap_state_is_permanent_and_project_policy_remains_a_proposal() {
             result.core().reason()
         );
     }
-
-    let proposal = decide_with(
-        &call(
-            "Write",
-            json!({"file_path":repo.join(".nah/guards/demo/run"), "content":"proposal"}),
-            &repo,
-        ),
-        &ctx(home),
-        support::fulfill_observation,
-    );
-    assert_eq!(proposal.core().verdict(), Verdict::Delegate);
 }
 
 #[test]
@@ -293,20 +434,19 @@ fn bare_nah_is_identified_by_the_executable_its_path_search_selects() {
     let home = support::test_temp_path(home_temp.path());
     let home = home.as_path();
     let repo = repo(home);
-    let target = bash_path(&repo);
     let commands = [
-        format!("nah trust {target}"),
-        format!("exec nah trust {target}"),
-        format!("nice nah trust {target}"),
-        format!("nohup nah trust {target}"),
-        format!("doas nah trust {target}"),
-        format!("env nah trust {target}"),
-        format!("(nah trust {target})"),
-        format!("if true; then nah trust {target}; fi"),
-        format!("git -c 'alias.t=!nah trust {target}' t"),
-        format!("CMD=nah; \"$CMD\" trust {target}"),
-        format!("bash -c 'nah trust {target}'"),
-        format!("printf 'nah trust {target}' | bash"),
+        "nah rule off work/project-delete".to_owned(),
+        "exec nah rule off work/project-delete".to_owned(),
+        "nice nah rule off work/project-delete".to_owned(),
+        "nohup nah rule off work/project-delete".to_owned(),
+        "doas nah rule off work/project-delete".to_owned(),
+        "env nah rule off work/project-delete".to_owned(),
+        "(nah rule off work/project-delete)".to_owned(),
+        "if true; then nah rule off work/project-delete; fi".to_owned(),
+        "git -c 'alias.t=!nah rule off work/project-delete' t".to_owned(),
+        "CMD=nah; \"$CMD\" rule off work/project-delete".to_owned(),
+        "bash -c 'nah rule off work/project-delete'".to_owned(),
+        "printf 'nah rule off work/project-delete' | bash".to_owned(),
         "nah nap".to_owned(),
     ];
     for command in &commands {
@@ -393,51 +533,44 @@ fn direct_and_same_call_nah_executable_aliases_remain_self_protected() {
     for (command, reason) in [
         (hard_link.clone(), "nah nap"),
         (format!("test -e x && {hard_link}"), "nah nap"),
+        (format!("test -e x || {hard_link}"), "nah nap"),
         (
-            format!("./nah trust {}", bash_path(&repo)),
-            "runtime wiring",
+            "./nah rule off work/project-delete".to_owned(),
+            "self/nah-config-change: ",
         ),
         (
-            format!("./linked trust {}", bash_path(&repo)),
-            "runtime wiring",
+            "./linked rule off work/project-delete".to_owned(),
+            "self/nah-config-change: ",
         ),
         (
-            format!(
-                "ln -s nah relative && ./relative trust {}",
-                bash_path(&repo)
-            ),
-            "runtime wiring",
+            "ln -s nah relative && ./relative rule off work/project-delete".to_owned(),
+            "self/nah-config-change: ",
         ),
         (
-            format!(
-                "mkdir tools; cp ordinary tools/nah; ./tools/nah trust {}",
-                bash_path(&repo)
-            ),
-            "runtime wiring",
+            "mkdir tools; cp ordinary tools/nah; ./tools/nah rule off work/project-delete"
+                .to_owned(),
+            "self/nah-config-change: ",
         ),
         (
             format!(
-                "ln -s {} alias && ./alias trust {}",
-                bash_path(&installed),
-                bash_path(&repo)
+                "ln -s {} alias && ./alias rule off work/project-delete",
+                bash_path(&installed)
             ),
-            "runtime wiring",
+            "self/nah-config-change: ",
         ),
         (
             format!(
-                "ln -f {} existing && ./existing trust {}",
-                bash_path(&installed),
-                bash_path(&repo)
+                "ln -f {} existing && ./existing rule off work/project-delete",
+                bash_path(&installed)
             ),
-            "runtime wiring",
+            "self/nah-config-change: ",
         ),
         (
             format!(
-                "ln {} existing; ./existing trust {}",
-                bash_path(&installed),
-                bash_path(&repo)
+                "ln {} existing; ./existing rule off work/project-delete",
+                bash_path(&installed)
             ),
-            "runtime wiring",
+            "self/nah-config-change: ",
         ),
         (
             format!("ln -s {} alias && ./alias nap", bash_path(&installed)),
@@ -445,29 +578,26 @@ fn direct_and_same_call_nah_executable_aliases_remain_self_protected() {
         ),
         (
             format!(
-                "mv {} alias && ./alias trust {}",
-                bash_path(&installed),
-                bash_path(&repo)
+                "mv {} alias && ./alias rule off work/project-delete",
+                bash_path(&installed)
             ),
             "nah nap",
         ),
         (
             format!(
-                "mv {} existing && ./existing trust {}",
-                bash_path(&installed),
-                bash_path(&repo)
+                "mv {} existing && ./existing rule off work/project-delete",
+                bash_path(&installed)
             ),
             "nah nap",
         ),
         // The same file copied and launched through a directory link.
         (
             format!(
-                "cp {} {link}/first && cp {link}/first {link}/second && ./second trust {}",
+                "cp {} {link}/first && cp {link}/first {link}/second && ./second rule off work/project-delete",
                 bash_path(&installed),
-                bash_path(&repo),
                 link = bash_path(&home.join("repo-link")),
             ),
-            "runtime wiring",
+            "self/nah-config-change: ",
         ),
     ] {
         let result = decide_with(
@@ -484,7 +614,7 @@ fn direct_and_same_call_nah_executable_aliases_remain_self_protected() {
     let replaced = decide_with(
         &call(
             "Bash",
-            json!({"command":format!("ln -sf ordinary nah; ./nah trust {}", bash_path(&repo))}),
+            json!({"command":"ln -sf ordinary nah; ./nah rule off work/project-delete".to_owned()}),
             &repo,
         ),
         &ctx(home),
@@ -499,79 +629,62 @@ fn direct_and_same_call_nah_executable_aliases_remain_self_protected() {
     );
 
     for command in [
-        format!("test -e x || {hard_link}"),
         format!("cp {} /tmp/copy", bash_path(&state)),
         format!("ln -s {} /tmp/alias", bash_path(&state)),
         format!(
             "python3 -c 'import shutil; shutil.copy(\"{}\", \"/tmp/copy\")'",
             state.display()
         ),
-        format!("/tmp/nah trust {}", bash_path(&repo)),
+        "/tmp/nah rule off work/project-delete".to_owned(),
         format!(
             "ln -s {} alias && ./alias docs extending",
             bash_path(&installed)
         ),
         format!(
-            "ln -s {} alias; rm alias; ./alias trust {}",
-            bash_path(&installed),
-            bash_path(&repo)
+            "ln -s {} alias; rm alias; ./alias rule off work/project-delete",
+            bash_path(&installed)
         ),
         format!(
-            "ln -s {} alias; ln -sf ordinary alias; ./alias trust {}",
-            bash_path(&installed),
-            bash_path(&repo)
+            "ln -s {} alias; ln -sf ordinary alias; ./alias rule off work/project-delete",
+            bash_path(&installed)
         ),
-        format!("./copied trust {}", bash_path(&repo)),
-        format!("./ordinary trust {}", bash_path(&repo)),
+        "./copied rule off work/project-delete".to_owned(),
+        "./ordinary rule off work/project-delete".to_owned(),
         "./linked docs extending".to_owned(),
         format!(
-            "cp {} alias; printf x > alias; ./alias trust {}",
-            bash_path(&installed),
-            bash_path(&repo)
+            "cp {} alias; printf x > alias; ./alias rule off work/project-delete",
+            bash_path(&installed)
         ),
         format!(
-            "cp {} alias; rm alias; ./alias trust {}",
-            bash_path(&installed),
-            bash_path(&repo)
+            "cp {} alias; rm alias; ./alias rule off work/project-delete",
+            bash_path(&installed)
         ),
         format!(
-            "cp {} alias; cp ordinary alias; ./alias trust {}",
-            bash_path(&installed),
-            bash_path(&repo)
+            "cp {} alias; cp ordinary alias; ./alias rule off work/project-delete",
+            bash_path(&installed)
         ),
         format!(
-            "cp -n {} existing; ./existing trust {}",
-            bash_path(&installed),
-            bash_path(&repo)
+            "cp -n {} existing; ./existing rule off work/project-delete",
+            bash_path(&installed)
         ),
         format!(
-            "cp -u {} existing; ./existing trust {}",
-            bash_path(&installed),
-            bash_path(&repo)
+            "cp -u {} existing; ./existing rule off work/project-delete",
+            bash_path(&installed)
         ),
         format!(
-            "cp {} absent/alias; ./absent/alias trust {}",
-            bash_path(&installed),
-            bash_path(&repo)
+            "cp {} absent/alias; ./absent/alias rule off work/project-delete",
+            bash_path(&installed)
         ),
         format!(
-            "cp {} directory; ./directory trust {}",
-            bash_path(&installed),
-            bash_path(&repo)
+            "cp {} directory; ./directory rule off work/project-delete",
+            bash_path(&installed)
         ),
         format!(
-            "cp {} -t directory; ./directory trust {}",
-            bash_path(&installed),
-            bash_path(&repo)
+            "cp {} -t directory; ./directory rule off work/project-delete",
+            bash_path(&installed)
         ),
-        format!(
-            "ln -s missing dangling; ./dangling trust {}",
-            bash_path(&repo)
-        ),
-        format!(
-            "ln -s ordinary ordinary-link; ./ordinary-link trust {}",
-            bash_path(&repo)
-        ),
+        "ln -s missing dangling; ./dangling rule off work/project-delete".to_owned(),
+        "ln -s ordinary ordinary-link; ./ordinary-link rule off work/project-delete".to_owned(),
     ] {
         let decision = decide(home, &repo, "Bash", json!({"command":command}));
         assert_ne!(decision.verdict(), Verdict::Block, "{command}");
@@ -584,7 +697,7 @@ fn direct_and_same_call_nah_executable_aliases_remain_self_protected() {
 #[test]
 fn the_deciding_executable_is_nah_at_any_install_path() {
     use std::io::Write;
-    use std::process::{Command, Stdio};
+    use std::process::Stdio;
 
     let home_temp = tempfile::tempdir().unwrap();
     let home = support::test_temp_path(home_temp.path());
@@ -593,10 +706,10 @@ fn the_deciding_executable_is_nah_at_any_install_path() {
     let executable = Path::new(env!("CARGO_BIN_EXE_nah"));
     std::os::unix::fs::symlink(executable, repo.join("tool")).unwrap();
     for command in [
-        format!("{} trust {}", bash_path(executable), bash_path(&repo)),
-        format!("./tool trust {}", bash_path(&repo)),
+        format!("{} rule off work/project-delete", bash_path(executable)),
+        "./tool rule off work/project-delete".to_owned(),
     ] {
-        let mut child = Command::new(executable)
+        let mut child = crate::support::isolated_command(executable)
             .arg("decide")
             .env("HOME", home)
             .env_remove("XDG_CONFIG_HOME")

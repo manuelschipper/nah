@@ -67,11 +67,14 @@ pub(crate) fn is_lexically_normalized_path(path: &str) -> bool {
     }
     let remainder = &path[root_len..];
     let mut component_count = 0;
+    // By bytes: evidence validation checks every path a walk lists, and a
+    // separator byte never falls inside a longer UTF-8 character.
     let components_valid = remainder
-        .split(|character| character == '/' || (windows && character == '\\'))
+        .as_bytes()
+        .split(|&byte| byte == b'/' || (windows && byte == b'\\'))
         .all(|component| {
             component_count += 1;
-            !component.is_empty() && !matches!(component, "." | "..")
+            !matches!(component, b"" | b"." | b"..")
         });
     !remainder.is_empty()
         && !remainder

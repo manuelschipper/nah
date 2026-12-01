@@ -15,21 +15,20 @@ mod invocation;
 mod jq_environment_read;
 pub(crate) mod launcher;
 mod literals;
-pub(crate) use literals::executable_permission_mode;
+pub use literals::executable_permission_mode;
 mod mcp;
 mod model;
 mod routes;
 mod validate;
 
 pub(crate) use compile::CompiledRegistry;
-use compile::ModelValue;
 pub(crate) use compile::{CompiledLibraryApi, builtin_lifecycles};
 pub(super) use compile::{
     builtin_command_models, builtin_document_identities, builtin_library_apis, builtin_mcp_tools,
 };
 pub use compile::{compile_registry, compile_registry_with_builtin};
 pub(crate) use mcp::CompiledMcpTool;
-pub(super) use model::reviewed_read_operand;
+pub(super) use model::causal_bindings::reviewed_read_operand;
 use model::{CommandData, DeclarativeCommandModel, ScopedCommandDeclaration};
 pub(crate) use routes::forge_repository_delete_attributes;
 

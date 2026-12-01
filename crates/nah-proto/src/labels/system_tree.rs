@@ -1,12 +1,14 @@
 //! The system-tree catalog: the Unix and macOS trees whose loss breaks the host.
 
-use super::lexical_path::fold_path_spelling;
+use super::lexical_path::{
+    PathIdentity, fold_path_spelling, lexically_contains, slash_path_spelling,
+};
 use super::pattern::selects_every_entry;
 use crate::action::pattern_bound;
 use crate::ctx::Platform;
 
 /// The system trees: the Unix and macOS roots whose deletion or wholesale
-/// overwrite breaks the host. Consumers: `tier::catastrophic_tree`, so a
+/// overwrite breaks the host. Consumers: `nah_protection_tier::catastrophic_tree`, so a
 /// self-protection delete never widens to one, and `selects_root_or_system_tree`
 /// and `pattern_selects_system_tree`, which `fs-system-tree` reaches it through.
 /// `scope::path_scope` classifies `PathScope::System` with the narrower
@@ -61,8 +63,10 @@ pub(crate) const SCOPE_SYSTEM_ROOTS: [&str; 5] = ["/dev", "/etc", "/lib", "/run"
 /// the entries it matches: `/tmp/*.log` is not `/tmp/*`. Under any other tree
 /// a subset can still break the host (`/bin/*sh`), so any pattern of its
 /// entries reaches it.
-pub fn pattern_selects_system_tree(pattern: &str) -> bool {
-    let bound = pattern_bound(pattern);
+pub fn pattern_selects_system_tree(pattern: &str, identity: impl Into<PathIdentity>) -> bool {
+    let identity = identity.into();
+    let pattern = slash_path_spelling(pattern, identity.platform());
+    let bound = pattern_bound(&pattern);
     let every_entry = || {
         bound
             .rfind('/')
@@ -73,11 +77,17 @@ pub fn pattern_selects_system_tree(pattern: &str) -> bool {
                 )
             })
             .is_none_or(|(tree, name)| {
-                !TEMPORARY_TREES.contains(&tree) || name.contains('/') || selects_every_entry(name)
+                !TEMPORARY_TREES
+                    .iter()
+                    .any(|known| identity.same_name(known, tree))
+                    || name.contains('/')
+                    || selects_every_entry(name)
             })
     };
-    SYSTEM_TREES.iter().any(|tree| tree.starts_with(bound))
-        || selects_root_or_system_tree(&format!("{bound}*")) && every_entry()
+    SYSTEM_TREES
+        .iter()
+        .any(|tree| identity.strip_prefix(tree, bound).is_some())
+        || selects_root_or_system_tree(&format!("{bound}*"), identity) && every_entry()
 }
 
 /// The system trees whose entries a pattern may name selectively.
@@ -85,8 +95,12 @@ const TEMPORARY_TREES: [&str; 2] = ["/tmp", "/private/tmp"];
 
 /// Whether `target` selects the filesystem root, a system tree, or a Windows
 /// drive root or system tree, or every entry of one.
-pub fn selects_root_or_system_tree(target: &str) -> bool {
-    SYSTEM_TREES.iter().any(|tree| selects_tree(target, tree))
+pub fn selects_root_or_system_tree(target: &str, identity: impl Into<PathIdentity>) -> bool {
+    let identity = identity.into();
+    let target = slash_path_spelling(target, identity.platform());
+    SYSTEM_TREES
+        .iter()
+        .any(|tree| selects_tree(&target, tree, identity))
         || target
             .strip_prefix("/{")
             .and_then(|target| target.strip_suffix('}'))
@@ -96,15 +110,67 @@ pub fn selects_root_or_system_tree(target: &str) -> bool {
                     SYSTEM_TREES
                         .iter()
                         .filter_map(|system| system.strip_prefix('/'))
-                        .any(|system| !system.is_empty() && !system.contains('/') && system == tree)
+                        .any(|system| {
+                            !system.is_empty()
+                                && !system.contains('/')
+                                && identity.same_name(system, tree)
+                        })
                 })
             })
-        || selects_windows_root_or_system_tree(target)
+        || selects_windows_root_or_system_tree(&target, identity)
 }
 
-fn selects_windows_root_or_system_tree(target: &str) -> bool {
+/// The Windows system trees below a drive root. `PROGRA~1` to
+/// `PROGRA~3` are the short names NTFS gives the three program trees. Which
+/// tree each one names depends on the order the volume created them, so all
+/// three count.
+const WINDOWS_SYSTEM_TREES: [&str; 7] = [
+    "/Windows",
+    "/Program Files",
+    "/Program Files (x86)",
+    "/ProgramData",
+    "/PROGRA~1",
+    "/PROGRA~2",
+    "/PROGRA~3",
+];
+
+/// Whether `path` is a system tree or lies inside one, Unix or Windows. The
+/// filesystem root and a drive root, which hold every path, are not counted.
+pub fn within_system_tree(path: &str, identity: impl Into<PathIdentity>) -> bool {
+    let identity = identity.into();
+    if SYSTEM_TREES
+        .iter()
+        .filter(|tree| **tree != "/")
+        .any(|tree| lexically_contains(tree, path, identity))
+    {
+        return true;
+    }
     // The Windows trees are read in the Windows spelling on every host.
-    let target = fold_path_spelling(target, Platform::Windows);
+    let windows = if identity.platform() == Platform::Windows {
+        identity
+    } else {
+        Platform::Windows.into()
+    };
+    let path = fold_path_spelling(path, windows);
+    path.as_bytes().get(1) == Some(&b':')
+        && WINDOWS_SYSTEM_TREES.iter().any(|tree| {
+            let tree = fold_path_spelling(tree, windows);
+            let below_drive = &path[2..];
+            below_drive == tree
+                || below_drive
+                    .strip_prefix(&tree)
+                    .is_some_and(|suffix| suffix.starts_with('/'))
+        })
+}
+
+fn selects_windows_root_or_system_tree(target: &str, identity: PathIdentity) -> bool {
+    // The Windows trees are read in the Windows spelling on every host.
+    let windows = if identity.platform() == Platform::Windows {
+        identity
+    } else {
+        Platform::Windows.into()
+    };
+    let target = slash_path_spelling(target, windows.platform());
     let tree = target
         .as_bytes()
         .get(1)
@@ -114,20 +180,9 @@ fn selects_windows_root_or_system_tree(target: &str) -> bool {
         if matches!(tree, "/" | "/*" | "/.*" | "/{*,.*}") {
             return true;
         }
-        // `PROGRA~1` to `PROGRA~3` are the short names NTFS gives the three
-        // program trees. Which tree each one names depends on the order the
-        // volume created them, so all three count.
-        return [
-            "/windows",
-            "/program files",
-            "/program files (x86)",
-            "/programdata",
-            "/progra~1",
-            "/progra~2",
-            "/progra~3",
-        ]
-        .iter()
-        .any(|system| selects_tree(tree, system));
+        return WINDOWS_SYSTEM_TREES
+            .iter()
+            .any(|system| selects_tree(tree, system, windows));
     }
     let Some(unc) = target.strip_prefix("//") else {
         return false;
@@ -137,8 +192,8 @@ fn selects_windows_root_or_system_tree(target: &str) -> bool {
         || (components.len() == 3 && matches!(components[2], "*" | ".*" | "{*,.*}"))
 }
 
-fn selects_tree(target: &str, tree: &str) -> bool {
-    if target == tree {
+fn selects_tree(target: &str, tree: &str, identity: PathIdentity) -> bool {
+    if identity.same_name(target, tree) {
         return true;
     }
     let prefix = if tree == "/" {
@@ -148,5 +203,5 @@ fn selects_tree(target: &str, tree: &str) -> bool {
     };
     ["*", ".*", "{*,.*}"]
         .iter()
-        .any(|suffix| target == format!("{prefix}{suffix}"))
+        .any(|suffix| identity.same_name(target, &format!("{prefix}{suffix}")))
 }

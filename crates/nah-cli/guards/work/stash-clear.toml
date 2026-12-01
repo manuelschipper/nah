@@ -1,0 +1,72 @@
+summary = "Blocks clearing a stash whose entries no other ref keeps."
+
+replaces = ["git-recovery-destroy"]
+
+description = '''
+This rule blocks clearing the whole stash with `git stash clear` or by
+deleting `refs/stash`. The call runs if Nah observes that the stash is empty
+or another branch, tag or `HEAD` reaches every entry, as after
+`git branch keep stash@{0}` for a stash with one entry.
+
+Dropping one entry is `work/stash-drop`.
+'''
+
+limits = '''
+Nah cannot tell whether stashed work still matters. Only another ref or
+`HEAD` counts as keeping an entry. Git may expire reflogs and eventually
+prune their commits.
+'''
+
+default_reason = '''
+It is on by default because clearing the entire stash can discard every
+work-in-progress entry at once. `work/stash-drop` covers a targeted drop,
+which is routine. `work/history-destroy` covers immediate reflog expiry
+and pruning.
+'''
+
+kind = "mistake"
+
+next_step = "Keep each entry you may need with `git branch NAME stash@{N}` first, or leave the stash."
+
+[[blocks]]
+row = "git-ref-delete.stash-clear"
+why = "stash clear deletes every stash entry."
+tui = true
+
+[[blocks]]
+row = "git-recovery-destroy.stash-clear-factory"
+why = "stash clear deletes every stash entry."
+tui = true
+
+[[blocks]]
+row = "git-recovery-destroy.update-ref-delete-stash"
+why = "Deleting refs/stash drops the whole stash collection."
+
+[[blocks]]
+row = "git-recovery-destroy.stash-clear-invalid"
+why = "Git rejects the extra operand. Nah checks which stash entries the clear would remove."
+
+[[passes]]
+row = "git-recovery-destroy.stash-clear-empty-delegates"
+why = "Nah sees the stash holds no entry, so clearing it deletes nothing."
+cause = "out-of-scope"
+
+[[passes]]
+row = "git-recovery-destroy.no-prune-overrides-config"
+why = "--no-prune overrides the configured immediate expiry."
+cause = "out-of-scope"
+
+[[passes]]
+row = "git-recovery-destroy.factory-gc-prune-delayed-delegates"
+why = "A two-week prune date keeps recent unreachable commits."
+cause = "out-of-scope"
+
+[[passes]]
+row = "git-recovery-destroy.repack-keep-unreachable-delegates"
+why = "--keep-unreachable carries unreachable objects into the new pack."
+cause = "out-of-scope"
+
+[[passes]]
+row = "git-recovery-destroy.reflog-expire-now-all-single-worktree-dry-run-delegates"
+why = "-n only reports which entries would expire."
+cause = "out-of-scope"

@@ -1,9 +1,10 @@
 use effinterp_engine::Engine;
 use effinterp_proto::{
-    AttrValue, BoundaryClass, CoverageLevel, Domain, ExecutionEdgeKind, Plan, ProvenanceKind,
-    ResourceExpr, Subject, display_resource, validate_plan,
+    AttrValue, BoundaryClass, CoverageLevel, Domain, ExecutionEdgeKind, HostContext, Plan,
+    ProvenanceKind, ResourceExpr, ResourceIdentity, Subject, display_resource, validate_plan,
 };
 use serde_json::json;
+use std::collections::BTreeMap;
 
 fn shell(source: &str) -> Plan {
     let plan = Engine::new()
@@ -15,6 +16,61 @@ fn shell(source: &str) -> Plan {
         .unwrap();
     validate_plan(&plan).unwrap();
     plan
+}
+
+#[test]
+fn crontab_uses_the_scheduled_home_and_keeps_absolute_effects_without_it() {
+    let source = "printf '%s\\n' '* * * * * /bin/chmod 600 first' \
+        '* * * * * /bin/chmod 600 /absolute' \
+        'HOME=/job' 'LOGNAME=wrong' '* * * * * /bin/chmod 600 \"$LOGNAME\"' \
+        | HOME=/install-env crontab -u alice -";
+    let cron = |home: Option<&str>| {
+        let plan = Engine::new()
+            .analyze(&Subject::Shell {
+                source: source.into(),
+                cwd: Some("/install".into()),
+                context: HostContext {
+                    env: BTreeMap::from([("HOME".into(), "/home/installer".into())]),
+                    user_homes: home
+                        .into_iter()
+                        .map(|home| ("alice".into(), home.into()))
+                        .collect(),
+                    ..Default::default()
+                },
+            })
+            .unwrap();
+        validate_plan(&plan).unwrap();
+        plan
+    };
+    let known = cron(Some("/home/alice"));
+    assert!(known.effects.iter().any(|effect| {
+        effect.operation.0 == "system.scheduled_job_write"
+            && !effect.attributes.contains_key("invoking_account")
+    }));
+    let paths = |plan: &Plan| {
+        plan.effects
+            .iter()
+            .filter(|effect| effect.operation.0 == "filesystem.metadata")
+            .map(|effect| display_resource(&effect.resource))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        paths(&known),
+        ["fs:/home/alice/first", "fs:/absolute", "fs:/job/alice"]
+    );
+    let unknown = cron(None);
+    assert_eq!(
+        paths(&unknown),
+        ["join(<cwd>, fs:first)", "fs:/absolute", "fs:/job/alice"]
+    );
+    assert!(unknown.boundaries.iter().any(|boundary| {
+        boundary.affected_resource
+            == Some(ResourceExpr::Concrete {
+                identity: ResourceIdentity::UserHome {
+                    user: "alice".into(),
+                },
+            })
+    }));
 }
 
 #[test]
@@ -241,9 +297,14 @@ fn system_commands_preserve_targets_and_action_attributes() {
             "crontab schedule.txt",
             "scheduled_job_write",
             "job:cron",
-            json!({}),
+            json!({"invoking_account": true}),
         ),
-        ("crontab -", "scheduled_job_write", "job:cron", json!({})),
+        (
+            "crontab -",
+            "scheduled_job_write",
+            "job:cron",
+            json!({"invoking_account": true}),
+        ),
         ("at now", "scheduled_job_write", "job:at", json!({})),
         ("at -r 3", "scheduled_job_delete", "job:at", json!({})),
         ("at -d 3", "scheduled_job_delete", "job:at", json!({})),
@@ -287,18 +348,25 @@ fn system_commands_preserve_targets_and_action_attributes() {
         );
         assert_eq!(
             plan.coverage.0[&Domain::new("system")].level,
-            if matches!(source, "crontab -" | "at now") {
+            if matches!(source, "crontab -" | "crontab schedule.txt" | "at now") {
                 CoverageLevel::Partial
             } else {
                 CoverageLevel::Full
             },
             "{source}"
         );
-        if matches!(source, "crontab -" | "at now") {
+        if matches!(source, "crontab -" | "crontab schedule.txt" | "at now") {
             assert!(
                 plan.boundaries
                     .iter()
                     .any(|b| b.reason.as_str() == "dynamic_source")
+            );
+        } else if source.starts_with("sudo ") {
+            assert!(
+                matches!(plan.boundaries.as_slice(), [boundary]
+                    if boundary.reason == effinterp_proto::BoundaryReason::UNREAD_CONFIG),
+                "{source}: {:?}",
+                plan.boundaries
             );
         } else {
             assert!(
@@ -385,10 +453,18 @@ fn crontab_names_the_spool_file_only_without_a_scheduled_job_effect() {
             "crontab -T schedule.txt",
             vec![("filesystem.read", "fs:/w/schedule.txt".to_string())],
         ),
-        // getopt rejects the option or the second action before any runs.
-        ("crontab -q -r", vec![]),
+        // A rejected option does not erase the explicit removal and backup.
+        (
+            "crontab -q -r",
+            vec![("filesystem.write", backup("crontab.bak"))],
+        ),
         ("crontab -l -r", vec![]),
-        ("crontab -u", vec![]),
+        // `-u` without its account is rejected and read as absent: the
+        // command without it replaces the table from stdin.
+        (
+            "crontab -u",
+            vec![("filesystem.write", backup("crontab.bak"))],
+        ),
     ] {
         let plan = shell(source);
         let expected: Vec<_> = expected
@@ -396,14 +472,25 @@ fn crontab_names_the_spool_file_only_without_a_scheduled_job_effect() {
             .map(|(operation, resource)| (operation.to_string(), resource))
             .collect();
         assert_eq!(files(&plan), expected, "{source}");
-        assert!(
+        // A replacement whose file is not read here leaves what it schedules
+        // unknown.
+        let unread = matches!(
+            source,
+            "crontab schedule.txt" | "crontab -q -r" | "crontab -u"
+        );
+        assert_eq!(
             plan.boundaries.is_empty(),
+            !unread,
             "{source}: {:?}",
             plan.boundaries
         );
         assert_eq!(
             plan.coverage.0[&Domain::new("filesystem")].level,
-            CoverageLevel::Full,
+            if unread {
+                CoverageLevel::Partial
+            } else {
+                CoverageLevel::Full
+            },
             "{source}"
         );
     }
@@ -677,7 +764,7 @@ fn system_read_only_forms_and_unknown_verbs_have_honest_coverage() {
 }
 
 #[test]
-fn date_file_inputs_are_program_inputs_only_for_accepted_display_grammar() {
+fn date_keeps_named_inputs_and_clock_requests_through_rejection() {
     for source in [
         "date -f dates.txt",
         "date --file dates.txt",
@@ -730,24 +817,30 @@ fn date_file_inputs_are_program_inputs_only_for_accepted_display_grammar() {
     );
     assert!(stdin.boundaries.is_empty());
 
-    for source in [
-        "date -f",
-        "date --file=",
-        "date -f dates.txt -d yesterday",
-        "date -f dates.txt -s now",
-        "date -f dates.txt --rfc-3339=invalid",
-        "date -f dates.txt -R +%F",
-        "date -f dates.txt +%F --rfc-3339=seconds",
-        "date -f dates.txt -Iseconds +%F",
-        "date --file dates.txt --unknown",
+    for (source, reads, sets) in [
+        ("date -f", false, false),
+        ("date --file=", false, false),
+        ("date -f dates.txt -d yesterday", true, false),
+        ("date -f dates.txt -s now", true, true),
+        ("date -f dates.txt --rfc-3339=invalid", true, false),
+        ("date -f dates.txt -R +%F", true, false),
+        ("date -f dates.txt +%F --rfc-3339=seconds", true, false),
+        ("date -f dates.txt -Iseconds +%F", true, false),
+        ("date --file dates.txt --unknown", true, false),
     ] {
         let plan = shell(source);
-        assert!(
-            !plan
-                .effects
+        assert_eq!(
+            plan.effects
                 .iter()
-                .any(|effect| effect.operation.0 == "filesystem.read"
-                    || effect.operation.0 == "system.clock_set"),
+                .any(|effect| effect.operation.0 == "filesystem.read"),
+            reads,
+            "{source}"
+        );
+        assert_eq!(
+            plan.effects
+                .iter()
+                .any(|effect| effect.operation.0 == "system.clock_set"),
+            sets,
             "{source}"
         );
         assert!(
@@ -760,25 +853,25 @@ fn date_file_inputs_are_program_inputs_only_for_accepted_display_grammar() {
 }
 
 #[test]
-fn system_controls_reject_help_dry_run_and_unknown_options() {
+fn system_controls_keep_actions_through_rejection_and_honor_preview() {
     for source in [
         "systemctl --help stop sshd",
-        "systemctl stop --unknown sshd",
         "systemctl --global stop sshd",
         "systemctl --global poweroff",
         "systemctl --root --help stop sshd",
-        "systemctl --dry-run stop sshd",
+        "systemctl --dry-run reboot",
         "shutdown --help",
-        "shutdown --unknown now",
-        "reboot --unknown",
-        "reboot -k",
-        "halt -r",
-        "reboot now",
-        "shutdown tomorrow",
-        "shutdown 99:99",
-        "shutdown é",
+        "reboot --help",
+        "halt --help",
+        "poweroff --help",
+        "reboot --wtmp-only",
+        "halt -fw",
+        "poweroff -w",
         "shutdown -hk now",
-        "service docker stop --unknown",
+        "service --unknown fixture-daemon status",
+        "service --hel fixture-daemon stop",
+        "service fixture-daemon stop -V",
+        "service fixture-daemon -- stop",
     ] {
         let plan = shell(source);
         assert!(
@@ -790,6 +883,50 @@ fn system_controls_reject_help_dry_run_and_unknown_options() {
             }),
             "{source}: {:?}",
             plan.effects
+        );
+    }
+    // An option before the action must not replace the service or the action.
+    // After the action, the same spelling is an init-script argument.
+    for source in [
+        "service --unknown fixture-daemon stop",
+        "service fixture-daemon --unknown stop",
+        "service fixture-daemon stop --unknown",
+    ] {
+        let plan = shell(source);
+        let stops: Vec<_> = plan
+            .effects
+            .iter()
+            .filter(|effect| effect.operation.0 == "system.service_stop")
+            .map(|effect| display_resource(&effect.resource))
+            .collect();
+        assert_eq!(stops, ["svc:fixture-daemon"], "{source}");
+    }
+    for (source, operation) in [
+        ("systemctl stop --unknown sshd", "system.service_stop"),
+        ("systemctl --dry-run stop sshd", "system.service_stop"),
+        ("shutdown --unknown now", "system.power"),
+        ("reboot --unknown", "system.power"),
+        ("reboot --wtmp-only=bad", "system.power"),
+        ("reboot -k", "system.power"),
+        ("halt -r", "system.power"),
+        ("reboot now", "system.power"),
+        ("shutdown tomorrow", "system.power"),
+        ("shutdown 99:99", "system.power"),
+        ("shutdown é", "system.power"),
+    ] {
+        let plan = shell(source);
+        assert!(
+            plan.effects
+                .iter()
+                .any(|effect| effect.operation.0 == operation),
+            "{source}"
+        );
+        assert!(
+            plan.effects.iter().any(|effect| {
+                effect.operation.0 == "process.exec"
+                    && effect.attributes.contains_key("argument_rejection")
+            }),
+            "{source}"
         );
     }
     let cancel = shell("shutdown -c now");
@@ -873,6 +1010,17 @@ fn powershell_power_requires_a_literal_local_command() {
         );
     }
     for source in [
+        "Restart-Computer remote.invalid -WhatIf",
+        "Restart-Computer -CN remote.invalid -WhatIf",
+        "Restart-Computer -ComputerName remote.invalid -WhatIf",
+        "Restart-Computer -?",
+    ] {
+        let plan = shell(&format!("pwsh -Command '{source}'"));
+        assert!(effects(&plan).is_empty(), "{source}");
+    }
+    let after_parameters = shell("pwsh -Command 'Restart-Computer -- -WhatIf'");
+    assert_eq!(effects(&after_parameters)[0].0, "system.power");
+    for source in [
         "Stop-Computer -WhatIf",
         "Stop-Computer -Unknown",
         "Stop-Computer -Force -Force",
@@ -888,11 +1036,11 @@ fn powershell_power_requires_a_literal_local_command() {
             })
             .unwrap();
         validate_plan(&plan).unwrap();
-        assert!(
-            !plan
-                .effects
+        assert_eq!(
+            plan.effects
                 .iter()
                 .any(|effect| effect.operation.0 == "system.power"),
+            !source.contains("-WhatIf"),
             "{source}"
         );
         assert_eq!(
@@ -921,6 +1069,39 @@ fn powershell_power_requires_a_literal_local_command() {
             "{source}"
         );
         assert_eq!(plan.boundaries.len(), 1, "{source}");
+    }
+}
+
+#[test]
+fn date_short_file_option_uses_the_host_dialect() {
+    use effinterp_proto::OsDialect;
+
+    for (os_dialect, command, reads) in [
+        (
+            OsDialect::Macos,
+            "date -j -f '%Y-%m-%d' 2026-04-30 '+%Y'",
+            false,
+        ),
+        (OsDialect::Macos, "date -u -j -f '%Y' 2026 '+%y'", false),
+        (OsDialect::Linux, "date -f ./dates.txt", true),
+    ] {
+        let plan = Engine::new()
+            .analyze(&Subject::Shell {
+                source: command.into(),
+                cwd: Some("/w".into()),
+                context: HostContext {
+                    os_dialect,
+                    ..Default::default()
+                },
+            })
+            .unwrap();
+        validate_plan(&plan).unwrap();
+        let named = effects(&plan);
+        assert_eq!(named.len(), usize::from(reads), "{command}: {named:?}");
+        if reads {
+            assert_eq!(named[0].0, "filesystem.read");
+            assert_eq!(named[0].1, "fs:/w/dates.txt");
+        }
     }
 }
 

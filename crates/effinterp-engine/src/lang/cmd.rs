@@ -7,6 +7,7 @@
 //! other internal commands and foreign grammars end that command's walk in a
 //! boundary, as do blocks and delayed expansion, each naming the construct.
 
+use crate::program_roles::{ProgramCapability, ProgramMode, interpreter_mode};
 use effinterp_proto::{
     AttrValue, Boundary, BoundaryClass, BoundaryReason, BoundaryScope, CoverageLevel, Domain,
     Effect, Modality, Operation, PathPlatform, ProvenanceKind, ProvenanceRef, RequestAssurance,
@@ -244,7 +245,11 @@ impl CmdWalk<'_> {
                 Ok(())
             }
             "mklink" => self.mklink(builder, operands),
-            "powershell" | "powershell.exe" | "pwsh" | "pwsh.exe" => {
+            name if interpreter_mode(
+                name.strip_suffix(".exe").unwrap_or(name),
+                ProgramCapability::InlineCommandString,
+            ) == Some(ProgramMode::Powershell) =>
+            {
                 self.nested_powershell(builder, &head, operands)
             }
             "cd" | "chdir" | "pushd" => self.change_directory(operands, head != "pushd"),
@@ -358,11 +363,18 @@ impl CmdWalk<'_> {
                 )
             })
             .collect::<Vec<_>>();
+        let runtime_cwd = self.nest.current_runtime_cwd();
+        let runtime_cwd = if self.nest.path_platform == PathPlatform::Windows {
+            self.cwd.as_deref()
+        } else {
+            runtime_cwd.as_deref()
+        };
         self.nest.nest(
             builder,
             Transition::exec(words.iter().map(word_resource).collect(), words)
+                .windows_search_shell(crate::exec::WindowsSearchShell::Cmd)
                 .exec_cwd(self.cwd.as_deref())
-                .runtime_cwd(self.nest.current_runtime_cwd().as_deref()),
+                .runtime_cwd(runtime_cwd),
             &[self.node],
             builder.execution_depth(),
         );
@@ -394,6 +406,7 @@ impl CmdWalk<'_> {
         super::powershell::interpreter_exec(builder, self.node, executable);
         if self.depth >= MAX_NESTED_SOURCE_DEPTH {
             self.understood = false;
+            builder.note_executed_input_limit();
             builder.boundary(Boundary {
                 reason: BoundaryReason::LIMIT_SATURATED,
                 class: BoundaryClass::Limit,

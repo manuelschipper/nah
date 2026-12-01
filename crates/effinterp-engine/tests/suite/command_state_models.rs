@@ -187,35 +187,40 @@ fn nah_mutations_follow_source_operations_and_supplied_home() {
     }
     for (argv, expected, absent) in [
         (
-            vec!["nah", "trust", "."],
-            ".nah/trust.json",
-            ".nah/activations.json",
-        ),
-        (
-            vec!["nah", "untrust", "."],
-            ".nah/activations.json",
-            ".nah/built-ins.json",
-        ),
-        (
-            vec!["nah", "guard", "disable", "fs-system-tree"],
+            vec!["nah", "rule", "off", "machine/system-files-modify"],
             ".nah/built-ins.json",
             ".nah/activations.json",
         ),
         (
-            vec!["nah", "guard", "enable", "custom.guard"],
-            ".nah/activations.json",
+            vec!["nah", "guard", "off", "work"],
             ".nah/built-ins.json",
+            ".nah/activations.json",
         ),
-        (vec!["nah", "nap"], ".nah/nap.json", ".nah/trust.json"),
+        (
+            vec!["nah", "guards", "strict"],
+            ".nah/built-ins.json",
+            ".nah/activations.json",
+        ),
+        (
+            vec!["nah", "tui"],
+            ".nah/built-ins.json",
+            ".nah/activations.json",
+        ),
+        (vec!["nah", "nap"], ".nah/nap.json", ".nah/built-ins.json"),
         (
             vec!["nah", "nap", "all"],
             ".nah/nap.json",
-            ".nah/trust.json",
+            ".nah/built-ins.json",
         ),
         (
-            vec!["nah", "nap", "fs-home", "git-force-push"],
+            vec![
+                "nah",
+                "nap",
+                "machine/outside-workspace-delete",
+                "remote-code/force-push",
+            ],
             ".nah/nap.json",
-            ".nah/trust.json",
+            ".nah/built-ins.json",
         ),
     ] {
         let plan = analyze(&argv, Some("/srv/person"));
@@ -229,7 +234,12 @@ fn nah_mutations_follow_source_operations_and_supplied_home() {
     for argv in [
         &["nah", "nap"][..],
         &["nah", "nap", "all"],
-        &["nah", "nap", "fs-home", "git-force-push"],
+        &[
+            "nah",
+            "nap",
+            "machine/outside-workspace-delete",
+            "remote-code/force-push",
+        ],
     ] {
         let plan = analyze(argv, Some("/srv/person"));
         assert!(plan.boundaries.is_empty(), "{argv:?}");
@@ -241,7 +251,18 @@ fn nah_mutations_follow_source_operations_and_supplied_home() {
             "{argv:?}"
         );
     }
-    let unknown_home = analyze(&["nah", "trust", "."], None);
+    // Nah 2.x changes no rule it does not ship, and its 1.x and 2.0-dev
+    // commands are gone.
+    for argv in [
+        &["nah", "rule", "on", "custom/guard"][..],
+        &["nah", "trust", "."],
+        &["nah", "rule", "disable", "work/project-delete"],
+        &["nah", "guard", "set", "work", "off"],
+    ] {
+        let plan = analyze(argv, Some("/srv/person"));
+        assert!(paths(&plan, "filesystem.write").is_empty(), "{argv:?}");
+    }
+    let unknown_home = analyze(&["nah", "rule", "off", "work/project-delete"], None);
     assert!(paths(&unknown_home, "filesystem.write").is_empty());
     assert!(unknown_home.effects.iter().any(|effect| {
         effect.operation.0 == "filesystem.write"
@@ -360,12 +381,12 @@ fn nah_read_only_commands_follow_the_cli_grammar_without_overclaiming() {
 #[test]
 fn nah_help_anywhere_is_inspection_only() {
     for argv in [
-        &["nah", "trust", ".", "--help"][..],
-        &["nah", "trust", "--help", "."],
-        &["nah", "guard", "enable", "fs-system-tree", "-h"],
+        &["nah", "rule", "off", "work/project-delete", "--help"][..],
+        &["nah", "rule", "off", "--help", "work/project-delete"],
+        &["nah", "rule", "on", "machine/system-files-modify", "-h"],
         &["nah", "hook", "amp", "install", "--help"],
         &["nah", "docs", "security", "--help"],
-        &["nah", "nap", "fs-home", "--help"],
+        &["nah", "nap", "machine", "--help"],
     ] {
         let plan = analyze(argv, Some("/srv/person"));
         assert!(plan.boundaries.is_empty(), "{argv:?}");
@@ -373,14 +394,24 @@ fn nah_help_anywhere_is_inspection_only() {
         assert!(paths(&plan, "filesystem.delete").is_empty(), "{argv:?}");
     }
 
-    // The removed `nah nap --all` is unrecognized like any unknown flag.
+    // The removed `nah nap --all` is unrecognized like any unknown flag,
+    // and keeps the change the known words name.
     for argv in [
         &["nah", "trust", ".", "--unknown"][..],
         &["nah", "nap", "--all"],
     ] {
         let unknown = analyze(argv, Some("/srv/person"));
-        assert!(paths(&unknown, "filesystem.write").is_empty(), "{argv:?}");
-        assert!(paths(&unknown, "filesystem.delete").is_empty(), "{argv:?}");
+        let known = analyze(&argv[..argv.len() - 1], Some("/srv/person"));
+        assert_eq!(
+            paths(&unknown, "filesystem.write"),
+            paths(&known, "filesystem.write"),
+            "{argv:?}"
+        );
+        assert_eq!(
+            paths(&unknown, "filesystem.delete"),
+            paths(&known, "filesystem.delete"),
+            "{argv:?}"
+        );
         assert!(
             unknown
                 .boundaries
@@ -410,6 +441,12 @@ fn binary_editing_selects_only_the_actual_output_operands() {
             vec!["/work/input", "/work/other"],
         ),
         (vec!["objcopy", "--", "-input"], vec!["/work/-input"]),
+        // Whether the unknown option takes `selector` or not, `input` is
+        // the file objcopy writes: its output operand, or itself in place.
+        (
+            vec!["objcopy", "--unknown", "selector", "input"],
+            vec!["/work/input"],
+        ),
     ] {
         let plan = analyze(&argv, None);
         assert_eq!(paths(&plan, "filesystem.write"), expected, "{argv:?}");
@@ -417,7 +454,6 @@ fn binary_editing_selects_only_the_actual_output_operands() {
     for argv in [
         vec!["objcopy", "--help", "input"],
         vec!["strip", "--version", "input"],
-        vec!["objcopy", "--unknown", "selector", "input"],
         vec!["objcopy", "one", "two", "three"],
         vec!["strip", "-o"],
         vec!["strip", "-o", "output", "one", "two"],

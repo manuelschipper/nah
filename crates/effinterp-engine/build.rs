@@ -12,9 +12,13 @@ use std::path::{Path, PathBuf};
 
 use effinterp_model_schema::{
     BehaviorDeclaration, COMPILER_SCHEMA_V2, CallableTargetDeclaration, CommandDeclaration,
-    Declaration, DeclarationDocument, LifecycleDeclaration, LifecycleLanguage,
-    SubcommandDeclaration, declaration_digest, validate_bundled_document,
+    Declaration, DeclarationDocument, LifecycleDeclaration, LifecycleLanguage, ProgramCapability,
+    ProgramModel, ProgramRoleDeclaration, ProgramRoleKind, SubcommandDeclaration,
+    declaration_digest, validate_bundled_document,
 };
+
+#[path = "build/option_catalogues.rs"]
+mod option_catalogues;
 
 // Rust-backed command models follow the declaration-backed models in this order.
 // The generated lookup and model-set identity are checked against the runtime
@@ -50,9 +54,15 @@ const RUST_COMMAND_MODELS: &[(&str, &[&str])] = &[
     ("editor/vim@v1", &["vim", "vi", "nvim"]),
     ("gnu/tar@v1", &["tar"]),
     ("libarchive/bsdtar@v1", &["bsdtar"]),
-    ("net/curl@v0", &["curl"]),
-    ("net/wget@v0", &["wget"]),
-    ("network/netcat@v1", &["nc", "netcat", "ncat"]),
+    ("gnu/gtar@v1", &["gtar"]),
+    ("apple/ditto@v1", &["ditto"]),
+    (
+        "decode/stream-decoders@v0",
+        &["zstdcat", "xzcat", "lzcat", "bzcat", "lz4cat", "uudecode"],
+    ),
+    ("net/curl@v0", &["curl", "curlie"]),
+    ("net/wget@v0", &["wget", "wget2"]),
+    ("network/netcat@v1", &["nc", "netcat", "ncat", "telnet"]),
     ("network/socat@v1", &["socat"]),
     ("network/mail@v1", &["mail", "mailx"]),
     ("network/dns-lookup@v1", &["dig", "nslookup", "host"]),
@@ -72,12 +82,7 @@ const RUST_COMMAND_MODELS: &[(&str, &[&str])] = &[
             "\0effinterp:github-actions-container",
         ],
     ),
-    (
-        "posix/shell@v0",
-        &[
-            "sh", "bash", "dash", "zsh", "ash", "mksh", "ksh", "csh", "tcsh",
-        ],
-    ),
+    ("posix/shell@v0", &[]),
     ("coreutils/env@v0", &["env"]),
     ("coreutils/printenv@v0", &["printenv"]),
     ("sudo/sudo@v0", &["sudo"]),
@@ -87,6 +92,9 @@ const RUST_COMMAND_MODELS: &[(&str, &[&str])] = &[
     ("coreutils/nice@v0", &["nice"]),
     ("coreutils/stdbuf@v0", &["stdbuf"]),
     ("util-linux/timeout@v0", &["timeout"]),
+    ("apple/caffeinate@v1", &["caffeinate"]),
+    ("moreutils/chronic@v1", &["chronic"]),
+    ("rustup/run@v1", &["rustup"]),
     ("coreutils/chroot@v0", &["chroot"]),
     ("findutils/xargs@v0", &["xargs"]),
     ("openssh/ssh@v0", &["ssh"]),
@@ -114,6 +122,9 @@ const RUST_COMMAND_MODELS: &[(&str, &[&str])] = &[
     ("proot/proot@v0", &["proot"]),
     ("shadow/sg@v0", &["sg"]),
     ("gnu/screen@v0", &["screen"]),
+    ("slurm/srun@v0", &["srun"]),
+    ("slurm/sbatch@v0", &["sbatch"]),
+    ("slurm/salloc@v0", &["salloc"]),
     (
         "docker/cli@v6",
         &["docker", "podman", "docker-compose", "podman-compose"],
@@ -182,6 +193,10 @@ const RUST_COMMAND_MODELS: &[(&str, &[&str])] = &[
     ("firebase/firebase@v0", &["firebase"]),
     ("perl/perl@v1", &["perl"]),
     ("apple/osascript@v0", &["osascript"]),
+    (
+        "clipboard/readers@v0",
+        &["pbpaste", "xclip", "xsel", "wl-paste"],
+    ),
     ("coreutils/dd@v0", &["dd"]),
     (
         "util-linux/mkfs@v0",
@@ -258,17 +273,16 @@ const RUST_COMMAND_MODELS: &[(&str, &[&str])] = &[
     ("findutils/find@v0", &["find"]),
     ("util/kill@v0", &["kill", "killall", "pkill"]),
     ("util/mount@v0", &["mount", "umount"]),
-    ("archive/zip@v0", &["zip", "unzip", "gzip", "gunzip"]),
+    (
+        "archive/zip@v0",
+        &["zip", "unzip", "gzip", "gunzip", "zcat", "gzcat"],
+    ),
     ("util/fileattr@v0", &["chattr", "setfacl"]),
     ("windows/icacls@v0", &["icacls", "icacls.exe"]),
     ("rsync/rsync@v0", &["rsync"]),
     ("openssh/scp@v0", &["scp"]),
-    (
-        "pkg/manager@v1",
-        &[
-            "apt", "apt-get", "dnf", "yum", "pip", "pip3", "npm", "pnpm", "pnpx", "yarn", "bun",
-        ],
-    ),
+    // The package manager's command names come from its role declarations.
+    ("pkg/manager@v1", &[]),
     ("package/publication@v1", &["twine", "hatch", "flit"]),
     (
         "package/release-tools@v1",
@@ -283,6 +297,103 @@ const RUST_COMMAND_MODELS: &[(&str, &[&str])] = &[
             "maturin",
         ],
     ),
+];
+
+// Homebrew formula binaries intersected with the command catalog. Existing
+// owners for gawk, gmake and gtar take precedence over the base name.
+const HOMEBREW_GNU_NAMES: &[(&str, &str)] = &[
+    // coreutils
+    ("gb2sum", "b2sum"),
+    ("gbase32", "base32"),
+    ("gbase64", "base64"),
+    ("gbasename", "basename"),
+    ("gcat", "cat"),
+    ("gchgrp", "chgrp"),
+    ("gchmod", "chmod"),
+    ("gchown", "chown"),
+    ("gchroot", "chroot"),
+    ("gcksum", "cksum"),
+    ("gcomm", "comm"),
+    ("gcp", "cp"),
+    ("gcut", "cut"),
+    ("gdate", "date"),
+    ("gdd", "dd"),
+    ("gdf", "df"),
+    ("gdirname", "dirname"),
+    ("gdu", "du"),
+    ("genv", "env"),
+    ("gexpand", "expand"),
+    ("gfalse", "false"),
+    ("gfmt", "fmt"),
+    ("gfold", "fold"),
+    ("ghead", "head"),
+    ("gid", "id"),
+    ("ginstall", "install"),
+    ("glink", "link"),
+    ("gln", "ln"),
+    ("gls", "ls"),
+    ("gmd5sum", "md5sum"),
+    ("gmkdir", "mkdir"),
+    ("gmkfifo", "mkfifo"),
+    ("gmknod", "mknod"),
+    ("gmktemp", "mktemp"),
+    ("gmv", "mv"),
+    ("gnice", "nice"),
+    ("gnl", "nl"),
+    ("gnohup", "nohup"),
+    ("gnproc", "nproc"),
+    ("god", "od"),
+    ("gpaste", "paste"),
+    ("gprintenv", "printenv"),
+    ("gprintf", "printf"),
+    ("greadlink", "readlink"),
+    ("grealpath", "realpath"),
+    ("grm", "rm"),
+    ("grmdir", "rmdir"),
+    ("gseq", "seq"),
+    ("gsha1sum", "sha1sum"),
+    ("gsha256sum", "sha256sum"),
+    ("gsha512sum", "sha512sum"),
+    ("gshred", "shred"),
+    ("gshuf", "shuf"),
+    ("gsleep", "sleep"),
+    ("gsort", "sort"),
+    ("gstat", "stat"),
+    ("gstdbuf", "stdbuf"),
+    ("gtac", "tac"),
+    ("gtail", "tail"),
+    ("gtee", "tee"),
+    ("gtimeout", "timeout"),
+    ("gtouch", "touch"),
+    ("gtr", "tr"),
+    ("gtrue", "true"),
+    ("gtruncate", "truncate"),
+    ("guname", "uname"),
+    ("guniq", "uniq"),
+    ("gunlink", "unlink"),
+    ("gwc", "wc"),
+    ("gwhoami", "whoami"),
+    // findutils, GNU sed, grep, GNU which, GNU time, patch, awk, make and tar
+    ("gfind", "find"),
+    ("gxargs", "xargs"),
+    ("gsed", "sed"),
+    ("ggrep", "grep"),
+    ("gegrep", "egrep"),
+    ("gfgrep", "fgrep"),
+    ("gwhich", "which"),
+    ("gtime", "time"),
+    ("gpatch", "patch"),
+    ("gawk", "awk"),
+    ("gmake", "make"),
+    ("gtar", "tar"),
+    // ed, binutils and inetutils
+    ("ged", "ed"),
+    ("gobjcopy", "objcopy"),
+    ("gstrings", "strings"),
+    ("gstrip", "strip"),
+    ("gftp", "ftp"),
+    ("ghostname", "hostname"),
+    ("gtelnet", "telnet"),
 ];
 
 fn collect_models(directory: &Path, directories: &mut Vec<PathBuf>, models: &mut Vec<PathBuf>) {
@@ -306,34 +417,84 @@ fn collect_models(directory: &Path, directories: &mut Vec<PathBuf>, models: &mut
     }
 }
 
-// Keep the schema's serialized shape, but resolve JSON syntax at build time.
-// The engine materializes only declarations selected by an invocation.
-fn model_value(value: &serde_json::Value) -> String {
-    use serde_json::Value;
-    match value {
-        Value::Null => "ModelValue::Null".into(),
-        Value::Bool(value) => format!("ModelValue::Bool({value})"),
-        Value::Number(value) => {
-            let (magnitude, negative) = value.as_u64().map_or_else(
-                || (value.as_i64().unwrap().unsigned_abs(), true),
-                |value| (value, false),
-            );
-            format!("ModelValue::Number({magnitude}, {negative})")
-        }
-        Value::String(value) => format!("ModelValue::String({value:?})"),
-        Value::Array(values) => format!(
-            "ModelValue::Seq(&[{}])",
-            values.iter().map(model_value).collect::<Vec<_>>().join(",")
-        ),
-        Value::Object(values) => format!(
-            "ModelValue::Map(&[{}])",
-            values
+fn write_program_roles(out_dir: &Path, roles: Vec<ProgramRoleDeclaration>) -> blake3::Hash {
+    let mut rows = BTreeMap::new();
+    for row in &roles {
+        assert!(
+            !row.program.is_empty() && !row.source.is_empty(),
+            "program roles require a program and a source: {row:?}"
+        );
+        assert!(
+            row.capabilities
                 .iter()
-                .map(|(key, value)| format!("({key:?}, {})", model_value(value)))
-                .collect::<Vec<_>>()
-                .join(",")
-        ),
+                .all(|capability| capability.applies_to(row.role))
+                && row.mode.is_none_or(|mode| mode.role() == row.role)
+                && (row.role != ProgramRoleKind::Interpreter || row.mode.is_some())
+                && row
+                    .command_model
+                    .is_none_or(|model| model.role() == row.role)
+                && (row.cache_arguments.is_empty() || row.role == ProgramRoleKind::FolderPrinter),
+            "program role fields do not apply to this role: {row:?}"
+        );
+        assert!(
+            rows.insert((&row.program, row.role), row).is_none(),
+            "duplicate program role: {row:?}"
+        );
     }
+    let mut generated = String::from(
+        "pub fn program_role(program: &str, role: ProgramRoleKind) -> Option<&'static ProgramRole> {\nmatch (program, role) {\n",
+    );
+    for ((program, role), row) in &rows {
+        let compile_forms = |forms: &[Vec<String>]| {
+            forms
+                .iter()
+                .map(|form| format!("&{form:?}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let arguments = compile_forms(&row.arguments);
+        let cache_arguments = compile_forms(&row.cache_arguments);
+        let mode = row.mode.map_or_else(
+            || "None".into(),
+            |mode| format!("Some(ProgramMode::{mode:?})"),
+        );
+        let command_model = row.command_model.map_or_else(
+            || "None".into(),
+            |model| format!("Some(ProgramModel::{model:?})"),
+        );
+        let capabilities = row
+            .capabilities
+            .iter()
+            .map(|capability| format!("ProgramCapability::{capability:?}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        writeln!(
+            generated,
+            "({program:?}, ProgramRoleKind::{role:?}) => Some(&ProgramRole {{ mode: {mode}, command_model: {command_model}, arguments: &[{arguments}], capabilities: &[{capabilities}], cache_arguments: &[{cache_arguments}], package_ecosystem: {:?}, runs_project_code: {} }}),",
+            row.package_ecosystem, row.runs_project_code
+        )
+        .unwrap();
+    }
+    generated.push_str("_ => None,\n}\n}\n");
+    generated.push_str(
+        "pub(crate) fn case_folded_program_name(lowercase: &str) -> Option<&'static str> {\nmatch lowercase {\n",
+    );
+    let mut folded_names = BTreeMap::new();
+    for ((program, _), row) in &rows {
+        if row.capabilities.contains(&ProgramCapability::CaseFolded) {
+            let lowercase = program.to_ascii_lowercase();
+            if let Some(previous) = folded_names.insert(lowercase, program) {
+                assert_eq!(previous, program, "conflicting case-folded program names");
+            }
+        }
+    }
+    for (lowercase, program) in folded_names {
+        writeln!(generated, "{lowercase:?} => Some({program:?}),").unwrap();
+    }
+    generated.push_str("_ => None,\n}\n}\n");
+    std::fs::write(out_dir.join("program_roles.rs"), generated).unwrap();
+    let rows = rows.values().collect::<Vec<_>>();
+    blake3::hash(&serde_json::to_vec(&rows).unwrap())
 }
 
 fn subcommand_behaviors(subcommands: &[SubcommandDeclaration]) -> Vec<&BehaviorDeclaration> {
@@ -414,12 +575,14 @@ fn command_model(command: &CommandDeclaration, digest: &str) -> String {
         || behaviors
             .iter()
             .any(|behavior| behavior.unsupported.is_some() || !behavior.positionals.is_empty());
-    let declaration = model_value(&serde_json::to_value(command).unwrap());
+    // Embed the expanded declaration contiguously so loading the executable needs
+    // no pointer fixups for its fields. The command decodes it on first use.
+    let declaration = serde_json::to_string(command).unwrap();
     let domains = domains.into_iter().collect::<Vec<_>>();
     format!(
         r#"{{
         static DECLARATION: LazyLock<ScopedCommandDeclaration> = LazyLock::new(|| {{
-            ScopedCommandDeclaration::new(serde::Deserialize::deserialize(&{declaration}).expect("generated declaration"))
+            ScopedCommandDeclaration::new(serde_json::from_str({declaration:?}).expect("generated declaration"))
         }});
         DeclarativeCommandModel {{
             id: {:?}, command_names: &{:?}, domains: &{domains:?},
@@ -455,15 +618,57 @@ fn lifecycle(declaration: &LifecycleDeclaration) -> String {
 }
 
 fn main() {
+    let out_dir = PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+    println!("cargo:rerun-if-changed=src/models/git/git_option_catalogue.jsonl");
+    option_catalogues::generate_git(
+        &out_dir,
+        include_str!("src/models/git/git_option_catalogue.jsonl"),
+    );
+    println!("cargo:rerun-if-changed=src/models/pyexec/python_option_catalogue.jsonl");
+    option_catalogues::generate_python(
+        &out_dir,
+        include_str!("src/models/pyexec/python_option_catalogue.jsonl"),
+    );
+    println!(
+        "cargo:rerun-if-changed=src/models/subprocess/shell_invocation/bash_option_catalogue.jsonl"
+    );
+    option_catalogues::generate_bash(
+        &out_dir,
+        include_str!("src/models/subprocess/shell_invocation/bash_option_catalogue.jsonl"),
+    );
+    println!("cargo:rerun-if-changed=src/models/find/find_option_catalogue.jsonl");
+    option_catalogues::generate_find(
+        &out_dir,
+        include_str!("src/models/find/find_option_catalogue.jsonl"),
+    );
+    println!("cargo:rerun-if-changed=src/models/artifact/gh_options_sources.json");
+    println!("cargo:rerun-if-changed=src/models/artifact/gh_options.jsonl");
+    option_catalogues::generate_gh_options(
+        &out_dir,
+        include_str!("src/models/artifact/gh_options_sources.json"),
+        include_str!("src/models/artifact/gh_options.jsonl"),
+    );
     let crate_dir = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap());
+    let out_dir = PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
     let model_root = crate_dir.join("models/v1");
+    let role_root = crate_dir.join("models/program-roles");
     let mut directories = Vec::new();
     let mut models = Vec::new();
+    let mut role_files = Vec::new();
     collect_models(&model_root, &mut directories, &mut models);
+    collect_models(&role_root, &mut directories, &mut role_files);
     directories.sort();
     models.sort();
-    for path in directories.iter().chain(&models) {
+    role_files.sort();
+    for path in directories.iter().chain(&models).chain(&role_files) {
         println!("cargo:rerun-if-changed={}", path.display());
+    }
+    let mut roles = Vec::new();
+    for path in role_files {
+        let source = std::fs::read_to_string(&path).unwrap();
+        let rows: Vec<ProgramRoleDeclaration> = serde_json::from_str(&source)
+            .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+        roles.extend(rows);
     }
 
     let mut generated = String::from("const PROMOTED_MODEL_SOURCES: &[&str] = &[\n");
@@ -481,12 +686,41 @@ fn main() {
             // Hash the original declaration, before expanding its fragments.
             let digest = declaration_digest(&document.identity, &declaration);
             if let Declaration::Command(command) = &mut declaration {
+                for role in &command.program_roles {
+                    assert!(
+                        command.commands.contains(&role.program),
+                        "{} declares a role for an unowned program: {}",
+                        command.id,
+                        role.program
+                    );
+                    roles.push(role.clone());
+                }
                 let mut expanded = BehaviorDeclaration::default();
                 for fragment in &command.fragments {
                     expanded.extend(document.fragments.get(fragment).expect("known fragment"));
                 }
                 expanded.extend(&command.behavior);
                 command.behavior = expanded;
+                if command.id == "coreutils/rm@v1" {
+                    println!(
+                        "cargo:rerun-if-changed=src/models/registry/model/rm_option_dialects.jsonl"
+                    );
+                    option_catalogues::generate_rm(
+                        &out_dir,
+                        command,
+                        include_str!("src/models/registry/model/rm_option_dialects.jsonl"),
+                    );
+                }
+                if command.id == "coreutils/cat@v1" {
+                    println!(
+                        "cargo:rerun-if-changed=src/models/registry/model/cat_option_dialects.jsonl"
+                    );
+                    option_catalogues::generate_cat(
+                        &out_dir,
+                        command,
+                        include_str!("src/models/registry/model/cat_option_dialects.jsonl"),
+                    );
+                }
             }
             assert!(
                 declarations
@@ -538,9 +772,9 @@ fn main() {
             }
             Declaration::Lifecycle(value) => lifecycles.push(lifecycle(value)),
             Declaration::McpTool(tool) => {
-                let declaration = model_value(&serde_json::to_value(tool).unwrap());
+                let declaration = serde_json::to_string(tool).unwrap();
                 mcp_tools.push(format!(
-                    "CompiledMcpTool {{ declaration: serde::Deserialize::deserialize(&{declaration}).expect(\"generated MCP tool\"), model: {:?}.into() }}",
+                    "CompiledMcpTool {{ declaration: serde_json::from_str({declaration:?}).expect(\"generated MCP tool\"), model: {:?}.into() }}",
                     format!("{id}#blake3:{digest}")
                 ));
             }
@@ -571,17 +805,41 @@ fn main() {
             }
         }
     }
+    let programs_for = |model| {
+        roles
+            .iter()
+            .filter(|row| row.command_model == Some(model))
+            .map(|row| row.program.as_str())
+            .collect::<Vec<_>>()
+    };
+    let package_model_programs = programs_for(ProgramModel::PackageManager);
+    let shell_model_programs = programs_for(ProgramModel::ShellInvocation);
+    for (constant, programs) in [
+        ("PACKAGE_MODEL_PROGRAMS", &package_model_programs),
+        ("SHELL_MODEL_PROGRAMS", &shell_model_programs),
+    ] {
+        writeln!(
+            generated,
+            "pub(crate) const {constant}: &[&str] = &{programs:?};"
+        )
+        .unwrap();
+    }
     let declaration_model_count = commands.len();
-    for (offset, (id, names)) in RUST_COMMAND_MODELS.iter().enumerate() {
+    for (offset, &(id, names)) in RUST_COMMAND_MODELS.iter().enumerate() {
         let index = declaration_model_count + offset;
-        for name in *names {
+        let names = match id {
+            "pkg/manager@v1" => package_model_programs.as_slice(),
+            "posix/shell@v0" => shell_model_programs.as_slice(),
+            _ => names,
+        };
+        for name in names {
             assert!(
                 ownership.insert((*name).to_string(), index).is_none(),
                 "duplicate command owner: {name}"
             );
         }
         model_set_entries.push((
-            (*id).to_string(),
+            id.to_string(),
             names.iter().map(|name| (*name).to_string()).collect(),
             None,
         ));
@@ -593,6 +851,9 @@ fn main() {
     model_set_hasher.update(b"effinterp/plan/v1");
     model_set_hasher.update(b"\0registry\0");
     model_set_hasher.update(registry_digest.as_bytes());
+    let program_roles_digest = write_program_roles(&out_dir, roles);
+    model_set_hasher.update(b"\0program-roles\0");
+    model_set_hasher.update(program_roles_digest.as_bytes());
     model_set_hasher.update(b"\0frontends\0");
     for id in ["go", "java", "js", "php", "python", "ruby", "rust", "ts"] {
         model_set_hasher.update(id.as_bytes());
@@ -623,11 +884,28 @@ fn main() {
         "pub(super) const BUILTIN_REGISTRY_DIGEST: &str = {registry_digest:?};"
     )
     .unwrap();
+    writeln!(
+        generated,
+        "pub(super) const PROGRAM_ROLES_DIGEST: &[u8; 32] = &{:?};",
+        program_roles_digest.as_bytes()
+    )
+    .unwrap();
     generated.push_str(
         "pub(super) fn generated_builtin_model_index(command: &str) -> Option<usize> {\nmatch command {\n",
     );
     for (name, index) in &ownership {
         writeln!(generated, "{name:?} => Some({index}),").unwrap();
+    }
+    generated.push_str("_ => None,\n}\n}\n");
+    generated.push_str(
+        "pub(crate) fn homebrew_gnu_name(command: &str) -> Option<&'static str> {\nmatch command {\n",
+    );
+    for (alias, base) in HOMEBREW_GNU_NAMES {
+        assert!(
+            ownership.contains_key(*base),
+            "no model for {alias} ({base})"
+        );
+        writeln!(generated, "{alias:?} => Some({base:?}),").unwrap();
     }
     generated.push_str("_ => None,\n}\n}\n");
     generated.push_str(
@@ -673,6 +951,5 @@ fn main() {
         .collect::<Vec<_>>()
         .join(",");
     writeln!(generated, "CompiledRegistry {{ command_models: generated_command_models(), library_apis: generated_library_apis(), mcp_tools: generated_mcp_tools(), lifecycles: generated_lifecycles(), declaration_digests: BTreeMap::from([{metadata}]), document_identities: generated_document_identities(), model_set_digest: BUILTIN_REGISTRY_DIGEST.into() }}\n}}").unwrap();
-    let output = PathBuf::from(std::env::var_os("OUT_DIR").unwrap()).join("promoted_models.rs");
-    std::fs::write(output, generated).unwrap();
+    std::fs::write(out_dir.join("promoted_models.rs"), generated).unwrap();
 }

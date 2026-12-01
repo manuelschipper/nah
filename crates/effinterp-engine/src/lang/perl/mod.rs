@@ -1,5 +1,7 @@
 //! The Perl frontend: lexes and compiles a program, then publishes its
 //! effects in source order. The `perl` launcher model lives in `launcher`.
+//! Ordinary Perl case conversion and `/i` use Perl's character rules, not
+//! LC_CTYPE. Lexical `use locale` is not a modeled pragma in this frontend.
 
 mod compiler;
 mod launcher;
@@ -8,7 +10,7 @@ mod tokenize;
 
 pub(crate) use launcher::{Perl, versioned_interpreter};
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use effinterp_proto::{
     AttrValue, Boundary, BoundaryClass, BoundaryReason, BoundaryScope, CoverageLevel, Domain,
@@ -25,15 +27,19 @@ use crate::value::{unresolved_resource, url_endpoint_resource};
 use compiler::{PerlPendingStep, compile_perl_program};
 use tokenize::tokenize;
 
-/// The modeled modules a Perl program has loaded (File::Copy, File::Path, File::Find,
-/// HTTP::Tiny) and the function names it imported from them or from Fcntl
-/// and MIME::Base64.
+/// The modeled modules a Perl program has loaded and the function names it
+/// imported from them.
 #[derive(Clone, Default)]
 pub(crate) struct PerlImports {
     copy_loaded: bool,
+    cwd_loaded: bool,
     path_loaded: bool,
     find_loaded: bool,
     http_loaded: bool,
+    zlib_loaded: bool,
+    base64_loaded: bool,
+    socket_loaded: bool,
+    io_loaded: bool,
     names: BTreeSet<String>,
 }
 
@@ -59,6 +65,10 @@ impl PerlImports {
                 self.copy_loaded = true;
                 (&["copy", "move"], &[])
             }
+            "Cwd" => {
+                self.cwd_loaded = true;
+                (&["cwd", "getcwd", "fastcwd", "fastgetcwd"], &["realpath"])
+            }
             "File::Path" => {
                 self.path_loaded = true;
                 (&["mkpath", "rmtree"], &["make_path", "remove_tree"])
@@ -78,10 +88,35 @@ impl PerlImports {
                 self.http_loaded = true;
                 (&[], &[])
             }
-            "MIME::Base64" => (
-                &["encode_base64", "decode_base64"],
-                &["encoded_base64_length", "decoded_base64_length"],
-            ),
+            "MIME::Base64" => {
+                self.base64_loaded = true;
+                (
+                    &["encode_base64", "decode_base64"],
+                    &["encoded_base64_length", "decoded_base64_length"],
+                )
+            }
+            "Compress::Zlib" => {
+                self.zlib_loaded = true;
+                (&["compress", "uncompress", "memGzip", "memGunzip"], &[])
+            }
+            "Socket" => {
+                self.socket_loaded = true;
+                (
+                    &[
+                        "socket",
+                        "connect",
+                        "sockaddr_in",
+                        "inet_aton",
+                        "PF_INET",
+                        "SOCK_STREAM",
+                    ],
+                    &[],
+                )
+            }
+            "IO" => {
+                self.io_loaded = true;
+                (&[], &[])
+            }
             _ => return Err(format!("Perl module import {module:?} is not modeled")),
         };
         let Some(names) = names else {
@@ -105,9 +140,12 @@ impl PerlImports {
     /// Whether `name` resolves to the module function it is imported from.
     fn owns(&self, name: &str) -> bool {
         self.names.contains(name)
+            || (name == "Cwd::realpath" && self.cwd_loaded)
             || (name.starts_with("File::Copy::") && self.copy_loaded)
             || (name.starts_with("File::Path::") && self.path_loaded)
             || (name.starts_with("File::Find::") && self.find_loaded)
+            || (name.starts_with("Compress::Zlib::") && self.zlib_loaded)
+            || (name == "MIME::Base64::decode_base64" && self.base64_loaded)
     }
 }
 
@@ -255,7 +293,7 @@ pub(crate) fn analyze(
                 _ => None,
             };
         }
-        nest.context
+        nest.host_environment_context()
             .and_then(|context| context.env.get(name))
             .cloned()
     };
@@ -265,14 +303,15 @@ pub(crate) fn analyze(
     let parsed = tokenize(source, max_bytes, &mut env).and_then(|(tokens, stop)| {
         compile_perl_program(&tokens, stop, imports, nest.budget, max_bytes, &mut env)
     });
+    let mut environment_reads = BTreeMap::new();
     for name in environment_names {
         let mut provenance = vec![node];
         provenance.extend(environment_nodes.iter().copied());
-        builder.effect(Effect {
+        let read = builder.effect(Effect {
             id: Default::default(),
             operation: Operation::new("environment.read"),
             resource: ResourceExpr::Concrete {
-                identity: ResourceIdentity::EnvironmentVariable { name },
+                identity: ResourceIdentity::EnvironmentVariable { name: name.clone() },
             },
             attributes: Default::default(),
             modality: Modality::May,
@@ -282,6 +321,9 @@ pub(crate) fn analyze(
             execution: Default::default(),
             provenance,
         });
+        if let Some(read) = read {
+            environment_reads.insert(name, read);
+        }
         builder.declare_coverage(Domain::new("environment"), CoverageLevel::Full);
     }
     match parsed {
@@ -294,8 +336,27 @@ pub(crate) fn analyze(
             for step in steps {
                 let pending = match step {
                     PerlPendingStep::Effect(pending) => pending,
-                    PerlPendingStep::Shell { command, captured } => {
+                    PerlPendingStep::Shell {
+                        command,
+                        captured,
+                        sockets,
+                    } => {
+                        let sockets = sockets
+                            .into_iter()
+                            .map(
+                                |(descriptor, endpoint)| crate::nest::InheritedSocketDescriptor {
+                                    descriptor,
+                                    resource: url_endpoint_resource(&endpoint),
+                                    attributes: Default::default(),
+                                    provenance: vec![node],
+                                },
+                            )
+                            .collect();
+                        let previous_sockets =
+                            nest.budget.replace_inherited_socket_descriptors(sockets);
                         nest_shell(builder, nest, command, cwd, node, depth, captured);
+                        nest.budget
+                            .replace_inherited_socket_descriptors(previous_sockets);
                         slots.push(None);
                         continue;
                     }
@@ -304,8 +365,8 @@ pub(crate) fn analyze(
                         slots.push(None);
                         continue;
                     }
-                    PerlPendingStep::DecodedEval => {
-                        record_decoded_eval(builder, node);
+                    PerlPendingStep::DecodedCode { shell } => {
+                        record_decoded_code(builder, node, shell);
                         slots.push(None);
                         continue;
                     }
@@ -389,6 +450,23 @@ pub(crate) fn analyze(
                         slots.push(None);
                         continue;
                     }
+                    PerlPendingStep::EnvironmentOutput(names) => {
+                        let reads: Vec<_> = names
+                            .iter()
+                            .filter_map(|name| environment_reads.get(name).copied())
+                            .collect();
+                        for &read in &reads {
+                            builder.mark_program_environment_output(read);
+                        }
+                        crate::flow::effects_to_stdout(
+                            builder,
+                            reads,
+                            effinterp_proto::CausalAssurance::Exact,
+                            vec![node],
+                        );
+                        slots.push(None);
+                        continue;
+                    }
                     PerlPendingStep::RemoteCode { shell } => {
                         let resource = code_runner_process(builder, shell);
                         slots.push(
@@ -432,6 +510,9 @@ pub(crate) fn analyze(
                 if pending.recursive {
                     attributes.insert("recursive".to_string(), AttrValue::Bool(true));
                 }
+                if pending.directory {
+                    attributes.insert("directory".to_string(), AttrValue::Bool(true));
+                }
                 for grant in pending.grants {
                     attributes.insert(grant.to_string(), AttrValue::Bool(true));
                 }
@@ -454,10 +535,20 @@ pub(crate) fn analyze(
                         let cwd = builder
                             .current_execution_cwd()
                             .or_else(|| cwd.map(|cwd| crate::paths::resolve_fs_path(cwd, None)));
-                        if pending.glob {
+                        if pending.unresolved {
+                            crate::value::unresolved_resource("filesystem")
+                        } else if pending.glob {
                             crate::paths::filesystem_glob(&pending.path, cwd)
                         } else {
-                            crate::paths::resolve_fs_path_with_cwd(&pending.path, cwd)
+                            let path = crate::paths::resolve_fs_path_with_cwd(&pending.path, cwd);
+                            if pending.canonical {
+                                ResourceExpr::Property {
+                                    base: Box::new(path),
+                                    name: "realpath".into(),
+                                }
+                            } else {
+                                path
+                            }
                         }
                     },
                     attributes,
@@ -521,9 +612,8 @@ fn code_runner_process(builder: &PlanBuilder, shell: bool) -> ResourceExpr {
     }
 }
 
-/// The interpreter decodes the text and runs the result as its own code: the
-/// decode is a stream transform whose output is the code the eval executes.
-fn record_decoded_eval(builder: &mut PlanBuilder, node: ProvenanceRef) {
+/// The decode's output becomes code for Perl or the command it launches.
+fn record_decoded_code(builder: &mut PlanBuilder, node: ProvenanceRef, shell: bool) {
     let resource = code_runner_process(builder, false);
     let model = builder.node(
         ProvenanceKind::ModelApplication {
@@ -548,7 +638,11 @@ fn record_decoded_eval(builder: &mut PlanBuilder, node: ProvenanceRef) {
     let execution = builder.effect(Effect {
         id: Default::default(),
         operation: Operation::new("process.code_execution"),
-        resource,
+        resource: if shell {
+            code_runner_process(builder, true)
+        } else {
+            resource
+        },
         attributes: [("source".to_string(), AttrValue::String("argument".into()))]
             .into_iter()
             .collect(),

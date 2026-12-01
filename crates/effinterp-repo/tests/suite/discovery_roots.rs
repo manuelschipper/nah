@@ -112,6 +112,14 @@ fn real_execution_roots_are_still_discovered() {
                 "bin/tool",
                 "#!/usr/bin/env php\n<?php\nunlink(\"/tmp/y\");\n",
             ),
+            ("bin/tool-php7", "#!/usr/bin/env php7\n<?php echo 1;\n"),
+            ("bin/tool-php8", "#!/usr/bin/php8\n<?php echo 1;\n"),
+            (
+                "bin/tool-nodejs",
+                "#!/usr/bin/env nodejs\nconsole.log(1);\n",
+            ),
+            ("bin/tool-dash", "#!/bin/dash\necho ok\n"),
+            ("bin/tool-zsh", "#!/bin/zsh\necho ok\n"),
         ],
     );
     let ids = ids(&live(&root));
@@ -124,10 +132,44 @@ fn real_execution_roots_are_still_discovered() {
         ids.contains(&"clean.py".to_string()),
         "real __main__ guard: {ids:?}"
     );
-    assert!(
-        ids.contains(&"bin/tool".to_string()),
-        "php bin shebang script: {ids:?}"
+    for file in [
+        "bin/tool",
+        "bin/tool-php7",
+        "bin/tool-php8",
+        "bin/tool-nodejs",
+        "bin/tool-dash",
+        "bin/tool-zsh",
+    ] {
+        assert!(ids.iter().any(|id| id == file), "{file}: {ids:?}");
+    }
+}
+
+#[test]
+fn repository_launches_discover_scripts_selected_by_interpreter_operands() {
+    let root = repo_test_fixture(
+        Path::new(env!("CARGO_TARGET_TMPDIR")),
+        "roots-script-operands",
+        &[
+            (
+                "package.json",
+                r#"{"scripts":{"node":"iojs tools/a.js","ruby":"irb tools/b.rb","python":"python3.12 tools/c.py"}}"#,
+            ),
+            ("tools/a.js", "console.log(1);"),
+            ("tools/b.rb", "puts 1"),
+            ("tools/c.py", "print(1)"),
+        ],
     );
+    let index = build_index(&root, IndexLimits::default());
+    for file in ["tools/a.js", "tools/b.rb", "tools/c.py"] {
+        assert!(
+            index
+                .entrypoints
+                .iter()
+                .any(|entry| entry.entrypoint.source_file == file),
+            "{file}: {:?}",
+            index.entrypoints
+        );
+    }
 }
 
 #[test]

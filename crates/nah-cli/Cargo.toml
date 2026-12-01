@@ -13,17 +13,18 @@ hmac = "0.12"
 nah-proto = { path = "../nah-proto" }
 nah-observe = { path = "../nah-observe" }
 nah-policy = { path = "../nah-policy" }
-nah-extensions = { path = "../nah-extensions" }
 nah-effinterp = { path = "../nah-effinterp" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde_yaml_ng = "0.10"
 sha2 = "0.10"
 tempfile = "3"
+time = { version = "0.3", features = ["local-offset"] }
 toml = "1.1"
 
 # The guard knowledge test regenerates the referenced corpus commands.
 [dev-dependencies]
+effinterp-engine = { path = "../effinterp-engine" }
 nah-corpus-schema = { path = "../nah-corpus-schema" }
 
 [target.'cfg(unix)'.dev-dependencies]
@@ -33,12 +34,19 @@ rustix = { version = "1", features = ["pty", "termios"] }
 windows-sys = { version = "0.61", features = ["Win32_System_Pipes"] }
 
 [target.'cfg(all(unix, not(target_os = "redox")))'.dependencies]
+# Managed mode reads the account home from the account database.
+libc = "0.2"
 rustix = { version = "1", features = ["fs", "time"] }
+# The managed Codex install edits /etc/codex/requirements.toml in place,
+# keeping the administrator's own tables, comments and ordering.
+toml_edit = "0.25.13"
 
 # the TUI's terminal backend has no wasm target; the homepage demo compiles
 # this crate to wasm32 for the browser "try it" pipeline
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-ratatui = { version = "0.30.2", default-features = false, features = ["crossterm"] }
+# `unstable-rendered-line-info` counts the rows wrapped text takes, which
+# bounds how far the TUI's panes scroll.
+ratatui = { version = "0.30.2", default-features = false, features = ["crossterm", "unstable-rendered-line-info"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [
@@ -47,6 +55,7 @@ windows-sys = { version = "0.61", features = [
     "Win32_Security_Authorization",
     "Win32_Storage_FileSystem",
     "Win32_System_Com",
+    "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_Threading",
     "Win32_UI_Shell",
 ] }

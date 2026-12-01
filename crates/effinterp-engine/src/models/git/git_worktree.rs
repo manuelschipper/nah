@@ -3,90 +3,78 @@
 use effinterp_proto::AttrValue;
 
 use crate::builder::PlanBuilder;
-use crate::models::args::FlagSpec;
 use crate::models::common::{Attrs, attrs};
 use crate::word::Word;
 
 use super::git_options::{
-    git_controls_known, git_operands_are_not_options, git_options, parsed_effective_flag,
+    git_controls_known, git_help_requested, git_operands_are_not_options, parsed_effective_flag,
 };
 use super::git_pathspec::git_request_path;
 use super::git_repository::{discovers_from_worktree, root_uses_invocation_cwd};
-use super::{SubCtx, git_argument_boundary, request_attrs, string_list};
+use super::{SubCtx, git_argument_boundary, git_argument_rejection, request_attrs, string_list};
 
 /// `git worktree remove <worktree>` discards one linked worktree and
 /// `git worktree prune` every stale one; the other actions write.
 pub(super) fn worktree(builder: &mut PlanBuilder, s: &SubCtx) {
-    // `--` here terminates global options before the subcommand. Git
-    // therefore sees `remove` as an unknown subcommand and performs
-    // no worktree operation.
-    if s.rest.first().and_then(Word::as_literal) == Some("--") {
+    let rejected_prefix;
+    let s = if let [separator, action, ..] = s.rest
+        && separator.as_literal() == Some("--")
+        && matches!(action.as_literal(), Some("remove" | "prune"))
+    {
+        git_argument_rejection(builder, "Git worktree rejects -- before the action");
+        rejected_prefix = SubCtx {
+            rest: &s.rest[1..],
+            rest_offset: s.rest_offset + 1,
+            cwd: s.cwd.clone(),
+            repo: s.repo.clone(),
+            ..*s
+        };
+        &rejected_prefix
+    } else {
+        s
+    };
+    let remove = s.rest.first().and_then(Word::as_literal) == Some("remove");
+    let parsed = s
+        .parsed()
+        .expect("worktree has an option table")
+        .effect_arguments();
+    if git_help_requested(&parsed) {
         return;
     }
-    let remove = s.rest.first().and_then(Word::as_literal) == Some("remove");
-    let parsed = git_options(
-        s,
-        &FlagSpec {
-            value_flags: if remove { &[] } else { &["--expire"] },
-            known_flags: if remove {
-                &["-f", "--force", "--no-force", "-h", "--help"]
-            } else {
-                &[
-                    "-f",
-                    "--force",
-                    "--no-force",
-                    "-n",
-                    "--dry-run",
-                    "-v",
-                    "--verbose",
-                    "-q",
-                    "--quiet",
-                ]
-            },
-            allow_abbreviation: true,
-        },
-    );
     if remove {
-        if !parsed.unknown_flags.is_empty() {
+        if !git_controls_known(&parsed) {
             git_argument_boundary(
                 builder,
                 s,
                 "git worktree remove arguments are not fully known",
             );
-            return;
         }
-        // Help and invalid arity terminate before worktree removal.
-        if parsed.has(&["-h", "--help"]) || parsed.operands.len() != 2 {
-            return;
+        if parsed.operands.len() != 2 {
+            git_argument_rejection(builder, "Git worktree remove takes one path");
         }
     }
-    let dry_run = parsed.has(&["-n", "--dry-run"]);
+    let dry_run = parsed_effective_flag(&parsed, &["-n", "--dry-run"], &["--no-dry-run"]);
     let force = parsed_effective_flag(&parsed, &["-f", "--force"], &["--no-force"]);
     let operands = s.operands(false);
     match operands.first().and_then(|(_, w)| w.as_literal()) {
-        Some("remove") if operands.len() > 1 => {
+        Some("remove") => {
+            let Some(&(i, w)) = operands.get(1) else {
+                return;
+            };
             let mut a = attrs(&[("worktree_remove", true), ("force", force)]);
             a.insert(
                 "discard_mode".into(),
                 AttrValue::String("worktree_remove".into()),
             );
-            let mut selection = Vec::new();
-            for (i, w) in operands.iter().skip(1) {
-                let path = w
-                    .as_literal()
-                    .zip(s.cwd.as_deref().or(s.ctx.runtime_cwd))
-                    .map(|(path, cwd)| Word::literal(crate::paths::join_cwd(cwd, path)));
-                let word = path.as_ref().unwrap_or(w);
-                s.git_path_effect(builder, *i, word, "git.worktree_discard", a.clone());
-                selection.extend(git_request_path(s, word));
-            }
-            // `git worktree remove` takes exactly one worktree; more
-            // operands, or one that is not a plain path, is a form
-            // this model cannot certify.
+            let path = w
+                .as_literal()
+                .zip(s.cwd.as_deref().or(s.ctx.runtime_cwd))
+                .map(|(path, cwd)| Word::literal(crate::paths::join_cwd(cwd, path)));
+            let word = path.as_ref().unwrap_or(w);
+            s.git_path_effect(builder, i, word, "git.worktree_discard", a);
             if git_controls_known(&parsed)
-                && operands.len() == 2
-                && selection.len() == 1
                 && git_operands_are_not_options(s, &operands)
+                && let Some(selection) = git_request_path(s, word)
             {
                 let mut request = request_attrs(&[
                     ("force", force),
@@ -106,7 +94,7 @@ pub(super) fn worktree(builder: &mut PlanBuilder, s: &SubCtx) {
                 );
                 request.insert("scope".into(), AttrValue::String("selected".into()));
                 request.insert("broad".into(), AttrValue::Bool(false));
-                request.insert("selections".into(), string_list(&selection));
+                request.insert("selections".into(), string_list(&[selection]));
                 s.request_effect(builder, "git.worktree_discard_request", request);
             }
         }

@@ -2,16 +2,571 @@
 
 use crate::support;
 
-#[cfg(unix)]
-use std::process::Command;
-
 use nah_cli::decide_with;
 use nah_proto::action::Coverage;
 use nah_proto::decision::Verdict;
+#[cfg(unix)]
+use nah_proto::observation::{
+    EnvObservation, Observation, ObservationFact, ObservationFailure, ObservationQuery,
+    ObservationValue, Observed,
+};
 use serde_json::json;
 #[cfg(unix)]
 use support::git;
-use support::{call, ctx, repo};
+use support::{call, ctx, observe_git_fixture, repo};
+
+#[cfg(unix)]
+#[test]
+fn table_boundary_options_keep_git_discard_evidence() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = support::test_temp_path(temp.path());
+    let dirty = support::repo_with_work(&root);
+    let clean_root = root.join("clean");
+    std::fs::create_dir(&clean_root).unwrap();
+    let clean = support::repo(&clean_root);
+    let context = support::settings_ctx(
+        &root,
+        support::only_rules(&[
+            ("work/changes-discard", true),
+            ("work/uncommitted-edits-overwrite", true),
+            ("work/untracked-clean", true),
+            ("work/stash-clear", true),
+            ("work/stash-drop", true),
+            ("work/files-delete", true),
+        ]),
+    );
+    let check = |repository: &std::path::Path, command: &str, verdict| {
+        let result = decide_with(
+            &call("Bash", json!({"command": command}), repository),
+            &context,
+            observe_git_fixture,
+        );
+        assert_eq!(
+            result.core().verdict(),
+            verdict,
+            "{command}: {:?}",
+            result.core()
+        );
+    };
+    for (scope, mode, operand) in [
+        ("checkout", "", "."),
+        ("restore", "", "."),
+        ("reset", "--hard", "HEAD"),
+        ("switch", "--discard-changes --detach", "HEAD"),
+        ("clean", "-fd", "."),
+        ("rm", "-rf", "src"),
+        ("stash clear", "", ""),
+        ("stash drop", "", "stash@{0}"),
+        ("submodule deinit", "-f", "vendor/lib"),
+        ("worktree remove", "-f", "other"),
+    ] {
+        let base = format!("git {scope} {mode} {operand}");
+        check(&dirty, &base, Verdict::Block);
+        for (spelling, requires_value, preserves_discard) in
+            effinterp_engine::git_boundary_options(scope)
+        {
+            let word = if requires_value {
+                match spelling {
+                    "--conflict" => format!("{spelling}=diff3"),
+                    _ => format!("{spelling} 4"),
+                }
+            } else {
+                spelling.to_owned()
+            };
+            for command in [
+                format!("git {scope} {mode} {word} {operand}"),
+                format!("git {scope} {mode} {operand} {word}"),
+            ] {
+                check(&dirty, &command, Verdict::Block);
+                if preserves_discard {
+                    check(&clean, &base, Verdict::Delegate);
+                    check(&clean, &command, Verdict::Delegate);
+                }
+            }
+        }
+    }
+    for (spelling, requires_value, preserves_discard) in
+        effinterp_engine::git_boundary_options("global")
+    {
+        let word = match spelling {
+            "-C" | "--shallow-file" => format!("{spelling} ."),
+            "--config-env" => "--config-env=core.worktree=OTHER_TREE".into(),
+            "--exec-path" => "--exec-path=./helpers".into(),
+            "--git-dir" => "--git-dir=.git".into(),
+            "--namespace" => "--namespace=fixture".into(),
+            _ if requires_value => format!("{spelling}=."),
+            _ => spelling.to_owned(),
+        };
+        for discard in ["reset --hard", "restore .", "restore -- src/lib.rs"] {
+            let command = format!("git {word} {discard}");
+            check(&dirty, &command, Verdict::Block);
+            check(
+                &clean,
+                &command,
+                if preserves_discard {
+                    Verdict::Delegate
+                } else {
+                    Verdict::Block
+                },
+            );
+        }
+    }
+    for (prefix, verdict) in [
+        ("git -c core.quotePath=false", Verdict::Delegate),
+        ("git -c Advice.detachedHead=false", Verdict::Delegate),
+        (
+            "git -c color.ui=never -c column.ui=never",
+            Verdict::Delegate,
+        ),
+        (
+            r#"read -r STYLE && git -c "core.quotepath=$STYLE""#,
+            Verdict::Delegate,
+        ),
+        ("git -c core.worktree=.", Verdict::Block),
+        ("git -c core.bare=false", Verdict::Block),
+        ("git -c alias.example=help", Verdict::Block),
+        ("git -c submodule.recurse=true", Verdict::Block),
+        ("git -c core.sparseCheckout=true", Verdict::Block),
+        ("git -c core.sparseCheckoutCone=false", Verdict::Block),
+        ("git -c include.path=./config", Verdict::Block),
+        ("git -c core.hooksPath=./hooks", Verdict::Block),
+        ("git -c core.pager=cat", Verdict::Block),
+        ("git -c filter.example.process=cat", Verdict::Block),
+        ("git -c future.setting=1", Verdict::Block),
+        (r#"read -r KEY && git -c "$KEY=value""#, Verdict::Block),
+    ] {
+        for discard in ["reset --hard", "restore -- src/lib.rs"] {
+            let command = format!("{prefix} {discard}");
+            check(&dirty, &command, Verdict::Block);
+            check(&clean, &command, verdict);
+        }
+    }
+    for command in [
+        "git restore --no-overlay .",
+        "git switch --overwrite-ignore --discard-changes --detach HEAD",
+    ] {
+        check(&dirty, command, Verdict::Block);
+        check(&clean, command, Verdict::Delegate);
+    }
+    for (options, verdict) in [
+        ("--recurse-submodules", Verdict::Block),
+        ("--recurse-submodules=on", Verdict::Block),
+        ("--recurse-submodules=no", Verdict::Delegate),
+        (
+            "--recurse-submodules --no-recurse-submodules",
+            Verdict::Delegate,
+        ),
+        (
+            "--no-recurse-submodules --recurse-submodules",
+            Verdict::Block,
+        ),
+        (
+            "--recurse-submodules --recurse-submodules=false",
+            Verdict::Delegate,
+        ),
+        (
+            "--recurse-submodules=0 --recurse-submodules",
+            Verdict::Block,
+        ),
+    ] {
+        check(&clean, &format!("git reset --hard {options} HEAD"), verdict);
+    }
+    // Ordinary lookup of the replaced HEAD agrees with the index, while
+    // --no-replace-objects can read the different tree in the original HEAD.
+    let source = clean.join("src/lib.rs");
+    let original = std::fs::read(&source).unwrap();
+    std::fs::write(&source, "new committed fixture\n").unwrap();
+    git(&clean, &["commit", "-qam", "new fixture"]);
+    git(&clean, &["replace", "HEAD", "HEAD^"]);
+    std::fs::write(&source, original).unwrap();
+    git(&clean, &["add", "src/lib.rs"]);
+    check(&clean, "git reset --hard", Verdict::Delegate);
+    check(
+        &clean,
+        "git --no-replace-objects reset --hard",
+        Verdict::Block,
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn resolved_git_discard_revisions_keep_committed_work() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = support::test_temp_path(temp.path());
+    let repo = repo(&root);
+    let tracked = repo.join("src/lib.rs");
+    let former = repo.join("former.txt");
+    std::fs::write(&former, "committed\n").unwrap();
+    git(&repo, &["add", "former.txt"]);
+    git(&repo, &["commit", "-qm", "old path"]);
+    git(&repo, &["branch", "older"]);
+    git(&repo, &["tag", "older-tag"]);
+    git(&repo, &["update-ref", "ORIG_HEAD", "older"]);
+    git(&repo, &["update-ref", "refs/remotes/origin/main", "older"]);
+    git(
+        &repo,
+        &[
+            "config",
+            "remote.origin.fetch",
+            "+refs/heads/*:refs/remotes/origin/*",
+        ],
+    );
+    let branch = support::git_command()
+        .current_dir(&repo)
+        .args(["symbolic-ref", "--short", "HEAD"])
+        .output()
+        .unwrap();
+    assert!(branch.status.success());
+    let branch = String::from_utf8(branch.stdout).unwrap();
+    git(
+        &repo,
+        &[
+            "config",
+            &format!("branch.{}.remote", branch.trim()),
+            "origin",
+        ],
+    );
+    git(
+        &repo,
+        &[
+            "config",
+            &format!("branch.{}.merge", branch.trim()),
+            "refs/heads/main",
+        ],
+    );
+    let hash = support::git_command()
+        .current_dir(&repo)
+        .args(["rev-parse", "older"])
+        .output()
+        .unwrap();
+    assert!(hash.status.success());
+    let hash = String::from_utf8(hash.stdout).unwrap();
+    for version in 1..=3 {
+        std::fs::write(&tracked, format!("committed {version}\n")).unwrap();
+        if version == 1 {
+            std::fs::remove_file(&former).unwrap();
+        }
+        git(&repo, &["add", "-A"]);
+        git(&repo, &["commit", "-qm", "next"]);
+    }
+    let context = support::settings_ctx(
+        &root,
+        support::only_rules(&[
+            ("work/changes-discard", true),
+            ("work/uncommitted-edits-overwrite", true),
+        ]),
+    );
+    let check = |command: &str, expected| {
+        let result = decide_with(
+            &call("Bash", json!({"command": command}), &repo),
+            &context,
+            observe_git_fixture,
+        );
+        assert_eq!(
+            result.core().verdict(),
+            expected,
+            "{command}: {:?}",
+            result.core()
+        );
+    };
+    let commands = |revision: &str| {
+        [
+            format!("git reset --hard {revision}"),
+            format!("git restore --source={revision} ."),
+            format!("git checkout {revision} -- ."),
+            format!("git switch --discard-changes --detach {revision}"),
+            format!("git checkout --force {revision}"),
+        ]
+    };
+    let revisions = [
+        "HEAD~1",
+        "HEAD~3",
+        "HEAD^",
+        hash.trim(),
+        "older-tag",
+        "older",
+        "@{u}",
+        "ORIG_HEAD",
+    ];
+    for revision in revisions {
+        for command in commands(revision) {
+            check(&command, Verdict::Delegate);
+        }
+    }
+    check("git switch --discard-changes older", Verdict::Delegate);
+    for command in commands("not-a-revision") {
+        check(&command, Verdict::Block);
+    }
+    std::fs::write(&former, "untracked work\n").unwrap();
+    for command in commands("older") {
+        check(&command, Verdict::Block);
+    }
+    std::fs::write(&tracked, "uncommitted work\n").unwrap();
+    for revision in revisions {
+        for command in commands(revision) {
+            check(&command, Verdict::Block);
+        }
+    }
+    check("git switch --discard-changes older", Verdict::Block);
+    git(&repo, &["add", "src/lib.rs"]);
+    for command in commands("HEAD~1") {
+        check(&command, Verdict::Block);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn git_discard_outputs_preserve_earlier_work() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = support::test_temp_path(temp.path());
+    let repo = support::repo(&root);
+    let context = support::factory_ctx(&root);
+    let check = |command: &str, verdict| {
+        let result = decide_with(
+            &call("Bash", json!({"command": command}), &repo),
+            &context,
+            observe_git_fixture,
+        );
+        assert_eq!(
+            result.core().verdict(),
+            verdict,
+            "{command}: {:?}",
+            result.core()
+        );
+    };
+    for command in [
+        "git reset --hard HEAD | tee ./reset-output.log",
+        "git checkout -f HEAD 2> ./checkout-output.log",
+        "git restore . > ./restore-output.log",
+        "git clean -fd | tee ./clean-output.log",
+        "git reset --hard HEAD | tee ./src/lib.rs",
+        "printf output > ./new.log && git reset --hard HEAD",
+    ] {
+        check(command, Verdict::Delegate);
+    }
+    // The effect holds the followed name, while its observation names the
+    // shell's operand. Exercise both a missing target and an existing one.
+    let logs = root.join("logs");
+    std::fs::create_dir(&logs).unwrap();
+    std::fs::write(logs.join("existing.log"), "earlier output\n").unwrap();
+    std::os::unix::fs::symlink(logs, root.join("external-logs")).unwrap();
+    std::os::unix::fs::symlink(repo.join("src"), root.join("linked-src")).unwrap();
+    for command in [
+        "git reset --hard > ../external-logs/reset.log 2>&1",
+        "git restore . &> ../external-logs/restore.log",
+        "git checkout -f HEAD 2>> ../external-logs/existing.log",
+    ] {
+        check(command, Verdict::Delegate);
+    }
+    check(
+        r#"read -r output && git reset --hard > "$output""#,
+        Verdict::Block,
+    );
+    check(
+        "printf edit >> ../linked-src/lib.rs && git reset --hard",
+        Verdict::Block,
+    );
+    check(
+        r#"read -r output && git reset --hard HEAD | tee "$output""#,
+        Verdict::Block,
+    );
+    check(
+        "printf edit >> ./src/lib.rs && git reset --hard HEAD",
+        Verdict::Block,
+    );
+    std::fs::write(repo.join("src/lib.rs"), "uncommitted fixture\n").unwrap();
+    check("git reset --hard HEAD | tee ./src/lib.rs", Verdict::Block);
+    check("git clean -fd | tee ./src/lib.rs", Verdict::Block);
+
+    let excludes = repo.join("clean-rules");
+    std::fs::write(&excludes, "/clean-rules\n/private-draft\n").unwrap();
+    std::fs::write(repo.join("private-draft"), "earlier ignored work\n").unwrap();
+    git(
+        &repo,
+        &["config", "core.excludesFile", excludes.to_str().unwrap()],
+    );
+    check(
+        "git clean -fd | tee ./ordinary-output.log",
+        Verdict::Delegate,
+    );
+    check("git clean -fd | tee ./clean-rules", Verdict::Block);
+
+    let external_excludes = root.join("logs/clean-rules");
+    std::fs::write(&external_excludes, "/private-draft\n/clean-rules\n").unwrap();
+    git(
+        &repo,
+        &[
+            "config",
+            "core.excludesFile",
+            external_excludes.to_str().unwrap(),
+        ],
+    );
+    check(
+        "git clean -fd > ../external-logs/clean-rules",
+        Verdict::Block,
+    );
+}
+
+#[test]
+fn written_git_hooks_use_the_last_ordered_path_and_the_worktree_cwd() {
+    use nah_cli::decide_replay_with_protection;
+    use nah_cli::supplied_state::{ContextFixture, ObservationFixture};
+    use std::path::Path;
+
+    let context: ContextFixture = serde_json::from_value(json!({
+        "platform": "linux",
+        "home": "/home/test",
+        "guard_settings": "factory-defaults",
+        "protected_paths": ["/workspace/project/hook-status"],
+    }))
+    .unwrap();
+    let mut paths = [
+        ("/workspace/project", "directory"),
+        ("/workspace/project/sub", "directory"),
+        ("/workspace/project/observed-hooks/post-commit", "file"),
+        ("/workspace/project/project-hooks/post-commit", "file"),
+        ("/workspace/project/other-hooks/post-commit", "file"),
+        (
+            "/workspace/project/project-hooks/post-commit.sample",
+            "file",
+        ),
+        ("/workspace/project/hook-status", "file"),
+    ]
+    .map(|(path, kind)| {
+        json!({
+            "requested": path,
+            "resolved": path,
+            "realpath": path,
+            "kind": kind,
+            "exists": true,
+        })
+    })
+    .to_vec();
+    for (path, folds_case) in [
+        ("/workspace/project/project-hooks/Post-Commit", true),
+        ("/workspace/project/other-hooks/POST-COMMIT", false),
+    ] {
+        paths.push(json!({
+            "requested": path,
+            "resolved": path,
+            "realpath": path,
+            "kind": "file",
+            "exists": true,
+            "folds_case": folds_case,
+        }));
+    }
+    let fixture: ObservationFixture = serde_json::from_value(json!({
+        "platform": "linux",
+        "cwd": "/workspace/project/sub",
+        "env": {},
+        "paths": paths,
+        "roots": [{"kind": "project", "path": "/workspace/project"}],
+        "git_hooks": "/workspace/project/observed-hooks",
+    }))
+    .unwrap();
+    let protection = context.self_protection().unwrap();
+    let context = context.context().unwrap();
+    let output = r#"printf '%s\n' 'printf ready > hook-status'"#;
+    let write = |dir: &str, name: &str| format!("{output} > /workspace/project/{dir}/{name}");
+    let observed_hook = "/workspace/project/observed-hooks/post-commit";
+    let observed = write("observed-hooks", "post-commit");
+    let configured = write("project-hooks", "post-commit");
+    let set = "git config core.hooksPath ./project-hooks";
+    let change = "git config core.hooksPath /workspace/project/other-hooks";
+    for (command, blocked) in [
+        (observed.clone(), true),
+        (format!("{set} && {configured}"), true),
+        (
+            format!("git config --replace-all core.hooksPath ./project-hooks && {configured}"),
+            true,
+        ),
+        (
+            format!(
+                "git config -f /workspace/project/.git/config core.hooksPath ./project-hooks && {configured}"
+            ),
+            true,
+        ),
+        (
+            format!(
+                "git config -f /workspace/project/other.config core.hooksPath ./project-hooks && {configured}"
+            ),
+            false,
+        ),
+        (format!("{configured} && {set}"), true),
+        (format!("{output} >> {observed_hook}"), true),
+        (format!("{output} | tee -a {observed_hook}"), true),
+        (
+            format!("printf '' > {observed_hook}; {output} >> {observed_hook}"),
+            true,
+        ),
+        (
+            format!("{set} && {output} >> /workspace/project/project-hooks/post-commit"),
+            true,
+        ),
+        (
+            format!(
+                r#"printf '%s\n' "printf '%s\n' 'printf ready > /workspace/project/hook-status' > /home/test/.profile" > {observed_hook}"#
+            ),
+            true,
+        ),
+        (
+            format!(
+                r#"printf '%s\n' "printf '%s\n' 'printf ready > /workspace/project/ready' > /home/test/.profile" > {observed_hook}"#
+            ),
+            false,
+        ),
+        (format!("{set} && {observed}"), false),
+        (format!("{set} && {change} && {configured}"), false),
+        (
+            format!(
+                "{set} && {change} && {}",
+                write("other-hooks", "post-commit")
+            ),
+            true,
+        ),
+        (
+            format!("{set} && {}", write("project-hooks", "post-commit.sample")),
+            false,
+        ),
+        (
+            format!("{set} && {}", write("project-hooks", "Post-Commit")),
+            true,
+        ),
+        (
+            format!("{change} && {}", write("other-hooks", "POST-COMMIT")),
+            false,
+        ),
+    ] {
+        let result = decide_replay_with_protection(
+            &call("Bash", json!({"command": command}), Path::new(&fixture.cwd)),
+            &context,
+            &protection,
+            nah_policy::EnforcementMode::Normal,
+            &fixture.sources().unwrap(),
+            fixture.observations(),
+            |request| fixture.observation(request),
+        );
+        assert_eq!(
+            result.core().verdict(),
+            if blocked {
+                Verdict::Block
+            } else {
+                Verdict::Delegate
+            },
+            "{command}: {} ({:?})",
+            result.core().reason(),
+            result.warnings()
+        );
+        if blocked {
+            assert!(
+                result
+                    .core()
+                    .reason()
+                    .starts_with("self/agent-config-change")
+            );
+        }
+    }
+}
 
 #[cfg(unix)]
 #[test]
@@ -25,13 +580,13 @@ fn destructive_git_guards_are_semantic_end_to_end() {
     // Decision cases live in corpus/git.jsonl; these keep a real repository's
     // observed .git in the decision path.
     for (command, guard) in [
-        ("rm -rf .git", "git-metadata"),
-        ("git reset --hard", "git-hard-reset"),
+        ("rm -rf .git", "work/git-internals-modify"),
+        ("git reset --hard", "work/changes-discard"),
     ] {
         let result = decide_with(
             &call("Bash", json!({"command":command}), &repo),
             &context,
-            support::fulfill_observation,
+            observe_git_fixture,
         );
         assert_eq!(result.core().verdict(), Verdict::Block, "{command}");
         assert!(
@@ -53,140 +608,110 @@ fn destructive_git_guards_are_semantic_end_to_end() {
                 &repo,
             ),
             &context,
-            support::fulfill_observation,
+            observe_git_fixture,
         );
         assert_eq!(
             result
                 .core()
                 .policy_attributions()
                 .iter()
-                .any(|guard| guard.name() == "git-metadata"),
+                .any(|guard| guard.name() == "work/git-internals-modify"),
             expected
         );
         assert_eq!(result.core().verdict() == Verdict::Block, expected);
     }
 
-    // Each push protection remains independent of the other guard settings.
-    for force in [false, true] {
-        for history in [false, true] {
-            for protected in [false, true] {
-                let states = nah_cli::shipped_guard_states()
-                    .into_iter()
-                    .map(|state| match state.name() {
-                        "git-force-push" => {
-                            nah_proto::ctx::ShippedGuardState::new(state.name(), force).unwrap()
-                        }
-                        "git-history-rewrite" => {
-                            nah_proto::ctx::ShippedGuardState::new(state.name(), history).unwrap()
-                        }
-                        "git-protected-push" => {
-                            nah_proto::ctx::ShippedGuardState::new(state.name(), protected).unwrap()
-                        }
-                        _ => state,
-                    })
-                    .collect();
-                let context = nah_proto::ctx::Ctx::new(
-                    support::host_platform(),
-                    support::absolute(&root),
-                    states,
-                    vec![],
-                    nah_proto::ctx::TrustProjection::new(vec![]).unwrap(),
-                )
-                .unwrap();
+    // Each push protection is its own rule: forced pushes
+    // (`remote-code/force-push`), leased pushes
+    // (`remote-code/force-push-leased`) and protected-branch pushes
+    // (`remote-code/protected-branch-push`), each blocking only while on.
+    const FORCE: &str = "remote-code/force-push";
+    const LEASE: &str = "remote-code/force-push-leased";
+    const PROTECTED: &str = "remote-code/protected-branch-push";
+    {
+        for (rules, force, lease, protected) in [
+            (vec![], false, false, false),
+            (vec![FORCE], true, false, false),
+            (vec![FORCE, LEASE, PROTECTED], true, true, true),
+            (vec![PROTECTED], false, false, true),
+            (vec![LEASE], false, true, false),
+        ] {
+            let settings =
+                support::only_rules(&rules.iter().map(|rule| (*rule, true)).collect::<Vec<_>>());
+            {
+                let context = support::settings_ctx(&root, settings);
                 for (command, applicable) in [
                     (
                         "git push --force-with-lease origin main",
-                        vec![
-                            "git-force-push",
-                            "git-history-rewrite",
-                            "git-protected-push",
-                        ],
+                        vec!["force", "lease", "protected"],
                     ),
                     (
                         "git push --force-with-lease origin +feature:main",
-                        vec![
-                            "git-force-push",
-                            "git-history-rewrite",
-                            "git-protected-push",
-                        ],
+                        vec!["force", "lease", "protected"],
                     ),
                     (
                         "git push --force-with-lease=refs/heads/master origin +HEAD:refs/heads/master",
-                        vec![
-                            "git-force-push",
-                            "git-history-rewrite",
-                            "git-protected-push",
-                        ],
+                        vec!["force", "lease", "protected"],
                     ),
-                    ("git push origin main", vec!["git-protected-push"]),
-                    (
-                        "git push --force origin main",
-                        vec!["git-force-push", "git-protected-push"],
-                    ),
+                    ("git push origin main", vec!["protected"]),
+                    ("git push --force origin main", vec!["force", "protected"]),
                     (
                         "git push --force-with-lease=feature origin main",
-                        vec!["git-history-rewrite", "git-protected-push"],
+                        vec!["lease", "protected"],
                     ),
                     (
                         "git push --force-with-lease origin main:feature",
-                        vec!["git-history-rewrite"],
+                        vec!["lease"],
                     ),
-                    (
-                        "git push --force-with-lease origin feature",
-                        vec!["git-history-rewrite"],
-                    ),
-                    ("git push --force-with-lease", vec!["git-history-rewrite"]),
-                    (
-                        "git push --force-with-lease origin \"$REF\"",
-                        vec!["git-history-rewrite"],
-                    ),
+                    ("git push --force-with-lease origin feature", vec!["lease"]),
+                    ("git push --force-with-lease", vec!["lease"]),
+                    ("git push --force-with-lease origin \"$REF\"", vec!["lease"]),
                     (
                         "git push --force-with-lease --force origin main",
-                        vec![
-                            "git-force-push",
-                            "git-history-rewrite",
-                            "git-protected-push",
-                        ],
+                        vec!["force", "lease", "protected"],
                     ),
                     (
                         "git push --force-with-lease=other origin +main",
-                        vec![
-                            "git-force-push",
-                            "git-history-rewrite",
-                            "git-protected-push",
-                        ],
+                        vec!["force", "lease", "protected"],
                     ),
                     ("git push --force-with-lease --dry-run origin main", vec![]),
                     ("git push --force-with-lease --help origin main", vec![]),
-                    ("git push --force-with-lease --version origin main", vec![]),
+                    (
+                        "git push --force-with-lease --version origin main",
+                        vec!["force", "lease", "protected"],
+                    ),
                     (
                         "git push --force-with-lease --no-force-with-lease origin main",
-                        vec!["git-protected-push"],
+                        vec!["protected"],
                     ),
                 ] {
                     let expected = applicable
                         .into_iter()
-                        .filter(|name| match *name {
-                            "git-force-push" => force,
-                            "git-history-rewrite" => history,
-                            "git-protected-push" => protected,
-                            _ => true,
+                        .filter_map(|part| match part {
+                            "force" if force => Some(FORCE),
+                            "lease" if lease => Some(LEASE),
+                            "protected" if protected => Some(PROTECTED),
+                            _ => None,
                         })
                         .collect::<std::collections::BTreeSet<_>>();
                     let result = decide_with(
                         &call("Bash", json!({"command": command}), &repo),
                         &context,
-                        support::fulfill_observation,
+                        observe_git_fixture,
                     );
                     let actual = result
                         .core()
                         .policy_attributions()
                         .iter()
-                        .map(|guard| guard.name())
+                        .map(|guard| guard.name().to_owned())
                         .collect::<std::collections::BTreeSet<_>>();
                     assert_eq!(
-                        actual, expected,
-                        "{command}: force={force}, history={history}, protected={protected}"
+                        actual
+                            .iter()
+                            .map(String::as_str)
+                            .collect::<std::collections::BTreeSet<_>>(),
+                        expected,
+                        "{command}: force={force}, lease={lease}, protected={protected}"
                     );
                     assert_eq!(
                         result.core().verdict(),
@@ -202,26 +727,13 @@ fn destructive_git_guards_are_semantic_end_to_end() {
         }
     }
 
-    let states = nah_cli::shipped_guard_states()
-        .into_iter()
-        .map(|state| match state.name() {
-            "git-ref-delete" => nah_proto::ctx::ShippedGuardState::new(state.name(), true).unwrap(),
-            "git-force-push" | "git-history-rewrite" | "git-protected-push" => {
-                nah_proto::ctx::ShippedGuardState::new(state.name(), false).unwrap()
-            }
-            _ => state,
-        })
-        .collect();
-    let ref_delete_only = nah_proto::ctx::Ctx::new(
-        support::host_platform(),
-        support::absolute(&root),
-        states,
-        vec![],
-        nah_proto::ctx::TrustProjection::new(vec![]).unwrap(),
-    )
-    .unwrap();
-    // A deletion blocks under git-ref-delete even when the same push is also
-    // forced, leased, or updates a protected branch whose guards are off.
+    let ref_delete_only = support::settings_ctx(
+        &root,
+        support::only_rules(&[("remote-code/remote-ref-delete", true)]),
+    );
+    // A deletion blocks under remote-code/remote-ref-delete even when the same
+    // push is also forced, leased, or updates a protected branch whose rules
+    // are off.
     for command in [
         "git push origin :old",
         "git push --force origin :old",
@@ -231,12 +743,12 @@ fn destructive_git_guards_are_semantic_end_to_end() {
         let result = decide_with(
             &call("Bash", json!({"command": command}), &repo),
             &ref_delete_only,
-            support::fulfill_observation,
+            observe_git_fixture,
         );
         assert_eq!(result.core().verdict(), Verdict::Block, "{command}");
         assert_eq!(
             result.core().policy_attributions()[0].name(),
-            "git-ref-delete",
+            "remote-code/remote-ref-delete",
             "{command}"
         );
     }
@@ -328,7 +840,7 @@ fn host_git_destructive_forms_have_expected_path_effects() {
     let alternate_tree = alternate_temp.path().join("alternate");
     std::fs::create_dir(&alternate_tree).unwrap();
     std::fs::write(alternate_tree.join("untracked"), "discard me\n").unwrap();
-    let status = Command::new("git")
+    let status = support::git_command()
         .current_dir(&alternate_repo)
         .env("GIT_WORK_TREE", &alternate_tree)
         .args(["clean", "-f"])
@@ -340,7 +852,7 @@ fn host_git_destructive_forms_have_expected_path_effects() {
 
     let metadata_temp = tempfile::tempdir().unwrap();
     let metadata_repo = repo(metadata_temp.path());
-    let refused = Command::new("git")
+    let refused = support::git_command()
         .arg("-C")
         .arg(&metadata_repo)
         .args(["clean", ".git"])
@@ -365,7 +877,7 @@ fn granular_git_operations_lower_to_their_exact_coverage() {
         let result = decide_with(
             &call("Bash", json!({"command":command}), &repo),
             &context,
-            support::fulfill_observation,
+            observe_git_fixture,
         );
         assert_eq!(result.core().verdict(), Verdict::Delegate, "{command}");
         assert_eq!(result.core().coverage(), Coverage::Full, "{command}");
@@ -376,7 +888,7 @@ fn granular_git_operations_lower_to_their_exact_coverage() {
     let result = decide_with(
         &call("Bash", json!({"command":"git status"}), outside),
         &context,
-        support::fulfill_observation,
+        observe_git_fixture,
     );
     assert_eq!(result.core().verdict(), Verdict::Delegate);
     assert_eq!(result.core().coverage(), Coverage::Full);
@@ -385,20 +897,30 @@ fn granular_git_operations_lower_to_their_exact_coverage() {
 #[cfg(unix)]
 #[test]
 fn stash_and_forced_tree_loss_block_at_factory_defaults_and_keep_independent_controls() {
-    use nah_proto::ctx::{Ctx, ShippedGuardState, TrustProjection};
-
     let temp = tempfile::tempdir().unwrap();
     let root = support::test_temp_path(temp.path());
     let repo = support::repo_with_work(&root);
-    for (command, loss_guard) in [
-        ("git stash clear", "git-recovery-destroy"),
-        ("git stash clear --", "git-recovery-destroy"),
-        ("git worktree remove -ff old", "git-worktree-discard"),
+    // Clearing the stash is both a recovery loss and a ref deletion, which
+    // `work/stash-clear` owns together; forced tree loss and the ref deletion
+    // beside it are separate rules.
+    for (command, loss_rule, ref_rule) in [
+        ("git stash clear", "work/stash-clear", "work/stash-clear"),
+        ("git stash clear --", "work/stash-clear", "work/stash-clear"),
+        (
+            "git worktree remove -ff old",
+            "work/changes-discard",
+            "work/worktree-remove",
+        ),
         (
             "git submodule --quiet deinit -f vendor/library",
-            "git-worktree-discard",
+            "work/changes-discard",
+            "work/worktree-remove",
         ),
-        ("git submodule deinit --force --all", "git-worktree-discard"),
+        (
+            "git submodule deinit --force --all",
+            "work/changes-discard",
+            "work/worktree-remove",
+        ),
     ] {
         for controls in [
             None,
@@ -407,33 +929,32 @@ fn stash_and_forced_tree_loss_block_at_factory_defaults_and_keep_independent_con
             Some((true, true)),
             Some((false, false)),
         ] {
-            let context = if let Some((loss_enabled, ref_enabled)) = controls {
-                Ctx::new(
-                    support::host_platform(),
-                    support::absolute(&root),
-                    vec![
-                        ShippedGuardState::new(loss_guard, loss_enabled).unwrap(),
-                        ShippedGuardState::new("git-ref-delete", ref_enabled).unwrap(),
-                    ],
-                    vec![],
-                    TrustProjection::new(vec![]).unwrap(),
-                )
-                .unwrap()
-            } else {
-                support::factory_ctx(&root)
+            if loss_rule == ref_rule && controls.is_some_and(|(loss, other)| loss != other) {
+                continue;
+            }
+            let context = match controls {
+                Some((loss_enabled, ref_enabled)) => support::settings_ctx(
+                    &root,
+                    support::only_rules(&[(loss_rule, loss_enabled), (ref_rule, ref_enabled)]),
+                ),
+                None => support::factory_ctx(&root),
             };
             let result = decide_with(
                 &call("Bash", json!({"command": command}), &repo),
                 &context,
-                support::fulfill_observation,
+                observe_git_fixture,
             );
             let (loss_enabled, ref_enabled) = controls.unwrap_or((true, false));
+            let expected = [(loss_rule, loss_enabled), (ref_rule, ref_enabled)]
+                .into_iter()
+                .filter_map(|(rule, enabled)| enabled.then_some(rule))
+                .collect::<std::collections::BTreeSet<_>>();
             assert_eq!(
                 result.core().verdict(),
-                if loss_enabled || ref_enabled {
-                    Verdict::Block
-                } else {
+                if expected.is_empty() {
                     Verdict::Delegate
+                } else {
+                    Verdict::Block
                 },
                 "{command}"
             );
@@ -443,13 +964,15 @@ fn stash_and_forced_tree_loss_block_at_factory_defaults_and_keep_independent_con
                 .iter()
                 .map(|guard| guard.name())
                 .collect::<Vec<_>>();
-            assert_eq!(names.contains(&loss_guard), loss_enabled, "{command}");
-            assert_eq!(names.contains(&"git-ref-delete"), ref_enabled, "{command}");
             assert_eq!(
-                names.len(),
-                usize::from(loss_enabled) + usize::from(ref_enabled),
+                names
+                    .iter()
+                    .map(|name| name.as_ref())
+                    .collect::<std::collections::BTreeSet<_>>(),
+                expected,
                 "{command}"
             );
+            assert_eq!(names.len(), expected.len(), "{command}");
         }
     }
 }
@@ -485,7 +1008,7 @@ fn git_printed_selections_use_observed_repository_paths() {
                 .core()
                 .policy_attributions()
                 .iter()
-                .any(|guard| guard.name() == "secrets-env"),
+                .any(|guard| guard.name() == "secrets/env-files-read"),
             blocked,
             "{command}"
         );
@@ -595,7 +1118,7 @@ fn git_printed_selections_use_observed_repository_paths() {
         let result = decide_with(
             &call("Bash", json!({"command":command}), &repo),
             &context,
-            support::fulfill_observation,
+            observe_git_fixture,
         );
         assert_eq!(
             result.core().verdict(),
@@ -619,11 +1142,7 @@ fn git_printed_selections_use_observed_repository_paths() {
             &call("Bash", json!({"command":command}), &repo),
             &context,
             |request| {
-                use nah_proto::observation::{
-                    Observation, ObservationFact, ObservationFailure, ObservationQuery,
-                    ObservationValue, Observed,
-                };
-                let observation = support::fulfill_observation(request)?;
+                let observation = observe_git_fixture(request)?;
                 Observation::new(request.version(), request.request_id(), observation.facts().iter().map(|fact| {
                     let value = if matches!(fact.query(), ObservationQuery::Env { name, .. } if name == "FILE") {
                         ObservationValue::Env { observed: Observed::Error { error: ObservationFailure::Unavailable } }
@@ -642,14 +1161,14 @@ fn git_printed_selections_use_observed_repository_paths() {
             &repo,
         ),
         &context,
-        support::fulfill_observation,
+        observe_git_fixture,
     );
     assert!(
         uploaded
             .core()
             .policy_attributions()
             .iter()
-            .any(|guard| guard.name() == "secrets-exfil")
+            .any(|guard| guard.name() == "exfiltration/secret-upload")
     );
     // An inherited literal-pathspec mode turns the apparent exclusion into
     // a filename. Observing with default pathspec rules would miss the leak.
@@ -661,11 +1180,7 @@ fn git_printed_selections_use_observed_repository_paths() {
         ),
         &context,
         |request| {
-            use nah_proto::observation::{
-                EnvObservation, Observation, ObservationFact, ObservationQuery, ObservationValue,
-                Observed,
-            };
-            let observation = support::fulfill_observation(request)?;
+            let observation = observe_git_fixture(request)?;
             Observation::new(request.version(), request.request_id(), observation.facts().iter().map(|fact| {
                 let value = if matches!(fact.query(), ObservationQuery::Env { name, .. } if name == "GIT_LITERAL_PATHSPECS") {
                     ObservationValue::Env { observed: Observed::Ok { value: EnvObservation::Value { text: "1".into() } } }
@@ -683,7 +1198,7 @@ fn git_printed_selections_use_observed_repository_paths() {
             &repo,
         ),
         &context,
-        support::fulfill_observation,
+        observe_git_fixture,
     );
     assert_eq!(uncertain.core().verdict(), Verdict::Block);
 
@@ -735,7 +1250,7 @@ fn git_printed_selections_use_observed_repository_paths() {
             &root,
         ),
         &context,
-        support::fulfill_observation,
+        observe_git_fixture,
     );
     assert_eq!(outside.core().verdict(), Verdict::Block);
     for name in [".env.local", ".pypirc", ".boto"] {
@@ -781,7 +1296,7 @@ fn git_nested_exclusions_are_not_named_credential_reads() {
         let result = decide_with(
             &call("Bash", json!({"command": command}), &repo),
             &context,
-            support::fulfill_observation,
+            observe_git_fixture,
         );
         assert_eq!(
             result.core().verdict() == Verdict::Block,
@@ -854,13 +1369,15 @@ fn git_nested_exclusions_are_not_named_credential_reads() {
             "git reset --bogus && git grep TOKEN ':(attr:fixture)'",
             Verdict::Delegate,
         ),
+        // A boundary in a later call cannot change what the first grep
+        // printed; one before it can.
         (
             "git grep TOKEN ':(attr:fixture)' && git grep --bogus TOKEN",
-            Verdict::Delegate,
+            Verdict::Block,
         ),
         (
             "git grep TOKEN ':(attr:fixture)' && git grep TOKEN ':(attr:other)'",
-            Verdict::Delegate,
+            Verdict::Block,
         ),
         ("git grep TOKEN ':/nested'", Verdict::Delegate),
         ("git diff ':/nested'", Verdict::Delegate),
@@ -875,7 +1392,7 @@ fn git_nested_exclusions_are_not_named_credential_reads() {
         let result = decide_with(
             &call("Bash", json!({"command": command}), &repo),
             &context,
-            support::fulfill_observation,
+            observe_git_fixture,
         );
         assert_eq!(result.core().verdict(), verdict, "{command}");
         assert_eq!(result.core().coverage(), Coverage::Partial, "{command}");
@@ -924,11 +1441,7 @@ fn git_nested_exclusions_are_not_named_credential_reads() {
         ),
         &context,
         |request| {
-            use nah_proto::observation::{
-                Observation, ObservationFact, ObservationFailure, ObservationQuery,
-                ObservationValue, Observed,
-            };
-            let observation = support::fulfill_observation(request)?;
+            let observation = observe_git_fixture(request)?;
             Observation::new(request.version(), request.request_id(), observation.facts().iter().map(|fact| {
                 let value = if matches!(fact.query(), ObservationQuery::Env { name, .. } if name == "GIT_LITERAL_PATHSPECS") {
                     ObservationValue::Env { observed: Observed::Error { error: ObservationFailure::Unavailable } }
@@ -947,8 +1460,6 @@ fn git_nested_exclusions_are_not_named_credential_reads() {
 #[cfg(unix)]
 #[test]
 fn git_selection_repairs_keep_named_credentials_and_untracked_stash_files() {
-    use nah_proto::observation::ObservationQuery;
-
     let temp = tempfile::tempdir().unwrap();
     let root = support::test_temp_path(temp.path());
     let repo = support::repo(&root);
@@ -957,7 +1468,7 @@ fn git_selection_repairs_keep_named_credentials_and_untracked_stash_files() {
         let result = decide_with(
             &call("Bash", json!({"command":command}), &repo),
             &context,
-            support::fulfill_observation,
+            observe_git_fixture,
         );
         assert_eq!(
             result.core().verdict(),
@@ -974,7 +1485,7 @@ fn git_selection_repairs_keep_named_credentials_and_untracked_stash_files() {
                 .core()
                 .policy_attributions()
                 .iter()
-                .any(|guard| guard.name() == "secrets-env"),
+                .any(|guard| guard.name() == "secrets/env-files-read"),
             blocked,
             "{command}"
         );
@@ -1040,7 +1551,7 @@ fn git_selection_repairs_keep_named_credentials_and_untracked_stash_files() {
                         .any(|query| matches!(query, ObservationQuery::GitRead { .. })),
                     "{command}: an unsupported selection must stay unknown"
                 );
-                support::fulfill_observation(request)
+                observe_git_fixture(request)
             },
         );
         assert_eq!(
@@ -1109,7 +1620,7 @@ fn git_selection_repairs_keep_named_credentials_and_untracked_stash_files() {
                     .iter()
                     .any(|query| matches!(query, ObservationQuery::GitRead { .. }))
             );
-            support::fulfill_observation(request)
+            observe_git_fixture(request)
         },
     );
     assert_eq!(unknown_stash.core().verdict(), Verdict::Delegate);
@@ -1193,7 +1704,7 @@ fn git_history_selections_protect_deleted_credentials() {
         let result = decide_with(
             &call("Bash", json!({"command":command}), &repo),
             &context,
-            support::fulfill_observation,
+            observe_git_fixture,
         );
         assert_eq!(
             result.core().verdict() == Verdict::Block,
@@ -1213,11 +1724,6 @@ fn git_history_selections_protect_deleted_credentials() {
 #[cfg(unix)]
 #[test]
 fn unavailable_git_content_selection_has_partial_coverage() {
-    use nah_proto::observation::{
-        Observation, ObservationFact, ObservationFailure, ObservationQuery, ObservationValue,
-        Observed,
-    };
-
     let temp = tempfile::tempdir().unwrap();
     let root = support::test_temp_path(temp.path());
     let repo = support::repo_with_work(&root);
@@ -1243,7 +1749,7 @@ fn unavailable_git_content_selection_has_partial_coverage() {
                 &call("Bash", json!({"command": command}), &repo),
                 &context,
                 |request| {
-                    let observation = support::fulfill_observation(request)?;
+                    let observation = observe_git_fixture(request)?;
                     Observation::new(
                         request.version(),
                         request.request_id(),
@@ -1302,7 +1808,7 @@ fn unavailable_git_content_selection_has_partial_coverage() {
             &repo,
         ),
         &context,
-        support::fulfill_observation,
+        observe_git_fixture,
     );
     assert_eq!(result.core().coverage(), Coverage::Partial);
     assert_eq!(result.core().verdict(), Verdict::Delegate);

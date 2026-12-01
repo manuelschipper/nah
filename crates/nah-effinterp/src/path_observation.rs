@@ -2,7 +2,9 @@
 
 use std::sync::Mutex;
 
-use effinterp_engine::{InvocationDeadline, ObservationBudget, ObservationResolver};
+use effinterp_engine::{
+    InvocationDeadline, MAX_PATH_CANDIDATES_PER_BATCH, ObservationBudget, ObservationResolver,
+};
 use effinterp_proto::{
     Fact, ObservationOutcome, ObservationQuery, ObservationRefusal, PathFact, PathKind, PathTarget,
     Plan, ProvenanceKind, valid_observation_outcome, valid_observation_query,
@@ -12,21 +14,52 @@ use nah_proto::observation::{self, Observed};
 
 /// Every named host entry is admitted for metadata only. Source-byte admission
 /// remains independently owned by SourceResolver, including external link targets.
+/// A directory a listing reads whole is left in `listings` for the
+/// decision's later walks of the same tree.
 pub(crate) struct HostPathObservations {
     cwd: AbsolutePath,
     deadline: InvocationDeadline,
     max_requests: u64,
     requests: Mutex<u64>,
+    listings: nah_observe::DecisionListings,
 }
 
 impl HostPathObservations {
-    pub(crate) fn new(cwd: AbsolutePath, deadline: InvocationDeadline, max_requests: u64) -> Self {
+    pub(crate) fn new(
+        cwd: AbsolutePath,
+        deadline: InvocationDeadline,
+        max_requests: u64,
+        listings: nah_observe::DecisionListings,
+    ) -> Self {
         Self {
             cwd,
             deadline,
             max_requests,
             requests: Mutex::new(0),
+            listings,
         }
+    }
+
+    /// Charge a bounded host request before scheduling any filesystem work.
+    fn admit_request(&self, budget: ObservationBudget) -> Result<(), ObservationRefusal> {
+        if budget.expired || self.deadline.expired() {
+            return Err(ObservationRefusal::Limit {
+                limit: "invocation_deadline".into(),
+            });
+        }
+        let mut requests = self
+            .requests
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if *requests >= self.max_requests {
+            return Err(ObservationRefusal::Limit {
+                limit: "max_observation_requests".into(),
+            });
+        }
+        // The engine charges the admitted request first. Zero remaining
+        // requests means this is the final one, not a refused one.
+        *requests += 1;
+        Ok(())
     }
 
     /// A late answer is not evidence, and a malformed one is not an answer.
@@ -56,61 +89,129 @@ impl ObservationResolver for HostPathObservations {
         if !path.starts_with('/') && self.cwd.as_str().starts_with('/') {
             return refused(ObservationRefusal::Unsupported);
         }
-        if budget.expired || self.deadline.expired() {
-            return refused(ObservationRefusal::Limit {
+        if let Err(refusal) = self.admit_request(budget) {
+            return refused(refusal);
+        }
+        // A host call blocked past the deadline is abandoned to the thread
+        // making it; its answer would be late anyway.
+        let cwd = self.cwd.clone();
+        let asked = query.clone();
+        let listings = self.listings.clone();
+        let outcome = nah_observe::observe_within_deadline(self.deadline.wall_stop(), move || {
+            observe_host(&cwd, &asked, &listings)
+        })
+        .unwrap_or_else(|| {
+            refused(ObservationRefusal::Limit {
+                limit: "invocation_deadline".into(),
+            })
+        });
+        self.checked(query, outcome)
+    }
+
+    fn observe_path_candidates(
+        &self,
+        paths: &[String],
+        budget: ObservationBudget,
+    ) -> Vec<ObservationOutcome> {
+        let refuse_all = |refusal| vec![ObservationOutcome::Refused(refusal); paths.len()];
+        if paths.is_empty() {
+            return Vec::new();
+        }
+        if paths.len() > MAX_PATH_CANDIDATES_PER_BATCH {
+            return refuse_all(ObservationRefusal::Invalid);
+        }
+        let queries = paths
+            .iter()
+            .map(|path| ObservationQuery::Path { path: path.clone() })
+            .collect::<Vec<_>>();
+        if !queries.iter().all(valid_observation_query) {
+            return refuse_all(ObservationRefusal::Invalid);
+        }
+        if self.cwd.as_str().starts_with('/') && paths.iter().any(|path| !path.starts_with('/')) {
+            return refuse_all(ObservationRefusal::Unsupported);
+        }
+        if let Err(refusal) = self.admit_request(budget) {
+            return refuse_all(refusal);
+        }
+        // One bounded host task per folder, not one task per PATHEXT suffix.
+        // Each answer is still an exact path observation, never an inference
+        // from a partial directory listing.
+        let cwd = self.cwd.clone();
+        let asked = queries.clone();
+        let deadline = self.deadline.clone();
+        let listings = self.listings.clone();
+        let Some(outcomes) =
+            nah_observe::observe_within_deadline(self.deadline.wall_stop(), move || {
+                asked
+                    .iter()
+                    .map(|query| {
+                        if deadline.expired() {
+                            ObservationOutcome::Refused(ObservationRefusal::Limit {
+                                limit: "invocation_deadline".into(),
+                            })
+                        } else {
+                            observe_host(&cwd, query, &listings)
+                        }
+                    })
+                    .collect::<Vec<_>>()
+            })
+        else {
+            return refuse_all(ObservationRefusal::Limit {
                 limit: "invocation_deadline".into(),
             });
-        }
-        let mut requests = self
-            .requests
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        if *requests >= self.max_requests {
-            return refused(ObservationRefusal::Limit {
-                limit: "max_observation_requests".into(),
-            });
-        }
-        // The engine charges the current call before supplying remaining_requests;
-        // zero means this is the final admitted request, not a refused request.
-        *requests += 1;
-        match query {
-            ObservationQuery::Path { .. } => {}
-            ObservationQuery::Listing { depth, .. } => {
-                let outcome = match nah_observe::observe_listing(&self.cwd, path, *depth) {
-                    Ok(fact) => ObservationOutcome::Listing(fact),
-                    Err(refusal) => refused(refusal),
-                };
-                return self.checked(query, outcome);
-            }
-        }
-        let outcome = match nah_observe::observe_path(&self.cwd, path) {
-            Observed::Error { .. } => refused(ObservationRefusal::Unobserved),
-            Observed::Ok { value } => ObservationOutcome::Path(PathFact {
-                entry: value.resolved().as_str().to_owned(),
-                kind: path_kind_from_observation(value.kind()),
-                followed: match value.realpath() {
-                    Some(target) => Fact::Known(PathTarget {
-                        path: target.as_str().to_owned(),
-                        kind: if value.kind() == observation::PathKind::Symlink {
-                            value.target_kind().map(path_kind_from_observation).map_or(
-                                Fact::Unavailable(ObservationRefusal::Unobserved),
-                                Fact::Known,
-                            )
-                        } else {
-                            Fact::Known(path_kind_from_observation(value.kind()))
-                        },
-                    }),
-                    None => Fact::Unavailable(ObservationRefusal::Unobserved),
-                },
-                // Asked only of what names a file: only a file can be what a
-                // command search selects.
-                executable: (value.kind() == observation::PathKind::File
-                    || value.target_kind() == Some(observation::PathKind::File))
-                .then(|| nah_observe::observe_executable(value.resolved().as_str()))
-                .flatten(),
-            }),
         };
-        self.checked(query, outcome)
+        queries
+            .iter()
+            .zip(outcomes)
+            .map(|(query, outcome)| self.checked(query, outcome))
+            .collect()
+    }
+}
+
+/// The host's answer to `query`, resolved against `cwd`.
+fn observe_host(
+    cwd: &AbsolutePath,
+    query: &ObservationQuery,
+    listings: &nah_observe::DecisionListings,
+) -> ObservationOutcome {
+    let refused = ObservationOutcome::Refused;
+    let (ObservationQuery::Path { path } | ObservationQuery::Listing { path, .. }) = query;
+    if let ObservationQuery::Listing { depth, .. } = query {
+        return match nah_observe::observe_listing(cwd, path, *depth, listings) {
+            Ok(fact) => ObservationOutcome::Listing(fact),
+            Err(refusal) => refused(refusal),
+        };
+    }
+    match nah_observe::observe_path(cwd, path) {
+        Observed::Error { .. } => refused(ObservationRefusal::Unobserved),
+        Observed::Ok { value } => ObservationOutcome::Path(PathFact {
+            entry: value.resolved().as_str().to_owned(),
+            kind: path_kind_from_observation(value.kind()),
+            followed: match value.realpath() {
+                Some(target) => Fact::Known(PathTarget {
+                    path: target.as_str().to_owned(),
+                    kind: if value.kind() == observation::PathKind::Symlink {
+                        value.target_kind().map(path_kind_from_observation).map_or(
+                            Fact::Unavailable(ObservationRefusal::Unobserved),
+                            Fact::Known,
+                        )
+                    } else {
+                        Fact::Known(path_kind_from_observation(value.kind()))
+                    },
+                }),
+                None => Fact::Unavailable(ObservationRefusal::Unobserved),
+            },
+            // Asked only of what names a file: only a file can be what a
+            // command search selects.
+            link_text: (value.kind() == observation::PathKind::Symlink)
+                .then(|| nah_observe::observe_link_text(value.resolved()))
+                .flatten(),
+            executable: (value.kind() == observation::PathKind::File
+                || value.target_kind() == Some(observation::PathKind::File))
+            .then(|| nah_observe::observe_executable(value.resolved().as_str()))
+            .flatten(),
+            folds_case: value.folds_case(),
+        }),
     }
 }
 
@@ -145,8 +246,7 @@ pub(crate) fn host_observation_manifest(plan: &Plan) -> Vec<ProvenanceKind> {
 /// If that call errors and the request has path queries, it recovers:
 /// - one call with only the non-path queries; its error or binding failure
 ///   fails the whole observation;
-/// - one call per path query, carrying the cwd, roots and project-guard queries
-///   beside it; an error or unbound response turns that path into
+/// - one call per path query, carrying the cwd and roots queries beside it; an error or unbound response turns that path into
 ///   `Unavailable` while the other facts stand.
 ///
 /// Without path queries the first error is returned. A first call that succeeds
@@ -180,7 +280,14 @@ where
                     ProvenanceKind::HostObservation {
                         query: ObservationQuery::Path { path },
                         outcome,
-                    } if path == requested => Some(outcome),
+                    } if path == requested
+                        // A question a limit left unasked has no answer to
+                        // reuse: the observer is asked, as for a path the
+                        // engine never asked about.
+                        && !crate::observation_request::refused_by_limit(outcome) =>
+                    {
+                        Some(outcome)
+                    }
                     _ => None,
                 });
                 answers.next().map(|first| {
@@ -297,7 +404,7 @@ where
 #[allow(clippy::disallowed_methods)]
 mod tests {
     use super::*;
-    use nah_observe::{SourceFileUnavailable, observe_source_file};
+    use nah_observe::{SourceAdmission, SourceFileUnavailable, observe_source_file};
     use nah_proto::ctx::Platform;
     use std::time::Duration;
 
@@ -322,7 +429,8 @@ mod tests {
         std::os::unix::fs::symlink(&key, root.join("link")).unwrap();
         let cwd = AbsolutePath::new(Platform::Linux, root.to_str().unwrap()).unwrap();
         let deadline = InvocationDeadline::after(Duration::from_secs(30));
-        let resolver = HostPathObservations::new(cwd.clone(), deadline.clone(), 64);
+        let resolver =
+            HostPathObservations::new(cwd.clone(), deadline.clone(), 64, Default::default());
         for path in [root.join("local"), key.clone(), root.join("link")] {
             let query = ObservationQuery::Path {
                 path: path.to_str().unwrap().to_owned(),
@@ -335,6 +443,7 @@ mod tests {
             assert_eq!(fact.entry, path.to_str().unwrap());
             if path.ends_with("link") {
                 assert_eq!(fact.kind, PathKind::Symlink);
+                assert_eq!(fact.link_text.as_deref(), key.to_str());
                 assert_eq!(fact.followed.known().unwrap().path, key.to_str().unwrap());
                 assert_eq!(
                     fact.followed.known().unwrap().kind,
@@ -351,7 +460,13 @@ mod tests {
         }
         for path in [key, root.join("link")] {
             assert_eq!(
-                observe_source_file(&cwd, path.to_str().unwrap(), 1024).err(),
+                observe_source_file(
+                    &cwd,
+                    path.to_str().unwrap(),
+                    1024,
+                    SourceAdmission::WithinRoot
+                )
+                .err(),
                 Some(SourceFileUnavailable::Escaped)
             );
         }
@@ -398,14 +513,52 @@ mod tests {
         );
     }
 
+    #[test]
+    fn candidate_batch_preserves_the_next_metadata_request() {
+        let workspace = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(workspace.path()).unwrap();
+        let existing = root.join("demo.exe");
+        std::fs::write(&existing, b"test fixture").unwrap();
+        let cwd = AbsolutePath::new(Platform::Linux, root.to_str().unwrap()).unwrap();
+        let resolver = HostPathObservations::new(
+            cwd,
+            InvocationDeadline::after(Duration::from_secs(30)),
+            2,
+            Default::default(),
+        );
+        let candidates =
+            [root.join("demo.com"), existing].map(|path| path.to_str().unwrap().to_owned());
+        let outcomes = resolver.observe_path_candidates(&candidates, budget());
+        assert!(
+            matches!(&outcomes[..], [ObservationOutcome::Path(missing), ObservationOutcome::Path(file)] if missing.kind == PathKind::Missing && file.kind == PathKind::File)
+        );
+        let query = ObservationQuery::Path {
+            path: root.join("unrelated").to_str().unwrap().to_owned(),
+        };
+        assert!(matches!(
+            resolver.observe(&query, budget()),
+            ObservationOutcome::Path(_)
+        ));
+        assert_eq!(
+            resolver.observe(&query, budget()),
+            ObservationOutcome::Refused(ObservationRefusal::Limit {
+                limit: "max_observation_requests".into()
+            })
+        );
+    }
+
     /// A Windows host answers a root-relative path on its cwd's drive and a
     /// `//server/share` path as UNC, so it admits both; the expired budget
     /// stops each before any host I/O.
     #[test]
     fn a_windows_host_admits_root_relative_and_unc_paths() {
         let cwd = AbsolutePath::new(Platform::Windows, r"C:\repo").unwrap();
-        let resolver =
-            HostPathObservations::new(cwd, InvocationDeadline::after(Duration::from_secs(30)), 64);
+        let resolver = HostPathObservations::new(
+            cwd,
+            InvocationDeadline::after(Duration::from_secs(30)),
+            64,
+            Default::default(),
+        );
         for path in ["/Users/test/.nah/nap.json", "//server/share/.ssh/id_rsa"] {
             assert_eq!(
                 resolver.observe(

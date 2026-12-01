@@ -1,0 +1,61 @@
+summary = "Blocks local Git history rewrites and narrower cleanup of recovery history."
+
+replaces = ["git-history-rewrite"]
+
+description = '''
+This rule blocks local history rewrites, including rebases, amends, resets
+to another commit, and filtering with `git filter-branch` or `git filter-repo`.
+A reflog or a `refs/original/` backup can keep the commits these commands
+replace. This rule also blocks expiry of named reflogs and aggressive or
+pruning `git gc` with no immediate expiry. `work/history-destroy` covers immediate
+pruning, reflog expiry across all refs, and forced rewrites that bypass Git's checks.
+'''
+
+limits = '''
+Nah cannot tell a private feature branch from shared history. When it
+cannot resolve an operation's mode, the call delegates with a coverage gap.
+'''
+
+default_reason = '''
+It is off by default because rebasing and amending are everyday work whose
+risk depends on whether the history is shared. `work/history-destroy` stays
+on for the rewrites that remove the way back, and `remote-code/force-push`
+covers publishing rewritten history.
+'''
+
+kind = "mistake"
+
+next_step = "Make a branch at the current tip first (`git branch backup`) so the old commits stay reachable."
+
+passes = []
+
+[[blocks]]
+row = "git-history-rewrite.rebase-start"
+why = "rebase main replays the branch's commits onto main as new commits."
+tui = true
+
+[[blocks]]
+row = "git-history-rewrite.filter-repo"
+why = "filter-repo rewrites every commit to drop the secret path, then expires the reflogs that would keep the old ones."
+tui = true
+
+[[blocks]]
+row = "git-history-rewrite.unlogged-rebase-blocks"
+why = "With no reflog recording the move, the branch's old commits are reachable from nothing once the rebase replays them."
+tui = true
+
+[[blocks]]
+row = "git-rewrite-force.factory-filter-repo-unforced-blocks"
+why = "Even without --force, filter-repo expires the reflogs and prunes the commits it replaces."
+
+[[blocks]]
+row = "git-history-rewrite.rebase-continue"
+why = "--continue resumes a rebase that is rewriting commits."
+
+[[blocks]]
+row = "git-history-rewrite.pull-rebase-main"
+why = "--rebase makes the pull replay local commits instead of merging."
+
+[[blocks]]
+row = "git-history-rewrite.gc-expiring"
+why = "--prune=2.weeks.ago deletes unreachable objects a rewrite left behind."

@@ -143,13 +143,13 @@ fn here_string<'a>(
 
 /// One PowerShell argument word, with the quoting that decides whether it
 /// expands variables or names a parameter.
-pub(super) struct PsWord {
-    pub(super) text: String,
-    pub(super) quoted: bool,
+pub(crate) struct PsWord {
+    pub(crate) text: String,
+    pub(crate) quoted: bool,
     /// Whether the word starts with a quoted segment. `-Name:'value'` quotes
     /// only its value, so it still names a parameter.
-    pub(super) leading_quote: bool,
-    pub(super) expandable: bool,
+    pub(crate) leading_quote: bool,
+    pub(crate) expandable: bool,
     /// The elements of a comma collection; empty for a single value.
     pub(super) elements: Vec<String>,
 }
@@ -167,13 +167,13 @@ impl PsWord {
 
 /// One statement's command words and the files its redirections write.
 #[derive(Default)]
-pub(super) struct PsStatement {
-    pub(super) words: Vec<PsWord>,
-    pub(super) redirections: Vec<PsRedirection>,
+pub(crate) struct PsStatement {
+    pub(crate) words: Vec<PsWord>,
+    pub(crate) redirections: Vec<PsRedirection>,
 }
 
 /// One redirection of a statement's output stream.
-pub(super) struct PsRedirection {
+pub(crate) struct PsRedirection {
     /// `>>` adds to the file; `>` replaces it.
     pub(super) append: bool,
     /// The file the stream writes, or `None` where the operator merges the
@@ -187,7 +187,7 @@ pub(super) struct PsRedirection {
 
 /// Split one statement into its words and redirections, refusing any expansion
 /// or expression operator whose value the literal grammar cannot recover.
-pub(super) fn ps_statement_words(statement: &str) -> Result<PsStatement, &'static str> {
+pub(crate) fn ps_statement_words(statement: &str) -> Result<PsStatement, &'static str> {
     let mut parsed = PsStatement::default();
     let mut rest = statement.trim();
     while !rest.is_empty() {

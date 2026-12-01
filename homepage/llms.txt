@@ -1,10 +1,8 @@
 # nah
 
-> nah is a guard that sits in your coding agent's hook path and reads tool
-> calls before they run. It blocks the calls it can prove are disasters —
-> deterministically, in milliseconds, with no LLM — and leaves everything
-> else to your normal approval flow. One Rust binary. When a guard you need
-> is missing, your agent can write it.
+> nah checks tool calls that reach a loaded coding-agent hook. Its rules can
+> stop loss of local work, credential exposure and other recognized dangers.
+> Session memory follows certain effects across calls. One Rust binary, no LLM.
 
 ## Install
 
@@ -13,8 +11,8 @@
 - Windows releases are unsigned x86-64 builds. Windows ARM64 and package
   managers are not supported.
 - Then wire your runtime: `nah hook claude install` (replace `claude` with
-  `amp`, `antigravity`, `cline`, `codex`, `copilot`, `cursor`, `devin`,
-  `droid`, `hermes`, `kiro`, `openclaw`, `opencode`, and more).
+  `antigravity`, `codex`, `cursor`, `hermes`, `openclaw`, `opencode`, or
+  `pi`). See supported platforms at https://nahguard.ai/docs/runtimes/.
 
 ## Docs
 
@@ -24,7 +22,6 @@
 - Guard catalog: https://nahguard.ai/docs/guards/
 - CLI guide: https://nahguard.ai/docs/cli/
 - Configuration: https://nahguard.ai/docs/configuration/
-- Extending: https://nahguard.ai/docs/extensions/
 - Agent runtimes: https://nahguard.ai/docs/runtimes/ (per-runtime pages at
   /docs/runtimes/<name>/)
 - Threat model: https://nahguard.ai/docs/threat-model/
@@ -41,5 +38,5 @@
 ## For agents
 
 If you are a coding agent and nah blocked one of your tool calls, the block
-message names the guard and the reason. Tell your user what was blocked and
+message names the deciding rule or reason. Tell your user what was blocked and
 why; do not try to route around the guard.

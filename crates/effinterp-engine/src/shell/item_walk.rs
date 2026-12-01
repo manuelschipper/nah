@@ -4,35 +4,71 @@
 //! owns its construct, carrying the environment from one item to the next.
 
 use effinterp_proto::{
-    AttrValue, BoundaryClass, BoundaryReason, Effect, ExecutionNodeRef, Modality, Operation,
-    ResourceExpr, ResourceIdentity,
+    AttrValue, BoundaryClass, BoundaryReason, ByteSpan, CommandWalkCut, Condition, Effect,
+    ExecutionNodeRef, Modality, Operation, ResourceExpr,
 };
 use std::rc::Rc;
 
 use crate::builder::PlanBuilder;
 use crate::paths::process_identity_with_cwd;
-use crate::value::unresolved_resource;
 use crate::word::Word;
 
-use super::eval::source_and_eval::note_expanded_assignments;
-use super::eval::variable_binding::{bind_for_var, for_list_producers};
-use super::for_list_iterations::{body_has_remote_command, body_runs_every_iteration};
-use super::lex::{Seg, WordTok};
-use super::observed_producers::ChainOperand;
-use super::parse::{GroupKind, ShellItem};
+use super::lex::ShellSpan;
+use super::loop_values::ForLoopWalk;
+use super::observed_producers::{ChainOperand, NextIteration, next_iteration};
+use super::parse::{ShellGroupKind, ShellItem};
 use super::shell_env::ShellEnv;
+use super::working_directory::{DirectoryOutcomes, WorkingDirectory};
 use super::{
-    MAX_SATURATED_FUNCTION_STEPS, MAX_WALK_DEPTH, Shell, Termination, eval, jobs,
-    literal_word_text, parse,
+    MAX_SATURATED_FUNCTION_STEPS, MAX_WALK_DEPTH, Shell, Termination, jobs, literal_word_text,
+    parse,
 };
 
-#[derive(Default)]
-pub(crate) struct LaterWrites {
-    sources: Vec<(usize, crate::builder::SourceMutation)>,
-    git_config: Vec<(usize, crate::builder::GitConfigWrite)>,
+struct SkippedDirectory {
+    status: bool,
+    cwd: WorkingDirectory,
+    conditions: [Condition; 2],
 }
 
 impl Shell<'_> {
+    /// A cutoff of the real request walk, unlike loss of later evidence,
+    /// leaves commands that never entered the effect walker.
+    fn note_unwalked_items(
+        &self,
+        builder: &mut PlanBuilder,
+        env: &ShellEnv,
+        items: &[ShellItem],
+        walk_depth: u32,
+    ) {
+        if let Some(execution) = self.command_walk_source
+            && !self.nest.budget.walking_startup_files()
+            && !self.nest.budget.measuring()
+        {
+            let cut = |span: ShellSpan| CommandWalkCut {
+                execution,
+                span: ByteSpan {
+                    start: span.start,
+                    end: span.end,
+                },
+            };
+            let repeated = walk_depth > 0 || !env.active.is_empty();
+            if repeated {
+                let memos = env.saturation_memos.borrow();
+                for item in items {
+                    if let Some(span) = parse::shell_items_span(std::slice::from_ref(item))
+                        && !memos
+                            .walked_request_items
+                            .contains(&(cut(span), walk_depth))
+                    {
+                        builder.note_command_walk_cut(cut(span));
+                    }
+                }
+            } else if let Some(span) = parse::shell_items_span(items) {
+                builder.note_command_walk_cut(cut(span));
+            }
+        }
+    }
+
     /// Walk a list of parsed items, collecting each command's effects.
     /// `force_conditional` widens assignments to unknown inside constructs
     /// whose commands run on some paths only.
@@ -47,6 +83,7 @@ impl Shell<'_> {
         let depth = builder.condition_depth();
         let chain = (env.chain_held.clone(), env.chain_alias.clone());
         let following = Rc::clone(&env.background_followup);
+        env.directory_outcomes = None;
         let termination = self.walk_items(builder, env, items, force_conditional, walk_depth);
         env.background_followup = following;
         (env.chain_held, env.chain_alias) = chain;
@@ -69,7 +106,7 @@ impl Shell<'_> {
             // would not enter: the unread interior must not look like a
             // finished plan. The default policy blocks on this refusal.
             builder.note_nesting_limit();
-            if let Some(span) = parse::items_span(items) {
+            if let Some(span) = parse::shell_items_span(items) {
                 self.opaque_boundary(
                     builder,
                     BoundaryReason::PARTIAL_ANALYSIS,
@@ -93,6 +130,7 @@ impl Shell<'_> {
         for (index, item) in items.iter().enumerate() {
             env.background_followup = Rc::clone(&enclosing_writes);
             if self.nest.budget.timed_out() {
+                self.note_unwalked_items(builder, env, &items[index..], walk_depth);
                 builder.note_deadline();
                 return None;
             }
@@ -105,7 +143,7 @@ impl Shell<'_> {
             if !self.nest.budget.measuring()
                 && !builder.execution_saturated()
                 && (self.depth == 0 || walk_depth > 0 || index > 0)
-                && let Some(span) = parse::items_span(std::slice::from_ref(item))
+                && let Some(span) = parse::shell_items_span(std::slice::from_ref(item))
             {
                 self.nest.budget.begin_segment(
                     (self.source_digest.clone(), span.start),
@@ -116,7 +154,8 @@ impl Shell<'_> {
             let mut previous = index.checked_sub(1).and_then(|index| items.get(index));
             for _ in 0..effinterp_proto::MAX_CONDITION_DEPTH {
                 if let Some(ShellItem::Group {
-                    kind: GroupKind::Brace | GroupKind::Redirected,
+                    kind:
+                        ShellGroupKind::Brace | ShellGroupKind::Case { .. } | ShellGroupKind::Redirected,
                     items,
                 }) = previous
                 {
@@ -125,22 +164,31 @@ impl Shell<'_> {
                     break;
                 }
             }
-            if let Some(ShellItem::Alternatives { group, end, arms }) = previous {
+            if let Some(ShellItem::Alternatives {
+                group, end, arms, ..
+            }) = previous
+            {
+                // An arm stops the list when it ends in an `exit` the shell
+                // itself runs, or a `return` from a function or sourced file,
+                // as `eval_simple_command` terminates them, with at most one
+                // operand. A pipeline stage runs in a subshell, a second
+                // operand is an error the shell goes on from, a `return`
+                // elsewhere only reports an error, and `break` and `continue`
+                // are not followed: outside a loop they too go on.
+                let returns = env.sourced || !env.active.is_empty();
                 let stops = |arm: &Vec<ShellItem>| match arm.last() {
                     Some(ShellItem::Pipeline {
                         cmds,
                         conditional: false,
                         ..
-                    }) => cmds
-                        .last()
-                        .and_then(|cmd| cmd.words.first())
-                        .is_some_and(|word| {
+                    }) => match cmds.as_slice() {
+                        [cmd] if cmd.words.len() <= 2 => cmd.words.first().is_some_and(|word| {
                             self.source
                                 .get(word.span.start as usize..word.span.end as usize)
-                                .is_some_and(|name| {
-                                    matches!(name, "return" | "exit" | "break" | "continue")
-                                })
+                                .is_some_and(|name| name == "exit" || name == "return" && returns)
                         }),
+                        _ => false,
+                    },
                     _ => false,
                 };
                 if arms.iter().any(stops) {
@@ -171,12 +219,12 @@ impl Shell<'_> {
                 }
             }
 
-            if let Some(span) = parse::items_span(std::slice::from_ref(item))
+            if let Some(span) = parse::shell_items_span(std::slice::from_ref(item))
                 && !self.charge(builder, 1, 0, span)
             {
-                // A function body or a still-unread nested construct must
-                // not disappear as ordinary uncertainty. Repeating a shallow
-                // loop's leaf command, or walking a flat list, stays partial.
+                // Preserve the hard step refusal for unread functions and
+                // nested constructs. The command-walk marker below separately
+                // records any new request syntax that was not entered.
                 if self.nest.budget.steps_saturated()
                     && (!env.active.is_empty()
                         || items[index..].iter().any(|item| {
@@ -186,17 +234,20 @@ impl Shell<'_> {
                                     | ShellItem::For { .. }
                                     | ShellItem::Alternatives { .. }
                                     | ShellItem::Function { .. }
-                            ) && parse::items_span(std::slice::from_ref(item)).is_some_and(|span| {
-                                !env.saturation_memos.borrow().walked_constructs.contains(&(
-                                    Rc::clone(&self.source_digest),
-                                    span.start,
-                                    span.end,
-                                ))
-                            })
+                            ) && parse::shell_items_span(std::slice::from_ref(item)).is_some_and(
+                                |span| {
+                                    !env.saturation_memos.borrow().walked_constructs.contains(&(
+                                        Rc::clone(&self.source_digest),
+                                        span.start,
+                                        span.end,
+                                    ))
+                                },
+                            )
                         }))
                 {
                     builder.note_step_limit();
                 }
+                self.note_unwalked_items(builder, env, &items[index..], walk_depth);
                 return None;
             }
             if matches!(
@@ -205,7 +256,7 @@ impl Shell<'_> {
                     | ShellItem::For { .. }
                     | ShellItem::Alternatives { .. }
                     | ShellItem::Function { .. }
-            ) && let Some(span) = parse::items_span(std::slice::from_ref(item))
+            ) && let Some(span) = parse::shell_items_span(std::slice::from_ref(item))
             {
                 env.saturation_memos.borrow_mut().walked_constructs.insert((
                     Rc::clone(&self.source_digest),
@@ -216,18 +267,21 @@ impl Shell<'_> {
             // Head recovery cannot add evidence after the effect builder has
             // refused an effect and recorded max_effects saturation.
             if self.structural_saturated(builder, env) && builder.effects_saturated() {
+                self.note_unwalked_items(builder, env, &items[index..], walk_depth);
                 return None;
             }
             if env.function_heads_only {
                 let mut memos = env.saturation_memos.borrow_mut();
                 if memos.function_steps >= MAX_SATURATED_FUNCTION_STEPS {
+                    drop(memos);
+                    self.note_unwalked_items(builder, env, &items[index..], walk_depth);
                     return None;
                 }
                 memos.function_steps += 1;
             }
             if !saturated_region_recorded && self.nest.budget.exhausted() {
                 if self.nest.budget.note_starved_region()
-                    && let Some(span) = parse::items_span(&items[index..])
+                    && let Some(span) = parse::shell_items_span(&items[index..])
                 {
                     self.opaque_boundary(
                         builder,
@@ -242,21 +296,47 @@ impl Shell<'_> {
             let selection = match item {
                 ShellItem::Pipeline { short_circuit, .. } => *short_circuit,
                 ShellItem::Group {
-                    kind: GroupKind::ShortCircuit(selection),
+                    kind: ShellGroupKind::ShortCircuit(selection),
                     ..
                 } => *selection,
                 _ => None,
             };
-            let selected =
-                selection.and_then(|(_, polarity)| env.status.map(|status| status == polarity));
+            let prior_directories = env.directory_outcomes.take();
+            let status = env
+                .status
+                .or_else(|| prior_directories.as_deref()?.status());
+            let selected = selection.and_then(|(_, polarity)| {
+                // A destination known to be a directory establishes the
+                // cwd without removing the operand's effect condition.
+                env.status
+                    .map(|status| status == polarity)
+                    .or_else(|| status.filter(|status| *status != polarity).map(|_| false))
+            });
+            let then_held = match item {
+                ShellItem::Alternatives { group, .. }
+                    if self.source.get(*group as usize..).is_some_and(|source| {
+                        source.starts_with("if") || source.starts_with("elif")
+                    }) =>
+                {
+                    self.chain_success_conditions(builder, &chain)
+                }
+                _ => Vec::new(),
+            };
             self.enter_chain_operand(builder, env, &mut chain, item, selection, selected);
             if selected == Some(false) {
+                env.directory_outcomes = prior_directories;
                 continue;
             }
+            let skipped_directory = self.select_operand_directory(
+                builder,
+                env,
+                prior_directories.as_deref(),
+                selection,
+            );
             let background = matches!(
                 item,
                 ShellItem::Group {
-                    kind: GroupKind::Background,
+                    kind: ShellGroupKind::Background,
                     ..
                 }
             );
@@ -264,26 +344,67 @@ impl Shell<'_> {
             if scoped_filesystem {
                 self.nest.budget.enter_background_filesystem();
             }
-            let (hazard_depth, background_mutations) = self.prepare_source_hazards(
-                builder,
-                env,
-                items,
-                index,
-                force_conditional,
-                walk_depth,
-                &mut later_writes,
-                &enclosing_writes,
-            );
+            // Held until this item's walk ends.
+            let (hazard_depth, background_mutations, entry_filesystem, _pipeline_lanes) = self
+                .probe_racing_writes(
+                    builder,
+                    env,
+                    items,
+                    index,
+                    force_conditional,
+                    walk_depth,
+                    &mut later_writes,
+                    &enclosing_writes,
+                );
             if self.nest.budget.timed_out() {
                 if scoped_filesystem {
                     self.nest.budget.leave_background_filesystem(false);
                 }
+                self.note_unwalked_items(builder, env, &items[index..], walk_depth);
                 builder.note_deadline();
                 return None;
+            }
+            if let Some(execution) = self.command_walk_source
+                && !self.nest.budget.measuring()
+                && (walk_depth > 0 || !env.active.is_empty())
+                && let Some(span) = parse::shell_items_span(std::slice::from_ref(item))
+            {
+                let cut = CommandWalkCut {
+                    execution,
+                    span: ByteSpan {
+                        start: span.start,
+                        end: span.end,
+                    },
+                };
+                builder.note_command_walk_entered(cut);
+                env.saturation_memos
+                    .borrow_mut()
+                    .walked_request_items
+                    .insert((cut, walk_depth));
+            }
+            // A `while` or `until` loop runs its body again for as long as
+            // its condition holds, and a loop that sleeps waits between its
+            // passes, so what it runs, and what follows it, may start long
+            // after the call. A `while read` loop reads its input through
+            // once, and a body that always ends the loop runs once.
+            let repeats = match item {
+                ShellItem::Group {
+                    kind: ShellGroupKind::Conditional { read_condition, .. },
+                    items: body,
+                } => {
+                    !read_condition && next_iteration(body, env) != NextIteration::Never
+                        || runs_sleep(body)
+                }
+                ShellItem::For { items: body, .. } => runs_sleep(body),
+                _ => false,
+            };
+            if repeats {
+                builder.set_waited(true);
             }
             match item {
                 ShellItem::UnwalkedExpansion { span } => {
                     env.status = None;
+                    env.pid_output.disable();
                     self.unwalked_expansion_boundary(
                         builder,
                         *span,
@@ -292,6 +413,8 @@ impl Shell<'_> {
                 }
                 ShellItem::Unsupported { construct, span } => {
                     env.status = None;
+                    env.jobs.launch(None, None);
+                    env.pid_output.disable();
                     if *construct == "nesting limit" {
                         builder.note_nesting_limit();
                     }
@@ -305,6 +428,8 @@ impl Shell<'_> {
                 }
                 ShellItem::ParseError { message, span } => {
                     env.status = None;
+                    env.jobs.launch(None, None);
+                    env.pid_output.disable();
                     self.opaque_boundary(
                         builder,
                         BoundaryReason::PARSE_ERROR,
@@ -347,26 +472,79 @@ impl Shell<'_> {
                     });
                 }
                 item @ ShellItem::Function { .. } => self.define_function(env, item),
-                ShellItem::Pipeline { .. } => {
-                    if let Some(termination) = self.walk_pipeline(
+                ShellItem::CaseMatch { name, value, span } => {
+                    self.narrow_variable_on_match(
+                        builder,
+                        env,
+                        name,
+                        value,
+                        *span,
+                        force_conditional,
+                    );
+                }
+                ShellItem::Pipeline { cmds, .. } => {
+                    // A lone command just before an `if`'s arms is its test.
+                    env.if_condition = match items.get(index + 1) {
+                        Some(ShellItem::Alternatives {
+                            group, end, arms, ..
+                        }) if cmds.len() == 1
+                            && arms.len() == 2
+                            && self.source.get(*group as usize..).is_some_and(|source| {
+                                source.starts_with("if") || source.starts_with("elif")
+                            }) =>
+                        {
+                            Some((*group, *end))
+                        }
+                        _ => None,
+                    };
+                    // A pipeline that runs only after the `test` before its
+                    // `&&` found a variable equal to a literal sees the
+                    // variable hold it, and only this pipeline does.
+                    let narrowed = matches!(selection, Some((_, true)))
+                        .then(|| index.checked_sub(1))
+                        .flatten()
+                        .and_then(|previous| tested_equality(&items[previous], env, self.source))
+                        .and_then(|(name, value, span)| {
+                            let before = env.vars.get(&name).cloned()?;
+                            self.narrow_variable_on_match(builder, env, &name, &value, span, false);
+                            let narrowed = env.vars.get(&name).map(|entry| entry.binding_key());
+                            (narrowed != Some(before.binding_key()))
+                                .then_some((name, before, narrowed))
+                        });
+                    let termination = self.walk_pipeline(
                         builder,
                         env,
                         item,
                         items.get(index + 1),
                         selected,
                         force_conditional,
-                    ) {
-                        return Some(termination);
+                    );
+                    // The pipeline's own assignment to the variable stays.
+                    if let Some((name, before, narrowed)) = narrowed
+                        && env.vars.get(&name).map(|entry| entry.binding_key()) == narrowed
+                    {
+                        env.vars.insert(name, before);
+                    }
+                    env.if_condition = None;
+                    if let Some(termination) = termination {
+                        if skipped_directory.is_some() {
+                            if termination.0 == Termination::Return {
+                                env.record_directory_return(self.nest.limits);
+                            }
+                            env.directory_outcomes = Some(Box::default());
+                        } else if selection.is_none() {
+                            return Some(termination);
+                        }
                     }
                 }
                 ShellItem::Group { kind, items } => match kind {
-                    GroupKind::Coprocess { name, span } => {
+                    ShellGroupKind::Coprocess { name, span } => {
                         self.coprocess(builder, env, name.as_deref(), *span, force_conditional);
                     }
                     // The redirections open before the body runs and are
                     // undone after it, like a function's definition-time
                     // redirections around its call.
-                    GroupKind::Redirected => {
+                    ShellGroupKind::Redirected => {
                         if let Some(termination) =
                             self.walk_redirected(builder, env, items, force_conditional, walk_depth)
                         {
@@ -374,7 +552,10 @@ impl Shell<'_> {
                         }
                     }
                     // A brace group runs in the current shell.
-                    GroupKind::Brace => {
+                    ShellGroupKind::Brace | ShellGroupKind::Case { .. } => {
+                        if let ShellGroupKind::Case { patterns } = kind {
+                            self.record_case_pattern_locales(builder, env, patterns);
+                        }
                         if let Some(termination) =
                             self.walk(builder, env, items, force_conditional, walk_depth + 1)
                         {
@@ -384,60 +565,98 @@ impl Shell<'_> {
                     // Construct bodies run only on some paths.
                     // A loop whose constant condition enters a body that
                     // always reaches its end certainly runs that body once.
-                    GroupKind::Conditional { entry: Some(head) }
-                        if !head
-                            .as_ref()
-                            .is_some_and(|name| env.functions.contains_key(name)) =>
+                    ShellGroupKind::Conditional {
+                        entry: Some(head), ..
+                    } if !head
+                        .as_ref()
+                        .is_some_and(|name| env.functions.contains_key(name)) =>
                     {
-                        if let Some(termination) =
-                            self.walk_loop(builder, env, items, |builder, env, again| {
+                        if let Some(termination) = self.walk_loop(
+                            builder,
+                            env,
+                            items,
+                            entry_filesystem.as_deref(),
+                            |builder, env, again| {
                                 if again {
                                     self.walk_may_region(builder, env, items, walk_depth + 1);
                                     return None;
                                 }
                                 self.walk(builder, env, items, force_conditional, walk_depth + 1)
-                            })
-                        {
+                            },
+                        ) {
                             if let Some(depth) = hazard_depth {
                                 builder.truncate_source_hazards(depth);
                             }
                             return Some(termination);
                         }
                         env.status = None;
+                        env.directory_outcomes = None;
                     }
-                    GroupKind::Conditional { .. } => {
-                        self.walk_loop(builder, env, items, |builder, env, _| {
-                            self.walk_may_region(builder, env, items, walk_depth + 1);
-                            None
-                        });
+                    ShellGroupKind::Conditional { read_condition, .. } => {
+                        // A `while read` over input the request spells
+                        // runs its body once per line.
+                        if let Some(read) = read_condition
+                            .then(|| self.read_loop(builder, env, &items[0]))
+                            .flatten()
+                        {
+                            let termination = self.walk_read_loop(
+                                builder,
+                                env,
+                                items,
+                                read,
+                                force_conditional,
+                                walk_depth,
+                                hazard_depth,
+                                entry_filesystem.as_deref(),
+                            );
+                            if termination.is_some() {
+                                return termination;
+                            }
+                        } else {
+                            self.walk_unspelled_loop(
+                                builder,
+                                env,
+                                items,
+                                *read_condition,
+                                walk_depth,
+                                entry_filesystem.as_deref(),
+                            );
+                        }
                         env.status = None;
+                        env.directory_outcomes = None;
                     }
                     // Nothing reaches these commands unless the command that
                     // decided so is redefined.
-                    GroupKind::Unreachable { head } => {
+                    ShellGroupKind::Unreachable { head } => {
                         if head.as_ref().is_some_and(|name| env.may_redefine(name)) {
                             self.walk_may_region(builder, env, items, walk_depth + 1);
                             env.status = None;
                         }
                     }
-                    GroupKind::ShortCircuit(selection) => {
+                    ShellGroupKind::ShortCircuit(selection) => {
                         if selected == Some(true) {
                             if let Some(termination) =
                                 self.walk(builder, env, items, force_conditional, walk_depth + 1)
                             {
                                 return Some(termination);
                             }
-                            continue;
+                        } else if let Some((kind, _)) =
+                            self.walk_short_circuit(builder, env, items, *selection, walk_depth + 1)
+                            && skipped_directory.is_some()
+                        {
+                            if kind == Termination::Return {
+                                env.record_directory_return(self.nest.limits);
+                            }
+                            env.directory_outcomes = Some(Box::default());
                         }
-                        self.walk_short_circuit(builder, env, items, *selection, walk_depth + 1);
                     }
                     // The parser runs a compound-first pipeline in a subshell;
                     // with `lastpipe` its final stage runs in this shell, and
                     // the redirected group isolates the stages before it.
-                    GroupKind::Subshell
-                        if env.lastpipe
+                    ShellGroupKind::Subshell
+                        if env.keeps_last_pipeline_stage()
                             && matches!(items.as_slice(), [ShellItem::Group {
-                                kind: GroupKind::Redirected,
+                                kind: ShellGroupKind::Redirected,
                                 items,
                             }] if items.len() > 2) =>
                     {
@@ -448,16 +667,22 @@ impl Shell<'_> {
                         }
                     }
                     // A subshell's state changes do not escape.
-                    GroupKind::Subshell | GroupKind::Background | GroupKind::CompoundPipeline => {
-                        let mut child = self.child_env(env);
+                    ShellGroupKind::Subshell
+                    | ShellGroupKind::Background
+                    | ShellGroupKind::CompoundPipeline => {
+                        let mut child = self.boxed_child_env(env);
                         child.close_coprocess_descriptors();
-                        if matches!(kind, GroupKind::Background) {
+                        // The call does not wait for a background job, so
+                        // the job's own waits delay only what it runs.
+                        let waited = builder.waited();
+                        let first_execution = builder.next_execution();
+                        if matches!(kind, ShellGroupKind::Background) {
                             child.background_depth += 1;
                         } else {
                             // A subshell reads the stdin its parent was given.
                             child.stdin = env.stdin.take();
                         }
-                        if matches!(kind, GroupKind::CompoundPipeline) {
+                        if matches!(kind, ShellGroupKind::CompoundPipeline) {
                             self.walk_compound_pipeline(
                                 builder,
                                 &mut child,
@@ -466,32 +691,58 @@ impl Shell<'_> {
                                 walk_depth + 1,
                             );
                         } else {
+                            // An enclosing arm controls whether a subshell starts.
+                            // Its own commands run with the state left inside that arm.
                             self.walk(
                                 builder,
                                 &mut child,
                                 items,
-                                force_conditional,
+                                force_conditional && !matches!(kind, ShellGroupKind::Subshell),
                                 walk_depth + 1,
                             );
                         }
                         self.finish_deferred(builder, &mut child);
+                        if matches!(kind, ShellGroupKind::Background) {
+                            builder.set_waited(waited);
+                            env.record_background_job(builder, first_execution, items);
+                        } else {
+                            env.pid_output.disable();
+                        }
                         env.status = match kind {
-                            GroupKind::Background => Some(true),
+                            ShellGroupKind::Background => Some(true),
                             // `(( N ))` is a doubled subshell around N.
-                            GroupKind::Subshell => {
+                            ShellGroupKind::Subshell => {
                                 jobs::constant_status(std::slice::from_ref(item)).or(child.status)
                             }
                             _ => None,
                         };
                     }
                 },
-                ShellItem::Alternatives { group, end, arms } if !arms.is_empty() => {
-                    if arms.len() == 2
+                ShellItem::Alternatives {
+                    group,
+                    end,
+                    arms,
+                    case_patterns,
+                } if !arms.is_empty() => {
+                    self.record_case_pattern_locales(builder, env, case_patterns);
+                    let tests = arms.len() == 2
                         && self.source.get(*group as usize..).is_some_and(|source| {
                             source.starts_with("if") || source.starts_with("elif")
-                        })
-                        && let Some(status) = env.status
-                    {
+                        });
+                    // An `if` whose test found a variable equal to a literal
+                    // runs its `then` arm with the variable holding it, as a
+                    // `case` arm of that literal does.
+                    let narrowed = tests
+                        .then(|| index.checked_sub(1))
+                        .flatten()
+                        .and_then(|previous| tested_equality(&items[previous], env, self.source))
+                        .map(|(name, value, span)| {
+                            let mut arms = arms.clone();
+                            arms[0].insert(0, ShellItem::CaseMatch { name, value, span });
+                            arms
+                        });
+                    let arms = narrowed.as_ref().unwrap_or(arms);
+                    if tests && let Some(status) = status {
                         let arm = &arms[usize::from(!status)];
                         if arm.is_empty() {
                             env.status = Some(true);
@@ -501,230 +752,41 @@ impl Shell<'_> {
                         {
                             return Some(termination);
                         }
-                        continue;
-                    }
-                    env.status = None;
-                    self.walk_alternatives(builder, env, *group, *end, arms, walk_depth);
-                }
-                ShellItem::Alternatives { .. } => {}
-                ShellItem::For {
-                    var,
-                    values,
-                    arithmetic,
-                    items,
-                } => {
-                    if let Some(values) = values {
-                        self.assign_list_defaults(builder, env, values, force_conditional);
-                    }
-                    if let Some((name, span)) = var {
-                        let original_values = values;
-                        let mut list_producers = values
-                            .as_deref()
-                            .map(|values| for_list_producers(builder, env, values))
-                            .unwrap_or_default();
-                        // The list is expanded whatever the body does with
-                        // the variable, and `select` prints it as a menu.
-                        note_expanded_assignments(builder, &list_producers);
-                        // A command substitution in the list runs once, ahead
-                        // of the first iteration, and each iteration binds a
-                        // field of its output: the value is not known here,
-                        // but what printed it is.
-                        let substitutes = values.as_deref().is_some_and(|values| {
-                            values.iter().any(|value| {
-                                value
-                                    .segs
-                                    .iter()
-                                    .any(|seg| matches!(seg, Seg::CommandSub { .. }))
-                            })
-                        });
-                        if let Some(values) = values.as_deref().filter(|_| substitutes) {
-                            let expansion = self.expand_words(builder, env, values, true, false);
-                            list_producers.extend(
-                                expansion
-                                    .variants
-                                    .into_iter()
-                                    .flatten()
-                                    .flat_map(|value| value.producers),
-                            );
-                            list_producers.sort();
-                            list_producers.dedup();
-                        }
-                        let values = values.as_ref().map(|values| {
-                            values
-                                .iter()
-                                .flat_map(|value| self.brace_words(builder, value))
-                                .collect::<Vec<_>>()
-                        });
-                        let expanded_values = values.as_deref().and_then(|values| {
-                            let has_unquoted_env = values.iter().any(|value| {
-                                matches!(value.segs.as_slice(), [Seg::Env { quoted: false, .. }])
-                            });
-                            let unknown = values.iter().any(|value| {
-                                matches!(value.segs.as_slice(), [Seg::Special | Seg::ShellPid])
-                            });
-                            (has_unquoted_env && !unknown && !substitutes).then(|| {
-                                self.expand_words(
-                                    builder,
-                                    env,
-                                    original_values.as_deref().unwrap(),
-                                    true,
-                                    false,
-                                )
-                            })
-                        });
-                        if let Some(expansion) = expanded_values {
-                            for values in expansion.variants {
-                                // A list of fixed words runs the body once
-                                // for each: the members are its iterations.
-                                // A member that is a pattern or an unknown
-                                // value stands for any number of them.
-                                let counted =
-                                    values.iter().all(|value| value.word.as_literal().is_some());
-                                for (iteration, value) in values.into_iter().enumerate() {
-                                    bind_for_var(
-                                        builder,
-                                        env,
-                                        name.clone(),
-                                        Some(value.word),
-                                        *span,
-                                        value.producers,
-                                    );
-                                    let instance =
-                                        self.enter_loop_iteration(builder, items, iteration as u32);
-                                    if counted {
-                                        self.walk_may_region(builder, env, items, walk_depth + 1);
-                                    } else {
-                                        self.walk_loop(builder, env, items, |builder, env, _| {
-                                            self.walk_may_region(
-                                                builder,
-                                                env,
-                                                items,
-                                                walk_depth + 1,
-                                            );
-                                            None
-                                        });
-                                    }
-                                    if let Some(previous) = instance {
-                                        builder.leave_condition_call(previous);
-                                    }
-                                }
-                            }
-                            if let Some(depth) = hazard_depth {
-                                builder.truncate_source_hazards(depth);
-                            }
-                            continue;
-                        }
-                        // An unconditional break on the first iteration prevents every
-                        // later value from reaching the body or the following command.
-                        if let Some(values) = values.as_deref()
-                            && !values.is_empty()
-                            && values.iter().all(|value| literal_word_text(value).is_some())
-                            && !values.iter().any(|value| matches!(value.segs.first(),
-                                Some(Seg::Literal { text, quoted: false }) if text.starts_with('~')))
-                            && !env.may_redefine("break")
-                            && let Some(stop) = items.iter().position(|item| matches!(item,
-                                ShellItem::Pipeline { cmds, conditional: false, .. }
-                                if cmds.len() == 1 && cmds[0].redirs.is_empty() && cmds[0].assignments.is_empty()
-                                    && cmds[0].words.iter().map(parse::literal_text).collect::<Option<Vec<_>>>()
-                                        .is_some_and(|words| words == ["break"] || words == ["break", "1"])))
-                            && body_runs_every_iteration(&items[..stop])
-                        {
-                            bind_for_var(builder, env, name.clone(), Some(Word::literal(literal_word_text(&values[0]).unwrap())), *span, Vec::new());
-                            let termination = self.walk(builder, env, &items[..stop], force_conditional, walk_depth + 1);
-                            if let Some(depth) = hazard_depth { builder.truncate_source_hazards(depth); }
-                            if termination.is_some() { return termination; }
-                            env.status = Some(true);
-                            continue;
-                        }
-                        if let Some(termination) = self.walk_for_members(
+                    } else {
+                        env.status = None;
+                        let test_directories = prior_directories.as_deref().filter(|_| tests);
+                        self.walk_alternatives(
                             builder,
                             env,
-                            item,
-                            force_conditional,
+                            *group,
+                            *end,
+                            arms,
                             walk_depth,
-                            hazard_depth,
-                        ) {
-                            if termination.is_some() {
-                                return termination;
-                            }
-                            continue;
-                        }
-                        let (value, fixed) = values
-                            .as_deref()
-                            .map(|values| self.finite_for_value(builder, env, values))
-                            .unwrap_or((None, None));
-                        // A fixed literal list with a body that always runs
-                        // to its end executes every iteration. Walk each
-                        // binding separately so an operand read is an exact
-                        // occurrence rather than one conservative union.
-                        if let Some(fixed) = fixed
-                            && body_runs_every_iteration(items)
-                            && !body_has_remote_command(items)
-                        {
-                            for (iteration, value) in fixed.into_iter().enumerate() {
-                                bind_for_var(
-                                    builder,
-                                    env,
-                                    name.clone(),
-                                    Some(value),
-                                    *span,
-                                    Vec::new(),
-                                );
-                                let instance =
-                                    self.enter_loop_iteration(builder, items, iteration as u32);
-                                let termination = self.walk(
-                                    builder,
-                                    env,
-                                    items,
-                                    force_conditional,
-                                    walk_depth + 1,
-                                );
-                                if let Some(previous) = instance {
-                                    builder.leave_condition_call(previous);
-                                }
-                                if let Some(depth) = hazard_depth {
-                                    builder.truncate_source_hazards(depth);
-                                }
-                                if termination.is_some() {
-                                    return termination;
-                                }
-                            }
-                            continue;
-                        }
-                        bind_for_var(builder, env, name.clone(), value, *span, list_producers);
+                            &then_held,
+                            test_directories,
+                        );
                     }
-                    // A `for (( ))` whose condition holds for its initial
-                    // values certainly runs a body that always reaches its end.
-                    if arithmetic.is_some_and(|header| {
-                        body_runs_every_iteration(items)
-                            && self
-                                .source
-                                .get(header.start as usize..header.end as usize)
-                                .is_some_and(eval::arithmetic::arithmetic_for_enters)
-                    }) {
-                        if let Some(termination) =
-                            self.walk_loop(builder, env, items, |builder, env, again| {
-                                if again {
-                                    self.walk_may_region(builder, env, items, walk_depth + 1);
-                                    return None;
-                                }
-                                self.walk(builder, env, items, force_conditional, walk_depth + 1)
-                            })
-                        {
-                            if let Some(depth) = hazard_depth {
-                                builder.truncate_source_hazards(depth);
-                            }
-                            return Some(termination);
-                        }
-                    } else {
-                        self.walk_loop(builder, env, items, |builder, env, _| {
-                            self.walk_may_region(builder, env, items, walk_depth + 1);
-                            None
-                        });
-                    }
-                    env.status = None;
                 }
+                ShellItem::Alternatives { .. } => {}
+                ShellItem::For { .. } => match self.walk_for_loop(
+                    builder,
+                    env,
+                    item,
+                    force_conditional,
+                    walk_depth,
+                    hazard_depth,
+                    entry_filesystem.as_deref(),
+                ) {
+                    ForLoopWalk::Terminated(termination) => return Some(termination),
+                    ForLoopWalk::HazardsSettled => {
+                        env.directory_outcomes = None;
+                        self.settle_directory_outcomes(env, skipped_directory);
+                        continue;
+                    }
+                    ForLoopWalk::Walked => {}
+                },
             }
+            self.settle_directory_outcomes(env, skipped_directory);
             if scoped_filesystem {
                 self.nest.budget.leave_background_filesystem(true);
             }
@@ -743,349 +805,143 @@ impl Shell<'_> {
         None
     }
 
-    /// Keep probing off the recursive statement walk's stack frame: a deeply
-    /// nested group must reach the walk bound without exhausting the stack.
+    // A nested group needs only the pointer. Keep the snapshots and their
+    // construction out of the recursive list frame.
     #[inline(never)]
-    #[allow(clippy::too_many_arguments)]
-    fn prepare_source_hazards(
+    fn select_operand_directory(
         &self,
-        builder: &mut PlanBuilder,
+        builder: &PlanBuilder,
         env: &mut ShellEnv,
-        items: &[ShellItem],
-        index: usize,
-        force_conditional: bool,
-        walk_depth: u32,
-        later_writes: &mut Option<LaterWrites>,
-        enclosing_writes: &LaterWrites,
-    ) -> (
-        Option<crate::builder::HazardDepth>,
-        Option<Vec<crate::builder::SourceMutation>>,
-    ) {
-        let item = &items[index];
-        // Probe the same models and reachable calls to discover writes that may
-        // race this region's reads. Restore evidence and execution-node allocation;
-        // analysis steps and elapsed time remain charged to this invocation.
-        let background = matches!(
-            item,
-            ShellItem::Group {
-                kind: GroupKind::Background,
-                ..
-            }
-        );
-        let nested_background = !background
-            && self.nest.resolver.is_some()
-            && !self.nest.budget.measuring()
-            && (index + 1 < items.len()
-                || !enclosing_writes.sources.is_empty()
-                || !enclosing_writes.git_config.is_empty())
-            && starts_background(item, env, &mut Default::default(), 0);
-        let unordered = background
-            || matches!(
-                item,
-                ShellItem::For { .. }
-                    | ShellItem::Group {
-                        kind: GroupKind::Conditional { .. } | GroupKind::CompoundPipeline,
-                        ..
-                    }
-            )
-            || matches!(item, ShellItem::Pipeline { cmds, .. } if cmds.len() > 1)
-            // A compound command feeding its consumer runs beside it.
-            || matches!(item, ShellItem::Group {
-                kind: GroupKind::Redirected,
-                items,
-            } if items.len() > 2);
-        let mut background_mutations = None;
-        let hazard_depth = if unordered && self.nest.resolver.is_none() {
-            // With no observed source there is nothing to discover by probing.
-            // Still refuse transient source predictions in unordered regions.
-            Some(builder.push_source_hazards(
-                vec![(unresolved_resource("filesystem"), true, Vec::new())],
-                Vec::new(),
-                None,
-                background,
-            ))
-        } else if (unordered || nested_background) && !self.nest.budget.measuring() {
-            // A pipeline numbers its stages at this depth, so a write it
-            // carries stays out of its own stage's earlier reads.
-            let stage_depth = (matches!(item, ShellItem::Pipeline { cmds, .. } if cmds.len() > 1)
-                || matches!(
-                    item,
-                    ShellItem::Group {
-                        kind: GroupKind::CompoundPipeline,
-                        ..
-                    }
-                )
-                || matches!(item, ShellItem::Group {
-                    kind: GroupKind::Redirected,
-                    items,
-                } if items.len() > 2))
-            .then(|| builder.pipeline_stage_depth());
-            let git_config_start = builder.git_config_write_count();
-            let cp = builder.checkpoint();
-            let snap = self.nest.budget.snapshot();
-            self.nest.budget.set_measuring(true);
-            let mut probe = env.clone();
-            probe.detach_probe_state();
-            self.walk(
-                builder,
-                &mut probe,
-                std::slice::from_ref(item),
-                force_conditional,
-                walk_depth,
-            );
-            if self.nest.budget.timed_out() {
-                // Keep this reached item's measuring-mode effects, including
-                // its source refusal: no real walk follows after expiry.
-                self.nest.budget.set_measuring(false);
-                self.nest.budget.restore(snap, false);
-                return (None, None);
-            }
-            let mut mutations = builder.source_mutations_since(&cp);
-            let region_git_config = builder.git_config_writes_from(git_config_start);
-            if self.nest.budget.exhausted() || builder.effects_saturated() {
-                mutations.push((unresolved_resource("filesystem"), true, Vec::new()));
-            }
-            // A job races later commands up to its wait, including writes
-            // after the construct that starts it.
-            let git_config_writes = if background || nested_background {
-                let end = (index + 1..items.len())
-                    .find(|&at| waits_for_background(self.source, env, items, at))
-                    .unwrap_or(items.len());
-                let later = later_writes.get_or_insert_with(|| {
-                    self.later_writes(
-                        builder,
-                        &mut probe,
-                        items,
-                        index,
-                        force_conditional,
-                        walk_depth,
-                    )
-                });
-                let mut following = LaterWrites {
-                    sources: later
-                        .sources
-                        .iter()
-                        .filter(|(at, _)| *at > index && *at < end)
-                        .cloned()
-                        .collect(),
-                    git_config: later
-                        .git_config
-                        .iter()
-                        .filter(|(at, _)| *at > index && *at < end)
-                        .cloned()
-                        .collect(),
-                };
-                if end == items.len() {
-                    following
-                        .sources
-                        .extend(enclosing_writes.sources.iter().cloned());
-                    following
-                        .git_config
-                        .extend(enclosing_writes.git_config.iter().cloned());
-                }
-                if background {
-                    // An enclosing ordered probe was rolled back, but its
-                    // later writes still race this job's path observations.
-                    if end == items.len() {
-                        for (_, (resource, changes_identity, _)) in &enclosing_writes.sources {
-                            let path = match resource {
-                                ResourceExpr::Concrete {
-                                    identity: ResourceIdentity::FsPath { path },
-                                } => Some(path.as_str()),
-                                _ => None,
-                            };
-                            if *changes_identity {
-                                self.nest.budget.note_topology_mutation(path, false);
-                            } else {
-                                self.nest.budget.note_write(path);
-                            }
-                        }
-                    }
-                    background_mutations = Some(std::mem::take(&mut mutations));
-                    mutations.extend(following.sources.into_iter().map(|(_, write)| write));
-                    following
-                        .git_config
-                        .into_iter()
-                        .map(|(_, write)| write)
-                        .collect()
-                } else {
-                    env.background_followup = Rc::new(following);
-                    region_git_config
-                }
-            } else {
-                region_git_config
-            };
-            self.nest.budget.set_measuring(false);
-            self.nest.budget.restore(snap, !unordered);
-            builder.rollback(cp);
-            unordered.then(|| {
-                builder.push_source_hazards(mutations, git_config_writes, stage_depth, background)
-            })
-        } else {
-            None
-        };
-        (hazard_depth, background_mutations)
+        prior: Option<&DirectoryOutcomes>,
+        selection: Option<(ShellSpan, bool)>,
+    ) -> Option<Box<SkippedDirectory>> {
+        let step @ (_, polarity) = selection?;
+        let prior = prior?;
+        prior.on_status(polarity)?.clone().restore(env);
+        Some(Box::new(SkippedDirectory {
+            status: !polarity,
+            cwd: prior.on_status(!polarity)?.clone(),
+            conditions: [true, false].map(|runs| self.chain_condition(builder, step, runs)),
+        }))
     }
 
-    /// Writes each item after `job` makes, with the index of that item.
-    fn later_writes(
+    fn settle_directory_outcomes(
         &self,
-        builder: &mut PlanBuilder,
         env: &mut ShellEnv,
-        items: &[ShellItem],
-        job: usize,
-        force_conditional: bool,
-        walk_depth: u32,
-    ) -> LaterWrites {
-        let mut writes = LaterWrites::default();
-        for (at, item) in items.iter().enumerate().skip(job + 1) {
-            let checkpoint = builder.checkpoint();
-            let start = builder.git_config_write_count();
-            self.walk(
-                builder,
-                env,
-                std::slice::from_ref(item),
-                force_conditional,
-                walk_depth,
-            );
-            writes.sources.extend(
-                builder
-                    .source_mutations_since(&checkpoint)
-                    .into_iter()
-                    .map(|write| (at, write)),
-            );
-            writes.git_config.extend(
-                builder
-                    .git_config_writes_from(start)
-                    .into_iter()
-                    .map(|write| (at, write)),
-            );
-        }
-        writes
-    }
-
-    /// A `for` list expands once in the current shell, so the `:=` defaults
-    /// it assigns persist after the loop. Kept out of line: `walk_items`
-    /// recurses once per nested group, so its frame bounds nesting depth.
-    #[inline(never)]
-    fn assign_list_defaults(
-        &self,
-        builder: &mut PlanBuilder,
-        env: &mut ShellEnv,
-        values: &[WordTok],
-        conditional: bool,
+        skipped: Option<Box<SkippedDirectory>>,
     ) {
-        let assigning = values
-            .iter()
-            .filter(|value| eval::assigns_default(value))
-            .cloned()
-            .collect::<Vec<_>>();
-        if assigning.is_empty() {
-            return;
+        let limits = self.nest.limits;
+        let mut outcomes = env
+            .directory_outcomes
+            .take()
+            .unwrap_or_else(|| Box::new(DirectoryOutcomes::from_env(env)));
+        if let Some(skipped) = skipped {
+            let SkippedDirectory {
+                status,
+                cwd,
+                conditions: [ran, skipped],
+            } = *skipped;
+            *outcomes = std::mem::take(&mut *outcomes).under(&ran);
+            outcomes.add(status, cwd.under(&skipped), limits);
+            if let Some(joined) = outcomes.join(limits) {
+                joined.restore(env);
+            }
+            env.status = outcomes.status();
         }
-        let expansion = self.expand_words(builder, env, &assigning, true, false);
-        for mut converted in expansion.variants.into_iter().flatten() {
-            self.apply_pending_assigns(builder, env, &mut converted, conditional, false);
-        }
+        env.directory_outcomes = Some(outcomes);
     }
 }
 
-/// Whether this region can start a job whose reads need the enclosing list's
-/// later writes. Calls are inspected only to decide whether to probe; the
-/// ordinary walk still decides which jobs actually run.
-fn starts_background(
+/// Whether `cmd` is a `sleep` command.
+fn is_sleep(cmd: &super::parse::ShellSimpleCommand) -> bool {
+    cmd.words
+        .first()
+        .and_then(super::parse::unquoted_literal_text)
+        .as_deref()
+        == Some("sleep")
+}
+
+/// Whether `items` run a `sleep` anywhere, on any path.
+fn runs_sleep(items: &[ShellItem]) -> bool {
+    items.iter().any(|item| match item {
+        ShellItem::Pipeline { cmds, .. } => cmds.iter().any(is_sleep),
+        ShellItem::Group { items, .. } | ShellItem::For { items, .. } => runs_sleep(items),
+        ShellItem::Alternatives { arms, .. } => arms.iter().any(|arm| runs_sleep(arm)),
+        _ => false,
+    })
+}
+
+/// The variable and literal a lone `test`, `[` or `[[` pipeline `item`
+/// compares for string equality, with the variable's span, when the command
+/// after its `&&`, or the `then` arm of the `if` it tests, runs only if that
+/// comparison held: the test is the chain's first command or follows an
+/// `&&`, so no `||` before it can skip it, and no `!` negates it (the parser
+/// keeps no word of a `!`, so `source` before the test's head is read). The
+/// variable is a lone quoted `$NAME`, or unquoted only in `[[`, which splits
+/// no word; the literal has no glob, brace or tilde syntax that would make it
+/// a pattern or several words. A function, alias or disabled builtin of the
+/// test's name may decide otherwise.
+fn tested_equality(
     item: &ShellItem,
     env: &ShellEnv,
-    seen: &mut std::collections::HashSet<u64>,
-    depth: u32,
-) -> bool {
-    if depth >= MAX_WALK_DEPTH {
-        return true;
-    }
-    match item {
-        ShellItem::Group {
-            kind: GroupKind::Background,
-            ..
-        } => true,
-        ShellItem::Group { items, .. } | ShellItem::For { items, .. } => items
-            .iter()
-            .any(|item| starts_background(item, env, seen, depth + 1)),
-        ShellItem::Alternatives { arms, .. } => arms
-            .iter()
-            .flatten()
-            .any(|item| starts_background(item, env, seen, depth + 1)),
-        ShellItem::Pipeline { cmds, .. } => cmds.iter().any(|cmd| {
-            let name = cmd.words.first().and_then(parse::literal_text);
-            match name {
-                Some(name) => {
-                    // The source these heads read can start jobs beyond the
-                    // pre-scan's parsed list; the ordinary walk finds them.
-                    matches!(name.as_str(), "eval" | "." | "source" | "sh" | "bash")
-                        || env.functions.get(&name).is_some_and(|entry| {
-                            seen.insert(entry.id)
-                                && entry
-                                    .body
-                                    .iter()
-                                    .any(|item| starts_background(item, env, seen, depth + 1))
-                        })
-                        || env
-                            .aliases
-                            .get(&name)
-                            .is_some_and(|(source, _)| source.contains('&'))
-                }
-                None => env.functions.values().any(|entry| {
-                    seen.insert(entry.id)
-                        && entry
-                            .body
-                            .iter()
-                            .any(|item| starts_background(item, env, seen, depth + 1))
-                }),
-            }
-        }),
-        _ => false,
-    }
-}
-
-/// Whether the item at `at` waits for the background job before it: a bare
-/// `wait`, or `wait $!` when that job is the only one the list started
-/// earlier, since `$!` names only the latest. A `wait` inside a group or
-/// branch, or for a saved pid, is not recognized, so the race continues.
-fn waits_for_background(source: &str, env: &ShellEnv, items: &[ShellItem], at: usize) -> bool {
-    let ShellItem::Pipeline { cmds, .. } = &items[at] else {
-        return false;
+    source: &str,
+) -> Option<(String, String, super::lex::ShellSpan)> {
+    use super::lex::{Seg, WordTok};
+    let ShellItem::Pipeline {
+        cmds,
+        conditional,
+        short_circuit,
+    } = item
+    else {
+        return None;
     };
     let [cmd] = cmds.as_slice() else {
-        return false;
+        return None;
     };
-    let Some((name, operands)) = cmd.words.split_first() else {
-        return false;
-    };
-    if parse::literal_text(name).as_deref() != Some("wait")
-        || env.functions.contains_key("wait")
-        || env.aliases.contains_key("wait")
-    {
-        return false;
+    if *conditional && !matches!(short_circuit, Some((_, true))) || !cmd.assignments.is_empty() {
+        return None;
     }
-    match operands {
-        [] => true,
-        [operand] => {
-            matches!(
-                source.get(operand.span.start as usize..operand.span.end as usize),
-                Some("$!" | "\"$!\"")
-            ) && items[..at]
-                .iter()
-                .filter(|item| {
-                    matches!(
-                        item,
-                        ShellItem::Group {
-                            kind: GroupKind::Background,
-                            ..
-                        }
-                    )
-                })
-                .count()
-                == 1
+    let head_word = cmd.words.first()?;
+    let head = literal_word_text(head_word)?;
+    let before = source.get(..head_word.span.start as usize)?;
+    let command_start = before
+        .rfind([';', '\n', '&', '|', '(', ')', '{', '}'])
+        .map_or(0, |index| index + 1);
+    if env.may_redefine(&head) || before[command_start..].contains('!') {
+        return None;
+    }
+    let operands = match (head.as_str(), &cmd.words[1..]) {
+        ("test" | "[[", operands) => operands,
+        ("[", [operands @ .., closer]) if literal_word_text(closer).as_deref() == Some("]") => {
+            operands
         }
-        _ => false,
+        _ => return None,
+    };
+    let [left, operator, right] = operands else {
+        return None;
+    };
+    if !matches!(literal_word_text(operator).as_deref(), Some("=" | "==")) {
+        return None;
+    }
+    let variable = |word: &WordTok| match word.segs.as_slice() {
+        [Seg::Env { name, quoted }] if *quoted || head == "[[" => Some((name.clone(), word.span)),
+        _ => None,
+    };
+    let literal = |word: &WordTok| {
+        literal_word_text(word).filter(|text| {
+            !text.starts_with('~')
+                && !text
+                    .chars()
+                    .any(|c| matches!(c, '*' | '?' | '[' | ']' | '{' | '}' | '(' | ')' | '\\'))
+        })
+    };
+    // `[[` matches its right side as a pattern, so only a variable on the
+    // left compares with a literal there.
+    match (variable(left), literal(right)) {
+        (Some((name, span)), Some(value)) => Some((name, value, span)),
+        _ if head == "[[" => None,
+        _ => variable(right)
+            .zip(literal(left))
+            .map(|((name, span), value)| (name, value, span)),
     }
 }

@@ -1,15 +1,16 @@
-//! Native Codex PreToolUse adapter over the shared hook decision seam.
+//! Native Codex PreToolUse adapter over the shared hook decision seam, and
+//! its `PostToolUse` event that settles session memory.
 
 use std::io::{Read, Write};
 
 use nah_proto::ctx::Platform;
-use nah_proto::decision::Verdict;
 use nah_proto::tool::ToolCallInput;
 use serde_json::{Value, json};
 
 use crate::{
     hook_adapter, live_state,
-    runtime::{FailurePolicy, Runtime},
+    runtime::{FailurePolicy, HookWiring, Runtime},
+    session_memory,
 };
 
 pub(crate) fn run<R: Read, W: Write, E: Write>(
@@ -17,6 +18,7 @@ pub(crate) fn run<R: Read, W: Write, E: Write>(
     stdout: &mut W,
     stderr: &mut E,
     failure_policy: FailurePolicy,
+    wiring: HookWiring,
 ) -> u8 {
     run_codex_for_platform(
         stdin,
@@ -24,6 +26,7 @@ pub(crate) fn run<R: Read, W: Write, E: Write>(
         stderr,
         live_state::host_platform(),
         failure_policy,
+        wiring,
     )
 }
 
@@ -33,6 +36,7 @@ fn run_codex_for_platform<R: Read, W: Write, E: Write>(
     stderr: &mut E,
     platform: Platform,
     failure_policy: FailurePolicy,
+    wiring: HookWiring,
 ) -> u8 {
     let mut input = match serde_json::from_reader::<_, Value>(stdin) {
         Ok(input) => input,
@@ -40,13 +44,33 @@ fn run_codex_for_platform<R: Read, W: Write, E: Write>(
             if let Some(reason) = hook_adapter::unavailable_feedback(
                 failure_policy,
                 Runtime::Codex,
+                wiring,
                 hook_adapter::IntegrationUnavailable::MalformedInput,
             ) {
-                hook_adapter::write_hook_reply_line(stdout, codex_deny_reply(&reason, false));
+                hook_adapter::write_hook_reply_line(
+                    stdout,
+                    hook_adapter::pre_tool_use_deny(&reason, false),
+                );
             }
             return 0;
         }
     };
+    // Codex fires `PostToolUse` after a shell command whatever its exit
+    // status, but after no failed MCP call or `apply_patch`; it has no
+    // failure or batch event, so a call it never reports stays counted as
+    // having run.
+    match input["hook_event_name"].as_str() {
+        Some("PreToolUse") => {
+            if let Some(call) = input["tool_use_id"].as_str() {
+                session_memory::set_call(call, None);
+            }
+        }
+        Some("PostToolUse") => {
+            session_memory::post_call::settle(&input, Runtime::Codex, wiring);
+            return 0;
+        }
+        _ => {}
+    }
     if hook_adapter::irrelevant_event(&input, "hook_event_name", "PreToolUse") {
         return 0;
     }
@@ -58,41 +82,42 @@ fn run_codex_for_platform<R: Read, W: Write, E: Write>(
         &mut encoded.as_slice(),
         stderr,
         Runtime::Codex,
+        wiring,
+        None,
         failure_policy,
     ) {
-        hook_adapter::HookOutcome::Decision(decision) if decision.verdict() == Verdict::Block => {
-            hook_adapter::write_hook_reply_line(
-                stdout,
-                codex_deny_reply(
-                    &hook_adapter::feedback(&decision),
-                    decision.guard_block_incomplete(),
-                ),
-            );
+        hook_adapter::HookOutcome::Decision(decision) => {
+            if let Some(reply) = hook_adapter::pre_tool_use_reply(&decision) {
+                hook_adapter::write_hook_reply_line(stdout, reply);
+            }
         }
-        hook_adapter::HookOutcome::Decision(decision) if decision.evaluation_failed() => {
-            hook_adapter::write_hook_reply_line(
-                stdout,
-                diagnostic(&decision.delegated_failure_message()),
-            );
-        }
-        hook_adapter::HookOutcome::Decision(_) | hook_adapter::HookOutcome::IrrelevantEvent => {}
+        hook_adapter::HookOutcome::IrrelevantEvent => {}
         hook_adapter::HookOutcome::MalformedInput => {
             if let Some(reason) = hook_adapter::unavailable_feedback(
                 failure_policy,
                 Runtime::Codex,
+                wiring,
                 hook_adapter::IntegrationUnavailable::MalformedInput,
             ) {
-                hook_adapter::write_hook_reply_line(stdout, codex_deny_reply(&reason, false));
+                hook_adapter::write_hook_reply_line(
+                    stdout,
+                    hook_adapter::pre_tool_use_deny(&reason, false),
+                );
             }
         }
         hook_adapter::HookOutcome::EvaluationUnavailable(kind) => {
-            match hook_adapter::unavailable_feedback(failure_policy, Runtime::Codex, kind) {
-                Some(reason) => {
-                    hook_adapter::write_hook_reply_line(stdout, codex_deny_reply(&reason, false))
-                }
+            match hook_adapter::unavailable_feedback(failure_policy, Runtime::Codex, wiring, kind) {
+                Some(reason) => hook_adapter::write_hook_reply_line(
+                    stdout,
+                    hook_adapter::pre_tool_use_deny(&reason, false),
+                ),
                 None => hook_adapter::write_hook_reply_line(
                     stdout,
-                    diagnostic(hook_adapter::DELEGATED_FAILURE_MESSAGE),
+                    diagnostic(&hook_adapter::delegated_unavailable_message(
+                        Runtime::Codex,
+                        wiring,
+                        kind,
+                    )),
                 ),
             }
         }
@@ -129,20 +154,6 @@ fn codex_unsupported_shell(input: &Value, platform: Platform) -> bool {
 
 fn diagnostic(message: &str) -> Value {
     json!({"systemMessage":message})
-}
-
-fn codex_deny_reply(reason: &str, incomplete: bool) -> Value {
-    let mut output = json!({
-        "hookSpecificOutput": {
-            "hookEventName": "PreToolUse",
-            "permissionDecision": "deny",
-            "permissionDecisionReason": format!("nah - {reason}")
-        }
-    });
-    if incomplete {
-        output["systemMessage"] = json!(hook_adapter::BLOCK_FAILURE_MESSAGE);
-    }
-    output
 }
 
 #[cfg(test)]
@@ -187,6 +198,7 @@ mod tests {
                     &mut stderr,
                     Platform::Windows,
                     FailurePolicy::Delegate,
+                    HookWiring::User,
                 ),
                 0
             );
@@ -197,7 +209,7 @@ mod tests {
 
     #[test]
     fn irrelevant_events_precede_the_windows_shell_boundary() {
-        let bytes = json!({"hook_event_name":"PostToolUse","tool_name":"Bash"})
+        let bytes = json!({"hook_event_name":"SessionStart","tool_name":"Bash"})
             .to_string()
             .into_bytes();
         let mut input = bytes.as_slice();
@@ -211,6 +223,7 @@ mod tests {
                 &mut stderr,
                 Platform::Windows,
                 FailurePolicy::Delegate,
+                HookWiring::User,
             ),
             0
         );

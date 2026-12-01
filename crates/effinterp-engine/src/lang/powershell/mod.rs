@@ -17,7 +17,7 @@ mod copy_or_move_item;
 mod file_cmdlets;
 mod item_landing;
 mod path_resolution;
-mod ps_words;
+pub(super) mod ps_words;
 mod remove_item;
 mod web_requests;
 mod wildcards;
@@ -25,7 +25,7 @@ mod wildcards;
 use cmdlet_parameters::{
     COPY_ITEM, Cmdlet, FILE_CMDLETS, MOVE_ITEM, NEW_ITEM, PsBoundParameters, REMOVE_ITEM,
     RENAME_ITEM, SET_ALIAS, SET_LOCATION, START_PROCESS, WEB_REQUEST, WRITE_HOST, WRITE_OUTPUT,
-    bind_cmdlet_parameters,
+    bind_cmdlet_parameters, read_cmdlet_parameters,
 };
 use copy_or_move_item::copy_or_move_item;
 use file_cmdlets::{file_cmdlet, new_item};
@@ -661,7 +661,7 @@ fn statement(
     // A cmdlet writes its common-parameter variables once it has run, so the
     // request above still read what they held before.
     let written = cmdlet(command)
-        .and_then(|cmdlet| bind_cmdlet_parameters(arguments, cmdlet).ok())
+        .and_then(|cmdlet| read_cmdlet_parameters(arguments, cmdlet).ok())
         .is_none_or(|bound| variable_writes(builder, session, &bound, node));
     dispatched && written && complete
 }
@@ -778,11 +778,13 @@ fn dispatch_command(
         // Write-Output puts its arguments on the success stream. A file it
         // reaches is named by a redirection, which the caller models; its
         // arguments are bound only for the variables they write.
-        if let Err(detail) = bind_cmdlet_parameters(arguments, &WRITE_OUTPUT) {
-            powershell_boundary(builder, node, detail);
-            return false;
-        }
-        return true;
+        return match bind_cmdlet_parameters(builder, node, arguments, &WRITE_OUTPUT) {
+            Ok(bound) => !bound.has_unknown(),
+            Err(detail) => {
+                powershell_boundary(builder, node, detail);
+                false
+            }
+        };
     }
     // Write-Host writes only to the host display, and Set-Location only
     // moves the current location, which the caller already tracks. Neither
@@ -791,11 +793,13 @@ fn dispatch_command(
         .into_iter()
         .find(|cmdlet| cmdlet.name.eq_ignore_ascii_case(command))
     {
-        if let Err(detail) = bind_cmdlet_parameters(arguments, quiet) {
-            powershell_boundary(builder, node, detail);
-            return false;
-        }
-        return true;
+        return match bind_cmdlet_parameters(builder, node, arguments, quiet) {
+            Ok(bound) => !bound.has_unknown(),
+            Err(detail) => {
+                powershell_boundary(builder, node, detail);
+                false
+            }
+        };
     }
     // PowerShell resolves a name as an alias, then a function or cmdlet, and
     // only then a program on the path (about_Command_Precedence). A Verb-Noun
@@ -809,7 +813,14 @@ fn dispatch_command(
         );
         return false;
     }
-    program(builder, nest, words, cwd, node, depth)
+    // A relative Windows PATH entry needs the current location, which this
+    // grammar no longer knows after a location-changing statement.
+    let program_cwd = if nest.path_platform == effinterp_proto::PathPlatform::Windows {
+        location
+    } else {
+        cwd
+    };
+    program(builder, nest, words, program_cwd, node, depth)
 }
 
 /// `$name = COMMAND`: the variable a statement assigns and the command whose
@@ -897,7 +908,7 @@ fn content_assignment(
     let (complete, reads) = file_cmdlet(builder, nest, arguments, location, node, file, true);
     // The cmdlet's own variable writes land before the assignment stores its
     // output, so `$c = Get-Content PATH -OutVariable c` still holds PATH.
-    let written = bind_cmdlet_parameters(arguments, &file.cmdlet)
+    let written = read_cmdlet_parameters(arguments, &file.cmdlet)
         .is_ok_and(|bound| variable_writes(builder, session, &bound, node));
     if piped {
         powershell_boundary(
@@ -1012,11 +1023,18 @@ fn native(
         .iter()
         .map(|word| Word::literal(word.text.clone()))
         .collect::<Vec<_>>();
+    let runtime_cwd = nest.current_runtime_cwd();
+    let runtime_cwd = if nest.path_platform == effinterp_proto::PathPlatform::Windows {
+        cwd
+    } else {
+        runtime_cwd.as_deref()
+    };
     nest.nest(
         builder,
         Transition::exec(words.iter().map(word_resource).collect(), words)
+            .windows_search_shell(crate::exec::WindowsSearchShell::PowerShell)
             .exec_cwd(cwd)
-            .runtime_cwd(nest.current_runtime_cwd().as_deref()),
+            .runtime_cwd(runtime_cwd),
         &[node],
         builder.execution_depth(),
     );
@@ -1084,6 +1102,7 @@ fn invoke_expression(
         return false;
     };
     if depth >= MAX_NESTED_SOURCE_DEPTH {
+        builder.note_executed_input_limit();
         let mut saturated = powershell_unsupported_boundary(node);
         saturated.reason = BoundaryReason::LIMIT_SATURATED;
         saturated.class = BoundaryClass::Limit;
@@ -1170,6 +1189,7 @@ fn nested_cmd(
     interpreter_exec(builder, node, "cmd");
     let command = cmd_command_line(command);
     if depth >= MAX_NESTED_SOURCE_DEPTH {
+        builder.note_executed_input_limit();
         let mut saturated = powershell_unsupported_boundary(node);
         saturated.reason = BoundaryReason::LIMIT_SATURATED;
         saturated.class = BoundaryClass::Limit;
@@ -1225,7 +1245,7 @@ fn start_process(
     node: ProvenanceRef,
     depth: u32,
 ) -> bool {
-    let bound = match bind_cmdlet_parameters(arguments, &START_PROCESS) {
+    let bound = match bind_cmdlet_parameters(builder, node, arguments, &START_PROCESS) {
         Ok(bound) => bound,
         Err(detail) => {
             powershell_boundary(builder, node, detail);
@@ -1257,6 +1277,25 @@ fn start_process(
     if bound.switch("WhatIf") {
         return bound.complete(builder, node, "Start-Process");
     }
+    let child_cwd = if bound.bound("WorkingDirectory") {
+        let Ok(Some(dir)) = bound.value("WorkingDirectory") else {
+            powershell_boundary(
+                builder,
+                node,
+                "PowerShell Start-Process working directory is unresolved",
+            );
+            return false;
+        };
+        let Some(ResourceExpr::Concrete {
+            identity: ResourceIdentity::FsPath { path },
+        }) = resolved_path(builder, nest, dir, false, cwd, node, "Start-Process")
+        else {
+            return false;
+        };
+        Some(path)
+    } else {
+        None
+    };
     let complete = bound.complete(builder, node, "Start-Process");
     let words = std::iter::once(program_name)
         .chain(command_line.split_whitespace())
@@ -1268,7 +1307,14 @@ fn start_process(
             elements: Vec::new(),
         })
         .collect::<Vec<_>>();
-    program(builder, nest, &words, cwd, node, depth) && complete
+    program(
+        builder,
+        nest,
+        &words,
+        child_cwd.as_deref().or(cwd),
+        node,
+        depth,
+    ) && complete
 }
 
 /// `Set-Alias NAME VALUE` makes NAME resolve to VALUE from then on.
@@ -1278,7 +1324,7 @@ fn set_alias(
     arguments: &[PsWord],
     node: ProvenanceRef,
 ) -> bool {
-    let bound = match bind_cmdlet_parameters(arguments, &SET_ALIAS) {
+    let bound = match bind_cmdlet_parameters(builder, node, arguments, &SET_ALIAS) {
         Ok(bound) => bound,
         Err(detail) => {
             powershell_boundary(builder, node, detail);

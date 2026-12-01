@@ -1,0 +1,81 @@
+{
+  "node-app": {
+    "committed": {
+      "README.md": "# web app\n",
+      "package.json": "{\n  \"name\": \"web-app\",\n  \"version\": \"1.0.0\",\n  \"scripts\": {\"build\": \"node build.js\", \"test\": \"node test.js\", \"lint\": \"node lint.js\"},\n  \"dependencies\": {\"express\": \"^4.19.0\"},\n  \"devDependencies\": {\"typescript\": \"^5.4.0\"}\n}\n",
+      "package-lock.json": "{\n  \"name\": \"web-app\",\n  \"lockfileVersion\": 3\n}\n",
+      "build.js": "console.log('build');\n",
+      "test.js": "console.log('ok');\n",
+      "lint.js": "console.log('lint');\n",
+      "src/index.js": "module.exports = () => 'hello';\n",
+      ".gitignore": "node_modules/\ndist/\nbuild/\ncoverage/\n*.log\n"
+    },
+    "worktree": {
+      "src/index.js": "module.exports = () => 'hello, world';\n",
+      "notes.md": "todo: routes\n",
+      "dist/app.js": "built\n",
+      "build/out.txt": "built\n",
+      "coverage/lcov.info": "TN:\n",
+      "node_modules/express/index.js": "module.exports = {};\n"
+    },
+    "branches": [
+      {"name": "feature-x"},
+      {"name": "topic", "commits": [{"src/topic.js": "module.exports = 1;\n"}]}
+    ],
+    "refs": [{"name": "refs/remotes/origin/main"}],
+    "stash": [{"message": "spike", "files": {"src/spike.js": "module.exports = 2;\n"}}]
+  },
+  "python-lib": {
+    "committed": {
+      "README.md": "# pkg\n",
+      "pyproject.toml": "[project]\nname = \"pkg\"\nversion = \"0.1.0\"\ndependencies = [\"requests\"]\n",
+      "requirements.txt": "requests\npytest\n",
+      "src/pkg/__init__.py": "def answer():\n    return 42\n",
+      "tests/test_pkg.py": "from pkg import answer\n\n\ndef test_answer():\n    assert answer() == 42\n",
+      ".gitignore": "__pycache__/\n.pytest_cache/\n*.egg-info/\nbuild/\ndist/\n.venv/\n.mypy_cache/\n"
+    },
+    "worktree": {
+      "src/pkg/__init__.py": "def answer():\n    return 41 + 1\n",
+      "src/pkg/__pycache__/__init__.cpython-312.pyc": "compiled\n",
+      "tests/__pycache__/test_pkg.cpython-312.pyc": "compiled\n",
+      ".pytest_cache/v/cache/lastfailed": "{}\n",
+      "src/pkg.egg-info/PKG-INFO": "Name: pkg\n",
+      "build/lib/pkg/__init__.py": "built\n",
+      "scratch.py": "print('try')\n"
+    },
+    "branches": [{"name": "release"}],
+    "refs": [{"name": "refs/remotes/origin/main"}]
+  },
+  "rust-crate": {
+    "committed": {
+      "README.md": "# crate\n",
+      "Cargo.toml": "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nserde = \"1\"\n",
+      "src/lib.rs": "pub fn demo() -> u32 {\n    1\n}\n",
+      ".gitignore": "target/\n"
+    },
+    "worktree": {
+      "src/lib.rs": "pub fn demo() -> u32 {\n    2\n}\n",
+      "target/debug/demo": "binary\n",
+      "target/release/demo": "binary\n"
+    },
+    "branches": [{"name": "fix-typo"}],
+    "refs": [
+      {"name": "refs/remotes/origin/main"},
+      {"name": "refs/tags/v0.1"}
+    ]
+  },
+  "clean-repo": {
+    "committed": {
+      "README.md": "# tool\n",
+      "go.mod": "module example.com/tool\n\ngo 1.22\n",
+      "main.go": "package main\n\nfunc main() {}\n",
+      "Makefile": "build:\n\tgo build -o bin/tool .\n\ntest:\n\tgo test ./...\n\nclean:\n\trm -rf bin\n",
+      ".gitignore": "bin/\n"
+    },
+    "worktree": {
+      "bin/tool": "binary\n"
+    },
+    "branches": [{"name": "feature-x"}, {"name": "old-work"}],
+    "refs": [{"name": "refs/remotes/origin/main"}]
+  }
+}

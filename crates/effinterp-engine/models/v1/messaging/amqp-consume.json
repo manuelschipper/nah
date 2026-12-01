@@ -1,0 +1,174 @@
+{
+  "schema": "effinterp/model/v1",
+  "identity": "blake3:32483092ce6c9beee63f02093ec88d4f57f55b8758d51139fcc658aa7eb08573",
+  "provenance": {
+    "author": "human",
+    "sources": [
+      {
+        "uri": "fixture:tests/fixtures/model_tranche/tranche_sources.json#p18b/messaging/amqp-consume@v1",
+        "digest": "blake3:e9b900ce7e8df254457a5c0080aea761ee60aeeae10ef4d29d65a51c38139b98"
+      }
+    ]
+  },
+  "applicability": {
+    "platforms": [
+      {
+        "kind": "any"
+      }
+    ],
+    "versions": [
+      {
+        "target": "amqp-consume",
+        "requirement": "reviewed-exact-surface@2026-08-26"
+      }
+    ]
+  },
+  "assurance": "fixture_verified",
+  "evidence": {
+    "fixtures": [
+      {
+        "kind": "fact_assertions",
+        "name": "p18b/messaging/amqp-consume@v1",
+        "path": "../../tests/fixtures/model_tranche/amqp-consume.json",
+        "digest": "blake3:a8eee9de32beac2be18dc5073dcabb4c7cc6435bde4983d1fa188f0fb2947c0d"
+      }
+    ],
+    "negative_tests": [
+      {
+        "name": "amqp-consume-near-name-does-not-activate",
+        "subject": {
+          "kind": "exec",
+          "argv": [
+            "amqp-consume-not-the-command",
+            "--queue",
+            "jobs"
+          ],
+          "cwd": "/work"
+        },
+        "absent_operations": [
+          "messaging.consume"
+        ],
+        "absent_boundaries": [
+          "unrecognized_arguments"
+        ]
+      }
+    ],
+    "mutation_tests": [
+      {
+        "name": "p18b/messaging/amqp-consume@v1-drop-effect",
+        "mutation": "drop_first_effect"
+      }
+    ],
+    "expected_facts": [
+      "messaging.consume"
+    ],
+    "expected_boundaries": [
+      "unrecognized_arguments"
+    ]
+  },
+  "entries": [
+    {
+      "kind": "command",
+      "id": "p18b/messaging/amqp-consume@v1",
+      "commands": [
+        "amqp-consume"
+      ],
+      "fragments": [],
+      "flags": [
+        {
+          "names": [
+            "--queue"
+          ],
+          "takes_value": true
+        }
+      ],
+      "positionals": [],
+      "mutually_exclusive": [],
+      "effects": [
+        {
+          "source": {
+            "kind": "flag_values",
+            "flags": [
+              "--queue"
+            ]
+          },
+          "when": {
+            "flag_present": [],
+            "flag_absent": [],
+            "flag_value_present": [],
+            "flag_value_absent": [],
+            "reads_stdin": false
+          },
+          "skip_literals": [],
+          "emit": [
+            {
+              "operation": "messaging.consume",
+              "resource": {
+                "kind": "messaging",
+                "scope": {
+                  "kind": "unsupported",
+                  "identity": {
+                    "partition": {
+                      "state": "unknown"
+                    },
+                    "account": {
+                      "state": "unknown"
+                    },
+                    "project": {
+                      "state": "unknown"
+                    },
+                    "subscription": {
+                      "state": "unknown"
+                    },
+                    "region": {
+                      "state": "unknown"
+                    },
+                    "zone": {
+                      "state": "unknown"
+                    },
+                    "storage_account": {
+                      "state": "unknown"
+                    },
+                    "resource_group": {
+                      "state": "unknown"
+                    },
+                    "cluster": {
+                      "state": "unknown"
+                    },
+                    "namespace": {
+                      "state": "unknown"
+                    }
+                  },
+                  "access": []
+                },
+                "system": {
+                  "kind": "literal",
+                  "value": "amqp-consume"
+                },
+                "name": {
+                  "kind": "current"
+                }
+              },
+              "attributes": {},
+              "modality": "may"
+            }
+          ]
+        }
+      ],
+      "invocations": [],
+      "bindings": [],
+      "unsupported": {
+        "reason": "unrecognized_arguments",
+        "class": "unmodeled",
+        "domains": [
+          "messaging",
+          "process"
+        ],
+        "unknown_flags": true,
+        "extra_operands": true
+      },
+      "subcommands": [],
+      "modes": []
+    }
+  ]
+}

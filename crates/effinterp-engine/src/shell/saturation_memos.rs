@@ -5,7 +5,7 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 
-use effinterp_proto::{ProvenanceRef, ResourceExpr};
+use effinterp_proto::{CommandWalkCut, ProvenanceRef, ResourceExpr};
 
 use crate::word::{Word, WordPart};
 
@@ -53,6 +53,8 @@ pub(super) struct SaturationMemos {
     /// Nested syntax already entered. Repeating a loop's known body is
     /// ordinary bounded work; failing to enter new nesting is a refusal.
     pub(super) walked_constructs: HashSet<(Rc<str>, u32, u32)>,
+    /// Request syntax already entered inside a repeated construct.
+    pub(super) walked_request_items: HashSet<(CommandWalkCut, u32)>,
     pub(super) function_commands: HashSet<CommandHeadKey>,
     pub(super) functions: HashSet<FunctionHeadKey>,
     pub(super) function_groups: HashMap<FunctionHeadGroupKey, usize>,
@@ -100,7 +102,7 @@ pub(super) fn function_head_key(
         var_hasher.update(name.as_bytes());
         if let Some(entry) = env.vars.get(name) {
             var_hasher.update(&[1]);
-            var_hasher.update(entry.saturation_key.as_bytes());
+            var_hasher.update(entry.binding_key().as_bytes());
         } else {
             var_hasher.update(&[0]);
         }
@@ -127,7 +129,7 @@ fn function_args_key_bounded(args: &[Converted], max_work: usize) -> Option<(bla
     Some((hasher.finalize(), work))
 }
 
-fn hash_word(hasher: &mut blake3::Hasher, word: &Word) {
+pub(super) fn hash_word(hasher: &mut blake3::Hasher, word: &Word) {
     hasher.update(&(word.parts.len() as u64).to_le_bytes());
     for part in &word.parts {
         let (tag, value) = match part {

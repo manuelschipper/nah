@@ -10,6 +10,10 @@ use crate::paths::resolve_fs_word_with_cwd;
 use crate::word::{Word, WordPart};
 
 use super::Globals;
+use super::git_option_table::{
+    CONTENT_SELECTION_CONFIG_KEYS, DISCARD_CONFIG_KEYS, DISCARD_CONFIG_SECTIONS,
+    NON_HISTORY_CONTENT_SELECTION_CONFIG_KEYS,
+};
 use super::git_repository::{
     ScopedRepo, git_environment_path, superproject_and_submodule, worktree_base,
 };
@@ -29,6 +33,138 @@ pub(super) struct ConfigEntry {
     /// to any value, which the model does not take as a possible value of
     /// its own.
     pub(super) unobserved: bool,
+}
+
+/// Keys from git-config(1) whose effect does not change discard state:
+/// presentation, commit identity, initial branch name, and
+/// `clean.requireForce`, which the clean model reads into its request.
+/// The observer never runs with the invocation's overrides.
+pub(super) fn config_preserves_discard(key: &str) -> bool {
+    let key = key.to_ascii_lowercase();
+    DISCARD_CONFIG_KEYS.contains(&key.as_str())
+        || key
+            .split_once('.')
+            .is_some_and(|(section, _)| DISCARD_CONFIG_SECTIONS.contains(&section))
+}
+
+/// Whether a supplied setting leaves the filename selection for this
+/// subcommand intact. This is not a proof of safe execution. In particular,
+/// the observer never executes supplied configuration.
+///
+/// See git-config(1): commit identity, initialization defaults, and output
+/// presentation do not change the selected files. Grep's matching controls
+/// do not change the observer's candidate file set. Diff pairing can change
+/// a rename-following history walk, though not an ordinary working-tree or
+/// index selection.
+fn config_preserves_content_selection(sub: &str, key: &str, value: Option<&str>) -> bool {
+    let key = key.to_ascii_lowercase();
+    if key.contains('\0') {
+        return false;
+    }
+    if key == "core.quotepath" {
+        return value.is_none_or(|value| git_bool(value).is_some());
+    }
+    // Even an unread value under these known keys cannot select a
+    // different file; if invalid, it can only reject the operation.
+    config_preserves_discard(&key)
+        || CONTENT_SELECTION_CONFIG_KEYS.contains(&key.as_str())
+        || !matches!(sub, "log" | "show" | "stash")
+            && NON_HISTORY_CONTENT_SELECTION_CONFIG_KEYS.contains(&key.as_str())
+}
+
+/// Check the raw environment encodings, including malformed or unbounded
+/// settings that may leave no entry in `Globals::configs`.
+fn environment_config_preserves(
+    ctx: &InvocationCtx<'_>,
+    preserves: impl Fn(&str, Option<&str>) -> bool,
+) -> bool {
+    let value = |name: &str| {
+        ctx.environment_value(name).map(|value| match value {
+            ResourceExpr::Literal { value } => Some(value),
+            _ => None,
+        })
+    };
+    (ctx.environment_value("GIT_CONFIG_PARAMETERS").is_none()
+        || value("GIT_CONFIG_PARAMETERS")
+            .flatten()
+            .and_then(|text| config_parameters(&text))
+            .is_some_and(|pairs| {
+                pairs.iter().all(|(key, value)| {
+                    // Nested Git commands encode unread values with a NUL
+                    // sentinel (`command_parameters`).
+                    !key.contains('\0')
+                        && preserves(key, (!value.contains('\0')).then_some(value.as_str()))
+                })
+            }))
+        && (ctx.environment_value("GIT_CONFIG_COUNT").is_none()
+            || effinterp_proto::git_config_environment_pairs(value).is_some_and(|pairs| {
+                pairs
+                    .iter()
+                    .all(|(key, value)| preserves(key, value.as_deref()))
+            }))
+}
+
+/// Configuration supplied to the invocation must preserve the specific
+/// filename selection, whether passed on the CLI or through environment.
+pub(super) fn supplied_config_preserves_content_selection(
+    s: &super::SubCtx<'_>,
+    sub: &str,
+) -> bool {
+    !s.globals.opaque_config
+        && environment_config_preserves(s.ctx, |key, value| {
+            config_preserves_content_selection(sub, key, value)
+        })
+        && s.globals.configs.iter().all(|entry| {
+            !entry.replaces
+                || config_preserves_content_selection(sub, &entry.key, entry.value.as_deref())
+                // Preserve the existing CLI diff pager behavior, without
+                // expanding it to environment-supplied external commands.
+                || sub == "diff"
+                    && (entry.key.eq_ignore_ascii_case("core.pager")
+                        || entry.key.to_ascii_lowercase().starts_with("pager."))
+        })
+}
+
+/// Whether the call itself sets or unsets a variable that chooses the
+/// global or system configuration files Git reads. Ordinary state proofs
+/// cannot borrow the host's configuration for a different file selection;
+/// filename observations widen the global exclusion rules instead.
+pub(super) fn git_configuration_files_changed(s: &super::SubCtx<'_>) -> bool {
+    let host = s.ctx.nest.host_environment_context();
+    let unsets = s.ctx.nest.current_environment_unsets();
+    [
+        "GIT_CONFIG_GLOBAL",
+        "GIT_CONFIG_SYSTEM",
+        "GIT_CONFIG_NOSYSTEM",
+        "HOME",
+        "XDG_CONFIG_HOME",
+    ]
+    .iter()
+    .any(|name| {
+        let host_value = host.and_then(|context| context.env.get(*name));
+        match s.ctx.environment_value(name) {
+            Some(ResourceExpr::Literal { value }) => host_value != Some(&value),
+            Some(_) => true,
+            // Absent here: the call unset it where the host has it, or where
+            // the call's own unsets name it and the host may have it.
+            None => {
+                host_value.is_some()
+                    || unsets.contains(*name)
+                        && !host.is_some_and(|context| context.env_unset.contains(*name))
+            }
+        }
+    })
+}
+
+/// Whether supplied configuration leaves an ordinary Git loss proof applicable.
+pub(super) fn supplied_config_preserves_discard(s: &super::SubCtx<'_>) -> bool {
+    !s.globals.opaque_config
+        && !git_configuration_files_changed(s)
+        && environment_config_preserves(s.ctx, |key, _| config_preserves_discard(key))
+        && s.globals
+            .configs
+            .iter()
+            .all(|entry| config_preserves_discard(&entry.key))
 }
 
 /// What an invocation's configuration may hold for one key.
@@ -68,7 +204,7 @@ pub(super) const GIT_ALIAS_DEPTH: usize = 4;
 
 /// Git's split_cmdline removes quotes and escapes without shell expansion.
 /// Even shell metacharacters are ordinary argument bytes in a non-shell alias.
-pub(super) fn split_alias(expansion: &str) -> Option<Vec<String>> {
+pub(super) fn split_alias(expansion: &str) -> (Vec<String>, bool) {
     let mut words = Vec::new();
     let mut word = String::new();
     let mut quoted = None;
@@ -84,16 +220,25 @@ pub(super) fn split_alias(expansion: &str) -> Option<Vec<String>> {
         } else if quoted == Some(c) {
             quoted = None;
         } else if c == '\\' && quoted != Some('\'') {
-            word.push(chars.next()?);
+            let Some(next) = chars.next() else {
+                if !word.is_empty() {
+                    words.push(word);
+                }
+                return (words, true);
+            };
+            word.push(next);
         } else {
             word.push(c);
         }
     }
     if quoted.is_some() {
-        return None;
+        if !word.is_empty() {
+            words.push(word);
+        }
+        return (words, true);
     }
     words.push(word);
-    Some(words)
+    (words, false)
 }
 
 /// Locate the nearest repository config through the source resolver. The same
@@ -110,14 +255,10 @@ pub(super) fn repository_config(
     if !builder.is_host_realm() {
         return Err("repository alias config namespace is not observed");
     }
-    if [
-        "GIT_CONFIG_COUNT",
-        "GIT_CONFIG_PARAMETERS",
-        "GIT_COMMON_DIR",
-        "GIT_CEILING_DIRECTORIES",
-    ]
-    .iter()
-    .any(|name| ctx.environment_value(name).is_some())
+    if ["GIT_COMMON_DIR", "GIT_CEILING_DIRECTORIES"]
+        .iter()
+        .any(|name| ctx.environment_value(name).is_some())
+        || !environment_config_preserves(ctx, |key, _| config_preserves_discard(key))
     {
         return Err("effective alias configuration has unobserved environment overrides");
     }
@@ -298,48 +439,9 @@ pub(super) fn repository_aliases(
         return Ok(None);
     }
     let repository = repository_config(builder, ctx, globals, sub_index)?;
-    let mut paths = Vec::new();
-    for name in ["HOME", "XDG_CONFIG_HOME", "GIT_CONFIG_GLOBAL"] {
-        crate::models::common::arg_effect(
-            builder,
-            ctx,
-            model_node,
-            0,
-            "environment.read",
-            ResourceExpr::Concrete {
-                identity: ResourceIdentity::EnvironmentVariable { name: name.into() },
-            },
-            Default::default(),
-        );
-    }
-    match ctx.environment_value("GIT_CONFIG_GLOBAL") {
-        Some(ResourceExpr::Literal { value }) => paths.push(value),
-        Some(_) => return Err("global alias configuration location is dynamic"),
-        None => {
-            let home = match ctx.environment_value("HOME") {
-                Some(ResourceExpr::Literal { value }) => Some(value),
-                Some(_) => return Err("global alias configuration home is dynamic"),
-                None => None,
-            };
-            match ctx.environment_value("XDG_CONFIG_HOME") {
-                Some(ResourceExpr::Literal { value }) if !value.is_empty() => {
-                    paths.push(format!("{}/git/config", value.trim_end_matches('/')));
-                }
-                Some(ResourceExpr::Literal { .. }) | None => {
-                    if let Some(home) = &home {
-                        paths.push(format!("{}/.config/git/config", home.trim_end_matches('/')));
-                    }
-                }
-                Some(_) => return Err("global alias configuration location is dynamic"),
-            }
-            if let Some(home) = home {
-                paths.push(format!("{}/.gitconfig", home.trim_end_matches('/')));
-            }
-        }
-    }
     let mut aliases = Vec::new();
     let mut observed = repository.is_some();
-    for path in paths {
+    for path in global_config_paths(builder, ctx, model_node)? {
         let Some((namespace, path)) = crate::paths::join_source_path(ctx.runtime_cwd, &path) else {
             return Err("global alias configuration location is unknown");
         };
@@ -364,6 +466,139 @@ pub(super) fn repository_aliases(
         aliases.extend(config_aliases(builder, model_node, path, bytes)?);
     }
     Ok(observed.then_some(aliases))
+}
+
+/// The global config files git reads, in its order: `GIT_CONFIG_GLOBAL`, or
+/// the XDG file and then `~/.gitconfig`. `GIT_CONFIG_GLOBAL=/dev/null` is
+/// Git's documented way to read no global file.
+fn global_config_paths(
+    builder: &mut PlanBuilder,
+    ctx: &InvocationCtx<'_>,
+    model_node: ProvenanceRef,
+) -> Result<Vec<String>, &'static str> {
+    let mut paths = Vec::new();
+    for name in ["HOME", "XDG_CONFIG_HOME", "GIT_CONFIG_GLOBAL"] {
+        crate::models::common::arg_effect(
+            builder,
+            ctx,
+            model_node,
+            0,
+            "environment.read",
+            ResourceExpr::Concrete {
+                identity: ResourceIdentity::EnvironmentVariable { name: name.into() },
+            },
+            Default::default(),
+        );
+    }
+    match ctx.environment_value("GIT_CONFIG_GLOBAL") {
+        Some(ResourceExpr::Literal { value }) if value == "/dev/null" => {}
+        Some(ResourceExpr::Literal { value }) => paths.push(value),
+        Some(_) => return Err("global alias configuration location is dynamic"),
+        None => {
+            let home = match ctx.environment_value("HOME") {
+                Some(ResourceExpr::Literal { value }) => Some(value),
+                Some(_) => return Err("global alias configuration home is dynamic"),
+                None => None,
+            };
+            match ctx.environment_value("XDG_CONFIG_HOME") {
+                Some(ResourceExpr::Literal { value }) if !value.is_empty() => {
+                    paths.push(format!("{}/git/config", value.trim_end_matches('/')));
+                }
+                Some(ResourceExpr::Literal { .. }) | None => {
+                    if let Some(home) = &home {
+                        paths.push(format!("{}/.config/git/config", home.trim_end_matches('/')));
+                    }
+                }
+                Some(_) => return Err("global alias configuration location is dynamic"),
+            }
+            if let Some(home) = home {
+                paths.push(format!("{}/.gitconfig", home.trim_end_matches('/')));
+            }
+        }
+    }
+    Ok(paths)
+}
+
+/// The settings of the global and repository config files, lowest
+/// precedence first and includes expanded, beside the repository config's
+/// path: what decides a key the invocation's own settings leave. Like
+/// aliases, this reads no system file and no per-worktree file. `None` when
+/// no repository is found.
+pub(super) fn file_configs(
+    builder: &mut PlanBuilder,
+    ctx: &InvocationCtx<'_>,
+    globals: &Globals,
+    model_node: ProvenanceRef,
+    sub_index: u32,
+) -> Result<Option<(String, Vec<ConfigEntry>)>, &'static str> {
+    use crate::SourcePurpose;
+    use crate::nest::SourceSearchObservation;
+
+    if ctx.nest.resolver.is_none() {
+        return Ok(None);
+    }
+    let Some(repository) = repository_config(builder, ctx, globals, sub_index)? else {
+        return Ok(None);
+    };
+    let mut files = Vec::new();
+    for path in global_config_paths(builder, ctx, model_node)? {
+        let Some((namespace, path)) = crate::paths::join_source_path(ctx.runtime_cwd, &path) else {
+            return Err("global configuration location is unknown");
+        };
+        match ctx.nest.observe_source_search(
+            builder,
+            &[(namespace, path.clone())],
+            SourcePurpose::DependencySource,
+        ) {
+            SourceSearchObservation::Found { bytes, .. } => files.push((path, bytes)),
+            SourceSearchObservation::Missing => {}
+            SourceSearchObservation::Refused(crate::SourceRefusal::Limit { limit }) => {
+                builder.note_saturated(limit);
+                return Err("global config observation exceeded the analysis budget");
+            }
+            _ => return Err("global configuration is not observed"),
+        }
+    }
+    let path = repository.0.clone();
+    files.push(repository);
+    let mut entries = Vec::new();
+    for (path, bytes) in files {
+        let settings = included_settings(builder, &bytes).ok_or("git config is not read")?;
+        builder.node(
+            ProvenanceKind::SourceInput {
+                path: path.clone(),
+                digest: effinterp_proto::content_digest(&bytes),
+            },
+            &[model_node],
+        );
+        let file = settings
+            .into_iter()
+            .map(|(key, value)| ConfigEntry {
+                key,
+                value: Some(value),
+                replaces: true,
+                unobserved: false,
+            })
+            .collect();
+        let directory = path
+            .rsplit_once('/')
+            .map_or("/", |(directory, _)| directory);
+        entries.extend(expand_includes(
+            builder,
+            ctx,
+            model_node,
+            file,
+            Some(directory),
+            0,
+        ));
+    }
+    if entries.iter().any(|entry| {
+        entry.key.eq_ignore_ascii_case("extensions.worktreeConfig")
+            && !config_is_false(entry.value.as_deref())
+    }) {
+        return Err("per-worktree configuration is not observed");
+    }
+    Ok(Some((path, entries)))
 }
 
 fn config_aliases(
@@ -571,15 +806,19 @@ pub(super) fn expand_includes(
     expanded
 }
 
-/// The settings an included config file makes, in order, as
-/// `section[.subsection].variable` keys; a name without `=` is a boolean
-/// true. `None` for a file the model does not read.
 fn included_settings(builder: &mut PlanBuilder, bytes: &[u8]) -> Option<Vec<(String, String)>> {
     let source = std::str::from_utf8(bytes).ok()?;
     if !builder.budget().try_charge_steps(source.len() as u64) {
         builder.note_saturated("max_analysis_steps");
         return None;
     }
+    git_config_settings(source)
+}
+
+/// Read the settings written in a Git config file, in order, without
+/// following includes. Keys use `section[.subsection].variable` and a name
+/// without `=` has the value `true`. Invalid configuration yields `None`.
+pub fn git_config_settings(source: &str) -> Option<Vec<(String, String)>> {
     if source.contains('\0') {
         return None;
     }
@@ -791,6 +1030,14 @@ fn parse_config_source(
 /// variable names ignore case, a subsection does not. A setting under an
 /// unreadable key may be this key, so it adds an unknown value.
 pub(super) fn config_values<'a>(globals: &'a Globals, key: &str) -> ConfigValues<'a> {
+    entry_values(&globals.configs, key)
+}
+
+/// [`config_values`] over `entries`, lowest precedence first.
+pub(super) fn entry_values<'a>(
+    entries: impl IntoIterator<Item = &'a ConfigEntry>,
+    key: &str,
+) -> ConfigValues<'a> {
     let parts = |key: &str| -> Option<(String, String, String)> {
         let (section, rest) = key.split_once('.')?;
         let (subsection, variable) = rest.rsplit_once('.').unwrap_or(("", rest));
@@ -806,7 +1053,7 @@ pub(super) fn config_values<'a>(globals: &'a Globals, key: &str) -> ConfigValues
         unset: true,
         unknown: false,
     };
-    for entry in &globals.configs {
+    for entry in entries {
         if entry.unobserved {
             found.unknown = true;
         } else if entry.key.is_empty() {
@@ -942,7 +1189,7 @@ pub(super) fn inherited_configs(
     };
     let mut environment = Vec::new();
     match literal("GIT_CONFIG_COUNT") {
-        Some(Ok(count)) => match config_count(&count) {
+        Some(Ok(count)) => match effinterp_proto::git_config_count(&count) {
             // A count git refuses, or a pair it cannot find, fails the
             // invocation (config.c `git_config_from_parameters`).
             None => return configs,
@@ -997,38 +1244,6 @@ pub(super) fn inherited_configs(
 /// More `GIT_CONFIG_COUNT` pairs than this are read as one unknown setting.
 const GIT_CONFIG_COUNT_LIMIT: u64 = 64;
 
-/// `GIT_CONFIG_COUNT` as git reads it with `strtoul`: leading whitespace, an
-/// optional sign, decimal digits, and nothing after them; `None` for a value
-/// git refuses, including one above `INT_MAX`.
-fn config_count(text: &str) -> Option<u64> {
-    let trimmed = text.trim_start_matches([' ', '\t', '\n', '\u{b}', '\u{c}', '\r']);
-    let (negative, digits) = match trimmed.as_bytes().first() {
-        Some(b'-') => (true, &trimmed[1..]),
-        Some(b'+') => (false, &trimmed[1..]),
-        _ => (false, trimmed),
-    };
-    if digits.is_empty() {
-        // No digits: strtoul consumes nothing, which only an empty value
-        // leaves with nothing after it.
-        return text.is_empty().then_some(0);
-    }
-    if !digits.bytes().all(|byte| byte.is_ascii_digit()) {
-        return None;
-    }
-    let value = digits
-        .trim_start_matches('0')
-        .parse::<u64>()
-        .ok()
-        .or_else(|| digits.bytes().all(|byte| byte == b'0').then_some(0))?;
-    // A negated nonzero count wraps to a huge unsigned value.
-    let value = if negative && value != 0 {
-        u64::MAX
-    } else {
-        value
-    };
-    (value <= i32::MAX as u64).then_some(value)
-}
-
 /// Parse `GIT_CONFIG_PARAMETERS` the way git's `parse_config_env_list`
 /// does: whitespace-separated single-quoted `'key'='value'` pairs, the
 /// implicit boolean `'key'=`, or the older `'key=value'` form. A key
@@ -1081,30 +1296,8 @@ pub(super) fn config_parameters(text: &str) -> Option<Vec<(String, String)>> {
     Some(configs)
 }
 
-/// A git boolean config or option value the model classifies: `true`,
-/// `yes`, `on`, `false`, `no`, `off` or empty in any case, or a plain
-/// decimal integer that every supported release accepts (within `i32`,
-/// above its minimum, no leading zero), nonzero meaning true. git also
-/// reads unit suffixes, hex and leading-zero octal (rejecting `08`) within
-/// its own checks; those, and everything else, are `None`: a value the
-/// model does not classify.
-pub(super) fn git_bool(value: &str) -> Option<bool> {
-    match value.to_ascii_lowercase().as_str() {
-        "true" | "yes" | "on" => Some(true),
-        "false" | "no" | "off" | "" => Some(false),
-        number => {
-            let digits = number.strip_prefix(['+', '-']).unwrap_or(number);
-            (!digits.is_empty()
-                && (digits == "0" || !digits.starts_with('0'))
-                && digits.bytes().all(|byte| byte.is_ascii_digit()))
-            .then(|| number.parse::<i32>().ok())
-            .flatten()
-            // 2.39 refuses `i32::MIN`, which 2.55 accepts.
-            .filter(|number| *number != i32::MIN)
-            .map(|number| number != 0)
-        }
-    }
-}
+/// git's boolean values, as the shared environment reader reads them.
+pub(super) use effinterp_proto::git_config_bool as git_bool;
 
 fn config_is_false(value: Option<&str>) -> bool {
     matches!(value, Some("false" | "no" | "0" | "off"))

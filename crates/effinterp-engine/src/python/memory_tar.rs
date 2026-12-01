@@ -8,8 +8,10 @@ use std::rc::Rc;
 use effinterp_proto::{PathPlatform, ResourceExpr, normalize_resource};
 use rustpython_parser::ast::{self, Constant, Expr};
 
-use super::model::{ModeledValue, supported_signature};
-use super::{PythonWalker, int_literal, python_call_argument};
+use super::PythonWalker;
+use super::call_resolution::python_call_argument;
+use super::literal_values::int_literal;
+use super::model::{PythonModeledValue, python_call_signature_matches};
 use crate::value::{fs_path_resource, unresolved_resource};
 use crate::{SemanticValue, SemanticValueKind};
 
@@ -89,14 +91,14 @@ impl PythonWalker<'_, '_> {
         }
         if let Expr::Name(name) = expr {
             return match self.modeled_values.get(name.id.as_str())? {
-                ModeledValue::MemoryTar(value) => Some(value.clone()),
+                PythonModeledValue::MemoryTar(value) => Some(value.clone()),
                 _ => None,
             };
         }
         let Expr::Call(call) = expr else { return None };
         let id = u32::from(call.range.start());
         match self.imports.resolve_callee(&call.func)?.as_str() {
-            "io.BytesIO" if supported_signature(call, 0, 1, &["initial_bytes"]) => {
+            "io.BytesIO" if python_call_signature_matches(call, 0, 1, &["initial_bytes"]) => {
                 if !call.args.is_empty() && !call.keywords.is_empty() {
                     return None;
                 }
@@ -111,7 +113,7 @@ impl PythonWalker<'_, '_> {
                     unresolved_members: true,
                 })
             }
-            "tarfile.TarInfo" if supported_signature(call, 0, 1, &["name"]) => {
+            "tarfile.TarInfo" if python_call_signature_matches(call, 0, 1, &["name"]) => {
                 if !call.args.is_empty() && !call.keywords.is_empty() {
                     return None;
                 }
@@ -125,7 +127,7 @@ impl PythonWalker<'_, '_> {
                 })
             }
             "tarfile.open"
-                if supported_signature(call, 0, 2, &["name", "mode", "fileobj"])
+                if python_call_signature_matches(call, 0, 2, &["name", "mode", "fileobj"])
                     && !call.keywords.iter().any(|kw| {
                         kw.arg.as_ref().is_some_and(|key| {
                             ["name", "mode"][..call.args.len()].contains(&key.as_str())
@@ -178,9 +180,10 @@ impl PythonWalker<'_, '_> {
                 _ => None,
             },
             Expr::Name(name) => match self.modeled_values.get(name.id.as_str())? {
-                ModeledValue::KnownBytes(bytes) => Some(bytes.clone()),
+                PythonModeledValue::KnownBytes(bytes) => Some(bytes.clone()),
                 _ => None,
             },
+            Expr::Call(call) => self.decoded_literal_bytes(call).map(Rc::new),
             _ => None,
         }
     }
@@ -197,7 +200,7 @@ impl PythonWalker<'_, '_> {
         }
         if let Expr::Call(call) = expr
             && self.imports.resolve_callee(&call.func).as_deref() == Some("len")
-            && supported_signature(call, 1, 1, &[])
+            && python_call_signature_matches(call, 1, 1, &[])
         {
             return self.memory_bytes(&call.args[0]).map(|bytes| bytes.len());
         }
@@ -206,7 +209,7 @@ impl PythonWalker<'_, '_> {
 
     fn mutate_memory_tar(&mut self, id: u32, mut update: impl FnMut(&mut MemoryTarValue)) {
         for value in self.modeled_values.values_mut() {
-            if let ModeledValue::MemoryTar(value) = value {
+            if let PythonModeledValue::MemoryTar(value) = value {
                 if value.id() == id {
                     update(value);
                 }
@@ -229,7 +232,7 @@ impl PythonWalker<'_, '_> {
         // A loop can construct different objects at this source location. Old
         // references must become unknown before this location's id is reused.
         self.modeled_values.retain(|_, held| {
-            !matches!(held, ModeledValue::MemoryTar(held) if held.holds_identity(value.id()))
+            !matches!(held, PythonModeledValue::MemoryTar(held) if held.holds_identity(value.id()))
         });
     }
 
@@ -284,11 +287,14 @@ impl PythonWalker<'_, '_> {
     }
 
     pub(super) fn invalidate_memory_tar(&mut self) {
-        for value in self.modeled_values.values_mut() {
-            if let ModeledValue::MemoryTar(value) = value {
+        self.modeled_values.retain(|_, value| match value {
+            PythonModeledValue::MemoryTar(value) => {
                 value.invalidate();
+                true
             }
-        }
+            PythonModeledValue::TarWriter(_) => false,
+            _ => true,
+        });
     }
 
     pub(super) fn memory_tar_call(&mut self, call: &ast::ExprCall) -> bool {
@@ -325,7 +331,7 @@ impl PythonWalker<'_, '_> {
         match receiver {
             MemoryTarValue::Buffer { id, .. }
                 if attr.attr.as_str() == "seek"
-                    && supported_signature(call, 1, 2, &["whence"])
+                    && python_call_signature_matches(call, 1, 2, &["whence"])
                     && (call.args.len() != 2 || call.keywords.is_empty())
                     && python_call_argument(call, 1, "whence")
                         .map(int_literal)
@@ -341,7 +347,8 @@ impl PythonWalker<'_, '_> {
                 true
             }
             MemoryTarValue::Archive { id, .. }
-                if attr.attr.as_str() == "close" && supported_signature(call, 0, 0, &[]) =>
+                if attr.attr.as_str() == "close"
+                    && python_call_signature_matches(call, 0, 0, &[]) =>
             {
                 self.mutate_memory_tar(id, |object| {
                     if let MemoryTarValue::Archive { closed, .. } = object {
@@ -356,7 +363,7 @@ impl PythonWalker<'_, '_> {
                 closed: false,
                 ..
             } if attr.attr.as_str() == "addfile"
-                && supported_signature(call, 1, 2, &["fileobj"])
+                && python_call_signature_matches(call, 1, 2, &["fileobj"])
                 && (call.args.len() != 2 || call.keywords.is_empty()) =>
             {
                 let (name, size) = match self.memory_tar_value(&call.args[0], 0) {
@@ -421,7 +428,7 @@ impl PythonWalker<'_, '_> {
                 closed: false,
                 ..
             } if attr.attr.as_str() == "extractall"
-                && supported_signature(call, 0, 1, &["path"]) =>
+                && python_call_signature_matches(call, 0, 1, &["path"]) =>
             {
                 if !call.args.is_empty() && !call.keywords.is_empty() {
                     return false;

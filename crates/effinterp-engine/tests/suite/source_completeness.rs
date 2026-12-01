@@ -557,7 +557,9 @@ fn regular(entry: &str) -> effinterp_proto::ObservationOutcome {
             path: entry.to_string(),
             kind: effinterp_proto::Fact::Known(effinterp_proto::PathKind::File),
         }),
+        link_text: None,
         executable: None,
+        folds_case: None,
     })
 }
 
@@ -572,7 +574,9 @@ fn link_to(entry: &str, target: &str) -> effinterp_proto::ObservationOutcome {
                 effinterp_proto::ObservationRefusal::Unobserved,
             ),
         }),
+        link_text: None,
         executable: None,
+        folds_case: None,
     })
 }
 
@@ -672,7 +676,9 @@ fn an_unanswered_identity_keeps_its_effect_and_cannot_read_as_full_coverage() {
             followed: effinterp_proto::Fact::Unavailable(
                 effinterp_proto::ObservationRefusal::Denied,
             ),
+            link_text: None,
             executable: None,
+            folds_case: None,
         });
     let oversized = effinterp_proto::ObservationOutcome::Path(effinterp_proto::PathFact {
         entry: "/w/alias".into(),
@@ -686,7 +692,9 @@ fn an_unanswered_identity_keeps_its_effect_and_cannot_read_as_full_coverage() {
                 effinterp_proto::ObservationRefusal::Unobserved,
             ),
         }),
+        link_text: None,
         executable: None,
+        folds_case: None,
     });
     let saturated =
         effinterp_proto::ObservationOutcome::Refused(effinterp_proto::ObservationRefusal::Limit {

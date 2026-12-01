@@ -1,6 +1,12 @@
 //! PHP Composer PSR-4 autoload roots and the candidate files a class name maps to.
 
+use std::collections::BTreeMap;
 use std::path::Path;
+use std::sync::Arc;
+
+use effinterp_engine::Lang;
+
+use super::{ModuleFile, ModuleRegistry};
 
 pub(super) fn collect_php_psr4(
     root: &Path,
@@ -42,7 +48,7 @@ pub(super) fn collect_php_psr4(
     out
 }
 
-pub(super) fn php_class_paths(class: &str, psr4: &[(String, String)]) -> Vec<String> {
+fn php_class_paths(class: &str, psr4: &[(String, String)]) -> Vec<String> {
     let class = class.trim_start_matches('\\');
     let mut out = vec![
         format!("{}.php", class.replace('\\', "/")),
@@ -63,4 +69,40 @@ pub(super) fn php_class_paths(class: &str, psr4: &[(String, String)]) -> Vec<Str
     out.sort();
     out.dedup();
     out
+}
+
+impl ModuleRegistry {
+    /// Index each PHP class whose candidate path agrees with exactly one declaration.
+    pub(super) fn reindex_php_classes(&mut self) {
+        let mut candidates: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for file in self.files.values().filter(|file| file.lang == Lang::Php) {
+            for class in &file.summary.classes {
+                if php_class_paths(&class.name, &self.php_psr4)
+                    .iter()
+                    .any(|candidate| candidate == &file.path)
+                {
+                    candidates
+                        .entry(class.name.clone())
+                        .or_default()
+                        .push(file.path.clone());
+                }
+            }
+        }
+        self.php_classes = candidates
+            .into_iter()
+            .filter_map(|(name, mut files)| {
+                files.sort();
+                files.dedup();
+                (files.len() == 1).then(|| (name, files.remove(0)))
+            })
+            .collect();
+    }
+
+    /// Look up a PHP class only when its declaration and autoload path agree.
+    pub(crate) fn php_class_file(&self, class: &str) -> Option<&ModuleFile> {
+        self.php_classes
+            .get(class)
+            .and_then(|path| self.files.get(path))
+            .map(Arc::as_ref)
+    }
 }

@@ -1,0 +1,34 @@
+summary = "Blocks a recursive delete of a folder taken from input or a script's arguments, which Nah could not work out."
+
+replaces = []
+
+description = '''
+This rule stops a recursive delete whose folder comes from where Nah cannot
+read it: standard input, a script's arguments, Python's `sys.argv` and
+argparse, or Perl and Ruby backticks. That folder may lie anywhere, outside
+the project included. A folder another program in the call prints is
+`machine/outside-workspace-delete`.
+'''
+
+limits = '''
+Nah cannot know what a script will be given. A make recipe line with an
+unread variable is not seen.
+'''
+
+default_reason = '''
+It is off by default because routine cleanup scripts take their folder as
+an argument. `machine/outside-workspace-delete` stays on for folders that
+another program in the call prints and for named folders under home and
+outside the project.
+'''
+
+kind = "mistake"
+
+next_step = "Write the folder's path in the command so Nah can judge the delete."
+
+passes = []
+
+[[blocks]]
+row = "fs-outside-workspace-delete.unresolved-read-input-strict-blocks"
+why = "$D is a line read from input, an unknown folder."
+tui = true

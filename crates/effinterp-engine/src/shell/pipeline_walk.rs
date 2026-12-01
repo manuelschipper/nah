@@ -7,11 +7,12 @@ use effinterp_proto::{ResourceExpr, ResourceIdentity};
 
 use crate::builder::PlanBuilder;
 use crate::flow::Descriptor;
-use crate::models::StdinValue;
-use crate::word::Word;
+use crate::models::{PrintedPaths, StdinFile, StdinValue};
+use crate::word::{Word, WordPart};
 
-use super::disclosed_environment_reads::mark_disclosed_environment_reads;
-use super::parse::{GroupKind, ShellItem};
+use super::captured_file::captured_file_path;
+use super::disclosed_environment_reads::{PipedValues, mark_disclosed_environment_reads};
+use super::parse::{ShellGroupKind, ShellItem, ShellSimpleCommand};
 use super::shell_env::ShellEnv;
 use super::{Shell, Termination, eval, jobs, literal_word_text, parse};
 
@@ -34,6 +35,77 @@ fn add_source_causal_binding(
 }
 
 impl Shell<'_> {
+    /// The unmerged-path listing Git writes directly to the pipe. Other
+    /// commands (including filters) get no credit for preserving its output.
+    fn git_unmerged_stdout(
+        &self,
+        builder: &mut PlanBuilder,
+        env: &ShellEnv,
+        cmd: &ShellSimpleCommand,
+    ) -> Option<StdinValue> {
+        if !cmd.assignments.is_empty()
+            || !cmd.redirs.is_empty()
+            || !env.redirections.is_empty()
+            || env.may_redefine("git")
+            || env.unread_alias_names
+            || env.unread_aliases.contains("git")
+            || env.hashed.contains_key("git")
+            || env.uncertain_bindings.contains("git")
+        {
+            return None;
+        }
+        let ResourceExpr::Concrete {
+            identity: ResourceIdentity::FsPath { path: cwd },
+        } = env.cwd_resource.as_ref()?
+        else {
+            return None;
+        };
+        let [git, diff, options @ ..] = cmd.words.as_slice() else {
+            return None;
+        };
+        if literal_word_text(git).as_deref() != Some("git")
+            || literal_word_text(diff).as_deref() != Some("diff")
+        {
+            return None;
+        }
+        let options = options
+            .iter()
+            .map(literal_word_text)
+            .collect::<Option<Vec<_>>>()?;
+        let has = |flag: &str| options.iter().any(|option| option == flag);
+        if !has("--name-only")
+            || !has("--diff-filter=U")
+            || !options.iter().all(|option| {
+                matches!(
+                    option.as_str(),
+                    "--name-only" | "--diff-filter=U" | "--relative" | "-z"
+                )
+            })
+        {
+            return None;
+        }
+        Some(StdinValue {
+            spelled: false,
+            captured_file: None,
+            piped: true,
+            file: None,
+            word: Word::new(vec![WordPart::Unknown]),
+            paths: Some(PrintedPaths {
+                paths: vec![Word::unmerged_git_path(
+                    cwd,
+                    has("--relative"),
+                    "preserved",
+                    cmd.span.start,
+                )],
+                nul: has("-z"),
+                condition: None,
+                under: None,
+                filtered: false,
+            }),
+            provenance: vec![self.span_node(builder, cmd.span)],
+        })
+    }
+
     /// Walk compound pipeline stages. A command pipeline piped into a
     /// compound command runs like a process substitution: its output is the
     /// channel the compound command's body reads on stdin.
@@ -45,17 +117,20 @@ impl Shell<'_> {
         force_conditional: bool,
         walk_depth: u32,
     ) {
-        let inner = |stage: &ShellItem| match stage {
-            ShellItem::Group {
-                kind: GroupKind::Subshell,
-                items,
-            } => items.first().filter(|_| items.len() == 1).cloned(),
-            _ => None,
-        };
+        fn inner(stage: &ShellItem) -> Option<&ShellItem> {
+            match stage {
+                ShellItem::Group {
+                    kind: ShellGroupKind::Subshell,
+                    items,
+                } => items.first().filter(|_| items.len() == 1),
+                _ => None,
+            }
+        }
         let mut feed = None;
         let mut outer_stdin = env.stdin.take();
         for (index, stage) in stages.iter().enumerate() {
-            let feeds_compound = matches!(inner(stage), Some(ShellItem::Pipeline { .. }))
+            let producer = inner(stage);
+            let feeds_compound = matches!(producer, Some(ShellItem::Pipeline { .. }))
                 && matches!(
                     stages.get(index + 1).and_then(inner),
                     Some(
@@ -65,20 +140,50 @@ impl Shell<'_> {
                     )
                 );
             if feeds_compound
-                && let Some(span) = parse::items_span(std::slice::from_ref(stage))
+                && let Some(span) = parse::shell_items_span(std::slice::from_ref(stage))
                 && let source = &self.source[span.start as usize..span.end as usize]
                 && let Some(channel) = self.defer_process(builder, env, source, span)
             {
+                if let Some(process) = env.deferred.last_mut() {
+                    process.pipeline_stage = Some(index);
+                }
                 // The producer is analyzed after its consumer, so text it is
                 // known to write is handed over as the consumer's stdin now.
-                let written = self
-                    .literal_process_output(env, source)
-                    .map(|word| StdinValue {
-                        paths: None,
-                        piped: true,
-                        file: None,
-                        word,
-                        provenance: vec![self.span_node(builder, span)],
+                let unmerged = match producer {
+                    Some(ShellItem::Pipeline { cmds, .. }) => match cmds.as_slice() {
+                        [cmd] => self.git_unmerged_stdout(builder, env, cmd),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                let written = unmerged
+                    .or_else(|| {
+                        self.literal_process_output(env, source)
+                            .map(|(word, spelled)| StdinValue {
+                                spelled,
+                                captured_file: None,
+                                paths: None,
+                                piped: true,
+                                file: None,
+                                word,
+                                provenance: vec![self.span_node(builder, span)],
+                            })
+                    })
+                    // `cat FILE` writes the file's bytes unchanged, which the
+                    // consumer reads as it would from `< FILE`.
+                    .or_else(|| {
+                        Some(StdinValue {
+                            spelled: false,
+                            captured_file: None,
+                            paths: None,
+                            piped: true,
+                            file: Some(StdinFile::new(
+                                Box::new(Word::literal(captured_file_path(env, source)?)),
+                                None,
+                            )),
+                            word: Word::new(vec![WordPart::Unknown]),
+                            provenance: vec![self.span_node(builder, span)],
+                        })
                     });
                 feed = Some((channel, written));
                 continue;
@@ -103,6 +208,8 @@ impl Shell<'_> {
                     both: false,
                     read_effect: None,
                     write_effect: None,
+                    alternative_reads: (0, 0),
+                    alternative_writes: (0, 0),
                 });
             }
             builder.push_pipeline_stage(index);
@@ -143,6 +250,52 @@ impl Shell<'_> {
         else {
             return None;
         };
+        // All stages inherit the same directory as each other. Walk them
+        // together for each possible cwd so their pipe stays a single flow.
+        if cmds.len() > 1
+            && !env.keeps_last_pipeline_stage()
+            && !self.structural_saturated(builder, env)
+            && let Some(ResourceExpr::Union { alternatives }) = &env.cwd_resource
+            && crate::paths::directory_alternatives(alternatives)
+        {
+            let span = super::lex::ShellSpan {
+                start: cmds.first().unwrap().span.start,
+                end: cmds.last().unwrap().span.end,
+            };
+            for (arm, resource) in alternatives.iter().enumerate() {
+                if !self.charge(
+                    builder,
+                    1,
+                    env.vars.len() as u64 * crate::limits::NODE_BYTES,
+                    span,
+                ) {
+                    break;
+                }
+                let mut child = Box::new(env.clone());
+                child.select_directory_resource(resource.clone());
+                builder.push_condition(self.directory_arm_condition(
+                    builder,
+                    env,
+                    resource,
+                    span,
+                    arm,
+                    alternatives.len(),
+                ));
+                self.walk_pipeline(
+                    builder,
+                    &mut child,
+                    item,
+                    next_item,
+                    selected,
+                    force_conditional,
+                );
+                builder.pop_condition();
+            }
+            env.stdin = None;
+            env.status = None;
+            env.pid_output.disable();
+            return None;
+        }
         let (conditional, short_circuit) = (*conditional, *short_circuit);
         let guarded = conditional && selected != Some(true);
         let cond = guarded || force_conditional;
@@ -176,7 +329,7 @@ impl Shell<'_> {
                     conditional: true,
                     ..
                 }) | Some(ShellItem::Group {
-                    kind: GroupKind::ShortCircuit(_),
+                    kind: ShellGroupKind::ShortCircuit(_),
                     ..
                 })
             );
@@ -184,51 +337,95 @@ impl Shell<'_> {
         let mut termination = None;
         let mut piped_stdin = env.stdin.take();
         // The operand values `echo` and `printf` wrote into the pipe so far.
-        let mut piped_values = Vec::new();
+        let mut piped_values = PipedValues::default();
         for (position, cmd) in cmds.iter().enumerate() {
             let inherited_count = env.redirections.len();
             let mut inherited_redirs = env.redirections.clone();
             let eff_start = builder.effects_len() as u32;
-            // Every stage but the last runs in a subshell; with
-            // `lastpipe` the final one runs in the current shell.
-            let persist = !pipeline || env.lastpipe && position + 1 == cmds.len();
-            // A `find` of literal words piped straight into `xargs`, which
-            // `sudo` may run; the find model decides which expressions print
-            // paths it can name, and what the command xargs runs is passed.
+            // The final stage runs in the current shell only when lastpipe
+            // is on and job control is off.
+            let persist =
+                !pipeline || env.keeps_last_pipeline_stage() && position + 1 == cmds.len();
+            // A `find` of literal words, quoted or not (`-name "*.pyc"`),
+            // piped straight into tar or `xargs`, which `sudo` may run, or
+            // printing as the last stage to the shell's own stdout, which a
+            // loop being walked reads item by item; the find model decides
+            // which expressions print paths it can name, and what the
+            // command xargs runs is passed.
             let previous_paths = builder.stdout_paths_consumer.take();
-            if cmd.words.first().and_then(parse::literal_text).as_deref() == Some("find")
-                && cmd
-                    .words
-                    .iter()
-                    .all(|word| parse::literal_text(word).is_some())
+            let find = cmd.words.first().and_then(parse::unquoted_literal_text);
+            let absolute_system_find =
+                matches!(find.as_deref(), Some("/bin/find" | "/usr/bin/find"));
+            if find.as_deref().is_some_and(|find| {
+                (absolute_system_find || crate::models::utility_base(find) == "find")
+                    && !env.functions.contains_key(find)
+                    && !env.aliases.contains_key(find)
+            }) && cmd
+                .words
+                .iter()
+                .all(|word| literal_word_text(word).is_some())
                 && cmd.redirs.is_empty()
-                && env.redirections.is_empty()
-                && !env.functions.contains_key("find")
-                && !env.aliases.contains_key("find")
-                && !env.functions.contains_key("xargs")
-                && !env.aliases.contains_key("xargs")
                 && !env.functions.contains_key("sudo")
                 && !env.aliases.contains_key("sudo")
             {
-                builder.stdout_paths_consumer = cmds.get(position + 1).and_then(|next| {
+                // The consumer of a stage piped into the next one.
+                let piped_consumer = |next: &ShellSimpleCommand| {
+                    // Quoted literals count, as `-d '\0'` spells NUL.
                     let words = next
                         .words
                         .iter()
-                        .map(parse::literal_text)
+                        .map(literal_word_text)
                         .collect::<Option<Vec<_>>>()?;
+                    let head = words.first()?;
+                    if !next.redirs.is_empty()
+                        || env.functions.contains_key(head)
+                        || env.aliases.contains_key(head)
+                    {
+                        return None;
+                    }
+                    if matches!(head.rsplit('/').next(), Some("tar" | "gtar" | "bsdtar")) {
+                        return Some(crate::models::PrintedPathConsumer::Tar);
+                    }
+                    if absolute_system_find {
+                        return None;
+                    }
                     // A bare `sudo` hands its stdin to the command it runs.
                     let xargs = match words.as_slice() {
                         [sudo, xargs @ ..] if sudo == "sudo" => xargs,
                         words => words,
                     };
-                    if !next.redirs.is_empty() || xargs.first().map(String::as_str) != Some("xargs")
+                    let name = xargs.first()?;
+                    if crate::models::utility_base(name) != "xargs"
+                        || env.functions.contains_key(name)
+                        || env.aliases.contains_key(name)
                     {
                         return None;
                     }
                     crate::models::xargs_printed_path_consumer(
                         &xargs.iter().cloned().map(Word::literal).collect::<Vec<_>>(),
+                        self.nest
+                            .context
+                            .filter(|_| builder.is_host_realm())
+                            .map_or(effinterp_proto::OsDialect::Unknown, |context| {
+                                context.os_dialect
+                            }),
                     )
-                });
+                    .map(crate::models::PrintedPathConsumer::Xargs)
+                };
+                builder.stdout_paths_consumer = match cmds.get(position + 1) {
+                    None => previous_paths.clone().filter(|consumer| {
+                        matches!(
+                            consumer,
+                            crate::models::PrintedPathConsumer::LoopItems { .. }
+                        ) && env.redirections.iter().all(|redirection| {
+                            redirection.dup.is_none()
+                                && matches!(redirection.role,
+                                    crate::flow::RedirRole::Inherited(fd) if fd == redirection.fd)
+                        })
+                    }),
+                    Some(next) if env.redirections.is_empty() => piped_consumer(next),
+                    Some(_) => None,
+                };
             }
             // A stage in its own subshell keeps the parent's `$$`.
             let pid_is_own = env.pid_is_own;
@@ -236,6 +433,7 @@ impl Shell<'_> {
             if pipeline {
                 builder.push_pipeline_stage(position);
             }
+            let jobs = (!persist).then(|| std::mem::take(&mut env.jobs));
             let outcome = self.eval_simple_command(
                 builder,
                 env,
@@ -244,12 +442,15 @@ impl Shell<'_> {
                 cond,
                 guarded,
                 piped_stdin.take(),
-                position + 1 != cmds.len() || env.stdout_consumed,
+                position + 1 != cmds.len(),
             );
             if pipeline {
                 builder.pop_pipeline_stage();
             }
             env.pid_is_own = pid_is_own;
+            if let Some(jobs) = jobs {
+                env.jobs = jobs;
+            }
             builder.stdout_paths_consumer = previous_paths;
             inherited_redirs.extend(
                 env.redirections[inherited_count..]
@@ -257,8 +458,7 @@ impl Shell<'_> {
                     .filter(|redir| matches!(redir.role, crate::flow::RedirRole::Channel { .. }))
                     .cloned(),
             );
-            env.status = if !guarded
-                && !pipeline
+            let status = if !pipeline
                 && cmd.redirs.is_empty()
                 && !self.source[cmd.span.start as usize..]
                     .trim_start()
@@ -273,14 +473,23 @@ impl Shell<'_> {
                     Some("false" | "") if cmd.assignments.is_empty() => Some(false),
                     // `[` reaches here without a command name.
                     Some("test" | "[[") | None
-                        if cmd.words.first().and_then(parse::literal_text).is_some_and(
-                            |head| {
+                        if cmd
+                            .words
+                            .first()
+                            .and_then(parse::unquoted_literal_text)
+                            .is_some_and(|head| {
                                 matches!(head.as_str(), "test" | "[" | "[[")
                                     && !env.may_redefine(&head)
-                            },
-                        ) =>
+                            }) =>
                     {
-                        jobs::command_status(cmd)
+                        jobs::command_status(cmd).or_else(|| {
+                            self.test_operands_from_request(env, cmd).then_some(())?;
+                            jobs::expanded_test_status(
+                                cmd,
+                                &outcome.words,
+                                &outcome.argument_producers,
+                            )
+                        })
                     }
                     None if cmd.words.is_empty()
                         && cmd.assignments.iter().all(|assign| {
@@ -297,8 +506,70 @@ impl Shell<'_> {
             } else {
                 None
             };
-            piped_stdin = outcome.stdout;
-            if !pipeline && !short_circuit_operand {
+            // This is the status of the operand that ran. The list walker
+            // retains the status and directory of paths that skipped it.
+            let failed = std::mem::take(&mut env.cd_failed);
+            let status = if !pipeline && failed {
+                let negated = self.source[cmd.span.start as usize..]
+                    .trim_start()
+                    .starts_with('!');
+                Some(negated)
+            } else {
+                status
+            };
+            env.status = status.filter(|_| !guarded);
+            if !pipeline && env.directory_outcomes.is_none() && status.is_some() {
+                env.directory_outcomes = Some(Box::new(
+                    super::working_directory::DirectoryOutcomes::from_status(env, status),
+                ));
+            }
+            if env.pid_output.active() {
+                env.record_pid_output(builder, cmd, &outcome, pipeline || cond);
+            }
+            piped_stdin = outcome.stdout.or_else(|| {
+                (position + 1 < cmds.len())
+                    .then(|| {
+                        if outcome.model_eligible {
+                            self.git_unmerged_stdout(builder, env, cmd)
+                        } else {
+                            self.piped_function_output(builder, env, cmd)
+                        }
+                    })
+                    .flatten()
+            });
+            // An explicit, literal exit or return ends the arm that ran.
+            // A failed redirection or an uncertain invocation may still
+            // leave that arm running, so retain it in those cases.
+            let ends_alternative = conditional
+                && short_circuit.is_some()
+                && matches!(
+                    outcome.terminates,
+                    Some(Termination::Exit | Termination::Return)
+                )
+                && cmd.assignments.is_empty()
+                && cmd.redirs.is_empty()
+                && outcome.command_boundaries.is_empty()
+                && !env.unread_source
+                && !env.observes_later_bindings
+                && cmd
+                    .words
+                    .first()
+                    .and_then(parse::unquoted_literal_text)
+                    .is_some_and(|name| {
+                        matches!(name.as_str(), "exit" | "return")
+                            && !env.may_redefine(&name)
+                            && !env.unread_alias_names
+                            && !env.unread_aliases.contains(&name)
+                            && !env.uncertain_bindings.contains(&name)
+                    })
+                && match cmd.words.as_slice() {
+                    [_] => true,
+                    [_, status] => {
+                        literal_word_text(status).is_some_and(|status| status.parse::<u8>().is_ok())
+                    }
+                    _ => false,
+                };
+            if !pipeline && (!short_circuit_operand || ends_alternative) {
                 termination = outcome.terminates.map(|kind| (kind, cmd.span.end));
             }
             let eff_end = builder.effects_len() as u32;
@@ -321,6 +592,13 @@ impl Shell<'_> {
                         selection: effinterp_model_schema::EffectSelection::All,
                     },
                 });
+            }
+            // A model also read without words it rejected binds what that
+            // reading passes on and consumes as well.
+            let reading =
+                crate::exec::stage_reading_without(builder, &outcome.words, eff_start..eff_end);
+            if let (Some(model), Some((words, _))) = (model, &reading) {
+                model_bindings.extend(model.causal_bindings(words));
             }
             add_source_causal_binding(outcome.name.as_deref(), &mut model_bindings);
             let stdout_selections = model
@@ -396,6 +674,7 @@ impl Shell<'_> {
                 inherited_redirs,
                 span_node: Some(span_node),
                 model_bindings,
+                reading,
                 stdout_selections,
             };
             piped_values = mark_disclosed_environment_reads(
@@ -430,5 +709,60 @@ impl Shell<'_> {
         }
         builder.leave_source_read_conditions(source_conditions);
         termination
+    }
+}
+
+impl Shell<'_> {
+    /// Whether every operand of a test is text the request itself wrote: a
+    /// literal, a positional parameter, or a variable the script set on every
+    /// path from an assignment that reads nothing but positional parameters.
+    /// A variable from the environment, even one the host shows unset, may
+    /// hold something else in the agent's shell, so a test of it, or of a
+    /// copy of it (`X="$CI"`), is not decided. Positional parameters count
+    /// only in the top-level shell before any function is defined, where no
+    /// caller can have bound them to such a value (`f "$CI"`).
+    fn test_operands_from_request(
+        &self,
+        env: &crate::shell::shell_env::ShellEnv,
+        cmd: &crate::shell::parse::ShellSimpleCommand,
+    ) -> bool {
+        use crate::shell::lex::Seg;
+        let top_level = self.depth == 0
+            && env.active.is_empty()
+            && env.functions.is_empty()
+            && env.function_alternatives.is_empty();
+        let from_request = |name: &str| {
+            env.vars.get(name).is_some_and(|entry| {
+                entry.script_set
+                    && entry.value.is_some()
+                    && self
+                        .source
+                        .get(entry.span.start as usize..entry.span.end as usize)
+                        .and_then(|text| text.split_once(&format!("{name}=")))
+                        .is_some_and(|(_, value)| {
+                            value.match_indices('$').all(|(at, _)| {
+                                top_level
+                                    && value[at + 1..]
+                                        .trim_start_matches('{')
+                                        .starts_with(|c: char| c.is_ascii_digit())
+                            }) && !value.contains('`')
+                        })
+            })
+        };
+        cmd.words.iter().skip(1).all(|word| {
+            word.segs.iter().all(|segment| match segment {
+                Seg::Literal { .. } => true,
+                Seg::Positional { .. } => top_level,
+                Seg::Env { name, .. } => from_request(name),
+                Seg::Param {
+                    name,
+                    default: None,
+                    transform: None,
+                    unwalked_substitution: false,
+                    ..
+                } => from_request(name),
+                _ => false,
+            })
+        })
     }
 }

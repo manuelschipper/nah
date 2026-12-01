@@ -1,0 +1,350 @@
+{
+  "schema": "effinterp/model/v1",
+  "identity": "blake3:92c6ee47b8c6ce54bbb5aed46971db65664bbc7a751d6dc11531f369a63fb54c",
+  "provenance": {
+    "author": "human",
+    "sources": [
+      {
+        "uri": "fixture:tests/fixtures/model_tranche/tranche_sources.json#p18b/package-build-vcs/cmake@v1",
+        "digest": "blake3:e9b900ce7e8df254457a5c0080aea761ee60aeeae10ef4d29d65a51c38139b98"
+      }
+    ]
+  },
+  "applicability": {
+    "platforms": [
+      {
+        "kind": "any"
+      }
+    ],
+    "versions": [
+      {
+        "target": "cmake",
+        "requirement": "reviewed-exact-surface@2026-08-26"
+      }
+    ]
+  },
+  "assurance": "fixture_verified",
+  "evidence": {
+    "fixtures": [
+      {
+        "kind": "fact_assertions",
+        "name": "p18b/package-build-vcs/cmake@v1",
+        "path": "../../tests/fixtures/model_tranche/cmake.json",
+        "digest": "blake3:fd6907a560fedb7de1e6c5d6e2b78b87a75de8a8453418c039317de343ab46d0"
+      }
+    ],
+    "negative_tests": [
+      {
+        "name": "cmake-near-name-does-not-activate",
+        "subject": {
+          "kind": "exec",
+          "argv": [
+            "cmake-not-the-command",
+            "--build",
+            "build"
+          ],
+          "cwd": "/work"
+        },
+        "absent_operations": [
+          "filesystem.read",
+          "filesystem.write"
+        ],
+        "absent_boundaries": [
+          "unrecognized_arguments"
+        ]
+      }
+    ],
+    "mutation_tests": [
+      {
+        "name": "p18b/package-build-vcs/cmake@v1-drop-effect",
+        "mutation": "drop_first_effect"
+      }
+    ],
+    "expected_facts": [
+      "filesystem.read",
+      "filesystem.write"
+    ],
+    "expected_boundaries": [
+      "unrecognized_arguments"
+    ]
+  },
+  "entries": [
+    {
+      "kind": "command",
+      "id": "p18b/package-build-vcs/cmake@v1",
+      "commands": [
+        "cmake"
+      ],
+      "fragments": [],
+      "flags": [
+        {
+          "names": [
+            "--build"
+          ],
+          "takes_value": true
+        },
+        {
+          "names": [
+            "-S"
+          ],
+          "takes_value": true
+        },
+        {
+          "names": [
+            "-B"
+          ],
+          "takes_value": true
+        },
+        {
+          "names": [
+            "--help",
+            "-h"
+          ],
+          "takes_value": false
+        },
+        {
+          "names": [
+            "--version"
+          ],
+          "takes_value": false
+        }
+      ],
+      "positionals": [
+        {
+          "name": "source_directory",
+          "index": 0,
+          "variadic": false,
+          "required": false,
+          "unless_value_flags": []
+        }
+      ],
+      "mutually_exclusive": [],
+      "effects": [
+        {
+          "source": {
+            "kind": "flag_values",
+            "flags": [
+              "--build"
+            ]
+          },
+          "when": {
+            "flag_present": [],
+            "flag_absent": [],
+            "flag_value_present": [],
+            "flag_value_absent": [],
+            "reads_stdin": false
+          },
+          "skip_literals": [],
+          "emit": [
+            {
+              "operation": "filesystem.read",
+              "resource": {
+                "kind": "property",
+                "base": {
+                  "kind": "filesystem",
+                  "path": {
+                    "kind": "current"
+                  }
+                },
+                "name": "build-inputs"
+              },
+              "attributes": {},
+              "modality": "may"
+            },
+            {
+              "operation": "filesystem.write",
+              "resource": {
+                "kind": "property",
+                "base": {
+                  "kind": "filesystem",
+                  "path": {
+                    "kind": "current"
+                  }
+                },
+                "name": "build-outputs"
+              },
+              "attributes": {},
+              "modality": "may"
+            }
+          ]
+        },
+        {
+          "source": {
+            "kind": "argument",
+            "index": 0
+          },
+          "when": {
+            "flag_present": [],
+            "flag_absent": [
+              "--help",
+              "-h",
+              "--version"
+            ],
+            "flag_value_present": [
+              "--build"
+            ],
+            "flag_value_absent": [],
+            "reads_stdin": false
+          },
+          "skip_literals": [],
+          "emit": [
+            {
+              "operation": "filesystem.read",
+              "resource": {
+                "kind": "in_directory",
+                "directory": {
+                  "kind": "flag_value",
+                  "flags": [
+                    "--build"
+                  ]
+                },
+                "entry": {
+                  "kind": "literal",
+                  "value": "CMakeCache.txt"
+                }
+              },
+              "archive_project_input": "file",
+              "attributes": {},
+              "modality": "may"
+            }
+          ]
+        },
+        {
+          "source": {
+            "kind": "argument",
+            "index": 0
+          },
+          "when": {
+            "unknown_flags_present": false,
+            "flag_present": [],
+            "flag_absent": [
+              "--build",
+              "--help",
+              "-h",
+              "--version"
+            ],
+            "flag_value_present": [
+              "-S"
+            ],
+            "flag_value_absent": [],
+            "reads_stdin": false
+          },
+          "skip_literals": [],
+          "emit": [
+            {
+              "operation": "filesystem.read",
+              "resource": {
+                "kind": "in_directory",
+                "directory": {
+                  "kind": "flag_value",
+                  "flags": [
+                    "-S"
+                  ]
+                },
+                "entry": {
+                  "kind": "literal",
+                  "value": "CMakeLists.txt"
+                }
+              },
+              "archive_project_input": "file",
+              "attributes": {},
+              "modality": "may"
+            }
+          ]
+        },
+        {
+          "source": {
+            "kind": "positional",
+            "name": "source_directory"
+          },
+          "when": {
+            "unknown_flags_present": false,
+            "flag_present": [],
+            "flag_absent": [
+              "--build",
+              "-S",
+              "--help",
+              "-h",
+              "--version"
+            ],
+            "flag_value_present": [],
+            "flag_value_absent": [],
+            "reads_stdin": false
+          },
+          "skip_literals": [],
+          "emit": [
+            {
+              "operation": "filesystem.read",
+              "resource": {
+                "kind": "in_directory",
+                "directory": {
+                  "kind": "current"
+                },
+                "entry": {
+                  "kind": "literal",
+                  "value": "CMakeLists.txt"
+                }
+              },
+              "archive_project_input": "file",
+              "attributes": {},
+              "modality": "may"
+            }
+          ]
+        },
+        {
+          "source": {
+            "kind": "argument",
+            "index": 0
+          },
+          "when": {
+            "unknown_flags_present": false,
+            "flag_present": [],
+            "flag_absent": [
+              "--build",
+              "-S",
+              "--help",
+              "-h",
+              "--version"
+            ],
+            "flag_value_present": [
+              "-B"
+            ],
+            "flag_value_absent": [],
+            "max_operands": 0,
+            "reads_stdin": false
+          },
+          "skip_literals": [],
+          "emit": [
+            {
+              "operation": "filesystem.read",
+              "resource": {
+                "kind": "filesystem",
+                "path": {
+                  "kind": "literal",
+                  "value": "CMakeLists.txt"
+                }
+              },
+              "archive_project_input": "file",
+              "attributes": {},
+              "modality": "may"
+            }
+          ]
+        }
+      ],
+      "invocations": [],
+      "bindings": [],
+      "unsupported": {
+        "reason": "unrecognized_arguments",
+        "class": "unmodeled",
+        "domains": [
+          "filesystem",
+          "process"
+        ],
+        "unknown_flags": true,
+        "extra_operands": true
+      },
+      "subcommands": [],
+      "modes": []
+    }
+  ]
+}

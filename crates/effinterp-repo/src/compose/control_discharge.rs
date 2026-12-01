@@ -9,7 +9,8 @@ use effinterp_proto::{BoundaryReason, CoverageLevel};
 
 use super::accumulation::{push_composed_boundary, push_coverage};
 use super::budget::charge_compose_step;
-use super::{BoundaryOccurrence, Composition, module_receiver_targets};
+use super::receiver_dispatch::module_receiver_targets;
+use super::{BoundaryOccurrence, Composition};
 use crate::linker::Resolution;
 use crate::module::{ModuleFile, ModuleRegistry};
 

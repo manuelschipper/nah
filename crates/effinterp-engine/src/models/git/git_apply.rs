@@ -8,7 +8,6 @@ use effinterp_proto::{
 
 use crate::SourcePurpose;
 use crate::builder::PlanBuilder;
-use crate::models::args::FlagSpec;
 use crate::models::common::{Attrs, arg_node, program_input_attrs};
 use crate::nest::SourceResolution;
 use crate::paths::{join_source_path, parent_dir, resolve_fs_path};
@@ -17,7 +16,7 @@ use crate::toolcall::patch::{
 };
 
 use super::SubCtx;
-use super::git_options::git_options;
+use super::git_options::parsed_effective_flag;
 use super::git_repository::worktree_base;
 
 pub(super) fn apply(builder: &mut PlanBuilder, s: &SubCtx) {
@@ -37,38 +36,31 @@ pub(super) fn apply(builder: &mut PlanBuilder, s: &SubCtx) {
         );
         return;
     }
-    let parsed = git_options(
-        s,
-        &FlagSpec {
-            value_flags: &["-p", "--directory", "--whitespace"],
-            known_flags: &[
-                "--stat",
-                "--numstat",
-                "--summary",
-                "--check",
-                "--apply",
-                "--index",
-                "--cached",
-                "-N",
-                "--intent-to-add",
-                "-R",
-                "--reverse",
-                "--binary",
-                "--allow-binary-replacement",
-                "--unidiff-zero",
-                "--unsafe-paths",
-                "-z",
-                "-v",
-                "--verbose",
-                "-q",
-                "--quiet",
-                "-h",
-                "--help",
-            ],
-            allow_abbreviation: true,
-        },
-    );
-    if parsed.has(&["-h", "--help"]) {
+    let parsed = s
+        .parsed()
+        .expect("apply has an option table")
+        .effect_arguments();
+    let active =
+        |positive: &[&str], negative: &[&str]| parsed_effective_flag(&parsed, positive, negative);
+    if parsed.has(&[
+        "-C",
+        "--include",
+        "--exclude",
+        "--build-fake-ancestor",
+        "-3",
+        "--3way",
+        "--reject",
+        "--no-add",
+        "--ignore-space-change",
+        "--ignore-whitespace",
+        "--inaccurate-eof",
+        "--recount",
+    ]) {
+        unsupported(
+            builder,
+            s,
+            "git apply patch selection or transformation is not modeled",
+        );
         return;
     }
     if !parsed.unknown_flags.is_empty()
@@ -122,11 +114,13 @@ pub(super) fn apply(builder: &mut PlanBuilder, s: &SubCtx) {
         .value_of(&["--directory"])
         .and_then(|value| value.as_literal())
         .unwrap_or("");
-    let reverse = parsed.has(&["-R", "--reverse"]);
-    let cached = parsed.has(&["--cached"]);
-    let check = parsed.has(&["--check"]);
-    let writes =
-        parsed.has(&["--apply"]) || !parsed.has(&["--stat", "--numstat", "--summary", "--check"]);
+    let reverse = active(&["-R", "--reverse"], &["--no-reverse"]);
+    let cached = active(&["--cached"], &["--no-cached"]);
+    let check = active(&["--check"], &["--no-check"]);
+    let report = active(&["--stat"], &["--no-stat"])
+        || active(&["--numstat"], &["--no-numstat"])
+        || active(&["--summary"], &["--no-summary"]);
+    let writes = active(&["--apply"], &["--no-apply"]) || !(report || check);
     let command_cwd = worktree_base(s.globals, s.ctx);
     let application = if !cached && (writes || check) {
         application_root(builder, s, &command_cwd)
@@ -235,7 +229,11 @@ pub(super) fn apply(builder: &mut PlanBuilder, s: &SubCtx) {
     if !writes && (!check || patches.is_empty()) {
         return;
     }
-    if writes && (cached || parsed.has(&["--index", "-N", "--intent-to-add"])) {
+    if writes
+        && (cached
+            || (active(&["--index"], &["--no-index"])
+                || active(&["-N", "--intent-to-add"], &["--no-intent-to-add"])))
+    {
         s.repo_effect(builder, "git.index_write", Attrs::new());
     }
     if cached || patches.is_empty() {

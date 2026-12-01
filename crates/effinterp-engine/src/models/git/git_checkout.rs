@@ -5,70 +5,63 @@ use effinterp_proto::AttrValue;
 
 use crate::builder::PlanBuilder;
 use crate::models::InvocationCtx;
-use crate::models::args::FlagSpec;
+use crate::models::args::{FlagSpec, Scanned};
 use crate::models::common::{Attrs, arg_node, attrs};
 use crate::word::{Word, WordPart};
 
 use super::git_options::{
-    git_controls_known, git_effective_flag, git_help_requested, git_operands_are_not_options,
-    git_options,
+    git_controls_known, git_effect_options, git_effective_flag, git_help_requested,
+    git_operands_are_not_options, git_options_known, parsed_effective_flag,
 };
 use super::git_pathspec::{
     foreach_whole_tree, git_request_path, insert_selection, is_worktree_root_pathspec,
     matches_everything,
 };
-use super::git_repository::{
-    discovers_from_worktree, empty_repository_global, root_uses_invocation_cwd, top_discovered,
-};
-use super::{SubCtx, git_argument_boundary, request_attrs};
+use super::git_repository::{discovers_from_worktree, root_uses_invocation_cwd, top_discovered};
+use super::{SubCtx, git_argument_boundary, git_argument_rejection, request_attrs};
 
-fn git_checkout_options_known(s: &SubCtx<'_>, sub: &str) -> bool {
-    let creation: &[&str] = if sub == "restore" {
-        &[]
+fn checkout_stage(option: &str) -> Option<&'static str> {
+    match option {
+        "--ours" | "-2" => Some("ours"),
+        "--theirs" | "-3" => Some("theirs"),
+        _ => None,
+    }
+}
+
+fn insert_checkout_selection(
+    request: &mut Attrs,
+    stage: Option<&str>,
+    selection: Option<(bool, Vec<String>)>,
+    unmerged_listing: Option<(bool, String, u32)>,
+) {
+    if let Some(stage) = stage {
+        request.insert("checkout_stage".into(), AttrValue::String(stage.into()));
+        // An index stage and a source tree are incompatible. Keep both
+        // selectors without treating the combination as a resolved source.
+        if request.get("from_tree") == Some(&AttrValue::Bool(true)) {
+            request.insert("options_unknown".into(), AttrValue::Bool(true));
+        }
+    }
+    request.insert(
+        "selection_complete".into(),
+        AttrValue::Bool(selection.is_some()),
+    );
+    if let Some((whole_tree, paths)) = selection {
+        insert_selection(request, whole_tree, &paths);
     } else {
-        branch_creation_flags(sub)
-    };
-    let value_options = if sub == "restore" {
-        ["--source", "--conflict", ""].as_slice()
-    } else {
-        creation
-    };
-    // git's parse-options generates a `--no-` form for every switch; it
-    // restores the default, so it selects nothing the default does not.
-    let known = if sub == "restore" {
-        ["--staged", "--worktree", "-m", "--no-progress"].as_slice()
-    } else {
-        [
-            "-f",
-            "--force",
-            "--discard-changes",
-            "--merge",
-            "--no-force",
-            "--no-merge",
-            "--no-patch",
-            "--detach",
-            "--no-detach",
-            "--no-progress",
-            "-q",
-            "--quiet",
-        ]
-        .as_slice()
-    };
-    s.rest
-        .iter()
-        .take_while(|word| word.as_literal() != Some("--"))
-        .filter_map(Word::as_literal)
-        // A bare `-` is git's previous-ref operand, never an option.
-        .filter(|word| word.starts_with('-') && *word != "-")
-        .all(|word| {
-            if let Some((option, _)) = word.split_once('=') {
-                value_options.contains(&option)
-            } else {
-                known.contains(&word)
-                    || creation.contains(&word)
-                    || (sub == "switch" && word == "-m")
-            }
-        })
+        request.insert("scope".into(), AttrValue::String("selected".into()));
+    }
+    if let Some((relative, spaces, producer)) = unmerged_listing {
+        request.insert(
+            "unmerged_listing_relative".into(),
+            AttrValue::Bool(relative),
+        );
+        request.insert("unmerged_listing_spaces".into(), AttrValue::String(spaces));
+        request.insert(
+            "unmerged_listing_start".into(),
+            AttrValue::Int(producer.into()),
+        );
+    }
 }
 
 /// A complete restore or checkout selection that names the discovered top.
@@ -145,6 +138,64 @@ fn branch_creation_flags(sub: &str) -> &'static [&'static str] {
     }
 }
 
+/// A branch change that safely carries local edits leaves a clean tree clean.
+/// Creating a branch at HEAD needs no update to the tracked files.
+fn branch_change(s: &SubCtx<'_>, sub: &str, targets: &CheckoutTargets, force: bool) -> Attrs {
+    let mut write = Attrs::new();
+    if !force
+        && targets.bounded
+        && s.discard_controls_known()
+        && s.rest.iter().all(|word| {
+            word.as_literal().is_some_and(|arg| {
+                !arg.starts_with('-')
+                    || matches!(
+                        arg,
+                        "-" | "--"
+                            | "-q"
+                            | "--quiet"
+                            | "-b"
+                            | "-c"
+                            | "--create"
+                            | "--detach"
+                            | "--guess"
+                            | "--no-guess"
+                            | "--no-track"
+                            | "--no-recurse-submodules"
+                            | "--no-overwrite-ignore"
+                    )
+            })
+        })
+    {
+        let transition = if targets.creates_branch
+            && targets
+                .start_point
+                .as_deref()
+                .is_none_or(|target| matches!(target, "HEAD" | "@"))
+        {
+            Some("branch-at-head")
+        } else if sub == "switch" {
+            Some("switch")
+        } else {
+            None
+        };
+        if let Some(transition) = transition {
+            s.worktree_transition(&mut write, transition);
+            if transition == "switch"
+                && !write.is_empty()
+                && !targets.creates_branch
+                && !git_effective_flag(s, &["--detach"], &["--no-detach"])
+                && let Some(target) = &targets.target
+            {
+                write.insert(
+                    "worktree_switch_target".into(),
+                    AttrValue::String(target.clone()),
+                );
+            }
+        }
+    }
+    write
+}
+
 /// The refs a checkout or switch lands on.
 struct CheckoutTargets {
     /// The ref the command ends on: the created branch, or the operand.
@@ -164,56 +215,31 @@ struct CheckoutTargets {
 /// is created from — a revision, never a pathspec. Without a branch creation
 /// that single operand is the ref itself.
 fn checkout_targets(s: &SubCtx<'_>, sub: &str, operands: &[(u32, &Word)]) -> CheckoutTargets {
-    let created = s
-        .rest
+    let parsed = s.parsed().expect("checkout has an option table").args;
+    let created = parsed
+        .flags
         .iter()
-        .enumerate()
-        .take_while(|(_, word)| word.as_literal() != Some("--"))
-        .find_map(|(offset, word)| {
-            let text = word.as_literal()?;
-            let name = branch_creation_flags(sub).iter().find_map(|flag| {
-                if text == *flag {
-                    // The flag stands alone: the name is the next word.
-                    return Some(None);
-                }
-                // `--orphan=<name>`, and a short flag also takes `-b<name>`.
-                let value = text.strip_prefix(flag)?;
-                value
-                    .strip_prefix('=')
-                    .or_else(|| (!flag.starts_with("--")).then_some(value))
-                    .filter(|value| !value.is_empty())
-                    .map(|value| Some(value.to_string()))
-            })?;
-            Some((s.rest_offset + offset as u32, name))
-        });
-    let Some((flag_index, inline_name)) = created else {
-        return CheckoutTargets {
-            target: operands
-                .first()
-                .and_then(|(_, word)| word.as_literal().map(str::to_string)),
-            start_point: None,
-            creates_branch: false,
-            bounded: operands.len() <= 1,
-        };
-    };
-    let name_index = inline_name.is_none().then_some(flag_index + 1);
-    let named = |wanted: Option<u32>| {
-        operands
-            .iter()
-            .find(|(index, _)| Some(*index) == wanted)
-            .and_then(|(_, word)| word.as_literal().map(str::to_string))
-    };
-    let start_points: Vec<&(u32, &Word)> = operands
-        .iter()
-        .filter(|(index, _)| Some(*index) != name_index)
-        .collect();
+        .rev()
+        .find(|flag| branch_creation_flags(sub).contains(&flag.name));
+    let tracks = parsed_effective_flag(&parsed, &["-t", "--track"], &["--no-track"]);
+    let first = operands
+        .first()
+        .and_then(|(_, word)| word.as_literal().map(str::to_string));
+    let creates_branch = created.is_some() || tracks;
     CheckoutTargets {
-        target: inline_name.or_else(|| named(name_index)),
-        start_point: start_points
-            .first()
-            .and_then(|(_, word)| word.as_literal().map(str::to_string)),
-        creates_branch: true,
-        bounded: start_points.len() <= 1,
+        target: if let Some(flag) = created {
+            flag.value
+                .as_ref()
+                .and_then(Word::as_literal)
+                .map(str::to_string)
+        } else if tracks {
+            None
+        } else {
+            first.clone()
+        },
+        start_point: if creates_branch { first } else { None },
+        creates_branch,
+        bounded: operands.len() <= 1,
     }
 }
 
@@ -232,11 +258,11 @@ fn whole_worktree_discard_request(
 ) {
     // A `--` introduces pathspecs, which scope the discard to those paths.
     // Only the pathspec branch above can certify that shape.
-    if s.rest.iter().any(|word| word.as_literal() == Some("--"))
-        || !targets.bounded
+    if s.parsed()
+        .is_some_and(|parsed| parsed.args.dashdash.is_some())
+        || (sub != "switch" && !targets.bounded)
         || !operands.iter().all(|(_, w)| w.as_literal().is_some())
         || !git_operands_are_not_options(s, operands)
-        || !git_checkout_options_known(s, sub)
     {
         return;
     }
@@ -265,144 +291,62 @@ fn whole_worktree_discard_request(
     s.request_effect(builder, "git.worktree_discard_request", request);
 }
 
+/// The tree `git restore --source=<tree>` copies from: `Some(None)` for one
+/// spelled only at run time, `None` for the index. The last one counts.
+fn restore_source(s: &SubCtx<'_>) -> Option<Option<String>> {
+    let parsed = s.parsed()?.args;
+    let source = parsed
+        .flags
+        .iter()
+        .rev()
+        .find(|flag| matches!(flag.name, "-s" | "--source" | "--no-source"))?;
+    match source.name {
+        "--no-source" => None,
+        _ => Some(source.value.as_ref()?.as_literal().map(str::to_owned)),
+    }
+}
+
+/// Marks a pathspec checkout or restore that copies from a tree rather than
+/// the index (`from_tree`), naming the tree when it is literal (`source`):
+/// unlike the index, a tree can write over an untracked or ignored file.
+fn insert_source(request: &mut Attrs, source: Option<Option<String>>) {
+    request.insert("from_tree".into(), AttrValue::Bool(source.is_some()));
+    match source {
+        Some(Some(source)) => {
+            request.insert("source".into(), AttrValue::String(source));
+        }
+        None => {
+            request.insert("from_index".into(), AttrValue::Bool(true));
+        }
+        Some(None) => {}
+    }
+}
+
 /// Every long option of `git checkout` and `git switch`, for resolving an
 /// abbreviation the way git's parse-options does: against all of them.
-const CHECKOUT_LONG_OPTIONS: &[&str] = &[
-    "guess",
-    "overlay",
-    "quiet",
-    "recurse-submodules",
-    "progress",
-    "merge",
-    "conflict",
-    "detach",
-    "track",
-    "force",
-    "orphan",
-    "overwrite-ignore",
-    "ignore-other-worktrees",
-    "ours",
-    "theirs",
-    "patch",
-    "ignore-skip-worktree-bits",
-    "pathspec-from-file",
-    "pathspec-file-nul",
-];
+/// Patch checkout returns from the interactive picker before running the hook.
+pub(super) fn checkout_in_patch_mode(s: &SubCtx<'_>) -> bool {
+    let parsed = s.parsed().expect("checkout has an option table").args;
+    parsed_effective_flag(&parsed, &["-p", "--patch"], &["--no-patch"])
+}
 
-const SWITCH_LONG_OPTIONS: &[&str] = &[
-    "create",
-    "force-create",
-    "guess",
-    "discard-changes",
-    "quiet",
-    "recurse-submodules",
-    "progress",
-    "merge",
-    "conflict",
-    "detach",
-    "track",
-    "force",
-    "orphan",
-    "overwrite-ignore",
-    "ignore-other-worktrees",
-];
-
-/// git's parse-options takes short options bundled into one word (`-qf`,
-/// `-fb <branch>`) and a unique prefix of a long option (`--di`). The
-/// checkout model reads options one exact word at a time, so this spells
-/// them out: one word per short option and per attached branch name, and
-/// each abbreviation its full name. Each
-/// spelled word carries the index of the word it came from. A word that
-/// cannot be spelled out exactly stays as written, and None means nothing
-/// changed.
-fn spelled_checkout_options(sub: &str, rest: &[Word]) -> Option<Vec<(usize, Word)>> {
-    let (flags, creation, long_options, long_values): (&str, &str, _, &[&str]) = if sub == "switch"
-    {
-        (
-            "qfdm",
-            "cC",
-            SWITCH_LONG_OPTIONS,
-            &["create", "force-create", "orphan", "conflict"],
-        )
-    } else {
-        (
-            "qfldmp23",
-            "bB",
-            CHECKOUT_LONG_OPTIONS,
-            &["orphan", "conflict", "pathspec-from-file"],
-        )
-    };
-    let mut spelled = Vec::new();
-    let mut changed = false;
-    let mut takes_value = false;
-    let mut options_end = false;
-    for (index, word) in rest.iter().enumerate() {
-        let text = word.as_literal();
-        if options_end || std::mem::take(&mut takes_value) || text.is_none() {
-            spelled.push((index, word.clone()));
-            continue;
-        }
-        let text = text.unwrap();
-        if text == "--" {
-            options_end = true;
-            spelled.push((index, word.clone()));
-        } else if let Some(option) = text.strip_prefix("--") {
-            let (name, value) = option
-                .split_once('=')
-                .map_or((option, None), |(name, value)| (name, Some(value)));
-            let mut matches = long_options
-                .iter()
-                .flat_map(|long| [long.to_string(), format!("no-{long}")])
-                .filter(|long| long.starts_with(name));
-            let full = match (matches.next(), matches.next()) {
-                (Some(full), None) if !name.is_empty() && full != name => {
-                    changed = true;
-                    full
-                }
-                _ => name.to_string(),
-            };
-            takes_value = value.is_none() && long_values.contains(&full.as_str());
-            spelled.push((
-                index,
-                Word::literal(match value {
-                    Some(value) => format!("--{full}={value}"),
-                    None => format!("--{full}"),
-                }),
-            ));
-        } else if let Some(cluster) = text.strip_prefix('-').filter(|cluster| cluster.len() > 1) {
-            let mut words = Vec::new();
-            for (offset, short) in cluster.char_indices() {
-                if flags.contains(short) {
-                    words.push(format!("-{short}"));
-                } else if creation.contains(short) {
-                    // The rest of the word is the new branch's name; without
-                    // one, the next word is.
-                    words.push(format!("-{short}"));
-                    let name = &cluster[offset + 1..];
-                    if name.is_empty() {
-                        takes_value = true;
-                    } else {
-                        words.push(name.to_string());
-                    }
-                    break;
-                } else {
-                    words.clear();
-                    break;
-                }
-            }
-            if words.len() > 1 {
-                changed = true;
-                spelled.extend(words.into_iter().map(|word| (index, Word::literal(word))));
-            } else {
-                takes_value = false;
-                spelled.push((index, word.clone()));
-            }
-        } else {
-            takes_value = text.len() == 2 && creation.contains(&text[1..]);
-            spelled.push((index, word.clone()));
-        }
-    }
-    changed.then_some(spelled)
+fn restore_destinations(parsed: &Scanned<'_>) -> (bool, bool) {
+    let staged = parsed.flags.iter().rev().find_map(|flag| match flag.name {
+        "-S" | "--staged" => Some(true),
+        "--no-staged" => Some(false),
+        _ => None,
+    });
+    let worktree = parsed
+        .flags
+        .iter()
+        .rev()
+        .find_map(|flag| match flag.name {
+            "-W" | "--worktree" => Some(true),
+            "--no-worktree" => Some(false),
+            _ => None,
+        })
+        .unwrap_or(staged.is_none());
+    (staged.unwrap_or(false), worktree)
 }
 
 enum PathspecFile {
@@ -416,39 +360,67 @@ enum PathspecFile {
 /// stdin (`-`), this spells them as operands after `--`, each carrying the
 /// option word's index; any other file, or a line git would unquote, is
 /// Unknown.
-fn pathspec_file_operands(s: &SubCtx<'_>) -> PathspecFile {
-    let mut kept = Vec::new();
-    let mut file = None;
-    let mut nul = false;
-    let mut words = s.rest.iter().enumerate();
-    while let Some((index, word)) = words.next() {
-        let text = word.as_literal().unwrap_or_default();
-        if text == "--" {
-            kept.push((index, word.clone()));
-            kept.extend(words.by_ref().map(|(index, word)| (index, word.clone())));
-            break;
-        }
-        let (name, value) = text.split_once('=').unwrap_or((text, ""));
-        if name.len() >= "--pathspec-fr".len() && "--pathspec-from-file".starts_with(name) {
-            let value = if text.contains('=') {
-                Some(Word::literal(value))
-            } else {
-                words.next().map(|(_, value)| value.clone())
-            };
-            file = Some((index, value));
-        } else if matches!(text, "--pathspec-file-nul" | "--no-pathspec-file-nul") {
-            nul = text == "--pathspec-file-nul";
-        } else {
-            kept.push((index, word.clone()));
-        }
-    }
-    let Some((index, value)) = file else {
+fn pathspec_file_operands(builder: &mut PlanBuilder, s: &SubCtx<'_>) -> PathspecFile {
+    let parsed = s.parsed().expect("checkout has an option table").args;
+    let Some(file) = parsed.flags.iter().rev().find(|flag| {
+        matches!(
+            flag.name,
+            "--pathspec-from-file" | "--no-pathspec-from-file"
+        )
+    }) else {
         return PathspecFile::Absent;
     };
-    let Some(input) = value
-        .filter(|value| value.as_literal() == Some("-"))
-        .and_then(|_| s.ctx.stdin_literal())
-    else {
+    let Some(value) = &file.value else {
+        return PathspecFile::Absent;
+    };
+    let index = file.index as usize - 1;
+    let nul = parsed_effective_flag(
+        &parsed,
+        &["--pathspec-file-nul"],
+        &["--no-pathspec-file-nul"],
+    );
+    let removed: Vec<_> = parsed
+        .flags
+        .iter()
+        .filter(|flag| {
+            matches!(
+                flag.name,
+                "--pathspec-from-file"
+                    | "--no-pathspec-from-file"
+                    | "--pathspec-file-nul"
+                    | "--no-pathspec-file-nul"
+            )
+        })
+        .flat_map(|flag| {
+            [
+                Some(flag.index - 1),
+                flag.value_index.map(|index| index - 1),
+            ]
+        })
+        .flatten()
+        .collect();
+    let mut kept: Vec<_> = s
+        .rest
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| !removed.contains(&(*index as u32)))
+        .map(|(index, word)| (index, word.clone()))
+        .collect();
+    if value.as_literal() != Some("-") {
+        if value.as_literal() == Some("") {
+            git_argument_rejection(builder, "Git pathspec file option has no file");
+        } else if let Some(at) = file.value_index {
+            s.filesystem_path_effect(
+                builder,
+                s.sub_index + at,
+                value,
+                "filesystem.read",
+                Attrs::new(),
+            );
+        }
+        return PathspecFile::Unknown;
+    }
+    let Some(input) = s.ctx.stdin_literal() else {
         return PathspecFile::Unknown;
     };
     let separator = if nul { '\0' } else { '\n' };
@@ -480,109 +452,40 @@ fn pathspec_file_operands(s: &SubCtx<'_>) -> PathspecFile {
     PathspecFile::Read(kept)
 }
 
-/// git-restore(1) documents `-W` for `--worktree`, `-S` for `--staged` and
-/// `-s <tree>` for `--source=<tree>`; parse-options also takes `-SW`, an
-/// attached `-s<tree>` and a separate `--source <tree>`. This spells each as
-/// the long form the restore model reads, so the source tree is never read as
-/// a pathspec. None means nothing changed; Err means the source option has
-/// no value, which parse-options rejects before restoring anything.
-fn spelled_restore_options(rest: &[Word]) -> Result<Option<Vec<(usize, Word)>>, ()> {
-    let mut spelled = Vec::new();
-    let mut words = rest.iter().enumerate();
-    while let Some((index, word)) = words.next() {
-        let Some(text) = word.as_literal() else {
-            spelled.push((index, word.clone()));
-            continue;
-        };
-        if text == "--" {
-            spelled.extend(
-                std::iter::once((index, word.clone()))
-                    .chain(words.by_ref().map(|(index, word)| (index, word.clone()))),
-            );
-            break;
-        }
-        let source_value =
-            |attached: &str, words: &mut std::iter::Enumerate<std::slice::Iter<'_, Word>>| {
-                let value = if attached.is_empty() {
-                    let (_, value) = words.next()?;
-                    value.parts.clone()
-                } else {
-                    vec![WordPart::Literal(attached.to_string())]
-                };
-                let mut parts = vec![WordPart::Literal("--source=".into())];
-                parts.extend(value);
-                Some(Word::new(parts))
-            };
-        if text == "--source" {
-            spelled.push((index, source_value("", &mut words).ok_or(())?));
-        } else if let Some(cluster) = text
-            .strip_prefix('-')
-            .filter(|cluster| !cluster.is_empty() && !cluster.starts_with('-'))
-            .filter(|cluster| {
-                cluster
-                    .split_once('s')
-                    .map_or(*cluster, |(flags, _)| flags)
-                    .chars()
-                    .all(|short| matches!(short, 'W' | 'S'))
-            })
-        {
-            for (offset, short) in cluster.char_indices() {
-                match short {
-                    'W' => spelled.push((index, Word::literal("--worktree"))),
-                    'S' => spelled.push((index, Word::literal("--staged"))),
-                    _ => {
-                        let value = source_value(&cluster[offset + 1..], &mut words).ok_or(())?;
-                        spelled.push((index, value));
-                        break;
-                    }
-                }
-            }
-        } else {
-            spelled.push((index, word.clone()));
-        }
-    }
-    let unchanged = spelled.len() == rest.len()
-        && spelled
-            .iter()
-            .zip(rest)
-            .all(|((_, spelled), word)| spelled == word);
-    Ok((!unchanged).then_some(spelled))
-}
-
 pub(super) fn checkout(builder: &mut PlanBuilder, sub: &str, s: &SubCtx) {
-    let spelled = if sub == "restore" {
-        let Ok(spelled) = spelled_restore_options(s.rest) else {
-            return;
-        };
-        spelled
+    let parsed = s.parsed().expect("checkout has an option table").args;
+    let (staged_selected, worktree_selected) = restore_destinations(&parsed);
+    let spelled = if sub == "switch" {
+        None
     } else {
-        spelled_checkout_options(sub, s.rest)
-    };
-    let spelled = match spelled {
-        Some(spelled) => Some(spelled),
-        None if sub == "switch" => None,
-        None => match pathspec_file_operands(s) {
+        match pathspec_file_operands(builder, s) {
             PathspecFile::Absent => None,
             PathspecFile::Read(spelled) => Some(spelled),
-            // The file names what is discarded; without its contents the
-            // selection may be the whole tree.
             PathspecFile::Unknown => {
-                let staged_only = sub == "restore"
-                    && s.scanned(&["--staged"]).has(&["--staged"])
-                    && !s.scanned(&["--worktree"]).has(&["--worktree"]);
-                if !staged_only {
+                if sub != "restore" || worktree_selected {
                     let mut discard = Attrs::new();
                     discard.insert("discard_mode".into(), AttrValue::String(sub.into()));
                     s.repo_effect(builder, "git.worktree_discard", discard);
+                    let mut request = request_attrs(&[
+                        ("force", false),
+                        ("selection_complete", true),
+                        (
+                            "root_uses_invocation_cwd",
+                            root_uses_invocation_cwd(s.globals, s.ctx),
+                        ),
+                        (
+                            "discovers_from_worktree",
+                            discovers_from_worktree(s.globals, s.ctx),
+                        ),
+                        ("options_unknown", true),
+                    ]);
+                    request.insert("discard_mode".into(), AttrValue::String(sub.into()));
+                    insert_selection(&mut request, true, &[]);
+                    s.request_effect(builder, "git.worktree_discard_request", request);
                 }
-                git_argument_boundary(
-                    builder,
-                    s,
-                    "git pathspec file contents are not statically known",
-                );
                 return;
             }
-        },
+        }
     };
     if let Some(spelled) = spelled {
         let offset = s.rest_offset as usize;
@@ -608,6 +511,7 @@ pub(super) fn checkout(builder: &mut PlanBuilder, sub: &str, s: &SubCtx) {
             model_stack: s.ctx.model_stack.clone(),
         };
         let spelled = SubCtx {
+            command: s.command,
             globals: s.globals,
             ctx: &ctx,
             model_node: s.model_node,
@@ -616,24 +520,79 @@ pub(super) fn checkout(builder: &mut PlanBuilder, sub: &str, s: &SubCtx) {
             rest: &argv[offset..],
             rest_offset: s.rest_offset,
             sub_index: s.sub_index,
+            unmodeled_option: s.unmodeled_option,
         };
         checkout(builder, sub, &spelled);
         return;
     }
-    let force = git_effective_flag(s, &["-f", "--force", "--discard-changes"], &["--no-force"]);
+    let force = git_effective_flag(
+        s,
+        &["-f", "--force", "--discard-changes"],
+        &["--no-force", "--no-discard-changes"],
+    );
     let dd_paths = s.operands(true);
     let all_operands = s.operands(false);
     let mut discard = attrs(&[("force", force)]);
     discard.insert("discard_mode".into(), AttrValue::String(sub.into()));
+    let stage = (sub != "switch")
+        .then(|| {
+            parsed
+                .flags
+                .iter()
+                .filter_map(|flag| checkout_stage(flag.name))
+                .next_back()
+        })
+        .flatten();
+    if let Some(stage) = stage {
+        discard.insert("checkout_stage".into(), AttrValue::String(stage.into()));
+    }
+    // A stage selected through an unresolved pathspec can reach the root.
+    // Keep that reach even when every option is known.
+    let unknown_selection_can_reach_root = stage.is_some() || !s.discard_controls_known();
+    let stage_options_known = stage.is_some()
+        && git_options_known(&parsed)
+        && parsed.flags.iter().all(|flag| {
+            checkout_stage(flag.name).is_some()
+                || matches!(flag.name, "-q" | "--quiet" | "--progress" | "--no-progress")
+                || sub == "restore" && matches!(flag.name, "-W" | "--worktree")
+        });
+    // Provenance belongs to the request. A path effect still has no filename.
+    let unknown_path = Word::new(vec![WordPart::Unknown]);
+
+    // A stage selector on one unresolved pathspec still states a path
+    // selection. Its operand stays on the path effect and the request marks
+    // the selection incomplete, so loss is not inferred from an empty list.
+    let unresolved_stage_path = |paths: &[(u32, &Word)]| {
+        stage_options_known
+            && all_operands.len() == 1
+            && matches!(paths, [(_, path)] if matches!(path.parts.as_slice(), [WordPart::Unknown])
+                || path.unmerged_git_path_source().is_some())
+    };
+    let unmerged_listing = |builder: &PlanBuilder, paths: &[(u32, &Word)]| {
+        let [(_, path)] = paths else {
+            return None;
+        };
+        let (cwd, relative, spaces, producer) = path.unmerged_git_path_source()?;
+        (unresolved_stage_path(paths)
+            && s.cwd.as_deref() == Some(cwd)
+            && super::git_repository::selects_by_discovery(builder, s.ctx, s.globals))
+        .then(|| (relative, spaces.to_owned(), producer))
+    };
 
     if sub == "restore" {
-        let staged_selected = s.scanned(&["--staged"]).has(&["--staged"]);
-        let worktree_selected = !staged_selected || s.scanned(&["--worktree"]).has(&["--worktree"]);
+        // With `--staged`, the default source is HEAD, not the index.
+        let source = restore_source(s).or_else(|| staged_selected.then(|| Some("HEAD".to_owned())));
+        insert_source(&mut discard, source.clone());
         if staged_selected && !all_operands.is_empty() {
             s.repo_effect(builder, "git.index_write", Attrs::new());
         }
         if worktree_selected {
             for (index, path) in &all_operands {
+                let path = if path.unmerged_git_path_source().is_some() {
+                    &unknown_path
+                } else {
+                    path
+                };
                 s.git_path_effect(
                     builder,
                     *index,
@@ -665,15 +624,14 @@ pub(super) fn checkout(builder: &mut PlanBuilder, sub: &str, s: &SubCtx) {
                 "git restore pathspec selection is not a known plain path",
             );
         }
-        if worktree_selected
-            && !all_operands.is_empty()
-            && let Some(selection_paths) = selection_paths
-            && git_operands_are_not_options(s, &all_operands)
-            && git_checkout_options_known(s, sub)
-        {
+        let unresolved = unresolved_stage_path(&all_operands);
+        let selection = selection_paths
+            .filter(|_| git_operands_are_not_options(s, &all_operands))
+            .map(|paths| (whole_tree, paths))
+            .or((unknown_selection_can_reach_root && !unresolved).then(|| (true, Vec::new())));
+        if worktree_selected && !all_operands.is_empty() && (selection.is_some() || unresolved) {
             let mut request = request_attrs(&[
                 ("force", false),
-                ("selection_complete", true),
                 (
                     "root_uses_invocation_cwd",
                     root_uses_invocation_cwd(s.globals, s.ctx),
@@ -684,7 +642,13 @@ pub(super) fn checkout(builder: &mut PlanBuilder, sub: &str, s: &SubCtx) {
                 ),
             ]);
             request.insert("discard_mode".into(), AttrValue::String("restore".into()));
-            insert_selection(&mut request, whole_tree, &selection_paths);
+            insert_source(&mut request, source);
+            insert_checkout_selection(
+                &mut request,
+                stage,
+                selection,
+                unmerged_listing(builder, &all_operands),
+            );
             insert_selects_top(&mut request, s, &all_operands);
             s.request_effect(builder, "git.worktree_discard_request", request);
         }
@@ -693,19 +657,23 @@ pub(super) fn checkout(builder: &mut PlanBuilder, sub: &str, s: &SubCtx) {
     // Git rejects force with effective merge before changing the worktree,
     // for a branch switch and a pathspec checkout alike.
     if force && git_effective_flag(s, &["--merge", "-m"], &["--no-merge"]) {
-        return;
+        git_argument_rejection(builder, "Git rejects force combined with merge");
     }
     let targets = checkout_targets(s, sub, &all_operands);
     if sub == "switch" {
-        if !targets.bounded && git_checkout_options_known(s, sub) {
-            return;
+        if !targets.bounded && s.discard_controls_known() {
+            git_argument_rejection(builder, "Git switch accepts at most one start point");
         }
         if force {
             s.repo_effect(builder, "git.worktree_discard", discard.clone());
             whole_worktree_discard_request(builder, sub, s, &all_operands, &targets);
         }
-        s.repo_effect(builder, "git.worktree_write", Attrs::new());
-        if targets.creates_branch && targets.bounded && git_checkout_options_known(s, sub) {
+        s.repo_effect(
+            builder,
+            "git.worktree_write",
+            branch_change(s, sub, &targets, force),
+        );
+        if targets.creates_branch && s.discard_controls_known() {
             let force_create = s.rest.iter().any(|word| {
                 matches!(word.as_literal(), Some("-C" | "--force-create"))
                     || word
@@ -717,54 +685,104 @@ pub(super) fn checkout(builder: &mut PlanBuilder, sub: &str, s: &SubCtx) {
         return;
     }
 
-    if !dd_paths.is_empty()
-        && git_checkout_options_known(s, sub)
-        && all_operands.len() > dd_paths.len() + 1
-    {
-        return;
+    let extra_trees = !dd_paths.is_empty()
+        && s.discard_controls_known()
+        && all_operands.len() > dd_paths.len() + 1;
+    let mut ambiguous_tree = false;
+    if extra_trees {
+        git_argument_rejection(
+            builder,
+            "Git checkout accepts at most one tree before pathspecs",
+        );
+        let trees = &all_operands[..all_operands.len() - dd_paths.len()];
+        let first = trees[0].1.as_literal();
+        ambiguous_tree =
+            first.is_none() || trees.iter().any(|(_, word)| word.as_literal() != first);
+        if ambiguous_tree {
+            git_argument_boundary(builder, s, "git checkout source tree is ambiguous");
+        }
     }
 
-    // checkout: pathspecs after `--`, or path-looking operands without it.
-    let paths: Vec<(u32, &Word)> = if !dd_paths.is_empty() {
+    // checkout: pathspecs after `--`. Without it Git tells a ref from a path
+    // by what the repository holds, not by the spelling, so every operand
+    // that cannot be a path is a candidate one: a branch matches no path and
+    // loses nothing.
+    let dashdash = parsed.dashdash.is_some();
+    // git-check-ref-format(1) forbids `*`, `?` and `[` in a ref, so an
+    // operand spelling one, or a path form, is a pathspec for certain.
+    let spelled_path = |word: &Word| {
+        word.as_literal().is_none_or(|t| {
+            t == "." || t.starts_with("./") || t.contains('/') || t.contains(['*', '?', '['])
+        })
+    };
+    let head_source = all_operands
+        .first()
+        .is_some_and(|(_, word)| word.as_literal() == Some("HEAD"))
+        && all_operands.len() > 1;
+    // A lone operand spelled like a ref may be the branch a switch lands on.
+    // A slash does not rule one out (`feature/foo`), so a forced checkout
+    // also states the forced switch it may be, whatever its operands.
+    let may_switch = !dashdash
+        && !targets.creates_branch
+        && (force || matches!(all_operands.as_slice(), [(_, word)] if !spelled_path(word)));
+    let paths: Vec<(u32, &Word)> = if dashdash {
         dd_paths
     } else if targets.creates_branch {
         // The operands of a branch creation are the new name and the start
         // point it branches from; a pathspec needs an explicit `--`.
         Vec::new()
-    } else if all_operands
-        .first()
-        .is_some_and(|(_, word)| word.as_literal() == Some("HEAD"))
-        && all_operands.len() > 1
-    {
+    } else if head_source {
         all_operands.iter().skip(1).copied().collect()
+    } else if git_effective_flag(s, &["--detach"], &["--no-detach"]) {
+        // `--detach` takes a commit and refuses a path.
+        Vec::new()
     } else {
-        // git-check-ref-format(1) forbids `*`, `?` and `[` in a ref, so an
-        // operand spelling one is a pathspec.
+        // A bare `-` is the previous branch.
         all_operands
             .iter()
-            .filter(|(_, w)| {
-                w.as_literal().is_none_or(|t| {
-                    t == "."
-                        || t.starts_with("./")
-                        || t.contains('/')
-                        || t.contains(['*', '?', '['])
-                })
-            })
-            .map(|(i, w)| (*i, *w))
+            .filter(|(_, w)| w.as_literal() != Some("-"))
+            .copied()
             .collect()
     };
+    // With more than one operand and no `--`, Git copies from the first when
+    // it names a tree; it stays a candidate path too, in case it does not.
+    let maybe_tree = !dashdash
+        && all_operands.len() > 1
+        && all_operands
+            .iter()
+            .all(|(index, _)| paths.iter().any(|(path, _)| path == index));
     if !paths.is_empty() {
+        let source = all_operands
+            .iter()
+            .find(|(index, _)| maybe_tree || paths.iter().all(|(path, _)| path != index))
+            .map(|(_, word)| {
+                if ambiguous_tree {
+                    None
+                } else {
+                    word.as_literal().map(str::to_owned)
+                }
+            });
+        let mut path_discard = discard.clone();
+        insert_source(&mut path_discard, source.clone());
         for (index, path) in &paths {
+            let path = if path.unmerged_git_path_source().is_some() {
+                &unknown_path
+            } else {
+                path
+            };
             s.git_path_effect(
                 builder,
                 *index,
                 path,
                 "git.worktree_discard",
-                discard.clone(),
+                path_discard.clone(),
             );
             // A pathspec checkout overwrites the working-tree entries it
-            // names, exactly as `git restore` does.
-            s.filesystem_path_effect(builder, *index, path, "filesystem.write", Attrs::new());
+            // names, exactly as `git restore` does. An operand spelled like
+            // a ref states no write, which it may be a branch or a tree for.
+            if dashdash || head_source || spelled_path(path) {
+                s.filesystem_path_effect(builder, *index, path, "filesystem.write", Attrs::new());
+            }
         }
         let whole_tree = foreach_whole_tree(builder, s, &paths);
         let selection_paths = if whole_tree {
@@ -782,13 +800,14 @@ pub(super) fn checkout(builder: &mut PlanBuilder, sub: &str, s: &SubCtx) {
                 "git checkout pathspec selection is not a known plain path",
             );
         }
-        if let Some(selection_paths) = selection_paths
-            && git_operands_are_not_options(s, &paths)
-            && git_checkout_options_known(s, sub)
-        {
+        let unresolved = unresolved_stage_path(&paths);
+        let selection = selection_paths
+            .filter(|_| git_operands_are_not_options(s, &paths))
+            .map(|selection_paths| (whole_tree, selection_paths))
+            .or((unknown_selection_can_reach_root && !unresolved).then(|| (true, Vec::new())));
+        if selection.is_some() || unresolved {
             let mut request = request_attrs(&[
                 ("force", force),
-                ("selection_complete", true),
                 (
                     "root_uses_invocation_cwd",
                     root_uses_invocation_cwd(s.globals, s.ctx),
@@ -799,30 +818,61 @@ pub(super) fn checkout(builder: &mut PlanBuilder, sub: &str, s: &SubCtx) {
                 ),
             ]);
             request.insert("discard_mode".into(), AttrValue::String("checkout".into()));
-            insert_selection(&mut request, whole_tree, &selection_paths);
+            insert_source(&mut request, source);
+            // A lone operand spelled like a ref is the commit an unforced
+            // switch lands on wherever it names one, which never overwrites
+            // edits: only the repository says which, so the request names
+            // the candidate. With `--no-guess` a name only a remote-tracking
+            // ref holds is a path, which the repository's answer does not
+            // tell apart, so no candidate is named.
+            if may_switch
+                && !force
+                && !git_effective_flag(s, &["--no-guess"], &["--guess"])
+                && let [(_, word)] = all_operands.as_slice()
+                && let Some(name) = word.as_literal()
+            {
+                request.insert(
+                    "revision_candidate".into(),
+                    AttrValue::String(name.to_owned()),
+                );
+            }
+            insert_checkout_selection(
+                &mut request,
+                stage,
+                selection,
+                unmerged_listing(builder, &paths),
+            );
+            if !dashdash && request.contains_key("unmerged_listing_relative") {
+                request.insert(
+                    "unmerged_listing_may_name_tree".into(),
+                    AttrValue::Bool(true),
+                );
+            }
             insert_selects_top(&mut request, s, &paths);
             s.request_effect(builder, "git.worktree_discard_request", request);
         }
-        return;
+        if !may_switch {
+            return;
+        }
     }
     let branchish = all_operands
         .iter()
         .any(|(_, w)| w.as_literal().is_some_and(|t| t != "HEAD"));
-    if force && (!branchish || s.scanned(&["-B"]).has(&["-B"])) {
+    let creates_branch = parsed.has(&["-b", "-B"]);
+    if force {
         s.repo_effect(builder, "git.worktree_discard", discard.clone());
         whole_worktree_discard_request(builder, sub, s, &all_operands, &targets);
-    } else if branchish || s.scanned(&["-b", "-B"]).has(&["-b", "-B"]) {
-        // `checkout -f <branch>` force-switches, discarding uncommitted local
-        // changes — a destructive worktree_discard on top of the switch.
-        if force {
-            s.repo_effect(builder, "git.worktree_discard", discard.clone());
-            whole_worktree_discard_request(builder, sub, s, &all_operands, &targets);
-        }
-        s.repo_effect(builder, "git.worktree_write", Attrs::new());
-        if s.scanned(&["-b", "-B"]).has(&["-b", "-B"]) {
+    }
+    if branchish || creates_branch {
+        s.repo_effect(
+            builder,
+            "git.worktree_write",
+            branch_change(s, sub, &targets, force),
+        );
+        if creates_branch {
             s.repo_effect(builder, "git.ref_update", Attrs::new());
         }
-    } else {
+    } else if !force {
         s.repo_effect(builder, "git.read", Attrs::new());
     }
 }
@@ -834,7 +884,7 @@ pub(super) fn checkout(builder: &mut PlanBuilder, sub: &str, s: &SubCtx) {
 /// `--stdin` write elsewhere or read their paths elsewhere and are not
 /// modeled. Returns false for a form the model does not read.
 pub(super) fn checkout_index(builder: &mut PlanBuilder, s: &SubCtx) -> bool {
-    let parsed = git_options(
+    let mut parsed = git_effect_options(
         s,
         &FlagSpec {
             value_flags: &["--stage"],
@@ -854,8 +904,22 @@ pub(super) fn checkout_index(builder: &mut PlanBuilder, s: &SubCtx) -> bool {
             allow_abbreviation: true,
         },
     );
-    if git_help_requested(&parsed) || empty_repository_global(s) {
+    if git_help_requested(&parsed) {
         return true;
+    }
+    let missing_stage = parsed.flags.iter().find(|flag| {
+        flag.name == "--stage"
+            && flag.value.is_none()
+            && s.rest[flag.index as usize - 1].as_literal().is_some()
+    });
+    if let Some(flag) = missing_stage {
+        // The source stage is unknown, but the destination is independent
+        // of the stage. Keep any named files or the requested whole selection.
+        parsed
+            .unknown_flags
+            .retain(|(index, _)| *index != flag.index);
+        git_argument_rejection(builder, "Git checkout-index requires a value for --stage");
+        git_argument_boundary(builder, s, "git checkout-index source stage is unknown");
     }
     if !git_controls_known(&parsed) {
         return false;
@@ -864,7 +928,7 @@ pub(super) fn checkout_index(builder: &mut PlanBuilder, s: &SubCtx) -> bool {
     let operands = s.operands(false);
     // git dies on `--all` beside file names before writing anything.
     if all && !operands.is_empty() {
-        return true;
+        git_argument_rejection(builder, "Git checkout-index rejects --all with named files");
     }
     if !parsed.has(&["-f", "--force"]) {
         s.repo_effect(builder, "git.worktree_write", Attrs::new());

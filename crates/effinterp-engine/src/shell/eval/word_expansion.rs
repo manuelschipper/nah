@@ -1,37 +1,67 @@
 //! Shell word expansion: how a lexed word token becomes analysis `Word`s through
 //! brace, parameter, variable and glob expansion and IFS field splitting.
 
+use std::borrow::Cow;
+
 use effinterp_proto::{
-    Boundary, BoundaryClass, BoundaryReason, CoverageLevel, Domain, Effect, Modality, Operation,
-    Port, ProvenanceKind, ProvenanceRef, ResourceExpr, ResourceIdentity,
+    Boundary, BoundaryClass, BoundaryReason, Domain, Port, ProvenanceRef, ResourceExpr,
+    ResourceIdentity,
 };
 
 use crate::builder::{KNOWN_DOMAINS, PlanBuilder};
-use crate::flow::{BindEnd, Descriptor, FlowRef, FlowStage, PortBinding};
-use crate::paths::join_cwd;
-use crate::shell::lex::{ParamTransform, Seg, ShellSpan, Tok, WordTok};
-use crate::shell::shell_env::{ArrayValue, ShellEnv, VarEntry};
+use crate::flow::{Descriptor, FlowRef, FlowStage};
+use crate::shell::lex::{Seg, ShellSpan, WordTok};
+use crate::shell::shell_env::{ArrayValue, ShellEnv};
 use crate::shell::{
-    Converted, MAX_ARGV_VARIANTS, MAX_BRACE_EXPANSIONS, OPAQUE_DOMAINS, PendingAssign,
-    SHELL_INTERNAL_VARS, Shell, VariableExpansion, WordExpansion, brace, converted_bytes, lex,
-    parse,
+    CapturedName, Converted, MAX_ARGV_VARIANTS, MAX_BRACE_EXPANSIONS, OPAQUE_DOMAINS,
+    PendingAssign, Shell, WordExpansion, brace, converted_bytes, parse,
 };
-use crate::value::{SemanticValue, SemanticValueKind, join_branches};
-use crate::word::{Word, WordPart};
+use crate::word::{ShellFile, Word, WordPart};
 
 use super::nested_shell_source::NestedShellMode;
-use super::obfuscated_command::substitution_hides_name;
-use super::redirection::{DESCRIPTOR_PARAMETER, descriptor_word, names_own_process_entry};
-use super::simple_command::captured_program_name;
+use super::obfuscated_command::{resolved_path_lookup, substitution_hides_name, unmodeled_printer};
+use super::redirection::{descriptor_word, names_own_process_entry};
 use super::source_and_eval::note_expanded_assignments;
 
-/// Whether unquoted text carries a filename pattern. Beyond the plain
-/// metacharacters, an extended glob group opens with `+(`, `@(` or `!(`.
-fn is_pattern_text(text: &str) -> bool {
-    text.contains(['*', '?', '['])
-        || text
-            .match_indices('(')
-            .any(|(at, _)| text[..at].ends_with(['+', '@', '!']))
+pub(super) mod array_expansion;
+pub(in crate::shell) mod field_splitting;
+pub(super) mod parameter_expansion;
+pub(super) mod pathname_expansion;
+mod tilde_expansion;
+pub(super) mod variable_expansion;
+
+use field_splitting::{
+    effective_ifs, field_split_expansion, ifs_joined_fields, split_substitution_argv_fields,
+    splits_substitution_output, unquoted_output_stays_one_word, uses_default_ifs,
+};
+use pathname_expansion::{
+    expand_unquoted_globs, has_pathname_pattern_syntax, leaves_glob_bracket_open,
+};
+use tilde_expansion::{expands_assignment_tilde, split_assignment_tilde};
+
+/// Most components a `dotglob` pattern may start with a wildcard, each of
+/// which doubles the patterns it is read as.
+const MAX_DOTGLOB_COMPONENTS: usize = 4;
+
+/// Bound parameter-default recursion by counting `${` markers in the default word.
+const MAX_PARAMETER_DEFAULT_MARKERS: usize = 31;
+
+#[derive(Clone, Copy)]
+struct WordConversionMode {
+    expand_variable_patterns: bool,
+    resolve_transforms: bool,
+}
+
+/// Parts and provenance accumulated in segment order for one word.
+#[derive(Default)]
+struct WordConversion {
+    pending_assigns: Vec<PendingAssign>,
+    parts: Vec<WordPart>,
+    unquoted_expansions: Vec<std::ops::Range<usize>>,
+    assign_nodes: Vec<ProvenanceRef>,
+    alts: Vec<String>,
+    unresolved_default_override: bool,
+    producers: Vec<FlowRef>,
 }
 
 impl Shell<'_> {
@@ -98,13 +128,21 @@ impl Shell<'_> {
         let mut variants: Vec<Vec<Converted>> = vec![Vec::with_capacity(capacity)];
         let mut overflowed = false;
         let mut first_retained_token = None;
+        let assignment_tilde = command_words && expands_assignment_tilde(builder, env, toks);
         'tokens: for (token_index, original) in toks.iter().enumerate() {
             // Conditional operands retain literal braces, but still evaluate substitutions.
-            let words = if expand_braces {
+            let mut words = if expand_braces {
                 self.brace_words(builder, original)
             } else {
                 vec![original.clone()]
             };
+            if assignment_tilde && token_index > 0 {
+                for word in &mut words {
+                    if let Some(split) = split_assignment_tilde(word) {
+                        *word = split;
+                    }
+                }
+            }
             for tok in &words {
                 if variants.iter().all(|variant| variant.len() > max_words) {
                     // The tail is no longer retained, but its expansions still run.
@@ -124,7 +162,7 @@ impl Shell<'_> {
                     for seg in &tok.segs {
                         match seg {
                             Seg::Env { name, .. } | Seg::Param { name, .. } => {
-                                self.env_read(builder, env, name, tok.span);
+                                self.record_environment_read(builder, env, name, tok.span);
                             }
                             Seg::CommandSub { source, span, .. } => {
                                 let start = builder.effects_len() as u32;
@@ -133,7 +171,8 @@ impl Shell<'_> {
                                     env,
                                     source,
                                     *span,
-                                    NestedShellMode::Capture,
+                                    NestedShellMode::Capture(None),
+                                    None,
                                 ) && (start..builder.effects_len() as u32).any(|effect| {
                                     crate::flow::environment_stdout_effect(builder, effect)
                                 }) {
@@ -173,36 +212,24 @@ impl Shell<'_> {
                             tok.span,
                         )
                 };
+                let mut pathname_facts_after_fields = false;
                 let mut choices: Vec<Vec<Converted>> = match tok.segs.as_slice() {
                     [] => vec![Vec::new()],
                     [Seg::AllArgs { .. }] if env.positional.is_some() => {
                         vec![env.positional.clone().unwrap()]
                     }
-                    [Seg::ArrayAll { name, .. }] => {
-                        let mut candidates = env
-                            .arrays
-                            .get(name)
-                            .map(|value| value.candidates().to_vec())
-                            .unwrap_or_default();
-                        if candidates.is_empty()
-                            || variants.len().saturating_mul(candidates.len()) > MAX_ARGV_VARIANTS
-                        {
-                            vec![vec![self.convert(
+                    [Seg::ArrayAll { name, .. }] => self
+                        .array_splice_candidates(builder, env, name, variants.len())
+                        .unwrap_or_else(|| {
+                            vec![vec![self.convert_word_with_pathname_facts(
                                 builder,
                                 env,
                                 tok,
                                 true,
                                 token_index != 0,
+                                expand_braces,
                             )]]
-                        } else {
-                            for converted in candidates.iter_mut().flatten() {
-                                converted
-                                    .assign_nodes
-                                    .push(self.span_node(builder, converted.span));
-                            }
-                            candidates
-                        }
-                    }
+                        }),
                     _ if command_words
                         && token_index == 0
                         && effective_ifs(env)
@@ -210,6 +237,7 @@ impl Shell<'_> {
                     {
                         let ifs = effective_ifs(env).unwrap();
                         let fields = ifs_joined_fields(tok, &ifs).unwrap_or_default();
+                        pathname_facts_after_fields = true;
                         vec![
                             fields
                                 .into_iter()
@@ -217,7 +245,7 @@ impl Shell<'_> {
                                     pending_assigns: Vec::new(),
                                     word: {
                                         let mut parts = vec![WordPart::Literal(field.clone())];
-                                        expand_variable_globs(&mut parts, false);
+                                        expand_unquoted_globs(&mut parts, false);
                                         Word::new(parts)
                                     },
                                     raw: field,
@@ -227,11 +255,22 @@ impl Shell<'_> {
                                     unresolved_default_override: false,
                                     producers: Vec::new(),
                                     unquoted_substitution: false,
-                                    captured_name_hidden: false,
+                                    captured_name: CapturedName::Visible,
                                     quoted_substitution: false,
+                                    expanded_writes: None,
                                 })
                                 .collect(),
                         ]
+                    }
+                    _ if self.tilde_default_stays_one_field(builder, env, tok) => {
+                        vec![vec![self.convert_word_with_pathname_facts(
+                            builder,
+                            env,
+                            tok,
+                            true,
+                            command_words || token_index != 0,
+                            expand_braces,
+                        )]]
                     }
                     _ if field_split_expansion(tok, command_words && token_index == 0)
                         && (uses_default_ifs(env)
@@ -239,80 +278,20 @@ impl Shell<'_> {
                                 && token_index == 0
                                 && effective_ifs(env).is_some()) =>
                     {
-                        let converted = self.convert(
+                        let mut converted = self.convert_word_with_pathname_facts(
                             builder,
                             env,
                             tok,
                             false,
                             command_words || token_index != 0,
+                            expand_braces,
                         );
-                        let ifs = effective_ifs(env).unwrap();
-                        // Conditional assignments retain literal candidates in `may`;
-                        // loop values retain them in the word union.
-                        let mut candidates = match tok.segs.as_slice() {
-                            [Seg::Env { name, .. }] => match converted.word.parts.as_slice() {
-                                [WordPart::Union(alternatives)] => alternatives.clone(),
-                                [WordPart::Unknown] => env
-                                    .vars
-                                    .get(name)
-                                    .map(|entry| {
-                                        entry.may.iter().cloned().map(Word::literal).collect()
-                                    })
-                                    .unwrap_or_default(),
-                                _ => Vec::new(),
-                            },
-                            _ => Vec::new(),
-                        };
-                        if converted.unresolved_default_override && !candidates.is_empty() {
-                            candidates.push(Word::new(vec![WordPart::Unknown]));
+                        if let [part @ WordPart::Value(_)] = converted.word.parts.as_mut_slice() {
+                            select_unread_shell_scalar(builder, env, part, false);
                         }
-                        let alternatives = if candidates.iter().any(|word| {
-                            word.as_literal().is_some_and(|text| {
-                                text.is_empty()
-                                    || text.chars().any(|character| ifs.contains(character))
-                            })
-                        }) {
-                            candidates.as_slice()
-                        } else {
-                            std::slice::from_ref(&converted.word)
-                        };
-                        alternatives
-                            .iter()
-                            .map(|word| {
-                                match word.as_literal().or_else(|| captured_program_name(word)) {
-                                    Some(text) => split_ifs_fields(text, &ifs)
-                                        .into_iter()
-                                        .map(|field| Converted {
-                                            pending_assigns: converted.pending_assigns.clone(),
-                                            word: {
-                                                let mut parts =
-                                                    vec![WordPart::Literal(field.clone())];
-                                                expand_variable_globs(&mut parts, false);
-                                                Word::new(parts)
-                                            },
-                                            raw: field,
-                                            span: converted.span,
-                                            assign_nodes: converted.assign_nodes.clone(),
-                                            alts: Vec::new(),
-                                            unresolved_default_override: false,
-                                            producers: converted.producers.clone(),
-                                            unquoted_substitution: converted.unquoted_substitution,
-                                            captured_name_hidden: false,
-                                            quoted_substitution: converted.quoted_substitution,
-                                        })
-                                        .collect(),
-                                    None => {
-                                        let mut alternative = converted.clone();
-                                        alternative.word = word.clone();
-                                        if alternatives.len() > 1 {
-                                            alternative.alts.clear();
-                                        }
-                                        expand_variable_globs(&mut alternative.word.parts, false);
-                                        vec![alternative]
-                                    }
-                                }
-                            })
-                            .collect()
+                        pathname_facts_after_fields = true;
+                        let ifs = effective_ifs(env).unwrap();
+                        self.split_unquoted_argv_fields(builder, env, tok, converted, &ifs)
                     }
                     _ if field_split_expansion(tok, command_words && token_index == 0) => {
                         self.opaque_boundary(
@@ -322,12 +301,13 @@ impl Shell<'_> {
                             "field splitting with non-default IFS",
                             tok.span,
                         );
-                        vec![vec![self.convert(
+                        vec![vec![self.convert_word_with_pathname_facts(
                             builder,
                             env,
                             tok,
                             true,
                             command_words || token_index != 0,
+                            expand_braces,
                         )]]
                     }
                     // Known output of an unquoted command substitution splits
@@ -339,152 +319,44 @@ impl Shell<'_> {
                     {
                         let ifs = effective_ifs(env).unwrap();
                         let default_ifs = uses_default_ifs(env);
-                        let mut converted = self.convert(
+                        let converted = self.convert_word_with_pathname_facts(
                             builder,
                             env,
                             tok,
                             false,
                             command_words || token_index != 0,
+                            expand_braces,
                         );
-                        match substitution_output_fields(&converted.word, tok, env, &ifs) {
-                            // Two readings beyond the argv variant cap leave
-                            // the word unknown rather than choosing one.
-                            Some(readings)
-                                if variants.len().saturating_mul(readings.len())
-                                    > MAX_ARGV_VARIANTS =>
-                            {
-                                converted.word = Word::new(vec![WordPart::Unknown]);
-                                vec![vec![converted]]
-                            }
-                            Some(readings) => readings
-                                .iter()
-                                .map(|fields| {
-                                    fields
-                                        .iter()
-                                        .map(|runs| Converted {
-                                            word: field_word(runs),
-                                            raw: runs
-                                                .iter()
-                                                .map(|(text, _)| text.as_str())
-                                                .collect(),
-                                            ..converted.clone()
-                                        })
-                                        .collect()
-                                })
-                                .collect(),
-                            None => {
-                                // Unquoted output the split cannot read stays
-                                // unknown unless it is one word anyway.
-                                let mut outputs = converted
-                                    .word
-                                    .parts
-                                    .iter_mut()
-                                    .filter(|part| !matches!(part, WordPart::Literal(_)));
-                                let mut aligned = true;
-                                for seg in &tok.segs {
-                                    let Seg::CommandSub { quoted, .. } = seg else {
-                                        continue;
-                                    };
-                                    match outputs.next() {
-                                        Some(part @ WordPart::Value(_)) if !quoted => {
-                                            if let WordPart::Value(value) = &*part
-                                                && !unquoted_output_stays_one_word(
-                                                    value,
-                                                    tok,
-                                                    default_ifs,
-                                                )
-                                            {
-                                                *part = WordPart::Unknown;
-                                            }
-                                        }
-                                        Some(_) => {}
-                                        None => aligned = false,
-                                    }
-                                }
-                                if !aligned || outputs.next().is_some() {
-                                    converted.word = Word::new(vec![WordPart::Unknown]);
-                                }
-                                vec![vec![converted]]
-                            }
-                        }
+                        pathname_facts_after_fields = true;
+                        split_substitution_argv_fields(
+                            converted,
+                            tok,
+                            env,
+                            &ifs,
+                            default_ifs,
+                            variants.len(),
+                        )
                     }
-                    _ => vec![vec![self.convert(
+                    _ => vec![vec![self.convert_word_with_pathname_facts(
                         builder,
                         env,
                         tok,
                         true,
                         command_words || token_index != 0,
+                        expand_braces,
                     )]],
                 };
+                self.glob_fields_under_options(builder, env, &mut choices);
                 if matches!(
                     tok.segs.as_slice(),
-                    [Seg::AllArgs { quoted: false }] | [Seg::ArrayAll { quoted: false, .. }]
+                    [Seg::AllArgs { quoted: false, .. }] | [Seg::ArrayAll { quoted: false, .. }]
                 ) {
-                    // Bash joins the elements with the first IFS character and
-                    // splits that text, so `IFS=" :"` drops an empty element
-                    // that `IFS=": "` keeps; an empty IFS keeps the elements
-                    // apart and drops the empty ones. Elements that are not all
-                    // literal, or an IFS the script sets to an unknown value,
-                    // drop their empty literal elements only.
-                    let ifs = effective_ifs(env);
-                    for choice in &mut choices {
-                        let texts = choice
-                            .iter()
-                            .map(|converted| converted.word.as_literal())
-                            .collect::<Option<Vec<_>>>();
-                        let (Some(ifs), Some(texts)) = (ifs.as_deref(), texts) else {
-                            choice.retain(|converted| converted.word.as_literal() != Some(""));
-                            continue;
-                        };
-                        let Some(separator) = ifs.chars().next() else {
-                            choice.retain(|converted| converted.word.as_literal() != Some(""));
-                            continue;
-                        };
-                        let joined = texts.join(separator.encode_utf8(&mut [0; 4]));
-                        // Where each element starts in the joined text, so a
-                        // field keeps the provenance of the element it came from.
-                        let starts = texts
-                            .iter()
-                            .scan(0, |offset, text| {
-                                let start = *offset;
-                                *offset += text.len() + separator.len_utf8();
-                                Some(start)
-                            })
-                            .collect::<Vec<_>>();
-                        let mut cursor = 0;
-                        *choice = split_ifs_fields(&joined, ifs)
-                            .into_iter()
-                            .map(|field| {
-                                let start = joined[cursor..]
-                                    .find(field.as_str())
-                                    .map_or(cursor, |found| cursor + found);
-                                cursor = start + field.len();
-                                let element =
-                                    starts.partition_point(|&element| element <= start) - 1;
-                                Converted {
-                                    word: Word::literal(field.clone()),
-                                    raw: field,
-                                    ..choice[element].clone()
-                                }
-                            })
-                            .collect();
-                    }
-                    for converted in choices.iter_mut().flatten() {
-                        if !uses_default_ifs(env)
-                            || converted.word.parts.iter().any(|part| {
-                                matches!(part, WordPart::Literal(value)
-                                if value.contains([' ', '\t', '\n']))
-                            })
-                        {
-                            self.opaque_boundary(
-                                builder,
-                                BoundaryReason::UNSUPPORTED_SHELL_SYNTAX,
-                                BoundaryClass::Unsupported,
-                                "field splitting in an unquoted splice",
-                                tok.span,
-                            );
-                        }
-                        expand_variable_globs(&mut converted.word.parts, false);
+                    self.split_unquoted_splice_fields(builder, env, tok.span, &mut choices);
+                    pathname_facts_after_fields = true;
+                }
+                if expand_braces && pathname_facts_after_fields {
+                    for choice in choices.iter().flatten() {
+                        self.record_pathname_locales(builder, env, tok.span, &choice.word);
                     }
                 }
                 if tok != original {
@@ -506,8 +378,9 @@ impl Shell<'_> {
                     unresolved_default_override: false,
                     producers: Vec::new(),
                     unquoted_substitution: false,
-                    captured_name_hidden: false,
+                    captured_name: CapturedName::Visible,
                     quoted_substitution: false,
+                    expanded_writes: None,
                 };
                 let mut analysis_saturated = false;
                 if choices.len() == 1 {
@@ -615,6 +488,7 @@ impl Shell<'_> {
         if overflowed {
             builder.note_saturated("max_shell_words");
         }
+        self.add_literal_url_readings(builder, env, &mut variants);
         WordExpansion {
             variants,
             overflowed,
@@ -622,89 +496,7 @@ impl Shell<'_> {
         }
     }
 
-    /// Record the first read of an environment variable the script has not
-    /// itself set on every path here. Shell-internal names and
-    /// already-reported names are skipped.
-    fn env_read(
-        &self,
-        builder: &mut PlanBuilder,
-        env: &mut ShellEnv,
-        name: &str,
-        span: ShellSpan,
-    ) -> Option<FlowRef> {
-        if SHELL_INTERNAL_VARS.contains(&name) || env.vars.get(name).is_some_and(|e| e.script_set) {
-            return None;
-        }
-        if let Some(producer) = env.reads.get(name) {
-            return Some(producer.clone());
-        }
-        builder.declare_coverage(Domain::new("environment"), CoverageLevel::Full);
-        let node = self.span_node(builder, span);
-        let effect = builder.effects_len();
-        let mut provenance = vec![node];
-        if let Some(entry) = env.vars.get_mut(name) {
-            provenance.push(var_node(builder, self.scope, entry, &env.chain_held));
-        }
-        // A wrapper such as `doppler run` may have injected the name's value.
-        let injection = self.nest.injected_environment_node_for(name);
-        provenance.extend(injection);
-        builder.effect(Effect {
-            request_assurance: effinterp_proto::RequestAssurance::Conservative,
-            id: Default::default(),
-            operation: Operation::new("environment.read"),
-            resource: ResourceExpr::Concrete {
-                identity: ResourceIdentity::EnvironmentVariable {
-                    name: name.to_string(),
-                },
-            },
-            attributes: Default::default(),
-            modality: Modality::May,
-            realm: effinterp_proto::ExecutionRealm::Host,
-            condition: None,
-            execution: effinterp_proto::ExecutionNodeRef(0),
-            provenance,
-        });
-        if builder.effects_len() == effect {
-            return None;
-        }
-        builder.bind_environment_value_producers(effect as u32, &Vec::from_iter(injection));
-        let stage = builder.pending_flow_stage(FlowStage {
-            execution: None,
-            effects: vec![effect as u32],
-            bindings: vec![PortBinding {
-                assurance: effinterp_proto::CausalAssurance::Conservative,
-                from: BindEnd::Effect(effect as u32),
-                to: BindEnd::Port(Port::Value),
-            }],
-            provenance: vec![node],
-        });
-        let producer = FlowRef {
-            stage: stage as u32,
-            port: Port::Value,
-        };
-        env.reads.insert(name.to_string(), producer.clone());
-        Some(producer)
-    }
-
-    fn parameter_substitution_boundary(&self, builder: &mut PlanBuilder, tok: &WordTok) {
-        if !tok.segs.iter().any(|seg| {
-            matches!(
-                seg,
-                Seg::Param {
-                    unwalked_substitution: true,
-                    ..
-                } | Seg::UnwalkedParamSub
-            )
-        }) {
-            return;
-        }
-        self.unwalked_expansion_boundary(
-            builder,
-            tok.span,
-            "command substitution in parameter expansion is not analyzed",
-        );
-    }
-
+    /// A substitution whose body could not be walked can interrupt any causal path.
     pub(in crate::shell) fn unwalked_expansion_boundary(
         &self,
         builder: &mut PlanBuilder,
@@ -731,15 +523,34 @@ impl Shell<'_> {
         });
     }
 
-    // Assignments and stdin text keep substituted values literal. Arguments
-    // enable pathname expansion, after field splitting for a lone variable.
-    pub(super) fn convert(
+    /// Assignments and stdin text keep substituted values literal. Arguments
+    /// enable pathname expansion, after field splitting for a lone variable.
+    pub(in crate::shell) fn convert_word(
         &self,
         builder: &mut PlanBuilder,
         env: &mut ShellEnv,
         tok: &WordTok,
         expand_variable_patterns: bool,
         resolve_transforms: bool,
+    ) -> Converted {
+        self.convert_word_with_pathname_facts(
+            builder,
+            env,
+            tok,
+            expand_variable_patterns,
+            resolve_transforms,
+            expand_variable_patterns,
+        )
+    }
+
+    fn convert_word_with_pathname_facts(
+        &self,
+        builder: &mut PlanBuilder,
+        env: &mut ShellEnv,
+        tok: &WordTok,
+        expand_variable_patterns: bool,
+        resolve_transforms: bool,
+        pathname_facts: bool,
     ) -> Converted {
         let mut opaque_token;
         let tok = if self.nest.resolver.is_none()
@@ -776,235 +587,91 @@ impl Shell<'_> {
                 unresolved_default_override: false,
                 producers: Vec::new(),
                 unquoted_substitution: false,
-                captured_name_hidden: false,
+                captured_name: CapturedName::Visible,
                 quoted_substitution: false,
+                expanded_writes: None,
             };
         }
         self.parameter_substitution_boundary(builder, tok);
-        let mut pending_assigns = Vec::new();
-        let mut parts = Vec::new();
-        let mut unquoted_expansions = Vec::new();
-        let mut assign_nodes = Vec::new();
-        let mut alts = Vec::new();
-        let mut unresolved_default_override = false;
-        let mut producers = Vec::new();
+        let mut conversion = WordConversion::default();
+        let mut observed_file_capture = false;
+        let mut fresh_path = None;
+        let mut shell_file = None;
+        let mode = WordConversionMode {
+            expand_variable_patterns,
+            resolve_transforms,
+        };
         let lone_env = matches!(tok.segs.as_slice(), [Seg::Env { .. }]);
         for (i, seg) in tok.segs.iter().enumerate() {
-            let start = parts.len();
-            // `${!REF}` whose REF holds a variable name expands exactly as
-            // that variable does, host environment included.
-            let indirect;
-            let seg = match seg {
-                Seg::Param {
-                    name,
-                    default,
-                    transform: Some(ParamTransform::Indirect),
-                    quoted,
-                    ..
-                } if resolve_transforms && default.as_ref().is_none_or(|default| default.error) => {
-                    match self
-                        .parameter_literal(env, name, name.parse().ok())
-                        .filter(|target| {
-                            target.chars().next().is_some_and(lex::is_name_start)
-                                && target.chars().all(lex::is_name_char)
-                        }) {
-                        Some(target) => {
-                            if let Some(producer) = self.env_read(builder, env, name, tok.span) {
-                                producers.push(producer);
-                            }
-                            indirect = Seg::Env {
-                                name: target,
-                                quoted: *quoted,
-                            };
-                            &indirect
-                        }
-                        None => seg,
-                    }
-                }
-                // `${NAME:0}` is the whole value, and `${NAME%/}` names the
-                // same path as the value: when the value is not a literal the
-                // transform cannot run, so the expansion is the value itself.
-                Seg::Param {
-                    name,
-                    default: None,
-                    transform: Some(transform),
-                    quoted,
-                    ..
-                } if resolve_transforms
-                    && name.chars().next().is_some_and(lex::is_name_start)
-                    && match transform {
-                        ParamTransform::Substring {
-                            offset: 0,
-                            length: None,
-                        } => true,
-                        ParamTransform::RemoveSuffix { pattern } => {
-                            !pattern.is_empty() && pattern.bytes().all(|byte| byte == b'/')
-                        }
-                        _ => false,
-                    }
-                    && self.parameter_literal(env, name, None).is_none() =>
-                {
-                    indirect = Seg::Env {
-                        name: name.clone(),
-                        quoted: *quoted,
-                    };
-                    &indirect
-                }
-                // `${ARRAY:?}` and `${ARRAY[0]:?}` check element 0, which
-                // `$ARRAY` expands to.
-                Seg::Param {
-                    name,
-                    default: Some(default),
-                    transform: None,
-                    quoted,
-                    ..
-                } if default.error
-                    && !env.vars.contains_key(name)
-                    && env.arrays.contains_key(name) =>
-                {
-                    indirect = Seg::Env {
-                        name: name.clone(),
-                        quoted: *quoted,
-                    };
-                    &indirect
-                }
-                // `${ARRAY-WORD}` and `${ARRAY:-WORD}` (`[0]` spelled or not)
-                // expand element 0 when it is set, and WORD otherwise; no
-                // environment variable of that name takes part.
-                Seg::Param {
-                    name,
-                    default: Some(default),
-                    transform: None,
-                    quoted,
-                    ..
-                } if !default.error
-                    && !default.assign
-                    && !default.alternate
-                    && !env.vars.contains_key(name)
-                    && env.arrays.contains_key(name) =>
-                {
-                    indirect = match self.parameter_is_set(env, name, None, default.colon) {
-                        Some(true) => Seg::Env {
-                            name: name.clone(),
-                            quoted: *quoted,
-                        },
-                        Some(false) => match self.parameter_word_literal(env, &default.word) {
-                            Some(text) => Seg::Literal {
-                                text,
-                                quoted: *quoted,
-                            },
-                            None => Seg::Special,
-                        },
-                        None => Seg::Special,
-                    };
-                    &indirect
-                }
-                _ => seg,
-            };
+            let start = conversion.parts.len();
+            let rewritten = self.rewrite_parameter_segment(
+                builder,
+                env,
+                seg,
+                tok.span,
+                resolve_transforms,
+                &mut conversion.producers,
+            );
+            let seg = rewritten.as_ref().unwrap_or(seg);
             let lone_env = lone_env || matches!(seg, Seg::Env { .. }) && tok.segs.len() == 1;
             if names_own_process_entry(tok, i, env) {
-                parts.push(WordPart::Literal("self".into()));
+                conversion.parts.push(WordPart::Literal("self".into()));
                 continue;
             }
             match seg {
                 Seg::Literal { text, quoted } => {
-                    if i == 0 && !quoted && text.starts_with('~') {
-                        let rest = &text[1..];
-                        let user = rest.split(['/', ':']).next().unwrap();
-                        // The host account database answers `~user` only
-                        // for shells that run on that host. A user it has no
-                        // entry for leaves the word as written, except where
-                        // bash reads the directory stack first: `~+`, `~-`
-                        // and `~N`, `~+N`, `~-N`.
-                        let host_context = self.nest.context.filter(|_| builder.is_host_realm());
-                        let directory_stack = user
-                            .strip_prefix(['+', '-'])
-                            .unwrap_or(user)
-                            .bytes()
-                            .all(|byte| byte.is_ascii_digit());
-                        if !user.is_empty()
-                            && (directory_stack
-                                || !host_context
-                                    .is_some_and(|context| context.absent_users.contains(user)))
-                        {
-                            if let Some(home) =
-                                host_context.and_then(|context| context.user_homes.get(user))
-                            {
-                                parts.push(WordPart::Literal(format!(
-                                    "{home}{}",
-                                    &rest[user.len()..]
-                                )));
-                                continue;
-                            }
-                            self.opaque_resource_boundary(
-                                builder,
-                                BoundaryReason::UNRESOLVED_SOURCE,
-                                BoundaryClass::Unresolved,
-                                Some(ResourceExpr::Concrete {
-                                    identity: ResourceIdentity::UserHome {
-                                        user: user.to_owned(),
-                                    },
-                                }),
-                                &format!(
-                                    "tilde expansion requires the passwd home for user {user:?}"
-                                ),
-                                tok.span,
-                            );
-                            parts.push(WordPart::Unknown);
-                            continue;
-                        }
-                        if rest.is_empty() || rest.starts_with('/') || rest.starts_with(':') {
-                            if let Some(producer) = self.env_read(builder, env, "HOME", tok.span) {
-                                producers.push(producer);
-                            }
-                            if !self.nest.tracks_host_context_environment() {
-                                parts.push(WordPart::Env("HOME".to_string()));
-                            } else if env.unset.contains("HOME") {
-                                parts.extend(
-                                    self.home_alternatives(
-                                        builder,
-                                        Word::new(vec![WordPart::Unknown]),
-                                    )
-                                    .parts,
-                                );
-                                assign_nodes.extend(env.unexported_nodes.get("HOME").copied());
-                            } else if env.vars.contains_key("HOME") {
-                                let expansion = self.expand_variable(
-                                    builder,
-                                    env,
-                                    "HOME",
-                                    tok.span,
-                                    rest.is_empty(),
-                                );
-                                parts.extend(expansion.parts);
-                                assign_nodes.extend(expansion.assign_nodes);
-                                unresolved_default_override |=
-                                    expansion.unresolved_default_override;
-                                alts.extend(expansion.alts);
-                                producers.extend(expansion.producers);
-                            } else {
-                                parts.push(WordPart::Env("HOME".to_string()));
-                            }
-                            if !rest.is_empty() {
-                                parts.push(if is_pattern_text(rest) {
-                                    WordPart::Glob(rest.to_string())
-                                } else {
-                                    WordPart::Literal(rest.to_string())
-                                });
-                            }
-                            continue;
-                        }
+                    if !quoted
+                        && self.expand_tilde_prefix(builder, env, tok, i, text, &mut conversion)
+                    {
+                        continue;
                     }
-                    if !quoted && is_pattern_text(text) {
-                        parts.push(WordPart::Glob(text.clone()));
+                    if !quoted
+                        && (has_pathname_pattern_syntax(text)
+                            || text.contains(']') && leaves_glob_bracket_open(&conversion.parts))
+                    {
+                        conversion.parts.push(WordPart::Glob(text.clone()));
                     } else {
-                        parts.push(WordPart::Literal(text.clone()));
+                        conversion.parts.push(WordPart::Literal(text.clone()));
                     }
                 }
                 Seg::Env { name, quoted } => {
                     let mut expansion =
                         self.expand_variable(builder, env, name, tok.span, lone_env);
-                    if expand_variable_patterns && !quoted {
+                    let mut single_field = false;
+                    if let Some((binding, plain)) = expansion.shell_file_binding.take() {
+                        single_field = !quoted
+                            && plain
+                            && i == 0
+                            && stays_within_captured_path(&tok.segs[1..])
+                            && uses_default_ifs(env);
+                        shell_file = Some((
+                            start..start + expansion.parts.len(),
+                            binding,
+                            *quoted,
+                            single_field,
+                        ));
+                    }
+                    if expand_variable_patterns
+                        && let [part @ WordPart::Value(_)] = expansion.parts.as_mut_slice()
+                    {
+                        select_unread_shell_scalar(builder, env, part, *quoted);
+                    }
+                    if expand_variable_patterns && !quoted && !single_field {
+                        for part in &mut expansion.parts {
+                            if matches!(part, WordPart::Value(value)
+                                if value.background_launch().is_some() || value.captured_file_path().is_some())
+                                && !field_splitting::pid_stays_one_word(env)
+                                // A printed segment stays one field under the
+                                // default IFS; printing nothing removes a
+                                // lone word.
+                                || matches!(part, WordPart::Value(value)
+                                    if field_splitting::printed_segment_or_nothing(value)
+                                        && (!uses_default_ifs(env)
+                                            || lone_env && !value.is_printed_segment()))
+                            {
+                                *part = WordPart::Unknown;
+                            }
+                        }
                         if !lone_env
                             && expansion.parts.iter().any(|part| {
                                 matches!(part, WordPart::Literal(value)
@@ -1019,215 +686,45 @@ impl Shell<'_> {
                                 tok.span,
                             );
                         }
-                        expand_variable_globs(&mut expansion.parts, false);
-                        unquoted_expansions.push(parts.len()..parts.len() + expansion.parts.len());
+                        expand_unquoted_globs(&mut expansion.parts, false);
+                        conversion.unquoted_expansions.push(
+                            conversion.parts.len()..conversion.parts.len() + expansion.parts.len(),
+                        );
                     }
-                    parts.extend(expansion.parts);
-                    assign_nodes.extend(expansion.assign_nodes);
-                    unresolved_default_override |= expansion.unresolved_default_override;
-                    alts.extend(expansion.alts);
-                    producers.extend(expansion.producers);
+                    conversion.parts.extend(expansion.parts);
+                    conversion.assign_nodes.extend(expansion.assign_nodes);
+                    conversion.unresolved_default_override |= expansion.unresolved_default_override;
+                    conversion.alts.extend(expansion.alts);
+                    conversion.producers.extend(expansion.producers);
                 }
-                // A modified expansion still reads the variable.
-                Seg::Param {
-                    name,
-                    default,
-                    transform,
-                    quoted,
-                    ..
-                } => {
-                    let positional = name.parse::<u32>().ok();
-                    // The name is read either way, but no value of it reaches
-                    // this word when the alternate word stands in for it or
-                    // when the shell establishes the name is unset.
-                    let substitutes_value = !default.as_ref().is_some_and(|d| d.alternate)
-                        && self.parameter_is_set(env, name, positional, false) != Some(false);
-                    if positional.is_none()
-                        && let Some(producer) = self.env_read(builder, env, name, tok.span)
-                        && substitutes_value
-                    {
-                        producers.push(producer);
-                    }
-                    // A transformed value is still made of the bytes the
-                    // shell variable holds; `${!NAME}` only names another,
-                    // though the shell reports a value that is no name.
-                    if substitutes_value
-                        && matches!(transform, Some(ParamTransform::Indirect))
-                        && env.sourced_assignments.is_none()
-                        && let Some(entry) = env.vars.get(name)
-                    {
-                        let named = entry.producers_in_condition(builder, &env.chain_held);
-                        note_expanded_assignments(builder, &named);
-                    }
-                    if substitutes_value
-                        && !matches!(transform, Some(ParamTransform::Indirect))
-                        && let Some(entry) = env.vars.get(name)
-                    {
-                        let observed = entry.producers_in_condition(builder, &env.chain_held);
-                        crate::shell::observed_producers::record_loop_read(
-                            env.loop_reads.as_ref(),
-                            name,
-                            &observed,
+                Seg::Param { transform, .. } => {
+                    if matches!(
+                        transform,
+                        Some(crate::shell::lex::ParamTransform::CaseModify { .. })
+                    ) {
+                        self.record_shell_locale_match(
+                            builder,
+                            env,
+                            tok.span,
+                            "shell_case_modify",
+                            crate::locale_match::LocaleCategory::CharacterType,
                         );
-                        producers.extend(observed);
                     }
-                    if let Some(transform) = transform
-                        && resolve_transforms
+                    if env.nocasematch
+                        && matches!(
+                            transform,
+                            Some(crate::shell::lex::ParamTransform::Replace { .. })
+                        )
                     {
-                        let value = self.parameter_literal(env, name, positional);
-                        // `${!NAME}` also reads the variable NAME's value names.
-                        if matches!(transform, ParamTransform::Indirect)
-                            && let Some(target) = &value
-                            && let Some(producer) = self.env_read(builder, env, target, tok.span)
-                        {
-                            producers.push(producer);
-                        }
-                        parts.push(
-                            value
-                                .and_then(|value| {
-                                    apply_parameter_transform(value, transform, |name| {
-                                        self.parameter_literal(env, name, name.parse().ok())
-                                    })
-                                })
-                                .map(WordPart::Literal)
-                                .unwrap_or(WordPart::Unknown),
+                        self.record_shell_locale_match(
+                            builder,
+                            env,
+                            tok.span,
+                            "shell_nocasematch",
+                            crate::locale_match::LocaleCategory::CharacterType,
                         );
-                        continue;
                     }
-                    if let Some(default) = default
-                        && default.alternate
-                    {
-                        // ${NAME+word} / ${NAME:+word}: the word stands in for
-                        // a set value, and an unset name expands to nothing.
-                        match self.parameter_is_set(env, name, positional, default.colon) {
-                            Some(true) => parts.push(
-                                self.parameter_word_literal(env, &default.word)
-                                    .map(WordPart::Literal)
-                                    .unwrap_or(WordPart::Unknown),
-                            ),
-                            Some(false) => {}
-                            None => {
-                                parts.push(WordPart::Unknown);
-                                if tok.segs.len() == 1 && !default.word.is_empty() {
-                                    alts.push(default.word.clone());
-                                    unresolved_default_override = true;
-                                }
-                            }
-                        }
-                        continue;
-                    }
-                    if let Some(default) = default {
-                        if let Some(index) = positional {
-                            let arg = match index {
-                                0 => env.argv0.as_ref().map(Some),
-                                i => env.positional.as_ref().map(|pos| pos.get(i as usize - 1)),
-                            };
-                            match arg {
-                                Some(Some(arg))
-                                    if !(default.colon && arg.word.as_literal() == Some("")) =>
-                                {
-                                    parts.extend(arg.word.parts.iter().cloned());
-                                    assign_nodes.extend(&arg.assign_nodes);
-                                    producers.extend(arg.producers.iter().cloned());
-                                    if tok.segs.len() == 1 {
-                                        alts.extend(arg.alts.iter().cloned());
-                                        unresolved_default_override |=
-                                            arg.unresolved_default_override;
-                                    }
-                                }
-                                // `${N:?}` aborts the command instead. The
-                                // positional list holds one entry per call
-                                // word, not per field, so an abort is never
-                                // claimed from its length.
-                                Some(_) => parts.push(
-                                    (!default.error)
-                                        .then(|| self.parameter_word_literal(env, &default.word))
-                                        .flatten()
-                                        .map(WordPart::Literal)
-                                        .unwrap_or(WordPart::Unknown),
-                                ),
-                                None => {
-                                    parts.push(WordPart::Unknown);
-                                    if tok.segs.len() == 1 && !default.word.is_empty() {
-                                        alts.push(default.word.clone());
-                                        unresolved_default_override = true;
-                                    }
-                                }
-                            }
-                            continue;
-                        }
-                        // `${NAME:?}` has no default value: the command aborts.
-                        let default_value = (!default.error)
-                            .then(|| self.parameter_word_literal(env, &default.word))
-                            .flatten();
-                        if let Some(entry) = env.vars.get_mut(name)
-                            && (entry.script_set || !entry.script_may_set && entry.value.is_some())
-                        {
-                            assign_nodes.push(var_node(
-                                builder,
-                                self.scope,
-                                entry,
-                                &env.chain_held,
-                            ));
-                            let observed = entry.producers_in_condition(builder, &env.chain_held);
-                            crate::shell::observed_producers::record_loop_read(
-                                env.loop_reads.as_ref(),
-                                name,
-                                &observed,
-                            );
-                            producers.extend(observed);
-                            if let Some(value) = &entry.value {
-                                let use_default =
-                                    env.unset.contains(name) || default.colon && value.is_empty();
-                                let value = if use_default {
-                                    default_value.clone()
-                                } else {
-                                    Some(value.clone())
-                                };
-                                let Some(value) = value else {
-                                    parts.push(WordPart::Unknown);
-                                    continue;
-                                };
-                                let mut expansion = vec![WordPart::Literal(value.clone())];
-                                if expand_variable_patterns && !quoted {
-                                    if value.contains([' ', '\t', '\n']) {
-                                        self.opaque_boundary(
-                                            builder,
-                                            BoundaryReason::UNSUPPORTED_SHELL_SYNTAX,
-                                            BoundaryClass::Unsupported,
-                                            "field splitting in a mixed unquoted expansion",
-                                            tok.span,
-                                        );
-                                    }
-                                    expand_variable_globs(&mut expansion, false);
-                                    unquoted_expansions
-                                        .push(parts.len()..parts.len() + expansion.len());
-                                }
-                                parts.extend(expansion);
-                                if use_default && default.assign {
-                                    pending_assigns.push(PendingAssign {
-                                        name: name.clone(),
-                                        value: value.clone(),
-                                        span: tok.span,
-                                    });
-                                }
-                                continue;
-                            }
-                        }
-                        parts.push(WordPart::Env(name.clone()));
-                        if tok.segs.len() == 1 {
-                            if !default.word.is_empty() {
-                                alts.push(default.word.clone());
-                                unresolved_default_override = true;
-                            }
-                            if let Some(entry) = env.vars.get(name) {
-                                alts.extend(entry.may.iter().cloned());
-                                unresolved_default_override |= entry.unresolved_default_override;
-                            }
-                        }
-                    } else {
-                        parts.push(WordPart::Unknown);
-                    }
+                    self.expand_parameter_segment(builder, env, tok, seg, mode, &mut conversion)
                 }
                 Seg::ScriptSource { quoted, .. } => {
                     let mut expansion = if let Some(path) = &env.script_source {
@@ -1243,23 +740,26 @@ impl Shell<'_> {
                                 BoundaryClass::Unsupported, "field splitting in an unquoted script source", tok.span);
                             expansion = vec![WordPart::Unknown];
                         }
-                        expand_variable_globs(&mut expansion, false);
-                        unquoted_expansions.push(parts.len()..parts.len() + expansion.len());
+                        expand_unquoted_globs(&mut expansion, false);
+                        conversion
+                            .unquoted_expansions
+                            .push(conversion.parts.len()..conversion.parts.len() + expansion.len());
                     }
-                    parts.extend(expansion);
+                    conversion.parts.extend(expansion);
                 }
                 Seg::Positional { index, quoted } => {
                     let arg = match *index {
-                        0 => env.argv0.as_ref().map(Some),
+                        0 => env.argv0.as_deref().map(Some),
                         i => env.positional.as_ref().map(|pos| pos.get(i as usize - 1)),
                     };
                     match arg {
                         Some(Some(arg)) => {
-                            assign_nodes.extend(&arg.assign_nodes);
-                            producers.extend(arg.producers.iter().cloned());
+                            conversion.assign_nodes.extend(&arg.assign_nodes);
+                            conversion.producers.extend(arg.producers.iter().cloned());
                             if tok.segs.len() == 1 {
-                                alts.extend(arg.alts.iter().cloned());
-                                unresolved_default_override |= arg.unresolved_default_override;
+                                conversion.alts.extend(arg.alts.iter().cloned());
+                                conversion.unresolved_default_override |=
+                                    arg.unresolved_default_override;
                             }
                             let mut expansion = arg.word.parts.clone();
                             if expand_variable_patterns && !quoted {
@@ -1275,15 +775,23 @@ impl Shell<'_> {
                                         tok.span,
                                     );
                                 }
-                                expand_variable_globs(&mut expansion, false);
-                                unquoted_expansions
-                                    .push(parts.len()..parts.len() + expansion.len());
+                                expand_unquoted_globs(&mut expansion, false);
+                                conversion.unquoted_expansions.push(
+                                    conversion.parts.len()
+                                        ..conversion.parts.len() + expansion.len(),
+                                );
                             }
-                            parts.extend(expansion);
+                            conversion.parts.extend(expansion);
                         }
-                        // Beyond the last argument a positional is empty.
-                        Some(None) => parts.push(WordPart::Literal(String::new())),
-                        None if *index == 0 => parts.push(WordPart::Literal(
+                        // An absent positional expands to empty without
+                        // supplying a value from the argument list.
+                        Some(None) => {
+                            let node = self.span_node(builder, tok.span);
+                            builder.mark_value_from_absence(node);
+                            conversion.assign_nodes.push(node);
+                            conversion.parts.push(WordPart::Literal(String::new()));
+                        }
+                        None if *index == 0 => conversion.parts.push(WordPart::Literal(
                             self.nest
                                 .current_script
                                 .borrow()
@@ -1291,7 +799,7 @@ impl Shell<'_> {
                                 .map(|(origin, _)| origin.clone())
                                 .unwrap_or_else(|| "$0".into()),
                         )),
-                        None => parts.push(WordPart::Unknown),
+                        None => conversion.parts.push(WordPart::Unknown),
                     }
                 }
                 // Lone splices were expanded before conversion. Mixed words
@@ -1300,76 +808,43 @@ impl Shell<'_> {
                     Some(pos) => {
                         for (i, arg) in pos.iter().enumerate() {
                             if i > 0 {
-                                parts.push(WordPart::Literal(" ".to_string()));
+                                conversion.parts.push(WordPart::Literal(" ".to_string()));
                             }
-                            assign_nodes.extend(&arg.assign_nodes);
-                            producers.extend(arg.producers.iter().cloned());
-                            parts.extend(arg.word.parts.iter().cloned());
+                            conversion.assign_nodes.extend(&arg.assign_nodes);
+                            conversion.producers.extend(arg.producers.iter().cloned());
+                            conversion.parts.extend(arg.word.parts.iter().cloned());
                         }
                     }
-                    None => parts.push(WordPart::Unknown),
+                    None => conversion.parts.push(WordPart::Unknown),
                 },
                 Seg::ArrayAll { name, .. } => {
-                    crate::shell::observed_producers::record_loop_read(
-                        env.loop_reads.as_ref(),
-                        name,
-                        &env.arrays
-                            .get(name)
-                            .map_or(Vec::new(), ArrayValue::producers),
-                    );
-                    match env.arrays.get(name).and_then(ArrayValue::definite) {
-                        Some(elems) => {
-                            for (i, el) in elems.iter().enumerate() {
-                                if i > 0 {
-                                    parts.push(WordPart::Literal(" ".to_string()));
-                                }
-                                assign_nodes.push(self.span_node(builder, el.span));
-                                assign_nodes.extend(&el.assign_nodes);
-                                producers.extend(el.producers.iter().cloned());
-                                parts.extend(el.word.parts.iter().cloned());
-                            }
-                        }
-                        None => {
-                            if let Some(array) = env.arrays.get(name) {
-                                producers.extend(array.producers());
-                            }
-                            parts.push(WordPart::Unknown);
-                        }
-                    }
+                    self.expand_array_elements(builder, env, name, &mut conversion);
                 }
-                Seg::ArrayIndex { name, index, .. } => {
-                    crate::shell::observed_producers::record_loop_read(
-                        env.loop_reads.as_ref(),
-                        name,
-                        &env.arrays
-                            .get(name)
-                            .map_or(Vec::new(), ArrayValue::producers),
-                    );
-                    match env
-                        .arrays
-                        .get(name)
-                        .and_then(ArrayValue::definite)
-                        .and_then(|elems| elems.get(*index as usize))
-                    {
-                        Some(element) => {
-                            assign_nodes.push(self.span_node(builder, element.span));
-                            assign_nodes.extend(&element.assign_nodes);
-                            producers.extend(element.producers.iter().cloned());
-                            parts.extend(element.word.parts.iter().cloned());
-                        }
-                        None => {
-                            if let Some(array) = env.arrays.get(name) {
-                                producers.extend(array.producers());
-                            }
-                            parts.push(WordPart::Unknown);
-                        }
-                    }
+                Seg::ArrayIndex {
+                    name, subscript, ..
+                } => {
+                    self.expand_array_element(builder, env, name, subscript, &mut conversion);
                 }
                 // Only reachable outside assignment position, where an array
                 // literal is not meaningful.
-                Seg::ArrayLit { .. } => parts.push(WordPart::Unknown),
+                Seg::ArrayLit { .. } => conversion.parts.push(WordPart::Unknown),
+                Seg::BackgroundPid { quoted } => {
+                    let part = env
+                        .jobs
+                        .last
+                        .filter(|_| !env.unread_source)
+                        .filter(|_| {
+                            *quoted
+                                || !expand_variable_patterns
+                                || field_splitting::pid_stays_one_word(env)
+                        })
+                        .map_or(WordPart::Unknown, |launch| {
+                            WordPart::Value(ResourceExpr::background_pid(launch))
+                        });
+                    conversion.parts.push(part);
+                }
                 Seg::Special | Seg::ShellPid | Seg::UnwalkedParamSub => {
-                    parts.push(WordPart::Unknown)
+                    conversion.parts.push(WordPart::Unknown)
                 }
                 Seg::CommandSub {
                     source,
@@ -1378,20 +853,23 @@ impl Shell<'_> {
                 } => {
                     let structural_saturated = self.structural_saturated(builder, env);
                     let eff_start = builder.effects_len() as u32;
+                    let boundary_start = builder.boundaries_len();
                     let outer_captured = env.captured_values.replace(std::rc::Rc::default());
+                    let mut captured_pid = None;
                     let execution = self.nested_shell_source(
                         builder,
                         env,
                         source,
                         *span,
-                        NestedShellMode::Capture,
+                        NestedShellMode::Capture(Some(&mut captured_pid)),
+                        None,
                     );
                     // What the substitution's stages passed into the capture
                     // unchanged is part of the captured word's value.
                     if let Some(captured) =
                         std::mem::replace(&mut env.captured_values, outer_captured)
                     {
-                        producers.extend(captured.take());
+                        conversion.producers.extend(captured.take());
                     }
                     let eff_end = builder.effects_len() as u32;
                     if let Some(execution) = execution
@@ -1400,38 +878,104 @@ impl Shell<'_> {
                     {
                         builder.redirect_execution_stdout(execution);
                     }
+                    let mut produced = false;
                     if !structural_saturated
                         && let Some(execution) = execution
                         && let Some(stage) = self.substitution_producer(
                             builder, source, *span, execution, eff_start, eff_end,
                         )
                     {
-                        producers.push(FlowRef {
+                        conversion.producers.push(FlowRef {
                             stage: stage as u32,
                             port: Port::Stdout,
                         });
+                        produced = true;
                     }
                     let default_ifs = uses_default_ifs(env);
+                    let mut depends_on_absence = false;
                     let captured = execution
                         .filter(|_| !structural_saturated)
                         .and_then(|execution| {
-                            self.substitution_value(
-                                builder, env, source, execution, eff_start, eff_end, 0,
-                            )
+                            captured_pid.map(ResourceExpr::background_pid).or_else(|| {
+                                self.substitution_value(
+                                    builder,
+                                    env,
+                                    source,
+                                    execution,
+                                    eff_start,
+                                    eff_end,
+                                    0,
+                                    &mut fresh_path,
+                                    &mut depends_on_absence,
+                                )
+                            })
                         })
                         .filter(|value| {
                             !expand_variable_patterns
                                 || *quoted
                                 || unquoted_output_stays_one_word(value, tok, default_ifs)
+                                // A lone listing splits into its entry names
+                                // (`split_substitution_argv_fields`).
+                                || value.printed_entry_names_hidden().is_some()
+                                    && matches!(
+                                        tok.segs.as_slice(),
+                                        [Seg::CommandSub { quoted: false, .. }]
+                                    )
                         });
-                    // A PATH lookup also supplies a literal executable candidate
-                    // when this variable is subsequently used as a command head.
-                    if tok.segs.len() == 1
-                        && let Some(name) = command_v_target(source)
+                    // A function's output the value reader could not
+                    // establish reaches the word as the capture's stdout,
+                    // whatever the body's commands bound into it.
+                    if let Some(execution) = execution
+                        && captured.is_none()
+                        && !produced
+                        && builder.execution_function_output_unestablished(execution)
                     {
-                        alts.push(name);
+                        let node = self.span_node(builder, *span);
+                        let stage = builder.pending_flow_stage(FlowStage {
+                            execution: Some(execution),
+                            effects: (eff_start..eff_end).collect(),
+                            bindings: Vec::new(),
+                            provenance: vec![node],
+                        });
+                        conversion.producers.push(FlowRef {
+                            stage: stage as u32,
+                            port: Port::Stdout,
+                        });
                     }
-                    parts.push(
+                    if captured.is_some() && depends_on_absence {
+                        let node = self.span_node(builder, *span);
+                        builder.mark_value_from_absence(node);
+                        conversion.assign_nodes.push(node);
+                    }
+                    // A modeled create can still cover only the first mktemp
+                    // operand. An unmodeled operand can add a line to stdout.
+                    let boundary_end = builder.boundaries_len();
+                    if fresh_path == Some(true)
+                        && (boundary_end as u64 >= self.nest.limits.max_boundaries
+                            || (boundary_start..boundary_end).any(|index| {
+                                builder.boundary_at(index).is_some_and(|boundary| {
+                                    boundary.reason == BoundaryReason::UNRECOGNIZED_ARGUMENTS
+                                })
+                            }))
+                    {
+                        fresh_path = Some(false);
+                    }
+                    observed_file_capture |= matches!(captured, Some(ResourceExpr::Literal { .. }))
+                        && source.trim_start().starts_with("cat")
+                        && crate::shell::captured_file::captured_file_path(env, source).is_some();
+                    // A PATH lookup, or a tool that locates the program a name
+                    // selects, also supplies a literal executable candidate
+                    // when this variable is subsequently used as a command head,
+                    // including through `export NAME=$(...)`.
+                    if (tok.segs.len() == 1
+                        || parse::split_shell_assignment(tok)
+                            .is_some_and(|assign| assign.value.segs.len() == 1))
+                        && let Some(name) =
+                            command_v_target(source).or_else(|| locator_target(source))
+                    {
+                        conversion.alts.push(name);
+                    }
+                    conversion.parts.push(
                         captured
                             .map(|value| {
                                 WordPart::Value(
@@ -1444,8 +988,53 @@ impl Shell<'_> {
                     );
                 }
                 Seg::Arith { span } => match self.literal_arithmetic(env, *span) {
-                    Some(value) => parts.push(WordPart::Literal(value.to_string())),
+                    Some(value) => conversion.parts.push(WordPart::Literal(value.to_string())),
                     None => {
+                        // An expansion that assigns stores in this shell: one
+                        // assignment over known values stores its value, and
+                        // any other leaves the names it spells unknown.
+                        let text = self
+                            .source
+                            .get(span.start as usize..span.end as usize)
+                            .unwrap_or_default();
+                        let text = text
+                            .strip_prefix("$((")
+                            .and_then(|text| text.strip_suffix("))"))
+                            .unwrap_or(text);
+                        if super::arithmetic::may_assign(text) {
+                            let single = self
+                                .expand_arithmetic(env, text)
+                                .and_then(|expanded| {
+                                    super::arithmetic::arithmetic_assignments(&expanded)
+                                })
+                                .filter(|assignments| assignments.len() == 1)
+                                .and_then(|mut assignments| assignments.pop())
+                                .filter(|(name, _)| {
+                                    !env.readonly.contains(name)
+                                        && !env.arrays.contains_key(name)
+                                        && !env.vars.get(name).is_some_and(|entry| entry.nameref)
+                                });
+                            match single {
+                                Some((name, expression)) => {
+                                    conversion.pending_assigns.push(PendingAssign {
+                                        value: self
+                                            .evaluate_arithmetic(env, &expression)
+                                            .map(|value| value.to_string()),
+                                        name,
+                                        span: *span,
+                                    })
+                                }
+                                None => conversion.pending_assigns.extend(
+                                    super::arithmetic::arithmetic_counters(text)
+                                        .into_iter()
+                                        .map(|name| PendingAssign {
+                                            name,
+                                            value: None,
+                                            span: *span,
+                                        }),
+                                ),
+                            }
+                        }
                         self.opaque_boundary(
                             builder,
                             BoundaryReason::UNSUPPORTED_SHELL_SYNTAX,
@@ -1453,10 +1042,12 @@ impl Shell<'_> {
                             "arithmetic expansion",
                             *span,
                         );
-                        parts.push(WordPart::Unknown);
+                        conversion.parts.push(WordPart::Unknown);
                     }
                 },
                 Seg::ProcSub { span } => {
+                    // A process substitution can replace the shell's $!.
+                    env.jobs.last = None;
                     let raw = &self.source[span.start as usize..span.end as usize];
                     let source = &raw[2..raw.len() - 1];
                     if let Some(stage) = self.defer_process(builder, env, source, *span) {
@@ -1474,20 +1065,22 @@ impl Shell<'_> {
                             both: false,
                             read_effect: None,
                             write_effect: None,
+                            alternative_reads: (0, 0),
+                            alternative_writes: (0, 0),
                         });
                         if raw.starts_with('<')
-                            && let Some(content) = self.literal_process_output(env, source)
+                            && let Some((content, _)) = self.literal_process_output(env, source)
                         {
                             env.descriptors.insert(descriptor, content);
                         }
-                        producers.push(FlowRef {
+                        conversion.producers.push(FlowRef {
                             stage,
                             port: Port::Stdout,
                         });
-                        parts.push(WordPart::Literal("/dev/fd/".into()));
-                        parts.extend(descriptor_word(descriptor).parts);
+                        conversion.parts.push(WordPart::Literal("/dev/fd/".into()));
+                        conversion.parts.extend(descriptor_word(descriptor).parts);
                     } else {
-                        parts.push(WordPart::Unknown);
+                        conversion.parts.push(WordPart::Unknown);
                     }
                 }
             }
@@ -1513,10 +1106,10 @@ impl Shell<'_> {
                 }
                 if matches!(
                     seg,
-                    Seg::AllArgs { quoted: false } | Seg::ArrayAll { quoted: false, .. }
+                    Seg::AllArgs { quoted: false, .. } | Seg::ArrayAll { quoted: false, .. }
                 ) {
                     if !uses_default_ifs(env)
-                        || parts[start..].iter().any(|part| {
+                        || conversion.parts[start..].iter().any(|part| {
                             matches!(part, WordPart::Literal(value)
                                 if value.contains([' ', '\t', '\n']))
                         })
@@ -1529,38 +1122,78 @@ impl Shell<'_> {
                             tok.span,
                         );
                     }
-                    expand_variable_globs(&mut parts[start..], false);
-                    unquoted_expansions.push(start..parts.len());
+                    expand_unquoted_globs(&mut conversion.parts[start..], false);
+                    conversion
+                        .unquoted_expansions
+                        .push(start..conversion.parts.len());
                 }
             }
         }
-        if parts.iter().any(|part| matches!(part, WordPart::Glob(_))) {
-            for range in unquoted_expansions {
-                expand_variable_globs(&mut parts[range], true);
+        if conversion
+            .parts
+            .iter()
+            .any(|part| matches!(part, WordPart::Glob(_)))
+        {
+            for range in conversion.unquoted_expansions {
+                expand_unquoted_globs(&mut conversion.parts[range], true);
             }
         }
+        let WordConversion {
+            pending_assigns,
+            parts,
+            mut assign_nodes,
+            alts,
+            unresolved_default_override,
+            producers,
+            ..
+        } = conversion;
+        let shell_file = shell_file.and_then(|(range, binding, quoted, single_field)| {
+            let prefix = &parts[..range.start];
+            let suffix = &parts[range.end..];
+            if !prefix
+                .iter()
+                .chain(suffix)
+                .all(|part| matches!(part, WordPart::Literal(_)))
+            {
+                return None;
+            }
+            let selected = select_shell_scalar(
+                builder,
+                env,
+                &ResourceExpr::Parameter { name: binding },
+                quoted || single_field,
+            )?;
+            let selected_parts = prefix
+                .iter()
+                .cloned()
+                .chain(std::iter::once(WordPart::Value(selected)))
+                .chain(suffix.iter().cloned())
+                .collect();
+            Some(Box::new(ShellFile::Expansion {
+                parts: Word::new(selected_parts).parts,
+                single_field,
+            }))
+        });
         let mut word = expand_word_unions(
             parts,
             self.nest.limits.value_limits().max_cardinality,
             &mut || self.charge(builder, 1, 0, tok.span),
         )
         .unwrap_or_else(|| Word::new(vec![WordPart::Unknown]));
-        if env.nocaseglob
-            && word
-                .parts
-                .iter()
-                .any(|part| matches!(part, WordPart::Glob(_)))
+        if pathname_facts && expand_variable_patterns {
+            self.record_pathname_locales(builder, env, tok.span, &word);
+        }
+        self.glob_under_options(builder, env, tok.span, &mut word);
+        word.shell_file = shell_file;
+        if let Some(single_field) = fresh_path
+            && !expand_variable_patterns
+            && matches!(tok.segs.as_slice(), [Seg::CommandSub { .. }])
+            && matches!(word.parts.as_slice(), [WordPart::Value(_)])
         {
-            match self.case_insensitive_glob(builder, env, &word) {
-                Some(resolved) => word = resolved,
-                None => self.opaque_boundary(
-                    builder,
-                    BoundaryReason::UNSUPPORTED_SHELL_SYNTAX,
-                    BoundaryClass::Unsupported,
-                    "case-insensitive pathname expansion cannot be resolved against observed directory listings",
-                    tok.span,
-                ),
-            }
+            word.shell_file = Some(Box::new(ShellFile::Binding {
+                name: builder.shell_scalar_binding(),
+                single_field,
+            }));
         }
         // Fully literal words present their expanded text as argv;
         // symbolic words keep their recoverable source text.
@@ -1569,9 +1202,9 @@ impl Shell<'_> {
         });
         // The value classified for concealment is the whole word, or the
         // right-hand side when this word is a `NAME=` assignment (`export
-        // X=$(rev <<< mr)` reaches `convert` as the whole word, `X=...` scalar
+        // X=$(rev <<< mr)` reaches `convert_word` as the whole word, `X=...` scalar
         // assignment as the split value).
-        let value_word = parse::split_assignment(tok).map(|assign| assign.value);
+        let value_word = parse::split_shell_assignment(tok).map(|assign| assign.value);
         let value_segs = value_word
             .as_ref()
             .map_or(tok.segs.as_slice(), |value| value.segs.as_slice());
@@ -1580,7 +1213,43 @@ impl Shell<'_> {
         let captured_name_hidden = matches!(
             value_segs,
             [Seg::CommandSub { source, .. }] if substitution_hides_name(source, false)
+                && unmodeled_printer(self, builder, env, source).is_none()
         );
+        let transformed_name = matches!(
+            value_segs,
+            [Seg::Param {
+                transform: Some(_),
+                ..
+            }]
+        ) && word.as_literal().is_some();
+        let resolved_lookup = match value_segs {
+            [Seg::CommandSub { source, .. }] if captured_name_hidden => match &value_word {
+                Some(_) => word.split_assignment().is_some_and(|(_, value)| {
+                    resolved_path_lookup(self, builder, source, env, &value)
+                }),
+                None => resolved_path_lookup(self, builder, source, env, &word),
+            },
+            _ => false,
+        };
+        let captured_name = if resolved_lookup {
+            CapturedName::ObservedPathLookup
+        } else if observed_file_capture && matches!(value_segs, [Seg::CommandSub { .. }]) {
+            CapturedName::ObservedFile
+        } else if captured_name_hidden {
+            CapturedName::Hidden
+        } else {
+            CapturedName::Visible
+        };
+        let computed_capture = !resolved_lookup
+            && matches!(value_segs, [Seg::CommandSub { source, quoted, .. }]
+                if substitution_hides_name(source, *quoted)
+                    && unmodeled_printer(self, builder, env, source).is_none());
+        if computed_capture || transformed_name {
+            let node = self.span_node(builder, tok.span);
+            if builder.mark_request_computation(node) {
+                assign_nodes.push(node);
+            }
+        }
         // Inside the sourced file itself a value moves only into another of
         // the variables that file sets.
         if env.sourced_assignments.is_none() {
@@ -1599,558 +1268,103 @@ impl Shell<'_> {
                 tok.segs.as_slice(),
                 [Seg::CommandSub { quoted: false, .. }]
             ),
-            captured_name_hidden,
+            captured_name,
             quoted_substitution: matches!(
                 tok.segs.as_slice(),
                 [Seg::CommandSub { quoted: true, .. }]
             ),
-        }
-    }
-
-    /// Under `nocaseglob`, bash matches a pattern against the entries its
-    /// directory really holds, whatever their case. The case-sensitive path
-    /// manifest cannot certify that, but a complete host listing of the one
-    /// directory the final component searches can. The word resolves only when
-    /// exactly one entry matches; no listing, no match, several matches, or a
-    /// pattern this matching cannot fold keeps the boundary.
-    fn case_insensitive_glob(
-        &self,
-        builder: &PlanBuilder,
-        env: &ShellEnv,
-        word: &Word,
-    ) -> Option<Word> {
-        let [WordPart::Glob(pattern)] = word.parts.as_slice() else {
-            return None;
-        };
-        let (directory, name) = match pattern.rsplit_once('/') {
-            Some(("", name)) => (Some("/"), name),
-            Some((directory, name)) => (Some(directory), name),
-            None => (None, pattern.as_str()),
-        };
-        // Wildcards or escapes before the final component search more than one
-        // directory; a bracket expression does not survive case folding.
-        if directory.is_some_and(|directory| directory.contains(['*', '?', '[', '\\']))
-            || name.contains('[')
-            || !builder.is_host_realm()
-        {
-            return None;
-        }
-        let cwd = env.cwd.as_deref()?;
-        let searched = join_cwd(cwd, directory.unwrap_or("."));
-        if !searched.starts_with('/') {
-            return None;
-        }
-        let entries = self
-            .nest
-            .source_siblings(&format!("{}/{name}", searched.trim_end_matches('/')))?;
-        let folded = name.to_lowercase();
-        let mut matched = None;
-        for entry in &entries {
-            let entry = entry.rsplit('/').next().unwrap_or(entry);
-            if effinterp_proto::glob_match(&folded, &entry.to_lowercase()).ok()? {
-                if matched.is_some() {
-                    return None;
-                }
-                matched = Some(entry);
-            }
-        }
-        let entry = matched?;
-        Some(Word::literal(match directory {
-            Some("/") => format!("/{entry}"),
-            Some(directory) => format!("{directory}/{entry}"),
-            None => entry.to_owned(),
-        }))
-    }
-
-    /// A changed, unknown HOME may still name the home supplied by the host.
-    /// Tilde can also use the account home when HOME is unset; this does not
-    /// set HOME again or change what `$HOME` expands to.
-    pub(super) fn home_alternatives(&self, builder: &PlanBuilder, word: Word) -> Word {
-        if !builder.is_host_realm()
-            || word.as_literal().is_some()
-            || matches!(
-                crate::nest::word_resource(&word),
-                ResourceExpr::Concrete {
-                    identity: ResourceIdentity::FsPath { .. }
-                }
-            )
-        {
-            return word;
-        }
-        let home = match self.account_home(builder) {
-            Some(home) => Word::literal(home),
-            None if !self
-                .nest
-                .context
-                .is_some_and(|context| context.env_unset.contains("HOME")) =>
-            {
-                return Word::new(vec![WordPart::Env("HOME".into())]);
-            }
-            None => return word,
-        };
-        if matches!(word.parts.as_slice(), [WordPart::Union(alternatives)] if alternatives.contains(&home))
-        {
-            return word;
-        }
-        Word::new(vec![WordPart::Union(vec![word, home])])
-    }
-
-    fn account_home(&self, builder: &PlanBuilder) -> Option<String> {
-        if !builder.is_host_realm() {
-            return None;
-        }
-        self.nest
-            .context
-            .and_then(|context| context.env.get("HOME"))
-            .filter(|home| !home.is_empty())
-            .cloned()
-    }
-
-    fn expand_variable(
-        &self,
-        builder: &mut PlanBuilder,
-        env: &mut ShellEnv,
-        name: &str,
-        span: ShellSpan,
-        lone_env: bool,
-    ) -> VariableExpansion {
-        let mut expansion = VariableExpansion {
-            parts: Vec::new(),
-            assign_nodes: Vec::new(),
-            alts: Vec::new(),
-            unresolved_default_override: false,
-            producers: Vec::new(),
-        };
-        let Some(target) = env.reference_target(name) else {
-            self.opaque_boundary(
-                builder,
-                BoundaryReason::UNRESOLVED_SOURCE,
-                BoundaryClass::Unresolved,
-                "cyclic or unresolved nameref expansion",
-                span,
-            );
-            expansion.parts.push(WordPart::Unknown);
-            return expansion;
-        };
-        let name = target.as_str();
-        // A name the shell establishes is unset expands to nothing, so the
-        // read it still performs carries no value into the expanded word.
-        let substitutes_value = self.parameter_is_set(env, name, None, false) != Some(false);
-        if let Some(producer) = self.env_read(builder, env, name, span)
-            && substitutes_value
-        {
-            expansion.producers.push(producer);
-        }
-        // A `cd` that resolved links set PWD to the physical directory.
-        if name == "PWD" && !env.vars.contains_key(name) && env.physical_depth.is_some() {
-            let use_site = [self.span_node(builder, span)];
-            expansion
-                .parts
-                .push(match env.cwd_resource.clone().filter(|_| env.cwd_known) {
-                    Some(cwd) => {
-                        match crate::models::common::physical_directory(builder, &cwd, &use_site) {
-                            ResourceExpr::Unresolved { .. } => WordPart::Unknown,
-                            physical => WordPart::Value(physical),
-                        }
-                    }
-                    None => WordPart::Unknown,
-                });
-            return expansion;
-        }
-        // The shell maintains PWD itself, so a tracked directory is its value.
-        if name == "PWD" && !env.vars.contains_key(name) {
-            if env.cwd_known
-                && let Some(cwd) = env.cwd.clone()
-            {
-                expansion.parts.push(WordPart::Literal(cwd));
-                return expansion;
-            }
-            if env.pwd_is_cwd {
-                expansion.parts.push(match env.cwd_resource.clone() {
-                    Some(cwd) if env.cwd_known => WordPart::Value(cwd),
-                    _ => WordPart::Unknown,
-                });
-                return expansion;
-            }
-        }
-        // A name unbound on a loop body's first pass is still a use the next
-        // iteration's value can reach.
-        crate::shell::observed_producers::record_loop_read(
-            env.loop_reads.as_ref(),
-            name,
-            &env.arrays
-                .get(name)
-                .map_or(Vec::new(), ArrayValue::producers),
-        );
-        let Some(entry) = env.vars.get_mut(name) else {
-            // A bare `$f` on an array names its first element, `${f[0]}`.
-            match env.arrays.get(name) {
-                Some(ArrayValue::Definite(elements)) => {
-                    if let Some(element) = elements.first() {
-                        expansion
-                            .assign_nodes
-                            .push(self.span_node(builder, element.span));
-                        expansion.assign_nodes.extend(&element.assign_nodes);
-                        expansion
-                            .producers
-                            .extend(element.producers.iter().cloned());
-                        expansion.parts.extend(element.word.parts.iter().cloned());
-                    }
-                }
-                Some(ArrayValue::Unknown(read)) => {
-                    expansion.producers.extend(read.iter().cloned());
-                    expansion.parts.push(WordPart::Unknown);
-                }
-                Some(array @ ArrayValue::Alternatives(_)) => {
-                    expansion.producers.extend(array.producers());
-                    expansion.parts.push(WordPart::Unknown);
-                }
-                None => expansion.parts.push(WordPart::Env(name.to_string())),
-            }
-            return expansion;
-        };
-        expansion.unresolved_default_override = entry.unresolved_default_override;
-        let observed = entry.producers_in_condition(builder, &env.chain_held);
-        crate::shell::observed_producers::record_loop_read(
-            env.loop_reads.as_ref(),
-            name,
-            &observed,
-        );
-        expansion.producers.extend(observed);
-        expansion
-            .assign_nodes
-            .push(var_node(builder, self.scope, entry, &env.chain_held));
-        match (&entry.value, entry.word_in_condition(builder)) {
-            (Some(value), _) => expansion.parts.push(WordPart::Literal(value.clone())),
-            (None, Some(word)) => {
-                if lone_env
-                    && let [WordPart::Value(ResourceExpr::Property { base, name })] =
-                        word.parts.as_slice()
-                    && matches!(base.as_ref(), ResourceExpr::Parameter { name } if name == "PATH")
-                {
-                    expansion.alts.push(name.clone());
-                }
-                if lone_env && let [WordPart::Union(alternatives)] = word.parts.as_slice() {
-                    expansion.alts.extend(
-                        alternatives
-                            .iter()
-                            .filter_map(Word::as_literal)
-                            .map(str::to_string),
-                    );
-                }
-                expansion.parts.extend(word.parts.iter().cloned());
-            }
-            (None, None) => {
-                if lone_env {
-                    expansion
-                        .alts
-                        .extend(entry.may.iter().filter(|s| !s.is_empty()).cloned());
-                }
-                if name == "HOME" && !self.nest.tracks_host_context_environment() {
-                    expansion.parts.push(WordPart::Env("HOME".to_string()));
-                } else {
-                    expansion.parts.push(WordPart::Unknown);
-                }
-            }
-        }
-        if name == "HOME" {
-            expansion.parts = self
-                .home_alternatives(builder, Word::new(expansion.parts))
-                .parts;
-        }
-        expansion
-    }
-
-    /// The joined value of a `for` list, and whether the list is a fixed,
-    /// non-empty sequence of iterations. A glob is still matched against the
-    /// filesystem and may match nothing, so a list holding one names no
-    /// iteration that is certain to run.
-    pub(in crate::shell) fn finite_for_value(
-        &self,
-        builder: &mut PlanBuilder,
-        env: &mut ShellEnv,
-        values: &[WordTok],
-    ) -> (Option<Word>, Option<Vec<Word>>) {
-        let limits = self.nest.limits.value_limits();
-        // Every listed word was lexed, so the list's length is work the run
-        // did even when it is too wide to keep as a finite value.
-        if let Some(first) = values.first()
-            && !self.charge(builder, values.len() as u64, 0, first.span)
-        {
-            return (None, None);
-        }
-        if values.is_empty() || values.len() > limits.max_cardinality {
-            return (None, None);
-        }
-        // The words each iteration binds, when every one is fixed text; an
-        // unquoted leading `~` or a quoted variable such as `"$HOME"/.nah`
-        // may still expand to the environment's value, which quoting keeps
-        // one field.
-        let mut fixed = Some(Vec::with_capacity(values.len()));
-        let mut joined = Some(Vec::with_capacity(values.len()));
-        for value in values {
-            if !value
-                .segs
-                .iter()
-                .all(|seg| matches!(seg, Seg::Literal { .. } | Seg::Env { quoted: true, .. }))
-            {
-                return (None, None);
-            }
-            let converted = self.convert(builder, env, value, true, true);
-            match converted.word.parts.as_slice() {
-                [WordPart::Literal(value)] => {
-                    if let Some(joined) = &mut joined {
-                        joined.push(SemanticValue::literal(value.clone()));
-                    }
-                }
-                [WordPart::Glob(pattern)] => {
-                    fixed = None;
-                    if let Some(joined) = &mut joined {
-                        joined.push(SemanticValue::new(SemanticValueKind::Pattern {
-                            pattern: effinterp_proto::ResourcePattern::FsPath {
-                                glob: pattern.clone(),
-                                narrowing: Default::default(),
-                            },
-                        }));
-                    }
-                }
-                parts
-                    if parts
-                        .iter()
-                        .all(|part| matches!(part, WordPart::Literal(_) | WordPart::Env(_))) =>
-                {
-                    joined = None;
-                }
-                _ => return (None, None),
-            }
-            if let Some(fixed) = &mut fixed {
-                fixed.push(converted.word);
-            }
-        }
-        (
-            joined.and_then(|joined| for_value_word(join_branches(joined, limits))),
-            fixed,
-        )
-    }
-
-    fn parameter_word_literal(&self, env: &ShellEnv, source: &str) -> Option<String> {
-        if !source.contains('$') {
-            return Some(source.to_string());
-        }
-        let lexed = lex::lex(source);
-        let [Tok::Word(word)] = lexed.toks.as_slice() else {
-            return None;
-        };
-        if lexed.error.is_some() {
-            return None;
-        }
-        let mut value = String::new();
-        for segment in &word.segs {
-            match segment {
-                Seg::Literal { text, .. } => value.push_str(text),
-                Seg::Env { name, .. } => value.push_str(&self.parameter_literal(env, name, None)?),
-                Seg::Param {
-                    name,
-                    default,
-                    transform,
-                    ..
-                } => {
-                    let positional = name.parse::<u32>().ok();
-                    let mut part = if let Some(default) = default {
-                        let set = self.parameter_is_set(env, name, positional, default.colon)?;
-                        if default.error && !set {
-                            return None;
-                        }
-                        if default.alternate {
-                            if set {
-                                self.parameter_word_literal(env, &default.word)?
-                            } else {
-                                String::new()
-                            }
-                        } else if set {
-                            self.parameter_literal(env, name, positional)?
-                        } else {
-                            self.parameter_word_literal(env, &default.word)?
-                        }
-                    } else {
-                        self.parameter_literal(env, name, positional)?
-                    };
-                    if let Some(transform) = transform {
-                        part = apply_parameter_transform(part, transform, |name| {
-                            self.parameter_literal(env, name, name.parse().ok())
-                        })?;
-                    }
-                    value.push_str(&part);
-                }
-                Seg::Positional { index, .. } => value.push_str(&self.parameter_literal(
-                    env,
-                    &index.to_string(),
-                    Some(*index),
-                )?),
-                _ => return None,
-            }
-        }
-        Some(value)
-    }
-
-    pub(super) fn parameter_literal(
-        &self,
-        env: &ShellEnv,
-        name: &str,
-        positional: Option<u32>,
-    ) -> Option<String> {
-        if let Some(index) = positional {
-            return match index {
-                0 => env.argv0.as_ref().and_then(|arg| arg.word.as_literal()),
-                index => env
-                    .positional
-                    .as_ref()?
-                    .get(index as usize - 1)
-                    .and_then(|arg| arg.word.as_literal()),
-            }
-            .map(str::to_string);
-        }
-        let target = env.reference_target(name)?;
-        // An array name stands for its element 0.
-        if !env.vars.contains_key(&target)
-            && let Some(array) = env.arrays.get(&target)
-        {
-            return match array.definite()?.first() {
-                Some(element) => element.word.as_literal().map(str::to_string),
-                None => Some(String::new()),
-            };
-        }
-        if env.unset.contains(&target) {
-            return Some(String::new());
-        }
-        if let Some(entry) = env.vars.get(&target) {
-            return entry.script_set.then(|| entry.value.clone()).flatten();
-        }
-        if !self.nest.tracks_host_context_environment() {
-            return None;
-        }
-        Some(
-            self.nest
-                .context
-                .and_then(|context| context.env.get(&target))
-                .cloned()
-                .unwrap_or_default(),
-        )
-    }
-
-    /// Whether a name is set here, or None when the shell's own value for it
-    /// is unknown. `colon` also requires a non-empty value.
-    pub(super) fn parameter_is_set(
-        &self,
-        env: &ShellEnv,
-        name: &str,
-        positional: Option<u32>,
-        colon: bool,
-    ) -> Option<bool> {
-        let target = env.reference_target(name)?;
-        let name = target.as_str();
-        if let Some(index) = positional {
-            let argument = match index {
-                0 => env.argv0.as_ref().map(Some),
-                index => env
-                    .positional
-                    .as_ref()
-                    .map(|pos| pos.get(index as usize - 1)),
-            };
-            return match argument? {
-                Some(argument) => Some(!colon || argument.word.as_literal() != Some("")),
-                None => Some(false),
-            };
-        }
-        // An array name is set when its element 0 is.
-        if !env.vars.contains_key(name)
-            && let Some(array) = env.arrays.get(name)
-        {
-            return match array.definite()?.first() {
-                Some(element) if colon => element.word.as_literal().map(|value| !value.is_empty()),
-                Some(_) => Some(true),
-                None => Some(false),
-            };
-        }
-        if env.unset.contains(name) {
-            return (!env.startup_may_set.contains(name)).then_some(false);
-        }
-        if let Some(entry) = env.vars.get(name)
-            && entry.script_set
-        {
-            return entry
-                .value
-                .as_ref()
-                .map(|value| !colon || !value.is_empty());
-        }
-        if env.vars.contains_key(name) {
-            return None;
-        }
-        // Without a host environment the shell's inherited names are unknown,
-        // and a wrapper may have injected any name it does not show.
-        if !self.nest.tracks_host_context_environment()
-            || self.nest.injected_environment_node_for(name).is_some()
-        {
-            return None;
-        }
-        match self.nest.context.and_then(|context| context.env.get(name)) {
-            Some(value) => Some(!colon || !value.is_empty()),
-            None => Some(false),
+            expanded_writes: Some(builder.source_write_count()),
         }
     }
 }
 
-fn for_value_word(value: SemanticValue) -> Option<Word> {
-    match value.kind {
-        SemanticValueKind::Literal(value) => Some(Word::literal(value)),
-        SemanticValueKind::Pattern {
-            pattern: effinterp_proto::ResourcePattern::FsPath { glob: pattern, .. },
-        } => Some(Word::new(vec![WordPart::Glob(pattern)])),
-        SemanticValueKind::Union(alternatives) => Some(Word::new(vec![WordPart::Union(
-            alternatives
-                .into_iter()
-                .map(for_value_word)
-                .collect::<Option<Vec<_>>>()?,
-        )])),
-        _ => None,
+/// Keep the selected word distinct when binding, shell invocation or
+/// field-splitting options differ between two uses.
+fn select_unread_shell_scalar(
+    builder: &PlanBuilder,
+    env: &ShellEnv,
+    part: &mut WordPart,
+    quoted: bool,
+) {
+    let WordPart::Value(ResourceExpr::Property { base, name }) = part else {
+        return;
+    };
+    if name != "shell.scalar" {
+        return;
     }
+    *part =
+        select_shell_scalar(builder, env, base, quoted).map_or(WordPart::Unknown, WordPart::Value);
 }
 
-// Pathname expansion follows parameter expansion only outside quotes. Keep
-// finite alternatives so each bound value retains its own wildcard syntax.
-// Inside a pattern, all unquoted expansion bytes (including escapes and class
-// delimiters) participate in that syntax, even without their own wildcard.
-fn expand_variable_globs(parts: &mut [WordPart], in_pattern: bool) {
-    for part in parts {
-        match part {
-            WordPart::Literal(value) if in_pattern || value.contains(['*', '?', '[']) => {
-                *part = WordPart::Glob(std::mem::take(value));
-            }
-            // A descriptor number is one digit string: it never splits into
-            // fields and holds no pattern character.
-            WordPart::Value(ResourceExpr::Parameter { name })
-                if name.starts_with(DESCRIPTOR_PARAMETER) => {}
-            // Captured resources are not shell fields: their bytes may split or
-            // expand into pathnames. Preserve them only in quoted expansions.
-            WordPart::Value(_) => *part = WordPart::Unknown,
-            WordPart::Union(alternatives) => {
-                for alternative in alternatives {
-                    expand_variable_globs(&mut alternative.parts, in_pattern);
-                }
-            }
-            _ => {}
-        }
+fn select_shell_scalar(
+    builder: &PlanBuilder,
+    env: &ShellEnv,
+    base: &ResourceExpr,
+    quoted: bool,
+) -> Option<ResourceExpr> {
+    let globignore = (!quoted).then(|| env.vars.get("GLOBIGNORE")).flatten();
+    if globignore.is_some_and(|entry| entry.value.is_none()) {
+        return None;
     }
+    let ifs = if quoted {
+        Some(String::new())
+    } else {
+        effective_ifs(env)
+    };
+    ifs.map(|ifs| ResourceExpr::Property {
+        base: Box::new(ResourceExpr::Parameter {
+            name: effinterp_proto::stable_hash(
+                "effinterp/shell-expansion/v1",
+                &(
+                    base,
+                    builder.current_execution(),
+                    builder.condition_call(),
+                    quoted,
+                    ifs,
+                    env.nullglob,
+                    env.failglob,
+                    env.nocaseglob,
+                    env.dotglob,
+                    globignore.and_then(|entry| entry.value.as_deref()),
+                    env.zsh_word_split,
+                    env.zsh_glob_subst,
+                ),
+            ),
+        }),
+        name: "shell.expansion".into(),
+    })
 }
 
 /// Distribute complete-word alternatives through surrounding shell word
 /// segments before resource lowering sees the result. An expansion wider than
 /// `max_cardinality` returns `None` so the caller can widen the word.
 fn expand_word_unions(
-    parts: Vec<WordPart>,
+    mut parts: Vec<WordPart>,
     max_cardinality: usize,
     charge_alternative: &mut impl FnMut() -> bool,
 ) -> Option<Word> {
+    // An empty capture is still a value the shell can bind. Only split it
+    // into words when adjacent text can turn the empty alternative into a
+    // separate operand spelling.
+    if parts.len() > 1 {
+        for part in &mut parts {
+            if let WordPart::Value(ResourceExpr::Union { alternatives }) = part
+                && alternatives.iter().any(is_empty_output)
+            {
+                *part = WordPart::Union(
+                    alternatives
+                        .iter()
+                        .map(|value| match value {
+                            ResourceExpr::Literal { value } if value.is_empty() => {
+                                Word::literal("")
+                            }
+                            value => Word::new(vec![WordPart::Value(value.clone())]),
+                        })
+                        .collect(),
+                );
+            }
+        }
+    }
     let Some((index, alternatives)) = parts.iter().enumerate().find_map(|(index, part)| {
         let WordPart::Union(alternatives) = part else {
             return None;
@@ -2164,9 +1378,12 @@ fn expand_word_unions(
                     part,
                     WordPart::Literal(_)
                         | WordPart::Glob(_)
-                        | WordPart::Value(ResourceExpr::Concrete {
-                            identity: ResourceIdentity::FsPath { .. }
-                        })
+                        | WordPart::Value(
+                            ResourceExpr::Literal { .. }
+                                | ResourceExpr::Concrete {
+                                    identity: ResourceIdentity::FsPath { .. }
+                                }
+                        )
                 )
             })
         {
@@ -2174,9 +1391,12 @@ fn expand_word_unions(
                 .iter()
                 .map(|part| match part {
                     WordPart::Literal(value)
-                    | WordPart::Value(ResourceExpr::Concrete {
-                        identity: ResourceIdentity::FsPath { path: value },
-                    }) => crate::paths::escape_fs_glob_path(value),
+                    | WordPart::Value(
+                        ResourceExpr::Literal { value }
+                        | ResourceExpr::Concrete {
+                            identity: ResourceIdentity::FsPath { path: value },
+                        },
+                    ) => crate::paths::escape_fs_glob_path(value),
                     WordPart::Glob(value) => value.clone(),
                     _ => unreachable!(),
                 })
@@ -2208,525 +1428,31 @@ fn expand_word_unions(
     Some(Word::new(vec![WordPart::Union(expanded)]))
 }
 
-/// Whether captured output used unquoted stays one known word. The output
-/// splits into fields and expands as a pattern, so only text that does neither
-/// under the default IFS stays one word, and empty text only beside literal
-/// text, as `re$(printf set)$(printf '')` is `reset`.
-fn unquoted_output_stays_one_word(value: &ResourceExpr, tok: &WordTok, default_ifs: bool) -> bool {
-    let literal_field = tok
-        .segs
-        .iter()
-        .any(|seg| matches!(seg, Seg::Literal { text, quoted } if *quoted || !text.is_empty()));
-    default_ifs
-        && matches!(value, ResourceExpr::Literal { value: text }
-            | ResourceExpr::Concrete {
-                identity: ResourceIdentity::FsPath { path: text },
-            }
-        if (literal_field || !text.is_empty())
-            && !text.contains(|character: char| {
-                character.is_whitespace() || "*?[".contains(character)
-            }))
+fn is_empty_output(value: &ResourceExpr) -> bool {
+    matches!(value, ResourceExpr::Literal { value } if value.is_empty())
 }
 
-pub(super) fn var_node(
-    builder: &mut PlanBuilder,
-    scope: Option<ProvenanceRef>,
-    entry: &mut VarEntry,
-    held: &[effinterp_proto::Condition],
-) -> ProvenanceRef {
-    let node = *entry.node.get_or_insert_with(|| {
-        let mut antecedents = scope.iter().copied().collect::<Vec<_>>();
-        antecedents.extend(&entry.antecedents);
-        builder.node(
-            ProvenanceKind::SourceSpan {
-                start: entry.span.start,
-                end: entry.span.end,
-            },
-            &antecedents,
-        )
-    });
-    let producers = entry.producers_in_condition(builder, held);
-    builder.register_environment_value_producers(node, &producers);
-    node
-}
-
-pub(super) fn uses_default_ifs(env: &ShellEnv) -> bool {
-    effective_ifs(env).as_deref() == Some(" \t\n")
-}
-
-fn field_split_expansion(token: &WordTok, command_head: bool) -> bool {
-    matches!(
-        token.segs.as_slice(),
-        [Seg::Env { quoted: false, .. }]
-            | [Seg::Positional { quoted: false, .. }]
-            | [Seg::Param {
-                default: Some(_),
-                quoted: false,
-                ..
-            }]
-    ) || command_head
-        && matches!(
-            token.segs.as_slice(),
-            [Seg::Param {
-                transform: Some(_),
-                quoted: false,
-                ..
-            }]
-        )
-}
-
-/// The fields of a word that joins unquoted literal text with an unquoted
-/// `$IFS`, as `rm${IFS}-rf${IFS}/` does, split on the effective IFS. Under a
-/// custom IFS the same word (`IFS=,; rm${IFS}-rf${IFS}/`) still splits, since
-/// each expansion contributes the delimiter it names.
-pub(super) fn ifs_joined_fields(tok: &WordTok, ifs: &str) -> Option<Vec<String>> {
-    if parse::split_assignment(tok).is_some() {
-        return None;
-    }
-    // Only characters an expansion produced are subject to field splitting;
-    // literal characters (a literal `/` in `rm${IFS}-rf${IFS}/`) stay in their
-    // field even when they are IFS characters.
-    let mut pieces = Vec::new();
-    let mut joined = false;
-    for seg in &tok.segs {
-        match seg {
-            // Tilde expansion precedes field splitting, so a split field
-            // would not expand one.
-            Seg::Literal {
-                text,
-                quoted: false,
-            } if !text.contains('~') => pieces.push(WordPiece {
-                text,
-                splits: false,
-                quoted: false,
-            }),
-            Seg::Env {
-                name,
-                quoted: false,
-            } if name == "IFS" => {
-                joined = true;
-                pieces.push(WordPiece {
-                    text: ifs,
-                    splits: true,
-                    quoted: false,
-                });
-            }
-            _ => return None,
-        }
-    }
-    if !joined {
-        return None;
-    }
-    let fields = split_expanded_fields(&pieces, ifs)
-        .0
-        .into_iter()
-        .map(|runs| runs.into_iter().map(|(text, _)| text).collect())
-        .collect::<Vec<String>>();
-    (fields.len() > 1).then_some(fields)
-}
-
-/// A word joining literal text with an unquoted command substitution, whose
-/// known output field splitting can read. A variable in it must hold a
-/// definite value that reads as literal text: unquoted, one that neither
-/// splits nor expands as a pattern. A pattern or tilde in unquoted literal
-/// text, or an assignment-shaped word, keeps the conservative reading.
-pub(super) fn splits_substitution_output(tok: &WordTok, env: &ShellEnv) -> bool {
-    let ifs = effective_ifs(env).unwrap_or_default();
-    parse::split_assignment(tok).is_none()
-        && tok
-            .segs
-            .iter()
-            .any(|seg| matches!(seg, Seg::CommandSub { quoted: false, .. }))
-        && tok.segs.iter().all(|seg| match seg {
-            Seg::CommandSub { .. } | Seg::Literal { quoted: true, .. } => true,
-            Seg::Literal {
-                text,
-                quoted: false,
-            } => !text.contains('~') && !is_pattern_text(text),
-            Seg::Env { name, quoted } => definite_value(env, name).is_some_and(|value| {
-                *quoted
-                    || !value.is_empty()
-                        && !value.contains(|character: char| {
-                            ifs.contains(character) || "*?[".contains(character)
-                        })
-            }),
-            _ => false,
-        })
-}
-
-/// The value a script variable holds on every path here.
-fn definite_value(env: &ShellEnv, name: &str) -> Option<String> {
-    env.reference_target(name)
-        .and_then(|name| env.vars.get(&name))
-        .and_then(|entry| entry.value.clone())
-}
-
-/// The fields of a word `splits_substitution_output` accepts, once its
-/// substitutions are converted: every substitution's output must be known
-/// text. Unquoted output splits on the IFS; literal text, variables and
-/// quoted output do not. Each field keeps which of its text was quoted.
-///
-/// Returns one reading, or two where Bash versions disagree: where a
-/// delimiter split the word, Bash 3.2 drops a field holding only empty quoted
-/// text (`""$(printf ' reset')` is `reset`) and Bash 5 keeps it (`"" reset`).
-/// Either can be the destructive one (`git -C $(printf ' ')"" reset --hard`
-/// resets in Bash 5), so both are analysed.
-fn substitution_output_fields(
-    word: &Word,
-    tok: &WordTok,
-    env: &ShellEnv,
-    ifs: &str,
-) -> Option<Vec<Vec<FieldRuns>>> {
-    // Literal text and variable values join into literal parts; the other
-    // parts are the substitutions' outputs, in order.
-    let mut outputs = word
-        .parts
-        .iter()
-        .filter(|part| !matches!(part, WordPart::Literal(_)));
-    let mut texts = Vec::new();
-    for seg in &tok.segs {
-        texts.push(match seg {
-            Seg::Literal { text, quoted } => (text.clone(), false, *quoted),
-            Seg::Env { name, quoted } => (definite_value(env, name)?, false, *quoted),
-            Seg::CommandSub { quoted, .. } => match outputs.next()? {
-                WordPart::Value(ResourceExpr::Literal { value }) => {
-                    (value.clone(), !quoted, *quoted)
-                }
-                _ => return None,
-            },
-            _ => return None,
-        });
-    }
-    if outputs.next().is_some() {
-        return None;
-    }
-    let pieces = texts
-        .iter()
-        .map(|(text, splits, quoted)| WordPiece {
-            text,
-            splits: *splits,
-            quoted: *quoted,
-        })
-        .collect::<Vec<_>>();
-    let (fields, split) = split_expanded_fields(&pieces, ifs);
-    // A field a delimiter made empty has no runs; it is no quoted null.
-    let dropped = fields
-        .iter()
-        .filter(|runs| runs.is_empty() || runs.iter().any(|(text, _)| !text.is_empty()))
-        .cloned()
-        .collect::<Vec<_>>();
-    Some(if split && dropped != fields {
-        vec![fields, dropped]
-    } else {
-        vec![fields]
-    })
-}
-
-/// The word one split field makes. Only unquoted text is pattern syntax: a
-/// field with an unquoted `*`, `?` or bracket expression is a pattern in which
-/// quoted text is escaped, so `$(printf '[')"!"$(printf 'w]')` lists `!` and
-/// `w`. An unquoted `[` that no `]` closes is literal text. A field whose
-/// bracket expression quotes part of a `[:class:]`, `[=c=]` or `[.c.]` is
-/// unknown.
-///
-/// An unquoted backslash from output is unknown wherever the field may be a
-/// pattern: beside quoted text Bash 3.2 and 5 read it differently, and it can
-/// make the field a pattern when no other pattern character is unquoted.
-fn field_word(runs: &[(String, bool)]) -> Word {
-    let chars = runs
-        .iter()
-        .flat_map(|(text, quoted)| text.chars().map(move |character| (character, *quoted)))
-        .collect::<Vec<_>>();
-    if chars.contains(&('\\', false))
-        && chars
-            .iter()
-            .any(|&(character, quoted)| quoted || matches!(character, '*' | '?' | '['))
-    {
-        return Word::new(vec![WordPart::Unknown]);
-    }
-    let escape = |pattern: &mut String, character: char| {
-        if matches!(character, '*' | '?' | '[' | ']' | '\\') {
-            pattern.push('\\');
-        }
-        pattern.push(character);
-    };
-    let mut pattern = String::new();
-    let mut wildcard = false;
-    let mut index = 0;
-    while let Some(&(character, quoted)) = chars.get(index) {
-        index += 1;
-        match character {
-            _ if quoted => escape(&mut pattern, character),
-            '*' | '?' => {
-                wildcard = true;
-                pattern.push(character);
-            }
-            '[' => match bracket_expression(&chars[index - 1..]) {
-                Some(Some((length, text))) => {
-                    wildcard = true;
-                    pattern.push_str(&text);
-                    index += length - 1;
-                }
-                Some(None) => return Word::new(vec![WordPart::Unknown]),
-                None => escape(&mut pattern, character),
-            },
-            _ => escape(&mut pattern, character),
-        }
-    }
-    if wildcard {
-        Word::new(vec![WordPart::Glob(pattern)])
-    } else {
-        Word::literal(
-            chars
+/// Reuse a captured file's identity for the file itself or a path under it.
+/// Appended name text can select a sibling, and a parent component can leave it.
+fn stays_within_captured_path(suffix: &[Seg]) -> bool {
+    let text = match suffix {
+        [] => return true,
+        [Seg::Literal { text, .. }] => Cow::Borrowed(text.as_str()),
+        segments => {
+            let Some(text) = segments
                 .iter()
-                .map(|(character, _)| character)
-                .collect::<String>(),
-        )
-    }
-}
-
-/// The bracket expression an unquoted `[` opens at the start of `chars`, as
-/// its length and pattern text: `None` when no `]` closes it, so the `[` is
-/// literal, and `Some(None)` when a class, equivalence class or collating
-/// symbol in it quotes part of its syntax. Quoted members are escaped, so a
-/// quoted `!` does not negate and a quoted `-` makes no range. A class's own
-/// `]` does not close the expression.
-#[allow(clippy::option_option)]
-fn bracket_expression(chars: &[(char, bool)]) -> Option<Option<(usize, String)>> {
-    let mut text = String::from("[");
-    let mut index = 1;
-    if let Some(&(negation @ ('!' | '^'), false)) = chars.get(index) {
-        text.push(negation);
-        index += 1;
-    }
-    // A `]` first in the expression is one of its members.
-    let mut first = true;
-    loop {
-        let &(character, quoted) = chars.get(index)?;
-        if character == ']' && !quoted && !first {
-            text.push(']');
-            return Some(Some((index + 1, text)));
-        }
-        first = false;
-        if quoted {
-            text.push('\\');
-            text.push(character);
-            index += 1;
-            continue;
-        }
-        if character == '['
-            && let Some(&(delimiter @ (':' | '=' | '.'), _)) = chars.get(index + 1)
-            && let Some(end) = (index + 2..chars.len().saturating_sub(1))
-                .find(|&end| chars[end].0 == delimiter && chars[end + 1].0 == ']')
-        {
-            if chars[index..=end + 1].iter().any(|&(_, quoted)| quoted) {
-                return Some(None);
-            }
-            text.extend(
-                chars[index..=end + 1]
-                    .iter()
-                    .map(|&(character, _)| character),
-            );
-            index = end + 2;
-            continue;
-        }
-        text.push(character);
-        index += 1;
-    }
-}
-
-/// One split field's text in runs, each marked quoted or not.
-type FieldRuns = Vec<(String, bool)>;
-
-/// One stretch of a word's text before field splitting: whether field
-/// splitting reads it (unquoted expansion output) and whether it is quoted,
-/// which keeps it out of pattern syntax.
-struct WordPiece<'a> {
-    text: &'a str,
-    splits: bool,
-    quoted: bool,
-}
-
-/// Field splitting of one word's pieces. Only text from a splitting piece
-/// delimits; any other piece makes a field even when it is empty. A word with
-/// no such piece whose expansions hold only delimiters yields no field. Each
-/// field is its text in runs, each marked quoted or not. Also returns whether
-/// a delimiter split the word.
-fn split_expanded_fields(pieces: &[WordPiece], ifs: &str) -> (Vec<FieldRuns>, bool) {
-    fn push(field: &mut FieldRuns, text: &str, quoted: bool) {
-        match field.last_mut() {
-            Some((run, run_quoted)) if *run_quoted == quoted => run.push_str(text),
-            _ => field.push((text.to_string(), quoted)),
-        }
-    }
-    let mut fields = Vec::new();
-    let mut current = Vec::new();
-    let mut have_field = false;
-    // The non-whitespace delimiters in the run of delimiter characters being
-    // read, or `None` outside a run. Runs of IFS whitespace are one separator;
-    // each non-whitespace IFS character separates, so a run of N
-    // non-whitespace delimiters leaves N-1 empty fields between them.
-    let mut run: Option<usize> = None;
-    let mut split = false;
-    fn end_run(
-        run: &mut Option<usize>,
-        fields: &mut Vec<FieldRuns>,
-        current: &mut FieldRuns,
-        have_field: &mut bool,
-    ) {
-        let Some(non_whitespace) = run.take() else {
-            return;
-        };
-        if *have_field || non_whitespace >= 1 {
-            // A field a non-whitespace delimiter ends is a field even when
-            // only empty quoted text precedes it.
-            if non_whitespace >= 1 && current.iter().all(|(text, _)| text.is_empty()) {
-                current.clear();
-            }
-            fields.push(std::mem::take(current));
-            *have_field = false;
-        }
-        for _ in 1..non_whitespace {
-            fields.push(Vec::new());
-        }
-    }
-    for piece in pieces {
-        if !piece.splits {
-            end_run(&mut run, &mut fields, &mut current, &mut have_field);
-            push(&mut current, piece.text, piece.quoted);
-            have_field = true;
-            continue;
-        }
-        for c in piece.text.chars() {
-            if ifs.contains(c) {
-                split = true;
-                run = Some(run.unwrap_or(0) + usize::from(!c.is_ascii_whitespace()));
-            } else {
-                end_run(&mut run, &mut fields, &mut current, &mut have_field);
-                push(&mut current, c.encode_utf8(&mut [0; 4]), piece.quoted);
-                have_field = true;
-            }
-        }
-    }
-    end_run(&mut run, &mut fields, &mut current, &mut have_field);
-    if have_field {
-        fields.push(current);
-    }
-    (fields, split)
-}
-
-pub(super) fn effective_ifs(env: &ShellEnv) -> Option<String> {
-    match env.vars.get("IFS") {
-        Some(entry) if entry.script_may_set => entry.value.clone(),
-        _ => Some(" \t\n".into()),
-    }
-}
-
-pub(super) fn split_ifs_fields(value: &str, ifs: &str) -> Vec<String> {
-    if value.is_empty() {
-        return Vec::new();
-    }
-    if ifs.is_empty() {
-        return vec![value.to_string()];
-    }
-    let whitespace = |character: char| character.is_ascii_whitespace() && ifs.contains(character);
-    let non_whitespace = |character: char| ifs.contains(character) && !whitespace(character);
-    if !ifs.chars().any(non_whitespace) {
-        return value
-            .split(whitespace)
-            .filter(|field| !field.is_empty())
-            .map(str::to_string)
-            .collect();
-    }
-    let segments = value.split(non_whitespace).collect::<Vec<_>>();
-    let last = segments.len().saturating_sub(1);
-    let mut fields = Vec::new();
-    for (index, segment) in segments.into_iter().enumerate() {
-        let split = segment
-            .split(whitespace)
-            .filter(|field| !field.is_empty())
-            .map(str::to_string)
-            .collect::<Vec<_>>();
-        if split.is_empty() {
-            if segment.is_empty() && index < last {
-                fields.push(String::new());
-            }
-        } else {
-            fields.extend(split);
-        }
-    }
-    fields
-}
-
-/// `lookup` reads the variable an indirect expansion names.
-fn apply_parameter_transform(
-    value: String,
-    transform: &ParamTransform,
-    lookup: impl Fn(&str) -> Option<String>,
-) -> Option<String> {
-    Some(match transform {
-        ParamTransform::Indirect => lookup(&value)?,
-        // Characters beyond ASCII count by the shell's locale.
-        ParamTransform::Substring { .. } if !value.is_ascii() => return None,
-        ParamTransform::Substring { offset, length } => {
-            let end = match *length {
-                None => value.len(),
-                Some(length) if length >= 0 => offset.saturating_add(usize::try_from(length).ok()?),
-                // Counting back past the offset is an expansion error.
-                Some(length) => value
-                    .len()
-                    .checked_sub(usize::try_from(length.unsigned_abs()).ok()?)
-                    .filter(|end| end >= offset)?,
+                .map(|segment| match segment {
+                    Seg::Literal { text, .. } => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect::<Option<String>>()
+            else {
+                return false;
             };
-            value
-                .get(*offset.min(&value.len())..end.min(value.len()))
-                .unwrap_or_default()
-                .to_string()
+            Cow::Owned(text)
         }
-        ParamTransform::RemovePrefix { pattern } => value
-            .strip_prefix(pattern)
-            .map(str::to_string)
-            .unwrap_or(value),
-        ParamTransform::RemoveSuffix { pattern } => value
-            .strip_suffix(pattern)
-            .map(str::to_string)
-            .unwrap_or(value),
-        ParamTransform::Replace {
-            pattern,
-            replacement,
-            all: true,
-        } => value.replace(pattern, replacement),
-        ParamTransform::Replace {
-            pattern,
-            replacement,
-            all: false,
-        } => value.replacen(pattern, replacement, 1),
-        ParamTransform::CaseModify {
-            upper,
-            all,
-            pattern,
-        } => {
-            let mut modified = String::with_capacity(value.len());
-            for (index, character) in value.chars().enumerate() {
-                // The pattern is tested against each single character.
-                let selected = (*all || index == 0)
-                    && pattern.as_deref().is_none_or(|pattern| {
-                        pattern.len() == character.len_utf8() && pattern.starts_with(character)
-                    });
-                if !selected {
-                    modified.push(character);
-                } else if !character.is_ascii() {
-                    // Case mapping beyond ASCII depends on the shell's locale.
-                    return None;
-                } else if *upper {
-                    modified.push(character.to_ascii_uppercase());
-                } else {
-                    modified.push(character.to_ascii_lowercase());
-                }
-            }
-            modified
-        }
-    })
+    };
+    text.starts_with('/') && !text.split('/').any(|component| component == "..")
 }
 
 /// If `source` is a `command -v`/`-V` lookup of a literal name, that name.
@@ -2746,4 +1472,41 @@ fn command_v_target(source: &str) -> Option<String> {
         }
     }
     None
+}
+
+/// Read the literal argv of one substitution that leaves stdout and PATH alone.
+fn locator_target(source: &str) -> Option<String> {
+    use crate::shell::lex;
+    use crate::shell::parse::ShellItem;
+    let lexed = lex::lex(source);
+    if lexed.error.is_some() {
+        return None;
+    }
+    let items = parse::parse_shell_items(&lexed.toks, source.len() as u32);
+    let [
+        ShellItem::Pipeline {
+            cmds,
+            short_circuit: None,
+            ..
+        },
+    ] = items.as_slice()
+    else {
+        return None;
+    };
+    let [cmd] = cmds.as_slice() else {
+        return None;
+    };
+    if cmd.assignments.iter().any(|assign| assign.name == "PATH")
+        || cmd.redirs.iter().any(|redir| redir.fd != Some(2))
+    {
+        return None;
+    }
+    let words = cmd
+        .words
+        .iter()
+        .map(parse::command_name_text)
+        .collect::<Option<Vec<_>>>()?;
+    let (program, arguments) = words.split_first()?;
+    let arguments = arguments.iter().map(String::as_str).collect::<Vec<_>>();
+    crate::program_roles::locator::located_program(program, &arguments).map(str::to_owned)
 }

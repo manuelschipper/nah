@@ -1,12 +1,8 @@
-//! Slow-changing context and guard identity contracts.
+//! Slow-changing context and guard settings contracts.
 
-use crate::observation::Observation;
-use crate::observation::ProjectGuardDeclaration;
 use serde::Deserialize;
 use serde::Serialize;
-use std::collections::BTreeSet;
-
-pub const MAX_GUARD_NAME_BYTES: usize = 64;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(transparent)]
@@ -25,32 +21,6 @@ impl SchemaVersion {
 }
 
 impl<'de> Deserialize<'de> for SchemaVersion {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        Self::new(u32::deserialize(deserializer)?).map_err(serde::de::Error::custom)
-    }
-}
-
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize)]
-#[serde(transparent)]
-pub struct ExecProtocolVersion(u32);
-
-impl ExecProtocolVersion {
-    pub const V1: Self = Self(1);
-    pub const V2: Self = Self(2);
-
-    pub fn new(value: u32) -> Result<Self, CtxError> {
-        nonzero_version(value).map(Self)
-    }
-
-    pub const fn value(self) -> u32 {
-        self.0
-    }
-}
-
-impl<'de> Deserialize<'de> for ExecProtocolVersion {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
         D: serde::Deserializer<'de>,
@@ -131,311 +101,164 @@ fn windows_device_namespace(value: &str) -> bool {
         || value.starts_with("//./")
 }
 
+/// One of the nine guards of the taxonomy, named for what it protects: a
+/// group of shipped rules, with no setting of its own. `self` is Nah's own
+/// self-protection, which has no rule switches and cannot be turned off.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Guard {
+    Work,
+    Machine,
+    RemoteCode,
+    Infrastructure,
+    Secrets,
+    Exfiltration,
+    UntrustedCode,
+    Persistence,
+    #[serde(rename = "self")]
+    SelfProtection,
+}
+
+impl Guard {
+    /// Every guard, in catalog order.
+    pub const ALL: [Self; 9] = [
+        Self::Work,
+        Self::Machine,
+        Self::RemoteCode,
+        Self::Infrastructure,
+        Self::Secrets,
+        Self::Exfiltration,
+        Self::UntrustedCode,
+        Self::Persistence,
+        Self::SelfProtection,
+    ];
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Work => "work",
+            Self::Machine => "machine",
+            Self::RemoteCode => "remote-code",
+            Self::Infrastructure => "infrastructure",
+            Self::Secrets => "secrets",
+            Self::Exfiltration => "exfiltration",
+            Self::UntrustedCode => "untrusted-code",
+            Self::Persistence => "persistence",
+            Self::SelfProtection => "self",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|guard| guard.name() == name)
+    }
+
+    /// The guard a `guard/rule` ID names.
+    pub fn of_rule(rule: &str) -> Option<Self> {
+        Self::from_name(rule.split_once('/')?.0)
+    }
+
+    /// Whether the guard holds rules the operator can switch.
+    pub const fn configurable(self) -> bool {
+        !matches!(self, Self::SelfProtection)
+    }
+}
+
+/// The operator's switch of one rule: on or off, whatever the rule's
+/// factory default.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
-pub enum GuardScope {
-    User,
-    Project,
+pub enum RuleSwitch {
+    On,
+    Off,
 }
 
-#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize)]
-#[serde(transparent)]
-pub struct TrustedRootId(String);
-
-impl TrustedRootId {
-    pub fn new(value: impl Into<String>) -> Result<Self, CtxError> {
-        non_empty_ctx_identifier(value).map(Self)
-    }
-
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
-impl<'de> Deserialize<'de> for TrustedRootId {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        Self::new(String::deserialize(deserializer)?).map_err(serde::de::Error::custom)
-    }
-}
-
-#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize)]
-#[serde(transparent)]
-pub struct ContentHash(String);
-
-impl ContentHash {
-    pub fn new(value: impl Into<String>) -> Result<Self, CtxError> {
-        let value = value.into();
-        if value.len() == 64
-            && value
-                .bytes()
-                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-        {
-            Ok(Self(value))
-        } else {
-            Err(CtxError::InvalidContentHash)
+impl RuleSwitch {
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::On => "on",
+            Self::Off => "off",
         }
     }
 
-    pub fn as_str(&self) -> &str {
-        &self.0
+    pub const fn of(on: bool) -> Self {
+        if on { Self::On } else { Self::Off }
     }
 }
 
-impl<'de> Deserialize<'de> for ContentHash {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        Self::new(String::deserialize(deserializer)?).map_err(serde::de::Error::custom)
-    }
-}
-
-#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize)]
-pub struct GuardIdentity {
-    scope: GuardScope,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    trusted_root: Option<TrustedRootId>,
-    name: String,
-}
-
-#[derive(Deserialize)]
-struct RawGuardIdentity {
-    scope: GuardScope,
-    #[serde(default)]
-    trusted_root: Option<TrustedRootId>,
-    name: String,
-}
-
-impl<'de> Deserialize<'de> for GuardIdentity {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        let raw = RawGuardIdentity::deserialize(deserializer)?;
-        match (raw.scope, raw.trusted_root) {
-            (GuardScope::User, None) => Self::user(raw.name),
-            (GuardScope::Project, Some(root)) => Self::project(root, raw.name),
-            _ => Err(CtxError::InvalidIdentity),
-        }
-        .map_err(serde::de::Error::custom)
-    }
-}
-
-impl GuardIdentity {
-    pub fn user(name: impl Into<String>) -> Result<Self, CtxError> {
-        Ok(Self {
-            scope: GuardScope::User,
-            trusted_root: None,
-            name: guard_name(name)?,
-        })
-    }
-
-    pub fn project(trusted_root: TrustedRootId, name: impl Into<String>) -> Result<Self, CtxError> {
-        Ok(Self {
-            scope: GuardScope::Project,
-            trusted_root: Some(trusted_root),
-            name: guard_name(name)?,
-        })
-    }
-
-    pub const fn scope(&self) -> GuardScope {
-        self.scope
-    }
-
-    pub fn trusted_root(&self) -> Option<&TrustedRootId> {
-        self.trusted_root.as_ref()
-    }
-
-    pub fn name(&self) -> &str {
-        &self.name
-    }
-}
-
-#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize)]
-pub struct ShippedGuardState {
-    name: String,
-    enabled: bool,
-    #[serde(default, skip_serializing_if = "is_false")]
-    explicitly_disabled: bool,
+/// The operator's guard settings: the switch of each rule the operator set.
+/// A rule without one runs at its factory default, which the shipped rule
+/// catalog owns; rule IDs are not checked against the shipped rules here,
+/// the caller that knows them does.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize)]
+pub struct GuardSettings {
+    rules: BTreeMap<String, RuleSwitch>,
+    /// Rules an active nap pauses; never stored.
+    #[serde(skip)]
+    paused: BTreeSet<String>,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct RawShippedGuardState {
-    name: String,
-    enabled: bool,
-    #[serde(default)]
-    explicitly_disabled: bool,
+struct RawGuardSettings {
+    rules: BTreeMap<String, RuleSwitch>,
 }
 
-impl<'de> Deserialize<'de> for ShippedGuardState {
+impl<'de> Deserialize<'de> for GuardSettings {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
         D: serde::Deserializer<'de>,
     {
-        let raw = RawShippedGuardState::deserialize(deserializer)?;
-        Self::with_explicit_disable(raw.name, raw.enabled, raw.explicitly_disabled)
-            .map_err(serde::de::Error::custom)
+        let raw = RawGuardSettings::deserialize(deserializer)?;
+        Self::new(raw.rules).map_err(serde::de::Error::custom)
     }
 }
 
-impl ShippedGuardState {
-    pub fn new(name: impl Into<String>, enabled: bool) -> Result<Self, CtxError> {
-        Self::with_explicit_disable(name, enabled, false)
-    }
-
-    pub fn with_explicit_disable(
-        name: impl Into<String>,
-        enabled: bool,
-        explicitly_disabled: bool,
-    ) -> Result<Self, CtxError> {
-        if enabled && explicitly_disabled {
-            return Err(CtxError::InvalidGuardState);
+impl GuardSettings {
+    /// Rejects an empty rule ID.
+    pub fn new(rules: BTreeMap<String, RuleSwitch>) -> Result<Self, CtxError> {
+        if rules.keys().any(String::is_empty) {
+            return Err(CtxError::EmptyIdentifier);
         }
         Ok(Self {
-            name: non_empty_ctx_identifier(name)?,
-            enabled,
-            explicitly_disabled,
+            rules,
+            paused: BTreeSet::new(),
         })
     }
 
-    pub fn name(&self) -> &str {
-        &self.name
+    pub fn rules(&self) -> &BTreeMap<String, RuleSwitch> {
+        &self.rules
     }
 
-    pub const fn enabled(&self) -> bool {
-        self.enabled
+    pub fn switch(&self, rule: &str) -> Option<RuleSwitch> {
+        self.rules.get(rule).copied()
     }
 
-    pub const fn explicitly_disabled(&self) -> bool {
-        self.explicitly_disabled
-    }
-}
-
-#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
-pub struct TrustedRoot {
-    identity: TrustedRootId,
-    path: AbsolutePath,
-}
-
-impl TrustedRoot {
-    pub fn new(identity: TrustedRootId, path: AbsolutePath) -> Self {
-        Self { identity, path }
+    /// Sets or, with `None`, removes the switch of `rule`.
+    pub fn set_rule(&mut self, rule: &str, value: Option<RuleSwitch>) {
+        match value {
+            Some(value) => {
+                self.rules.insert(rule.to_owned(), value);
+            }
+            None => {
+                self.rules.remove(rule);
+            }
+        }
     }
 
-    pub fn identity(&self) -> &TrustedRootId {
-        &self.identity
+    /// Pauses `rule` for an active nap: it is off, whatever its switch says.
+    pub fn pause(&mut self, rule: &str) {
+        self.paused.insert(rule.to_owned());
     }
 
-    pub fn path(&self) -> &AbsolutePath {
-        &self.path
-    }
-}
-
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
-pub struct TrustProjection {
-    trusted_roots: Vec<TrustedRoot>,
-}
-
-#[derive(Deserialize)]
-struct RawTrustProjection {
-    trusted_roots: Vec<TrustedRoot>,
-}
-
-impl<'de> Deserialize<'de> for TrustProjection {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        let raw = RawTrustProjection::deserialize(deserializer)?;
-        Self::new(raw.trusted_roots).map_err(serde::de::Error::custom)
-    }
-}
-
-impl TrustProjection {
-    pub fn new(mut trusted_roots: Vec<TrustedRoot>) -> Result<Self, CtxError> {
-        reject_duplicate_keys(trusted_roots.iter().map(|root| root.identity()))?;
-        reject_duplicate_keys(trusted_roots.iter().map(|root| root.path()))?;
-        trusted_roots.sort_by(|left, right| left.identity.cmp(&right.identity));
-        Ok(Self { trusted_roots })
-    }
-
-    pub fn trusted_roots(&self) -> &[TrustedRoot] {
-        &self.trusted_roots
-    }
-}
-
-#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize)]
-pub struct ActivationProjection {
-    identity: GuardIdentity,
-    bundle_hash: ContentHash,
-    protocol: ExecProtocolVersion,
-    match_programs: Vec<String>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RawActivationProjection {
-    identity: GuardIdentity,
-    bundle_hash: ContentHash,
-    protocol: ExecProtocolVersion,
-    match_programs: Vec<String>,
-}
-
-impl<'de> Deserialize<'de> for ActivationProjection {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        let raw = RawActivationProjection::deserialize(deserializer)?;
-        Self::new(
-            raw.identity,
-            raw.bundle_hash,
-            raw.protocol,
-            raw.match_programs,
-        )
-        .map_err(serde::de::Error::custom)
-    }
-}
-
-impl ActivationProjection {
-    pub fn new(
-        identity: GuardIdentity,
-        bundle_hash: ContentHash,
-        protocol: ExecProtocolVersion,
-        match_programs: Vec<String>,
-    ) -> Result<Self, CtxError> {
-        let mut match_programs = match_programs
-            .into_iter()
-            .map(program_name)
-            .collect::<Result<Vec<_>, _>>()?;
-        reject_duplicate_keys(match_programs.iter())?;
-        match_programs.sort();
-        Ok(Self {
-            identity,
-            bundle_hash,
-            protocol,
-            match_programs,
-        })
-    }
-
-    pub fn identity(&self) -> &GuardIdentity {
-        &self.identity
-    }
-
-    pub const fn protocol(&self) -> ExecProtocolVersion {
-        self.protocol
-    }
-
-    pub fn bundle_hash(&self) -> &ContentHash {
-        &self.bundle_hash
-    }
-
-    pub fn match_programs(&self) -> &[String] {
-        &self.match_programs
+    /// Whether `rule` runs, given whether it is on by default: this is the
+    /// one place it is computed. A nap pauses it outright, and an ID that
+    /// names no guard never runs. Otherwise the operator's switch decides,
+    /// and without one the default does.
+    pub fn rule_on(&self, rule: &str, on_by_default: bool) -> bool {
+        if self.paused.contains(rule) || Guard::of_rule(rule).is_none() {
+            return false;
+        }
+        self.switch(rule)
+            .map_or(on_by_default, |switch| switch == RuleSwitch::On)
     }
 }
 
@@ -443,51 +266,38 @@ impl ActivationProjection {
 pub struct Ctx {
     platform: Platform,
     home: AbsolutePath,
-    shipped_guards: Vec<ShippedGuardState>,
-    activations: Vec<ActivationProjection>,
-    trust: TrustProjection,
+    account_home: AbsolutePath,
+    guard_settings: GuardSettings,
 }
 
 impl Ctx {
+    /// A context whose account home is its session home, as in a user
+    /// install.
     pub fn new(
         platform: Platform,
         home: AbsolutePath,
-        mut shipped_guards: Vec<ShippedGuardState>,
-        mut activations: Vec<ActivationProjection>,
-        trust: TrustProjection,
+        guard_settings: GuardSettings,
     ) -> Result<Self, CtxError> {
-        if !is_absolute(platform, home.as_str())
-            || trust
-                .trusted_roots()
-                .iter()
-                .any(|root| !is_absolute(platform, root.path().as_str()))
-        {
+        if !is_absolute(platform, home.as_str()) {
             return Err(CtxError::InvalidPath);
         }
-        reject_duplicate_keys(shipped_guards.iter().map(ShippedGuardState::name))?;
-        reject_duplicate_keys(activations.iter().map(ActivationProjection::identity))?;
-        let trusted_identities = trust
-            .trusted_roots()
-            .iter()
-            .map(TrustedRoot::identity)
-            .collect::<BTreeSet<_>>();
-        if activations.iter().any(|activation| {
-            activation.identity().scope() == GuardScope::Project
-                && activation
-                    .identity()
-                    .trusted_root()
-                    .is_none_or(|identity| !trusted_identities.contains(identity))
-        }) {
-            return Err(CtxError::UntrustedActivation);
-        }
-        shipped_guards.sort_by(|left, right| left.name.cmp(&right.name));
-        activations.sort_by(|left, right| left.identity.cmp(&right.identity));
         Ok(Self {
             platform,
+            account_home: home.clone(),
             home,
-            shipped_guards,
-            activations,
-            trust,
+            guard_settings,
+        })
+    }
+
+    /// Sets the account home, which a managed install takes from the account
+    /// database rather than from `HOME`.
+    pub fn with_account_home(self, account_home: AbsolutePath) -> Result<Self, CtxError> {
+        if !is_absolute(self.platform, account_home.as_str()) {
+            return Err(CtxError::InvalidPath);
+        }
+        Ok(Self {
+            account_home,
+            ..self
         })
     }
 
@@ -495,103 +305,29 @@ impl Ctx {
         self.platform
     }
 
+    /// The session home: what `~` means in the command being judged, which
+    /// is the calling process's `HOME`.
     pub fn home(&self) -> &AbsolutePath {
         &self.home
     }
 
-    pub fn activations(&self) -> &[ActivationProjection] {
-        &self.activations
+    /// The account home: where Nah keeps the calling account's records
+    /// (`<account home>/.nah/`). It is the session home except in a managed
+    /// install, which reads it from the account database so that `HOME`
+    /// cannot move it.
+    pub fn account_home(&self) -> &AbsolutePath {
+        &self.account_home
     }
 
-    pub fn shipped_guards(&self) -> &[ShippedGuardState] {
-        &self.shipped_guards
+    pub fn guard_settings(&self) -> &GuardSettings {
+        &self.guard_settings
     }
-
-    pub fn trust(&self) -> &TrustProjection {
-        &self.trust
-    }
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct PolicyCtx {
-    enabled_shipped_guards: Vec<String>,
-}
-
-impl PolicyCtx {
-    pub fn enabled_shipped_guards(&self) -> &[String] {
-        &self.enabled_shipped_guards
-    }
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct PolicyCtxDerivation {
-    policy_ctx: PolicyCtx,
-    unknown_declared_guards: Vec<String>,
-}
-
-impl PolicyCtxDerivation {
-    pub fn policy_ctx(&self) -> &PolicyCtx {
-        &self.policy_ctx
-    }
-
-    pub fn unknown_declared_guards(&self) -> &[String] {
-        &self.unknown_declared_guards
-    }
-}
-
-pub fn derive_policy_ctx(
-    ctx: &Ctx,
-    observation: &Observation,
-) -> Result<PolicyCtxDerivation, CtxError> {
-    let mut enabled = ctx
-        .shipped_guards
-        .iter()
-        .filter(|guard| guard.enabled)
-        .map(|guard| guard.name.clone())
-        .collect::<BTreeSet<_>>();
-    let guards = ctx
-        .shipped_guards
-        .iter()
-        .map(|guard| guard.name.as_str())
-        .collect::<BTreeSet<_>>();
-    let mut unknown = BTreeSet::new();
-    let declaration = observation
-        .project_guard_declaration()
-        .map_err(|_| CtxError::InvalidObservation)?;
-    // A declaration that cannot be read or parsed adds no project guards; the
-    // globally enabled guards still run.
-    if let ProjectGuardDeclaration::Present { names } = declaration {
-        for name in names {
-            if !guards.contains(name.as_str()) {
-                unknown.insert(name.clone());
-            } else if !ctx
-                .shipped_guards
-                .iter()
-                .any(|guard| guard.name == *name && guard.explicitly_disabled)
-            {
-                enabled.insert(name.clone());
-            }
-        }
-    }
-    Ok(PolicyCtxDerivation {
-        policy_ctx: PolicyCtx {
-            enabled_shipped_guards: enabled.into_iter().collect(),
-        },
-        unknown_declared_guards: unknown.into_iter().collect(),
-    })
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CtxError {
     EmptyIdentifier,
-    Duplicate,
-    InvalidContentHash,
-    InvalidGuardState,
-    InvalidIdentity,
-    InvalidObservation,
     InvalidPath,
-    InvalidProgramName,
-    UntrustedActivation,
     ZeroVersion,
 }
 
@@ -599,14 +335,7 @@ impl CtxError {
     pub const fn code(self) -> &'static str {
         match self {
             Self::EmptyIdentifier => "empty-identifier",
-            Self::Duplicate => "duplicate",
-            Self::InvalidContentHash => "invalid-content-hash",
-            Self::InvalidGuardState => "invalid-guard-state",
-            Self::InvalidIdentity => "invalid-identity",
-            Self::InvalidObservation => "invalid-observation",
             Self::InvalidPath => "invalid-path",
-            Self::InvalidProgramName => "invalid-program-name",
-            Self::UntrustedActivation => "untrusted-activation",
             Self::ZeroVersion => "zero-version",
         }
     }
@@ -618,57 +347,10 @@ impl std::fmt::Display for CtxError {
     }
 }
 
-fn non_empty_ctx_identifier(value: impl Into<String>) -> Result<String, CtxError> {
-    let value = value.into();
-    if value.is_empty() {
-        Err(CtxError::EmptyIdentifier)
-    } else {
-        Ok(value)
-    }
-}
-
-const fn is_false(value: &bool) -> bool {
-    !*value
-}
-
-fn guard_name(value: impl Into<String>) -> Result<String, CtxError> {
-    let value = value.into();
-    let edge_is_alphanumeric = |byte: u8| byte.is_ascii_lowercase() || byte.is_ascii_digit();
-    let valid = !value.is_empty()
-        && value.len() <= MAX_GUARD_NAME_BYTES
-        && value.bytes().next().is_some_and(edge_is_alphanumeric)
-        && value.bytes().last().is_some_and(edge_is_alphanumeric)
-        && value
-            .bytes()
-            .all(|byte| edge_is_alphanumeric(byte) || matches!(byte, b'-' | b'_' | b'.'));
-    valid.then_some(value).ok_or(CtxError::InvalidIdentity)
-}
-
-fn program_name(value: String) -> Result<String, CtxError> {
-    let valid = !value.is_empty()
-        && !value
-            .chars()
-            .any(|character| character == '\0' || character.is_control())
-        && !value.contains(['*', '?', '[', ']']);
-    valid.then_some(value).ok_or(CtxError::InvalidProgramName)
-}
-
 fn nonzero_version(value: u32) -> Result<u32, CtxError> {
     if value == 0 {
         Err(CtxError::ZeroVersion)
     } else {
         Ok(value)
     }
-}
-
-fn reject_duplicate_keys<'a, T: Ord + ?Sized + 'a>(
-    keys: impl IntoIterator<Item = &'a T>,
-) -> Result<(), CtxError> {
-    let mut seen = BTreeSet::new();
-    for key in keys {
-        if !seen.insert(key) {
-            return Err(CtxError::Duplicate);
-        }
-    }
-    Ok(())
 }

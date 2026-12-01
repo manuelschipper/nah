@@ -118,13 +118,14 @@ pub(crate) fn render_engine_plan(plan: &Plan) -> String {
         let _ = writeln!(out, " #{}", &effect.id.0[effect.id.0.len() - 12..]);
     }
 
-    // The OS dialect is no value an effect's provenance can trace to.
+    // The OS dialect and empty shell argument list have no provenance values.
     let has_host_context = match &plan.subject {
         Subject::Exec { context, .. }
         | Subject::Shell { context, .. }
         | Subject::Source { context, .. }
         | Subject::ToolCall { context, .. } => !HostContext {
             os_dialect: OsDialect::Unknown,
+            shell_arguments_empty: false,
             ..context.clone()
         }
         .is_empty(),
@@ -155,6 +156,29 @@ pub(crate) fn render_engine_plan(plan: &Plan) -> String {
                 }
                 ProvenanceKind::Execution { node } => {
                     let _ = write!(out, "execution node={node}");
+                }
+                ProvenanceKind::CaseInsensitiveMatch {
+                    execution,
+                    match_kind,
+                    locale,
+                    locale_variable,
+                    locale_established,
+                    ..
+                } => {
+                    let _ = write!(
+                        out,
+                        "case_insensitive_match execution={execution} match={match_kind} locale={locale:?} variable={locale_variable:?} established={locale_established}"
+                    );
+                }
+                ProvenanceKind::SedLineEdits { execution, edits } => {
+                    let _ = write!(
+                        out,
+                        "sed_line_edits execution={execution} count={}",
+                        edits.len()
+                    );
+                }
+                ProvenanceKind::SedPosixModeRequest { execution } => {
+                    let _ = write!(out, "sed_posix_mode_request execution={execution}");
                 }
                 ProvenanceKind::HostObservation { query, outcome } => {
                     match query {

@@ -1,10 +1,17 @@
+mod agent_settings;
 mod archive;
+pub use archive::ArchiveReadSelection;
+pub(crate) use archive::{extraction_scope, note_extracted_entries};
 mod args;
 mod artifact;
 mod backup;
 mod build;
+pub(crate) mod cache_query;
+mod cat_options {
+    include!(concat!(env!("OUT_DIR"), "/cat_options.rs"));
+}
 mod ci;
-mod claude;
+pub(crate) mod clipboard;
 mod cloud;
 mod cmdexec;
 pub(crate) mod common;
@@ -20,7 +27,9 @@ mod fsutils;
 mod gh_auth;
 mod gh_refs;
 mod git;
+pub use git::{git_boundary_options, git_config_settings};
 mod infrastructure;
+mod invocation_ctx;
 mod kubernetes;
 mod lifecycle;
 pub(crate) mod literal_substitution;
@@ -31,515 +40,89 @@ mod osascript;
 mod phpexec;
 pub(crate) mod pkgmgr;
 mod platform;
+mod program_names;
 pub(crate) mod pyexec;
+mod pytest;
 mod registry;
 mod release;
 mod remote;
+mod resource_scope_options;
 mod rexec;
+mod rm_options {
+    include!(concat!(env!("OUT_DIR"), "/rm_options.rs"));
+}
 mod rubyexec;
-mod scope;
+mod slurm;
 mod sourceexec;
 mod storage;
+mod stream_decode;
 mod subprocess;
 pub(crate) mod system;
-mod sysutils;
+pub(crate) mod sysutils;
 mod transfer;
 mod wrappers;
+pub use wrappers::{SystemdTimerService, systemd_private_tmp_value, systemd_timer_service};
 
 use std::collections::BTreeMap;
 
 use effinterp_proto::{
-    Boundary, BoundaryClass, BoundaryReason, BoundaryScope, ExecutionEdgeKind, Port,
-    ProvenanceKind, ProvenanceRef, ResourceExpr, SourceDialect, Subject,
+    Boundary, BoundaryClass, BoundaryReason, BoundaryScope, ProvenanceKind, ProvenanceRef,
+    SourceDialect, Subject,
 };
 
 use crate::builder::{KNOWN_DOMAINS, PlanBuilder, exact_call_ranges};
-use crate::nest::{Charge, Nest, SourceResolution, Transition, degrade_nested, word_resource};
+use crate::nest::{Charge, degrade_nested};
 use crate::word::Word;
-use crate::{SourcePurpose, SourceRefusal};
-use effinterp_model_schema::{EffectSelection, LifecycleLanguage};
+use effinterp_model_schema::LifecycleLanguage;
 
 pub(crate) use args::assignment;
 pub use ci::GITHUB_ACTIONS_DRIVER;
-pub(crate) use find::find_only_lists;
+pub(crate) use find::{
+    archive_find_executable, find_listing_program, listed_names_survive_splitting,
+};
+pub use fsutils::sed_substitution;
+pub use invocation_ctx::{InvocationCtx, ModelBindingEnd, ModelCausalBinding, StdinValue};
+pub(crate) use invocation_ctx::{
+    PrintedPathConsumer, PrintedPaths, StdinFile, StdinFileRead, apply_in_process_command,
+    source_parent, source_refusal_detail, unknown_program_file,
+};
 pub use lifecycle::{FrameworkLifecycle, LIFECYCLE_CATALOG, LifecycleSig};
-pub(crate) use net::{CurlFlowOutput, curl_flow_info, wget_flow_info};
+pub(crate) use net::{
+    CurlFlowInfo, CurlFlowOutput, CurlTrace, CurlTraceOutput, WgetOptionOrder, curl_flow_info,
+    wget_flow_info,
+};
+use program_names::GNU_INSTALL_LONG_OPTIONS;
+pub(crate) use program_names::{
+    exe_stem, folded_program, gnu_install_long_option, invoked_utility, program_name, utility_base,
+    utility_dialect, utility_name, versioned_python_program, windows_executable_stem,
+};
 pub(crate) use registry::CompiledRegistry;
-pub(crate) use registry::executable_permission_mode;
-pub use registry::{RegistryError, compile_registry, compile_registry_with_builtin};
-pub(crate) use subprocess::{XargsConsumer, environment_disclosure, xargs_printed_path_consumer};
+pub use registry::{
+    RegistryError, compile_registry, compile_registry_with_builtin, executable_permission_mode,
+};
+pub(crate) use subprocess::environment_disclosure::environment_disclosure;
+pub(crate) use subprocess::shell_invocation::BashOptions;
+pub use subprocess::sudo_target_path::SUDO_TARGET_PATH_BOUNDARY_DETAIL;
+pub(crate) use subprocess::xargs::{XargsConsumer, xargs_printed_path_consumer};
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ModelBindingEnd {
-    Port(Port),
-    Effect {
-        operation: String,
-        selection: EffectSelection,
-    },
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ModelCausalBinding {
-    pub assurance: effinterp_proto::CausalAssurance,
-    pub from: ModelBindingEnd,
-    pub to: ModelBindingEnd,
-}
-
-/// Printed path names, not bytes read from the named files.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct PrintedPaths {
-    pub paths: Vec<Word>,
-    pub nul: bool,
-    /// The directory whose entry names `paths` are, printed without it, as
-    /// `ls DIR` prints them; a consumer names an entry only by joining it
-    /// under this directory.
-    pub under: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct StdinValue {
-    // Recovered pipe bytes retain the upstream execution as their stream source.
-    pub(crate) piped: bool,
-    /// The file a `<` redirection opens as stdin, which also stays its stream
-    /// source. Unknown when the path is not static text.
-    pub(crate) file: Option<Box<Word>>,
-    pub word: Word,
-    /// Selection of printed path names with their output framing.
-    pub(crate) paths: Option<PrintedPaths>,
-    pub provenance: Vec<ProvenanceRef>,
-}
-
-/// Context a model sees when applied to an invocation. `scope` is the
-/// provenance node establishing where this invocation came from (a nested
-/// invocation node), or None at the top level; argument nodes must carry it
-/// as an antecedent so argv indices stay attributable to their subject.
-pub struct InvocationCtx<'a> {
-    pub argv: &'a [Word],
-    pub stdin: Option<&'a StdinValue>,
-    /// Sources for each shell-expanded argv position. Nested wrappers retain
-    /// the matching slice so one operand never inherits a sibling's source.
-    pub(crate) argv_provenance: Option<&'a [Vec<ProvenanceRef>]>,
-    pub cwd: Option<&'a str>,
-    pub(crate) cwd_resource: Option<ResourceExpr>,
-    /// Repository-relative base for resolving a launched source. The empty
-    /// string is the repository root; None means the cwd is unknown.
-    pub runtime_cwd: Option<&'a str>,
-    pub scope: Option<ProvenanceRef>,
-    pub(crate) cwd_node: Option<ProvenanceRef>,
-    pub(crate) nest: &'a Nest<'a>,
-    pub(crate) depth: u64,
-    pub(crate) model_stack: Vec<&'static str>,
-}
-
-pub(crate) fn source_parent(path: &str) -> &str {
-    path.rsplit_once('/').map_or("", |(parent, _)| parent)
-}
-
-impl<'a> InvocationCtx<'a> {
-    pub fn stdin_literal(&self) -> Option<&str> {
-        self.stdin?.word.as_literal()
-    }
-
-    /// Recover script bytes from the stream's literal value or unchanged file input.
-    pub(crate) fn stdin_source(&self, builder: &mut PlanBuilder) -> Option<String> {
-        if let Some(source) = self.stdin_literal() {
-            return Some(source.to_string());
-        }
-        let path = self.script_operand_path(self.stdin?.file.as_ref()?)?;
-        match self.resolve_source_operand(builder, &path, SourcePurpose::InvocationInput) {
-            SourceResolution::Source { source, .. } => Some(source),
-            _ => None,
-        }
-    }
-
-    /// What the launching shell holds open on the descriptor a `/dev/fd/N`
-    /// operand names: a here-string's text, or what a `<(...)` operand's
-    /// command writes, with text the shell supplies as unknown parts.
-    pub(crate) fn descriptor_content(&self, operand: &Word) -> Option<Word> {
-        self.nest.budget.descriptor_content(operand)
-    }
-
-    /// The path a script operand names: its literal text, or the spelling of
-    /// an allocated descriptor (`<(...)`) whose bytes the shell supplied.
-    pub(crate) fn script_operand_path(&self, operand: &Word) -> Option<String> {
-        operand
-            .as_literal()
-            .map(str::to_owned)
-            .or_else(|| self.nest.budget.descriptor_operand_path(operand))
-    }
-
-    pub(crate) fn without_stdin(&self) -> InvocationCtx<'a> {
-        InvocationCtx {
-            argv: self.argv,
-            stdin: None,
-            argv_provenance: self.argv_provenance,
-            cwd: self.cwd,
-            cwd_resource: self.cwd_resource.clone(),
-            runtime_cwd: self.runtime_cwd,
-            scope: self.scope,
-            cwd_node: self.cwd_node,
-            nest: self.nest,
-            depth: self.depth,
-            model_stack: self.model_stack.clone(),
-        }
-    }
-
-    /// The tool dialect this invocation runs under: the host's, since only
-    /// the host realm carries host context. A container or remote realm runs
-    /// tools of its own, so there it is unknown.
-    pub(crate) fn os_dialect(&self, builder: &PlanBuilder) -> effinterp_proto::OsDialect {
-        match self.nest.context {
-            Some(context) if builder.is_host_realm() => context.os_dialect,
-            _ => effinterp_proto::OsDialect::Unknown,
-        }
-    }
-
-    pub(crate) fn tracks_host_context_environment(&self) -> bool {
-        self.nest.tracks_host_context_environment()
-    }
-
-    /// Resolve an effective environment value before consulting host context.
-    pub(crate) fn host_env(&self, name: &str) -> Option<ResourceExpr> {
-        self.environment_value(name)
-    }
-
-    /// The exact effective environment value visible to this invocation.
-    pub(crate) fn environment_value(&self, name: &str) -> Option<ResourceExpr> {
-        self.nest.environment_value(name)
-    }
-
-    pub(crate) fn arg_antecedents(&self, index: u32) -> Vec<ProvenanceRef> {
-        let mut antecedents = self.scope.iter().copied().collect::<Vec<_>>();
-        if let Some(provenance) = self
-            .argv_provenance
-            .and_then(|provenance| provenance.get(index as usize))
-        {
-            antecedents.extend(provenance);
-        }
-        antecedents
-    }
-
-    /// The provenance a wrapper hands the command it runs, one entry per
-    /// forwarded argument in `range`. See `argv_provenance_at`.
-    pub(crate) fn argv_provenance_range(
-        &self,
-        builder: &mut PlanBuilder,
-        range: std::ops::Range<usize>,
-    ) -> Vec<Vec<ProvenanceRef>> {
-        range
-            .map(|index| self.argv_provenance_at(builder, index))
-            .collect()
-    }
-
-    /// The provenance of a word this invocation forwards to a command it
-    /// runs: the word's own antecedents and this invocation's argument node.
-    /// The argument node lets the shell trace a word it supplied (`timeout 5
-    /// sh -c "$(...)"`) to the wrapped command's use of it.
-    pub(crate) fn argv_provenance_at(
-        &self,
-        builder: &mut PlanBuilder,
-        index: usize,
-    ) -> Vec<ProvenanceRef> {
-        let mut provenance = self
-            .argv_provenance
-            .and_then(|provenance| provenance.get(index))
-            .cloned()
-            .unwrap_or_default();
-        provenance.push(common::arg_node(builder, self, index as u32));
-        provenance
-    }
-
-    pub fn resolve_fs_word(&self, word: &Word) -> ResourceExpr {
-        crate::paths::resolve_fs_word_with_cwd_on_platform(
-            word,
-            self.cwd_resource.clone(),
-            self.nest.path_platform,
-        )
-    }
-
-    pub fn cwd_resource(&self) -> Option<ResourceExpr> {
-        self.cwd_resource.clone()
-    }
-
-    pub(crate) fn resolve_source_file(
-        &self,
-        builder: &mut PlanBuilder,
-        path: &str,
-        purpose: SourcePurpose,
-    ) -> SourceResolution {
-        self.nest.resolve_source_file(
-            builder,
-            path,
-            purpose,
-            self.argv[0]
-                .as_literal()
-                .expect("modeled invocation has a literal executable"),
-        )
-    }
-
-    pub(crate) fn source_siblings(&self, path: &str) -> Option<Vec<String>> {
-        self.nest.source_siblings(path)
-    }
-
-    pub(crate) fn resolve_source_operand(
-        &self,
-        builder: &mut PlanBuilder,
-        path: &str,
-        purpose: SourcePurpose,
-    ) -> SourceResolution {
-        if let Some((origin, source)) = self.nest.current_script.borrow().as_ref()
-            && path == origin
-            && builder.is_host_realm()
-        {
-            return SourceResolution::Source {
-                origin: origin.clone(),
-                source: source.clone(),
-            };
-        }
-        if self.nest.source_resolution_disabled.get() {
-            return SourceResolution::Unavailable;
-        }
-        let Some((namespace, path)) = crate::paths::join_source_path(self.runtime_cwd, path) else {
-            let mut input = self.nest.source_input(
-                builder,
-                path,
-                purpose,
-                effinterp_proto::ExecutionContent::Unobserved {
-                    reason: effinterp_proto::ExecutionInputReason::NamespaceDenied,
-                },
-                self.argv[0]
-                    .as_literal()
-                    .expect("modeled invocation has a literal executable"),
-            );
-            input.selected = None;
-            input.assurance = effinterp_proto::ExecutionAssurance::Widened;
-            self.nest.record_input_boundary(builder, path, input);
-            return SourceResolution::Unavailable;
-        };
-        if !builder.is_host_realm() {
-            return self.nest.resolve_source_file(
-                builder,
-                &path,
-                purpose,
-                self.argv[0]
-                    .as_literal()
-                    .expect("modeled invocation has a literal executable"),
-            );
-        }
-        self.nest.resolve_source_selection(
-            builder,
-            path,
-            namespace,
-            purpose,
-            self.argv[0]
-                .as_literal()
-                .expect("modeled invocation has a literal executable"),
-        )
-    }
-
-    /// Analyze a nested source subject this invocation spawns — a `sh -c`
-    /// script, `python -c` source, `psql -c` SQL, and so on. Bounded by the
-    /// shared budget; on saturation the transition becomes an opaque boundary.
-    /// `provenance` should explain the transition (typically the model node
-    /// and the argument carrying the nested source).
-    pub fn nest_subject(
-        &self,
-        builder: &mut PlanBuilder,
-        subject: Subject,
-        provenance: &[ProvenanceRef],
-    ) {
-        self.nest.nest(
-            builder,
-            Transition::file(subject)
-                .source_cwd(self.runtime_cwd)
-                .runtime_cwd(self.runtime_cwd)
-                .cwd(builder.current_execution_cwd(), self.cwd_node),
-            provenance,
-            self.depth,
-        );
-    }
-
-    /// [`Self::nest_subject`] for a subject whose source was resolved from a
-    /// file (`php script.php`): the file is recorded as the nested
-    /// invocation's origin so effects inside it attribute to that file.
-    pub fn nest_file_subject(
-        &self,
-        builder: &mut PlanBuilder,
-        subject: Subject,
-        provenance: &[ProvenanceRef],
-        origin: String,
-    ) {
-        let source_cwd = source_parent(&origin).to_string();
-        self.nest.nest(
-            builder,
-            Transition::file(subject)
-                .origin(origin)
-                .source_cwd(Some(&source_cwd))
-                .runtime_cwd(self.runtime_cwd)
-                .cwd(builder.current_execution_cwd(), self.cwd_node),
-            provenance,
-            self.depth,
-        );
-    }
-
-    /// Nest a script with interpreter flags removed from its launch argv.
-    pub(crate) fn nest_script_subject(
-        &self,
-        builder: &mut PlanBuilder,
-        subject: Subject,
-        provenance: &[ProvenanceRef],
-        origin: String,
-        script_index: usize,
-    ) {
-        let indices = std::iter::once(0).chain(script_index..self.argv.len());
-        let argv = indices
-            .clone()
-            .map(|index| word_resource(&self.argv[index]))
-            .collect();
-        let mut provenance = provenance.to_vec();
-        for index in indices {
-            let argument = common::arg_node(builder, self, index as u32);
-            if !provenance.contains(&argument) {
-                provenance.push(argument);
-            }
-        }
-        let source_cwd = source_parent(&origin).to_string();
-        self.nest.nest(
-            builder,
-            Transition::file(subject)
-                .argv(argv)
-                .origin(origin)
-                .source_cwd(Some(&source_cwd))
-                .runtime_cwd(self.runtime_cwd)
-                .cwd(builder.current_execution_cwd(), self.cwd_node),
-            &provenance,
-            self.depth,
-        );
-    }
-
-    /// Resolve a command's cwd override and the evidence for its runtime namespace.
-    pub(crate) fn command_cwd(
-        &self,
-        builder: &mut PlanBuilder,
-        cwd: Option<(u32, &Word)>,
-    ) -> (
-        Option<String>,
-        Option<ResourceExpr>,
-        Option<String>,
-        Option<ProvenanceRef>,
-    ) {
-        match cwd {
-            Some((index, word)) => {
-                let cwd_resource = self.resolve_fs_word(word);
-                let cwd = match &cwd_resource {
-                    ResourceExpr::Concrete {
-                        identity: effinterp_proto::ResourceIdentity::FsPath { path },
-                    } => Some(path.clone()),
-                    _ => None,
-                };
-                let runtime_cwd = word.as_literal().and_then(|directory| {
-                    (!directory.starts_with('/'))
-                        .then(|| {
-                            self.runtime_cwd
-                                .map(|cwd| crate::paths::join_cwd(cwd, directory))
-                        })
-                        .flatten()
-                });
-                let cwd_node = self
-                    .tracks_host_context_environment()
-                    .then(|| crate::models::common::fs_arg_node(builder, self, index, word));
-                (cwd, Some(cwd_resource), runtime_cwd, cwd_node)
-            }
-            None => (
-                self.cwd.map(str::to_string),
-                self.cwd_resource.clone(),
-                self.runtime_cwd.map(str::to_string),
-                self.cwd_node,
-            ),
-        }
-    }
-
-    pub(crate) fn nest_exec(
-        &self,
-        builder: &mut PlanBuilder,
-        words: &[Word],
-        cwd: Option<&str>,
-        argv_provenance: Option<&[Vec<ProvenanceRef>]>,
-        provenance: &[ProvenanceRef],
-    ) {
-        self.nest.nest(
-            builder,
-            Transition::exec(words.iter().map(word_resource).collect(), words.to_vec())
-                .exec_cwd(cwd)
-                .cwd(self.cwd_resource.clone(), self.cwd_node)
-                .runtime_cwd(self.runtime_cwd)
-                .stdin(self.stdin)
-                .argv_provenance(argv_provenance)
-                .kind(ExecutionEdgeKind::ToolModel),
-            provenance,
-            self.depth,
-        );
-    }
-
-    /// Apply a rewritten command through the catalog without representing it
-    /// as another OS process. Delegation still spends the shared execution
-    /// budget and is bounded by the active model stack.
-    pub(crate) fn delegate_command_model(
-        &self,
-        builder: &mut PlanBuilder,
-        argv: &[Word],
-        argv_provenance: Option<&[Vec<ProvenanceRef>]>,
-        provenance: &[ProvenanceRef],
-    ) {
-        self.nest
-            .catalog
-            .apply_delegated_model(builder, self, argv, argv_provenance, provenance);
-    }
-}
-
-/// Runs `argv` through its command model inside the current execution, as a
-/// language runtime's in-process call to a command dispatcher does. `node` is
-/// the call that runs it.
-pub(crate) fn apply_in_process_command(
-    builder: &mut PlanBuilder,
-    nest: &Nest,
-    argv: &[Word],
-    cwd: Option<&str>,
-    runtime_cwd: Option<&str>,
-    node: ProvenanceRef,
-    depth: u64,
-) {
-    let ctx = InvocationCtx {
-        argv,
-        stdin: None,
-        argv_provenance: None,
-        cwd,
-        cwd_resource: builder.current_execution_cwd(),
-        runtime_cwd,
-        scope: Some(node),
-        cwd_node: None,
-        nest,
-        depth,
-        model_stack: Vec::new(),
-    };
-    ctx.delegate_command_model(builder, argv, None, &[node]);
-}
-
-/// Add a typed resolver refusal to the detail of the caller's existing
-/// domain boundary. A source limit instead records the engine-wide limit
-/// boundary and suppresses the domain boundary for that use site.
-pub(crate) fn source_refusal_detail(
-    builder: &mut PlanBuilder,
-    refusal: SourceRefusal,
-    detail: &str,
-) -> Option<String> {
-    match refusal {
-        SourceRefusal::Unavailable(reason) => Some(format!("{detail}: {}", reason.as_str())),
-        SourceRefusal::Limit { limit } => {
-            builder.note_saturated(limit);
-            None
-        }
-    }
+/// What a program's stdout is known to hold, though not its bytes: the
+/// shape a capture of it takes (`CommandModel::printed_shape`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PrintedShape {
+    /// One path segment, less the newline a capture drops: never empty, no
+    /// `/`, whitespace or pattern character (`*?[]\`), and not starting with
+    /// `.`, so it is never `.` or `..` and stays one word unquoted. A capture
+    /// of it reaches the plan as
+    /// [`ResourceExpr::printed_segment`](effinterp_proto::ResourceExpr::printed_segment).
+    Segment,
+    /// One segment, or nothing when the program fails.
+    SegmentOrNothing,
+    /// Entry names of a folder, or a file's own name, one per line, as `ls`
+    /// prints them: each holds no `/` and is never `.` or `..`, but may hold
+    /// blanks or pattern characters and, when `hidden`, start with `.`. A
+    /// capture of it reaches the plan as
+    /// [`ResourceExpr::printed_entry_names`](effinterp_proto::ResourceExpr::printed_entry_names).
+    EntryNames { hidden: bool },
 }
 
 /// A deterministic description of an opaque command's effect behavior.
@@ -561,6 +144,10 @@ pub trait CommandModel: Send + Sync {
     fn matches_subcommand(&self, _argv: &[Word], _name: &str) -> bool {
         false
     }
+    /// Whether this model covers the supplied invocation of an owned command.
+    fn accepts_argv(&self, _argv: &[Word]) -> bool {
+        true
+    }
     /// Whether argv names a real process rather than an analysis-only driver.
     fn records_process(&self) -> bool {
         true
@@ -578,14 +165,23 @@ pub trait CommandModel: Send + Sync {
         !self.may_print_environment()
     }
     /// Whether this invocation is still analyzed when a PATH search leaves
-    /// the executable's identity unresolved; its effects are then conditional
-    /// on that identity.
+    /// the executable's identity unresolved.
     fn applies_under_unresolved_identity(&self, _ctx: &InvocationCtx) -> bool {
+        false
+    }
+    /// Keep the ordinary conservative bare-name effects even when a PATH
+    /// search leaves the executable's identity unresolved.
+    fn keeps_catalog_effects_under_unresolved_identity(&self) -> bool {
         false
     }
     /// Bindings whose source resource is also the captured stdout value.
     fn stdout_value_bindings(&self, _argv: &[Word]) -> Vec<ModelCausalBinding> {
         Vec::new()
+    }
+    /// What this invocation prints when Nah does not know the bytes, such as
+    /// one path segment for `uname -m`: what a capture of it can hold.
+    fn printed_shape(&self, _argv: &[Word]) -> Option<PrintedShape> {
+        None
     }
 
     fn causal_bindings(&self, _argv: &[Word]) -> Vec<ModelCausalBinding> {
@@ -660,16 +256,20 @@ impl Catalog {
         let mut models: Vec<Box<dyn CommandModel>> = command_models
             .into_iter()
             .map(|model| {
-                if model.id() == "p18b/agents/claude@v1" {
-                    claude::with_settings(model)
+                if matches!(
+                    model.id(),
+                    "p18b/agents/claude@v1" | "selfprot/agents/opencode@v1"
+                ) {
+                    agent_settings::with_settings(model)
                 } else if model.id() == "p18b/devtools/gh@v1" {
-                    artifact::with_releases(model)
+                    artifact::with_github_releases(model)
                 } else if model.id() == "p18b/devtools/read-operands/xxd@v1" {
                     coreutils::with_xxd_decode(model)
+                } else if model.id() == "p18b/package-build-vcs/uv@v1" {
+                    pkgmgr::with_uv_requested_packages(artifact::with_package_publication(model))
                 } else if matches!(
                     model.id(),
                     "p18b/package-build-vcs/gem@v1"
-                        | "p18b/package-build-vcs/uv@v1"
                         | "p18b/package-build-vcs/poetry@v1"
                         | "p18b/package-build-vcs/dotnet@v1"
                         | "p18b/package-build-vcs/nuget@v1"
@@ -677,14 +277,16 @@ impl Catalog {
                     artifact::with_package_publication(model)
                 } else if model.id() == "p18b/package-build-vcs/deno@v1" {
                     nodeexec::with_deno_run(model)
+                } else if model.id() == "p18b/devtools/pytest@v2" {
+                    pytest::with_collection(model)
                 } else if model.id() == "p18b/containers/nerdctl@v1" {
-                    container::with_lifecycle(model)
+                    container::with_nerdctl_runtime_effects(model)
                 } else if model.id() == "infrastructure/terragrunt@v1" {
                     infrastructure::with_terraform_forward(model)
                 } else if model.id() == "kubernetes/kubectl@v1" {
                     kubernetes::with_resource_api(model)
                 } else if model.id() == "coreutils/chmod@v1" {
-                    sysutils::with_macos_acl(model)
+                    sysutils::with_macos_chmod_acl(model)
                 } else if matches!(
                     model.id(),
                     "p18b/cloud/wrangler@v1"
@@ -693,16 +295,29 @@ impl Catalog {
                         | "p18b/database/prisma@v1"
                 ) {
                     platform::with_platform_deletes(model)
+                } else if matches!(
+                    model.id(),
+                    "p18b/transfer-archive-process/zstd@v1"
+                        | "p18b/transfer-archive-process/unxz@v1"
+                        | "p18b/transfer-archive-process/bunzip2@v1"
+                        | "p18b/transfer-archive-process/pigz@v1"
+                        | "p18b/transfer-archive-process/lz4@v1"
+                        | "p18b/transfer-archive-process/7z@v1"
+                        | "p18b/transfer-archive-process/7za@v1"
+                ) {
+                    stream_decode::with_stream_decode(model)
                 } else if model.id() == "p18b/transfer-archive-process/cpio@v1" {
                     archive::with_cpio_extract(model)
-                } else if model.id() == "p18b/transfer-archive-process/gtar@v1" {
-                    archive::with_gnu_create(model)
                 } else if model.id() == "p18b/transfer-archive-process/rclone@v1" {
                     cloud::with_rclone_storage(model)
                 } else if model.id() == "p18b/transfer-archive-process/http@v1" {
-                    net::with_request_item_files(model)
+                    net::with_httpie_request_item_files(model)
+                } else if model.id() == "p18b/transfer-archive-process/axel@v1" {
+                    net::with_axel_downloads(model)
                 } else if model.id() == "p18b/transfer-archive-process/sftp@v1" {
-                    net::with_batch_uploads(model)
+                    net::with_sftp_transfers(model)
+                } else if model.id() == "p18b/transfer-archive-process/launchctl@v1" {
+                    system::with_launchd_programs(model)
                 } else {
                     model
                 }
@@ -711,6 +326,7 @@ impl Catalog {
         models.extend(coreutils::coreutils_models());
         models.extend(fsutils::fsutils_models());
         models.extend(archive::archive_models());
+        models.push(Box::new(stream_decode::StreamDecoders));
         models.extend(net::network_models());
         models.extend(git::git_models());
         models.extend(build::build_models());
@@ -727,6 +343,7 @@ impl Catalog {
         models.extend(datastore::datastore_models());
         models.push(Box::new(crate::lang::perl::Perl));
         models.push(Box::new(osascript::Osascript));
+        models.push(Box::new(clipboard::Clipboard));
         models.extend(storage::storage_models());
         models.extend(backup::backup_models());
         models.extend(system::system_models());
@@ -736,7 +353,7 @@ impl Catalog {
         models.extend(sysutils::sysutils_models());
         models.extend(transfer::transfer_models());
         models.extend(pkgmgr::pkgmgr_models());
-        models.extend(artifact::package_models());
+        models.extend(artifact::literal_package_publication_models());
         models.extend(release::release_models());
         let mut ownership = std::collections::BTreeMap::new();
         if !builtin {
@@ -905,19 +522,20 @@ impl Catalog {
         if let Some(index) = find(command_name) {
             return Some(self.models[index].as_ref());
         }
+        if let Some(index) = registry::homebrew_gnu_name(command_name).and_then(find) {
+            return Some(self.models[index].as_ref());
+        }
         let folded = folded_program(command_name);
         let command_name = folded.as_deref().unwrap_or(command_name);
         if let Some(index) = find(command_name) {
             return Some(self.models[index].as_ref());
         }
-        let name = if versioned_python(command_name, "python3.") {
-            "python3"
-        } else if versioned_python(command_name, "python2.") {
-            "python2"
-        } else if versioned_python(command_name, "pypy3.") {
-            "pypy3"
+        let name = if let Some(name) = versioned_python_program(command_name) {
+            name
         } else if crate::lang::perl::versioned_interpreter(command_name) {
             "perl"
+        } else if command_name == "opencode2" {
+            "opencode"
         } else {
             return None;
         };
@@ -935,7 +553,7 @@ impl Catalog {
         let Some(command) = argv.first().and_then(Word::as_literal) else {
             return;
         };
-        let model = self.find(command);
+        let model = self.find(command).filter(|model| model.accepts_argv(argv));
         if let Some(model) = model
             && parent.model_stack.contains(&model.id())
         {
@@ -952,6 +570,7 @@ impl Catalog {
             return;
         }
         if parent.depth + 1 >= parent.nest.limits.max_execution_depth {
+            builder.note_executed_input_limit();
             builder.note_execution_saturated();
             parent.nest.budget.note_depth_saturated();
             model_delegation_boundary(
@@ -1042,6 +661,8 @@ impl Catalog {
         h.update(effinterp_proto::SCHEMA_V1.as_bytes());
         h.update(b"\0registry\0");
         h.update(self.registry_digest.as_bytes());
+        h.update(b"\0program-roles\0");
+        h.update(registry::PROGRAM_ROLES_DIGEST);
         h.update(b"\0frontends\0");
         for id in FRONTEND_IDS {
             h.update(id.as_bytes());
@@ -1104,111 +725,6 @@ fn model_delegation_boundary(
         detail,
     });
     builder.attach_boundary_to_uncertain_execution(boundary);
-}
-
-/// Interpreters and shells whose names resolve in any case: a case-insensitive
-/// filesystem (macOS, Windows) launches `NODE` as `node`.
-const CASE_FOLDED_INTERPRETERS: [&str; 21] = [
-    "R",
-    "Rscript",
-    "bash",
-    "bun",
-    "dash",
-    "deno",
-    "ipython",
-    "ksh",
-    "node",
-    "perl",
-    "php",
-    "powershell",
-    "pwsh",
-    "pypy3",
-    "python",
-    "python2",
-    "python3",
-    "ruby",
-    "sh",
-    "tsx",
-    "zsh",
-];
-
-/// The catalog spelling of an interpreter or shell named in another case, for
-/// the families that resolve case-insensitively (`NODE` runs `node`); other
-/// programs, such as `rm` and `git`, keep their exact names. This folds the
-/// model-dispatch name only. Platform `.exe` and case resolution of the
-/// launcher path is `program_name`'s job, which is platform-aware, so a
-/// `pwsh.EXE` folds to `pwsh` on Windows or a DrvFs mount but stays a literal
-/// filename on a POSIX path.
-pub(crate) fn folded_program(command_name: &str) -> Option<String> {
-    let lowercase = command_name.to_ascii_lowercase();
-    CASE_FOLDED_INTERPRETERS
-        .iter()
-        .find(|name| name.eq_ignore_ascii_case(command_name))
-        .map(|name| name.to_string())
-        .or_else(|| {
-            (versioned_python(&lowercase, "python3.")
-                || versioned_python(&lowercase, "python2.")
-                || versioned_python(&lowercase, "pypy3.")
-                || crate::lang::perl::versioned_interpreter(&lowercase))
-            .then_some(lowercase)
-        })
-}
-
-/// The program a separator-free command name selects when run from `cwd`.
-/// Windows resolves executable names without regard to case and supplies
-/// `.exe` or `.com`; a WSL DrvFs mount (`/mnt/<drive>/`) supplies `.exe` the
-/// same way, so from either `pwsh.EXE` runs `pwsh`.
-pub(crate) fn program_name<'a>(name: &'a str, cwd: Option<&str>) -> std::borrow::Cow<'a, str> {
-    let windows = cwd.is_some_and(|cwd| {
-        crate::paths::path_platform(Some(cwd)) == effinterp_proto::PathPlatform::Windows
-    });
-    let drvfs = cwd.is_some_and(|cwd| {
-        cwd.strip_prefix("/mnt/").is_some_and(|rest| {
-            let mut bytes = rest.bytes();
-            bytes
-                .next()
-                .is_some_and(|drive| drive.is_ascii_alphabetic())
-                && bytes.next().is_none_or(|separator| separator == b'/')
-        })
-    });
-    let stem = if windows {
-        windows_executable_stem(name)
-    } else if drvfs {
-        exe_stem(name)
-    } else {
-        None
-    };
-    match stem {
-        Some(stem) => stem.into(),
-        None => name.into(),
-    }
-}
-
-/// The program a separator-free `.exe` name runs as a Windows executable,
-/// matched without regard to case: `pwsh.EXE` runs `pwsh`.
-pub(crate) fn exe_stem(name: &str) -> Option<String> {
-    let lowercase = name.to_ascii_lowercase();
-    lowercase
-        .strip_suffix(".exe")
-        .filter(|stem| !stem.is_empty() && !name.contains(['/', '\\']))
-        .map(str::to_string)
-}
-
-/// The program a separator-free `.exe` or `.com` name runs on a Windows host,
-/// which finds both through PATHEXT: `more.com` runs `more`.
-pub(crate) fn windows_executable_stem(name: &str) -> Option<String> {
-    exe_stem(name).or_else(|| {
-        name.to_ascii_lowercase()
-            .strip_suffix(".com")
-            .filter(|stem| !stem.is_empty() && !name.contains(['/', '\\']))
-            .map(str::to_string)
-    })
-}
-
-fn versioned_python(command_name: &str, prefix: &str) -> bool {
-    command_name
-        .strip_prefix(prefix)
-        .is_some_and(|version| !version.is_empty() && version.bytes().all(|c| c.is_ascii_digit()))
 }
 
 #[cfg(test)]

@@ -7,9 +7,9 @@ use effinterp_engine::{
     default_limits,
 };
 use effinterp_proto::{
-    AttrValue, BoundaryClass, CoverageLevel, Domain, ExecutionAssurance, ExecutionEdgeKind,
-    ExecutionRealm, HostContext, Limits, Plan, ProvenanceKind, ProvenanceRef, ResourceExpr,
-    ResourceIdentity, Subject, validate_plan,
+    AttrValue, BoundaryClass, BoundaryReason, CommandShell, CoverageLevel, Domain,
+    ExecutionAssurance, ExecutionEdgeKind, ExecutionRealm, HostContext, Limits, Plan,
+    ProvenanceKind, ProvenanceRef, ResourceExpr, ResourceIdentity, Subject, validate_plan,
 };
 
 fn unbounded_steps() -> Limits {
@@ -268,8 +268,8 @@ fn named_user_tilde_resolves_only_from_an_observed_account_home() {
     }));
 
     // A user the account database has no entry for leaves the word as
-    // written, a path below the working directory. Bash reads `~+` from the
-    // directory stack instead, so it stays unresolved.
+    // written, a path below the working directory. Bash reads `~+` as `$PWD`
+    // instead.
     let analyze_absent = |source: &str, user: &str| {
         let plan = Engine::new()
             .analyze(&Subject::Shell {
@@ -284,7 +284,16 @@ fn named_user_tilde_resolves_only_from_an_observed_account_home() {
         validate_plan(&plan).unwrap();
         plan
     };
-    assert!(!analyze_absent("rm -rf ~+", "+").boundaries.is_empty());
+    let plan = analyze_absent("rm -rf ~+", "+");
+    assert!(plan.boundaries.is_empty(), "{:?}", plan.boundaries);
+    assert_eq!(
+        delete_resources(&plan),
+        [&ResourceExpr::Concrete {
+            identity: ResourceIdentity::FsPath {
+                path: "/work".into()
+            }
+        }]
+    );
     let plan = analyze_absent("rm -rf ~nosuchuser", "nosuchuser");
     assert!(plan.boundaries.is_empty(), "{:?}", plan.boundaries);
     assert_eq!(
@@ -1105,7 +1114,7 @@ fn derived_relative_resource_cites_changed_cwd() {
 }
 
 #[test]
-fn declarative_cwd_pattern_cites_host_context() {
+fn tar_extraction_cwd_pattern_cites_host_context() {
     for source in ["cd ~; gtar -xzf a.tgz", "cd ~; gtar -xzf /tmp/a.tgz"] {
         let plan = shell_with_env(source, &[("HOME", "/home/test")]);
         let write = plan
@@ -2118,6 +2127,79 @@ fn exec_argv<'a>(plan: &'a Plan, executable: &str) -> &'a [String] {
 }
 
 #[test]
+fn source_and_eval_keep_the_operand_after_a_rejected_bash_option() {
+    for (source, expected) in [
+        ("source --sample ./example.sh", "/w/sample.txt"),
+        ("source -- ./example.sh --sample", "/w/sample.txt"),
+        ("eval --sample 'cat ./sample.txt'", "/w/sample.txt"),
+        ("zsh -c 'source ./--sample ./example.sh'", "/w/zsh.txt"),
+        ("zsh -c 'source -- ./example.sh'", "/w/sample.txt"),
+        ("zsh -c 'eval -- cat ./sample.txt'", "/w/sample.txt"),
+    ] {
+        let plan = Engine::new()
+            .with_resolver(Box::new(Sources(HashMap::from([
+                ("example.sh".into(), "cat ./sample.txt".into()),
+                ("--sample".into(), "cat ./zsh.txt".into()),
+                ("/w/--sample".into(), "cat ./zsh.txt".into()),
+            ]))))
+            .analyze_with_source_cwd(
+                &Subject::Shell {
+                    source: source.into(),
+                    cwd: Some("/w".into()),
+                    context: Default::default(),
+                },
+                Some(""),
+            )
+            .unwrap();
+        validate_plan(&plan).unwrap();
+        assert!(
+            plan.effects.iter().any(|effect| {
+                effect.operation.0 == "filesystem.read"
+                    && matches!(&effect.resource, ResourceExpr::Concrete {
+                    identity: ResourceIdentity::FsPath { path },
+                } if path == expected)
+            }),
+            "{source}"
+        );
+    }
+}
+
+#[test]
+fn zsh_named_option_values_leave_the_inline_source_operand() {
+    for options in [
+        "-oextendedglob",
+        "-o extendedglob",
+        "-O",
+        "-D",
+        "--extendedglob",
+    ] {
+        let plan = shell(&format!("zsh -c {options} 'cat ./sample.txt'"), Some("/w"));
+        assert!(
+            plan.effects.iter().any(|effect| {
+                effect.operation.0 == "filesystem.read"
+                    && matches!(&effect.resource, ResourceExpr::Concrete {
+                    identity: ResourceIdentity::FsPath { path },
+                } if path == "/w/sample.txt")
+            }),
+            "{options}"
+        );
+        assert!(
+            !plan
+                .effects
+                .iter()
+                .any(|effect| effect.attributes.contains_key("argument_rejection"))
+        );
+    }
+    let plan = shell("zsh -coextendedglob 'cat ./sample.txt'", Some("/w"));
+    assert!(plan.effects.iter().any(|effect| {
+        effect.operation.0 == "filesystem.read"
+            && matches!(&effect.resource, ResourceExpr::Concrete {
+                identity: ResourceIdentity::FsPath { path },
+            } if path == "/w/sample.txt")
+    }));
+}
+
+#[test]
 fn combined_shell_flags_select_the_inline_script() {
     for source in [
         "bash -lc 'rm -rf /tmp/y'",
@@ -2525,10 +2607,86 @@ fn script_set_parameter_defaults_resolve_before_field_splitting() {
                 ResourceExpr::Concrete { identity: ResourceIdentity::FsPath { path } }
                     if path == "/x")
         }));
+        let expected_boundary = (executable == "sudo").then_some(BoundaryReason::UNREAD_CONFIG);
         assert!(
-            plan.boundaries.is_empty(),
+            plan.boundaries
+                .iter()
+                .map(|b| &b.reason)
+                .eq(expected_boundary.iter()),
             "{source}: {:?}",
             plan.boundaries
+        );
+    }
+}
+
+#[test]
+fn parameter_defaults_recover_paths_only_from_established_bindings() {
+    let env = [("HOME", "/home/u"), ("SET_PATH", "/work/supplied")];
+    for (source, path) in [
+        (
+            r#"unset target; p=${target:-~/project/note}; rm "$p""#,
+            "/home/u/project/note",
+        ),
+        (
+            r#"target=; p=${target:-~/project/note}; rm "$p""#,
+            "/home/u/project/note",
+        ),
+        (
+            r#"target=; p=${target-~/project/note}; rm "$p/relative""#,
+            "/relative",
+        ),
+        (
+            r#"p=${SET_PATH:-~/project/note}; rm "$p""#,
+            "/work/supplied",
+        ),
+        (
+            r#"bash -c 'rm "${1:-$HOME/project/note}"'"#,
+            "/home/u/project/note",
+        ),
+        (
+            r#"bash -c 'rm "${1:-$HOME/project/note}"' shell /work/argument"#,
+            "/work/argument",
+        ),
+        (
+            r#"unset target; p="${target:-${SET_PATH}}"; rm "$p""#,
+            "/work/supplied",
+        ),
+    ] {
+        let plan = shell_with_env(source, &env);
+        assert!(
+            has_delete(&plan, path),
+            "{source}: {:?}",
+            delete_resources(&plan)
+        );
+    }
+    let quoted = shell_with_env(r#"unset target; rm "${target:-~/project/note}""#, &env);
+    assert_eq!(exec_argv(&quoted, "rm"), ["rm", "~/project/note"]);
+    let spaced_home = shell_with_env(
+        "unset target; rm ${target:-~/project/note}",
+        &[("HOME", "/home/with spaces")],
+    );
+    assert!(has_delete(&spaced_home, "/home/with spaces/project/note"));
+    let mixed = shell_with_env(
+        "unset target; piece='note extra'; rm ${target:-~/$piece}",
+        &[("HOME", "/home/with spaces")],
+    );
+    assert_eq!(
+        exec_argv(&mixed, "rm"),
+        ["rm", "/home/with spaces/note", "extra"]
+    );
+    for source in [
+        r#"p=${UNOBSERVED:-$HOME/project/note}; rm "$p""#,
+        r#"read -r target; p=${target:-~/project/note}; rm "$p""#,
+        r#"bash -c 'unset target; rm "${target:-$@}"' shell /work/a /work/b"#,
+    ] {
+        let plan = shell_with_env(source, &env);
+        assert!(
+            matches!(
+                delete_resources(&plan).as_slice(),
+                [ResourceExpr::Unresolved { .. } | ResourceExpr::Environment { .. }]
+            ),
+            "{source}: {:?}",
+            delete_resources(&plan)
         );
     }
 }
@@ -2574,6 +2732,29 @@ fn exact_parameter_transforms_nested_defaults_and_arithmetic_feed_eval() {
 }
 
 #[test]
+fn star_parameter_transforms_trim_the_shortest_or_longest_match() {
+    for (source, deleted) in [
+        (r#"P=/a/b/c; rm -rf "${P%/*}""#, "/a/b"),
+        (r#"P=/a/b/c; rm -rf "${P%%/b*}""#, "/a"),
+        (r#"P=/a/b/c; rm -rf "/x${P#*/a}""#, "/x/b/c"),
+        (r#"P=/a/b/c; rm -rf "/x/${P##*/}""#, "/x/c"),
+        // No match leaves the value whole.
+        (r#"P=/a/b/c; rm -rf "${P%.*}""#, "/a/b/c"),
+    ] {
+        let plan = shell(source, Some("/w"));
+        assert_eq!(
+            delete_resources(&plan),
+            vec![&ResourceExpr::Concrete {
+                identity: ResourceIdentity::FsPath {
+                    path: deleted.into()
+                }
+            }],
+            "{source}"
+        );
+    }
+}
+
+#[test]
 fn exact_function_stdout_can_resolve_a_traversing_operand() {
     let plan = shell(
         "path(){ printf ../../../../../../etc; }; rm -rf safe/$(path)",
@@ -2584,14 +2765,24 @@ fn exact_function_stdout_can_resolve_a_traversing_operand() {
         ResourceExpr::Concrete { identity: ResourceIdentity::FsPath { path } } if path == "/etc"
     )));
 
+    // A body that chooses its output prints one of its arms, as the same
+    // `if` written in the substitution does.
     let conditional = shell(
         "path(){ if true; then printf ../../../../../../etc; fi; }; rm -rf safe/$(path)",
         Some("/workspace/project"),
     );
-    assert!(delete_resources(&conditional).iter().all(|resource| !matches!(
-        resource,
-        ResourceExpr::Concrete { identity: ResourceIdentity::FsPath { path } } if path == "/etc"
-    )));
+    let direct = shell(
+        "rm -rf safe/$(if true; then printf ../../../../../../etc; fi)",
+        Some("/workspace/project"),
+    );
+    assert_eq!(delete_resources(&conditional), delete_resources(&direct));
+    let fs_path = |path: &str| ResourceExpr::Concrete {
+        identity: ResourceIdentity::FsPath { path: path.into() },
+    };
+    assert_eq!(
+        delete_resources(&conditional),
+        [&fs_path("/workspace/project/safe"), &fs_path("/etc")]
+    );
 }
 
 #[test]
@@ -2941,14 +3132,14 @@ fn computed_head(plan: &Plan) -> bool {
 
 #[test]
 fn readonly_option_rejection_is_bash_only() {
-    // bash's `readonly` rejects any option but -a/-A/-f/-p and binds nothing,
-    // so an established-bash script keeps the earlier value.
+    // Bash rejects the option. Neither the skipped binding nor the accepted
+    // binding would apply zsh's lowercase attribute.
     let plan = shell(
         r#"TOOL=echo; readonly -l TOOL=RM; "$TOOL" -rf /victim"#,
         None,
     );
     assert!(!has_delete(&plan, "/victim"), "{:?}", plan.effects);
-    // bash still blocks the deletion its `readonly -i` never suppresses.
+    // Bash still sees the prior literal as the possible value after rejection.
     let plan = shell(r#"X=/victim; readonly -i X=1; rm -rf "$X""#, None);
     assert!(has_delete(&plan, "/victim"));
     // zsh accepts the attribute options, so the assignment (and its modeled
@@ -2964,8 +3155,7 @@ fn readonly_option_rejection_is_bash_only() {
         None,
     );
     assert!(computed_head(&plan));
-    // dash and sh reject the option too, so they invent no assignment and no
-    // deletion; the earlier `echo` value stands.
+    // dash and sh also lack the lowercase attribute.
     for shell_program in ["dash", "sh"] {
         let plan = shell(
             &format!(r#"{shell_program} -c 'TOOL=echo; readonly -l TOOL=RM; "$TOOL" -rf /victim'"#),
@@ -2976,6 +3166,133 @@ fn readonly_option_rejection_is_bash_only() {
             "{shell_program}: {:?}",
             plan.effects
         );
+    }
+}
+
+#[test]
+fn argument_rejection_retains_shell_binds_and_launches() {
+    for (source, expected) in [
+        (
+            "mapfile -tZ rows <<< sample.txt; cat \"${rows[0]}\"",
+            &["sample.txt"][..],
+        ),
+        (
+            "readarray --unknown -t rows <<< sample.txt; cat \"${rows[0]}\"",
+            &["sample.txt"][..],
+        ),
+        (
+            "rows=(first.txt); mapfile -Zt rows <<< second.txt; cat \"${rows[0]}\"",
+            &["first.txt", "second.txt"][..],
+        ),
+        (
+            "readonly -Z NAME=sample.txt; printf sample > \"$NAME\"",
+            &["sample.txt"][..],
+        ),
+        (
+            "readonly --unknown NAME=sample.txt; printf sample > \"$NAME\"",
+            &["sample.txt"][..],
+        ),
+        (
+            "NAME=first.txt; readonly -i NAME=second.txt; printf sample > \"$NAME\"",
+            &["first.txt", "second.txt"][..],
+        ),
+        (
+            "exec -Z cat first.txt; cat second.txt",
+            &["first.txt", "second.txt"][..],
+        ),
+        ("exec --unknown -- cat sample.txt", &["sample.txt"][..]),
+        ("exec -Zla label cat sample.txt", &["sample.txt"][..]),
+    ] {
+        let plan = shell(source, Some("/w"));
+        assert!(
+            plan.boundaries
+                .iter()
+                .any(|b| b.reason == BoundaryReason::UNRECOGNIZED_ARGUMENTS),
+            "{source}"
+        );
+        for name in expected {
+            assert!(
+                plan.effects
+                    .iter()
+                    .any(|e| (e.operation.0 == "filesystem.read"
+                        || e.operation.0 == "filesystem.write")
+                        && effinterp_proto::display_resource(&e.resource)
+                            .contains(&format!("/w/{name}"))),
+                "{source}: missing {name} in {:?}",
+                plan.effects
+            );
+        }
+    }
+    for source in [
+        "mapfile --help rows <<< sample.txt",
+        "exec --help cat sample.txt",
+        "readonly --help NAME=sample.txt; cat \"$NAME\"",
+    ] {
+        let plan = shell(source, Some("/w"));
+        assert!(
+            !plan
+                .effects
+                .iter()
+                .any(|effect| effect.operation.0 == "environment.write"
+                    || effinterp_proto::display_resource(&effect.resource) == "fs:/w/sample.txt"),
+            "{source}"
+        );
+    }
+}
+
+#[test]
+fn argument_rejection_keeps_both_mapfile_callback_states() {
+    for (builtin, flags) in [
+        ("mapfile", "-Z -C cb -c 1"),
+        ("readarray", "--unknown -C cb -c1"),
+        ("mapfile", "-Ccb -tZ -c 1"),
+    ] {
+        let source = format!(
+            "name=first.txt; cb() {{ name=second.txt; }}; {builtin} {flags} rows <<< item; cat \"$name\""
+        );
+        let plan = shell(&source, Some("/w"));
+        for path in ["/w/first.txt", "/w/second.txt"] {
+            assert!(
+                plan.effects
+                    .iter()
+                    .any(|effect| effect.operation.0 == "filesystem.read"
+                        && effinterp_proto::display_resource(&effect.resource).contains(path)),
+                "{source}: missing {path}"
+            );
+        }
+    }
+    let valid = shell(
+        "name=first.txt; cb() { name=second.txt; }; mapfile -C cb -c1 rows <<< item; cat \"$name\"",
+        Some("/w"),
+    );
+    let reads: Vec<_> = valid
+        .effects
+        .iter()
+        .filter(|effect| effect.operation.0 == "filesystem.read")
+        .map(|effect| effinterp_proto::display_resource(&effect.resource))
+        .collect();
+    assert_eq!(reads, ["fs:/w/second.txt"]);
+
+    for (source, paths) in [
+        (
+            "files=(first.txt); cb() { files=(second.txt); }; mapfile -Z -C cb -c1 rows <<< item; cat \"${files[0]}\"",
+            ["/w/first.txt", "/w/second.txt"],
+        ),
+        (
+            "cb() { cd ./other; }; mapfile -Z -C cb -c1 rows <<< item; cat item.txt",
+            ["/w/item.txt", "/w/other/item.txt"],
+        ),
+    ] {
+        let plan = shell(source, Some("/w"));
+        let reads: Vec<_> = plan
+            .effects
+            .iter()
+            .filter(|effect| effect.operation.0 == "filesystem.read")
+            .map(|effect| effinterp_proto::display_resource(&effect.resource))
+            .collect();
+        for path in paths {
+            assert!(reads.iter().any(|read| read.contains(path)), "{reads:?}");
+        }
     }
 }
 
@@ -3144,6 +3461,9 @@ fn transparent_literal_output_substitutions_are_not_obfuscated() {
         r#"$(cat < tool-name) /victim"#,
         r#"$(echo "$(which rm)") /victim"#,
         r#"$(echo rm | cat) /victim"#,
+        // A quoted or unknown option can still select a decoding mode.
+        r#"$(age -'d' payload) argument"#,
+        r#"$(age "$MODE" payload) argument"#,
         // A heredoc that can expand hides a name obtained by a nested lookup.
         "$(cat <<EOF\n$(which rm)\nEOF\n) /victim",
         // An unquoted producer output that would field/pathname/brace-expand is
@@ -3163,6 +3483,10 @@ fn transparent_literal_output_substitutions_are_not_obfuscated() {
             "{source} should be obfuscated"
         );
     }
+    // An unknown operand after the option terminator cannot select a mode.
+    let plan = shell(r#"$(age -- "$MODE") argument"#, None);
+    assert!(!computed_head(&plan));
+
     // A substitution that only picks the directory of a spelled program,
     // quoted or a modeled path query, conceals nothing, including where a
     // definite variable supplies the final `/`.
@@ -3315,15 +3639,33 @@ fn conditional_transparent_reassignment_keeps_prior_concealment() {
         )),
         "exhaustive same-literal reassignment should clear concealment",
     );
-    // Arms writing different literals leave the concrete head unpinned, so it
-    // stays marked (matching the reference binary).
-    assert!(
-        computed_head(&shell(
-            r#"X=$(which rm); if test -f flag; then X=ls; else X=cat; fi; $X file"#,
-            None,
-        )),
-        "differing-literal arms should keep concealment",
+    // Different source literals also clear the mark when both become argv.
+    let plan = shell(
+        r#"X=$(which rm); if test -f flag; then X=ls; else X=cat; fi; "$X" file"#,
+        None,
     );
+    assert!(
+        !computed_head(&plan),
+        "exhaustive source literals should clear concealment",
+    );
+    for executable in ["ls", "cat"] {
+        assert!(plan.effects.iter().any(|effect| {
+            effect.operation.as_str() == "process.exec"
+                && matches!(&effect.resource, ResourceExpr::Concrete {
+                    identity: ResourceIdentity::Process { executable: name, .. }
+                } if name == executable)
+        }));
+    }
+    let plan = shell(
+        r#"record() { printf fixture > ./selected-output; }; if test -f flag; then X=record; else X=cat; fi; "$X" file"#,
+        Some("/work"),
+    );
+    assert!(plan.effects.iter().any(|effect| {
+        effect.operation.as_str() == "filesystem.write"
+            && matches!(&effect.resource, ResourceExpr::Concrete {
+                identity: ResourceIdentity::FsPath { path }
+            } if path == "/work/selected-output")
+    }));
     // Coverage extends across nested and `elif` joins and `export` assignments:
     // when every path writes the same source literal, the concealed value is
     // unreachable and the head clears.
@@ -3817,6 +4159,243 @@ fn cd_updates_cwd_for_later_commands() {
         ResourceExpr::Concrete { identity: ResourceIdentity::FsPath { path } }
             if path == "/srv/data"
     ));
+}
+
+#[test]
+fn conditional_constructs_establish_local_working_directories() {
+    let positions = [
+        "status_probe && { BODY; }",
+        "status_probe || { BODY; }",
+        "if status_probe; then BODY; fi",
+        "if status_probe; then :; elif other_probe; then BODY; fi",
+        "if status_probe; then :; else BODY; fi",
+    ];
+    let constructs = [
+        "CHANGE && cat report",
+        "{ CHANGE; cat report; }",
+        "(CHANGE && cat report)",
+        "f() { CHANGE && cat report; }; f",
+        "if other_probe; then CHANGE && cat report; fi",
+        "case \"$mode\" in first) CHANGE && cat report;; esac",
+        "for entry in once; do CHANGE && cat report; done",
+        "while other_probe; do CHANGE && cat report; break; done",
+        "echo \"$(CHANGE && cat report)\"",
+        "{ { CHANGE && cat report; } & wait; }",
+        "trap 'CHANGE && cat report' EXIT",
+        "pushd DIR && cat report; popd",
+        "HOME=DIR; cd && cat report",
+        "CHANGE; cd /elsewhere; cd - && cat report",
+    ];
+    for position in positions {
+        for construct in constructs {
+            for directory in ["/selected", "/w/disposable"] {
+                let body = construct
+                    .replace("CHANGE", "cd DIR")
+                    .replace("DIR", directory);
+                let source = position.replace("BODY", &body);
+                let plan = shell(&source, Some("/w"));
+                let reads = plan
+                    .effects
+                    .iter()
+                    .filter(|effect| effect.operation.as_str() == "filesystem.read")
+                    .map(|effect| &effect.resource)
+                    .collect::<Vec<_>>();
+                assert_eq!(
+                    reads,
+                    [&ResourceExpr::Concrete {
+                        identity: ResourceIdentity::FsPath {
+                            path: format!("{directory}/report")
+                        },
+                    }],
+                    "{source}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn working_directories_join_only_on_paths_that_reach_the_command() {
+    for (source, expected) in [
+        (
+            "status_probe && cd /selected; cat report",
+            &["/selected/report", "/w/report"][..],
+        ),
+        (
+            "status_probe && cd /selected || cat report",
+            &["/w/report"][..],
+        ),
+        (
+            "status_probe || cd /selected; cat report",
+            &["/selected/report", "/w/report"][..],
+        ),
+        (
+            "if status_probe; then cd /selected; else cd /elsewhere; fi; cat report",
+            &["/elsewhere/report", "/selected/report", "/w/report"][..],
+        ),
+        (
+            "if status_probe && cd /selected; then :; else cat report; fi",
+            &["/w/report"][..],
+        ),
+        (
+            "if status_probe; then cd /selected; exit; fi; cat report",
+            &["/w/report"][..],
+        ),
+        (
+            "status_probe && { cd /selected; }; cat report",
+            &["/selected/report", "/w/report"][..],
+        ),
+        (
+            "status_probe && (cd /selected); cat report",
+            &["/w/report"][..],
+        ),
+        (
+            "status_probe && { cd /selected; } & wait; cat report",
+            &["/w/report"][..],
+        ),
+        (
+            "f() { if status_probe; then cd /selected; return; fi; }; f; cat report",
+            &["/selected/report", "/w/report"][..],
+        ),
+        (
+            "f() { status_probe && { cd /selected; return; }; }; f; cat report",
+            &["/selected/report", "/w/report"][..],
+        ),
+        (
+            "if status_probe; then cd /selected; f() { :; }; else f() { cat report; }; fi; f",
+            &["/w/report"][..],
+        ),
+        (
+            "while status_probe; do cat report; cd /selected; done",
+            &["/selected/report", "/w/report"][..],
+        ),
+    ] {
+        let plan = shell(source, Some("/w"));
+        let mut paths = plan
+            .effects
+            .iter()
+            .filter(|effect| effect.operation.as_str() == "filesystem.read")
+            .flat_map(|effect| match &effect.resource {
+                ResourceExpr::Union { alternatives } => alternatives.as_slice(),
+                resource => std::slice::from_ref(resource),
+            })
+            .map(|resource| match resource {
+                ResourceExpr::Concrete {
+                    identity: ResourceIdentity::FsPath { path },
+                } => path.as_str(),
+                resource => panic!("{source}: unexpected resource {resource:?}"),
+            })
+            .collect::<Vec<_>>();
+        paths.sort_unstable();
+        paths.dedup();
+        assert_eq!(paths, expected, "{source}");
+    }
+}
+
+#[test]
+fn relative_directory_changes_keep_the_conditions_of_joined_paths() {
+    use effinterp_proto::ConditionKind;
+
+    // The later relative change moves both directory alternatives. An
+    // analysis of the final action must retain the branch that reached
+    // each of those directories, including the branch that skipped step.
+    let plan = shell(
+        "cd child && touch step; cd ..; touch after",
+        Some("/workspace/project"),
+    );
+    let metadata = |path| {
+        plan.effects
+            .iter()
+            .find(|effect| {
+                effect.operation.as_str() == "filesystem.metadata"
+                    && matches!(&effect.resource, ResourceExpr::Concrete {
+                        identity: ResourceIdentity::FsPath { path: found },
+                    } if found == path)
+            })
+            .unwrap()
+    };
+    let step = metadata("/workspace/project/child/step");
+    let gate = step
+        .condition
+        .as_ref()
+        .unwrap()
+        .atoms()
+        .into_iter()
+        .find(|atom| atom.origin.kind == ConditionKind::ShortCircuit)
+        .unwrap();
+    for (path, arm) in [
+        ("/workspace/project/after", gate.arm),
+        ("/workspace/after", 1 - gate.arm),
+    ] {
+        let atoms = metadata(path).condition.as_ref().unwrap().atoms();
+        assert!(
+            atoms
+                .iter()
+                .any(|atom| atom.origin == gate.origin && atom.arm == arm),
+            "{path}"
+        );
+        assert!(
+            !atoms
+                .iter()
+                .any(|atom| atom.origin == gate.origin && atom.arm != arm),
+            "{path}"
+        );
+    }
+}
+
+#[test]
+fn joined_working_directories_recover_redirect_written_scripts() {
+    for (write, launch) in [
+        (
+            "printf 'cat sample.txt\\n' > generated.sh\n",
+            "sh ./generated.sh",
+        ),
+        (
+            "cat <<'END' > generated.sh\ncat sample.txt\nEND\n",
+            "sh ./generated.sh",
+        ),
+        (
+            "{ printf 'cat sample.txt\\n'; } > generated.sh\n",
+            "sh ./generated.sh",
+        ),
+        (
+            "printf 'cat sample.txt\\n' > generated.sh\n",
+            "sh < generated.sh",
+        ),
+    ] {
+        // Both synthetic directories have distinct paths. The source reader
+        // supplies no bytes, so the file must come from the preceding write.
+        let plan = Engine::new()
+            .with_resolver(Box::new(Sources(HashMap::new())))
+            .analyze(&Subject::Shell {
+                source: format!("probe && cd sub; {write}{launch}"),
+                cwd: Some("/w".into()),
+                context: Default::default(),
+            })
+            .unwrap();
+        validate_plan(&plan).unwrap();
+        for directory in ["/w", "/w/sub"] {
+            let path = |name| ResourceExpr::Concrete {
+                identity: ResourceIdentity::FsPath {
+                    path: format!("{directory}/{name}"),
+                },
+            };
+            assert!(
+                plan.effects.iter().any(|effect| {
+                    effect.operation.as_str() == "filesystem.write"
+                        && effect.resource == path("generated.sh")
+                }),
+                "{write} did not write in {directory}"
+            );
+            assert!(
+                plan.effects.iter().any(|effect| {
+                    effect.operation.as_str() == "filesystem.read"
+                        && effect.resource == path("sample.txt")
+                }),
+                "{write}{launch} did not analyze the script in {directory}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -4534,6 +5113,47 @@ fn unsetting_an_array_element_leaves_the_array_unknown() {
 }
 
 #[test]
+fn an_unknown_array_assignment_index_forgets_the_old_element() {
+    for (interpreter, elements) in [("bash", "a /old"), ("zsh", "/old a")] {
+        let plan = shell(
+            &format!(
+                r#"{interpreter} -c 'items=({elements}); i=$(date +%s); items[$i]=b; rm -rf "${{items[1]}}"'"#,
+            ),
+            Some("/w"),
+        );
+        assert!(matches!(
+            delete_resources(&plan).as_slice(),
+            [ResourceExpr::Unresolved { .. }]
+        ));
+    }
+}
+
+#[test]
+fn indexed_assignments_apply_bash_array_attributes() {
+    for (attributes, initial, expression, expected) in [
+        ("-ai", "1 2", "4+5", "/w/9"),
+        ("-au", "aa bb", "updated", "/w/UPDATED"),
+    ] {
+        let plan = shell(
+            &format!(
+                r#"bash -c 'declare {attributes} items; items=({initial}); items[1]={expression}; cat "${{items[1]}}"'"#,
+            ),
+            Some("/w"),
+        );
+        assert!(
+            plan.effects.iter().any(|effect| {
+                effect.operation.as_str() == "filesystem.read"
+                    && matches!(&effect.resource, ResourceExpr::Concrete {
+                    identity: ResourceIdentity::FsPath { path }
+                } if path == expected)
+            }),
+            "{:?}",
+            plan.effects
+        );
+    }
+}
+
+#[test]
 fn listed_entry_names_join_only_under_their_directory() {
     let deletes = |source: &str| {
         shell(source, Some("/work"))
@@ -4544,7 +5164,7 @@ fn listed_entry_names_join_only_under_their_directory() {
             .collect::<Vec<_>>()
     };
     let joined = deletes("ls -A /home/u | xargs -I{} rm -rf /home/u/{}");
-    for name in ["/home/u/*", "/home/u/.*"] {
+    for name in ["/home/u/*", "/home/u/.[!.]*", "/home/u/..?*"] {
         assert!(
             joined
                 .iter()
@@ -4562,7 +5182,9 @@ fn listed_entry_names_join_only_under_their_directory() {
     ] {
         let resources = deletes(source);
         assert!(
-            resources.iter().all(|resource| !resource.contains('*')),
+            resources
+                .iter()
+                .all(|resource| !resource.contains("\"/home/u/")),
             "{source}: {resources:?}"
         );
     }
@@ -4789,6 +5411,22 @@ fn for_loop_literals_preserve_finite_values() {
         )));
     }
 
+    let split = shell(
+        r#"P='a b'; for f in x $P/y; do python3 -c "open('$f')"; done"#,
+        Some("/w"),
+    );
+    let reads: Vec<_> = split
+        .effects
+        .iter()
+        .filter_map(|effect| match &effect.resource {
+            ResourceExpr::Concrete {
+                identity: ResourceIdentity::FsPath { path },
+            } if effect.operation.0 == "filesystem.read" => Some(path.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(reads, ["/w/x", "/w/a", "/w/b/y"]);
+
     let plan = shell(
         "for f in first.log second.log; do gzip \"$f\"; done",
         Some("/srv/data"),
@@ -4840,6 +5478,135 @@ fn for_loop_literals_preserve_finite_values() {
     assert!(
         matches!(&effect.resource, ResourceExpr::Concrete { identity: ResourceIdentity::FsPath { path } } if path == "/srv/data/first.log")
     );
+}
+
+#[test]
+fn loop_fields_preserve_shell_readings_across_body_assignments() {
+    // Each reading expands P before the body can change it. The unknown
+    // shell must still retain Bash's fields after walking the zsh arm.
+    for (shell, option, expected) in [
+        (
+            CommandShell::Unknown,
+            "",
+            &["/w/a b/y", "/w/a", "/w/b/y"][..],
+        ),
+        (
+            CommandShell::Unknown,
+            "setopt GLOB_SUBST; ",
+            &["/w/a b/y", "/w/a", "/w/b/y"][..],
+        ),
+        (CommandShell::Zsh, "", &["/w/a b/y"][..]),
+        (
+            CommandShell::Zsh,
+            "setopt SH_WORD_SPLIT; ",
+            &["/w/a", "/w/b/y"][..],
+        ),
+    ] {
+        let plan = Engine::new()
+            .analyze(&Subject::Shell {
+                source: format!(r#"{option}P='a b'; for f in x $P/y; do P=changed; python3 -c "open('$f')"; done"#),
+                cwd: Some("/w".into()),
+                context: HostContext { shell, ..Default::default() },
+            })
+            .unwrap();
+        validate_plan(&plan).unwrap();
+        let reads = plan
+            .effects
+            .iter()
+            .filter_map(|effect| match &effect.resource {
+                ResourceExpr::Concrete {
+                    identity: ResourceIdentity::FsPath { path },
+                } if effect.operation.as_str() == "filesystem.read" && path != "/w/x" => {
+                    Some(path.as_str())
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(reads, expected, "{shell:?} {option}");
+    }
+}
+
+#[test]
+fn unknown_shell_loop_arms_do_not_mix_iterations_or_positional_arguments() {
+    for (source, expected) in [
+        (
+            r#"P='a b'; for f in $P/y; do for g in $P/y; do cat "$f/$g"; done; done"#,
+            &[
+                "/w/a b/y/a b/y",
+                "/w/a/a",
+                "/w/a/b/y",
+                "/w/b/y/a",
+                "/w/b/y/b/y",
+            ][..],
+        ),
+        (
+            r#"set -- first second third fourth fifth; P='a b'; for f in x $P/y; do cat "$1"; shift; done; cat "$1""#,
+            &["/w/first", "/w/second", "/w/first", "/w/second", "/w/third"][..],
+        ),
+        (
+            r#"P='a b'; for f in x $P/y; do set -- tail.txt; done; cat "$1""#,
+            &["/w/tail.txt"][..],
+        ),
+    ] {
+        let plan = Engine::new()
+            .analyze(&Subject::Shell {
+                source: source.into(),
+                cwd: Some("/w".into()),
+                context: HostContext {
+                    shell: CommandShell::Unknown,
+                    ..Default::default()
+                },
+            })
+            .unwrap();
+        validate_plan(&plan).unwrap();
+        let reads = plan
+            .effects
+            .iter()
+            .filter_map(|effect| match &effect.resource {
+                ResourceExpr::Concrete {
+                    identity: ResourceIdentity::FsPath { path },
+                } if effect.operation.as_str() == "filesystem.read" => Some(path.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(reads, expected, "{source}");
+    }
+}
+
+#[test]
+fn expanded_loop_glob_keeps_its_literal_spelling_after_an_empty_search() {
+    struct Listing(bool);
+    impl SourceResolver for Listing {
+        fn resolve(&self, _: SourceRequest<'_>) -> SourceResponse {
+            SourceResponse::Refused(SourceRefusal::Unavailable(UnavailableReason::Missing))
+        }
+
+        fn siblings(&self, path: &str) -> Option<Vec<String>> {
+            (self.0 && path.rsplit('/').next() == Some("q*")).then(Vec::new)
+        }
+    }
+    for answered in [false, true] {
+        let plan = Engine::new()
+            .with_resolver(Box::new(Listing(answered)))
+            .analyze(&Subject::Shell {
+                source: r#"P="q*"; for f in x $P/y; do cat "$f"; done"#.into(),
+                cwd: Some("/w".into()),
+                context: Default::default(),
+            })
+            .unwrap();
+        validate_plan(&plan).unwrap();
+        assert_eq!(
+            plan.effects.iter().any(|effect| {
+                effect.operation.as_str() == "filesystem.read"
+                    && matches!(&effect.resource, ResourceExpr::Concrete {
+                    identity: ResourceIdentity::FsPath { path }
+                } if path == "/w/q*/y")
+            }),
+            answered,
+            "{:?}",
+            plan.effects
+        );
+    }
 }
 
 #[test]
@@ -5008,9 +5775,19 @@ fn trap_action_is_analyzed_as_deferred_shell() {
     let plan = shell("trap 'rm -rf ~' EXIT", None);
     assert!(ops(&plan).contains(&"filesystem.delete"));
     // Reset (`-`) and ignore (`''`) carry no deferred command.
-    for src in ["trap - EXIT", "trap '' EXIT", "trap"] {
+    for src in [
+        "trap - EXIT",
+        "trap '' EXIT",
+        "trap 2 15",
+        "trap EXIT",
+        "trap",
+        "trap --",
+        "trap -p 'rm -rf ~' EXIT",
+        "trap -lp",
+    ] {
         let plan = shell(src, None);
         assert!(plan.effects.is_empty(), "{src:?} produced effects");
+        assert!(plan.boundaries.is_empty(), "{src:?} produced a boundary");
     }
 }
 
@@ -5019,6 +5796,14 @@ fn trap_option_terminator_precedes_the_action() {
     let plan = shell("trap -- 'rm -rf ~' EXIT", None);
     assert!(ops(&plan).contains(&"filesystem.delete"));
     assert!(plan.boundaries.is_empty());
+    let rejected = shell("trap --bogus -- 'rm -rf ~' EXIT", None);
+    assert!(ops(&rejected).contains(&"filesystem.delete"));
+    assert!(
+        rejected
+            .boundaries
+            .iter()
+            .any(|boundary| { boundary.reason == BoundaryReason::UNRECOGNIZED_ARGUMENTS })
+    );
 }
 
 #[test]
@@ -5156,7 +5941,6 @@ fn loop_with_proven_entry_runs_its_body_unconditionally() {
         ("while :; do rm -rf /a; done", false),
         ("for ((i=0; i<1; i++)); do rm -rf /a; done", false),
         ("for ((;;)); do rm -rf /a; done", false),
-        ("for ((i=1;i<1;i++)); do rm -rf /a; done", true),
         ("for ((i=0;i<n;i++)); do rm -rf /a; done", true),
         ("while true; do rm -rf /a; break; done", true),
         ("true() { false; }; while true; do rm -rf /a; done", true),
@@ -5174,9 +5958,133 @@ fn loop_with_proven_entry_runs_its_body_unconditionally() {
     for source in [
         "until true; do rm -rf /a; done",
         "while false; do rm -rf /a; done",
+        "for ((i=1;i<1;i++)); do rm -rf /a; done",
     ] {
         assert!(!has_delete(&shell(source, None), "/a"), "{source}");
     }
+}
+
+#[test]
+fn arithmetic_for_walks_each_iteration_bound_to_its_counter() {
+    let deletes = |source: &str| {
+        delete_resources(&shell(source, None))
+            .into_iter()
+            .filter_map(|resource| match resource {
+                ResourceExpr::Concrete {
+                    identity: ResourceIdentity::FsPath { path },
+                } => Some(path.clone()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    // The bound may be an array's count, and the body selects an element by
+    // an arithmetic subscript, as it does in a counted list.
+    assert_eq!(
+        deletes(
+            r#"files=(a b c); for ((i=0; i<${#files[@]}; i++)); do rm -rf "/w/${files[i]}"; done"#
+        ),
+        ["/w/a", "/w/b", "/w/c"]
+    );
+    assert_eq!(
+        deletes(r#"files=(a b c); for i in 2 0; do rm -rf "/w/${files[$i]}"; done"#),
+        ["/w/c", "/w/a"]
+    );
+    assert_eq!(
+        deletes(
+            r#"files=(a b c); for ((i=2, j=0; i>=0; i--, j++)); do rm -rf "/w/${files[i]}$j"; done"#
+        ),
+        ["/w/c0", "/w/b1", "/w/a2"]
+    );
+    // A body that changes the counter changes the iterations after it, and
+    // the counter keeps its last value after the loop.
+    assert_eq!(
+        deletes("for ((i=0; i<6; i++)); do rm -rf /w/d$i; i=$((i+2)); done"),
+        ["/w/d0", "/w/d3"]
+    );
+    assert_eq!(
+        deletes("for ((i=0; i<2; i++)); do :; done; rm -rf /w/d$i"),
+        ["/w/d2"]
+    );
+    // The body's own arithmetic moves the counter too.
+    assert_eq!(
+        deletes("for ((i=0; i<4; i++)); do rm -rf /w/d$i; ((i++)); done"),
+        ["/w/d0", "/w/d2"]
+    );
+    assert_eq!(
+        deletes("for ((i=0; i<2; i++)); do (( i = 3 )); done; rm -rf /w/d$i"),
+        ["/w/d4"]
+    );
+    // `$n` is the text `n` holds, expanded before a section or subscript is
+    // evaluated, while a bare `n` is its value: with `n=3-1`, `2*$n` is 5
+    // and `2*n` is 4. INIT is expanded whole before its assignments run.
+    assert_eq!(
+        deletes("n=3-1; for ((i=0; i<2*$n; i++)); do rm -rf /w/d$i; done"),
+        ["/w/d0", "/w/d1", "/w/d2", "/w/d3", "/w/d4"]
+    );
+    assert_eq!(
+        deletes("n=3-1; for ((i=0; i<2*n; i++)); do rm -rf /w/d$i; done"),
+        ["/w/d0", "/w/d1", "/w/d2", "/w/d3"]
+    );
+    assert_eq!(
+        deletes(r#"i=3-1; files=(a b c d e f g); rm -rf "/w/${files[2*$i]}""#),
+        ["/w/f"]
+    );
+    // A literal subscript is arithmetic too: `010` is octal slot 8.
+    assert_eq!(
+        deletes(r#"files=(a b c d e f g h i j k); rm -rf "/w/${files[010]}" "/w/${files[10]}""#),
+        ["/w/i", "/w/k"]
+    );
+    assert_eq!(
+        deletes("i=5; for ((i=0, j=$i; i<1; i++)); do rm -rf /w/d$j; done"),
+        ["/w/d5"]
+    );
+    // A condition is any expression, true when not zero, and one false from
+    // the start runs no body, whatever the body holds.
+    assert_eq!(
+        deletes("for ((i=3; i; i--)); do rm -rf /w/d$i; done"),
+        ["/w/d3", "/w/d2", "/w/d1"]
+    );
+    assert!(
+        delete_resources(&shell(
+            "for ((i=0; i<0; i++)); do rm -rf /w/x; continue; done",
+            None
+        ))
+        .is_empty()
+    );
+    // A counter that is an array, a nameref or readonly is not a plain
+    // variable the walk can bind: no iteration is claimed with the
+    // counter's value, and an array or nameref is not left with the old one.
+    for (source, old_value_left) in [
+        (
+            "i=(8 9); for ((i=0; i<2; i++)); do rm -rf /w/d${i[0]}; done",
+            false,
+        ),
+        (
+            "target=8; declare -n i=target; for ((i=0; i<2; i++)); do rm -rf /w/d$target; done",
+            false,
+        ),
+        // Bash refuses the assignment, so the body never sees 0 or 1.
+        (
+            "readonly i=8; for ((i=0; i<2; i++)); do rm -rf /w/d$i; done",
+            true,
+        ),
+    ] {
+        let plan = shell(source, None);
+        assert!(
+            !has_delete(&plan, "/w/d0") && !has_delete(&plan, "/w/d1"),
+            "{source}"
+        );
+        assert_eq!(has_delete(&plan, "/w/d8"), old_value_left, "{source}");
+    }
+    // A counter the body may change leaves the iterations after it unknown.
+    let plan = shell(
+        "for ((i=0; i<3; i++)); do rm -rf /w/d$i; if [ -e /w/x ]; then i=5; fi; done",
+        None,
+    );
+    assert!(has_delete(&plan, "/w/d0") && !has_delete(&plan, "/w/d1"));
+    // An unknown bound leaves the counter unknown, never the host's value.
+    let plan = shell("for ((i=0; i<n; i++)); do rm -rf /w/d$i; done", None);
+    assert!(!has_delete(&plan, "/w/d") && !delete_resources(&plan).is_empty());
 }
 
 #[test]
@@ -5294,7 +6202,7 @@ fn read_value_flags_and_bare_read() {
     );
 
     // mapfile's option values are not array names either, and MAPFILE is its
-    // default array. An invalid option is a usage error that writes nothing.
+    // default array. A usage error retains the accepted reading's array name.
     for (source, expected, deletes) in [
         (
             "mapfile -C 'rm -rf /' -c 1 rows <<<'line'",
@@ -5307,7 +6215,11 @@ fn read_value_flags_and_bare_read() {
             true,
         ),
         ("mapfile -c 1 <<<'line'", Some("MAPFILE"), false),
-        ("mapfile -C 'rm -rf /' --bad rows <<<'line'", None, false),
+        (
+            "mapfile -C 'rm -rf /' --bad rows <<<'line'",
+            Some("rows"),
+            false,
+        ),
     ] {
         let plan = shell(source, None);
         let written: Vec<_> = plan
@@ -5433,6 +6345,67 @@ impl SourceResolver for Sources {
                 .cloned()
                 .collect(),
         )
+    }
+}
+
+#[test]
+fn literal_script_written_to_an_unread_loop_filename_is_analyzed() {
+    for (separator, reads_marker) in [(";", true), ("&", false)] {
+        let plan = shell(
+            &format!(
+                r#"for f in $(cat scripts.txt); do printf '%s\n' 'cat ./marker.txt' > $f{separator} sh $f; done"#
+            ),
+            Some("/work"),
+        );
+        assert_eq!(
+            plan.effects.iter().any(|effect| {
+                effect.operation.as_str() == "filesystem.read"
+                    && matches!(&effect.resource, ResourceExpr::Concrete {
+                        identity: ResourceIdentity::FsPath { path }
+                    } if path == "/work/marker.txt")
+            }),
+            reads_marker,
+            "{separator}"
+        );
+    }
+}
+
+#[test]
+fn unread_for_members_leave_known_script_reads_in_the_plan() {
+    let engine = Engine::new().with_resolver(Box::new(Sources(HashMap::from([
+        ("work/ordinary.sh".into(), "cat ./marker.txt".into()),
+        ("work/names.txt".into(), "ordinary.sh\n".into()),
+        ("work/first.sh".into(), ":".into()),
+    ]))));
+    for (list, leave, reads_script) in [
+        ("ordinary.sh $(cat optional.txt)", "", true),
+        ("$(cat optional.txt) ordinary.sh", "", true),
+        ("$(cat names.txt) $(cat optional.txt)", "", true),
+        ("$(cat optional.txt) $(cat names.txt)", "", true),
+        ("$(cat optional.txt) ordinary.sh", " break;", true),
+        ("\"$(cat optional.txt)\" ordinary.sh", " break;", false),
+        ("first.sh $(cat optional.txt) ordinary.sh", " break;", false),
+    ] {
+        let plan = engine
+            .analyze(&Subject::Shell {
+                source: format!("for f in {list}; do sh \"$f\";{leave} done"),
+                cwd: Some("/work".into()),
+                context: Default::default(),
+            })
+            .unwrap();
+        validate_plan(&plan).unwrap();
+        for want in ["/work/ordinary.sh", "/work/marker.txt"] {
+            assert_eq!(
+                plan.effects.iter().any(|effect| {
+                    effect.operation.as_str() == "filesystem.read"
+                        && matches!(&effect.resource, ResourceExpr::Concrete {
+                            identity: ResourceIdentity::FsPath { path }
+                        } if path == want)
+                }),
+                reads_script,
+                "{list};{leave} read of {want}"
+            );
+        }
     }
 }
 
@@ -7624,7 +8597,6 @@ fn shell_closure_attests_noops_and_preserves_opaque_gaps() {
         "case ${X:=$(rm -rf /tmp/h)} in a) :;; esac",
         "case x in a) :;; ${1:-$(mystery-command)}) :;; esac",
         "case `rm -rf /tmp/h` in a) :;; esac",
-        "select i in $(rm -rf /tmp/h); do :; done",
         "for i in ${X:=$(rm -rf /tmp/h)}; do :; done",
         "for i in ${arr[$(mystery-command)]}; do :; done",
         "for i in $(( $(rm -rf /tmp/h) )); do :; done",
@@ -7650,9 +8622,11 @@ fn shell_closure_attests_noops_and_preserves_opaque_gaps() {
             boundary.class == BoundaryClass::Unsupported && !boundary.provenance.is_empty()
         }));
     }
-    // A `for` list's command substitutions are walked, not left opaque.
+    // A `for` or `select` list's command substitutions are walked, not left
+    // opaque.
     for source in [
         "for i in $(rm -rf /tmp/h); do :; done",
+        "select i in $(rm -rf /tmp/h); do :; done",
         r#"for i in "$(rm -rf /tmp/h)"; do :; done"#,
         "for i in a $(rm -rf /tmp/h) b; do echo $i; done",
         "eval 'for i in `rm -rf /tmp/h`; do :; done'",
@@ -8186,7 +9160,6 @@ fn filesystem_globs_retain_roots_and_invalid_patterns_have_boundaries() {
         "set -- '/tmp/[ab] /tmp/c'; cat $@/*.rs",
         "arr=('/tmp/[ab] /tmp/c'); cat ${arr[@]}/*.rs",
         "IFS=:; set -- '/tmp/[ab]:/tmp/c'; cat $@/*.rs",
-        "shopt -s dotglob; cat /tmp/*",
         "set -f; cat /tmp/*",
         "setopt GLOB_DOTS; cat /tmp/*",
         "P='/tmp/[ab] /tmp/c'; cat $P/*.rs",
@@ -8196,9 +9169,26 @@ fn filesystem_globs_retain_roots_and_invalid_patterns_have_boundaries() {
     ] {
         assert!(!shell(source, None).boundaries.is_empty(), "{source}");
     }
+    // Under `dotglob`, or an option Nah cannot read, a wildcard that starts
+    // a component also selects hidden names, read as a field of its own.
+    for source in [
+        "shopt -s dotglob; cat /tmp/*",
+        "bash -O dotglob -c 'cat /tmp/*'",
+        "shopt -s $(cat opt); cat /tmp/*",
+    ] {
+        let read = |glob: &str| {
+            shell(source, None).effects.iter().any(|effect| {
+                effect.operation.0 == "filesystem.read"
+                    && matches!(&effect.resource, ResourceExpr::Pattern {
+                        pattern: effinterp_proto::ResourcePattern::FsPath { glob: read, .. }
+                    } if read == glob)
+            })
+        };
+        assert!(read("/tmp/*") && read("/tmp/.*"), "{source}");
+    }
     // A complete listing of the searched directory certifies the one
-    // case-insensitive match; without one, or with several matches, bash's
-    // choice stays unknown.
+    // case-insensitive match; without one, or with several matches, the
+    // pattern is read as matching either case.
     struct Listing(Option<Vec<&'static str>>);
     impl SourceResolver for Listing {
         fn resolve(&self, _: SourceRequest<'_>) -> SourceResponse {
@@ -8236,12 +9226,13 @@ fn filesystem_globs_retain_roots_and_invalid_patterns_have_boundaries() {
                 })
                 .unwrap();
             validate_plan(&plan).unwrap();
-            let boundary = plan.boundaries.iter().any(|boundary| {
-                boundary.reason.as_str() == "unsupported_shell_syntax"
-                    && boundary.detail.as_deref()
-                        == Some(
-                            "case-insensitive pathname expansion cannot be resolved against observed directory listings",
-                        )
+            // Otherwise the pattern is read with each letter of its
+            // wildcard component in either case.
+            let folded = plan.effects.iter().any(|effect| {
+                effect.operation.0 == "filesystem.read"
+                    && matches!(&effect.resource, ResourceExpr::Pattern {
+                        pattern: effinterp_proto::ResourcePattern::FsPath { glob, .. }
+                    } if glob == "/w/certs/[sS][eE][rR][vV][eE][rR].*")
             });
             let read = plan.effects.iter().any(|effect| {
                 effect.operation.0 == "filesystem.read"
@@ -8250,10 +9241,10 @@ fn filesystem_globs_retain_roots_and_invalid_patterns_have_boundaries() {
                     } if Some(path.as_str()) == resolved)
             });
             assert_eq!(
-                boundary,
+                folded,
                 resolved.is_none(),
                 "{source} {listing:?}: {:?}",
-                plan.boundaries
+                plan.effects
             );
             assert_eq!(
                 read,
@@ -8359,6 +9350,21 @@ fn brace_expansions_produce_argv_words() {
     );
     assert!(has_delete(&home, "/home/u/.ssh") && has_delete(&home, "/home/u/.gnupg"));
     assert!(ops(&home).contains(&"environment.read"));
+    let home = shell_with_env(
+        "rm ~/project/no{te,te} '~'/project/no{te,s}",
+        &[("HOME", "/home/u")],
+    );
+    assert_eq!(
+        exec_argv(&home, "rm"),
+        [
+            "rm",
+            "/home/u/project/note",
+            "/home/u/project/note",
+            "~/project/note",
+            "~/project/nos"
+        ]
+    );
+    assert!(has_delete(&home, "/home/u/project/note"));
 
     for (source, expected, pattern) in [
         ("rm -rf ~/*", "/home/u/*", true),
@@ -8613,6 +9619,22 @@ fn read_input_is_data_and_shadows_host_values_including_reply() {
         None,
     );
     assert!(has_delete(&plan, "/victim"));
+    // With no name the whole line lands in REPLY, blanks and all; a named
+    // variable is stripped of them, in a `while read` loop too.
+    for (source, deleted) in [
+        ("read -r <<< '/victim '; rm \"$REPLY\"", "/victim "),
+        (
+            "while read -r; do rm \"$REPLY\"; done <<< '/victim '",
+            "/victim ",
+        ),
+        (
+            "while read -r v; do rm \"$v\"; done <<< '/victim '",
+            "/victim",
+        ),
+    ] {
+        let plan = shell(source, None);
+        assert!(has_delete(&plan, deleted), "{source}");
+    }
     // A delimiter or count ends the input elsewhere, so no field is recovered.
     let plan = shell(
         "read -d : TOOL TARGET <<< 'rm /victim:safe'; \"$TOOL\" -rf \"$TARGET\"",
@@ -8638,6 +9660,103 @@ fn read_input_is_data_and_shadows_host_values_including_reply() {
             "{source}"
         );
     }
+}
+
+#[test]
+fn literal_read_paths_follow_shell_scope_and_field_splitting() {
+    for (source, paths) in [
+        (
+            r#"IFS= read -r file <<< '/work/a b'; rm "$file""#,
+            vec!["/work/a b"],
+        ),
+        (
+            r#"IFS= read -r file <<< '/work/a b'; rm $file"#,
+            vec!["/work/a", "/work/b"],
+        ),
+        (
+            r#"IFS= read -r file < <(printf '%s\n' /work/note); rm "$file""#,
+            vec!["/work/note"],
+        ),
+        (
+            r#"printf '%s\n' /work/note | { IFS= read -r file; rm "$file"; }"#,
+            vec!["/work/note"],
+        ),
+        (
+            r#"HOME='/work/space name'; echo ~/note | while IFS= read -r file; do rm "$file"; done"#,
+            vec!["/work/space name/note"],
+        ),
+        (
+            r#"HOME=/work; printf '%s\n' ~/note | { IFS= read -r file; rm "$file"; }"#,
+            vec!["/work/note"],
+        ),
+        (
+            r#"HOME=/work; echo '~/note' | while IFS= read -r file; do rm "$file"; done"#,
+            vec!["/work/~/note"],
+        ),
+        (
+            r#"value='/work/a b'; IFS= read -r file <<< $value; rm "$file""#,
+            vec!["/work/a b"],
+        ),
+        (
+            r#"bash -c 'shopt -s lastpipe; printf "%s\n" /work/note | IFS= read -r file; rm "$file"'"#,
+            vec!["/work/note"],
+        ),
+        (
+            r#"bash -c 'shopt -s lastpipe; set -o monitor; file=/work/prior; printf "%s\n" /work/note | IFS= read -r file; rm "$file"'"#,
+            vec!["/work/prior"],
+        ),
+        (
+            r#"bash -c 'test -t 0 && set -m; shopt -s lastpipe; printf "%s\n" /work/note | IFS= read -r file; rm "$file"'"#,
+            vec!["/work/note"],
+        ),
+        (
+            r#"bash -mc 'shopt -s lastpipe; set +m; file=/work/prior; printf "%s\n" /work/note | IFS= read -r file; rm "$file"'"#,
+            vec!["/work/note"],
+        ),
+        (
+            r#"bash -mc 'shopt -s lastpipe; file=/work/prior; printf "%s\n" /work/note | IFS= read -r file; rm "$file"'"#,
+            vec!["/work/prior"],
+        ),
+        (
+            r#"bash -c 'file=/work/prior; printf "%s\n" /work/note | IFS= read -r file; rm "$file"'"#,
+            vec!["/work/prior"],
+        ),
+        (
+            r#"file=/work/prior; (IFS= read -r file <<< /work/note; rm "$file"); rm "$file""#,
+            vec!["/work/note", "/work/prior"],
+        ),
+        (
+            r#"IFS= read -r file <<< "$(printf '%s' '~/project/note')"; rm "$file""#,
+            vec!["/work/~/project/note"],
+        ),
+        (
+            r#"exec 9<<< /work/fd; IFS= read -ru 9 file <<< /work/stdin; rm "$file""#,
+            vec!["/work/fd"],
+        ),
+    ] {
+        let plan = shell(source, Some("/work"));
+        assert_eq!(
+            delete_resources(&plan).len(),
+            paths.len(),
+            "{source}: {:?}",
+            plan.effects
+        );
+        for path in paths {
+            assert!(
+                has_delete(&plan, path),
+                "{source}: {path}: {:?}",
+                delete_resources(&plan)
+            );
+        }
+    }
+    let plan = shell(
+        r#"IFS= read -ru 9 file <<< "$(printf '%s' /work/stdin)"; rm "$file""#,
+        Some("/work"),
+    );
+    assert!(matches!(
+        delete_resources(&plan).as_slice(),
+        [ResourceExpr::Unresolved { .. }]
+    ));
 }
 
 #[test]
@@ -8886,20 +10005,43 @@ fn captured_stdout_resources_survive_assignments_and_fallbacks() {
             .find(|effect| effect.operation.0 == "filesystem.create")
             .unwrap()
             .resource;
+        let fallback = ResourceExpr::Concrete {
+            identity: ResourceIdentity::FsPath {
+                path: "/tmp/fallback".into(),
+            },
+        };
         for operation in ["filesystem.write", "filesystem.read", "filesystem.delete"] {
-            let effect = plan
+            let resources = plan
                 .effects
                 .iter()
-                .find(|effect| effect.operation.0 == operation)
-                .unwrap_or_else(|| panic!("missing {operation}: {:?}", ops(&plan)));
+                .filter(|effect| effect.operation.0 == operation)
+                .map(|effect| &effect.resource)
+                .collect::<Vec<_>>();
             if command.contains("||") {
-                assert!(
-                    matches!(&effect.resource, ResourceExpr::Union { alternatives } if alternatives.contains(created) && alternatives.contains(&ResourceExpr::Concrete { identity: ResourceIdentity::FsPath { path: "/tmp/fallback".into() } })),
-                    "{operation}: {:?}",
-                    effect.resource
-                );
+                if operation == "filesystem.delete" {
+                    assert_eq!(resources, vec![created, &fallback], "{operation}");
+                } else {
+                    assert!(
+                        matches!(resources.as_slice(), [ResourceExpr::Union { alternatives }] if alternatives.contains(created) && alternatives.contains(&fallback)),
+                        "{operation}: {resources:?}",
+                    );
+                }
             } else {
-                assert_eq!(&effect.resource, created, "{operation}");
+                match operation {
+                    "filesystem.delete" => assert_eq!(resources, vec![created]),
+                    _ => {
+                        let [resource] = resources.as_slice() else {
+                            panic!("{operation}: {resources:?}");
+                        };
+                        assert!(resource.is_bound_shell_path(), "{operation}: {resource:?}");
+                        let write = plan
+                            .effects
+                            .iter()
+                            .find(|effect| effect.operation.0 == "filesystem.write")
+                            .unwrap();
+                        assert_eq!(**resource, write.resource, "{operation}");
+                    }
+                }
             }
         }
     }
@@ -9272,11 +10414,20 @@ fn captured_stdout_values_remain_bounded_and_branch_local() {
         "git rev-parse --show-toplevel",
     ] {
         let plan = shell(&format!(r#"p=$({command}); rm "$p""#), Some("/work"));
+        // basename prints one segment, which names an entry of the cwd.
         assert!(
             plan.effects
                 .iter()
                 .any(|effect| effect.operation.0 == "filesystem.delete"
-                    && matches!(effect.resource, ResourceExpr::Property { .. })),
+                    && match &effect.resource {
+                        ResourceExpr::Property { .. } => !command.starts_with("basename"),
+                        ResourceExpr::Join { parts } =>
+                            matches!(
+                                parts.as_slice(),
+                                [ResourceExpr::Concrete { .. }, ResourceExpr::Property { .. }]
+                            ) && command.starts_with("basename"),
+                        _ => false,
+                    }),
             "{command}: {:?}",
             ops(&plan)
         );
@@ -9307,6 +10458,85 @@ fn captured_stdout_values_remain_bounded_and_branch_local() {
             .any(|effect| effect.operation.0 == "filesystem.delete"
                 && matches!(effect.resource, ResourceExpr::Unresolved { .. }))
     );
+}
+
+#[test]
+fn conditional_capture_reaches_only_the_uses_dominated_by_its_assignment() {
+    for (source, assigned) in [
+        (
+            r#"ls && p=$(mktemp -d) && cp -r data "$p" && rm -rf "$p""#,
+            true,
+        ),
+        (r#"ls && p=$(mktemp -d); rm -rf "$p""#, false),
+        (r#"ls && p=$(mktemp -d) || rm -rf "$p""#, false),
+        (r#"ls || p=$(mktemp -d) && rm -rf "$p""#, false),
+        (r#"ls || { p=$(mktemp -d) && rm -rf "$p"; }"#, true),
+        (
+            r#"if ls; then ls && p=$(mktemp -d) && rm -rf "$p"; fi"#,
+            true,
+        ),
+        (r#"if ls && p=$(mktemp -d); then rm -rf "$p"; fi"#, true),
+        (r#"if ls || p=$(mktemp -d); then rm -rf "$p"; fi"#, false),
+        (
+            r#"if ls; then ls && p=$(mktemp -d); fi; rm -rf "$p""#,
+            false,
+        ),
+        (r#"ls && p=$(mktemp -d) && (rm -rf "$p")"#, true),
+        (r#"ls && { p=$(mktemp -d); } && rm -rf "$p""#, true),
+        (r#"(ls && p=$(mktemp -d)); rm -rf "$p""#, false),
+        (r#"ls && ! p=$(mktemp -d) && rm -rf "$p""#, false),
+        (
+            r#"ls && p=$(mktemp -d) && trap 'rm -rf "$p"' EXIT; p="$OTHER""#,
+            false,
+        ),
+        (
+            r#"ls && p=$(mktemp -d) && { ls && p=(other); rm -rf "$p"; }"#,
+            false,
+        ),
+    ] {
+        let plan = shell(source, Some("/work"));
+        let created = plan
+            .effects
+            .iter()
+            .find(|effect| effect.operation.0 == "filesystem.create")
+            .unwrap();
+        let deletes = delete_resources(&plan);
+        let [deleted] = deletes.as_slice() else {
+            panic!("expected one delete: {source}");
+        };
+        if assigned {
+            assert_eq!(*deleted, &created.resource, "{source}");
+            assert!(
+                !plan.effects.iter().any(|effect| {
+                    effect.operation.0 == "environment.read"
+                        && matches!(&effect.resource, ResourceExpr::Concrete {
+                        identity: ResourceIdentity::EnvironmentVariable { name }
+                    } if name == "p")
+                }),
+                "{source}"
+            );
+        } else {
+            assert!(
+                matches!(
+                    deleted,
+                    ResourceExpr::Unresolved { .. } | ResourceExpr::Environment { .. }
+                ),
+                "{source}: {deleted:?}"
+            );
+        }
+    }
+    // A top-level return can fail, leaving the earlier value in scope.
+    for source in [
+        r#"p=./existing; if ls; then p=./build-$$; else return; fi; rm -rf "$p""#,
+        r#"p=./existing; ls && { if ls; then p=./build-$$; else return; fi; rm -rf "$p"; }"#,
+    ] {
+        let plan = shell(source, Some("/work"));
+        let deletes = delete_resources(&plan);
+        assert!(
+            matches!(deletes.as_slice(), [ResourceExpr::Unresolved { .. }]),
+            "{source}: {deletes:?}"
+        );
+    }
 }
 
 #[test]
@@ -9519,10 +10749,12 @@ fn shell_termination_stops_only_the_current_execution_region() {
             "/tmp/live",
             "/tmp/in_f",
         ),
+        // A list's first iteration certainly runs, and its exit ends the
+        // shell as one outside a loop does.
         (
-            "for x in a; do exit 0; touch /tmp/in_f; done; rm /tmp/live",
-            "/tmp/live",
-            "/tmp/in_f",
+            "for x in a; do exit 0; touch /tmp/never; done; rm /tmp/never",
+            "",
+            "/tmp/never",
         ),
         (
             "case $X in a) exit 0; touch /tmp/in_f;; esac; rm /tmp/live",
@@ -9612,6 +10844,45 @@ fn shell_termination_stops_only_the_current_execution_region() {
             .unwrap();
         assert_eq!(effect.condition.is_some(), conditional);
     }
+}
+
+#[test]
+fn directory_continuation_after_conditional_termination_uses_surviving_path() {
+    let touches = |plan: &Plan, target| {
+        plan.effects.iter().any(|effect| {
+            effect.operation.as_str() == "filesystem.metadata"
+                && effinterp_proto::display_resource(&effect.resource) == target
+        })
+    };
+    // A failed entry cannot reach a later action when the failure arm exits.
+    // An ordinary failure arm, or one whose redirection might fail, can.
+    for (failure_arm, reaches_old_directory) in [
+        ("exit 1", false),
+        ("exit 0", false),
+        ("echo skipped", true),
+        ("exit 1 > missing/log", true),
+    ] {
+        let plan = shell(
+            &format!("cd build || {failure_arm}; touch marker"),
+            Some("/project"),
+        );
+        assert!(touches(&plan, "fs:/project/build/marker"), "{failure_arm}");
+        assert_eq!(
+            touches(&plan, "fs:/project/marker"),
+            reaches_old_directory,
+            "{failure_arm}"
+        );
+    }
+    // A return ends the function's failure arm but both of its outcomes
+    // reach the caller, retaining their respective directories.
+    let plan = shell(
+        "f() { cd build || return 1; touch inner; }; f; touch outer",
+        Some("/project"),
+    );
+    assert!(touches(&plan, "fs:/project/build/inner"));
+    assert!(!touches(&plan, "fs:/project/inner"));
+    assert!(touches(&plan, "fs:/project/build/outer"));
+    assert!(touches(&plan, "fs:/project/outer"));
 }
 
 #[test]
@@ -10541,8 +11812,22 @@ fn arithmetic_command_assigns_in_the_current_shell() {
         "((n=3)); rm -rf \"/q$n\"",
         "((n=1+2)); rm -rf \"/q$n\"",
         "m=3; ((n=m)); rm -rf \"/q$n\"",
+        // Any arithmetic command, `let` and an arithmetic expansion assign
+        // as bash does, whatever the spacing.
+        "n=0; (( n = 3 )); rm -rf \"/q$n\"",
+        "n=2; ((n++)); rm -rf \"/q$n\"",
+        "n=2; let n++; rm -rf \"/q$n\"",
+        "n=1; : $((n+=2)); rm -rf \"/q$n\"",
     ] {
         assert!(has_delete(&shell(src, None), "/q3"), "{src}");
+    }
+    // One whose value the walk cannot tell leaves the name unknown rather
+    // than holding its old value.
+    for src in [
+        "n=3; ((n = n * RANDOM)); rm -rf \"/q$n\"",
+        "n=3; ((n = m * 2)); rm -rf \"/q$n\"",
+    ] {
+        assert!(!has_delete(&shell(src, None), "/q3"), "{src}");
     }
     // A subshell's assignment does not reach the shell.
     assert!(!has_delete(
@@ -10568,5 +11853,106 @@ fn unset_f_removes_the_function() {
         "rm(){ :; }; if false; then unset -f rm; fi; rm -rf /q",
     ] {
         assert!(!has_delete(&shell(src, None), "/q"), "{src}");
+    }
+}
+
+/// A command that may start long after the call, or run again, applies
+/// through the deferred-launch marker, which tells a consumer that what the
+/// call sees of the files now may not be what the command meets: one after
+/// a `sleep`, in a `while` or `until` loop that repeats, in a loop that
+/// sleeps, and one `watch`, `at` or a `systemd-run` timer starts. One that
+/// starts now and runs once is not marked, in the background or not.
+#[test]
+fn a_command_that_may_start_later_or_run_again_is_marked_deferred() {
+    let deferred = |source: &str| {
+        let plan = shell(source, Some("/work"));
+        let deletes = plan
+            .effects
+            .iter()
+            .filter(|effect| effect.operation.as_str() == "filesystem.delete")
+            .collect::<Vec<_>>();
+        assert!(!deletes.is_empty(), "no delete in {source:?}");
+        deletes.iter().any(|effect| {
+            let mut pending = effect.provenance.clone();
+            let mut seen = std::collections::BTreeSet::new();
+            while let Some(node) = pending.pop() {
+                if !seen.insert(node.0) {
+                    continue;
+                }
+                let node = &plan.provenance[node.0 as usize];
+                if matches!(&node.kind, ProvenanceKind::ModelApplication { model }
+                    if model == effinterp_engine::DEFERRED_LAUNCH_MODEL)
+                {
+                    return true;
+                }
+                pending.extend(&node.antecedents);
+            }
+            false
+        })
+    };
+    for source in [
+        "sleep 5 && rm -rf out",
+        "sleep 5; rm -rf out",
+        "while true; do rm -rf out; done",
+        "until false; do rm -rf out; done",
+        "while test -d out; do rm -rf out; done",
+        "for n in 1 2; do sleep 5; rm -rf out; done",
+        "(sleep 5; rm -rf out) &",
+        "watch -n 5 rm -rf out",
+        "echo 'rm -rf out' | at now + 1 hour",
+        "systemd-run --user --on-active=60 rm -rf out",
+    ] {
+        assert!(deferred(source), "{source}");
+    }
+    for source in [
+        "rm -rf out",
+        "rm -rf out &",
+        "rm -rf out; sleep 5",
+        "while true; do rm -rf out; break; done",
+        "for d in a b; do rm -rf out; done",
+        "printf 'a\\n' | while read d; do rm -rf out; done",
+        "systemd-run --user rm -rf out",
+    ] {
+        assert!(!deferred(source), "{source}");
+    }
+}
+
+#[test]
+fn startup_left_state_keeps_only_what_reaches_later_commands() {
+    use effinterp_engine::shell_left_state;
+    let state = shell_left_state(
+        "export EDITOR=vi PATH=\"$HOME/bin:$PATH\"\n( cd /tmp; X=1 )\necho hi | read piped\nshopt -s histappend\nset -e -o pipefail\n",
+    )
+    .unwrap();
+    assert!(!state.changes_directory && !state.changes_expansion);
+    assert_eq!(
+        state
+            .variables
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+        ["EDITOR", "PATH"]
+    );
+    for source in ["cd /srv", "pushd /srv", "f() { cd /srv; }"] {
+        assert!(
+            shell_left_state(source).unwrap().changes_directory,
+            "{source}"
+        );
+    }
+    for source in [
+        "set -f",
+        "set -o noglob",
+        "set -- a b",
+        "shopt -s dotglob",
+        "export -f f",
+        "declare \"$name=1\"",
+    ] {
+        assert!(
+            shell_left_state(source).unwrap().changes_expansion,
+            "{source}"
+        );
+    }
+    for source in ["eval \"$X\"", "trap 'rm -rf /srv' EXIT", "$cmd arg"] {
+        assert!(shell_left_state(source).is_none(), "{source}");
     }
 }

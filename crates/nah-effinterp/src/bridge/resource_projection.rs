@@ -95,6 +95,7 @@ pub(super) fn label_effect_target_path(
     effect: &effinterp_proto::Effect,
     target: effects::ResourceId,
     annotation: nah_proto::effect_annotation::EffectAnnotation,
+    unbounded_archive: bool,
 ) {
     use effects::{Reach, ResourceKind, ResourceLabels};
     if (matches!(
@@ -110,6 +111,8 @@ pub(super) fn label_effect_target_path(
             scope,
             sensitivity,
             protection,
+            self_rule,
+            unlisted_archive_at_nah_install,
             host_integrity,
             selects_root,
             selects_home,
@@ -182,9 +185,50 @@ pub(super) fn label_effect_target_path(
                 Reach::No
             }
         };
-        let home_reach = reach_as(nah_proto::labels::selects_home, selects_home);
+        let home_reach = reach_as(
+            nah_proto::labels::home_selection::selects_home,
+            selects_home,
+        );
+        let home_folder_reach = reach_as(
+            nah_proto::labels::home_selection::selects_home_folder,
+            selects_home_folder,
+        );
+        // A glob naming only entries below a personal folder
+        // (`~/Documents/*/Documents`) reaches the folder itself through a
+        // directory link below its bound, unless the bound's listing shows
+        // there is none that leads back.
         let home_folder_reach =
-            reach_as(nah_proto::labels::selects_home_folder, selects_home_folder);
+            match crate::observation_request::observation_bound(&effect.resource) {
+                Some((bound, _)) if pattern && !every_depth && home_folder_reach != Reach::Yes => {
+                    let observed = view.observed_path_for(effect, &bound);
+                    let reached_through_link = |glob: &str| {
+                        nah_proto::labels::home_selection::home_folders_reached_through_links(
+                            glob,
+                            view.authority().home().as_str(),
+                            view.authority().platform(),
+                        )
+                        .iter()
+                        .any(|folder| {
+                            !crate::annotate::listed_selection::no_link_leads_back(
+                                observed,
+                                &bound,
+                                folder,
+                                view.authority().platform(),
+                            )
+                        })
+                    };
+                    if pattern_path
+                        .as_ref()
+                        .is_some_and(|path| reached_through_link(path.as_str()))
+                        || crate::annotate::spelled_path(effect).is_some_and(reached_through_link)
+                    {
+                        Reach::Yes
+                    } else {
+                        home_folder_reach
+                    }
+                }
+                _ => home_folder_reach,
+            };
         graph.resources[target.0 as usize].labels = Some(ResourceLabels {
             lexical: if pattern {
                 pattern_path.map_or(Unknown, Known)
@@ -195,6 +239,9 @@ pub(super) fn label_effect_target_path(
             scope: Known(scope),
             sensitivity: Known(sensitivity),
             protection: Known(protection),
+            self_rule,
+            unbounded_archive: false,
+            unlisted_archive_at_nah_install,
             host_integrity: Known(host_integrity.into_iter().collect()),
             selects_project: if selects_root && (!pattern || every_depth) {
                 Reach::Yes
@@ -217,15 +264,22 @@ pub(super) fn label_effect_target_path(
         });
     }
     if effect.realm.is_host()
-        && graph.resources[target.0 as usize].identity.kind == ResourceKind::HostPath
+        && (unbounded_archive
+            || graph.resources[target.0 as usize].identity.kind == ResourceKind::HostPath)
     {
         let resource = &mut graph.resources[target.0 as usize];
+        if unbounded_archive {
+            resource.identity.kind = ResourceKind::HostPath;
+        }
         let labels = resource.labels.get_or_insert(ResourceLabels {
             lexical: Unknown,
             canonical: Unknown,
             scope: Unknown,
             sensitivity: Unknown,
             protection: Unknown,
+            self_rule: None,
+            unbounded_archive: false,
+            unlisted_archive_at_nah_install: false,
             host_integrity: Unknown,
             selects_project: Reach::Unknown,
             selects_home: Reach::Unknown,
@@ -236,6 +290,13 @@ pub(super) fn label_effect_target_path(
             descendants_complete: Unknown,
             reach: vec![],
         });
+        if unbounded_archive {
+            labels.unbounded_archive = true;
+            labels.protection = Known(Some(
+                nah_proto::labels::nah_protection_tier::NahProtectionTier::Permanent,
+            ));
+            labels.self_rule = Some(nah_proto::labels::SelfRule::NahConfigChange);
+        }
         labels.reach = selection_reach(view, effect);
         if labels.host_integrity == Unknown
             && let Some(class) = crate::annotate::lexical_host_integrity(
@@ -1008,18 +1069,21 @@ pub(super) fn add_structural_path_resource(
         authority.home(),
         authority.platform(),
     );
-    let protection = nah_proto::labels::tier::nah_protection_tier(
-        label_operation,
-        &path,
-        &path,
-        authority.observed_roots(),
-        authority.trusted_roots(),
-        authority.home(),
-        authority.critical_paths(),
-        authority.platform(),
-        false,
-        operation == FilesystemOperation::Delete,
-    );
+    let protection_with = |critical_paths| {
+        nah_proto::labels::nah_protection_tier::nah_protection_tier(
+            label_operation,
+            &path,
+            &path,
+            authority.observed_roots(),
+            authority.home(),
+            critical_paths,
+            authority.platform(),
+            false,
+            operation == FilesystemOperation::Delete,
+        )
+    };
+    let protection = protection_with(authority.critical_paths());
+    let self_rule = crate::annotate::self_rule(protection, protection_with(&[]));
     let host_integrity = nah_proto::labels::host_integrity::host_integrity_class(
         label_operation,
         path.as_str(),
@@ -1038,7 +1102,7 @@ pub(super) fn add_structural_path_resource(
     );
     let selects_project =
         matches!(&scope, nah_proto::labels::PathScope::Project { root } if root == &path);
-    let selects_home = nah_proto::labels::selects_home(
+    let selects_home = nah_proto::labels::home_selection::selects_home(
         path.as_str(),
         authority.home().as_str(),
         authority.platform(),
@@ -1063,6 +1127,9 @@ pub(super) fn add_structural_path_resource(
             scope: Known(scope),
             sensitivity: Known(sensitivity),
             protection: Known(protection),
+            self_rule,
+            unbounded_archive: false,
+            unlisted_archive_at_nah_install: false,
             host_integrity: Known(host_integrity.into_iter().collect()),
             selects_project: if selects_project {
                 Reach::Yes
@@ -1242,15 +1309,34 @@ fn selection_reach(
     };
     let qualified = effect.qualified_resource();
     let fixed_depth = fixed_depth.filter(|_| extglob.is_none());
+    // The paths the matcher answers. A recursive effect on a concrete path
+    // selects what lies under it, an extglob has a matcher of its own, and a
+    // path listed at another depth than the glob selects is not selected.
+    let matched = |identity: &nah_proto::ctx::AbsolutePath| {
+        !unconditionally_selects_path(effect, identity, view.authority().platform())
+            && extglob.is_none()
+            && !fixed_depth
+                .as_ref()
+                .is_some_and(|(root, depth)| beyond_fixed_depth(identity, root, *depth))
+    };
+    let concretes: Vec<_> = identities
+        .iter()
+        .filter(|identity| matched(identity))
+        .map(|identity| effinterp_proto::QualifiedIdentity {
+            realm: effinterp_proto::ExecutionRealm::Host,
+            identity: effinterp_proto::ResourceIdentity::FsPath {
+                path: identity.as_str().into(),
+            },
+        })
+        .collect();
+    // A listing can hold thousands of paths, so the matcher prepares the
+    // selection once for all of them.
+    let mut answers =
+        effinterp_proto::satisfies_each(&concretes, &qualified, &bindings).into_iter();
     identities
         .into_iter()
         .map(|identity| {
-            let concrete = effinterp_proto::QualifiedIdentity {
-                realm: effinterp_proto::ExecutionRealm::Host,
-                identity: effinterp_proto::ResourceIdentity::FsPath {
-                    path: identity.as_str().into(),
-                },
-            };
+            let answer = matched(&identity).then(|| answers.next()).flatten();
             let reach =
                 if unconditionally_selects_path(effect, &identity, view.authority().platform()) {
                     effects::Reach::Yes
@@ -1267,16 +1353,14 @@ fn selection_reach(
                         Some(false) => effects::Reach::No,
                         None => effects::Reach::Unknown,
                     }
-                } else if fixed_depth
-                    .as_ref()
-                    .is_some_and(|(root, depth)| beyond_fixed_depth(&identity, root, *depth))
-                {
-                    effects::Reach::No
                 } else {
-                    match effinterp_proto::satisfies(&concrete, &qualified, &bindings) {
-                        effinterp_proto::Match::Satisfied { .. } => effects::Reach::Yes,
-                        effinterp_proto::Match::NotSatisfied => effects::Reach::No,
-                        effinterp_proto::Match::Indeterminate { .. } => effects::Reach::Unknown,
+                    match answer {
+                        Some(effinterp_proto::Match::Satisfied { .. }) => effects::Reach::Yes,
+                        // Unmatched here: listed at another depth.
+                        Some(effinterp_proto::Match::NotSatisfied) | None => effects::Reach::No,
+                        Some(effinterp_proto::Match::Indeterminate { .. }) => {
+                            effects::Reach::Unknown
+                        }
                     }
                 };
             effects::IdentityReach { identity, reach }

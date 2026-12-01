@@ -148,11 +148,19 @@ pub struct PathFact {
     pub entry: String,
     pub kind: PathKind,
     pub followed: Fact<PathTarget>,
+    /// The text stored in a symbolic link, before resolving it or its target.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link_text: Option<String>,
     /// Whether what the entry names, following a final link, is a file a
     /// command search may execute. `None` means the host did not say, which
     /// is never proof either way.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub executable: Option<bool>,
+    /// Whether the directory that holds the entry looks names up without
+    /// regard to case, so a name in another case is the same entry. `None`
+    /// means the host did not say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folds_case: Option<bool>,
 }
 
 /// One entry beneath a listed directory.
@@ -188,14 +196,30 @@ impl ListingFact {
         files: impl IntoIterator<Item = &'a str>,
         depth: Option<u32>,
     ) -> Option<Self> {
+        Self::of_entries(
+            directory,
+            files.into_iter().map(|file| (file, PathKind::File)),
+            depth,
+        )
+    }
+
+    /// The listing of `directory`, down to `depth` components, when it holds
+    /// exactly `entries`, absolute paths beneath it with their kinds, and the
+    /// directories above them. `None` when an entry does not lie beneath
+    /// `directory`.
+    pub fn of_entries<'a>(
+        directory: &str,
+        listed: impl IntoIterator<Item = (&'a str, PathKind)>,
+        depth: Option<u32>,
+    ) -> Option<Self> {
         let prefix = format!("{}/", directory.trim_end_matches('/'));
         let mut entries = std::collections::BTreeMap::new();
-        for file in files {
-            let relative = file.strip_prefix(&prefix)?;
+        for (path, kind) in listed {
+            let relative = path.strip_prefix(&prefix)?;
             for (at, _) in relative.match_indices('/') {
                 entries.insert(&relative[..at], PathKind::Directory);
             }
-            entries.entry(relative).or_insert(PathKind::File);
+            entries.entry(relative).or_insert(kind);
         }
         Some(Self {
             directory: directory.to_owned(),
@@ -299,6 +323,12 @@ pub fn valid_observation_outcome(query: &ObservationQuery, outcome: &Observation
                 return false;
             }
             valid_observation_path(&fact.entry)
+                && fact.link_text.as_ref().is_none_or(|text| {
+                    fact.kind == PathKind::Symlink
+                        && !text.is_empty()
+                        && text.len() <= MAX_OBSERVATION_PATH_BYTES
+                        && !text.contains('\0')
+                })
                 && match &fact.followed {
                     Fact::Unavailable(refusal) => valid_refusal(refusal),
                     Fact::Known(target) => {

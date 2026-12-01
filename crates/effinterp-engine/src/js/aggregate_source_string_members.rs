@@ -7,15 +7,17 @@ use std::collections::HashSet;
 use effinterp_proto::ResourceExpr;
 use oxc_ast::ast::{ArrayExpressionElement, Expression};
 
-use super::resolve::ParamEnv;
+use super::binding_paths::{binding_is_within, expression_flow_key};
+use super::expression_values::unparen;
+use super::literal_members::{
+    ObjectPropertyProjection, array_element, array_literal_len, object_property_projection,
+};
+use super::resolve::JsResourceBindings;
 use super::source_string::{
     EvaluatedSourceStrings, aggregate_member_is_string_concatenation, is_string_concatenation,
     source_string_resource,
 };
-use super::{
-    ObjectPropertyProjection, SourceStringNames, array_element, array_literal_len,
-    binding_is_within, expression_flow_key, object_property_projection, unparen,
-};
+use super::source_string_state::SourceStringNames;
 use crate::lang::frontend::MAX_WALK_DEPTH;
 
 /// Indexed argv words after an unknown-length spread. Distinct from `name.N`
@@ -32,7 +34,7 @@ fn source_spread_tail_key(name: &str, index: usize) -> String {
 
 fn source_name_has_unknown_spread(
     name: &str,
-    source_env: &ParamEnv,
+    source_env: &JsResourceBindings,
     unbounded_source_env: &SourceStringNames,
 ) -> bool {
     let wildcard = source_wildcard_key(name);
@@ -49,7 +51,7 @@ fn copy_indexed_aggregate_members(
     dest: &str,
     source: &str,
     offset: usize,
-    source_env: &ParamEnv,
+    source_env: &JsResourceBindings,
     unbounded_source_env: &SourceStringNames,
     members: &mut Vec<(String, Option<ResourceExpr>, bool)>,
 ) -> usize {
@@ -84,7 +86,7 @@ fn copy_spread_tail_aggregate_members(
     dest: &str,
     source: &str,
     dest_offset: usize,
-    source_env: &ParamEnv,
+    source_env: &JsResourceBindings,
     unbounded_source_env: &SourceStringNames,
     members: &mut Vec<(String, Option<ResourceExpr>, bool)>,
 ) -> usize {
@@ -119,7 +121,7 @@ fn copy_spread_tail_aggregate_members(
 pub(super) fn collect_aggregate_source_string_members(
     name: &str,
     expr: &Expression<'_>,
-    source_env: &ParamEnv,
+    source_env: &JsResourceBindings,
     unbounded_source_env: &SourceStringNames,
     process_runtime: bool,
     evaluated: &EvaluatedSourceStrings,
@@ -423,7 +425,7 @@ pub(super) fn collect_aggregate_source_string_members(
 fn collect_aggregate_source_string_member(
     name: String,
     value: &Expression<'_>,
-    source_env: &ParamEnv,
+    source_env: &JsResourceBindings,
     unbounded_source_env: &SourceStringNames,
     process_runtime: bool,
     evaluated: &EvaluatedSourceStrings,

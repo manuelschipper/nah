@@ -11,3 +11,4 @@ effinterp-proto = { path = "../effinterp-proto" }
 effinterp-engine = { path = "../effinterp-engine" }
 serde = { workspace = true }
 serde_json = { workspace = true }
+tempfile = "3"

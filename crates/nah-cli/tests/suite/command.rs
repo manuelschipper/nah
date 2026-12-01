@@ -3,7 +3,7 @@
 use crate::support;
 
 use std::io::Write;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 use nah_proto::decision::{DecisionOutput, Verdict};
 use serde_json::json;
@@ -16,6 +16,8 @@ fn decide_command_emits_machine_json_and_verdict_exit_codes() {
     // paths before matching them
     let root = support::test_temp_path(temp.path());
     let repo = repo(&root);
+    // The secret file the read below must not disclose.
+    std::fs::write(repo.join(".env"), "FAKE_KEY=not-a-real-secret\n").unwrap();
     for (path, expected_code, expected_verdict) in [
         ("src/lib.rs", 2, Verdict::Delegate),
         (".env", 1, Verdict::Block),
@@ -26,7 +28,7 @@ fn decide_command_emits_machine_json_and_verdict_exit_codes() {
             "input": {"file_path": path},
             "cwd": repo,
         });
-        let mut child = Command::new(env!("CARGO_BIN_EXE_nah"))
+        let mut child = support::nah_command()
             .arg("decide")
             .env("HOME", &root)
             .env("USERPROFILE", &root)
@@ -48,7 +50,7 @@ fn decide_command_emits_machine_json_and_verdict_exit_codes() {
         assert_eq!(output.verdict(), expected_verdict);
 
         // `nah test --tool` dry-runs the same call to the same decision.
-        let tested = Command::new(env!("CARGO_BIN_EXE_nah"))
+        let tested = support::nah_command()
             .args(["test", "--json", "--tool", "Read", "--args-json"])
             .arg(json!({"file_path": path}).to_string())
             .current_dir(&repo)
@@ -75,9 +77,11 @@ fn parser_bounds_emit_verdicts_and_block_unread_nests() {
     let repo = repo(&root);
     let oversized = format!("echo {}", "a".repeat(1024 * 1024));
     let too_complex = (0..20_000).map(|_| ":").collect::<Vec<_>>().join(" && ");
-    for (command, expected_reason) in [
-        (&oversized, "input-byte-limit"),
-        (&too_complex, "analysis is incomplete"),
+    // A command past the input byte limit is never analyzed, so it blocks;
+    // an incomplete analysis keeps the effects it established and delegates.
+    for (command, expected_reason, expected) in [
+        (&oversized, "input-byte-limit", Verdict::Block),
+        (&too_complex, "analysis is incomplete", Verdict::Delegate),
     ] {
         let input = json!({
             "v": 1,
@@ -85,7 +89,7 @@ fn parser_bounds_emit_verdicts_and_block_unread_nests() {
             "input": {"command": command},
             "cwd": repo,
         });
-        let mut child = Command::new(env!("CARGO_BIN_EXE_nah"))
+        let mut child = support::nah_command()
             .arg("decide")
             .env("HOME", &root)
             .env("USERPROFILE", &root)
@@ -104,9 +108,10 @@ fn parser_bounds_emit_verdicts_and_block_unread_nests() {
         let result = child.wait_with_output().unwrap();
         // `code()` is None when a signal ended the process, so this also
         // asserts that nah still exits with a documented verdict code.
-        assert_eq!(result.status.code(), Some(2), "{expected_reason}");
+        let code = if expected == Verdict::Block { 1 } else { 2 };
+        assert_eq!(result.status.code(), Some(code), "{expected_reason}");
         let output: DecisionOutput = serde_json::from_slice(&result.stdout).unwrap();
-        assert_eq!(output.verdict(), Verdict::Delegate);
+        assert_eq!(output.verdict(), expected);
         let warning = String::from_utf8(result.stderr).unwrap();
         assert!(
             warning.contains(expected_reason),
@@ -126,7 +131,7 @@ fn parser_bounds_emit_verdicts_and_block_unread_nests() {
         "input": {"command": &nested},
         "cwd": repo,
     });
-    let mut child = Command::new(env!("CARGO_BIN_EXE_nah"))
+    let mut child = support::nah_command()
         .arg("decide")
         .env("HOME", &root)
         .env("USERPROFILE", &root)
@@ -150,10 +155,10 @@ fn parser_bounds_emit_verdicts_and_block_unread_nests() {
         output
             .policy_attributions()
             .iter()
-            .any(|guard| guard.name() == "fs-system-tree")
+            .any(|guard| guard.name() == "machine/system-files-modify")
     );
 
-    let result = Command::new(env!("CARGO_BIN_EXE_nah"))
+    let result = support::nah_command()
         .arg("test")
         .arg(&nested)
         .current_dir(&repo)
@@ -167,7 +172,7 @@ fn parser_bounds_emit_verdicts_and_block_unread_nests() {
     assert!(rendered.starts_with("verdict: block\n"), "{rendered}");
 
     let wrapped = format!("bash -c '{}true{}'", "{ ".repeat(8000), "; }".repeat(8000));
-    let result = Command::new(env!("CARGO_BIN_EXE_nah"))
+    let result = support::nah_command()
         .arg("test")
         .arg(wrapped)
         .current_dir(&repo)

@@ -361,14 +361,14 @@ fn socket_handle_io_is_covered_by_the_connection() {
     let plan = php(
         "<?php $s = stream_socket_client('tcp://10.0.0.5:6379'); fwrite($s, 'FLUSHALL'); fgets($s);",
     );
-    let requests: Vec<_> = plan
+    let connections: Vec<_> = plan
         .effects
         .iter()
-        .filter(|effect| effect.operation.0 == "network.request")
+        .filter(|effect| effect.operation.0 == "network.connect")
         .collect();
-    assert_eq!(requests.len(), 1, "{:?}", plan.effects);
+    assert_eq!(connections.len(), 1, "{:?}", plan.effects);
     assert!(matches!(
-        &requests[0].resource,
+        &connections[0].resource,
         ResourceExpr::Concrete {
             identity: ResourceIdentity::NetworkEndpoint { host, port, .. },
         } if host == "10.0.0.5" && *port == Some(6379)

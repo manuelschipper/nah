@@ -15,6 +15,8 @@ mod condition;
 mod effect;
 mod execution;
 mod flow;
+mod git_config_environment;
+mod git_repository_environment;
 mod glob;
 mod observation;
 mod occurrence;
@@ -35,17 +37,25 @@ pub use operation::{OPERATIONS, OperationSpec};
 
 pub use effect::{
     AttrValue, Effect, EffectFact, EffectId, EffectIdentity, EffectOccurrence, EffectOrigin,
-    Modality, Operation, RequestAssurance, ResolutionAssurance,
+    Modality, Operation, RequestAssurance, ResolutionAssurance, UNNAMED_DOWNLOAD_DIRECTORY,
+    UNNAMED_DOWNLOAD_NAME_GLOBS, UNNAMED_DOWNLOAD_RECURSIVE, UNNAMED_DOWNLOAD_REJECT_GLOBS,
 };
 pub use execution::{
-    ExecutionAssurance, ExecutionContent, ExecutionEdge, ExecutionEdgeKind, ExecutionGraph,
-    ExecutionInput, ExecutionInputReason, ExecutionInputRole, ExecutionNode, ExecutionNodeRef,
-    ExecutionPhase, ExecutionSelection, ExecutionSelector, ExecutionStream, ExecutionStreamRef,
-    ExecutionStreamValue, ExecutionStreams, content_digest,
+    BackgroundPidOutput, BackgroundWait, ExecutionAssurance, ExecutionContent, ExecutionEdge,
+    ExecutionEdgeKind, ExecutionGraph, ExecutionInput, ExecutionInputReason, ExecutionInputRole,
+    ExecutionNode, ExecutionNodeRef, ExecutionPhase, ExecutionSelection, ExecutionSelector,
+    ExecutionStream, ExecutionStreamRef, ExecutionStreamValue, ExecutionStreams, content_digest,
 };
 pub use flow::{
     CausalAssurance, CausalCardinality, CausalEdge, CausalReason, Causality, CausalityGraph,
     OccurrenceKind, OccurrenceNode, Port,
+};
+pub use git_config_environment::{
+    git_config_bool, git_config_count, git_config_environment_pairs, git_config_pair_names,
+    is_git_config_pair_name,
+};
+pub use git_repository_environment::{
+    GIT_REPOSITORY_ENVIRONMENT, GIT_UNOBSERVED_REPOSITORY_ENVIRONMENT,
 };
 pub use glob::{collapse_wildcard_parents, glob_parent_prefix};
 pub use observation::{
@@ -59,10 +69,13 @@ pub use occurrence::{
 };
 pub use plan::{
     Analysis, AnalysisOutcome, AnalysisRefusalKind, BOUNDARY_REASONS, Boundary, BoundaryClass,
-    BoundaryReason, BoundaryReasonSpec, BoundaryRef, BoundaryScope, CalleeReference, Coverage,
-    CoverageClaim, CoverageLevel, DOMAINS, Domain, Limits, Plan,
+    BoundaryReason, BoundaryReasonSpec, BoundaryRef, BoundaryScope, CalleeReference,
+    CommandWalkCut, Coverage, CoverageClaim, CoverageLevel, DOMAINS, Domain, Limits, Plan,
 };
-pub use provenance::{ProvenanceKind, ProvenanceNode, ProvenanceRef};
+pub use provenance::{
+    LocaleVariable, PATH_CANDIDATE_MODEL, PATH_SEARCH_MODEL, ProvenanceKind, ProvenanceNode,
+    ProvenanceRef, SedLineEdit, SedRegexDialect, SedSubstitution, homebrew_gnu_tar_prefix,
+};
 pub use realm::ExecutionRealm;
 pub use resource::{
     ArtifactEcosystem, ArtifactReference, ContainerStorage, KubernetesNamespace, PathPlatform,
@@ -72,11 +85,11 @@ pub use resource::{
     selector_family, windows_local_path,
 };
 pub use subject::{
-    FileDeleteArgs, FileEditArgs, FileEditBatchArgs, FileEditEntry, FilePatchArgs, FileReadArgs,
-    FileTransferArgs, FileWriteArgs, FsFindArgs, FsGlobArgs, FsGrepArgs, FsListArgs, HostContext,
-    LineRange, McpCallArgs, McpServerIdentity, McpStdioSource, McpTransport, OsDialect,
-    PatchFormat, ProcessIdentity, SourceDialect, SqlConnection, SqlDialect, Subject, ToolCall,
-    TransferDirection, UnknownToolArgs,
+    CommandShell, FileDeleteArgs, FileEditArgs, FileEditBatchArgs, FileEditEntry, FilePatchArgs,
+    FileReadArgs, FileTransferArgs, FileWriteArgs, FsFindArgs, FsGlobArgs, FsGrepArgs, FsListArgs,
+    HostContext, LineRange, McpCallArgs, McpServerIdentity, McpStdioSource, McpTransport,
+    OsDialect, PatchFormat, ProcessIdentity, SourceDialect, SqlConnection, SqlDialect, Subject,
+    ToolCall, TransferDirection, UnknownToolArgs,
 };
 pub use validate::repo_query::{
     RepoQueryParseError, RepoQueryValidationError, from_repo_query_json, validate_repo_query,
@@ -118,7 +131,8 @@ mod satisfies;
 pub use satisfies::{
     Binding, BindingSource, Bindings, EffectQuery, EffectTarget, Match, MatchReason, Proof,
     ProofStep, QualifiedExpr, QualifiedIdentity, RELATION_BYTE_LIMIT, RELATION_DEPTH_LIMIT,
-    RELATION_WORK_LIMIT, RelationRequest, Scope, ScopeSet, satisfies, scope_intersects,
+    RELATION_WORK_LIMIT, RelationRequest, Scope, ScopeSet, satisfies, satisfies_each,
+    scope_intersects,
 };
 
 /// Validate a filesystem glob pattern against the glob grammar without
@@ -133,18 +147,28 @@ pub fn validate_glob(pattern: &str) -> Result<(), MatchReason> {
 /// Match a whole filesystem path against a glob pattern. Ordinary wildcards
 /// stay inside one path segment and exclude a leading `.`; a whole-segment
 /// `**` includes hidden descendants. Exceeding the match budget is
-/// [`MatchReason::Limit`], never a silent `false`.
+/// [`MatchReason::Limit`], never a silent `false`. To match one pattern
+/// against many paths, parse it once with [`FsGlob`].
 pub fn glob_match(pattern: &str, text: &str) -> Result<bool, MatchReason> {
     glob::glob_match(pattern, text).map_err(|error| match error {
         glob::GlobError::InvalidPattern => MatchReason::InvalidInput,
         glob::GlobError::Limit => MatchReason::Limit,
     })
 }
+pub use glob::{FsGlob, FsGlobCase};
 
 /// [`glob_match`] where a wildcard also matches a leading `.`, as it does for
 /// a tool that selects hidden entries (PowerShell's `-Force`).
 pub fn glob_match_hidden(pattern: &str, text: &str) -> Result<bool, MatchReason> {
     glob::glob_match_hidden(pattern, text).map_err(|error| match error {
+        glob::GlobError::InvalidPattern => MatchReason::InvalidInput,
+        glob::GlobError::Limit => MatchReason::Limit,
+    })
+}
+
+/// Match an archive member glob across path separators and leading dots.
+pub fn archive_glob_match(pattern: &str, name: &str) -> Result<bool, MatchReason> {
+    glob::archive_glob_match(pattern, name).map_err(|error| match error {
         glob::GlobError::InvalidPattern => MatchReason::InvalidInput,
         glob::GlobError::Limit => MatchReason::Limit,
     })

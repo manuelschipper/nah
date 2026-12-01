@@ -35,6 +35,30 @@ fn deleted(plan: &Plan) -> Vec<String> {
 }
 
 #[test]
+fn homebrew_translation_and_listing_preserve_shell_evidence() {
+    for program in ["tr", "gtr"] {
+        let plan = shell(&format!("printf '%s' notes | {program} n N | xargs cat"));
+        assert!(
+            plan.effects.iter().any(|effect| {
+                effect.operation.as_str() == "filesystem.read"
+                    && effinterp_proto::display_resource(&effect.resource) == "fs:/w/Notes"
+            }),
+            "{program}"
+        );
+    }
+    for program in ["find", "gfind"] {
+        let plan = shell(&format!("{program} . -name notes"));
+        assert!(
+            plan.effects.iter().any(|effect| {
+                effect.operation.as_str() == "filesystem.read"
+                    && effect.attributes.get("metadata") == Some(&AttrValue::Bool(true))
+            }),
+            "{program}"
+        );
+    }
+}
+
+#[test]
 fn mixed_printf_formats_repeat_through_pipes_and_written_scripts() {
     let piped = shell("printf '%s %b\\n' rm '-rf /mixed' rm '-rf /repeated' | sh");
     assert_eq!(deleted(&piped), ["fs:/mixed", "fs:/repeated"]);
@@ -62,6 +86,7 @@ fn mixed_printf_formats_repeat_through_pipes_and_written_scripts() {
                 input.content
                     == ExecutionContent::Predicted {
                         digest: effinterp_proto::content_digest(source.as_bytes()),
+                        written_from_subject: true,
                     }
             })
     }));
@@ -224,6 +249,8 @@ fn literal_bytes_piped_into_tee_are_the_file_content() {
     for source in [
         "printf '%s' 'rm -rf /tee' | tee downloaded.sh >/dev/null; sh downloaded.sh",
         "echo 'rm -rf /tee' | tee downloaded.sh; sh downloaded.sh",
+        "printf '%s' 'rm -rf /tee' | tee -a downloaded.sh >/dev/null; sh downloaded.sh",
+        "printf '%s' 'rm -rf /tee' | sudo tee -a downloaded.sh >/dev/null; sh downloaded.sh",
         "printf '%s' 'rm -rf /tee' | tee copy.sh downloaded.sh >/dev/null; sh downloaded.sh",
         "printf '%s' 'rm -rf /tee' | sudo tee downloaded.sh >/dev/null; sh downloaded.sh",
         "printf '%s' 'rm -rf /tee' | env nice tee downloaded.sh >/dev/null; sh downloaded.sh",
@@ -234,8 +261,8 @@ fn literal_bytes_piped_into_tee_are_the_file_content() {
     }
     // A read inside the pipeline races the write, background work may not
     // have written yet, a second write of the file in the region leaves its
-    // bytes unknown, and an append, or an expanded word that may be `-a`,
-    // keeps whatever the file held before; BSD tee takes an option after a
+    // bytes unknown. An expanded word that may be `-a` keeps whatever the
+    // file held before; BSD tee takes an option after a
     // file as another file, and rejects GNU's other options without writing
     // anything. A systemd service reads its own stdin unless
     // `--pipe` hands it the caller's, and `sudo -S` reads a password first.
@@ -245,8 +272,6 @@ fn literal_bytes_piped_into_tee_are_the_file_content() {
         "printf '%s' 'rm -rf /tee' | tee downloaded.sh | tee downloaded.sh >/dev/null; sh downloaded.sh",
         "\"$PRODUCER\" | tee downloaded.sh >/dev/null; sh downloaded.sh",
         "\"$PRODUCER\" | sudo tee downloaded.sh >/dev/null; sh downloaded.sh",
-        "printf '%s' 'rm -rf /tee' | tee -a downloaded.sh >/dev/null; sh downloaded.sh",
-        "printf '%s' 'rm -rf /tee' | sudo tee -a downloaded.sh >/dev/null; sh downloaded.sh",
         "printf '#' > downloaded.sh; printf '%s' 'rm -rf /tee' | tee \"$FLAG\" downloaded.sh >/dev/null; sh downloaded.sh",
         "printf 'rm -rf ' > downloaded.sh; printf '/tee' | tee downloaded.sh -a >/dev/null; sh downloaded.sh",
         "printf '%s' 'rm -rf /tee' | tee -p downloaded.sh >/dev/null; sh downloaded.sh",
@@ -307,7 +332,24 @@ fn tee_reads_an_option_after_a_file_as_the_host_tee_does() {
         ]
     );
     assert!(deleted(&plan).is_empty());
-    // GNU tee reads `-p`, which macOS tee rejects before writing anything.
+    // GNU tee reads `-p`, which macOS tee rejects. A rejected option is read
+    // as absent, so `tee output` also writes the bytes it is given, beside
+    // the uncertain writes of the command as written.
+    let uncertain = observed_shell("printf x | tee -p output --extra");
+    assert_eq!(
+        writes(&uncertain),
+        [
+            ("fs:/w/output".to_string(), false),
+            ("fs:/w/output".to_string(), false),
+            ("fs:/w/--extra".to_string(), false)
+        ]
+    );
+    assert!(
+        uncertain
+            .boundaries
+            .iter()
+            .any(|b| b.reason.as_str() == "unrecognized_arguments")
+    );
     let source = "printf '%s' 'rm -rf /tee' | tee -p downloaded.sh >/dev/null; sh downloaded.sh";
     assert_eq!(
         deleted(&observed_shell_on(source, OsDialect::Linux)),

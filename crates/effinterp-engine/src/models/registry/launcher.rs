@@ -14,6 +14,48 @@ use crate::word::Word;
 
 use super::super::InvocationCtx;
 
+/// PowerShell's host stops looking for switches at a script or at a command
+/// that consumes the remaining arguments. The declaration still reads any
+/// raw command tail from the original argv.
+pub(super) fn powershell_option_scope(
+    argv: &[Word],
+    value_flags: &[&str],
+) -> (usize, Option<usize>) {
+    let mut index = 1;
+    while let Some(word) = argv.get(index) {
+        if matches!(word.as_literal(), Some("-?" | "/?")) {
+            return (index + 1, Some(index));
+        }
+        let prefix = word.literal_prefix();
+        if prefix == "--" {
+            return ((index + 2).min(argv.len()), None);
+        }
+        if !prefix.starts_with('-') || prefix == "-" {
+            return (index + 1, None);
+        }
+        let (name, attached) = prefix
+            .split_once('=')
+            .map_or((prefix, false), |(name, _)| (name, true));
+        let name = name.to_ascii_lowercase();
+        let selector = matches!(name.as_str(), "-cwa" | "-commandwithargs")
+            || ["-command", "-file"]
+                .iter()
+                .any(|selector| name.len() >= 2 && selector.starts_with(&name));
+        let encoded = name == "-ec"
+            || name.len() >= 2 && "-encodedcommand".starts_with(&name) && name.starts_with("-e");
+        let value = selector
+            || encoded
+            || value_flags
+                .iter()
+                .any(|flag| flag.eq_ignore_ascii_case(&name));
+        index += if value && !attached { 2 } else { 1 };
+        if selector {
+            break;
+        }
+    }
+    (index.min(argv.len()), None)
+}
+
 #[derive(Clone)]
 pub(crate) struct LauncherArgument {
     pub(crate) index: u32,
@@ -62,12 +104,19 @@ impl LauncherInvocation {
 
 pub(crate) fn parse(grammar: &LauncherGrammarDeclaration, argv: &[Word]) -> LauncherInvocation {
     let mut invocation = LauncherInvocation::new();
+    let ipython = grammar.frontend == LauncherFrontendDeclaration::Python
+        && super::super::pyexec::is_ipython(argv);
     let mut index = 1;
     let mut flags_done = false;
     let mut program_arguments = None;
+    let mut ipython_operand = None;
 
     while index < argv.len() {
         if flags_done {
+            if ipython {
+                ipython_operand = ipython_operand.or(Some(index));
+                break;
+            }
             if grammar.frontend == LauncherFrontendDeclaration::R {
                 break;
             }
@@ -75,10 +124,36 @@ pub(crate) fn parse(grammar: &LauncherGrammarDeclaration, argv: &[Word]) -> Laun
             break;
         }
 
-        let matched = exact_option(grammar, &argv[index])
-            .or_else(|| clustered_option(grammar, &argv[index]))
-            .or_else(|| attached_option(grammar, &argv[index]));
+        let matched = exact_option(grammar, &argv[index]).or_else(|| {
+            if ipython {
+                // Traitlets accepts explicit name=value, including -c=CODE.
+                let (name, _) = argv[index].literal_prefix().split_once('=')?;
+                let rule = grammar.options.iter().find(|rule| {
+                    ipython_takes_value(rule)
+                        && rule.names.iter().any(|candidate| candidate == name)
+                })?;
+                let value = strip_literal_prefix(&argv[index], name.len() + 1);
+                Some((rule, name.to_string(), Some(value)))
+            } else {
+                clustered_option(grammar, &argv[index])
+                    .or_else(|| attached_option(grammar, &argv[index]))
+            }
+        });
         let Some((rule, name, attached)) = matched else {
+            if ipython {
+                if ipython_option(&argv[index]) {
+                    invocation
+                        .boundaries
+                        .push(LauncherBoundary::UnreviewedOption(LauncherArgument {
+                            index: index as u32,
+                            word: argv[index].clone(),
+                        }));
+                } else {
+                    ipython_operand.get_or_insert(index);
+                }
+                index += 1;
+                continue;
+            }
             if grammar.frontend != LauncherFrontendDeclaration::R
                 && (invocation.inline_source.is_some() || invocation.module.is_some())
             {
@@ -89,7 +164,7 @@ pub(crate) fn parse(grammar: &LauncherGrammarDeclaration, argv: &[Word]) -> Laun
         };
 
         let option_index = index;
-        let value = if takes_value(rule.class) {
+        let value = if takes_value(rule.class) || ipython && ipython_takes_value(rule) {
             match attached {
                 Some(word) => Some(LauncherArgument {
                     index: option_index as u32,
@@ -98,6 +173,7 @@ pub(crate) fn parse(grammar: &LauncherGrammarDeclaration, argv: &[Word]) -> Laun
                 // Node's print option may stand alone beside eval. A later
                 // option is never the source argument of either flag.
                 None if accepts_separate(rule.attachment)
+                    && !(ipython && argv.get(index + 1).is_some_and(ipython_option))
                     && !(grammar.frontend == LauncherFrontendDeclaration::Node
                         && rule.class == LauncherOptionClassDeclaration::InlineSource
                         && argv
@@ -127,7 +203,7 @@ pub(crate) fn parse(grammar: &LauncherGrammarDeclaration, argv: &[Word]) -> Laun
 
         match rule.class {
             LauncherOptionClassDeclaration::InlineSource => {
-                if invocation.inline_source.is_none() {
+                if invocation.inline_source.is_none() || ipython && value.is_some() {
                     invocation.inline_source = value.clone();
                     if grammar.frontend != LauncherFrontendDeclaration::R {
                         program_arguments = Some(index + 1);
@@ -135,7 +211,7 @@ pub(crate) fn parse(grammar: &LauncherGrammarDeclaration, argv: &[Word]) -> Laun
                 }
             }
             LauncherOptionClassDeclaration::ModuleSelector => {
-                if invocation.module.is_none() {
+                if invocation.module.is_none() || ipython && value.is_some() {
                     invocation.module = value.clone();
                     program_arguments = Some(index + 1);
                 }
@@ -166,10 +242,37 @@ pub(crate) fn parse(grammar: &LauncherGrammarDeclaration, argv: &[Word]) -> Laun
         index += 1;
     }
 
-    if let Some(start) = program_arguments {
+    if let Some(index) = ipython_operand
+        && invocation.inline_source.is_none()
+        && invocation.module.is_none()
+    {
+        assign_operand(grammar, argv, index, &mut invocation);
+    } else if let Some(start) = program_arguments {
         invocation.program_arguments = launcher_arguments(argv, start);
     }
     invocation
+}
+
+pub(in crate::models) fn ipython_option(word: &Word) -> bool {
+    word.literal_prefix().starts_with('-')
+        && !word.as_literal().is_some_and(|text| {
+            let number = &text[1..];
+            let (integer, final_digits) = number.split_once('.').unwrap_or(("", number));
+            number.is_empty()
+                || text.contains(' ')
+                || (!final_digits.is_empty()
+                    && integer
+                        .bytes()
+                        .chain(final_digits.bytes())
+                        .all(|b| b.is_ascii_digit()))
+        })
+}
+
+fn ipython_takes_value(rule: &LauncherOptionDeclaration) -> bool {
+    // Traitlets uses an optional value for options that are both flags and aliases.
+    takes_value(rule.class)
+        || rule.class == LauncherOptionClassDeclaration::Inert
+            && rule.attachment == LauncherAttachmentDeclaration::Either
 }
 
 pub(crate) fn apply(
@@ -178,6 +281,22 @@ pub(crate) fn apply(
     ctx: &InvocationCtx,
     model_node: ProvenanceRef,
 ) {
+    if grammar.frontend == LauncherFrontendDeclaration::Python
+        && super::super::pyexec::is_ipython(ctx.argv)
+    {
+        match ctx.argv.get(1).and_then(Word::as_literal) {
+            Some("help") => return,
+            Some("profile" | "kernel" | "locate" | "history") => {
+                crate::models::common::opaque_source(
+                    builder,
+                    model_node,
+                    "IPython subcommand behavior is not modeled",
+                );
+                return;
+            }
+            _ => {}
+        }
+    }
     let invocation = parse(grammar, ctx.argv);
     match grammar.frontend {
         LauncherFrontendDeclaration::Python => {

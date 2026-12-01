@@ -1,0 +1,67 @@
+{"id": "rm-gnu-help-tail", "platform": "linux", "command": "rm notes --hel --unseen"}
+{"id": "rm-gnu-help-separator", "platform": "linux", "command": "rm -- --help notes"}
+{"id": "rm-gnu-help-posix", "platform": "linux", "command": "POSIXLY_CORRECT=1 rm notes --hel"}
+{"id": "rm-gnu-version-ambiguous", "platform": "linux", "command": "rm --ver notes"}
+{"id": "rm-gnu-version", "platform": "linux", "command": "rm notes --vers"}
+{"id": "rm-gnu-interactive-never", "platform": "linux", "command": "rm -ri --int=n ./notes"}
+{"id": "rm-gnu-interactive-always", "platform": "linux", "command": "rm -rf --int=y ./notes"}
+{"id": "rm-gnu-interactive-detached", "platform": "linux", "command": "rm --interactive never ./notes"}
+{"id": "rm-gnu-invalid-optional", "platform": "linux", "command": "rm --interactive= ./notes"}
+{"id": "rm-gnu-root-modes", "platform": "linux", "command": "rm -rd --preserve-r=all ./notes"}
+{"id": "rm-gnu-root-abbreviation-rejected", "platform": "linux", "command": "rm -r --no-preserve-r ./notes"}
+{"id": "rm-gnu-device", "platform": "linux", "command": "rm -rd --one-f ./notes"}
+{"id": "rm-apple-gnu-info", "platform": "macos", "command": "/bin/rm --help ./notes"}
+{"id": "rm-apple-device", "platform": "macos", "command": "/bin/rm -rx ./notes"}
+{"id": "rm-apple-secure", "platform": "macos", "command": "/bin/rm -fPv ./notes"}
+{"id": "rm-apple-undelete", "platform": "macos", "command": "/bin/rm -W ./notes"}
+{"id": "rm-apple-whiteouts-recursive", "platform": "macos", "command": "/bin/rm -rW ./notes"}
+{"id": "cat-gnu-help-tail", "platform": "linux", "command": "cat ./notes --hel"}
+{"id": "cat-gnu-version-short-prefix", "platform": "linux", "command": "cat -An ./notes --v"}
+{"id": "cat-gnu-option-separator", "platform": "linux", "command": "cat -E -- --help ./notes"}
+{"id": "cat-gnu-option-reject-attachment", "platform": "linux", "command": "cat --help=no ./notes"}
+{"id": "cat-gnu-option-posix", "platform": "linux", "command": "POSIXLY_CORRECT=1 cat ./notes --help"}
+{"id": "cat-gnu-option-format", "platform": "linux", "command": "cat --squ -ben ./notes"}
+{"id": "cat-apple-option-lock", "platform": "macos", "command": "/bin/cat -l ./notes"}
+{"id": "cat-apple-option-lock-cluster", "platform": "macos", "command": "/bin/cat -vln ./notes"}
+{"id": "cat-apple-option-lock-redirect", "platform": "macos", "command": "/bin/cat -ul ./notes > ./out"}
+{"id": "cat-apple-inert-looking-operands", "platform": "macos", "command": "/bin/cat ./notes --help -l"}
+{"id": "cat-apple-rejected-linux-format", "platform": "macos", "command": "/bin/cat --number -A ./notes"}
+{"id": "find-gnu-debug-help", "platform": "linux", "command": "find -D tree,help . -fprint ./out"}
+{"id": "find-gnu-debug-not-help", "platform": "linux", "command": "find -D tree . -name --help -print"}
+{"id": "find-gnu-output-then-help", "platform": "linux", "command": "find . -fls ./list -fprint0 ./nul --help -fprint ./later"}
+{"id": "find-gnu-version-as-format", "platform": "linux", "command": "find . -fprintf ./out --version"}
+{"id": "find-gnu-help-then-output", "platform": "linux", "command": "find . -help -fprint ./later"}
+{"id": "find-gnu-multiple-delete", "platform": "linux", "command": "find . -name \"*.tmp\" -delete , -name \"*.bak\" -delete"}
+{"id": "find-gnu-file-root", "platform": "linux", "command": "find -files0-from ./roots-a -files0-from ./roots-b -print"}
+{"id": "find-gnu-reference-then-version", "platform": "linux", "command": "find . -samefile ./notes -version"}
+{"id": "find-gnu-time-is-not-a-file", "platform": "linux", "command": "find . -newermt 2025-01-01 -print"}
+{"id": "find-gnu-positional-follow", "platform": "linux", "command": "find . -newer ./left -follow -newer ./right"}
+{"id": "find-gnu-quit-order", "platform": "linux", "command": "find . -quit -delete -fprintf ./out \"%p\""}
+{"id": "find-gnu-op-level-attached", "platform": "linux", "command": "find -O2 . -print"}
+{"id": "find-gnu-action-cwd", "platform": "linux", "command": "find ./child/notes -maxdepth 0 -execdir echo '{}' ';'"}
+{"id": "find-apple-leading-cluster", "platform": "macos", "command": "/usr/bin/find -EPf./left -f ./right -sx ./third -name \"*.txt\" -print"}
+{"id": "find-apple-primary-fprint-rejected", "platform": "macos", "command": "/usr/bin/find . -fprint ./out -delete"}
+{"id": "find-apple-leading-short-f-attached", "platform": "macos", "command": "/usr/bin/find -fprint -print"}
+{"id": "find-apple-type-first-letter", "platform": "macos", "command": "/usr/bin/find . -type file -print"}
+{"id": "find-apple-depth-value", "platform": "macos", "command": "/usr/bin/find . -depth +1 -print"}
+{"id": "find-apple-positional-precedence", "platform": "macos", "command": "/usr/bin/find -LHP . -print"}
+{"id": "find-apple-gnu-help-rejected", "platform": "macos", "command": "/usr/bin/find . --help -delete"}
+{"id": "find-linux-ignore-race", "platform": "linux", "command": "find . -ignore_readdir_race -print"}
+{"id": "find-linux-noignore-race", "platform": "linux", "command": "find . -noignore_readdir_race -print"}
+{"id": "find-linux-not-group", "platform": "linux", "command": "find . '(' ! -false -and -true ')' -print"}
+{"id": "find-linux-short-or", "platform": "linux", "command": "find . -false -o -true -print"}
+{"id": "find-linux-long-or", "platform": "linux", "command": "find . -false -or -true -print"}
+{"id": "find-linux-short-and", "platform": "linux", "command": "find . -true -a -true -print"}
+{"id": "find-linux-newerxy", "platform": "linux", "command": "find . -newermm ./notes -print"}
+{"id": "find-macos-ignore-race", "platform": "macos", "command": "/usr/bin/find . -ignore_readdir_race -print"}
+{"id": "find-macos-noignore-race", "platform": "macos", "command": "/usr/bin/find . -noignore_readdir_race -print"}
+{"id": "find-macos-not-group", "platform": "macos", "command": "/usr/bin/find . '(' ! -false -and -true ')' -print"}
+{"id": "find-macos-short-or", "platform": "macos", "command": "/usr/bin/find . -false -o -true -print"}
+{"id": "find-macos-long-or", "platform": "macos", "command": "/usr/bin/find . -false -or -true -print"}
+{"id": "find-macos-short-and", "platform": "macos", "command": "/usr/bin/find . -true -a -true -print"}
+{"id": "find-macos-newerxy", "platform": "macos", "command": "/usr/bin/find . -newermm ./notes -print"}
+{"id": "find-gnu-warn-switch", "platform": "linux", "command": "find . -nowarn -warn -print"}
+{"id": "find-gnu-regex-invalid-value", "platform": "linux", "command": "find . -regextype 1 -regex \".*\" -print"}
+{"id": "find-gnu-grouped-cleanup", "platform": "linux", "command": "find . '(' -name '*.tmp' -delete , -name '*.bak' -delete ')'"}
+{"id": "find-gnu-execdir-dot", "platform": "linux", "command": "find . -maxdepth 0 -execdir echo '{}' ';'"}
+{"id": "find-gnu-file-output-is-not-stdout", "platform": "linux", "command": "find . -fprint ./list | xargs rm -f"}

@@ -493,6 +493,10 @@ pub struct ProcessIdentity {
 pub struct HostContext {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub env: BTreeMap<String, String>,
+    /// Ambient PATH observed only to identify a cache-query executable.
+    /// It is not an environment binding for other commands in this plan.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_query_path: Option<String>,
     /// Names observed absent. Omitted names remain unknown, and an empty env
     /// value remains present. A name cannot appear in both collections.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
@@ -516,17 +520,46 @@ pub struct HostContext {
     /// every dialect's reading.
     #[serde(default, skip_serializing_if = "OsDialect::is_unknown")]
     pub os_dialect: OsDialect,
+    /// The shell a runtime runs a shell subject's source with. A sourced file
+    /// runs in it too; a program the source launches, such as `bash FILE`,
+    /// runs in the shell it names.
+    #[serde(default, skip_serializing_if = "CommandShell::is_bash")]
+    pub shell: CommandShell,
+    /// The root shell is launched for this command with no positional arguments.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub shell_arguments_empty: bool,
 }
 
 impl HostContext {
     pub fn is_empty(&self) -> bool {
         self.env.is_empty()
+            && self.cache_query_path.is_none()
             && self.env_unset.is_empty()
             && self.secure_execution.is_empty()
             && self.user_homes.is_empty()
             && self.absent_users.is_empty()
             && self.process_identity.is_none()
             && self.os_dialect.is_unknown()
+            && self.shell.is_bash()
+            && !self.shell_arguments_empty
+    }
+}
+
+/// Shell of a [`HostContext`]: bash unless the host says otherwise, and
+/// `unknown` when the runtime may run another. Serialized as `bash`, `zsh`
+/// and `unknown`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CommandShell {
+    #[default]
+    Bash,
+    Zsh,
+    Unknown,
+}
+
+impl CommandShell {
+    pub fn is_bash(&self) -> bool {
+        *self == Self::Bash
     }
 }
 

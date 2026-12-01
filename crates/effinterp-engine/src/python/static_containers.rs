@@ -12,13 +12,109 @@ use crate::summary::{is_resolvable, substitute_resource_expr};
 use crate::value::unresolved_resource;
 use crate::{SemanticValue, positional_arguments};
 
+use super::ast_expressions::{callee_written, expression_uses_name};
+use super::literal_values::int_literal;
 use super::resolve::str_literal;
-use super::{
-    PythonWalker, StaticContainer, StaticResource, bind_python_arguments, callee_written,
-    expression_uses_name, int_literal, model,
-};
+use super::summary_application::bind_python_arguments;
+use super::{PythonWalker, model};
 
 impl PythonWalker<'_, '_> {
+    /// A fresh dict has no aliases while the next statements only bind
+    /// literals or set its entries. Retain the entries across those writes.
+    pub(super) fn fresh_mapping_update(
+        &self,
+        target: &ast::ExprSubscript,
+        preceding: &[Stmt],
+    ) -> Option<(String, StaticContainer)> {
+        let Expr::Name(owner) = target.value.as_ref() else {
+            return None;
+        };
+        let mapping = self.collections.get(owner.id.as_str())?;
+        if !matches!(mapping, StaticContainer::Mapping(_)) {
+            return None;
+        }
+        for statement in preceding
+            .iter()
+            .rev()
+            .take(self.nest.limits.value_limits().max_cardinality)
+        {
+            let Stmt::Assign(assign) = statement else {
+                break;
+            };
+            match &assign.targets[..] {
+                [Expr::Name(name)]
+                    if name.id == owner.id && matches!(assign.value.as_ref(), Expr::Dict(_)) =>
+                {
+                    return Some((owner.id.to_string(), mapping.clone()));
+                }
+                [Expr::Subscript(previous)] if matches!(previous.value.as_ref(), Expr::Name(name) if name.id == owner.id) =>
+                    {}
+                [Expr::Name(name)]
+                    if name.id != owner.id
+                        && matches!(assign.value.as_ref(), Expr::Constant(_)) => {}
+                _ => break,
+            }
+        }
+        None
+    }
+
+    pub(super) fn update_mapping(
+        &self,
+        mapping: &mut StaticContainer,
+        target: &ast::ExprSubscript,
+        value: &Expr,
+    ) -> Option<()> {
+        // Looking up a literal or a bound name cannot call back into the
+        // program with an alias of the mapping.
+        if !matches!(target.slice.as_ref(), Expr::Name(_) | Expr::Constant(_)) {
+            return None;
+        }
+        let StaticContainer::Mapping(items) = mapping else {
+            return None;
+        };
+        let key = self.known_string(&target.slice)?;
+        let resource = if let Some(value) = str_literal(value) {
+            ResourceExpr::Literal { value }
+        } else {
+            let Expr::Name(name) = value else { return None };
+            if self.widened_vars.contains(name.id.as_str()) {
+                return None;
+            }
+            self.var_scope.get(name.id.as_str())?.clone()
+        };
+        if crate::summary::contains_unresolved(&resource)
+            || matches!(resource, ResourceExpr::Parameter { .. })
+            || (items.len() >= self.nest.limits.value_limits().max_cardinality
+                && !items.iter().any(|(name, _)| name == &key))
+        {
+            return None;
+        }
+        set_mapping_item(
+            items,
+            key,
+            StaticResource {
+                resource,
+                is_path: self.is_path_value(value),
+            },
+        );
+        Some(())
+    }
+
+    pub(super) fn mapping_construction<'a>(
+        &self,
+        body: &'a [Stmt],
+        preceding: &[Stmt],
+    ) -> Option<(String, StaticContainer, &'a ast::ExprSubscript, &'a Expr)> {
+        let [Stmt::Assign(store)] = body else {
+            return None;
+        };
+        let [Expr::Subscript(index)] = &store.targets[..] else {
+            return None;
+        };
+        let (owner, mapping) = self.fresh_mapping_update(index, preceding)?;
+        Some((owner, mapping, index, &store.value))
+    }
+
     pub(super) fn collection_item(&self, expr: &Expr) -> Option<ResourceExpr> {
         let Expr::Subscript(subscript) = expr else {
             return None;
@@ -30,16 +126,19 @@ impl PythonWalker<'_, '_> {
             StaticContainer::Sequence(values) => values
                 .get(int_literal(&subscript.slice)? as usize)
                 .map(|value| value.resource.clone()),
-            StaticContainer::Mapping(values) => values
-                .get(&str_literal(&subscript.slice)?)
-                .map(|value| value.resource.clone()),
+            StaticContainer::Mapping(values) => {
+                let key = self.known_string(&subscript.slice)?;
+                values
+                    .iter()
+                    .find_map(|(name, value)| (name == &key).then(|| value.resource.clone()))
+            }
         }
     }
 
     pub(super) fn invalidate_collection(&mut self, name: &str) {
         // Containers may share nested mutable values even when their outer shapes differ.
         self.modeled_values
-            .retain(|_, value| !matches!(value, model::ModeledValue::BuiltinData));
+            .retain(|_, value| !matches!(value, model::PythonModeledValue::BuiltinData));
         if let Some(instances) = self.instance_sequences.remove(name) {
             self.instance_sequences
                 .retain(|_, candidate| candidate != &instances);
@@ -83,7 +182,7 @@ impl PythonWalker<'_, '_> {
                 if dict.values.len() > self.nest.limits.value_limits().max_cardinality {
                     return None;
                 }
-                let mut values = std::collections::HashMap::new();
+                let mut values = Vec::new();
                 for (key, value) in dict.keys.iter().zip(&dict.values) {
                     let key = str_literal(key.as_ref()?)?;
                     let resource = str_literal(value)
@@ -92,7 +191,8 @@ impl PythonWalker<'_, '_> {
                     if !is_resolvable(&resource) {
                         return None;
                     }
-                    values.insert(
+                    set_mapping_item(
+                        &mut values,
                         key,
                         StaticResource {
                             resource,
@@ -169,7 +269,8 @@ impl PythonWalker<'_, '_> {
     }
 
     pub(super) fn static_resources(&self, expr: &Expr) -> Option<Vec<StaticResource>> {
-        if let Some(model::ModeledValue::Temporary { resource, kind }) = self.modeled_value(expr)
+        if let Some(model::PythonModeledValue::Temporary { resource, kind }) =
+            self.modeled_value(expr)
             && kind == "tempfile.mkstemp"
         {
             return Some(vec![
@@ -190,6 +291,22 @@ impl PythonWalker<'_, '_> {
     }
 
     pub(super) fn static_iter_resources(&self, expr: &Expr) -> Option<Vec<StaticResource>> {
+        if let Expr::Name(name) = expr
+            && let Some(StaticContainer::Mapping(items)) = self.collections.get(name.id.as_str())
+            // An empty dict contributes no exact iterations. Keep the
+            // existing conservative walk for shapes with no bound members.
+            && !items.is_empty()
+        {
+            return Some(
+                items
+                    .iter()
+                    .map(|(key, _)| StaticResource {
+                        resource: ResourceExpr::Literal { value: key.clone() },
+                        is_path: false,
+                    })
+                    .collect(),
+            );
+        }
         if let Some(values) = self.static_resources(expr) {
             return Some(values);
         }
@@ -356,5 +473,74 @@ impl PythonWalker<'_, '_> {
             }
         }
         Some(false)
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct StaticResource {
+    pub(super) resource: ResourceExpr,
+    pub(super) is_path: bool,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub(super) enum StaticContainer {
+    Sequence(Vec<StaticResource>),
+    Mapping(Vec<(String, StaticResource)>),
+}
+
+fn set_mapping_item(items: &mut Vec<(String, StaticResource)>, key: String, item: StaticResource) {
+    if let Some((_, value)) = items.iter_mut().find(|(name, _)| name == &key) {
+        *value = item;
+    } else {
+        items.push((key, item));
+    }
+}
+
+impl PythonWalker<'_, '_> {
+    pub(super) fn static_unpack(
+        &self,
+        targets: &[Expr],
+        value: &Expr,
+    ) -> Option<Vec<(String, StaticResource)>> {
+        let [target] = targets else { return None };
+        let names: Vec<String> = match target {
+            Expr::Tuple(tuple) => tuple
+                .elts
+                .iter()
+                .map(|expr| match expr {
+                    Expr::Name(name) => Some(name.id.to_string()),
+                    _ => None,
+                })
+                .collect::<Option<_>>()?,
+            Expr::List(list) => list
+                .elts
+                .iter()
+                .map(|expr| match expr {
+                    Expr::Name(name) => Some(name.id.to_string()),
+                    _ => None,
+                })
+                .collect::<Option<_>>()?,
+            _ => return None,
+        };
+        let values = self.static_resources(value)?;
+        if names.len() != values.len() {
+            return None;
+        }
+        Some(names.into_iter().zip(values).collect())
+    }
+
+    pub(super) fn track_unpack(&mut self, bindings: Vec<(String, StaticResource)>) {
+        for (name, value) in bindings {
+            self.widened_vars.remove(&name);
+            self.concatenated_vars.remove(&name);
+            self.unbounded_string_vars.remove(&name);
+            self.var_scope.insert(name.clone(), value.resource);
+            if value.is_path {
+                self.path_vars.insert(name.clone());
+            } else {
+                self.path_vars.remove(&name);
+            }
+            self.branch_mixed_path_vars.remove(&name);
+        }
     }
 }

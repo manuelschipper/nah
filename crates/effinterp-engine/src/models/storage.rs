@@ -6,7 +6,10 @@ use effinterp_proto::{
 };
 
 use crate::builder::PlanBuilder;
-use crate::models::args::{FlagSpec, basename, scan, scan_operand_flags, scan_with_value_indices};
+use crate::models::args::{
+    FlagSpec, basename, scan, scan_leading_options, scan_operand_flags, scan_with_prefix_table,
+    scan_with_value_indices,
+};
 use crate::models::common::{
     Attrs, arg_effect, filesystem_read_stdout_binding, fs_full_no_spawn, operand_effect,
     program_input_attrs, stdin_stdout_binding, system_full, unrecognized_arguments_boundary,
@@ -226,12 +229,27 @@ impl CommandModel for Mkfs {
         // takes a value. Treat every path-like operand as a format target.
         let args = scan_operand_flags(ctx.argv, &OPERAND_FLAGS);
         let program = ctx.argv.first().and_then(Word::as_literal).map(basename);
+        let wrapper = (program == Some("mkfs")).then(|| {
+            scan_with_prefix_table(
+                ctx.argv,
+                &FlagSpec {
+                    allow_abbreviation: true,
+                    value_flags: &["-t", "--type"],
+                    known_flags: &["--help", "--verbose", "--version"],
+                },
+                false,
+                &["--help", "--type", "--verbose", "--version"],
+            )
+        });
         // A help request prints the usage and exits: the formatters that
         // document `--help` never reach the device, and the ones that do not
         // reject the option before they do.
-        if ctx.argv[1..]
-            .iter()
-            .any(|word| word.as_literal() == Some("--help"))
+        if wrapper
+            .as_ref()
+            .is_some_and(|args| args.informational(ctx.argv))
+            || ctx.argv[1..]
+                .iter()
+                .any(|word| word.as_literal() == Some("--help"))
         {
             fs_full_no_spawn(builder);
             return;
@@ -239,23 +257,13 @@ impl CommandModel for Mkfs {
         // `mkfs` is a wrapper: it runs `mkfs.TYPE`, and without `-t` the type
         // is ext2, so the e2fsprogs option surface is the one it hands the
         // remaining arguments to.
-        let filesystem_type = scan(
-            ctx.argv,
-            &FlagSpec {
-                allow_abbreviation: false,
-                value_flags: &["-t", "--type"],
-                known_flags: &[],
-            },
-        )
-        .value_of(&["-t", "--type"])
-        .and_then(Word::as_literal)
-        .map(str::to_string);
+        let filesystem_type = wrapper
+            .as_ref()
+            .and_then(|args| args.value_of(&["-t", "--type"]))
+            .and_then(Word::as_literal);
         let e2fsprogs = match program {
             Some("mke2fs" | "mkfs.ext2" | "mkfs.ext3" | "mkfs.ext4") => true,
-            Some("mkfs") => matches!(
-                filesystem_type.as_deref(),
-                None | Some("ext2" | "ext3" | "ext4")
-            ),
+            Some("mkfs") => matches!(filesystem_type, None | Some("ext2" | "ext3" | "ext4")),
             _ => false,
         };
         // -n means no-write for e2fsprogs; other formatters assign it different
@@ -320,7 +328,7 @@ impl CommandModel for Wipefs {
     }
 
     fn apply(&self, builder: &mut PlanBuilder, ctx: &InvocationCtx, model_node: ProvenanceRef) {
-        let args = scan(
+        let args = scan_with_prefix_table(
             ctx.argv,
             &FlagSpec {
                 allow_abbreviation: false,
@@ -348,6 +356,23 @@ impl CommandModel for Wipefs {
                     "--quiet",
                 ],
             },
+            false,
+            &[
+                "--all",
+                "--backup",
+                "--force",
+                "--help",
+                "--lock",
+                "--no-act",
+                "--offset",
+                "--parsable",
+                "--quiet",
+                "--types",
+                "--version",
+                "--json",
+                "--noheadings",
+                "--output",
+            ],
         );
         let mut invalid = args.unknown_flags.clone();
         for flag in &args.flags {
@@ -365,20 +390,25 @@ impl CommandModel for Wipefs {
             }
         }
         if !invalid.is_empty() {
+            builder.argument_rejection(model_node, "wipefs may reject these arguments");
             unrecognized_arguments_boundary(
                 builder,
                 model_node,
                 &["filesystem", "system"],
                 &invalid,
             );
-            return;
         }
-        if args.has(&["-h", "--help", "-V", "--version"]) {
+        let has_mode = |names: &[&str]| {
+            args.flags.iter().any(|flag| {
+                names.contains(&flag.name) && !invalid.iter().any(|(index, _)| *index == flag.index)
+            })
+        };
+        if has_mode(&["-h", "--help", "-V", "--version"]) {
             fs_full_no_spawn(builder);
             return;
         }
         let all = args.has(&["-a", "--all"]);
-        let writes = (all || args.has(&["-o", "--offset"])) && !args.has(&["-n", "--no-act"]);
+        let writes = (all || args.has(&["-o", "--offset"])) && !has_mode(&["-n", "--no-act"]);
         for (index, operand) in &args.operands {
             operand_effect(
                 builder,
@@ -436,10 +466,16 @@ impl CommandModel for Shred {
                     "--exact",
                     "-z",
                     "--zero",
+                    "--help",
+                    "--version",
                 ],
             },
             true,
         );
+        if args.informational(ctx.argv) {
+            fs_full_no_spawn(builder);
+            return;
+        }
         for (index, source) in args.values_of(&["--random-source"]) {
             operand_effect(
                 builder,
@@ -556,13 +592,22 @@ impl CommandModel for Hdparm {
                 known_flags: &[],
             },
         );
-        if !args.unknown_flags.is_empty() || !args.has(&ERASE) || args.operands.is_empty() {
+        if !args.has(&ERASE) || args.operands.is_empty() {
             storage_unmodeled_subcommand(
                 builder,
                 model_node,
                 "only hdparm security erase is modeled",
             );
             return;
+        }
+        if !args.unknown_flags.is_empty() {
+            builder.argument_rejection(model_node, "hdparm may reject these arguments");
+            unrecognized_arguments_boundary(
+                builder,
+                model_node,
+                self.domains(),
+                &args.unknown_flags,
+            );
         }
         for (index, operand) in &args.operands {
             destroy_device(builder, ctx, model_node, *index, operand);
@@ -599,8 +644,26 @@ impl CommandModel for Diskutil {
     }
 
     fn apply(&self, builder: &mut PlanBuilder, ctx: &InvocationCtx, model_node: ProvenanceRef) {
-        let verb = ctx.argv.get(1).and_then(Word::as_literal).unwrap_or("");
-        let operands = ctx.argv.len().saturating_sub(2);
+        let rejected = |word: &Word| {
+            word.as_literal()
+                .is_some_and(|value| value.starts_with("--") && value != "--")
+        };
+        // diskutil's erase arguments are positional, including the volume
+        // name. Only remove long options outside the verb and its operands.
+        let mut verb_index = 1;
+        while ctx.argv.get(verb_index).is_some_and(rejected) {
+            verb_index += 1;
+        }
+        let end = ctx.argv[verb_index.min(ctx.argv.len())..]
+            .iter()
+            .rposition(|word| !rejected(word))
+            .map_or(ctx.argv.len(), |last| verb_index + last + 1);
+        let verb = ctx
+            .argv
+            .get(verb_index)
+            .and_then(Word::as_literal)
+            .unwrap_or("");
+        let operands = end.saturating_sub(verb_index + 1);
         // Operand counts include the device: eraseDisk FORMAT NAME [SCHEME]
         // DEVICE, zeroDisk/randomDisk [COUNT] DEVICE, secureErase [freespace]
         // LEVEL DEVICE.
@@ -614,7 +677,7 @@ impl CommandModel for Diskutil {
             "secureerase" => matches!(operands, 2 | 3),
             _ => false,
         };
-        let index = ctx.argv.len() - 1;
+        let index = end - 1;
         // diskutil names a disk by its node or its bare BSD name.
         let device = ctx.argv[index].as_literal().and_then(|name| {
             let name = name.strip_prefix("/dev/").unwrap_or(name);
@@ -626,6 +689,12 @@ impl CommandModel for Diskutil {
             storage_unmodeled_subcommand(builder, model_node, "unmodeled diskutil verb or disk");
             return;
         };
+        if verb_index != 1 || end != ctx.argv.len() {
+            builder.argument_rejection(
+                model_node,
+                "diskutil may reject an option outside the erase operands",
+            );
+        }
         let device = Word::literal(&device);
         destroy_device(builder, ctx, model_node, index as u32, &device);
         arg_effect(
@@ -663,19 +732,19 @@ impl CommandModel for Badblocks {
     fn apply(&self, builder: &mut PlanBuilder, ctx: &InvocationCtx, model_node: ProvenanceRef) {
         let mut operands = Vec::new();
         let mut files = Vec::new();
+        let mut unknown = Vec::new();
         let (mut write, mut non_destructive) = (false, false);
         let mut options_done = false;
         let mut i = 1;
         while i < ctx.argv.len() {
             let word = &ctx.argv[i];
             let Some(text) = word.as_literal() else {
-                unrecognized_arguments_boundary(
-                    builder,
-                    model_node,
-                    &["filesystem", "process", "system"],
-                    &[(i as u32, word.render_raw())],
-                );
-                return;
+                if !options_done {
+                    unknown.push((i as u32, "badblocks option or device".into()));
+                }
+                operands.push((i as u32, word));
+                i += 1;
+                continue;
             };
             if options_done || !text.starts_with('-') || text == "-" {
                 operands.push((i as u32, word));
@@ -696,27 +765,30 @@ impl CommandModel for Badblocks {
                                 Some((i as u32, Word::literal(rest)))
                             };
                             let Some(value) = value else {
-                                return;
+                                unknown.push(((i - 1) as u32, format!("-{option}")));
+                                break;
                             };
                             if matches!(option, 'i' | 'o') {
                                 files.push((option, value));
                             }
                             break;
                         }
-                        // getopt rejects the option and badblocks exits with usage.
-                        _ => return,
+                        _ => {
+                            unknown.push((i as u32, text.to_owned()));
+                            break;
+                        }
                     }
                 }
             }
             i += 1;
         }
-        // The write modes are exclusive, and the device is required; last and
-        // first block are the only other operands.
-        let [(index, device), ..] = operands.as_slice() else {
-            return;
-        };
+        // The first operand is the device; the next two are block numbers.
         if write && non_destructive || operands.len() > 3 {
-            return;
+            unknown.push((0, "badblocks conflicting modes or extra operands".into()));
+        }
+        if !unknown.is_empty() {
+            builder.argument_rejection(model_node, "badblocks may reject these arguments");
+            unrecognized_arguments_boundary(builder, model_node, self.domains(), &unknown);
         }
         for (option, (index, file)) in &files {
             if file.as_literal() != Some("-") {
@@ -735,27 +807,29 @@ impl CommandModel for Badblocks {
                 );
             }
         }
-        if write {
-            destroy_device(builder, ctx, model_node, *index, device);
-            operand_effect(
-                builder,
-                ctx,
-                model_node,
-                *index,
-                device,
-                "filesystem.write",
-                bool_attr("raw_device", is_device(device)),
-            );
-        } else {
-            operand_effect(
-                builder,
-                ctx,
-                model_node,
-                *index,
-                device,
-                "filesystem.read",
-                Attrs::new(),
-            );
+        if let Some((index, device)) = operands.first() {
+            if write {
+                destroy_device(builder, ctx, model_node, *index, device);
+                operand_effect(
+                    builder,
+                    ctx,
+                    model_node,
+                    *index,
+                    device,
+                    "filesystem.write",
+                    bool_attr("raw_device", is_device(device)),
+                );
+            } else {
+                operand_effect(
+                    builder,
+                    ctx,
+                    model_node,
+                    *index,
+                    device,
+                    "filesystem.read",
+                    Attrs::new(),
+                );
+            }
         }
         fs_full_no_spawn(builder);
         if non_destructive {
@@ -825,15 +899,20 @@ impl CommandModel for Lvm {
 fn lvm_remove(builder: &mut PlanBuilder, ctx: &InvocationCtx, model_node: ProvenanceRef) {
     // Scan the full invocation so wrapper flags and absolute argument positions survive dispatch.
     let args = scan(ctx.argv, &LVM_FLAGS);
-    let invalid_value = args.flags.iter().any(|flag| {
+    let invalid_value = |flag: &crate::models::args::Flag<'_>| {
         LVM_FLAGS.value_flags.contains(&flag.name) && flag.value.is_none()
             || flag.name.starts_with("--")
                 && flag.value_index.is_none()
                 && ctx.argv[flag.index as usize]
                     .as_literal()
                     .is_some_and(|word| word.contains('='))
-    });
-    if invalid_value || args.has(&["-h", "--help", "--longhelp", "--version"]) {
+    };
+    let has_mode = |names: &[&str]| {
+        args.flags
+            .iter()
+            .any(|flag| names.contains(&flag.name) && !invalid_value(flag))
+    };
+    if has_mode(&["-h", "--help", "--longhelp", "--version"]) {
         fs_full_no_spawn(builder);
         system_full(builder);
         return;
@@ -853,14 +932,16 @@ fn lvm_remove(builder: &mut PlanBuilder, ctx: &InvocationCtx, model_node: Proven
             }
         }
     }
-    if !args.unknown_flags.is_empty() {
-        unrecognized_arguments_boundary(
-            builder,
-            model_node,
-            &["filesystem", "system"],
-            &args.unknown_flags,
-        );
-        return;
+    let mut unknown = args.unknown_flags.clone();
+    unknown.extend(
+        args.flags
+            .iter()
+            .filter(|flag| invalid_value(flag))
+            .map(|flag| (flag.index, flag.name.to_owned())),
+    );
+    if !unknown.is_empty() {
+        builder.argument_rejection(model_node, "LVM may reject these arguments");
+        unrecognized_arguments_boundary(builder, model_node, &["filesystem", "system"], &unknown);
     }
     if args.has(&["-S", "--select"])
         || operands
@@ -874,7 +955,7 @@ fn lvm_remove(builder: &mut PlanBuilder, ctx: &InvocationCtx, model_node: Proven
         );
         return;
     }
-    let attributes = bool_attr("dry_run", args.has(&["-t", "--test"]));
+    let attributes = bool_attr("dry_run", has_mode(&["-t", "--test"]));
     for (index, operand) in operands {
         destroy_volume(
             builder,
@@ -953,37 +1034,84 @@ impl CommandModel for Zfs {
 
     fn apply(&self, builder: &mut PlanBuilder, ctx: &InvocationCtx, model_node: ProvenanceRef) {
         let tool = basename(ctx.argv[0].as_literal().unwrap_or(""));
-        let sub = ctx.argv.get(1).and_then(Word::as_literal);
+        if matches!(
+            ctx.argv.get(1).and_then(Word::as_literal),
+            Some("help" | "--help" | "-?" | "version" | "--version" | "-V")
+        ) {
+            system_full(builder);
+            fs_full_no_spawn(builder);
+            return;
+        }
+        let args = scan(
+            ctx.argv,
+            &FlagSpec {
+                allow_abbreviation: false,
+                value_flags: &[],
+                known_flags: &["-d", "-f", "-n", "-p", "-r", "-R", "-v"],
+            },
+        );
+        let [(command_index, command), operands @ ..] = args.operands.as_slice() else {
+            storage_unmodeled_subcommand(builder, model_node, "zfs/zpool subcommand");
+            return;
+        };
+        let command_index = *command_index;
+        let sub = command.as_literal();
         let rollback = tool == "zfs" && sub == Some("rollback");
         if sub != Some("destroy") && !rollback {
             storage_unmodeled_subcommand(builder, model_node, "zfs/zpool subcommand");
             return;
         }
-        let args = scan_operand_flags(&ctx.argv[1..], &OPERAND_FLAGS);
-        if tool == "zpool" && args.has(&["-n"]) {
-            storage_unmodeled_subcommand(builder, model_node, "zpool destroy does not support -n");
-            return;
-        }
-        // OpenZFS accepts deferred destruction only for snapshots. A live
-        // dataset operand makes the invocation invalid before destruction.
-        if tool == "zfs"
-            && !rollback
-            && args.has(&["-d"])
-            && !args.operands.is_empty()
-            && args
-                .operands
-                .iter()
-                .all(|(_, operand)| operand.as_literal().is_some())
-            && args
-                .operands
-                .iter()
-                .any(|(_, operand)| operand.as_literal().is_some_and(|name| !name.contains('@')))
-        {
+        if matches!(
+            ctx.argv
+                .get(command_index as usize + 1)
+                .and_then(Word::as_literal),
+            Some("--help" | "-?")
+        ) {
             system_full(builder);
             fs_full_no_spawn(builder);
             return;
         }
-        let deep = args.has(&["-r", "-R"]);
+        if !args.unknown_flags.is_empty() {
+            unrecognized_arguments_boundary(
+                builder,
+                model_node,
+                self.domains(),
+                &args.unknown_flags,
+            );
+            builder.argument_rejection(model_node, "OpenZFS may reject these options");
+        }
+        let has = |names: &[&str]| {
+            args.flags
+                .iter()
+                .any(|flag| flag.index > command_index && names.contains(&flag.name))
+        };
+        if tool == "zpool" && has(&["-n"]) {
+            builder.argument_rejection(model_node, "zpool destroy does not support -n");
+        }
+        let &[(index, operand)] = operands else {
+            // Snapshot lists and ranges are part of one dataset selector.
+            if !operands.is_empty() || !args.unknown_flags.is_empty() {
+                storage_unmodeled_subcommand(
+                    builder,
+                    model_node,
+                    "OpenZFS requires one storage selector",
+                );
+            } else {
+                system_full(builder);
+                fs_full_no_spawn(builder);
+            }
+            return;
+        };
+        // OpenZFS accepts deferred destruction only for snapshots. A live
+        // dataset operand makes the invocation invalid before destruction.
+        if tool == "zfs"
+            && !rollback
+            && has(&["-d"])
+            && operand.as_literal().is_some_and(|name| !name.contains('@'))
+        {
+            builder.argument_rejection(model_node, "zfs destroy -d requires snapshots");
+        }
+        let deep = has(&["-r", "-R"]);
         let mut attributes = Attrs::new();
         if rollback {
             // zfs(8): rollback rewinds the dataset to the snapshot and, with
@@ -996,46 +1124,32 @@ impl CommandModel for Zfs {
         } else if deep {
             attributes.insert("recursive".into(), AttrValue::Bool(true));
         }
-        if tool == "zfs" && !rollback && args.has(&["-n"]) {
+        if tool == "zfs" && !rollback && has(&["-n"]) {
             attributes.insert("dry_run".into(), AttrValue::Bool(true));
         }
-        for (index, operand) in &args.operands {
-            // Rollback names a snapshot but rewinds the dataset holding it;
-            // without that `dataset@snapshot` shape there is nothing to name.
-            let mut attributes = attributes.clone();
-            let target = if rollback {
-                let Some((name, dataset)) = operand.as_literal().and_then(|name| {
-                    let (dataset, _) = name.split_once('@')?;
-                    (!dataset.is_empty()).then_some((name, dataset))
-                }) else {
-                    storage_unmodeled_subcommand(
-                        builder,
-                        model_node,
-                        "zfs rollback without a dataset@snapshot operand",
-                    );
-                    continue;
-                };
-                // The snapshot rolled back to bounds what the dataset keeps
-                // and which newer snapshots -r removes, so it is named too.
-                attributes.insert("snapshot".into(), AttrValue::String(name.into()));
-                Word::literal(dataset)
-            } else {
-                (*operand).clone()
+        // Rollback names a snapshot but rewinds the dataset holding it.
+        let dataset;
+        let target = if rollback {
+            let Some((name, volume)) = operand.as_literal().and_then(|name| {
+                let (dataset, _) = name.split_once('@')?;
+                (!dataset.is_empty()).then_some((name, dataset))
+            }) else {
+                storage_unmodeled_subcommand(
+                    builder,
+                    model_node,
+                    "zfs rollback without a dataset@snapshot operand",
+                );
+                return;
             };
-            // index is relative to argv[1..]; add 1 for the absolute position.
-            destroy_volume(
-                builder,
-                ctx,
-                model_node,
-                index + 1,
-                &target,
-                "zfs",
-                false,
-                attributes,
-            );
-        }
-        system_full(builder);
-
+            attributes.insert("snapshot".into(), AttrValue::String(name.into()));
+            dataset = Word::literal(volume);
+            &dataset
+        } else {
+            operand
+        };
+        destroy_volume(
+            builder, ctx, model_node, index, target, "zfs", false, attributes,
+        );
         fs_full_no_spawn(builder);
     }
 }
@@ -1044,6 +1158,80 @@ impl CommandModel for Zfs {
 /// scriptable and destructive to the device; the interactive editors don't
 /// determine their effect from argv, so they widen to an opaque boundary.
 struct PartitionTool;
+
+const FDISK_LONG_OPTIONS: &[&str] = &[
+    "--bytes",
+    "--color",
+    "--compatibility",
+    "--cylinders",
+    "--heads",
+    "--sectors",
+    "--getsz",
+    "--help",
+    "--list",
+    "--list-details",
+    "--lock",
+    "--noauto-pt",
+    "--sector-size",
+    "--type",
+    "--units",
+    "--version",
+    "--output",
+    "--protect-boot",
+    "--wipe",
+    "--wipe-partitions",
+];
+
+const SFDISK_LONG_OPTIONS: &[&str] = &[
+    "--activate",
+    "--append",
+    "--backup-pt-sectors",
+    "--backup",
+    "--backup-file",
+    "--bytes",
+    "--color",
+    "--lock",
+    "--delete",
+    "--dump",
+    "--help",
+    "--force",
+    "--json",
+    "--label",
+    "--label-nested",
+    "--list",
+    "--list-free",
+    "--list-types",
+    "--no-act",
+    "--no-device-names",
+    "--no-reread",
+    "--no-tell-kernel",
+    "--move-data",
+    "--move-use-fsync",
+    "--output",
+    "--partno",
+    "--reorder",
+    "--sector-size",
+    "--show-geometry",
+    "--quiet",
+    "--verify",
+    "--version",
+    "--wipe",
+    "--wipe-partitions",
+    "--relocate",
+    "--part-uuid",
+    "--part-label",
+    "--part-type",
+    "--part-attrs",
+    "--discard-free",
+    "--disk-id",
+    "--show-pt-geometry",
+    "--unit",
+    "--Linux",
+    "--show-size",
+    "--change-id",
+    "--id",
+    "--print-id",
+];
 
 impl CommandModel for PartitionTool {
     fn domains(&self) -> &'static [&'static str] {
@@ -1064,16 +1252,29 @@ impl CommandModel for PartitionTool {
             return;
         }
         if basename(name) == "sfdisk" {
-            let args = scan(
+            let args = scan_with_prefix_table(
                 ctx.argv,
                 &FlagSpec {
                     allow_abbreviation: false,
                     value_flags: &[],
                     known_flags: &["--delete", "--no-act", "-n"],
                 },
+                false,
+                SFDISK_LONG_OPTIONS,
             );
+            // Names in the util-linux table may change the action or consume
+            // a value even when this delete model does not read them.
+            let rejects = |(index, option): &(u32, String)| {
+                option.starts_with("--")
+                    && ctx.argv[*index as usize].as_literal().is_some()
+                    && crate::models::args::resolve_long_option(
+                        option,
+                        SFDISK_LONG_OPTIONS.iter().copied(),
+                    )
+                    .is_none()
+            };
             if args.has(&["--delete"])
-                && args.unknown_flags.is_empty()
+                && args.unknown_flags.iter().all(rejects)
                 && !args.operands.is_empty()
                 && args.operands[0].1.as_literal() != Some("")
                 && args.operands[1..].iter().all(|(_, word)| {
@@ -1087,6 +1288,12 @@ impl CommandModel for PartitionTool {
                         .is_some_and(|option| !option.contains('='))
                 })
             {
+                if !args.unknown_flags.is_empty() {
+                    builder.argument_rejection(
+                        model_node,
+                        "sfdisk rejects an unrecognized long option",
+                    );
+                }
                 let (index, device) = args.operands[0];
                 operand_effect(
                     builder,
@@ -1184,7 +1391,7 @@ impl CommandModel for PartitionTool {
 /// operand. The script is not modeled, so the write keeps the operations
 /// boundary; `--no-act` runs everything except the write.
 fn sfdisk_script(builder: &mut PlanBuilder, ctx: &InvocationCtx, model_node: ProvenanceRef) {
-    let args = scan(
+    let args = scan_with_prefix_table(
         ctx.argv,
         &FlagSpec {
             allow_abbreviation: true,
@@ -1219,6 +1426,8 @@ fn sfdisk_script(builder: &mut PlanBuilder, ctx: &InvocationCtx, model_node: Pro
                 "--lock",
             ],
         },
+        false,
+        SFDISK_LONG_OPTIONS,
     );
     // Past an option this spec does not know, operand positions are not
     // reliable, so every device operand is taken as the target.
@@ -1448,15 +1657,34 @@ fn partition_query(
         .copied()
         .filter(|flag| !value_flags.contains(flag))
         .collect();
-    let args = scan_with_value_indices(
-        &argv,
-        &FlagSpec {
-            allow_abbreviation: false,
-            value_flags,
-            known_flags: &known_flags,
-        },
-        true,
-    );
+    let spec = FlagSpec {
+        allow_abbreviation: false,
+        value_flags,
+        known_flags: &known_flags,
+    };
+    let args = match program {
+        "fdisk" if ctx.os_dialect(builder) != effinterp_proto::OsDialect::Macos => {
+            scan_with_prefix_table(&argv, &spec, true, FDISK_LONG_OPTIONS)
+        }
+        "sfdisk" => scan_with_prefix_table(&argv, &spec, true, SFDISK_LONG_OPTIONS),
+        "parted" => scan_with_prefix_table(
+            &argv,
+            &spec,
+            true,
+            &[
+                "--help",
+                "--list",
+                "--machine",
+                "--json",
+                "--script",
+                "--fix",
+                "--version",
+                "--align",
+                "---pretend-input-tty",
+            ],
+        ),
+        _ => scan_with_value_indices(&argv, &spec, true),
+    };
     if !args.unknown_flags.is_empty()
         // A partly symbolic option word could expand to another option.
         || args.flags.iter().any(|flag| {
@@ -1645,22 +1873,106 @@ impl CommandModel for Btrfs {
         &["btrfs"]
     }
     fn apply(&self, builder: &mut PlanBuilder, ctx: &InvocationCtx, node: ProvenanceRef) {
-        if ctx.argv.get(1).and_then(Word::as_literal) != Some("subvolume")
-            || ctx.argv.get(2).and_then(Word::as_literal) != Some("delete")
+        let globals = scan_leading_options(
+            ctx.argv,
+            &FlagSpec {
+                allow_abbreviation: false,
+                value_flags: &["--format", "--log", "--param"],
+                known_flags: &[
+                    "--help",
+                    "--version",
+                    "--dry-run",
+                    "--full",
+                    "-q",
+                    "--quiet",
+                    "-v",
+                    "--verbose",
+                ],
+            },
+        );
+        if globals.flags.iter().any(|flag| {
+            matches!(flag.name, "--help" | "--version" | "--dry-run")
+                && ctx.argv[flag.index as usize].as_literal() == Some(flag.name)
+        }) {
+            return;
+        }
+        let Some(&(group, word)) = globals.operands.first() else {
+            return;
+        };
+        // "s" also names scrub and send. Longer prefixes of subvolume
+        // are unique in the btrfs command table.
+        if !word
+            .as_literal()
+            .is_some_and(|name| name.starts_with("su") && "subvolume".starts_with(name))
         {
             storage_unmodeled_subcommand(builder, node, "btrfs subcommand");
             return;
         }
-        for (index, word) in scan_operand_flags(&ctx.argv[2..], &OPERAND_FLAGS).operands {
+        let group_args = scan_leading_options(
+            &ctx.argv[group as usize..],
+            &FlagSpec {
+                allow_abbreviation: false,
+                value_flags: &[],
+                known_flags: &["--help"],
+            },
+        );
+        let Some(&(delete, word)) = group_args.operands.first() else {
+            return;
+        };
+        if group_args
+            .flags
+            .iter()
+            .any(|flag| ctx.argv[(group + flag.index) as usize].as_literal() == Some("--help"))
+        {
+            return;
+        }
+        // Delete is the only subvolume subcommand beginning with "d".
+        if !word
+            .as_literal()
+            .is_some_and(|name| !name.is_empty() && "delete".starts_with(name))
+        {
+            storage_unmodeled_subcommand(builder, node, "btrfs subcommand");
+            return;
+        }
+        let delete = group + delete;
+        let scanned = scan(
+            &ctx.argv[delete as usize..],
+            &FlagSpec {
+                allow_abbreviation: true,
+                value_flags: &["-i", "--subvolid"],
+                known_flags: &[
+                    "-c",
+                    "--commit-after",
+                    "-C",
+                    "--commit-each",
+                    "-R",
+                    "--recursive",
+                    "-v",
+                    "--verbose",
+                ],
+            },
+        );
+        if ctx.argv.get(delete as usize + 1).and_then(Word::as_literal) == Some("--help") {
+            return;
+        }
+        unrecognized_arguments_boundary(builder, node, self.domains(), &globals.unknown_flags);
+        let subvolid = scanned
+            .value_of(&["-i", "--subvolid"])
+            .and_then(Word::as_literal);
+        for &(index, word) in &scanned.operands {
+            let mut attrs = Attrs::new();
+            if let Some(id) = subvolid {
+                attrs.insert("subvolume_id".into(), AttrValue::String(id.into()));
+            }
             destroy_volume(
                 builder,
                 ctx,
                 node,
-                index + 2,
+                delete + index,
                 word,
                 "btrfs",
                 false,
-                Attrs::new(),
+                attrs,
             );
         }
         fs_full_no_spawn(builder);

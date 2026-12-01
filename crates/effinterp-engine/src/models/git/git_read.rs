@@ -11,9 +11,11 @@ use crate::builder::PlanBuilder;
 use crate::models::InvocationCtx;
 use crate::models::common::{Attrs, arg_effect, arg_node};
 use crate::paths::resolve_fs_word;
+use crate::resource_transfer::{TransferBinding, pair_slots};
 use crate::word::{Word, WordPart};
 
 use super::git_config_command::printed_configuration;
+use super::git_content_selection::stash_show_selection;
 use super::git_object_read::record_shown_object_reads;
 use super::git_pathspec::has_exclusion_magic;
 use super::git_repository::worktree_resource;
@@ -23,9 +25,38 @@ use super::{SubCtx, git_argument_boundary};
 pub(super) fn is_read_form(sub: &str, s: &SubCtx) -> bool {
     match sub {
         "branch" | "tag" => {
-            !s.scanned(&["-d", "-D", "--delete", "-m", "-M", "-c", "-C", "-f"])
-                .has(&["-d", "-D", "--delete", "-m", "-M", "-c", "-C", "-f"])
-                && s.operands(false).is_empty()
+            let parsed = s.parsed().expect("ref commands have option tables").args;
+            let active = |positive: &[&str], negative: &[&str]| {
+                super::parsed_effective_flag(&parsed, positive, negative)
+            };
+            let delete = active(&["-d", "-D", "--delete"], &["--no-delete"]);
+            if delete {
+                return false;
+            }
+            let list = active(&["-l", "--list"], &["--no-list"])
+                || parsed.has(&[
+                    "--contains",
+                    "--no-contains",
+                    "--with",
+                    "--without",
+                    "--merged",
+                    "--no-merged",
+                    "--points-at",
+                ]);
+            if sub == "tag" {
+                return list || parsed.has(&["-v", "--verify", "-n"]) || parsed.operands.is_empty();
+            }
+            let changes = active(&["-m", "-M", "--move"], &["--no-move"])
+                || active(&["-c", "-C", "--copy"], &["--no-copy"])
+                || active(&["--edit-description"], &["--no-edit-description"])
+                || active(
+                    &["-u", "--set-upstream-to", "--unset-upstream"],
+                    &["--no-unset-upstream"],
+                );
+            !changes
+                && (list
+                    || active(&["--show-current"], &["--no-show-current"])
+                    || parsed.operands.is_empty())
         }
         "remote" => {
             let first = s
@@ -47,9 +78,7 @@ pub(super) fn is_read_form(sub: &str, s: &SubCtx) -> bool {
             s.rest.first().and_then(Word::as_literal),
             Some("expire" | "delete" | "exists" | "drop" | "write")
         ),
-        "config" => s
-            .scanned(&["--get", "--list", "-l", "--get-all", "--get-regexp"])
-            .has(&["--get", "--list", "-l", "--get-all", "--get-regexp"]),
+        "config" => super::git_config_command::config_reads(s),
         "worktree" => matches!(
             s.operands(false).first().and_then(|(_, w)| w.as_literal()),
             Some("list") | None
@@ -82,8 +111,8 @@ pub(super) enum PrintedFileContent {
     Lines,
     /// Names, counts or nothing: the command compares without disclosing.
     Summary,
-    /// An option this model does not know, which git may reject before it
-    /// reads anything, so neither reading is established.
+    /// An unresolved format control or a reporting mode the model cannot
+    /// reproduce.
     Unknown,
 }
 
@@ -127,6 +156,7 @@ const DIFF_NEUTRAL_OPTIONS: &[&str] = &[
     "--find-renames",
     "--find-copies",
     "--find-copies-harder",
+    "--no-find-copies-harder",
     "--irreversible-delete",
     "--diff-filter",
     "--pickaxe-all",
@@ -162,6 +192,36 @@ const DIFF_NEUTRAL_OPTIONS: &[&str] = &[
     "--ita-visible-in-index",
 ];
 
+pub(super) const DIFF_VALUE_OPTIONS: &[&str] = &[
+    "-S",
+    "-G",
+    "-O",
+    "-I",
+    "-l",
+    "--anchored",
+    "--color-moved-ws",
+    "--diff-algorithm",
+    "--diff-filter",
+    "--dst-prefix",
+    "--find-object",
+    "--ignore-matching-lines",
+    "--inter-hunk-context",
+    "--line-prefix",
+    "--output",
+    "--output-indicator-context",
+    "--output-indicator-new",
+    "--output-indicator-old",
+    "--rotate-to",
+    "--skip-to",
+    "--src-prefix",
+    "--stat-count",
+    "--stat-graph-width",
+    "--stat-name-width",
+    "--stat-width",
+    "--word-diff-regex",
+    "--ws-error-highlight",
+];
+
 /// What `git diff` prints, from its options before `--`, read in order as
 /// git reads them (diff.c `diff_opt_parse`).
 ///
@@ -170,27 +230,46 @@ const DIFF_NEUTRAL_OPTIONS: &[&str] = &[
 /// `--no-patch` clear every format given before them, so only a patch option
 /// after the last one prints lines. `--name-only` and `--name-status` keep
 /// the patch off whatever the order, and `--quiet` prints nothing. Short
-/// options without a value combine (`-pu`). `--output=<file>` sends the
-/// patch to that file instead. An option outside these, or one git rejects,
-/// is unknown.
-fn diff_printed_file_content(rest: &[Word]) -> PrintedFileContent {
+/// options without a value combine (`-pu`). The output file and format are
+/// independent. An unmodeled switch leaves the known formats in place.
+pub(super) fn diff_format(
+    rest: &[Word],
+    unmodeled_option: Option<&std::cell::Cell<bool>>,
+) -> (PrintedFileContent, Option<(u32, Word)>) {
     let (mut patch, mut summary, mut suppressed) = (false, false, false);
     let (mut names, mut quiet) = (false, false);
-    let mut words = rest.iter();
-    while let Some(word) = words.next() {
+    let mut output = None;
+    let mut words = rest.iter().enumerate();
+    while let Some((index, word)) = words.next() {
+        if word.as_literal() == Some("--") {
+            break;
+        }
+        if let Some(value) = word.literal_prefix().strip_prefix("--output=")
+            && (!value.is_empty() || word.as_literal().is_none())
+        {
+            output = Some((
+                index as u32,
+                crate::models::args::strip_literal_prefix(word, "--output=".len()),
+            ));
+            continue;
+        }
         let Some(text) = word.as_literal() else {
             if word.literal_prefix().starts_with('-') {
-                return PrintedFileContent::Unknown;
+                return (PrintedFileContent::Unknown, output);
             }
             continue;
         };
-        if text == "--" {
-            break;
-        }
         let Some(short) = text.strip_prefix('-').filter(|short| !short.is_empty()) else {
             continue;
         };
         if short.starts_with('-') {
+            if text == "--output" {
+                let Some((index, path)) = words.next() else {
+                    return (PrintedFileContent::Unknown, output);
+                };
+                output = Some((index as u32, path.clone()));
+                continue;
+            }
             match text.split('=').next().unwrap_or(text) {
                 "--patch" | "--binary" | "--patch-with-stat" | "--patch-with-raw" | "--unified" => {
                     patch = true
@@ -201,40 +280,57 @@ fn diff_printed_file_content(rest: &[Word]) -> PrintedFileContent {
                 | "--stat-name-width" | "--stat-count" | "--stat-graph-width" => summary = true,
                 "--name-only" | "--name-status" => names = true,
                 "--quiet" => quiet = true,
-                // The patch goes to the named file, modeled as a write.
-                "--output" if text.len() > "--output=".len() => quiet = true,
                 option if DIFF_NEUTRAL_OPTIONS.contains(&option) => {}
-                _ => return PrintedFileContent::Unknown,
-            }
-            continue;
-        }
-        match short.chars().next() {
-            Some('U') => patch = true,
-            // These take the rest of the word as their value, or none.
-            Some('B' | 'M' | 'C' | 'X' | 'l') => {}
-            // These take the rest of the word, or else the next word.
-            Some('S' | 'G' | 'O' | 'I') => {
-                if short.len() == 1 {
-                    words.next();
+                // These name reporting modes the patch observer does not
+                // reproduce.
+                "--help" | "--help-all" | "--check" => {
+                    return (PrintedFileContent::Unknown, output);
                 }
-            }
-            _ => {
-                for letter in short.chars() {
-                    match letter {
-                        'p' | 'u' => patch = true,
-                        's' => (patch, summary, suppressed) = (false, false, true),
-                        'R' | 'a' | 'b' | 'w' | 'W' | 'z' | 'D' | '0' | '1' | '2' | '3' => {}
-                        _ => return PrintedFileContent::Unknown,
+                _ => {
+                    if let Some(unmodeled_option) = unmodeled_option {
+                        unmodeled_option.set(true);
                     }
                 }
             }
+            if DIFF_VALUE_OPTIONS.contains(&text) && words.next().is_none() {
+                return (PrintedFileContent::Unknown, output);
+            }
+            continue;
+        }
+        for (offset, letter) in short.char_indices() {
+            match letter {
+                'U' => {
+                    patch = true;
+                    break;
+                }
+                // These take the rest of the word as their value, or none.
+                'B' | 'M' | 'C' | 'X' => break,
+                // These take the rest of the word, or else the next word.
+                'S' | 'G' | 'O' | 'I' | 'l' => {
+                    if offset + 1 == short.len() && words.next().is_none() {
+                        return (PrintedFileContent::Unknown, output);
+                    }
+                    break;
+                }
+                'p' | 'u' => patch = true,
+                's' => (patch, summary, suppressed) = (false, false, true),
+                'R' | 'a' | 'b' | 'w' | 'W' | 'z' | 'D' | '0' | '1' | '2' | '3' => {}
+                'h' => return (PrintedFileContent::Unknown, output),
+                _ => {
+                    if let Some(unmodeled_option) = unmodeled_option {
+                        unmodeled_option.set(true);
+                    }
+                    break;
+                }
+            }
         }
     }
-    if !quiet && !names && (patch || !(summary || suppressed)) {
+    let format = if !quiet && !names && (patch || !(summary || suppressed)) {
         PrintedFileContent::Lines
     } else {
         PrintedFileContent::Summary
-    }
+    };
+    (format, output)
 }
 
 /// An option that makes `git log`, `git show` or `git diff` print a patch.
@@ -254,7 +350,7 @@ fn is_patch_option(option: &str) -> bool {
 /// is also given, and `--name-only` and `--name-status` keep it off.
 pub(super) fn printed_file_content(sub: &str, rest: &[Word]) -> PrintedFileContent {
     if sub == "diff" {
-        return diff_printed_file_content(rest);
+        return diff_format(rest, None).0;
     }
     if sub == "stash" {
         if rest.first().and_then(Word::as_literal) != Some("show") {
@@ -287,7 +383,7 @@ pub(super) fn printed_file_content(sub: &str, rest: &[Word]) -> PrintedFileConte
                 _ => format.push(word.clone()),
             }
         }
-        return diff_printed_file_content(&format);
+        return diff_format(&format, None).0;
     }
     let options = rest
         .iter()
@@ -320,7 +416,7 @@ pub(super) fn printed_file_content(sub: &str, rest: &[Word]) -> PrintedFileConte
 /// (builtin/diff.c `path_inside_repo`). Only a work tree and operands that
 /// resolve to concrete paths settle which side they are on.
 pub(super) fn implicit_no_index(s: &SubCtx) -> bool {
-    let operands = s.operands(false);
+    let operands = s.operands_past_values(DIFF_VALUE_OPTIONS, false);
     let Some(ResourceExpr::Concrete {
         identity: ResourceIdentity::FsPath { path: worktree },
     }) = worktree_resource(&s.repo)
@@ -452,6 +548,7 @@ fn pathspec_boundary(builder: &mut PlanBuilder, s: &SubCtx, index: u32, reason: 
 
 /// What a `git grep` names, as positions in the words after `grep`.
 pub(super) struct GrepArguments {
+    pub(super) unmodeled_option: bool,
     /// It prints file names, counts or nothing instead of matching lines.
     pub(super) summary: bool,
     /// The filename selection the observer can reproduce, or unknown options.
@@ -460,6 +557,9 @@ pub(super) struct GrepArguments {
     pub(super) operands: Vec<usize>,
     /// The pathspecs after `--`.
     pub(super) pathspecs: Vec<usize>,
+    ignore_case: Option<usize>,
+    fixed_strings: bool,
+    patterns: Vec<(usize, usize)>,
 }
 
 /// `git grep [<options>] [-e] <pattern> [<rev>...] [[--] <pathspec>...]`.
@@ -470,10 +570,14 @@ pub(super) struct GrepArguments {
 /// replace the matching lines with names, counts or nothing.
 pub(super) fn grep_arguments(rest: &[Word]) -> GrepArguments {
     let mut arguments = GrepArguments {
+        unmodeled_option: false,
         summary: false,
         selection: None,
         operands: Vec::new(),
         pathspecs: Vec::new(),
+        ignore_case: None,
+        fixed_strings: false,
+        patterns: Vec::new(),
     };
     let mut pattern_given = false;
     let (mut cached, mut untracked, mut no_index) = (false, false, false);
@@ -520,21 +624,21 @@ pub(super) fn grep_arguments(rest: &[Word]) -> GrepArguments {
                         at += 1;
                     }
                 }
+                "ignore-case" => arguments.ignore_case = Some(at),
+                "no-ignore-case" => arguments.ignore_case = None,
+                "fixed-strings" => arguments.fixed_strings = true,
+                "extended-regexp" | "basic-regexp" | "perl-regexp" => {
+                    arguments.fixed_strings = false
+                }
                 "text"
                 | "textconv"
                 | "no-textconv"
-                | "ignore-case"
-                | "no-ignore-case"
                 | "invert-match"
                 | "word-regexp"
                 | "line-number"
                 | "column"
                 | "no-line-number"
                 | "full-name"
-                | "extended-regexp"
-                | "basic-regexp"
-                | "fixed-strings"
-                | "perl-regexp"
                 | "null"
                 | "only-matching"
                 | "heading"
@@ -548,13 +652,26 @@ pub(super) fn grep_arguments(rest: &[Word]) -> GrepArguments {
                 | "show-function"
                 | "function-context"
                 | "no-recurse-submodules" => {}
-                _ => selection_known = false,
+                "help" | "help-all" | "recurse-submodules" | "open-files-in-pager" => {
+                    selection_known = false;
+                }
+                _ => arguments.unmodeled_option = true,
             }
         } else {
             for (offset, letter) in option.char_indices().skip(1) {
                 match letter {
                     'l' | 'L' | 'c' | 'q' => arguments.summary = true,
                     'e' | 'f' | 'A' | 'B' | 'C' | 'm' => {
+                        if letter == 'e' {
+                            let start = offset + 1;
+                            if start == option.len() {
+                                if rest.get(at + 1).and_then(Word::as_literal).is_some() {
+                                    arguments.patterns.push((at + 1, 0));
+                                }
+                            } else {
+                                arguments.patterns.push((at, start));
+                            }
+                        }
                         pattern_given |= matches!(letter, 'e' | 'f');
                         if offset + 1 == option.len() {
                             at += 1;
@@ -566,16 +683,24 @@ pub(super) fn grep_arguments(rest: &[Word]) -> GrepArguments {
                         selection_known = false;
                         break;
                     }
-                    'a' | 'I' | 'i' | 'w' | 'v' | 'h' | 'H' | 'n' | 'N' | 'z' | 'o' | 'p' | 'F'
-                    | 'E' | 'G' | 'P' | 'W' => {}
-                    _ => selection_known = false,
+                    'i' => arguments.ignore_case = Some(at),
+                    'F' => arguments.fixed_strings = true,
+                    'E' | 'G' | 'P' => arguments.fixed_strings = false,
+                    'a' | 'I' | 'w' | 'v' | 'h' | 'H' | 'n' | 'N' | 'z' | 'o' | 'p' | 'W' => {}
+                    _ => {
+                        arguments.unmodeled_option = true;
+                        break;
+                    }
                 }
             }
         }
         at += 1;
     }
     if !pattern_given && !arguments.operands.is_empty() {
-        arguments.operands.remove(0);
+        let index = arguments.operands.remove(0);
+        if rest[index].as_literal().is_some() {
+            arguments.patterns.push((index, 0));
+        }
     }
     if selection_known {
         arguments.selection = if no_index {
@@ -634,9 +759,9 @@ fn disclosed_paths<'a>(
     }
     match sub {
         "diff" => {
-            let operands = s.operands(false);
+            let operands = s.operands_past_values(DIFF_VALUE_OPTIONS, false);
             let paths = if s.rest.iter().any(|word| word.as_literal() == Some("--")) {
-                s.operands(true)
+                s.operands_past_values(DIFF_VALUE_OPTIONS, true)
             } else {
                 operands
                     .iter()
@@ -783,8 +908,149 @@ pub(super) fn diff_no_index_files(builder: &mut PlanBuilder, sub: &str, s: &SubC
             Attrs::new()
         }
     };
-    for (index, path) in s.operands(false) {
-        s.filesystem_path_effect(builder, index, path, "filesystem.read", attributes.clone());
+    let mut sources = Vec::new();
+    for (index, path) in s.operands_past_values(DIFF_VALUE_OPTIONS, false) {
+        sources.push(s.filesystem_path_effect(
+            builder,
+            index,
+            path,
+            "filesystem.read",
+            attributes.clone(),
+        ));
+    }
+    if let Some(destination) = diff_output(builder, s)
+        && printed_file_content(sub, s.rest) == PrintedFileContent::Lines
+    {
+        builder.transfer_bindings(&pair_slots(&sources, &[Some(destination)]));
+    }
+}
+
+fn diff_output(builder: &mut PlanBuilder, s: &SubCtx) -> Option<u32> {
+    let (index, path) = diff_format(s.rest, Some(s.unmodeled_option)).1?;
+    s.filesystem_path_effect(
+        builder,
+        s.rest_offset + index,
+        &path,
+        "filesystem.write",
+        Attrs::new(),
+    )
+}
+
+fn stash_output(builder: &mut PlanBuilder, s: &SubCtx) -> Option<u32> {
+    let mut destination = None;
+    // The diff option callback opens each supplied output, then writes the
+    // patch or summary to the last one.
+    for flag in s
+        .parsed()?
+        .args
+        .flags
+        .iter()
+        .filter(|flag| flag.name == "--output")
+    {
+        if let Some(path) = flag
+            .value
+            .as_ref()
+            .filter(|path| path.as_literal() != Some(""))
+        {
+            destination = s.filesystem_path_effect(
+                builder,
+                s.rest_offset - 1 + flag.value_index.unwrap_or(flag.index),
+                path,
+                "filesystem.write",
+                Attrs::new(),
+            );
+        }
+    }
+    destination
+}
+
+/// The revision walk's -i / --regexp-ignore-case applies to log filters and
+/// pickaxe patterns. Read the comparison without changing Git read evidence.
+fn record_log_locale_match(builder: &mut PlanBuilder, s: &SubCtx) {
+    use crate::locale_match::{LocaleCategory, record_invocation_locale_match};
+    use crate::models::args::{FlagSpec, scan};
+
+    let mut value_flags = DIFF_VALUE_OPTIONS.to_vec();
+    value_flags.extend([
+        "--grep",
+        "--author",
+        "--committer",
+        "--grep-reflog",
+        "-n",
+        "--max-count",
+        "--skip",
+        "--since",
+        "--after",
+        "--until",
+        "--before",
+        "--since-as-filter",
+        "--date",
+        "--format",
+        "--encoding",
+        "--glob",
+        "--exclude",
+    ]);
+    let mut known_flags = DIFF_NEUTRAL_OPTIONS.to_vec();
+    known_flags.extend([
+        "-i",
+        "--regexp-ignore-case",
+        "--oneline",
+        "--pretty",
+        "--all",
+        "--reflog",
+        "--all-match",
+        "--invert-grep",
+        "--basic-regexp",
+        "--extended-regexp",
+        "-E",
+        "--fixed-strings",
+        "-F",
+        "--perl-regexp",
+        "-P",
+        "-g",
+        "--walk-reflogs",
+    ]);
+    let offset = s.rest_offset - 1;
+    let argv = &s.ctx.argv[offset as usize..];
+    let parsed = scan(
+        argv,
+        &FlagSpec {
+            allow_abbreviation: false,
+            value_flags: &value_flags,
+            known_flags: &known_flags,
+        },
+    );
+    // Unknown detached options may take an apparent comparison flag as
+    // their value. A numeric revision count and an attached value do not.
+    if parsed.unknown_flags.iter().any(|(index, _)| {
+        argv[*index as usize].as_literal().is_none_or(|word| {
+            !word.contains('=')
+                && !word
+                    .strip_prefix('-')
+                    .is_some_and(|count| count.bytes().all(|byte| byte.is_ascii_digit()))
+        })
+    }) {
+        return;
+    }
+    if let Some(flag) = parsed.flags.iter().find(|flag| {
+        matches!(
+            argv[flag.index as usize].as_literal(),
+            Some("-i" | "--regexp-ignore-case")
+        )
+    }) && parsed.flags.iter().any(|flag| {
+        matches!(
+            flag.name,
+            "--grep" | "--author" | "--committer" | "--grep-reflog" | "-S" | "-G"
+        ) && flag.value.is_some()
+    }) {
+        record_invocation_locale_match(
+            builder,
+            s.ctx,
+            s.model_node,
+            offset + flag.index,
+            "git_log_ignore_case",
+            LocaleCategory::CharacterType,
+        );
     }
 }
 
@@ -792,6 +1058,49 @@ pub(super) fn diff_no_index_files(builder: &mut PlanBuilder, sub: &str, s: &SubC
 /// disclosed path, and for `git config` and `git remote` the printed
 /// configuration.
 pub(super) fn read_form(builder: &mut PlanBuilder, sub: &str, s: &SubCtx) {
+    if sub == "grep" {
+        let grep = grep_arguments(s.rest);
+        if !grep.unmodeled_option {
+            use crate::locale_match::{
+                LocaleCategory, bracket_locale_categories, record_invocation_locale_match,
+            };
+            if let Some(index) = grep.ignore_case {
+                record_invocation_locale_match(
+                    builder,
+                    s.ctx,
+                    s.model_node,
+                    s.rest_offset + index as u32,
+                    "git_grep_ignore_case",
+                    LocaleCategory::CharacterType,
+                );
+            }
+            if !grep.fixed_strings {
+                for (index, start) in &grep.patterns {
+                    let Some(pattern) = s.rest[*index]
+                        .as_literal()
+                        .and_then(|text| text.get(*start..))
+                    else {
+                        continue;
+                    };
+                    for category in bracket_locale_categories(pattern) {
+                        record_invocation_locale_match(
+                            builder,
+                            s.ctx,
+                            s.model_node,
+                            s.rest_offset + *index as u32,
+                            category.bracket_match_kind(),
+                            category,
+                        );
+                    }
+                }
+            }
+        }
+    } else if matches!(
+        sub,
+        "log" | "whatchanged" | "rev-list" | "shortlog" | "show"
+    ) {
+        record_log_locale_match(builder, s);
+    }
     if matches!(sub, "diff" | "show" | "log" | "whatchanged" | "grep")
         && printed_file_content(sub, s.rest) == PrintedFileContent::Lines
     {
@@ -911,19 +1220,33 @@ pub(super) fn read_form(builder: &mut PlanBuilder, sub: &str, s: &SubCtx) {
         }
     }
     let selection = selection.unwrap_or_default();
+    let stash_show = sub == "stash" && s.rest.first().and_then(Word::as_literal) == Some("show");
+    let mut sources = Vec::new();
     if disclosed.is_empty() {
-        s.repo_effect(builder, "git.read", Attrs::new());
+        let mut attributes = Attrs::new();
+        if sub == "status" {
+            attributes.insert(
+                "index_refresh".into(),
+                effinterp_proto::AttrValue::Bool(true),
+            );
+        } else if stash_show && let Some(kind) = stash_show_selection(s) {
+            attributes.insert(
+                "stash_selection".into(),
+                effinterp_proto::AttrValue::String(kind.into()),
+            );
+        }
+        s.repo_effect(builder, "git.read", attributes);
     } else {
         for path in disclosed {
-            s.path_read(builder, path.index, path.word, path.historical);
+            sources.push(s.path_read(builder, path.index, path.word, path.historical));
             if path.working_file {
-                s.filesystem_path_effect(
+                sources.push(s.filesystem_path_effect(
                     builder,
                     path.index,
                     path.word,
                     "filesystem.read",
                     crate::models::common::program_input_attrs(),
-                );
+                ));
             }
         }
     }
@@ -933,7 +1256,17 @@ pub(super) fn read_form(builder: &mut PlanBuilder, sub: &str, s: &SubCtx) {
             "disclosure".into(),
             effinterp_proto::AttrValue::String("contents".into()),
         );
-        s.repo_effect(builder, "git.read", attributes);
+        sources.push(s.repo_effect_slot(builder, "git.read", attributes));
+    }
+    let output = match sub {
+        "diff" => diff_output(builder, s),
+        "stash" if stash_show => stash_output(builder, s),
+        _ => None,
+    };
+    if let Some(destination) = output {
+        for source in sources.into_iter().flatten() {
+            builder.transfer_binding(TransferBinding::new(source, destination));
+        }
     }
     // `git blame --contents FILE` annotates that file's bytes in place of
     // the working file's.

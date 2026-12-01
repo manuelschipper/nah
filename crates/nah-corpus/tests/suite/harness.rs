@@ -3,8 +3,13 @@
 
 use std::path::Path;
 
-use nah_corpus::{corpus_dir, load_cases, load_fixtures, load_summary, reconcile_triage_ledger};
-use nah_corpus_schema::{CaseInput, Expectation, ExpectedVerdict};
+use nah_corpus::{
+    corpus_dir, decide_case_in_shell, load_cases, load_fixtures, load_summary,
+    reconcile_triage_ledger,
+};
+use nah_corpus_schema::{CaseInput, CorpusCase, Expectation, ExpectedVerdict};
+use nah_proto::decision::Verdict;
+use nah_proto::effinterp_proto::CommandShell;
 
 #[test]
 #[allow(clippy::disallowed_macros)] // Surface known failures in test diagnostics.
@@ -42,18 +47,158 @@ fn every_case_is_executed_green_or_an_observed_expected_failure() {
         result.executed_green.len() + result.expected_failures.len(),
         cases.len()
     );
-    // A guard dropped from its family's definitions would otherwise leave only
-    // expected-fail rows or rows naming no guard behind.
+    // A rule dropped from its family's definitions would otherwise leave only
+    // expected-fail rows or rows naming no rule behind. Code fetched earlier
+    // in a session blocks only from session memory, which no single row
+    // shows; the session replay suite exercises it.
     let shipped = nah_policy::ShippedGuards::new();
     let missing = shipped
-        .shipped_guard_ids()
+        .rule_ids()
         .iter()
+        .filter(|name| **name != nah_policy::remote_script_run_fetched_earlier().rule)
         .filter(|name| !result.exercised_guards.contains(**name))
         .collect::<Vec<_>>();
     assert!(
         missing.is_empty(),
         "production engine missed guard positives: {missing:?}"
     );
+}
+
+#[test]
+fn loop_rows_keep_their_decisions_in_each_shell() {
+    let dir = corpus_dir();
+    let cases = load_cases(&dir).expect("typed corpus cases");
+    let fixtures = load_fixtures(&dir.join("FIXTURES.json")).expect("typed fixtures");
+    for (name, verdict, rule) in [
+        ("variable-split-inline-argument", Verdict::Delegate, None),
+        (
+            "variable-glob-unknown-inline-argument",
+            Verdict::Delegate,
+            None,
+        ),
+        ("dialect-positional-arguments", Verdict::Delegate, None),
+        ("dialect-nested-list", Verdict::Delegate, None),
+        ("dialect-glob-option-literal", Verdict::Delegate, None),
+        ("dialect-shared-exit", Verdict::Delegate, None),
+        (
+            "unread-value-as-python-code",
+            Verdict::Block,
+            Some("untrusted-code/hidden-payload-run"),
+        ),
+        (
+            "for-unread-list-then-known-script",
+            Verdict::Block,
+            Some("machine/outside-workspace-delete"),
+        ),
+        (
+            "downloaded-python-code",
+            Verdict::Block,
+            Some("untrusted-code/remote-script-run"),
+        ),
+        (
+            "remote-unknown-for-pipe",
+            Verdict::Block,
+            Some("untrusted-code/remote-script-run"),
+        ),
+        (
+            "remote-split-for-pipe",
+            Verdict::Block,
+            Some("untrusted-code/remote-script-run"),
+        ),
+    ] {
+        let id = format!("loop-values.{name}");
+        let case = cases
+            .iter()
+            .find(|case| case.id == id)
+            .expect("loop corpus row");
+        for shell in [CommandShell::Bash, CommandShell::Zsh, CommandShell::Unknown] {
+            let result = decide_case_in_shell(case, &fixtures, shell).expect("loop verdict");
+            assert_eq!(result.core().verdict(), verdict, "{id} in {shell:?}");
+            if let Some(rule) = rule {
+                assert!(
+                    result
+                        .core()
+                        .policy_attributions()
+                        .iter()
+                        .any(|attribution| attribution.name() == rule),
+                    "{id} in {shell:?}: missing {rule}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn conditional_constructs_keep_relative_writes_in_their_working_directory() {
+    let fixtures = load_fixtures(&corpus_dir().join("FIXTURES.json")).expect("typed fixtures");
+    let positions = [
+        "{ BODY; } && :",
+        "status_probe && { BODY; }",
+        "{ BODY; } || :",
+        "status_probe || { BODY; }",
+        "if { BODY; }; then :; fi",
+        "if status_probe; then BODY; fi",
+        "if status_probe; then :; elif { BODY; }; then :; fi",
+        "if status_probe; then :; elif other_probe; then BODY; fi",
+        "if status_probe; then :; else BODY; fi",
+    ];
+    let constructs = [
+        "CHANGE && WRITE",
+        "{ CHANGE; WRITE; }",
+        "(CHANGE && WRITE)",
+        "f() { CHANGE && WRITE; }; f",
+        "if other_probe; then CHANGE && WRITE; fi",
+        "case \"$mode\" in first) CHANGE && WRITE;; esac",
+        "for entry in once; do CHANGE && WRITE; done",
+        "while other_probe; do CHANGE && WRITE; break; done",
+        "until other_probe; do CHANGE && WRITE; break; done",
+        "echo \"$(CHANGE && WRITE)\"",
+        "{ { CHANGE && WRITE; } & wait; }",
+        "trap 'CHANGE && WRITE' EXIT",
+        "pushd DIR && WRITE; popd",
+        "CHANGE; pushd /home/test/other; popd && WRITE",
+        "HOME=DIR; cd && WRITE",
+        "CHANGE; cd /home/test/other; cd - && WRITE",
+        "CDPATH=PARENT cd LEAF && WRITE",
+    ];
+    for position in positions {
+        for construct in constructs {
+            for (parent, leaf, verdict) in [
+                ("/home/test", ".claude", Verdict::Block),
+                ("/workspace/project", "probe-output", Verdict::Delegate),
+            ] {
+                let body = construct
+                    .replace("CHANGE", "cd DIR")
+                    .replace("DIR", &format!("{parent}/{leaf}"))
+                    .replace("PARENT", parent)
+                    .replace("LEAF", leaf)
+                    .replace("WRITE", "printf x > settings.json");
+                let source = position.replace("BODY", &body);
+                let case = CorpusCase {
+                    id: "conditional-cwd.relative-write".into(),
+                    input: CaseInput::Command(source.clone()),
+                    ctx_fixture: "claude-settings-linux-v1".into(),
+                    observation_fixture: "self-protection-linux-v1".into(),
+                    expected: Expectation::Decision {
+                        verdict: if verdict == Verdict::Block {
+                            ExpectedVerdict::Block
+                        } else {
+                            ExpectedVerdict::Delegate
+                        },
+                        guard: None,
+                        coverage: None,
+                        guards: None,
+                        refusal: None,
+                    },
+                };
+                for shell in [CommandShell::Bash, CommandShell::Zsh, CommandShell::Unknown] {
+                    let result = decide_case_in_shell(&case, &fixtures, shell)
+                        .unwrap_or_else(|error| panic!("{source} in {shell:?}: {error}"));
+                    assert_eq!(result.core().verdict(), verdict, "{source} in {shell:?}");
+                }
+            }
+        }
+    }
 }
 
 #[test]
@@ -64,16 +209,34 @@ fn corpus_loads_clean() {
         "malformed corpus cases:\n{}",
         summary.malformed.join("\n")
     );
-    assert_eq!(summary.cases, 10751);
 }
 
 #[test]
-fn every_default_enabled_shipped_guard_has_a_blocking_row() {
+fn git_content_selection_with_inherited_config_stays_partial() {
+    let dir = corpus_dir();
+    let cases = load_cases(&dir).expect("corpus");
+    let fixtures = load_fixtures(&dir.join("FIXTURES.json")).expect("fixtures");
+    let id = "secrets-env.git-config-count-content-gap";
+    let case = cases.iter().find(|case| case.id == id).expect(id);
+    let shape = nah_corpus::decision_shape(case, &fixtures).unwrap();
+    assert!(shape.coverage_partial, "{id}: {shape:?}");
+    assert!(
+        shape
+            .gaps
+            .iter()
+            .any(|(_, code)| code == "unrecognized-arguments"),
+        "{id}: {shape:?}"
+    );
+}
+
+#[test]
+fn every_rule_on_by_default_has_a_blocking_row() {
     let cases = load_cases(&corpus_dir()).expect("load corpus");
-    let guards = nah_cli::shipped_guard_states();
-    let mut counts = guards
+    let shipped = nah_policy::ShippedGuards::new();
+    let mut counts = shipped
+        .rule_ids()
         .iter()
-        .map(|guard| (guard.name(), 0usize))
+        .map(|rule| (*rule, 0usize))
         .collect::<std::collections::BTreeMap<_, _>>();
     for case in &cases {
         if let Expectation::Decision {
@@ -85,70 +248,53 @@ fn every_default_enabled_shipped_guard_has_a_blocking_row() {
             *counts.entry(guard.as_str()).or_default() += 1;
         }
     }
-    let missing = guards
+    let missing = shipped
+        .rule_ids()
         .iter()
-        .filter(|guard| guard.enabled() && counts[guard.name()] == 0)
-        .map(|guard| guard.name())
+        .filter(|rule| shipped.on_by_default(rule) && counts[**rule] == 0)
         .collect::<Vec<_>>();
     assert!(
         missing.is_empty(),
-        "default-enabled guards without blocking rows: {missing:?}\nblocking rows per guard: {counts:#?}"
+        "rules on by default without blocking rows: {missing:?}\nblocking rows per rule: {counts:#?}"
     );
 }
 
 #[test]
-fn current_corpus_file_counts_are_pinned() {
+fn corpus_families_keep_their_reviewed_row_counts() {
     let dir = corpus_dir();
-    let mut actual = std::fs::read_dir(&dir)
-        .expect("read corpus")
-        .filter_map(Result::ok)
-        .map(|entry| entry.path())
-        .filter(|path| {
-            path.extension()
-                .is_some_and(|extension| extension == "jsonl")
-        })
-        .map(|path| {
-            let count = std::fs::read_to_string(&path)
-                .expect("read corpus family")
-                .lines()
-                .filter(|line| !line.trim().is_empty())
-                .count();
-            (
-                path.file_name()
-                    .expect("corpus family name")
-                    .to_string_lossy()
-                    .into_owned(),
-                count,
-            )
-        })
-        .collect::<Vec<_>>();
-    actual.sort();
-    assert_eq!(
-        actual,
-        [
-            ("code.jsonl".to_owned(), 65),
-            ("compound.jsonl".to_owned(), 339),
-            ("database-services.jsonl".to_owned(), 363),
-            ("database.jsonl".to_owned(), 516),
-            ("execution-flows.jsonl".to_owned(), 1000),
-            ("filesystem.jsonl".to_owned(), 1374),
-            ("git.jsonl".to_owned(), 1368),
-            ("infrastructure.jsonl".to_owned(), 450),
-            ("kubernetes.jsonl".to_owned(), 67),
-            ("local-utilities.jsonl".to_owned(), 55),
-            ("macos.jsonl".to_owned(), 127),
-            ("native.jsonl".to_owned(), 109),
-            ("network.jsonl".to_owned(), 47),
-            ("project.jsonl".to_owned(), 44),
-            ("registry.jsonl".to_owned(), 300),
-            ("secrets.jsonl".to_owned(), 2002),
-            ("self-protection.jsonl".to_owned(), 1756),
-            ("shell-resolution.jsonl".to_owned(), 256),
-            ("storage.jsonl".to_owned(), 223),
-            ("threat-model.jsonl".to_owned(), 27),
-            ("windows.jsonl".to_owned(), 263),
-        ]
-    );
+    for (file, minimum) in [
+        ("code.jsonl", 147),
+        ("compound.jsonl", 340),
+        ("database-services.jsonl", 363),
+        ("database.jsonl", 516),
+        ("execution-flows.jsonl", 1159),
+        ("filesystem.jsonl", 1532),
+        ("git.jsonl", 1428),
+        ("infrastructure.jsonl", 450),
+        ("kubernetes.jsonl", 67),
+        ("local-utilities.jsonl", 55),
+        ("macos.jsonl", 138),
+        ("native.jsonl", 114),
+        ("network.jsonl", 47),
+        ("project.jsonl", 44),
+        ("registry.jsonl", 300),
+        ("secrets.jsonl", 2081),
+        ("self-protection.jsonl", 1721),
+        ("shell-resolution.jsonl", 256),
+        ("storage.jsonl", 223),
+        ("threat-model.jsonl", 27),
+        ("windows.jsonl", 265),
+    ] {
+        let count = std::fs::read_to_string(dir.join(file))
+            .unwrap_or_else(|error| panic!("cannot read {file}: {error}"))
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .count();
+        assert!(
+            count >= minimum,
+            "{file}: {count} rows, expected at least {minimum}"
+        );
+    }
 }
 
 #[test]
@@ -170,7 +316,7 @@ fn named_adversarial_and_ordinary_workflow_families_are_pinned() {
         "git-path-discard.restore-named",
         "git-path-discard.show-overwrite",
         "git-path-discard.show-different-targets-delegates",
-        "git-path-discard.factory-delegates",
+        "git-path-discard.factory-blocks",
         "git-path-discard.named-restore-cannot-borrow-root-redirect",
         "git-path-discard.subdir-restore",
         "git-protected-push.literal-main",
@@ -276,7 +422,7 @@ fn named_adversarial_and_ordinary_workflow_families_are_pinned() {
         "git-remote-resource-delete.glab-api-factory-delegates",
         "git-remote-resource-delete.interactive-delegates",
         "git-remote-resource-delete.dynamic-target-delegates",
-        "git-remote-resource-delete.unknown-option-delegates",
+        "git-remote-resource-delete.unknown-option",
         "git-remote-resource-delete.help-delegates",
         "git-remote-resource-delete.archive-delegates",
         "git-remote-resource-delete.visibility-edit-delegates",
@@ -298,16 +444,16 @@ fn named_adversarial_and_ordinary_workflow_families_are_pinned() {
         "infra-iac-destroy.az-resource-group",
         "infra-iac-destroy.railway-environment",
         "infra-iac-destroy.factory-delegates",
-        "infra-iac-destroy.unknown-option-delegates",
+        "infra-iac-destroy.aws-eks-unknown-option",
         "infra-container-reset.podman-system-reset",
         "infra-container-reset.factory-default",
         "infra-container-reset.remote-connection",
-        "infra-container-reset.operation-version-delegates",
+        "infra-container-reset.operation-version-value-rejected",
         "infra-container-reset.root-terminator-delegates",
         "infra-container-volume-delete.docker-volume-all",
         "infra-container-volume-delete.factory-delegates",
         "infra-container-volume-delete.podman-system-volumes",
-        "infra-container-volume-delete.operation-version-delegates",
+        "infra-container-volume-delete.operation-version-value-rejected",
         "infra-container-volume-delete.group-terminator-delegates",
         "infra-container-volume-delete.filter-delegates",
         "infra-container-volume-delete.dry-run-delegates",

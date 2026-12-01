@@ -37,7 +37,8 @@ pub(crate) fn analyze_tool_call(
         ToolCall::FileRead(args) => {
             let path = resolve_literal_tool_path(&args.path, cwd, context);
             let mut provenance = vec![tool_argument(builder, "path")];
-            let mut attributes = BTreeMap::new();
+            let mut attributes =
+                BTreeMap::from([("follow_links".to_string(), AttrValue::Bool(true))]);
             if let Some(range) = &args.range {
                 let end = range
                     .end_line
@@ -583,9 +584,13 @@ fn add_effect(
     builder: &mut PlanBuilder,
     operation: &str,
     resource: ResourceExpr,
-    attributes: BTreeMap<String, AttrValue>,
+    mut attributes: BTreeMap<String, AttrValue>,
     provenance: Vec<ProvenanceRef>,
 ) -> Option<u32> {
+    // A native tool writes the content its own arguments carry.
+    if attributes.contains_key("written_content") {
+        attributes.insert("written_from_subject".into(), AttrValue::Bool(true));
+    }
     builder.effect_in_domain(
         Effect {
             request_assurance: effinterp_proto::RequestAssurance::Conservative,

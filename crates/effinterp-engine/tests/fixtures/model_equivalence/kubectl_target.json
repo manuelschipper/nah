@@ -1346,25 +1346,26 @@
         "container": {
           "level": "partial",
           "gaps": [
-            0
+            1
           ]
         },
         "filesystem": {
           "level": "partial",
           "gaps": [
-            0
+            1
           ]
         },
         "network": {
           "level": "partial",
           "gaps": [
-            0
+            1
           ]
         },
         "process": {
           "level": "partial",
           "gaps": [
-            0
+            0,
+            1
           ]
         }
       }
@@ -3323,29 +3324,37 @@
             "schema_version": 2
           },
           "modality": "may"
-        }
-      ],
-      "required_boundaries": [
+        },
         {
           "query": {
             "assertion": {
-              "boundary": {
-                "detail": {
-                  "equals": "unrecognized flags: --bogus"
+              "effect": {
+                "closure": {
+                  "domain_full_or_boundary_free": {
+                    "domain": "container"
+                  }
                 },
-                "reason": "unrecognized_arguments"
+                "selector": {
+                  "operation": {
+                    "exact": "container.resource.read"
+                  },
+                  "resource": {
+                    "rendered": {
+                      "projection": "resource",
+                      "text": {
+                        "equals": "container:kubernetes//Pod/<container:?> [{\"scope\":\"namespaced\",\"namespace\":{\"expr\":\"unresolved\",\"family\":\"container\"}}; server=<net:?>; context=<other:?>]"
+                      }
+                    }
+                  }
+                }
               }
             },
             "schema_version": 2
           },
-          "class": "unmodeled",
-          "domains": [
-            "container",
-            "filesystem",
-            "network",
-            "process"
-          ]
-        },
+          "modality": "may"
+        }
+      ],
+      "required_boundaries": [
         {
           "query": {
             "assertion": {
@@ -3369,27 +3378,9 @@
             "assertion": {
               "boundary": {
                 "detail": {
-                  "equals": "Kubernetes arguments or resource inventory are unresolved"
-                },
-                "reason": "partial_analysis"
-              }
-            },
-            "schema_version": 2
-          },
-          "class": "unresolved",
-          "domains": [
-            "container",
-            "network"
-          ]
-        },
-        {
-          "query": {
-            "assertion": {
-              "boundary": {
-                "detail": {
                   "equals": "Kubernetes target or manifest inventory is unresolved"
                 },
-                "reason": "partial_analysis"
+                "reason": "live_inventory"
               }
             },
             "schema_version": 2
@@ -3397,6 +3388,26 @@
           "class": "unresolved",
           "domains": [
             "container"
+          ]
+        },
+        {
+          "query": {
+            "assertion": {
+              "boundary": {
+                "detail": {
+                  "equals": "unrecognized flags: --bogus"
+                },
+                "reason": "unrecognized_arguments"
+              }
+            },
+            "schema_version": 2
+          },
+          "class": "unmodeled",
+          "domains": [
+            "container",
+            "filesystem",
+            "network",
+            "process"
           ]
         }
       ],
@@ -3406,28 +3417,26 @@
           "gaps": [
             0,
             1,
-            2,
-            3
+            2
           ]
         },
         "filesystem": {
           "level": "partial",
           "gaps": [
-            0
+            2
           ]
         },
         "network": {
           "level": "partial",
           "gaps": [
             0,
-            1,
             2
           ]
         },
         "process": {
           "level": "partial",
           "gaps": [
-            0
+            2
           ]
         }
       }

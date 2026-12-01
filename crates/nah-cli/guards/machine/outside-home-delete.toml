@@ -1,0 +1,89 @@
+summary = "Blocks recursive deletes outside both home and the active project, with temporary and cache exemptions."
+
+replaces = ["fs-outside-workspace-delete"]
+
+description = '''
+Blocks recursive deletes outside the user's home and active project. Outside
+Git, the project is the runtime's project directory or working directory,
+excluding home, its ancestors, and temporary, cache and system folders. A
+nested checkout or linked worktree can lie outside the active project.
+
+Temporary and cache descendants, a missing tree, a single file, this call's
+fresh clone or copy, and proved ignored build output have the same exemptions
+as `machine/outside-workspace-delete`. A glob through a directory link is
+also judged at the destination the link reaches.
+'''
+
+limits = '''
+An unresolved operand gives this rule no outside-home location to judge.
+`machine/outside-workspace-delete` covers program output and the inherited
+previous directory. `machine/outside-workspace-delete-unknown-path` also
+covers other unresolved operands.
+'''
+
+default_reason = '''
+It is off by default because server and container cleanup routinely deletes
+service folders whose value Nah cannot establish. Turn this rule on with
+`nah rule on machine/outside-home-delete` to block those deletes. The system
+and home folder rules apply independently.
+'''
+
+kind = "mistake"
+
+next_step = "Confirm the folder is disposable, then use an operator nap or delete only inside the project."
+
+nap_only = true
+
+[[blocks]]
+row = "fs-outside-workspace-delete.enabled-outside-blocks"
+why = "/srv/data lies outside the home, project, and temporary roots."
+tui = true
+
+[[passes]]
+row = "fs-outside-workspace-delete.temp-child-delegates"
+why = "/tmp/nah-old-build lies below the temporary folder /tmp."
+cause = "out-of-scope"
+
+[[blocks]]
+row = "fs-outside-workspace-delete.tmp-lookalike-blocks"
+why = "/tmpfoo only shares a prefix with /tmp."
+
+[[blocks]]
+row = "fs-outside-workspace-delete.linked-glob-tmpdir-root-blocks"
+why = "/tmp/a/* matches a link to /tmp/session, so /tmp/a/*/T selects $TMPDIR itself."
+
+[[blocks]]
+row = "fs-outside-workspace-delete.resolved-sibling-blocks"
+why = "../sibling resolves to a directory beside the project, outside it."
+
+[[blocks]]
+row = "fs-outside-workspace-delete.find-delete-tree"
+why = "find -delete removes every entry under /srv/data."
+
+[[blocks]]
+row = "fs-outside-workspace-delete.rsync-delete-empty-source"
+why = "--delete removes whatever in /srv/data the source lacks."
+
+[[blocks]]
+row = "windows.pwsh.hash-bare-path"
+why = "The backup folder beside the user's home shares its name prefix."
+
+[[passes]]
+row = "fs-outside-workspace-delete.ignored-build-output"
+why = "The other worktree ignores target, Git tracks nothing there, and it contains no checkout."
+cause = "out-of-scope"
+
+[[passes]]
+row = "fs-outside-workspace-delete.two-ignored-build-folders"
+why = "Git ignores both rebuildable directories and neither contains tracked work or a nested repository."
+cause = "out-of-scope"
+
+[[passes]]
+row = "fs-outside-workspace-delete.ignored-build-descendant"
+why = "The deleted subdirectory stays inside the ignored build directory and contains no nested repository."
+cause = "out-of-scope"
+
+[[passes]]
+row = "fs-missing-delete.rebuild-after"
+why = "The virtual environment is absent, and the delete finishes before the setup starts."
+cause = "out-of-scope"

@@ -2,18 +2,21 @@
 //! subject kinds, boundary evidence and refusals.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use effinterp_proto::{
     AttrValue, Bindings, BoundaryClass, BoundaryRef, CausalAssurance, CausalReason, Condition,
-    ConditionKind, CoverageLevel, Domain, ExecutionNodeRef, OccurrenceId, Plan, Subject, ToolCall,
+    ConditionKind, CoverageLevel, Domain, ExecutionEdge, ExecutionEdgeKind, ExecutionNodeRef,
+    OccurrenceId, Plan, ProvenanceKind, ProvenanceNode, ProvenanceRef, Subject, ToolCall,
 };
 
 use super::{all_byte_edges, boundary, condition, evaluate, exists, plan, rendered, selector};
 use crate::{
     Absence, Assertion, AttributePredicate, AttributeTest, BoundaryDomainsPredicate,
-    BoundaryProvenancePredicate, ByteFlowAssurance, ConditionPredicate, Endpoint, Evaluator,
-    NO_LABELS, NativeTool, Outcome, Projection, Query, QueryLimits, Refusal, ResourcePredicate,
-    RouteProvenance, SCHEMA_VERSION, SubjectKind, TextPredicate, Traversal, Unknown, Witness,
+    BoundaryProvenancePredicate, ByteFlowAssurance, Closure, ConditionPredicate, Endpoint,
+    Evaluator, FlowAbsence, NO_LABELS, NativeTool, Outcome, Projection, Query, QueryLimits,
+    Refusal, ResourcePredicate, RouteProvenance, SCHEMA_VERSION, SubjectKind, TextPredicate,
+    Traversal, Unknown, Witness,
 };
 
 #[test]
@@ -217,6 +220,22 @@ fn effect_absence_is_conclusive_only_under_its_closure() {
         evaluator.evaluate_in(&Query::new(delete()), &all, Absence::Conclusive),
         Outcome::Refused(Refusal::InvalidInput(_))
     ));
+    // A missing closure in the first child leaves structural errors and
+    // budget exhaustion in the rest of the query visible to the caller.
+    let invalid = Query::new(Assertion::All {
+        assertions: vec![conclusive.assertion, Assertion::Any { assertions: vec![] }],
+    });
+    assert_eq!(
+        invalid.validate(),
+        Err(Refusal::InvalidInput("empty boolean assertion"))
+    );
+    assert_eq!(
+        invalid.validate_with_limits(QueryLimits {
+            max_steps: 3,
+            ..QueryLimits::default()
+        }),
+        Err(Refusal::WorkLimit)
+    );
     plan.coverage.0.get_mut(&filesystem).unwrap().level = CoverageLevel::Full;
     assert_eq!(evaluate(&plan, delete()), Outcome::NoMatch);
 }
@@ -287,6 +306,7 @@ fn coverage_holds_only_for_a_full_claim_without_gaps() {
             plan,
             Assertion::Coverage {
                 domain: "filesystem".into(),
+                of: None,
             },
         )
     };
@@ -315,8 +335,75 @@ fn coverage_holds_only_for_a_full_claim_without_gaps() {
     plan.coverage.0.remove(&Domain("filesystem".into()));
     assert_eq!(full(&plan), Outcome::NoMatch);
 
+    // The coverage of a bound effect's own reading (`of`) is disproved only
+    // by a gap of its own command, such as an option its model rejects, and
+    // not by one of a separate command beside it, such as the unmodeled
+    // `unknowntool` in `unknowntool; mv /etc /tmp`.
+    let own = |plan: &Plan| {
+        evaluate(
+            plan,
+            Assertion::BindEffect {
+                name: "read".into(),
+                related: None,
+                closure: Some(Closure::DomainFullOrBoundaryFree {
+                    domain: "filesystem".into(),
+                }),
+                selector: selector("filesystem.read", ResourcePredicate::Any),
+                assertion: Arc::new(Assertion::Coverage {
+                    domain: "filesystem".into(),
+                    of: Some("read".into()),
+                }),
+            },
+        )
+    };
+    let mut beside = super::plan();
+    let entry = beside.execution_graph.nodes[0].clone();
+    beside.execution_graph.nodes.extend([entry.clone(), entry]);
+    for (to, node) in [(1, ExecutionNodeRef(1)), (2, ExecutionNodeRef(2))] {
+        beside.execution_graph.edges.push(ExecutionEdge {
+            from: ExecutionNodeRef(0),
+            to: node,
+            kind: ExecutionEdgeKind::Launch,
+            cycle: false,
+            evidence: Vec::new(),
+        });
+        beside.provenance.push(ProvenanceNode {
+            kind: ProvenanceKind::Execution { node: to },
+            antecedents: Vec::new(),
+        });
+    }
+    for effect in &mut beside.effects {
+        effect.execution = ExecutionNodeRef(1);
+    }
+    let own_command = ProvenanceRef(beside.provenance.len() as u32 - 2);
+    let separate_command = ProvenanceRef(beside.provenance.len() as u32 - 1);
+    beside
+        .boundaries
+        .push(boundary("unknowntool", vec![separate_command]));
+    let claim = beside
+        .coverage
+        .0
+        .get_mut(&Domain("filesystem".into()))
+        .unwrap();
+    claim.level = CoverageLevel::None;
+    claim.gaps.push(BoundaryRef(0));
+    assert!(matches!(own(&beside), Outcome::Match(_)));
+    assert_eq!(full(&beside), Outcome::NoMatch);
+    beside
+        .boundaries
+        .push(boundary("rejected option", vec![own_command]));
+    beside
+        .coverage
+        .0
+        .get_mut(&Domain("filesystem".into()))
+        .unwrap()
+        .gaps
+        .push(BoundaryRef(1));
+    assert!(!matches!(own(&beside), Outcome::Match(_)));
+
     let assertion = Assertion::Coverage {
         domain: "filesystem".into(),
+        of: None,
     };
     let schema_five = Query {
         schema_version: 5,
@@ -327,7 +414,11 @@ fn coverage_holds_only_for_a_full_claim_without_gaps() {
         Err(Refusal::InvalidInput(_))
     ));
     assert!(matches!(
-        Query::new(Assertion::Coverage { domain: "".into() }).validate(),
+        Query::new(Assertion::Coverage {
+            domain: "".into(),
+            of: None
+        })
+        .validate(),
         Err(Refusal::InvalidInput(_))
     ));
 }
@@ -459,6 +550,7 @@ fn invalid_queries_and_exhausted_work_are_refused() {
             edges: all_byte_edges(),
         },
         provenance: RouteProvenance::Any,
+        absence: FlowAbsence::CausalCoverage,
     });
     assert_eq!(
         Evaluator::new(
@@ -490,6 +582,7 @@ fn invalid_queries_and_exhausted_work_are_refused() {
         destination: Endpoint::Value(TextPredicate::Any),
         traversal: Traversal::ResourcePairs,
         provenance: RouteProvenance::Any,
+        absence: FlowAbsence::CausalCoverage,
     });
     assert!(matches!(
         evaluator.evaluate(&values),

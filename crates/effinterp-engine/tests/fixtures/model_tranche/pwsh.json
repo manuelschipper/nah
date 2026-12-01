@@ -107,32 +107,6 @@
             "network",
             "process"
           ]
-        },
-        {
-          "query": {
-            "assertion": {
-              "boundary": {
-                "class": "unmodeled",
-                "detail": {
-                  "equals": "unrecognized operands: arg"
-                },
-                "domains": {
-                  "all_of": [
-                    "filesystem",
-                    "process"
-                  ]
-                },
-                "provenance": "nonempty",
-                "reason": "unrecognized_arguments"
-              }
-            },
-            "schema_version": 2
-          },
-          "class": "unmodeled",
-          "domains": [
-            "filesystem",
-            "process"
-          ]
         }
       ],
       "coverage": {
@@ -145,8 +119,7 @@
         "filesystem": {
           "level": "partial",
           "gaps": [
-            0,
-            1
+            0
           ]
         },
         "network": {
@@ -158,8 +131,7 @@
         "process": {
           "level": "partial",
           "gaps": [
-            0,
-            1
+            0
           ]
         }
       }

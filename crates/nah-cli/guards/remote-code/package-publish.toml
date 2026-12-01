@@ -1,0 +1,55 @@
+summary = "Blocks publishing a package to a registry."
+
+replaces = ["registry-publish"]
+
+description = '''
+This rule stops publishing a package. A release that reaches users cannot be
+cleanly taken back and may carry unreviewed code or secrets. It blocks the
+publish commands of npm, pnpm, Cargo, Python uploaders, and NuGet, and
+release tools that publish for you (Lerna, Changesets, semantic-release, np,
+release-it, PDM, Rye, maturin, cargo-release, cargo-workspaces), when they
+would actually publish. Dry runs of npm, pnpm, Cargo, Poetry, and Flit stay
+outside. Unpublishing is `remote-code/package-unpublish`.
+'''
+
+limits = '''
+Nah cannot tell whether the version, package, and registry are the intended
+release. A release tool's packages and registry come from project
+configuration it does not read. Maven and Gradle publishing do not show the
+target repository, and Hex, Dart, Deno, container, and chart publishing are
+not modeled.
+'''
+
+default_reason = '''
+It is off by default because publishing is the routine end of a release the
+user usually asked for.
+'''
+
+kind = "mistake"
+
+next_step = "Run the publish with `--dry-run` to check what it would send."
+
+passes = []
+
+[[blocks]]
+row = "registry-publish.npm"
+why = "npm publish uploads the current package to the npm registry."
+tui = true
+
+[[blocks]]
+row = "registry-publish.cargo"
+why = "cargo publish uploads the crate to crates.io, where versions are permanent."
+tui = true
+
+[[blocks]]
+row = "registry-publish.twine"
+why = "twine upload sends every built distribution in dist/ to PyPI."
+tui = true
+
+[[blocks]]
+row = "registry-publish.npm-negated-dry-run"
+why = "--no-dry-run turns the dry run off, so the package is published."
+
+[[blocks]]
+row = "registry-publish.dotnet-nuget"
+why = "dotnet nuget push uploads the package to nuget.org."

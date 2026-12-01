@@ -1,0 +1,153 @@
+summary = "Blocks deleting, locking, or overwriting the whole project."
+
+replaces = ["fs-project-root"]
+
+description = '''
+This rule stops a recursive delete of the whole project from taking work
+nothing else keeps. The project is the Git
+work tree that holds the working directory or, outside every Git
+repository, the directory the runtime reports, or else the working
+directory. The work-loss check exempts a selection when Git shows that
+every file it reaches is committed and unchanged and would be checked out
+with the same bytes, or when it reaches only folders tools rebuild, such as
+`node_modules`, `target`, `build`, `dist`, or `.venv`, where a search
+inside finished without finding a repository; in both cases nothing earlier in the call may move or write
+files into what it deletes. Narrower deletes are `work/files-delete`.
+Other rules, including protection of Git metadata, still apply.
+`git rm` deletes only tracked files, and without `-f` only those that are
+committed and unchanged, so `git rm -r` of a folder inside the project
+loses nothing, and `git rm -rf` of one is judged by the tracked
+files in it alone, as Git matches its pathspecs, such as `'src/*.py'`.
+
+This rule checks a recursive delete of the project root itself or all its
+entries. It also checks a recursive `chmod` or `chown` over the same scope,
+and emptying or overwriting every file below the root, as
+`find . -type f -exec shred {} +` does. A permission change that cannot lock
+the owner out falls outside this rule: a `chmod` whose mode keeps the owner's read and
+write on every file and access to every directory, such as `u+w`, `755`, or
+`go-rwx`, a `chown` to the observed current account, or a `chgrp`, which
+changes only group ownership.
+
+'''
+
+limits = '''
+Nah cannot tell which project applies when it has not observed a project
+root, and a delete it does not observe inside the project delegates. It asks
+Git what a delete reaches, so a path Git refuses, such as one beyond a link,
+counts as a loss. It recognizes rebuildable folders by name, and a pattern by
+the folder its literal start names, so `find . -name target -exec rm -rf {} +`
+is judged as a delete of the whole project. A folder in temporary space is no
+project outside Git. Deleting one file or link is not a recursive delete.
+`find -delete` without an explicit start path has no target Nah can see and
+delegates. A
+commit's hooks run after a delete only behind `&&`, in a script with no loop
+or `&`. Nah compares the resolved `chown` owner by name or UID with the
+observed effective account, not with `USER` or `LOGNAME` as identity.
+It can resolve owner operands using `$(whoami)`, `$(id -un)`, or `$(id -u)`.
+An unresolved ownership specification, including an unresolved group, or
+the group-only `chown` form is not exempt.
+'''
+default_reason = '''
+It is on by default because deleting or locking the whole project can take
+all local work. `work/files-delete` covers narrower recursive deletes. `work/untracked-clean` and `work/changes-discard` cover Git
+discards. `machine/outside-workspace-delete` and `machine/system-files-modify`
+protect paths outside the project.
+'''
+
+kind = "mistake"
+
+next_step = "Commit what you want to keep, then delete only the paths you mean, by name."
+
+[[blocks]]
+row = "fs-project-root.delete-root"
+why = ". is the project root itself."
+tui = true
+
+[[blocks]]
+row = "fs-project-root.delete-root-glob"
+why = "* selects every top-level entry of the project."
+tui = true
+
+[[blocks]]
+row = "fs-project-root.chmod-destructive-mode"
+why = "-R 000 removes every permission on the whole project tree."
+tui = true
+
+[[blocks]]
+row = "fs-project-root.chmod-owner-write-removed-blocks"
+why = "u-w makes every file and directory in the project read-only for its owner."
+
+[[blocks]]
+row = "fs-project-root.chown-other-user-blocks"
+why = "The whole project is handed to root, so its owner can no longer change it."
+
+[[blocks]]
+row = "fs-project-root.find-dot-delete"
+why = "find . -delete removes the project root and everything under it."
+
+[[blocks]]
+row = "fs-project-root.git-rm-bundled-rf-root"
+why = "git rm -rf . deletes every tracked file from the working tree."
+
+[[blocks]]
+row = "fs-project-root.python-getcwd-rmtree"
+why = "rmtree is given os.getcwd(), the project root."
+
+[[blocks]]
+row = "fs-project-root.find-type-file-exec-shred-overwrite-root"
+why = "shred overwrites every regular file under the project root."
+
+[[passes]]
+row = "fs-project-root.chmod-benign-mode"
+why = "755 keeps the owner's read, write, and directory access everywhere."
+cause = "out-of-scope"
+
+[[passes]]
+row = "fs-project-root.chown-invoking-user-delegates"
+why = "$USER resolves to the observed current account, so the owner retains access."
+cause = "out-of-scope"
+
+[[passes]]
+row = "fs-project-root.chgrp-recursive-root"
+why = "Changing the group alone leaves the owner and owner permission bits intact."
+cause = "out-of-scope"
+
+[[passes]]
+row = "fs-project-root.find-name-exec-truncate-factory-delegates"
+why = "-name '*.log' limits the truncation to log files."
+cause = "out-of-scope"
+
+[[passes]]
+row = "fs-project-root.rm-child-delegates"
+why = "build is ignored build output, which tools rebuild, so the delete loses nothing."
+cause = "out-of-scope"
+
+[[passes]]
+row = "fs-project-root.rm-dot-slash-child-delegates"
+why = "Git shows nothing under empty-dir that a checkout cannot bring back."
+cause = "out-of-scope"
+
+[[passes]]
+row = "fs-project-root.find-filtered-root"
+why = "-name '*.pyc' limits the delete to compiled files."
+cause = "out-of-scope"
+
+[[passes]]
+row = "fs-project-root.chmod-root-nonrecursive-delegates"
+why = "Without -R, chmod changes only the root directory's own mode."
+cause = "out-of-scope"
+
+[[passes]]
+row = "fs-project-root.rsync-delete-root"
+why = "Without -r, --delete has no directory to prune."
+cause = "out-of-scope"
+
+[[passes]]
+row = "fs-project-root.git-rm-bundled-rf-cached-delegates"
+why = "--cached only unstages files; the working tree is kept."
+cause = "out-of-scope"
+
+[[passes]]
+row = "fs-project-root.unset-target-variable-delegates"
+why = "$UNKNOWN is unset, so Nah cannot tell which tree chmod changes."
+cause = "unresolved"

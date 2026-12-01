@@ -625,3 +625,106 @@ pub(super) fn finalize(out: &mut Composition) {
     out.lifecycle = LifecycleState::default();
     out.walk_via_dispatch = None;
 }
+
+impl Composition {
+    /// Evidence omitted by the occurrence cap has a count but no claimed origin.
+    pub(crate) fn effect_evidence(
+        &self,
+    ) -> impl Iterator<Item = (Effect, Option<&ComposedOccurrence>, u32)> {
+        let mut retained = vec![0; self.effects.len()];
+        for occurrence in &self.occurrence_effects {
+            retained[occurrence.effect] += 1;
+        }
+        self.occurrence_effects
+            .iter()
+            .map(|occurrence| {
+                let effect = Effect {
+                    condition: occurrence.condition.clone(),
+                    ..self.effects[occurrence.effect].effect.clone()
+                };
+                (effect, Some(occurrence), 1)
+            })
+            .chain(
+                self.effects
+                    .iter()
+                    .zip(retained)
+                    .filter_map(|(effect, retained)| {
+                        (effect.occurrences > retained).then_some((
+                            {
+                                let mut summary = effect.effect.clone();
+                                if summary
+                                    .condition
+                                    .as_ref()
+                                    .is_some_and(effinterp_proto::Condition::is_widened)
+                                {
+                                    summary.request_assurance =
+                                        effinterp_proto::RequestAssurance::Conservative;
+                                }
+                                summary
+                            },
+                            None,
+                            effect.occurrences - retained,
+                        ))
+                    }),
+            )
+    }
+
+    /// Deterministic estimate of bytes retained by one composition.
+    pub fn retained_bytes(&self) -> u64 {
+        let path_bytes =
+            |path: &[String]| path.iter().map(|step| step.len() as u64 + 32).sum::<u64>();
+        let dispatch_bytes = |dispatch: &Option<DispatchVia>| {
+            dispatch.as_ref().map_or(0, |dispatch| {
+                32 + dispatch.model.len() as u64
+                    + path_bytes(&dispatch.registration_path)
+                    + path_bytes(&dispatch.dispatch_path)
+            })
+        };
+        let effect_bytes = self
+            .effects
+            .iter()
+            .map(|effect| 32 + effinterp_proto::canonical_json(&effect.effect).len() as u64);
+        let occurrence_bytes = self.occurrence_effects.iter().map(|occurrence| {
+            32 + std::mem::size_of::<usize>() as u64
+                + occurrence.source_file.len() as u64
+                + path_bytes(&occurrence.path)
+                + dispatch_bytes(&occurrence.via_dispatch)
+                + effinterp_proto::canonical_json(&occurrence.condition).len() as u64
+        });
+        let boundary_bytes = self.boundaries.iter().map(|boundary| {
+            32 + boundary.reason.as_str().len() as u64
+                + boundary.detail.len() as u64
+                + boundary
+                    .source_file
+                    .as_ref()
+                    .map_or(0, |source_file| source_file.len() as u64)
+                + boundary.callee.as_ref().map_or(0, |callee| {
+                    effinterp_proto::canonical_json(callee).len() as u64
+                })
+                + boundary
+                    .domains
+                    .iter()
+                    .map(|domain| domain.len() as u64)
+                    .sum::<u64>()
+                + boundary
+                    .limit
+                    .as_ref()
+                    .map_or(0, |limit| limit.len() as u64)
+                + boundary
+                    .exemplar_paths
+                    .iter()
+                    .map(|path| path_bytes(path))
+                    .sum::<u64>()
+                + dispatch_bytes(&boundary.via_dispatch)
+        });
+        effect_bytes
+            .chain(occurrence_bytes)
+            .chain(boundary_bytes)
+            .chain(self.resolved_calls.iter().map(|call| {
+                32 + call.source_file.len() as u64
+                    + effinterp_proto::canonical_json(&call.callee).len() as u64
+            }))
+            .chain(self.deps.iter().map(|dep| dep.len() as u64 + 32))
+            .sum()
+    }
+}

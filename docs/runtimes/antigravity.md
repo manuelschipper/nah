@@ -14,6 +14,9 @@ mode. The guarantee requires the loaded nah process to return a response;
 missing hooks/binaries, runtime timeout, process termination, bypass, and
 broken output pipes remain outside it.
 
+The `nah` entry also holds a `PostToolUse` hook with `--settle` for session
+memory. `status` reports `reinstall required` without it.
+
 Restart Antigravity and inspect the `nah` entry with `/hooks`. The managed
 global hook is shared by Antigravity CLI (`agy`) and the Antigravity desktop
 application. Remove only nah's entry with:
@@ -40,11 +43,17 @@ must not auto-approve a call. Antigravity's normal approval flow and its
 Always Allow cache can then approve the request. Tools outside the matcher do
 not invoke nah and use Antigravity's normal permission flow directly.
 
+Session memory needs Antigravity 1.5.4 or later, whose hook input names the
+call. A subagent runs a conversation of its own with its own memory.
+Antigravity controls what happens when the hook fails.
+
 Task operations, web and browser tools, MCP tools, permission requests,
 scheduling, agent coordination, media generation, and future tools are
 outside the matcher and remain runtime-owned. Under the default mode,
-malformed known inputs and evaluation failures return `ask`; they also write
-fixed feedback to the hook diagnostic channel. With `--fail-closed`, incomplete
+malformed known inputs and evaluation failures that yield no block return
+`ask`, with fixed feedback on the diagnostic channel; an evaluation failure
+gets it only when what nah evaluated shows an operation an enabled rule
+judges. With `--fail-closed`, incomplete
 known inputs are denied.
 
 ## Boundaries

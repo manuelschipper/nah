@@ -11,9 +11,10 @@ use effinterp_proto::{
 
 use crate::SourcePurpose;
 use crate::builder::PlanBuilder;
-use crate::models::args::{FlagSpec, Scanned, scan_with_value_indices};
+use crate::models::args::{FlagSpec, Scanned, scan_pflag, scan_with_value_indices};
 use crate::models::common::{
-    Attrs, arg_node, opaque_source_with_provenance, unrecognized_arguments_boundary,
+    Attrs, CodeInput, arg_node, declare_code_input, opaque_source_with_provenance,
+    unrecognized_arguments_boundary,
 };
 use crate::models::{InvocationCtx, source_refusal_detail};
 use crate::nest::SourceResolution;
@@ -28,6 +29,7 @@ use super::sql_client_input::{
     client_segments, escape_readings, lex_positions, mysql_delimiter_word, psql_request_rejected,
     sqlite_argument_runs,
 };
+use super::sql_client_output::{ClientOutputPipe, PrintedRows, SqlInputUnit};
 use super::sql_client_spec::{BASE_CLIENT_SPEC, ClientSpec, Operands, Substitution};
 use super::{
     CLIENT_DOMAINS, MAX_INCLUDE_DEPTH, client_file_operand_effect, connect_effect, database_effect,
@@ -89,15 +91,16 @@ pub(super) fn scan_client<'w>(
     flags: &'w FlagLists,
     spec: &ClientSpec,
 ) -> Scanned<'w> {
-    let mut scanned = scan_with_value_indices(
-        words,
-        &FlagSpec {
-            allow_abbreviation: false,
-            value_flags: &flags.0,
-            known_flags: &flags.1,
-        },
-        true,
-    );
+    let flag_spec = FlagSpec {
+        allow_abbreviation: false,
+        value_flags: &flags.0,
+        known_flags: &flags.1,
+    };
+    let mut scanned = if spec.pflag {
+        scan_pflag(words, &flag_spec)
+    } else {
+        scan_with_value_indices(words, &flag_spec, true)
+    };
     if spec.setting_options {
         scanned.unknown_flags.retain(|(index, name)| {
             !(name.starts_with("--")
@@ -116,13 +119,26 @@ pub(super) fn sql_client(
     model_node: ProvenanceRef,
     spec: &ClientSpec,
     offset: usize,
+    root_help: bool,
 ) {
     let words = client_words(&ctx.argv[offset..], spec);
     let flags = flag_lists(spec);
     let scanned = scan_client(&words, &flags, spec);
     let at = |index: u32| index as usize + offset;
     builder.declare_coverage(Domain::new("process"), CoverageLevel::Full);
-    if scanned.has(spec.help) && scanned.unknown_flags.is_empty() {
+    let multi_command_client =
+        offset != 0 || matches!(spec.dialect, SqlDialect::Snowflake | SqlDialect::ClickHouse);
+    let help = if spec.pflag {
+        scanned.pflag_proven_enabled(&words, spec.help, root_help)
+    } else if multi_command_client {
+        scanned.flags.iter().any(|flag| {
+            spec.help.contains(&flag.name)
+                && ctx.argv[at(flag.index)].as_literal() == Some(flag.name)
+        })
+    } else {
+        scanned.has(spec.help) && scanned.unknown_flags.is_empty()
+    };
+    if help {
         return;
     }
     if !scanned.unknown_flags.is_empty() {
@@ -445,6 +461,15 @@ pub(super) fn sql_client(
         stopped: false,
         routines: Vec::new(),
         routines_connection: SqlConnection::default(),
+        printed_rows: spec.printed_rows.filter(|_| {
+            scanned.unknown_flags.is_empty()
+                && scanned
+                    .flags
+                    .iter()
+                    .all(|flag| spec.keeps_row_layout(flag.name))
+        }),
+        client_output: None,
+        last_query_output: None,
     };
     let reads_stdin = programs
         .iter()
@@ -465,6 +490,7 @@ pub(super) fn sql_client(
             );
         }
     }
+    run.close_client_output(builder);
     if let Some((index, word)) = db_file {
         client_file_operand_effect(
             builder,
@@ -502,6 +528,9 @@ pub(in crate::models) fn document_sql(
         stopped: false,
         routines: Vec::new(),
         routines_connection: SqlConnection::default(),
+        printed_rows: None,
+        client_output: None,
+        last_query_output: None,
     };
     run.run_client_input(builder, program);
 }
@@ -534,12 +563,19 @@ pub(super) struct SqlClientRun<'r, 'a> {
     /// Postgres routines the input so far defined on `routines_connection`.
     pub(super) routines: Vec<crate::sql::Routine>,
     pub(super) routines_connection: SqlConnection,
+    /// The layout query rows print in, while it is one Nah reproduces.
+    pub(super) printed_rows: Option<PrintedRows>,
+    /// The command an output command sends later query output to.
+    pub(super) client_output: Option<ClientOutputPipe>,
+    /// What the last query printed, when known (psql `\g` sends it again).
+    pub(super) last_query_output: Option<String>,
 }
 
 impl SqlClientRun<'_, '_> {
     pub(super) fn run_client_input(&mut self, builder: &mut PlanBuilder, program: SqlClientInput) {
         match program {
             SqlClientInput::Sql(word, index) => {
+                self.input_code_execution(builder, CodeInput::Argument(index as u32));
                 let arg = arg_node(builder, self.ctx, index as u32);
                 let Some(source) = word.as_literal() else {
                     db_gap(
@@ -572,6 +608,7 @@ impl SqlClientRun<'_, '_> {
                     &word,
                     "filesystem.read",
                 );
+                self.input_code_execution(builder, CodeInput::File(read));
                 let arg = arg_node(builder, self.ctx, index as u32);
                 match word.as_literal() {
                     Some(path) => {
@@ -602,6 +639,7 @@ impl SqlClientRun<'_, '_> {
     }
 
     pub(super) fn run_stdin_input(&mut self, builder: &mut PlanBuilder) {
+        self.input_code_execution(builder, CodeInput::Stdin);
         // `< FILE` and `cat FILE |` run the file as a script; the shell's
         // redirection or `cat` already records reading it.
         if let Some(stdin) = self.ctx.stdin
@@ -641,6 +679,18 @@ impl SqlClientRun<'_, '_> {
         }
     }
 
+    /// Input of a client whose grammar runs shell commands is code that may
+    /// run any program on this host, whatever SQL it holds: the client runs
+    /// it as a shell runs its script. So bytes that reach it, piped,
+    /// redirected, saved first or captured into an argument, are judged as
+    /// a program's.
+    fn input_code_execution(&self, builder: &mut PlanBuilder, code: CodeInput) {
+        if !self.meta.runs_shell_commands() {
+            return;
+        }
+        declare_code_input(builder, self.ctx, self.model_node, code);
+    }
+
     /// A SQL argument of a client that takes it as one client command or
     /// else verbatim SQL (psql `-c`, sqlite3 and duckdb arguments).
     fn argument(&mut self, builder: &mut PlanBuilder, text: &str, provenance: &[ProvenanceRef]) {
@@ -671,12 +721,24 @@ impl SqlClientRun<'_, '_> {
             // runs no later argument either.
             _ if self.spec.dialect == SqlDialect::Sqlite => {
                 let runs = sqlite_argument_runs(text);
-                self.nest_sql(builder, runs.to_string(), None, provenance);
+                self.nest_sql(
+                    builder,
+                    runs.to_string(),
+                    None,
+                    provenance,
+                    SqlInputUnit::Argument,
+                );
                 self.stopped = runs.len() < text.len();
                 return;
             }
             _ => {
-                self.nest_sql(builder, text.to_string(), None, provenance);
+                self.nest_sql(
+                    builder,
+                    text.to_string(),
+                    None,
+                    provenance,
+                    SqlInputUnit::Argument,
+                );
                 return;
             }
         };
@@ -770,6 +832,10 @@ impl SqlClientRun<'_, '_> {
                     file,
                 } => self.connect(builder, database, server, file, provenance),
                 ClientInputSegment::Shell(command) => self.shell(builder, command, provenance),
+                ClientInputSegment::Output { to, reach } => {
+                    self.switch_client_output(builder, to, reach, provenance)
+                }
+                ClientInputSegment::Display => self.client_display_changed(),
                 ClientInputSegment::Backquote(command) => match self.psql_backquote(&command) {
                     Some(command) => self.shell(builder, command, provenance),
                     None => opaque_source_with_provenance(
@@ -905,8 +971,13 @@ impl SqlClientRun<'_, '_> {
     }
 
     /// A shell command the client runs, analyzed as the shell would run it.
-    fn shell(&mut self, builder: &mut PlanBuilder, command: String, provenance: &[ProvenanceRef]) {
-        if self.substitute && self.spec.substitution.applies(&command) {
+    pub(super) fn shell(
+        &mut self,
+        builder: &mut PlanBuilder,
+        command: String,
+        provenance: &[ProvenanceRef],
+    ) {
+        if self.substitutes_into(&command) {
             opaque_source_with_provenance(
                 builder,
                 provenance,
@@ -921,6 +992,12 @@ impl SqlClientRun<'_, '_> {
             context: Default::default(),
         };
         self.ctx.nest_subject(builder, subject, provenance);
+    }
+
+    /// Whether the client substitutes its variables into `text` first, so
+    /// the text Nah reads is not the text that runs.
+    pub(super) fn substitutes_into(&self, text: &str) -> bool {
+        self.substitute && self.spec.substitution.applies(text)
     }
 
     fn sql(
@@ -948,7 +1025,7 @@ impl SqlClientRun<'_, '_> {
                 "client variable substitution leaves the SQL unresolved",
             );
         }
-        self.nest_sql(builder, source, origin, provenance);
+        self.nest_sql(builder, source, origin, provenance, SqlInputUnit::Lines);
     }
 
     /// The value psql interpolates for `name`, when Nah can name it.
@@ -1061,15 +1138,17 @@ impl SqlClientRun<'_, '_> {
         (out, unresolved)
     }
 
+    /// Send `source` to the server, as the client received it in `unit`.
     fn nest_sql(
         &mut self,
         builder: &mut PlanBuilder,
         source: String,
         origin: Option<&str>,
         provenance: &[ProvenanceRef],
+        unit: SqlInputUnit,
     ) {
         let subject = Subject::Sql {
-            source,
+            source: source.clone(),
             dialect: self.spec.dialect,
             connection: self.conn.clone(),
         };
@@ -1089,6 +1168,7 @@ impl SqlClientRun<'_, '_> {
             None => self.ctx.nest_subject(builder, subject, provenance),
         }
         self.routines = routines.replace(outer).unwrap_or_default();
+        self.print_query_rows(builder, &source, unit);
     }
 
     /// A script a client command includes: the client reads the file, then
@@ -1107,6 +1187,7 @@ impl SqlClientRun<'_, '_> {
             execution: effinterp_proto::ExecutionNodeRef(0),
             provenance: provenance.to_vec(),
         });
+        self.input_code_execution(builder, CodeInput::File(read));
         // As with `-f`, this read stands in for the selection's own
         // program-input read, which the builder skips once the resource is
         // already read.

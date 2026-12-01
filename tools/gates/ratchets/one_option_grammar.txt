@@ -1,0 +1,17 @@
+# Remove these exceptions as the shared option grammar takes over each definition.
+crates/effinterp-engine/src/models/archive/tar/options.rs::Arity
+crates/effinterp-engine/src/models/archive/tar/options.rs::TarOption
+crates/effinterp-engine/src/models/args.rs::FlagSpec
+crates/effinterp-engine/src/models/args.rs::ScanSyntax
+crates/effinterp-engine/src/models/git/git_parser.rs::Arity
+crates/effinterp-engine/src/models/git/git_parser.rs::OptionSpec
+crates/effinterp-engine/src/models/net/curl/options.rs::Arity
+crates/effinterp-engine/src/models/net/curl/options.rs::OptionSpec
+crates/effinterp-engine/src/models/nodeexec/options.rs::Form
+crates/effinterp-engine/src/models/release.rs::Opt
+crates/effinterp-engine/src/models/slurm.rs::Arity
+crates/effinterp-engine/src/models/slurm.rs::SlurmOption
+crates/effinterp-engine/src/models/subprocess/parallel/options.rs::Arity
+crates/effinterp-model-schema/src/declarative.rs::FlagDeclaration
+crates/effinterp-model-schema/src/declarative.rs::LauncherAttachmentDeclaration
+crates/effinterp-model-schema/src/declarative.rs::LauncherOptionDeclaration

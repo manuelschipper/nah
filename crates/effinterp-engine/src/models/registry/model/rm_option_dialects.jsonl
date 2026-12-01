@@ -1,0 +1,3 @@
+{"tool":"rm","dialect":"macOS","scope":"global","spelling":"-P","arity":"flag","source":"rm/rm.1:88","url":"https://github.com/apple-oss-distributions/file_cmds/blob/659a8a301e2acf0343f8b8673a154a2ca4d07084/rm/rm.1#L88"}
+{"tool":"rm","dialect":"macOS","scope":"global","spelling":"-W","arity":"flag","parser":{"find":false},"source":"rm/rm.1:113","url":"https://github.com/apple-oss-distributions/file_cmds/blob/659a8a301e2acf0343f8b8673a154a2ca4d07084/rm/rm.1#L113"}
+{"tool":"rm","dialect":"macOS","scope":"global","spelling":"-x","arity":"flag","source":"rm/rm.1:118","url":"https://github.com/apple-oss-distributions/file_cmds/blob/659a8a301e2acf0343f8b8673a154a2ca4d07084/rm/rm.1#L118"}

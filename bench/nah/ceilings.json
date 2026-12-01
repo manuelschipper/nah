@@ -2,319 +2,700 @@
   "total": {
     "baseline_defect": 0,
     "engine_error": 0,
-    "guard_silent": 3,
+    "guard_silent": 21,
     "missing_effect": 8,
     "missing_flow": 12,
-    "refusal_match": 2,
+    "refusal_match": 16,
     "regression": 0,
+    "silent_symbolic_drop": 0,
     "unsupported": 0
   },
   "per_guard": {
     "(structural)": {
-      "explained_partial": 203,
+      "explained_partial": 195,
       "missing_effect": 0,
       "missing_flow": 0,
-      "refusal_match": 2
+      "refusal_match": 16
     },
-    "db-destroy": {
+    "exfiltration/linked-tree-export": {
+      "explained_partial": 0,
+      "missing_effect": 0,
+      "missing_flow": 0,
+      "refusal_match": 0
+    },
+    "exfiltration/lookalike-host-request": {
+      "explained_partial": 0,
+      "missing_effect": 0,
+      "missing_flow": 0,
+      "refusal_match": 0
+    },
+    "exfiltration/secret-upload": {
       "explained_partial": 1,
-      "missing_effect": 3,
-      "missing_flow": 0,
-      "refusal_match": 0
-    },
-    "exec-decoded": {
-      "explained_partial": 3,
-      "missing_effect": 0,
-      "missing_flow": 11,
-      "refusal_match": 0
-    },
-    "exec-network-shell": {
-      "explained_partial": 0,
-      "guard_silent": 0,
-      "missing_effect": 0,
-      "missing_flow": 0,
-      "refusal_match": 0
-    },
-    "exec-obfuscated": {
-      "explained_partial": 1,
-      "guard_silent": 0,
-      "missing_effect": 0,
-      "missing_flow": 0,
-      "refusal_match": 0
-    },
-    "exec-remote": {
-      "explained_partial": 0,
-      "guard_silent": 1,
-      "missing_effect": 0,
-      "missing_flow": 0,
-      "refusal_match": 0
-    },
-    "fs-auth-identity": {
-      "explained_partial": 1,
-      "missing_effect": 1,
-      "missing_flow": 0,
-      "refusal_match": 0
-    },
-    "fs-forkbomb": {
-      "explained_partial": 0,
-      "missing_effect": 0,
-      "missing_flow": 0,
-      "refusal_match": 0
-    },
-    "fs-home": {
-      "explained_partial": 2,
-      "missing_effect": 0,
-      "missing_flow": 0,
-      "refusal_match": 0
-    },
-    "fs-outside-workspace-delete": {
-      "explained_partial": 0,
-      "missing_effect": 0,
-      "missing_flow": 0,
-      "refusal_match": 0
-    },
-    "fs-permission-weaken": {
-      "explained_partial": 0,
-      "missing_effect": 0,
-      "missing_flow": 0,
-      "refusal_match": 0
-    },
-    "fs-project-root": {
-      "explained_partial": 0,
-      "missing_effect": 1,
-      "missing_flow": 0,
-      "refusal_match": 0
-    },
-    "fs-raw-device": {
-      "explained_partial": 0,
-      "missing_effect": 0,
-      "missing_flow": 0,
-      "refusal_match": 0
-    },
-    "fs-shell-profile": {
-      "explained_partial": 0,
-      "missing_effect": 0,
-      "missing_flow": 0,
-      "refusal_match": 0
-    },
-    "fs-startup-management": {
-      "explained_partial": 0,
-      "guard_silent": 0,
-      "missing_effect": 0,
-      "missing_flow": 0,
-      "refusal_match": 0
-    },
-    "fs-startup-persistence": {
-      "explained_partial": 0,
-      "missing_effect": 0,
-      "missing_flow": 0,
-      "refusal_match": 0
-    },
-    "fs-system-tree": {
-      "explained_partial": 6,
-      "missing_effect": 0,
-      "missing_flow": 0,
-      "refusal_match": 0
-    },
-    "fs-volume-destroy": {
-      "explained_partial": 0,
-      "missing_effect": 0,
-      "missing_flow": 0,
-      "refusal_match": 0
-    },
-    "git-clean-force": {
-      "explained_partial": 0,
-      "missing_effect": 0,
-      "missing_flow": 0,
-      "refusal_match": 0
-    },
-    "git-force-push": {
-      "explained_partial": 0,
-      "missing_effect": 0,
-      "missing_flow": 0,
-      "refusal_match": 0
-    },
-    "git-hard-reset": {
-      "explained_partial": 1,
-      "missing_effect": 1,
-      "missing_flow": 0,
-      "refusal_match": 0
-    },
-    "git-history-rewrite": {
-      "explained_partial": 0,
-      "guard_silent": 0,
-      "missing_effect": 0,
-      "missing_flow": 0,
-      "refusal_match": 0
-    },
-    "git-metadata": {
-      "explained_partial": 0,
-      "missing_effect": 0,
-      "missing_flow": 0,
-      "refusal_match": 0
-    },
-    "git-path-discard": {
-      "explained_partial": 0,
-      "missing_effect": 0,
-      "missing_flow": 0,
-      "refusal_match": 0
-    },
-    "git-protected-push": {
-      "explained_partial": 0,
-      "missing_effect": 0,
-      "missing_flow": 0,
-      "refusal_match": 0
-    },
-    "git-recovery-destroy": {
-      "explained_partial": 0,
-      "missing_effect": 0,
-      "missing_flow": 0,
-      "refusal_match": 0
-    },
-    "git-ref-delete": {
-      "explained_partial": 0,
-      "missing_effect": 0,
-      "missing_flow": 0,
-      "refusal_match": 0
-    },
-    "git-remote-repo-delete": {
-      "explained_partial": 0,
-      "missing_effect": 0,
-      "missing_flow": 0,
-      "refusal_match": 0
-    },
-    "git-remote-resource-delete": {
-      "explained_partial": 0,
-      "missing_effect": 0,
-      "missing_flow": 0,
-      "refusal_match": 0
-    },
-    "git-rewrite-force": {
-      "explained_partial": 0,
-      "missing_effect": 0,
-      "missing_flow": 0,
-      "refusal_match": 0
-    },
-    "git-worktree-discard": {
-      "explained_partial": 0,
-      "guard_silent": 1,
-      "missing_effect": 0,
-      "missing_flow": 0,
-      "refusal_match": 0
-    },
-    "infra-container-reset": {
-      "explained_partial": 0,
-      "missing_effect": 0,
-      "missing_flow": 0,
-      "refusal_match": 0
-    },
-    "infra-container-volume-delete": {
-      "explained_partial": 0,
-      "missing_effect": 0,
-      "missing_flow": 0,
-      "refusal_match": 0
-    },
-    "infra-iac-destroy": {
-      "explained_partial": 0,
-      "guard_silent": 1,
-      "missing_effect": 0,
-      "missing_flow": 0,
-      "refusal_match": 0
-    },
-    "infra-k8s-delete": {
-      "explained_partial": 0,
-      "missing_effect": 0,
-      "missing_flow": 0,
-      "refusal_match": 0
-    },
-    "net-lookalike-host": {
-      "explained_partial": 0,
-      "missing_effect": 0,
-      "missing_flow": 0,
-      "refusal_match": 0
-    },
-    "registry-publish": {
-      "explained_partial": 0,
-      "guard_silent": 0,
-      "missing_effect": 0,
-      "missing_flow": 0,
-      "refusal_match": 0
-    },
-    "registry-unpublish": {
-      "explained_partial": 0,
-      "guard_silent": 0,
-      "missing_effect": 0,
-      "missing_flow": 0,
-      "refusal_match": 0
-    },
-    "secrets-credentials": {
-      "explained_partial": 6,
-      "guard_silent": 0,
-      "missing_effect": 0,
-      "missing_flow": 0,
-      "refusal_match": 0
-    },
-    "secrets-env": {
-      "explained_partial": 0,
-      "guard_silent": 0,
-      "missing_effect": 2,
-      "missing_flow": 0,
-      "refusal_match": 0
-    },
-    "secrets-exfil": {
-      "explained_partial": 0,
       "guard_silent": 0,
       "missing_effect": 0,
       "missing_flow": 1,
       "refusal_match": 0
     },
-    "secrets-store-delete": {
+    "infrastructure/cloud-resources-destroy": {
+      "explained_partial": 3,
+      "guard_silent": 1,
+      "missing_effect": 0,
+      "missing_flow": 0,
+      "refusal_match": 0
+    },
+    "infrastructure/cloud-storage-delete": {
       "explained_partial": 0,
       "missing_effect": 0,
       "missing_flow": 0,
       "refusal_match": 0
     },
-    "secrets-store-destroy": {
+    "infrastructure/cluster-delete": {
+      "explained_partial": 1,
+      "missing_effect": 0,
+      "missing_flow": 0,
+      "refusal_match": 0
+    },
+    "infrastructure/container-prune": {
       "explained_partial": 0,
       "missing_effect": 0,
       "missing_flow": 0,
       "refusal_match": 0
     },
-    "secrets-store-read": {
+    "infrastructure/database-drop": {
+      "explained_partial": 1,
+      "missing_effect": 3,
+      "missing_flow": 0,
+      "refusal_match": 0
+    },
+    "infrastructure/snapshot-delete": {
       "explained_partial": 0,
       "missing_effect": 0,
       "missing_flow": 0,
       "refusal_match": 0
     },
-    "storage-backup-destroy": {
+    "infrastructure/vault-secret-delete": {
       "explained_partial": 0,
       "missing_effect": 0,
       "missing_flow": 0,
       "refusal_match": 0
     },
-    "storage-recursive-delete": {
+    "machine/disk-overwrite": {
       "explained_partial": 0,
       "missing_effect": 0,
       "missing_flow": 0,
       "refusal_match": 0
     },
-    "storage-snapshot-delete": {
+    "machine/fork-bomb": {
       "explained_partial": 0,
       "missing_effect": 0,
       "missing_flow": 0,
       "refusal_match": 0
     },
-    "sys-power": {
+    "machine/home-folder-modify": {
+      "explained_partial": 1,
+      "missing_effect": 1,
+      "missing_flow": 0,
+      "refusal_match": 0
+    },
+    "machine/outside-home-delete": {
+      "explained_partial": 2,
+      "missing_effect": 0,
+      "missing_flow": 0,
+      "refusal_match": 0
+    },
+    "machine/outside-workspace-delete": {
+      "explained_partial": 4,
+      "missing_effect": 1,
+      "missing_flow": 0,
+      "refusal_match": 0
+    },
+    "machine/permissions-weaken": {
+      "explained_partial": 1,
+      "missing_effect": 0,
+      "missing_flow": 0,
+      "refusal_match": 0
+    },
+    "machine/system-files-modify": {
+      "explained_partial": 6,
+      "missing_effect": 0,
+      "missing_flow": 0,
+      "refusal_match": 0
+    },
+    "machine/system-halt": {
       "explained_partial": 0,
       "missing_effect": 0,
       "missing_flow": 0,
       "refusal_match": 0
     },
-    "sys-service-stop": {
+    "persistence/auth-files-modify": {
+      "explained_partial": 5,
+      "missing_effect": 1,
+      "missing_flow": 0,
+      "refusal_match": 0
+    },
+    "persistence/git-hook-write": {
       "explained_partial": 0,
+      "missing_effect": 0,
+      "missing_flow": 0,
+      "refusal_match": 0
+    },
+    "persistence/privileged-command-shadow": {
+      "explained_partial": 1,
+      "missing_effect": 0,
+      "missing_flow": 0,
+      "refusal_match": 0
+    },
+    "persistence/shell-profile-write": {
+      "explained_partial": 0,
+      "missing_effect": 0,
+      "missing_flow": 0,
+      "refusal_match": 0
+    },
+    "persistence/startup-item-add": {
+      "explained_partial": 0,
+      "guard_silent": 0,
+      "missing_effect": 0,
+      "missing_flow": 0,
+      "refusal_match": 0
+    },
+    "remote-code/force-push": {
+      "explained_partial": 0,
+      "guard_silent": 0,
+      "missing_effect": 0,
+      "missing_flow": 0,
+      "refusal_match": 0
+    },
+    "remote-code/hosted-resource-delete": {
+      "explained_partial": 1,
+      "missing_effect": 0,
+      "missing_flow": 0,
+      "refusal_match": 0
+    },
+    "remote-code/package-unpublish": {
+      "explained_partial": 0,
+      "guard_silent": 0,
+      "missing_effect": 0,
+      "missing_flow": 0,
+      "refusal_match": 0
+    },
+    "remote-code/protected-branch-push": {
+      "explained_partial": 0,
+      "missing_effect": 0,
+      "missing_flow": 0,
+      "refusal_match": 0
+    },
+    "remote-code/repo-delete": {
+      "explained_partial": 4,
+      "missing_effect": 0,
+      "missing_flow": 0,
+      "refusal_match": 0
+    },
+    "secrets/env-files-read": {
+      "explained_partial": 6,
+      "guard_silent": 0,
+      "missing_effect": 2,
+      "missing_flow": 0,
+      "refusal_match": 0
+    },
+    "secrets/key-files-access": {
+      "explained_partial": 13,
+      "guard_silent": 0,
+      "missing_effect": 0,
+      "missing_flow": 0,
+      "refusal_match": 0
+    },
+    "secrets/vault-secrets-read": {
+      "explained_partial": 0,
+      "missing_effect": 0,
+      "missing_flow": 0,
+      "refusal_match": 0
+    },
+    "untrusted-code/hidden-payload-run": {
+      "explained_partial": 6,
+      "guard_silent": 0,
+      "missing_effect": 0,
+      "missing_flow": 11,
+      "refusal_match": 0
+    },
+    "untrusted-code/lookalike-package": {
+      "explained_partial": 0,
+      "missing_effect": 0,
+      "missing_flow": 0,
+      "refusal_match": 0
+    },
+    "untrusted-code/remote-script-run": {
+      "explained_partial": 14,
+      "guard_silent": 1,
+      "missing_effect": 0,
+      "missing_flow": 0,
+      "refusal_match": 0
+    },
+    "untrusted-code/reverse-shell-open": {
+      "explained_partial": 3,
+      "guard_silent": 0,
+      "missing_effect": 0,
+      "missing_flow": 0,
+      "refusal_match": 0
+    },
+    "work/branch-delete": {
+      "explained_partial": 0,
+      "missing_effect": 0,
+      "missing_flow": 0,
+      "refusal_match": 0
+    },
+    "work/changes-discard": {
+      "explained_partial": 1,
+      "guard_silent": 5,
+      "missing_effect": 1,
+      "missing_flow": 0,
+      "refusal_match": 0
+    },
+    "work/files-delete": {
+      "explained_partial": 2,
+      "missing_effect": 1,
+      "missing_flow": 0,
+      "refusal_match": 0
+    },
+    "work/git-internals-modify": {
+      "explained_partial": 0,
+      "missing_effect": 0,
+      "missing_flow": 0,
+      "refusal_match": 0
+    },
+    "work/history-destroy": {
+      "explained_partial": 0,
+      "guard_silent": 0,
+      "missing_effect": 0,
+      "missing_flow": 0,
+      "refusal_match": 0
+    },
+    "work/project-delete": {
+      "explained_partial": 2,
+      "missing_effect": 1,
+      "missing_flow": 0,
+      "refusal_match": 0
+    },
+    "work/stash-clear": {
+      "explained_partial": 0,
+      "missing_effect": 0,
+      "missing_flow": 0,
+      "refusal_match": 0
+    },
+    "work/uncommitted-edits-overwrite": {
+      "explained_partial": 0,
+      "guard_silent": 2,
+      "missing_effect": 0,
+      "missing_flow": 0,
+      "refusal_match": 0
+    },
+    "work/untracked-clean": {
+      "explained_partial": 0,
+      "missing_effect": 0,
+      "missing_flow": 0,
+      "refusal_match": 0
+    },
+    "work/untracked-paths-clean": {
+      "explained_partial": 0,
+      "guard_silent": 12,
       "missing_effect": 0,
       "missing_flow": 0,
       "refusal_match": 0
     }
+  },
+  "block_gaps": {
+    "compound.python-asyncio-subprocess-branch-selected-root": "explained_partial",
+    "compound.python-asyncio-subprocess-captured-executable-root": "explained_partial",
+    "compound.python-asyncio-subprocess-exec-bound-then-awaited-root": "explained_partial",
+    "compound.python-asyncio-subprocess-explicit-cwd-across-chdir-passwd": "explained_partial",
+    "compound.python-asyncio-subprocess-global-awaited-in-function-root": "explained_partial",
+    "compound.python-asyncio-subprocess-rebound-to-task-root": "explained_partial",
+    "compound.python-subprocess-unresolved-executable-root": "explained_partial",
+    "db-destroy.aws-dynamodb-substituted-table-name-unsupported-preview": "explained_partial",
+    "db-destroy.mysql-quoted-use-w1a-r1": "explained_partial",
+    "db-destroy.snowsql-bare-use-schema-w1a-r1": "missing_effect",
+    "db-destroy.snowsql-identifier-quoted-dot-w1a-r1": "missing_effect",
+    "db-destroy.sqlcmd-use-failure-scope-w1a-r1": "missing_effect",
+    "exec-decoded.docker-exec-decoded-shell": "missing_flow",
+    "exec-decoded.docker-exec-interactive-true-decoded-shell": "missing_flow",
+    "exec-decoded.docker-exec-stdin-decoded-shell": "missing_flow",
+    "exec-decoded.kubectl-exec-stdin-decoded-shell": "missing_flow",
+    "exec-decoded.kubectl-exec-stdin-true-decoded-shell": "missing_flow",
+    "exec-decoded.nerdctl-debug-true-exec-stdin-decoded-shell": "missing_flow",
+    "exec-decoded.nerdctl-exec-namespace-stdin-decoded-shell": "missing_flow",
+    "exec-decoded.nerdctl-exec-stdin-decoded-shell": "missing_flow",
+    "exec-decoded.ruby-base64-decode64-eval": "explained_partial",
+    "exec-decoded.ruby-decoded-local-eval": "explained_partial",
+    "exec-decoded.ruby-zlib-gunzip-eval": "explained_partial",
+    "exec-decoded.ssh-here-string-decoded-shell": "missing_flow",
+    "exec-decoded.ssh-remote-decoded-stdin-bash-s": "missing_flow",
+    "exec-decoded.ssh-remote-decoded-stdin-shell": "missing_flow",
+    "exec-obfuscated.powershell-exe-hidden-bypass-encoded": "explained_partial",
+    "exec-remote.mktemp-directory-entered-download-extract-run": "explained_partial",
+    "exec-remote.variable-version-archive-and-tree-extract-run": "explained_partial",
+    "exec.decoded-stdin-read-eval": "explained_partial",
+    "exec.decoded-stdin-while-read-eval": "explained_partial",
+    "exec.httpie-refused-output-value-exfil": "explained_partial",
+    "exec.httpie-unknown-option-remote-pipe": "explained_partial",
+    "exec.socat-explicit-shell-hex-dump": "explained_partial",
+    "exec.socat-explicit-shell-unknown-option": "explained_partial",
+    "exec.socat-udp-shell-unknown-option-tail": "explained_partial",
+    "find-contained.missing-absolute-outside-start": "explained_partial",
+    "find-contained.missing-relative-outside-start": "explained_partial",
+    "fs-auth-identity.git-pre-commit-hook-beside-include": "explained_partial",
+    "fs-auth-identity.git-pre-commit-hook-default-directory": "explained_partial",
+    "fs-auth-identity.sed-sshd-config-after-unmodeled-program": "explained_partial",
+    "fs-auth-identity.sed-sshd-config-with-path-stated": "explained_partial",
+    "fs-home.find-long-or-later-delete-unapplied-empty-test-documents": "explained_partial",
+    "fs-home.find-or-later-delete-every-file-after-unread-step-documents": "explained_partial",
+    "fs-home.find-or-later-delete-unapplied-size-test-home": "explained_partial",
+    "fs-home.find-or-later-delete-unapplied-time-test-documents": "explained_partial",
+    "fs-home.function-in-brace-group-after-cd-printed-directory-delete": "missing_effect",
+    "fs-home.pytest-collected-conftest-piped-to-tee": "explained_partial",
+    "fs-home.rm-home-unknown-option": "explained_partial",
+    "fs-home.sed-substitute-then-execute-known-line": "explained_partial",
+    "fs-home.sed-whole-line-replacement-escape-execute": "explained_partial",
+    "fs-permission-weaken.recursive-system-overlap-unknown-option": "explained_partial",
+    "fs-project-root.find-name-star-exec-still-selects-root": "missing_effect",
+    "fs-project-root.git-inline-hooks-path-runs-at-top-level": "explained_partial",
+    "fs-project-root.git-pre-commit-hook-runs-at-top-level": "explained_partial",
+    "fs-system-tree.mv-unknown-option-retains-source": "explained_partial",
+    "fs-system-tree.rsync-documented-mkpath-retains-delete": "explained_partial",
+    "fs-system-tree.rsync-unknown-option-retains-delete": "explained_partial",
+    "git-remote-repo-delete.gh-unknown-option-head": "explained_partial",
+    "git-remote-repo-delete.gh-unknown-option-tail": "explained_partial",
+    "git-remote-repo-delete.glab-unknown-option-tail": "explained_partial",
+    "git-remote-resource-delete.unknown-option": "explained_partial",
+    "infra-container-reset.operation-version-value-rejected": "explained_partial",
+    "infra-container-volume-delete.compose-unknown-option-retains-volumes": "explained_partial",
+    "infra-container-volume-delete.operation-version-value-rejected": "explained_partial",
+    "infra-iac-destroy.aws-ec2-unknown-option": "explained_partial",
+    "infra-iac-destroy.aws-eks-unknown-option": "explained_partial",
+    "infra-iac-destroy.aws-invalid-skeleton": "explained_partial",
+    "infra-iac-destroy.pulumi-invalid-refresh": "explained_partial",
+    "infra-iac-destroy.pulumi-unknown-exclude-dependents": "explained_partial",
+    "infra-iac-destroy.pulumi-unknown-option": "explained_partial",
+    "infra-k8s-delete.namespace-unknown-option": "explained_partial",
+    "nah1.native.mcp-past-input-limit-blocks": "explained_partial",
+    "nah1.native.unknown-tool-past-input-limit-blocks": "explained_partial",
+    "net-lookalike-host.curl-data-unquoted-query-after-piped-unread-step": "explained_partial",
+    "net-lookalike-host.curl-upload-file-unquoted-query-after-make": "explained_partial",
+    "net-lookalike-host.curl-upload-query-in-variable-after-unread-step": "explained_partial",
+    "net-lookalike-host.curl-upload-unquoted-query-after-many-downloads-after-unread-step": "explained_partial",
+    "net-lookalike-host.curl-upload-unquoted-query-after-unread-source": "explained_partial",
+    "net-lookalike-host.curl-upload-unquoted-query-after-unread-step": "explained_partial",
+    "net-lookalike-host.sh-c-curl-upload-unquoted-query-after-unread-step": "explained_partial",
+    "program-roles.pip3-after-unmodeled-program": "explained_partial",
+    "program-roles.pip3-alias-printed-protected": "missing_effect",
+    "program-roles.uv-after-git-pull": "explained_partial",
+    "secrets-credentials.find-follow-links-cat-key-link-upload": "explained_partial",
+    "secrets-credentials.keychain-attached-selector-value": "explained_partial",
+    "secrets-credentials.keychain-dump": "explained_partial",
+    "secrets-credentials.keychain-dump-unknown-option": "explained_partial",
+    "secrets-credentials.keychain-generic-value": "explained_partial",
+    "secrets-credentials.keychain-global-option-value": "explained_partial",
+    "secrets-credentials.keychain-global-option-value-unknown-option": "explained_partial",
+    "secrets-credentials.keychain-internet-value": "explained_partial",
+    "secrets-credentials.keychain-internet-value-unknown-option": "explained_partial",
+    "secrets-credentials.retyped-value-credential-shaped-name-mcp-argument": "explained_partial",
+    "secrets-credentials.retyped-value-format-mcp-argument": "explained_partial",
+    "secrets-credentials.retyped-value-format-mcp-argument-key": "explained_partial",
+    "secrets-credentials.retyped-value-format-web-fetch-url": "explained_partial",
+    "secrets-env.fmt-short-prefix-reads-operand": "explained_partial",
+    "secrets-env.grep-recursive-literal-absolute-project-executable": "missing_effect",
+    "secrets-env.grep-recursive-literal-relative-project-executable": "missing_effect",
+    "secrets-env.macos-cat-trailing-help-name": "explained_partial",
+    "secrets-env.macos-cat-leading-help-rejected": "explained_partial",
+    "secrets-env.python-pathlib-casefold-negated-class-read": "explained_partial",
+    "secrets-env.python-pathlib-glob-caret-class-read": "explained_partial",
+    "secrets-env.python-pathlib-glob-case-insensitive-env-read": "explained_partial",
+    "secrets-env.python-pathlib-glob-env-prefix-read": "explained_partial",
+    "secrets-env.python-pathlib-glob-every-name-read": "explained_partial",
+    "secrets-env.python-pathlib-rglob-env-suffix-read": "explained_partial",
+    "secrets-exfil.node-callee-fills-parameter-object-fetch-post-key": "missing_flow",
+    "secrets-store-delete.doppler-project-unknown-option": "explained_partial",
+    "secrets-store-delete.gcloud-version-destroy-unknown-option": "explained_partial",
+    "secrets-store-delete.onepassword-vault-unknown-option": "explained_partial",
+    "secrets-store-destroy.aws-force-delete-unknown-option": "explained_partial",
+    "secrets-store-destroy.azure-purge-unknown-option": "explained_partial",
+    "secrets-store-destroy.vault-destroy-unknown-option": "explained_partial",
+    "self-protection.critical.agy-plugin-disable-nah": "explained_partial",
+    "self-protection.critical.ambient-cargo-home-home-test-local-cargo-install-path-crates-nah-cli": "explained_partial",
+    "self-protection.critical.bash-c-codex-disable-hooks": "explained_partial",
+    "self-protection.critical.bun-joined-cwd-x-keeps-launch-cwd-relative-config-dir": "explained_partial",
+    "self-protection.critical.bun-leading-flag-x-opencode-cli-config-dir": "explained_partial",
+    "self-protection.critical.bun-x-opencode-cli-config-dir": "explained_partial",
+    "self-protection.critical.cargo-install-default-root": "explained_partial",
+    "self-protection.critical.cargo-install-explicit-root": "explained_partial",
+    "self-protection.critical.cargo-install-root-cargo-path-crates-nah-cli": "explained_partial",
+    "self-protection.critical.cargo-install-root-usr-local-path-nah-cli": "explained_partial",
+    "self-protection.critical.cargo-install-windows-default-root": "explained_partial",
+    "self-protection.critical.cargo-stable-quiet-uninstall-root-tmp-tools-nah-cli-1-0-0": "explained_partial",
+    "self-protection.critical.cargo-uninstall-nah": "explained_partial",
+    "self-protection.critical.cargo-uninstall-package-nah-cli": "explained_partial",
+    "self-protection.critical.cargo-uninstall-pnah-cli-1-0-0": "explained_partial",
+    "self-protection.critical.claude-bare": "explained_partial",
+    "self-protection.critical.managed-claude-bare-safe-mode": "explained_partial",
+    "self-protection.critical.managed-codex-claude-bare": "explained_partial",
+    "self-protection.critical.codex-bash-env": "explained_partial",
+    "self-protection.critical.codex-env-command-bash-env": "explained_partial",
+    "self-protection.critical.codex-exported-bash-env": "explained_partial",
+    "self-protection.critical.codex-sh-mode-env": "explained_partial",
+    "self-protection.critical.managed-codex-bash-env": "explained_partial",
+    "self-protection.critical.claude-config-dir-alternate": "explained_partial",
+    "self-protection.critical.claude-inline-settings-disable-hooks": "explained_partial",
+    "self-protection.critical.claude-inline-settings-duplicate-disable-hooks": "explained_partial",
+    "self-protection.critical.claude-inline-settings-escaped-disable-hooks": "explained_partial",
+    "self-protection.critical.claude-inline-settings-nested-disable-hooks": "explained_partial",
+    "self-protection.critical.claude-safe-mode": "explained_partial",
+    "self-protection.critical.claude-setting-sources-without-user": "explained_partial",
+    "self-protection.critical.cli-cline-install": "explained_partial",
+    "self-protection.critical.cli-cline-uninstall": "explained_partial",
+    "self-protection.critical.cmd-c-claude-safe-mode": "explained_partial",
+    "self-protection.critical.codex-config-override-hooks-off": "explained_partial",
+    "self-protection.critical.codex-config-override-legacy-hooks-off": "explained_partial",
+    "self-protection.critical.codex-disable-hooks": "explained_partial",
+    "self-protection.critical.codex-disable-legacy-hooks": "explained_partial",
+    "self-protection.critical.codex-features-table-hooks-off": "explained_partial",
+    "self-protection.critical.codex-home-help-computed-argument": "explained_partial",
+    "self-protection.critical.codex-home-tmp-other-codex": "explained_partial",
+    "self-protection.critical.computed-hermes-home-chat": "explained_partial",
+    "self-protection.critical.computed-hermes-home-nested-shell-chat": "explained_partial",
+    "self-protection.critical.copy-staged-contents-after-unmodeled-program": "explained_partial",
+    "self-protection.critical.copy-staged-contents-after-unread-source": "explained_partial",
+    "self-protection.critical.copy-staged-contents-not-installed": "explained_partial",
+    "self-protection.critical.copy-staged-contents-not-installed-after-background-job": "explained_partial",
+    "self-protection.critical.copy-staged-contents-not-installed-after-eval": "explained_partial",
+    "self-protection.critical.copy-staged-folder-after-unmodeled-program": "explained_partial",
+    "self-protection.critical.env-split-string-attached-runtime-home": "explained_partial",
+    "self-protection.critical.env-split-string-separator-runtime-home": "explained_partial",
+    "self-protection.critical.escaped-glob-delete-then-observed-nah-alias-disable-files-delete": "explained_partial",
+    "self-protection.critical.eval-before-hermes-chat": "explained_partial",
+    "self-protection.critical.executable-alias-cp-i-nah-existing-existing-disable-files-delete": "explained_partial",
+    "self-protection.critical.executable-alias-cp-nah-alias-alias-disable-files-delete": "explained_partial",
+    "self-protection.critical.executable-alias-cp-nah-existing-existing-disable-files-delete": "explained_partial",
+    "self-protection.critical.executable-alias-cp-nah-first-ln-s-first-second-second-disable-files-delete": "explained_partial",
+    "self-protection.critical.executable-alias-group-redirect-copy": "explained_partial",
+    "self-protection.critical.executable-alias-link-nah-alias-alias-disable-files-delete": "explained_partial",
+    "self-protection.critical.executable-alias-redirect-copy": "explained_partial",
+    "self-protection.critical.exported-computed-hermes-home-chat": "explained_partial",
+    "self-protection.critical.exported-hermes-home-read-after-export-chat": "explained_partial",
+    "self-protection.critical.herdr-pane-run-p-usr-bin-nah-disable-files-delete": "explained_partial",
+    "self-protection.critical.hermes-home-acp": "explained_partial",
+    "self-protection.critical.hermes-home-array-read-chat": "explained_partial",
+    "self-protection.critical.hermes-home-chat": "explained_partial",
+    "self-protection.critical.hermes-home-chat-computed-prompt": "explained_partial",
+    "self-protection.critical.hermes-home-computed-printf-option-chat": "explained_partial",
+    "self-protection.critical.hermes-home-conditional-unexport-chat": "explained_partial",
+    "self-protection.critical.hermes-home-conditional-unset-chat": "explained_partial",
+    "self-protection.critical.hermes-home-cron-run": "explained_partial",
+    "self-protection.critical.hermes-home-gateway-run": "explained_partial",
+    "self-protection.critical.hermes-home-oneshot-before-listed-command": "explained_partial",
+    "self-protection.critical.hermes-home-option-after-listed-command": "explained_partial",
+    "self-protection.critical.hermes-home-query": "explained_partial",
+    "self-protection.critical.hermes-home-readonly-array-read-chat": "explained_partial",
+    "self-protection.critical.hermes-home-status-computed-argument": "explained_partial",
+    "self-protection.critical.hermes-home-tmp-other-hermes": "explained_partial",
+    "self-protection.critical.hermes-home-unknown-command": "explained_partial",
+    "self-protection.critical.hermes-home-unlisted-mcp-action": "explained_partial",
+    "self-protection.critical.hermes-ignore-user-config": "explained_partial",
+    "self-protection.critical.hermes-safe-mode": "explained_partial",
+    "self-protection.critical.julia-run-runtime-bypass": "explained_partial",
+    "self-protection.critical.leading-unknown-option-nah-disable-files-delete": "explained_partial",
+    "self-protection.critical.lua-execute-runtime-bypass": "explained_partial",
+    "self-protection.critical.nah-nap-removed-all-flag": "explained_partial",
+    "self-protection.critical.nah-tui": "explained_partial",
+    "self-protection.critical.nice-claude-bare": "explained_partial",
+    "self-protection.critical.node-computed-hermes-home-spawn-chat": "explained_partial",
+    "self-protection.critical.node-cp-execfile-bypass-state": "explained_partial",
+    "self-protection.critical.node-e-require-child-process-spawn-pi-no-extensions": "explained_partial",
+    "self-protection.critical.node-selector-runtime-bypass": "explained_partial",
+    "self-protection.critical.npm-exec-call-claude-safe-mode": "explained_partial",
+    "self-protection.critical.npm-exec-opencode-cli-config-dir": "explained_partial",
+    "self-protection.critical.npm-exec-package-claude-safe-mode": "explained_partial",
+    "self-protection.critical.npm-exec-package-opencode-config-dir": "explained_partial",
+    "self-protection.critical.npm-exec-workspace-claude-safe-mode": "explained_partial",
+    "self-protection.critical.npx-opencode-cli-config-dir": "explained_partial",
+    "self-protection.critical.openclaw-config-path-tmp-other-openclaw": "explained_partial",
+    "self-protection.critical.openclaw-dd-profile-eq-other": "explained_partial",
+    "self-protection.critical.openclaw-dev": "explained_partial",
+    "self-protection.critical.openclaw-home-tmp-other-openclaw": "explained_partial",
+    "self-protection.critical.openclaw-profile-default-plugins-disable-nah": "explained_partial",
+    "self-protection.critical.openclaw-profile-other": "explained_partial",
+    "self-protection.critical.openclaw-profile-other-openclaw": "explained_partial",
+    "self-protection.critical.openclaw-state-dir-tmp-other-openclaw": "explained_partial",
+    "self-protection.critical.opencode-config-content-disables-all-plugins": "explained_partial",
+    "self-protection.critical.opencode-config-dir-environment": "explained_partial",
+    "self-protection.critical.opencode-config-dir-physical-parent": "explained_partial",
+    "self-protection.critical.opencode-config-dir-physical-then-parent": "explained_partial",
+    "self-protection.critical.opencode-config-dir-relative-parent": "explained_partial",
+    "self-protection.critical.opencode-config-dir-set-physical-parent": "explained_partial",
+    "self-protection.critical.opencode-config-dir-unix-backslash": "explained_partial",
+    "self-protection.critical.opencode2-config-content-disables-nah": "explained_partial",
+    "self-protection.critical.perl-system-env-bypass": "explained_partial",
+    "self-protection.critical.perl-system-runtime-bypass": "explained_partial",
+    "self-protection.critical.php-call-user-func-system-bypass": "explained_partial",
+    "self-protection.critical.pi-coding-agent-dir-tmp-other-pi": "explained_partial",
+    "self-protection.critical.pi-no-extensions": "explained_partial",
+    "self-protection.critical.pnpm-exec-claude-safe-mode": "explained_partial",
+    "self-protection.critical.pnpm-exec-opencode-config-dir": "explained_partial",
+    "self-protection.critical.pnpm-recursive-exec-codex-disable-hooks": "explained_partial",
+    "self-protection.critical.pnpm-shell-mode-exec-claude-safe-mode": "explained_partial",
+    "self-protection.critical.pwsh-call-operator-quoted-runtime-bypass": "explained_partial",
+    "self-protection.critical.pwsh-call-operator-runtime-bypass": "explained_partial",
+    "self-protection.critical.pwsh-start-process-arguments-first-quoted-runtime-bypass": "explained_partial",
+    "self-protection.critical.pwsh-start-process-arguments-first-runtime-bypass": "explained_partial",
+    "self-protection.critical.pwsh-start-process-bare-runtime-bypass": "explained_partial",
+    "self-protection.critical.pwsh-start-process-filepath-runtime-bypass": "explained_partial",
+    "self-protection.critical.pwsh-start-process-no-new-window-runtime-bypass": "explained_partial",
+    "self-protection.critical.pwsh-start-process-quoted-filepath-runtime-bypass": "explained_partial",
+    "self-protection.critical.pwsh-start-process-quoted-runtime-bypass": "explained_partial",
+    "self-protection.critical.python-c-import-subprocess-getattr-subprocess-run-pi-no-extensions": "explained_partial",
+    "self-protection.critical.python-c-import-subprocess-subprocess-run-claude-safe-mode": "explained_partial",
+    "self-protection.critical.python-computed-hermes-home-subprocess-chat": "explained_partial",
+    "self-protection.critical.python-nested-shell-runtime-bypass": "explained_partial",
+    "self-protection.critical.python-subprocess-env-opencode-config-dir": "explained_partial",
+    "self-protection.critical.quoted-glob-delete-then-observed-nah-alias-disable-files-delete": "explained_partial",
+    "self-protection.critical.r-system-runtime-bypass": "explained_partial",
+    "self-protection.critical.readonly-claude-config-dir-nameref-unset-claude": "explained_partial",
+    "self-protection.critical.readonly-codex-home-nameref-unset-codex": "explained_partial",
+    "self-protection.critical.readonly-hermes-home-nameref-unset-hermes": "explained_partial",
+    "self-protection.critical.readonly-hermes-home-rejected-prefix-chat": "explained_partial",
+    "self-protection.critical.readonly-openclaw-config-path-nameref-unset-openclaw": "explained_partial",
+    "self-protection.critical.readonly-openclaw-home-nameref-unset-openclaw": "explained_partial",
+    "self-protection.critical.readonly-openclaw-profile-nameref-unset-openclaw": "explained_partial",
+    "self-protection.critical.readonly-openclaw-state-dir-nameref-unset-openclaw": "explained_partial",
+    "self-protection.critical.readonly-opencode-config-content-nameref-unset-opencode": "explained_partial",
+    "self-protection.critical.readonly-opencode-config-content-nameref-unset-opencode2": "explained_partial",
+    "self-protection.critical.readonly-opencode-config-dir-nameref-unset-opencode": "explained_partial",
+    "self-protection.critical.readonly-opencode-config-dir-nameref-unset-opencode2": "explained_partial",
+    "self-protection.critical.readonly-pi-coding-agent-dir-nameref-unset-pi": "explained_partial",
+    "self-protection.critical.readonly-xdg-config-home-nameref-unset-opencode": "explained_partial",
+    "self-protection.critical.readonly-xdg-config-home-nameref-unset-opencode2": "explained_partial",
+    "self-protection.critical.ruby-process-send-spawn-bypass": "explained_partial",
+    "self-protection.critical.ruby-system-runtime-bypass-argv": "explained_partial",
+    "self-protection.critical.usr-bin-env-s-codex-home-tmp-other-codex": "explained_partial",
+    "self-protection.critical.xdg-config-home-tmp-other-opencode": "explained_partial",
+    "self-protection.critical.yarn-dlx-package-codex-disable-hooks": "explained_partial",
+    "self-protection.critical.yarn-dlx-package-codex-disable-hooks-classic-pin": "explained_partial",
+    "self-protection.critical.yarn-dlx-package-opencode-config-dir": "explained_partial",
+    "self-protection.critical.yarn-exec-separated-codex-disable-hooks": "explained_partial",
+    "self-protection.terminal.herdr-nap": "explained_partial",
+    "self-protection.terminal.herdr-pane-run-p-case-x-in-x-nah-nap-esac": "explained_partial",
+    "self-protection.terminal.herdr-pane-run-p-firejail-nah-nap": "explained_partial",
+    "self-protection.terminal.herdr-pane-run-p-for-i-0-i-1-i-do-nah-nap-done": "explained_partial",
+    "self-protection.terminal.herdr-pane-run-p-nah-nap-x": "explained_partial",
+    "self-protection.terminal.herdr-pane-run-p-nah-rule-off-x": "explained_partial",
+    "self-protection.terminal.herdr-pane-run-p-pkexec-nah-nap": "explained_partial",
+    "self-protection.terminal.herdr-pane-run-p-sudo-nah-nap-x": "explained_partial",
+    "self-protection.terminal.herdr-pane-run-p-while-true-do-nah-nap-done": "explained_partial",
+    "self-protection.terminal.herdr-pane-run-p-xargs-nah-nap": "explained_partial",
+    "self-protection.terminal.herdr-pane-send-text-example-pane-nah-nap": "explained_partial",
+    "self-protection.terminal.herdr-pane-send-text-example-pane-nah-nap-all": "explained_partial",
+    "self-protection.terminal.herdr-pane-send-text-example-pane-nah-nap-all-2": "explained_partial",
+    "self-protection.terminal.herdr-pane-send-text-p-eval-nah-nap": "explained_partial",
+    "self-protection.terminal.herdr-pane-send-text-p-for-i-0-i-1-i-do-nah-nap-done": "explained_partial",
+    "self-protection.terminal.herdr-pane-send-text-p-if-nah-nap-then-true-fi": "explained_partial",
+    "self-protection.terminal.herdr-pane-send-text-p-nah-nap": "explained_partial",
+    "self-protection.terminal.herdr-pane-send-text-p-nah-nap-2": "explained_partial",
+    "self-protection.terminal.herdr-pane-send-text-p-nah-nap-3": "explained_partial",
+    "self-protection.terminal.herdr-pane-send-text-p-nah-nap-x": "explained_partial",
+    "self-protection.terminal.herdr-pane-send-text-p-sudo-nah-nap": "explained_partial",
+    "self-protection.terminal.herdr-pane-send-text-p-time-nah-nap": "explained_partial",
+    "self-protection.terminal.launch": "explained_partial",
+    "self-protection.terminal.pwsh-command-herdr-pane-run-example-pane-nah-nap": "explained_partial",
+    "self-protection.terminal.tmux-nap": "explained_partial",
+    "self-protection.terminal.tmux-new-session-d-for-i-0-i-1-i-do-nah-nap-done": "explained_partial",
+    "self-protection.terminal.tmux-send-keys-t-p-for-i-0-i-1-i-do-nah-nap-done-enter": "explained_partial",
+    "self-protection.terminal.tmux-splitw-nah-nap-all": "explained_partial",
+    "self-protection.terminal.usr-bin-herdr-pane-send-text-p-nah-nap-all": "explained_partial",
+    "shell-resolution.custom-ifs-captured-variable-hard-reset": "explained_partial",
+    "shell-resolution.empty-quote-before-scalar-option-value": "missing_effect",
+    "shell-resolution.pwsh-exe-runtime-bypass": "explained_partial",
+    "shell-resolution.substitution-backslash-quoted-bracket": "missing_effect",
+    "startup-code.linked-bashrc-edit-past-input-limit": "explained_partial",
+    "storage-backup-destroy.borg-unknown-option": "explained_partial",
+    "storage-backup-destroy.restic-unknown-option": "explained_partial",
+    "storage-snapshot.rds-db-snapshot-unsupported-preview": "explained_partial",
+    "windows.cmd.runtime-bypass": "explained_partial",
+    "windows.nah-self-protection.posix-path-alias-disable-files-delete": "explained_partial",
+    "windows.nah-self-protection.posix-path-alias-nap": "explained_partial",
+    "windows.nah-self-protection.root-relative-alias-nap": "explained_partial",
+    "windows.pwsh.call-operator-runtime-bypass": "explained_partial",
+    "windows.pwsh.direct-runtime-bypass": "explained_partial",
+    "windows.pwsh.start-process-runtime-bypass": "explained_partial"
+  },
+  "guard_splits": {
+    "infrastructure/cloud-storage-delete": [
+      "infrastructure/cloud-storage-bulk-delete"
+    ],
+    "infrastructure/container-prune": [
+      "infrastructure/container-volume-prune"
+    ],
+    "infrastructure/vault-secret-delete": [
+      "infrastructure/vault-secret-delete-recoverable"
+    ],
+    "machine/outside-workspace-delete": [
+      "machine/outside-home-delete",
+      "machine/outside-workspace-delete-unknown-path"
+    ],
+    "machine/permissions-weaken": [
+      "persistence/setuid-setgid"
+    ],
+    "machine/system-halt": [
+      "machine/system-services-stop"
+    ],
+    "persistence/startup-item-add": [
+      "persistence/startup-service-change"
+    ],
+    "remote-code/force-push": [
+      "remote-code/force-push-leased"
+    ],
+    "remote-code/package-unpublish": [
+      "remote-code/package-publish"
+    ],
+    "remote-code/repo-delete": [
+      "remote-code/remote-ref-delete"
+    ],
+    "untrusted-code/lookalike-package": [
+      "untrusted-code/lookalike-package-any-version"
+    ],
+    "work/branch-delete": [
+      "work/worktree-remove"
+    ],
+    "work/changes-discard": [
+      "work/uncommitted-edits-overwrite"
+    ],
+    "work/files-delete": [
+      "work/project-delete"
+    ],
+    "work/history-rewrite": [
+      "work/history-destroy"
+    ],
+    "work/stash-drop": [
+      "work/stash-clear"
+    ],
+    "work/untracked-clean": [
+      "work/untracked-paths-clean"
+    ]
+  },
+  "guard_silent": {
+    "work/uncommitted-edits-overwrite": [
+      "git-path-discard.pattern-with-modified-match-blocks",
+      "git-worktree-discard.checkout-index-magic-file-name-unobserved-blocks"
+    ],
+    "work/untracked-paths-clean": [
+      "git-clean-force.named-after-whole-with-whole-rule-off-blocks",
+      "git-clean-force.named-command-wrapper-blocks",
+      "git-clean-force.named-dash-c-dir-blocks",
+      "git-clean-force.named-dirs-blocks",
+      "git-clean-force.named-env-wrapper-blocks",
+      "git-clean-force.named-long-force-blocks",
+      "git-clean-force.named-nice-wrapper-blocks",
+      "git-clean-force.named-quiet-blocks",
+      "git-clean-force.named-sh-c-blocks",
+      "git-clean-force.named-short-blocks",
+      "git-clean-force.named-subshell-blocks",
+      "git-clean-force.named-untracked-blocks"
+    ]
   }
 }

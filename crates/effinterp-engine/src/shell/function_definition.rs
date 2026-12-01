@@ -6,8 +6,9 @@ use std::cell::{OnceCell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
-use effinterp_proto::ProvenanceRef;
+use effinterp_proto::{ExecutionNodeRef, ProvenanceRef};
 
+use super::name_tables::AliasDefinition;
 use super::parse::ShellItem;
 use super::referenced_inputs::{CommandHeadPart, ReferencedInputs, referenced_inputs};
 use super::shell_env::ShellEnv;
@@ -25,9 +26,17 @@ pub(super) struct FnEntry {
     /// redefined function must not alias the memo entries of the old body.
     pub(super) id: u64,
     pub(super) body: Rc<Vec<ShellItem>>,
-    pub(super) redirs: Vec<parse::Redir>,
+    /// Where `source` holds the text between the body's braces, which
+    /// reads back as the body (`Shell::function_output`); `None` for a body
+    /// without braces.
+    pub(super) braced_body: Option<lex::ShellSpan>,
+    pub(super) redirs: Vec<parse::ShellRedirection>,
     pub(super) source: Rc<str>,
     pub(super) source_digest: Rc<str>,
+    /// `source` is the root subject's own text (`Shell::spells_subject`).
+    pub(super) spells_subject: bool,
+    /// Execution owning the definition's request-authored source buffer.
+    pub(super) command_walk_source: Option<ExecutionNodeRef>,
     pub(super) scope: Option<ProvenanceRef>,
     /// Variable names expanded directly in this body. Callee variables stay
     /// behind `calls` so definitions do not copy transitive sets quadratically.
@@ -49,26 +58,30 @@ pub(super) struct FnEntry {
     pub(super) export_value: String,
     /// The alias table and `expand_aliases` when the definition was read:
     /// bash expands a body's aliases then, not when the function is called.
-    pub(super) aliases: HashMap<String, (String, u32)>,
+    pub(super) aliases: HashMap<String, AliasDefinition>,
     pub(super) expand_aliases: bool,
 }
 
 pub(super) struct FunctionControl {
     pub(super) names: HashSet<String>,
-    pub(super) graph: crate::control_flow::GraphTemplate,
+    pub(super) graph: crate::control_flow::ControlGraphTemplate,
 }
 
 /// The function entry a parsed `ShellItem::Function` records, with the name
 /// it defines; `None` for any other item. `source` is the script the item was
-/// parsed from, so the body's spans resolve against it.
+/// parsed from, so the body's spans resolve against it; `spells_subject`
+/// says it is the root subject's own text.
+#[allow(clippy::too_many_arguments)]
 fn function_entry(
     item: &ShellItem,
     source: Rc<str>,
     source_digest: Rc<str>,
+    spells_subject: bool,
+    command_walk_source: Option<ExecutionNodeRef>,
     source_origin: Option<String>,
     source_condition: Option<effinterp_proto::Condition>,
     scope: Option<ProvenanceRef>,
-    (aliases, expand_aliases): (HashMap<String, (String, u32)>, bool),
+    (aliases, expand_aliases): (HashMap<String, AliasDefinition>, bool),
 ) -> Option<(String, Rc<FnEntry>)> {
     let ShellItem::Function {
         name,
@@ -84,6 +97,14 @@ fn function_entry(
     let definition = source.get(span.start as usize..span.end as usize)?;
     let body_start = definition.find('{')?;
     let export_value = format!("() {}", &definition[body_start..]);
+    let braced_body = definition
+        .trim_end()
+        .strip_suffix('}')
+        .filter(|inner| inner.len() > body_start)
+        .map(|inner| lex::ShellSpan {
+            start: span.start + body_start as u32 + 1,
+            end: span.start + inner.len() as u32,
+        });
     let refs = inputs.get_or_init(|| referenced_inputs(body));
     Some((
         name.clone(),
@@ -93,9 +114,12 @@ fn function_entry(
             alternatives: Vec::new(),
             id: next_function_id(),
             body: Rc::clone(body),
+            braced_body,
             redirs: redirs.clone(),
             source,
             source_digest,
+            spells_subject,
+            command_walk_source,
             scope,
             vars: Rc::clone(&refs.vars),
             calls: Rc::clone(&refs.calls),
@@ -147,6 +171,8 @@ pub(super) fn imported_function(
         items.as_slice().first()?,
         source,
         source_digest,
+        false,
+        None,
         None,
         None,
         scope,
@@ -185,6 +211,8 @@ impl Shell<'_> {
             item,
             Rc::clone(&env.script),
             Rc::clone(&self.source_digest),
+            self.spells_subject,
+            self.command_walk_source,
             env.script_source.clone(),
             env.source_condition.clone(),
             self.scope,
@@ -204,6 +232,7 @@ impl Shell<'_> {
             env.status = None;
         }
         if !env.readonly_functions.contains(&name) {
+            env.functions_unread_code_may_redefine.remove(&name);
             env.functions.insert(name, entry);
         }
     }
@@ -230,6 +259,7 @@ pub(super) fn defined_functions(items: &[ShellItem], env: &ShellEnv) -> HashSet<
                 ShellItem::Pipeline { .. }
                 | ShellItem::Unsupported { .. }
                 | ShellItem::UnboundedSpawn { .. }
+                | ShellItem::CaseMatch { .. }
                 | ShellItem::UnwalkedExpansion { .. }
                 | ShellItem::ParseError { .. } => {}
             }

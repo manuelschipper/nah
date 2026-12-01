@@ -140,6 +140,30 @@ fn scp_literal_host_with_symbolic_path_keeps_the_concrete_endpoint() {
         } if host == "host" && scheme == "ssh"
     ));
     assert!(!has_operation(&plan, "filesystem.write"));
+
+    let download = shell("scp host:/in ./out --unlisted-option");
+    for source in [
+        "scp --unlisted-option -i --help f host:/out",
+        "scp -7 -i --help -- f host:/out",
+    ] {
+        let upload = shell(source);
+        assert_eq!(
+            effect(&upload, "network.upload").resource,
+            effect(&plan, "network.upload").resource
+        );
+        assert!(has_operation(&upload, "filesystem.read"));
+        assert!(!has_operation(&upload, "filesystem.write"));
+    }
+    assert!(!has_operation(
+        &shell("scp -f f host:/out"),
+        "network.upload"
+    ));
+    assert_eq!(
+        effect(&download, "network.download").resource,
+        effect(&plan, "network.upload").resource
+    );
+    assert!(has_operation(&download, "filesystem.write"));
+    assert!(!has_operation(&download, "network.upload"));
 }
 
 #[test]
@@ -201,6 +225,21 @@ fn rsync_delete_marks_remote_destinations_without_local_deletion() {
         ),
         (
             "rsync -d --delete-before /local/ backup.host:/remote/",
+            "backup.host",
+            "/remote",
+        ),
+        (
+            "rsync --example-option -a --delete /local/ backup.host:/remote/",
+            "backup.host",
+            "/remote",
+        ),
+        (
+            "rsync -a --delete /local/ backup.host:/remote/ --example-option=value",
+            "backup.host",
+            "/remote",
+        ),
+        (
+            "rsync -a --delete --dry-run=false /local/ backup.host:/remote/",
             "backup.host",
             "/remote",
         ),
@@ -358,6 +397,21 @@ fn rsync_trailing_value_flags_preserve_the_destination() {
                 ResourceExpr::Concrete { identity: ResourceIdentity::FsPath { path } } if path.ends_with("pattern"))));
             assert!(plan.boundaries.is_empty());
         }
+    }
+    for args in [
+        "-a source/ host:/dst -V",
+        "-aV source/ host:/dst",
+        "-V -a source/ host:/dst",
+    ] {
+        let plan = shell(&format!("rsync {args}"));
+        assert!(has_operation(&plan, "network.upload"), "{args}");
+        assert!(plan.boundaries.is_empty(), "{args}");
+    }
+    for args in ["-V", "-VV", "-avV", "--version"] {
+        let plan = shell(&format!("rsync {args}"));
+        assert!(!has_operation(&plan, "network.upload"), "{args}");
+        assert!(!has_operation(&plan, "filesystem.read"), "{args}");
+        assert!(plan.boundaries.is_empty(), "{args}");
     }
 }
 
@@ -627,6 +681,31 @@ fn socket_streams_preserve_direction_and_scans_carry_no_payload() {
             false,
             false,
         ),
+        (
+            vec!["ncat", "--made-up", "remote.example", "4444"],
+            true,
+            true,
+            false,
+        ),
+        (
+            vec!["ncat", "--made-up", "--version", "remote.example", "4444"],
+            true,
+            true,
+            false,
+        ),
+        (
+            vec!["nc", "--made-up", "-h", "remote.example", "4444"],
+            true,
+            true,
+            false,
+        ),
+        (
+            vec!["ncat", "-7", "--", "remote.example", "4444"],
+            true,
+            true,
+            false,
+        ),
+        (vec!["nc", "-7", "-l", "--", "4444"], true, true, true),
     ] {
         let plan = Engine::new()
             .with_causality_detail(true)
@@ -696,6 +775,15 @@ fn socket_streams_preserve_direction_and_scans_carry_no_payload() {
     for argv in [
         vec!["nc", "-h", "remote.example", "4444"],
         vec!["ncat", "--help"],
+        vec!["nc", "--made-up=1", "-h", "remote.example", "4444"],
+        vec![
+            "ncat",
+            "--made-up",
+            "-v",
+            "--version",
+            "remote.example",
+            "4444",
+        ],
         vec!["nc", "-z", "-l", "4444"],
         vec!["nc", "-e", "/bin/sh"],
         vec!["nc", "remote.example"],
@@ -704,7 +792,9 @@ fn socket_streams_preserve_direction_and_scans_carry_no_payload() {
         vec!["ncat", "-4", "::1", "4444"],
         vec!["nc", "-6", "127.0.0.1", "4444"],
         vec!["ncat", "--recv-only=false", "remote.example", "4444"],
-        vec!["ncat", "--made-up", "remote.example", "4444"],
+        vec!["ncat", "--sctp", "remote.example", "4444"],
+        vec!["nc", "-l", "--apple-ecn", "enable", "4242"],
+        vec!["nc", "-l", "--apple-ec", "enable", "4242"],
     ] {
         let plan = exec(&argv);
         assert!(

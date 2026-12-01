@@ -87,6 +87,46 @@ fn kubernetes<'a>(plan: &'a Plan, op: &str) -> Vec<&'a ResourceIdentity> {
         })
         .collect()
 }
+
+#[test]
+fn kubectl_copy_keeps_the_local_and_namespaced_pod_roles_across_an_unknown_option() {
+    let plan = analyze(
+        &[
+            "kubectl",
+            "--sample-option",
+            "-n",
+            "preview",
+            "cp",
+            "./payload",
+            "pod:/target",
+        ],
+        &[],
+    );
+    assert!(plan.effects.iter().any(|effect| {
+        effect.operation.as_str() == "filesystem.read"
+            && matches!(&effect.resource, ResourceExpr::Concrete { identity: ResourceIdentity::FsPath { path } } if path == "/work/payload")
+    }));
+    let remote = plan
+        .effects
+        .iter()
+        .find(|effect| effect.operation.as_str() == "container.copy")
+        .unwrap();
+    assert!(matches!(remote.resource, ResourceExpr::Unresolved { .. }));
+    assert_eq!(
+        remote.attributes.get("namespace"),
+        Some(&AttrValue::String("preview".into()))
+    );
+    assert_eq!(
+        remote.attributes.get("pod"),
+        Some(&AttrValue::String("pod".into()))
+    );
+    assert!(
+        plan.boundaries
+            .iter()
+            .any(|boundary| boundary.reason.as_str() == "unrecognized_arguments")
+    );
+}
+
 const MANIFEST: &str = include_str!("../fixtures/infrastructure/objects.yaml");
 
 #[test]
@@ -305,20 +345,28 @@ fn kubernetes_bad_sources_and_arguments_keep_partial_operation_evidence() {
     for argv in [
         vec!["kubectl", "delete", "-f", "missing.yaml"],
         vec!["kubectl", "delete", "-f", "-"],
-        vec!["kubectl", "delete", "pod", "--unknown", "not-a-name"],
         vec!["kubectl", "delete", "-k", "directory"],
     ] {
         let plan = analyze(&argv, &[]);
-        assert_eq!(
-            has(&plan, "container.resource.delete"),
-            !argv.contains(&"--unknown")
-        );
+        assert!(has(&plan, "container.resource.delete"));
         assert!(kubernetes(&plan, "container.resource.delete").is_empty());
         assert!(plan.boundaries.iter().any(|boundary| {
             boundary.class == effinterp_proto::BoundaryClass::Unresolved
                 && boundary.reason == effinterp_proto::BoundaryReason::PARTIAL_ANALYSIS
         }));
     }
+    // An option the model does not list keeps the delete the other words name.
+    let unknown = analyze(
+        &["kubectl", "delete", "pod", "--unknown", "not-a-name"],
+        &[],
+    );
+    assert!(has(&unknown, "container.resource.delete"));
+    assert!(
+        unknown
+            .boundaries
+            .iter()
+            .any(|boundary| boundary.reason.as_str() == "unrecognized_arguments")
+    );
     // A documented value option left without an argument is rejected while the
     // command line is parsed, so no kubeconfig, request or cluster evidence exists.
     let missing_value = analyze(&["kubectl", "delete", "pod", "--namespace"], &[]);
@@ -497,12 +545,40 @@ fn terraform_and_tofu_distinguish_plans_mutations_and_opaque_saved_plans() {
 fn destructive_effects_do_not_appear_for_dry_run_or_targeted_iac() {
     for args in [
         vec!["terraform", "destroy", "-target", "aws_instance.web"],
-        vec!["terraform", "apply", "-destroy", "-target=module.web"],
-        vec!["tofu", "apply", "-destroy", "-exclude", "module.keep"],
+        vec![
+            "terraform",
+            "apply",
+            "-destroy",
+            "--prospective-option",
+            "-target=module.web",
+        ],
+        vec![
+            "tofu",
+            "--prospective-option",
+            "apply",
+            "-destroy",
+            "-exclude",
+            "module.keep",
+        ],
         vec![
             "terraform",
             "destroy",
             "-target=module.web[0].aws_instance.api[\"blue\"]",
+        ],
+        vec![
+            "terraform",
+            "destroy",
+            "-target=module.web[0].resource.terraform_data.fixture[\"blue\"]",
+        ],
+        vec![
+            "tofu",
+            "destroy",
+            "-target=ephemeral.random_password.fixture",
+        ],
+        vec![
+            "tofu",
+            "destroy",
+            "-exclude=module.web.ephemeral.random_password.fixture",
         ],
     ] {
         let plan = analyze(
@@ -532,6 +608,13 @@ fn destructive_effects_do_not_appear_for_dry_run_or_targeted_iac() {
     }
     for args in [
         vec![
+            "tofu",
+            "destroy",
+            "-target=module.web",
+            "-exclude=module.keep",
+        ],
+        vec!["tofu", "apply", "saved.plan"],
+        vec![
             "terraform",
             "apply",
             "-destroy",
@@ -539,14 +622,29 @@ fn destructive_effects_do_not_appear_for_dry_run_or_targeted_iac() {
         ],
         vec![
             "tofu",
-            "destroy",
-            "-target=module.web",
-            "-exclude=module.keep",
+            "apply",
+            "-replace=module.web.terraform_data.fixture",
+            "-destroy",
         ],
+    ] {
+        let plan = analyze(
+            &args,
+            &[("work/main.tf", "resource \"aws_instance\" \"web\" {}")],
+        );
+        assert!(!has(&plan, "cloud.resource.delete"), "{args:?}");
+    }
+    for args in [
+        vec!["terraform", "destroy", "--bogus"],
         vec!["terraform", "destroy", "-target=module"],
+        vec!["terraform", "destroy", "-target=var.fixture"],
+        vec![
+            "terraform",
+            "apply",
+            "-destroy",
+            "-replace=invalid..address",
+        ],
         vec!["terraform", "destroy", "-target=aws_instance.web[each.key]"],
         vec!["terraform", "destroy", "-target=aws_instance.web.extra"],
-        vec!["terraform", "destroy", "--bogus"],
         vec!["terraform", "destroy", "-minimal-refresh=invalid"],
         vec!["terraform", "destroy", "-minimal-refresh", "-refresh=false"],
         vec!["terraform", "destroy", "-policies"],
@@ -557,15 +655,6 @@ fn destructive_effects_do_not_appear_for_dry_run_or_targeted_iac() {
         vec!["terraform", "destroy", "-parallelism=08"],
         vec!["terraform", "destroy", "-var", "name =value"],
         vec!["tofu", "destroy", "-var", "name =value"],
-        vec!["tofu", "apply", "saved.plan"],
-    ] {
-        let plan = analyze(
-            &args,
-            &[("work/main.tf", "resource \"aws_instance\" \"web\" {}")],
-        );
-        assert!(!has(&plan, "cloud.resource.delete"), "{args:?}");
-    }
-    for args in [
         vec!["terraform", "destroy", "-parallelism=0x4"],
         vec!["terraform", "destroy", "-var", "name=value"],
         vec!["tofu", "destroy", "-var", "name=value"],
@@ -578,14 +667,6 @@ fn destructive_effects_do_not_appear_for_dry_run_or_targeted_iac() {
         vec!["kubectl", "delete", "pod", "api", "--dry-run=server"],
         vec!["kubectl", "delete", "pod", "api", "--dry-run", "$MODE"],
         vec!["kubectl", "delete", "pod", "api", "--dry-run", "none"],
-        vec![
-            "kubectl",
-            "delete",
-            "pod",
-            "api",
-            "--unknown",
-            "--dry-run=none",
-        ],
         vec!["kubectl", "delete", "pods", "--all=garbage"],
         vec!["kubectl", "delete", "pod", "api", "--namespace=--help"],
         vec![
@@ -601,6 +682,19 @@ fn destructive_effects_do_not_appear_for_dry_run_or_targeted_iac() {
         let plan = analyze(&args, &[]);
         assert!(!has(&plan, "container.resource.delete"), "{args:?}");
     }
+    // `--dry-run=none` is a real request; an unknown option beside it keeps it.
+    let unknown = analyze(
+        &[
+            "kubectl",
+            "delete",
+            "pod",
+            "api",
+            "--unknown",
+            "--dry-run=none",
+        ],
+        &[],
+    );
+    assert!(has(&unknown, "container.resource.delete"));
     let plan = analyze(
         &["kubectl", "delete", "namespace", "prod", "--dry-run=none"],
         &[],
@@ -712,6 +806,50 @@ fn ordinary_apply_delete_is_not_whole_stack_destroy() {
 #[test]
 fn terraform_and_terragrunt_require_a_proven_whole_stack_destroy_request() {
     for argv in [
+        vec!["terraform", "destroy", "-invoke"],
+        vec!["terraform", "destroy", "-invoke="],
+        vec!["terraform", "destroy", "-target="],
+        vec!["terraform", "destroy", "-target", "invalid..address"],
+        vec!["terraform", "apply", "-destroy", "-replace="],
+        vec!["tofu", "destroy", "-target"],
+        vec!["tofu", "apply", "-destroy", "-exclude", "invalid..address"],
+        vec!["terraform", "apply", "-destroy", "-invoke=example.action"],
+        vec!["terraform", "destroy", "-invoke=module.example"],
+        vec!["terraform", "destroy", "-invoke=action.example.job.extra"],
+        vec![
+            "terraform",
+            "destroy",
+            "-invoke=action.example.job[each.key]",
+        ],
+        vec!["tofu", "--help", "--help=false", "destroy"],
+        vec!["tofu", "--version", "--version=0", "destroy"],
+        vec!["terraform", "destroy", "--bogus"],
+        vec!["terraform", "destroy", "-parallelism=08"],
+        vec!["terraform", "destroy", "--destroy"],
+        vec!["terraform", "destroy", "--no-color"],
+        vec!["terraform", "destroy", "-allow-deferral"],
+        vec!["tofu", "destroy", "--concise"],
+        vec!["tofu", "destroy", "--consolidate-errors"],
+        vec!["tofu", "destroy", "--consolidate-warnings=false"],
+        vec!["tofu", "destroy", "--deprecation=module:none"],
+        vec!["tofu", "destroy", "-concise=false"],
+        vec!["tofu", "destroy", "-json", "-json-into=out.json"],
+        vec![
+            "terraform",
+            "--prospective-option",
+            "destroy",
+            "-lock=false",
+        ],
+        vec![
+            "tofu",
+            "apply",
+            "--prospective-option",
+            "-destroy=1",
+            "-lock-timeout",
+            "5s",
+        ],
+        vec!["tofu", "destroy", "--help=false", "--prospective-option"],
+        vec!["tofu", "destroy", "-var-file", "--help"],
         vec!["terraform", "destroy"],
         vec!["terraform", "apply", "-destroy"],
         vec!["terraform", "apply", "--destroy", "--auto-approve"],
@@ -760,21 +898,44 @@ fn terraform_and_terragrunt_require_a_proven_whole_stack_destroy_request() {
             && effect.request_assurance == RequestAssurance::Conservative
     }));
     for argv in [
-        vec!["terraform", "plan", "-destroy"],
+        vec![
+            "terraform",
+            "apply",
+            "-destroy",
+            "-invoke=action.example.job",
+        ],
+        vec![
+            "terraform",
+            "destroy",
+            "-invoke",
+            "module.example[*].action.provider.job[0]",
+        ],
+        vec!["tofu", "--help=true", "--prospective-option", "destroy"],
+        vec!["tofu", "--version=1", "destroy"],
+        vec!["tofu", "--help=0", "-help", "destroy"],
+        vec!["tofu", "-version=false", "--version=true", "destroy"],
+        vec!["terraform", "--prospective-option", "plan", "-destroy"],
+        vec!["terraform", "destroy", "--prospective-option", "--help"],
+        vec!["tofu", "--version", "--prospective-option", "destroy"],
+        vec!["tofu", "destroy", "--prospective-option", "--help"],
+        vec!["terraform", "apply", "-input", "false", "-destroy"],
+        vec![
+            "terraform",
+            "apply",
+            "-destroy",
+            "saved.plan",
+            "--prospective-option",
+        ],
         vec!["terraform", "destroy", "-target", "aws_instance.web"],
-        vec!["terraform", "destroy", "--bogus"],
-        vec!["terraform", "destroy", "-parallelism=08"],
+        vec![
+            "terraform",
+            "destroy",
+            "-target",
+            "aws_instance.web",
+            "-target=",
+        ],
         vec!["terraform", "destroy", "--", "extra"],
         vec!["terraform", "--", "destroy"],
-        vec!["terraform", "destroy", "--destroy"],
-        vec!["terraform", "destroy", "--no-color"],
-        vec!["terraform", "destroy", "-allow-deferral"],
-        vec!["tofu", "destroy", "--concise"],
-        vec!["tofu", "destroy", "--consolidate-errors"],
-        vec!["tofu", "destroy", "--consolidate-warnings=false"],
-        vec!["tofu", "destroy", "--deprecation=module:none"],
-        vec!["tofu", "destroy", "-concise=false"],
-        vec!["tofu", "destroy", "-json", "-json-into=out.json"],
     ] {
         let plan = analyze(&argv, &[]);
         assert!(
@@ -837,6 +998,7 @@ fn terraform_and_terragrunt_require_a_proven_whole_stack_destroy_request() {
 
     for argv in [
         vec!["terragrunt", "destroy"],
+        vec!["terragrunt", "--prospective-option", "destroy"],
         vec!["terragrunt", "run", "destroy"],
         vec!["terragrunt", "run", "--", "destroy", "-auto-approve"],
         vec!["terragrunt", "--terragrunt-working-dir", "unit", "destroy"],
@@ -910,7 +1072,7 @@ fn terraform_and_terragrunt_require_a_proven_whole_stack_destroy_request() {
         &["terragrunt", "destroy", "--terragrunt-future-option"],
         &[],
     );
-    assert!(!has(&unknown, "cloud.resource.delete"));
+    assert!(has(&unknown, "cloud.resource.delete"));
     assert!(unknown.boundaries.iter().any(|boundary| {
         boundary.reason == effinterp_proto::BoundaryReason::UNRECOGNIZED_ARGUMENTS
             && boundary
@@ -1083,8 +1245,6 @@ fn pulumi_exact_assurance_tracks_literal_destroy_selection_controls() {
     for argv in [
         vec!["pulumi", "destroy", "--preview-only"],
         vec!["pulumi", "destroy", "--help"],
-        vec!["pulumi", "destroy", "--unknown"],
-        vec!["pulumi", "destroy", "--yes=bogus"],
         vec!["pulumi", "destroy", "--target="],
         vec!["pulumi", "destroy", "--exclude="],
         vec!["pulumi", "destroy", "extra"],
@@ -1146,10 +1306,8 @@ fn pulumi_exact_assurance_tracks_literal_destroy_selection_controls() {
         vec!["pulumi", "destroy", "--verbose=08"],
         vec!["pulumi", "destroy", "--verbose=9223372036854775808"],
         vec!["pulumi", "destroy", "--color=invalid"],
-        vec!["pulumi", "destroy", "--refresh=invalid"],
         vec!["pulumi", "destroy", "-r", "false"],
         vec!["pulumi", "destroy", "-c"],
-        vec!["pulumi", "destroy", "--suppress-permalink=invalid"],
         vec!["pulumi", "--version", "destroy"],
         vec!["pulumi", "--version=false", "--version", "destroy"],
         vec!["pulumi", "destroy", "--otel-traces"],
@@ -1183,6 +1341,18 @@ fn pulumi_exact_assurance_tracks_literal_destroy_selection_controls() {
     ] {
         let plan = analyze(&argv, &[]);
         assert!(!has(&plan, "cloud.resource.delete"), "{argv:?}");
+        assert!(!plan.boundaries.is_empty(), "{argv:?}");
+    }
+    // pflag refuses an unknown option or a Boolean value it cannot parse;
+    // the model's option list may lag Pulumi's, so the destroy stays.
+    for argv in [
+        vec!["pulumi", "destroy", "--unknown"],
+        vec!["pulumi", "destroy", "--yes=bogus"],
+        vec!["pulumi", "destroy", "--refresh=invalid"],
+        vec!["pulumi", "destroy", "--suppress-permalink=invalid"],
+    ] {
+        let plan = analyze(&argv, &[]);
+        assert!(has(&plan, "cloud.resource.delete"), "{argv:?}");
         assert!(!plan.boundaries.is_empty(), "{argv:?}");
     }
 
@@ -1239,7 +1409,7 @@ fn terraform_cli_argument_environment_requires_safe_literal_grammar() {
         &["terraform", "destroy"],
         &[("TF_CLI_ARGS_destroy", "-bogus")],
     );
-    assert!(!plan.effects.iter().any(|effect| {
+    assert!(plan.effects.iter().any(|effect| {
         effect.operation.as_str() == "cloud.resource.delete"
             && effect.attributes.get("whole_stack") == Some(&effinterp_proto::AttrValue::Bool(true))
     }));
@@ -1368,39 +1538,122 @@ fn terraform_cli_argument_environment_requires_safe_literal_grammar() {
 }
 
 #[test]
-fn terraform_separated_chdir_is_not_certified() {
-    // A -chdir without a directory, a second -chdir left in front of the
-    // subcommand, and a version flag each stop terraform before it reads
-    // configuration or starts a provider, so no cloud request or provider
-    // boundary may survive.
+fn infrastructure_destroy_distinguishes_unresolved_selectors_from_rejected_values() {
+    for (source, scope) in [
+        ("terraform destroy", None),
+        ("terraform destroy -target", None),
+        ("tofu destroy -exclude=", None),
+        ("terraform apply -destroy -replace=", None),
+        ("terraform destroy -target=not..an..address", None),
+        ("address=; terraform destroy -target=\"$address\"", None),
+        ("terraform destroy -target=\"$1\"", Some("unknown")),
+        (
+            "terraform destroy -target=\"module.${ENV}.terraform_data.fixture\"",
+            Some("unknown"),
+        ),
+        (
+            "address=$(cat ./absent.txt); tofu destroy -exclude=\"$address\"",
+            Some("unknown"),
+        ),
+        (
+            "read -r address; terraform apply -destroy -replace \"$address\"",
+            Some("unknown"),
+        ),
+        (
+            "terraform destroy -target=module.net.terraform_data.fixture[0]",
+            Some("unknown"),
+        ),
+        (
+            "tofu destroy -exclude terraform_data.fixture[0]",
+            Some("unknown"),
+        ),
+        (
+            "terraform destroy -target=terraform_data.first -target=terraform_data.second[0]",
+            Some("unknown"),
+        ),
+        (
+            "terraform destroy -target='module.net.terraform_data.fixture[0]'",
+            Some("target"),
+        ),
+    ] {
+        let plan = Engine::new()
+            .analyze(&Subject::Shell {
+                source: source.into(),
+                cwd: Some("/work".into()),
+                context: effinterp_proto::HostContext {
+                    shell_arguments_empty: true,
+                    env_unset: ["ENV".into()].into(),
+                    ..Default::default()
+                },
+            })
+            .unwrap();
+        validate_plan(&plan).unwrap();
+        let deletes: Vec<_> = plan
+            .effects
+            .iter()
+            .filter(|effect| effect.operation.as_str() == "cloud.resource.delete")
+            .collect();
+        assert_eq!(deletes.len(), 1, "{source}");
+        let delete = deletes[0];
+        assert_eq!(
+            delete.attributes.get("whole_stack"),
+            Some(&AttrValue::Bool(scope.is_none())),
+            "{source}"
+        );
+        assert_eq!(
+            delete.attributes.get("selection"),
+            scope.map(|scope| AttrValue::String(scope.into())).as_ref(),
+            "{source}"
+        );
+        assert_eq!(
+            delete.request_assurance,
+            if scope.is_some() {
+                RequestAssurance::Conservative
+            } else {
+                RequestAssurance::Exact
+            },
+            "{source}"
+        );
+    }
+}
+
+#[test]
+fn infrastructure_global_options_preserve_the_selected_configuration_root() {
     for argv in [
-        vec!["terraform", "-chdir", "/tmp/config", "destroy"],
-        vec!["terraform", "-chdir=one", "-chdir=two", "destroy"],
+        vec!["terraform", "-chdir", "config", "destroy"],
         vec!["terraform", "destroy", "-var", "-v"],
+        vec!["tofu", "-version", "destroy"],
     ] {
         let plan = analyze(&argv, &[]);
+        assert!(!has(&plan, "cloud.resource.delete"), "{argv:?}");
         assert!(
-            !plan
-                .effects
-                .iter()
-                .any(|effect| effect.operation.as_str().starts_with("cloud.")),
-            "{argv:?}"
-        );
-        assert!(
-            !plan
-                .boundaries
-                .iter()
-                .any(|boundary| boundary.reason == effinterp_proto::BoundaryReason::PROVIDER_IO),
+            !plan.boundaries.iter().any(|boundary| {
+                boundary.reason == effinterp_proto::BoundaryReason::PROVIDER_IO
+            }),
             "{argv:?}"
         );
     }
-    // The last -chdir=DIR still selects the configuration root it names.
-    let plan = analyze(&["terraform", "-chdir=environments/dev", "destroy"], &[]);
-    assert!(
-        plan.effects
-            .iter()
-            .any(|effect| effect.operation.as_str() == "cloud.resource.delete")
-    );
+    for argv in [
+        vec![
+            "terraform",
+            "--prospective-option",
+            "-chdir=one",
+            "-chdir=unit",
+            "destroy",
+        ],
+        vec!["tofu", "--prospective-option", "-chdir", "unit", "destroy"],
+    ] {
+        let plan = analyze(&argv, &[]);
+        assert!(plan.effects.iter().any(|effect| {
+            effect.operation.as_str() == "cloud.resource.delete"
+                && matches!(
+                    &effect.resource,
+                    ResourceExpr::Concrete {
+                        identity: ResourceIdentity::ManagedInfrastructure { configuration_root, .. }
+                    } if effinterp_proto::display_resource(configuration_root) == "fs:/work/unit"
+                )
+        }), "{argv:?}");
+    }
 }
 
 #[test]
@@ -1547,6 +1800,13 @@ fn terraform_option_values_follow_the_cli_grammar() {
             "-allow-deferral=false",
         ],
         vec!["tofu", "apply", "-destroy=true", "-auto-approve=true"],
+        vec![
+            "tofu",
+            "destroy",
+            "--deprecation",
+            "module:none",
+            "--compact-warnings=false",
+        ],
         vec!["terraform", "destroy", "-auto-approve=false"],
         vec![
             "tofu",
@@ -1575,14 +1835,15 @@ fn terraform_option_values_follow_the_cli_grammar() {
             "-allow-deferral",
         ],
         vec!["terraform", "destroy", "-auto-approve=maybe"],
-        vec!["tofu", "destroy", "-compact-warnings=false"],
         vec!["terraform", "destroy", "-show-sensitive"],
     ] {
         let plan = analyze(&argv, &[]);
         assert!(
-            !plan.effects.iter().any(|effect| {
+            plan.effects.iter().any(|effect| {
                 effect.operation.as_str() == "cloud.resource.delete"
                     && effect.request_assurance == RequestAssurance::Exact
+            }) && plan.boundaries.iter().any(|boundary| {
+                boundary.reason == effinterp_proto::BoundaryReason::PARTIAL_ANALYSIS
             }),
             "{argv:?}"
         );
@@ -1696,16 +1957,17 @@ fn kubectl_short_option_clusters_and_global_options_reach_the_delete() {
         delete.attributes.get("all_namespaces"),
         Some(&AttrValue::Bool(true))
     );
-    // A selector option with no value and an unknown shorthand stop the parse.
-    for argv in [
-        vec!["kubectl", "delete", "pods", "-Ail"],
-        vec!["kubectl", "delete", "pods", "-Qlapp=web"],
-    ] {
-        assert!(
-            !has(&analyze(&argv, &[]), "container.resource.delete"),
-            "{argv:?}"
-        );
-    }
+    // An unknown shorthand keeps its word whole, so the delete stays without
+    // the selector inside it.
+    assert!(has(
+        &analyze(&["kubectl", "delete", "pods", "-Qlapp=web"], &[]),
+        "container.resource.delete"
+    ));
+    // A selector option with no value stops the parse.
+    assert!(!has(
+        &analyze(&["kubectl", "delete", "pods", "-Ail"], &[]),
+        "container.resource.delete"
+    ));
 }
 
 #[test]
@@ -1742,6 +2004,16 @@ fn databricks_deletes_read_the_effective_force_through_pflag_syntax() {
     let cases = [
         (
             vec!["catalogs", "delete", "analytics", "--force"],
+            Some(("analytics", false)),
+        ),
+        (
+            vec![
+                "--prospective-option",
+                "catalogs",
+                "delete",
+                "analytics",
+                "--force",
+            ],
             Some(("analytics", false)),
         ),
         (
@@ -1827,9 +2099,12 @@ fn databricks_deletes_read_the_effective_force_through_pflag_syntax() {
         (vec!["--", "catalogs", "delete", "analytics"], None),
         (
             vec!["catalogs", "delete", "analytics", "--force=maybe"],
-            None,
+            Some(("analytics", true)),
         ),
-        (vec!["catalogs", "delete", "analytics", "--debug=on"], None),
+        (
+            vec!["catalogs", "delete", "analytics", "--debug=on"],
+            Some(("analytics", true)),
+        ),
         // Help is one Boolean, `--help` or `-h`, whose final value decides.
         (
             vec!["catalogs", "delete", "analytics", "--force", "--help=false"],
@@ -1927,7 +2202,7 @@ fn databricks_deletes_read_the_effective_force_through_pflag_syntax() {
         ),
         (
             vec!["catalogs", "delete", "analytics", "--force", "--profile"],
-            None,
+            Some(("analytics", false)),
         ),
         // Shorthand letters cluster: `-hh=false` is `-h -h=false`, and
         // `-hpdefault` is `-h -p default`.
@@ -1959,11 +2234,11 @@ fn databricks_deletes_read_the_effective_force_through_pflag_syntax() {
         ),
         (
             vec!["catalogs", "delete", "analytics", "--force", "-hh=maybe"],
-            None,
+            Some(("analytics", false)),
         ),
         (
             vec!["catalogs", "delete", "analytics", "--force", "-hx"],
-            None,
+            Some(("analytics", false)),
         ),
         // Cobra finds the command words before parsing, taking the word after
         // a flag it does not yet know as that flag's value.
@@ -1986,7 +2261,7 @@ fn databricks_deletes_read_the_effective_force_through_pflag_syntax() {
         ),
         (
             vec!["catalogs", "delete", "analytics", "--force", "-obanana"],
-            None,
+            Some(("analytics", false)),
         ),
         (
             vec![
@@ -1998,7 +2273,7 @@ fn databricks_deletes_read_the_effective_force_through_pflag_syntax() {
                 "banana",
                 "--output=json",
             ],
-            None,
+            Some(("analytics", false)),
         ),
     ];
     for (args, expected) in cases {

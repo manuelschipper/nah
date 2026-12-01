@@ -1,0 +1,21 @@
+[
+  {"program":"age","role":"decoder","mode":"age","source":"age(1)","note":"Decryption writes plaintext. With unknown options it remains possible unless an encryption-only option rules it out."},
+  {"program":"ansible-vault","role":"decoder","mode":"first_non_option","arguments":[["view"],["decrypt"]],"source":"ansible-vault(1)","note":"The view and decrypt subcommands can emit plaintext from a vault; other subcommands do not select that mode."},
+  {"program":"b64decode","role":"decoder","source":"b64decode(1), BSD","note":"Decodes supplied base64 text."},
+  {"program":"basenc","role":"decoder","source":"basenc(1), GNU coreutils","note":"Transforms supplied text, including base encodings in decode mode."},
+  {"program":"brotli","role":"decoder","mode":"decompress","source":"brotli(1)","note":"The decompress switch selects stored bytes as input, including with a short-option cluster."},
+  {"program":"ccat","role":"decoder","source":"ccrypt(1)","note":"The ccrypt alias for writing decrypted data to stdout."},
+  {"program":"ccdecrypt","role":"decoder","source":"ccrypt(1)","note":"The ccrypt alias that selects decryption."},
+  {"program":"ccrypt","role":"decoder","mode":"ccrypt","source":"ccrypt(1)","note":"The last mode option wins. Decrypt, cat and unixcrypt can recover plaintext."},
+  {"program":"dc","role":"decoder","source":"dc(1), GNU bc","note":"Evaluates input and can print results, including strings."},
+  {"program":"gpg","role":"decoder","mode":"gpg","source":"gpg(1), GnuPG","note":"With no command GnuPG infers an operation from its input. Verify can copy signed data when an output is requested."},
+  {"program":"gpg2","role":"decoder","mode":"gpg","source":"gpg2(1), GnuPG","note":"Uses the GnuPG command grammar, including inferred decryption and verify with an output."},
+  {"program":"iconv","role":"decoder","source":"iconv(1)","note":"Transcodes supplied bytes into text."},
+  {"program":"jot","role":"decoder","source":"jot(1), BSD","note":"Generates output from a supplied format and operands."},
+  {"program":"lzip","role":"decoder","mode":"decompress","source":"lzip(1)","note":"Decompress mode recovers stored bytes."},
+  {"program":"lzop","role":"decoder","mode":"extract_or_decompress","source":"lzop(1)","note":"Decompress, uncompress and extract modes recover stored bytes."},
+  {"program":"m4","role":"decoder","source":"m4(1)","note":"Expands input macros into output text."},
+  {"program":"plzip","role":"decoder","mode":"decompress","source":"plzip(1)","note":"Decompress mode recovers stored bytes."},
+  {"program":"rage","role":"decoder","mode":"age","source":"rage(1)","note":"Uses the age decryption grammar. Encryption modes do not recover the stored plaintext."},
+  {"program":"scrypt","role":"decoder","mode":"first_operand","arguments":[["dec"]],"source":"scrypt(1)","note":"Only the dec subcommand selects decryption."}
+]

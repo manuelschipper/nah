@@ -1,0 +1,163 @@
+summary = "Blocks destroying Git recovery history and forced rewrites that bypass Git checks."
+
+replaces = ["git-recovery-destroy", "git-rewrite-force"]
+
+description = '''
+This rule blocks immediate pruning of unreachable objects and immediate
+reflog expiry across all refs. Configuration that makes a plain `git gc`
+prune immediately counts too. It also blocks `git filter-repo --force`
+that bypasses the fresh-clone check. The `git filter-branch --force -- --all`
+example blocks when Git reports an earlier backup or Nah cannot establish
+whether one exists. It is outside this rule when Git confirms there is no
+backup to overwrite.
+
+`work/history-rewrite` covers other rewrites, including rebases and amends,
+when enabled.
+
+'''
+
+limits = '''
+Nah cannot tell whether unreachable commits still matter. It does not read
+reflogs or unreachable objects, so immediate expiry across all refs and
+immediate pruning block regardless of what they would remove. Nah cannot
+tell a private feature branch from shared history, or a throwaway fresh clone,
+where forcing is safe, from the user's working repository. When it cannot
+tell which expiry or prune setting wins, or cannot resolve an operation's
+mode, the call delegates with a coverage gap.
+
+'''
+
+default_reason = '''
+It is on by default because immediate pruning and reflog expiry across all
+refs can remove the only recovery path, and forced rewrites bypass Git's
+checks. `work/history-rewrite` covers other rewrites, an everyday
+workflow whose risk depends on whether the history is shared.
+`work/stash-clear` covers clearing the stash, `work/git-internals-modify`
+covers deleting `.git/objects` directly, and `remote-code/force-push`
+covers publishing rewritten history.
+'''
+
+kind = "mistake"
+
+next_step = "Let Git expire its reflog and objects on its own schedule, and rewrite without forcing past Git's checks."
+
+[[blocks]]
+row = "git-recovery-destroy.reflog-expire-all-now"
+why = "--expire=now drops every reflog entry of every ref at once."
+tui = true
+
+[[blocks]]
+row = "git-recovery-destroy.gc-prune-now"
+why = "--prune=now deletes unreachable commits immediately, with no grace period."
+tui = true
+
+[[blocks]]
+row = "git-recovery-destroy.prune-expire-now"
+why = "--expire=now prunes every unreachable object right away."
+
+[[blocks]]
+row = "git-recovery-destroy.static-prune-config"
+why = "gc.pruneExpire=now makes plain gc prune immediately."
+
+[[blocks]]
+row = "git-recovery-destroy.repack-all-delete"
+why = "-a -d repacks without unreachable objects and deletes the old packs."
+
+[[blocks]]
+row = "git-rewrite-force.filter-branch-force-over-backup-blocks"
+why = "Git reports an earlier backup. --force would overwrite it."
+
+[[blocks]]
+row = "git-rewrite-force.filter-repo"
+why = "--force skips filter-repo's fresh-clone safety check."
+tui = true
+
+[[blocks]]
+row = "git-rewrite-force.sudo-wrapper"
+why = "sudo still runs filter-repo with --force."
+tui = true
+
+[[blocks]]
+row = "git-rewrite-force.filter-branch-force"
+why = "-f is the short form of --force."
+
+[[blocks]]
+row = "git-rewrite-force.filter-repo-force-last"
+why = "--force may come after the other options."
+
+[[blocks]]
+row = "git-rewrite-force.filter-repo-replace-text-help"
+why = "In --replace-text=--help, --help is the option's value, so --force still applies."
+
+[[blocks]]
+row = "git-rewrite-force.variable-path"
+why = "Whatever $DIR holds, --force bypasses the safety check."
+
+[[blocks]]
+row = "git-rewrite-force.empty-path-rename-delegates"
+why = "An empty rename is invalid. Nah still checks the forced history rewrite."
+
+[[passes]]
+row = "git-history-rewrite.rebase-abort-delegates"
+why = "--abort restores the branch to where the rebase started."
+cause = "out-of-scope"
+
+[[passes]]
+row = "git-history-rewrite.gc-plain-delegates"
+why = "Plain gc keeps unreachable objects inside the default grace period."
+cause = "out-of-scope"
+
+[[passes]]
+row = "git-history-rewrite.gc-no-prune-delegates"
+why = "The later --no-prune cancels the pruning date."
+cause = "out-of-scope"
+
+[[passes]]
+row = "git-history-rewrite.merge-ff-only-delegates"
+why = "--ff-only only moves the branch forward and rewrites nothing."
+cause = "out-of-scope"
+
+[[passes]]
+row = "git-history-rewrite.pull-no-rebase-last-delegates"
+why = "The last option, --no-rebase, makes the pull a merge."
+cause = "out-of-scope"
+
+[[passes]]
+row = "git-history-rewrite.amend-message-delegates"
+why = "HEAD's reflog keeps the amended commit."
+cause = "out-of-scope"
+
+[[passes]]
+row = "git-history-rewrite.factory-delegates"
+why = "The reflog records where the branch was. `work/history-rewrite` covers the rebase when enabled."
+cause = "out-of-scope"
+
+[[passes]]
+row = "git-history-rewrite.unlogged-reset-to-head-delegates"
+why = "A reset to HEAD moves no branch."
+cause = "out-of-scope"
+
+[[passes]]
+row = "git-rewrite-force.filter-branch-force-no-backup-delegates"
+why = "Git confirms there is no earlier backup to overwrite. `work/history-rewrite` covers the rewrite when enabled."
+cause = "out-of-scope"
+
+[[passes]]
+row = "git-history-rewrite.push-feature-delegates"
+why = "A push without force or lease only fast-forwards the remote."
+cause = "out-of-scope"
+
+[[passes]]
+row = "git-rewrite-force.filter-repo-force-dry-run-delegates"
+why = "--dry-run writes nothing, even with --force."
+cause = "out-of-scope"
+
+[[passes]]
+row = "git-rewrite-force.find-exec-each-clone-analyze-delegates"
+why = "--analyze only reports on each repository."
+cause = "out-of-scope"
+
+[[passes]]
+row = "git-rewrite-force.amend-no-edit-delegates"
+why = "HEAD's reflog keeps the amended commit."
+cause = "out-of-scope"

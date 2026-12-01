@@ -2,6 +2,75 @@
 
 use crate::word::{Word, WordPart};
 
+/// Builtins that never write to stdout, only a status: what a capture or a
+/// pipe holds of them is nothing, whatever their arguments.
+pub(super) fn prints_nothing(name: &str) -> bool {
+    matches!(name, "[" | "test" | "true" | "false" | ":")
+}
+
+/// Render an exact stream shape when all unknown words carry the same PID.
+pub(super) fn render_pid_words(
+    name: Option<&str>,
+    arguments: &[&Word],
+    max_bytes: u64,
+) -> Option<Word> {
+    use effinterp_proto::ResourceExpr;
+    let mut pid: Option<&ResourceExpr> = None;
+    const OTHER: char = '\u{e001}';
+    let arguments = arguments
+        .iter()
+        .map(|word| {
+            word.parts
+                .iter()
+                .map(|part| match part {
+                    WordPart::Literal(text) if !text.contains([SUPPLIED, OTHER]) => {
+                        Some(text.clone())
+                    }
+                    WordPart::Value(value)
+                        if value.background_launch().is_some()
+                            && pid.is_none_or(|prior| prior == value) =>
+                    {
+                        pid = Some(value);
+                        Some(SUPPLIED.to_string())
+                    }
+                    _ => None,
+                })
+                .collect::<Option<String>>()
+        })
+        .collect::<Option<Vec<_>>>()?;
+    let pid = pid?;
+    let render = |arguments: &[String]| {
+        let words = arguments.iter().map(String::as_str).collect::<Vec<_>>();
+        if name == Some("echo") {
+            render_echo(&words, true).filter(|text| text.len() as u64 <= max_bytes)
+        } else {
+            render(name, &words, None, max_bytes)
+        }
+    };
+    let output = render(&arguments)?;
+    let other = render(
+        &arguments
+            .iter()
+            .map(|arg| arg.replace(SUPPLIED, &OTHER.to_string()))
+            .collect::<Vec<_>>(),
+    )?;
+    // Literal escapes can print the marker too. Only fragments that move
+    // with the argument establish the actual output slot.
+    if !output.split(SUPPLIED).eq(other.split(OTHER)) {
+        return None;
+    }
+    let mut parts = Vec::new();
+    for (index, text) in output.split(SUPPLIED).enumerate() {
+        if index != 0 {
+            parts.push(WordPart::Value(pid.clone()));
+        }
+        if !text.is_empty() {
+            parts.push(WordPart::Literal(text.to_owned()));
+        }
+    }
+    Some(Word::new(parts))
+}
+
 /// Stands in an argument for text the shell supplies at run time, so that
 /// `render_words` can find where that text lands in the output.
 const SUPPLIED: char = '\u{e000}';
@@ -113,9 +182,12 @@ pub(super) fn render(
     stdin: Option<&str>,
     max_bytes: u64,
 ) -> Option<String> {
-    let output = match (name, arguments) {
-        (Some("echo"), arguments) => render_echo(arguments),
-        (Some("printf"), arguments) => render_printf_arguments(arguments, max_bytes, false),
+    let utility = name.map(crate::models::utility_base);
+    let output = match (utility, arguments) {
+        (Some("echo"), arguments) => render_echo(arguments, false),
+        (Some("printf"), arguments) => {
+            render_printf_arguments(arguments, max_bytes, name != utility)
+        }
         (Some("cat"), []) => stdin.map(str::to_owned),
         // Reversing characters beyond ASCII depends on the locale.
         (Some("rev"), []) => stdin.filter(|text| text.is_ascii()).map(|text| {
@@ -265,7 +337,7 @@ fn shared_printf_escapes(text: &str) -> bool {
     true
 }
 
-fn render_echo(arguments: &[&str]) -> Option<String> {
+fn render_echo(arguments: &[&str], supplied_is_pid: bool) -> Option<String> {
     let mut newline = true;
     let mut escapes = false;
     let mut offset = 0;
@@ -289,7 +361,7 @@ fn render_echo(arguments: &[&str]) -> Option<String> {
     let text = arguments[offset..].join(" ");
     // Supplied text in option position may be an option, and its escapes
     // (`\c` ends the output) are not known.
-    if text.starts_with(SUPPLIED) || escapes && text.contains(SUPPLIED) {
+    if !supplied_is_pid && text.starts_with(SUPPLIED) || escapes && text.contains(SUPPLIED) {
         return None;
     }
     let mut output = String::new();

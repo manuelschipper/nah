@@ -1,13 +1,11 @@
-use super::support::{absolute, init_repo, run};
+use super::support::{absolute, git_command, init_repo, run, write_test_executable};
 use crate::TEST_GIT_TIMEOUT;
 use crate::git_state::observe_git_state;
 use crate::ignored_entries::{Listings, observe_ignored_entries};
 use crate::roots::{GitWait, discover_roots};
-use nah_proto::observation::Observed;
+use nah_proto::observation::{GitCleanIgnored, GitRestoreSource, Observed};
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
-use std::process::Command;
 use std::time::Duration;
 
 /// Observation runs inside the hook, before any prompt, so a program the
@@ -15,20 +13,23 @@ use std::time::Duration;
 /// the agent reaches. Each setting below makes Git start one during a read:
 /// a filesystem monitor hook, a filter driver of the repository and one of a
 /// submodule, and the fetch of an object a partial clone lacks.
+fn head() -> GitRestoreSource {
+    GitRestoreSource::Tree("HEAD".into())
+}
+
 #[test]
 fn repository_configuration_starts_no_program() {
     let temp = tempfile::tempdir().expect("tempdir");
     let marker = temp.path().join("ran");
     let probe = temp.path().join("probe.sh");
-    fs::write(
+    write_test_executable(
         &probe,
-        format!("#!/bin/sh\necho \"$@\" >> '{}'\n", marker.display()),
-    )
-    .expect("probe script");
-    fs::set_permissions(&probe, fs::Permissions::from_mode(0o755)).expect("probe mode");
+        format!("#!/bin/sh\necho \"$@\" >> '{}'\n", marker.display()).as_bytes(),
+        0o755,
+    );
     let probe = probe.to_str().expect("unicode test path");
     let git = |directory: &Path, args: &[&str]| {
-        run(Command::new("git")
+        run(git_command()
             .args([
                 "-c",
                 "user.name=Nah Test",
@@ -84,8 +85,10 @@ fn repository_configuration_starts_no_program() {
         fs::write(directory.join("tracked"), "one\n").expect("tracked file");
     }
 
-    // A staged rename whose new contents the partial clone lacks: telling it
-    // from a copy reads them, which fetches them from the promisor remote.
+    // A staged rename whose new contents the partial clone lacks: status
+    // would read them to tell it from a copy, which fetches them from the
+    // promisor remote. The plumbing compares object names and fetches
+    // nothing, and the staged change still counts.
     let partial = temp.path().join("partial");
     init_repo(&partial);
     git(&partial, &["rm", "-q", "--cached", "tracked"]);
@@ -124,8 +127,8 @@ fn repository_configuration_starts_no_program() {
     ));
     // The submodule was not looked inside, so it may hold changes.
     assert!(matches!(
-        observe_git_state(directory, true, git_executable, GitWait::per_spawn(TEST_GIT_TIMEOUT)),
-        Observed::Ok { value } if value.tracked_changes()
+        observe_git_state(&mut None, directory, &Default::default(), false, false, &[], &[], Some(&head()), Some(GitCleanIgnored::Also), false, &[], &[], &[], git_executable, GitWait::per_spawn(TEST_GIT_TIMEOUT)),
+        Observed::Ok { value } if value.restores_nothing() == Some(false)
     ));
     assert_eq!(fs::read_to_string(&marker).ok(), None);
     // A process filter takes precedence over a clean filter, so disabling
@@ -171,6 +174,7 @@ fn repository_configuration_starts_no_program() {
             crate::git_read::observe_git_read(
                 directory,
                 &nah_proto::observation::GitReadSelection {
+                    repository: Default::default(),
                     kind,
                     revisions: if matches!(
                         kind,
@@ -187,6 +191,9 @@ fn repository_configuration_starts_no_program() {
                     revision_options: vec![],
                     pathspecs: vec![],
                     pathspec_options: vec![],
+                    changes: vec![],
+                    intents: Vec::new(),
+                    user_configuration_changed: false,
                 },
                 git_executable,
                 GitWait::per_spawn(TEST_GIT_TIMEOUT),
@@ -198,11 +205,15 @@ fn repository_configuration_starts_no_program() {
         crate::git_read::observe_git_read(
             directory,
             &nah_proto::observation::GitReadSelection {
+                repository: Default::default(),
                 kind: nah_proto::observation::GitReadKind::Diff,
                 revisions: vec![],
                 revision_options: vec![],
                 pathspecs: vec![],
                 pathspec_options: vec![],
+                changes: vec![],
+                intents: Vec::new(),
+                user_configuration_changed: false,
             },
             git_executable,
             GitWait {
@@ -215,21 +226,41 @@ fn repository_configuration_starts_no_program() {
         }
     ));
     let state = observe_git_state(
+        &mut None,
         directory,
-        true,
+        &Default::default(),
+        false,
+        false,
+        &[],
+        &[],
+        Some(&head()),
+        Some(GitCleanIgnored::Also),
+        false,
+        &[],
+        &[],
+        &[],
         git_executable,
         GitWait::per_spawn(TEST_GIT_TIMEOUT),
     );
     assert_eq!(fs::read_to_string(&marker).ok(), None);
-    assert!(matches!(state, Observed::Ok { value } if value.tracked_changes()));
+    assert!(matches!(state, Observed::Ok { value } if value.restores_nothing() == Some(false)));
     assert!(matches!(
         observe_git_state(
+            &mut None,
             partial.to_str().expect("unicode test path"),
+            &Default::default(), false, false,
+            &[],
+            &[],
+            Some(&head()),
+            None,
             false,
+            &[],
+            &[],
+            &[],
             git_executable,
             GitWait::per_spawn(TEST_GIT_TIMEOUT),
         ),
-        Observed::Error { .. }
+        Observed::Ok { value } if value.restores_nothing() == Some(false)
     ));
     assert_eq!(fs::read_to_string(&marker).ok(), None);
 
@@ -245,12 +276,21 @@ fn repository_configuration_starts_no_program() {
     }
     assert!(matches!(
         observe_git_state(
+            &mut None,
             partial.to_str().expect("unicode test path"),
+            &Default::default(), false, false,
+            &[],
+            &[],
+            Some(&head()),
+            None,
             false,
+            &[],
+            &[],
+            &[],
             git_executable,
             GitWait::per_spawn(TEST_GIT_TIMEOUT),
         ),
-        Observed::Error { .. }
+        Observed::Ok { value } if value.restores_nothing() == Some(false)
     ));
     assert_eq!(fs::read_to_string(&marker).ok(), None);
 
@@ -273,12 +313,23 @@ fn repository_configuration_starts_no_program() {
         git(&partial, &["config", "remote.origin.url", url]);
         git(&partial, &["config", "remote.origin.vcs", helper]);
         let state = observe_git_state(
+            &mut None,
             partial.to_str().expect("unicode test path"),
+            &Default::default(),
             false,
+            false,
+            &[],
+            &[],
+            Some(&head()),
+            None,
+            false,
+            &[],
+            &[],
+            &[],
             git_executable,
             GitWait::per_spawn(TEST_GIT_TIMEOUT),
         );
         assert_eq!(fs::read_to_string(&marker).ok(), None);
-        assert!(matches!(state, Observed::Error { .. }));
+        assert!(matches!(state, Observed::Ok { value } if value.restores_nothing() == Some(false)));
     }
 }

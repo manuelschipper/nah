@@ -2,7 +2,7 @@
 //! before the launch: the executed identity self-protection reads.
 
 use effinterp_proto::{AttrValue, Effect, ResourceExpr, ResourceIdentity};
-use nah_proto::labels::tier;
+use nah_proto::labels::nah_protection_tier;
 
 use super::process_protection::{literal_argv, literal_words};
 use crate::plan_view::PlanView;
@@ -53,7 +53,7 @@ pub(super) fn executed_identity<'a>(
         return Some(observed.realpath().unwrap_or(observed.resolved()).as_str());
     };
     let installed = |path: &str| {
-        tier::is_installed_nah(
+        nah_protection_tier::is_installed_nah(
             path,
             view.authority().installed_executables(),
             view.authority().home(),

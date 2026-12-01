@@ -1337,6 +1337,9 @@
         }
       ],
       "coverage": {
+        "environment": {
+          "level": "full"
+        },
         "filesystem": {
           "level": "partial",
           "gaps": [

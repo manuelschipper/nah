@@ -63,13 +63,18 @@ impl CommandModel for Cmd {
                 .filter(|switch| switch.starts_with('/'))
                 .unwrap_or(argument);
             let Some(switch) = argument.strip_prefix('/') else {
-                dynamic_source(
-                    builder,
-                    model_node,
-                    "cmd operand does not select a command string",
-                );
-                return;
+                // Wine and ReactOS scan the raw line for slash switches.
+                // Text before a switch can be ignored on that reading.
+                if argument.contains('/') {
+                    dynamic_source(builder, model_node, "cmd switch is embedded in an operand");
+                    return;
+                }
+                index += 1;
+                continue;
             };
+            if switch == "?" {
+                return;
+            }
             let name = switch
                 .chars()
                 .next()
@@ -82,8 +87,8 @@ impl CommandModel for Cmd {
             }
             let value = switch.split_once(':').map_or(switch, |(name, _)| name);
             if value.len() != 1 || !SWITCHES.contains(&value.to_ascii_lowercase().as_str()) {
+                builder.argument_rejection(model_node, "cmd may reject a switch before /c or /k");
                 dynamic_source(builder, model_node, "cmd switch is not modeled");
-                return;
             }
             index += 1;
         }
@@ -178,6 +183,12 @@ impl CommandModel for Certutil {
     }
 
     fn apply(&self, builder: &mut PlanBuilder, ctx: &InvocationCtx, model_node: ProvenanceRef) {
+        if ctx.argv[1..]
+            .iter()
+            .any(|word| word.as_literal() == Some("-?"))
+        {
+            return;
+        }
         let mut verb: Option<usize> = None;
         let mut split = false;
         let mut unknown: Vec<(u32, String)> = Vec::new();
@@ -211,8 +222,8 @@ impl CommandModel for Certutil {
             return;
         };
         if !unknown.is_empty() {
+            builder.argument_rejection(model_node, "certutil may reject a URL-cache option");
             unrecognized_arguments_boundary(builder, model_node, &CERTUTIL_DOMAINS, &unknown);
-            return;
         }
         // `-URLcache URL FILE` with `-split`: the fetch reaches the URL and
         // the split output lands in the named file. `CRL`, `*`, `delete`, a
@@ -229,7 +240,7 @@ impl CommandModel for Certutil {
         let endpoint = url
             .as_literal()
             .filter(|text| !text.eq_ignore_ascii_case("crl") && *text != "*")
-            .and_then(super::net::parse_endpoint);
+            .and_then(super::net::parse_network_endpoint_operand);
         let deleting = file
             .as_literal()
             .is_some_and(|text| text.eq_ignore_ascii_case("delete"));

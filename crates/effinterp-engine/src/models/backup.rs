@@ -10,7 +10,9 @@ use crate::builder::PlanBuilder;
 use crate::models::args::{Flag, FlagSpec, Scanned, scan};
 use crate::models::common::{
     Attrs, arg_effect, environment_input, fs_arg_effect, program_input_attrs, reviewed_source_node,
+    unrecognized_arguments_boundary,
 };
+use crate::models::credential::parse_go_cli_bool;
 use crate::models::{CommandModel, InvocationCtx};
 use crate::nest::{Transition, word_resource};
 use crate::value::unresolved_resource;
@@ -128,6 +130,64 @@ fn valid_options(ctx: &InvocationCtx, scanned: &Scanned, spec: &FlagSpec, bools:
                     .is_some_and(|s| !s.contains('='))
             }
         })
+}
+
+/// An unread option leaves the surrounding selection in place. A token
+/// assembled from an expansion can still be a selector and is left open.
+fn retain_backup_selection(
+    builder: &mut PlanBuilder,
+    ctx: &InvocationCtx,
+    node: ProvenanceRef,
+    scanned: &mut Scanned<'_>,
+) {
+    let mut unknown = Vec::new();
+    scanned.unknown_flags.retain(|(index, name)| {
+        if ctx.argv[*index as usize].as_literal().is_none() {
+            return true;
+        }
+        unknown.push((*index, name.clone()));
+        false
+    });
+    if !unknown.is_empty() {
+        unrecognized_arguments_boundary(builder, node, DOMAINS, &unknown);
+        builder.argument_rejection(node, "the backup CLI may reject these options");
+    }
+}
+
+// The first two operands name the operation. A selector immediately after an
+// unread option can be its detached value, so only keep the other selectors.
+fn retain_backup_delete_selection(
+    builder: &mut PlanBuilder,
+    ctx: &InvocationCtx,
+    node: ProvenanceRef,
+    scanned: &mut Scanned<'_>,
+) {
+    if let Some(&(action, _)) = scanned.operands.get(1) {
+        let count = scanned.operands.len();
+        scanned.operands.retain(|(index, _)| {
+            let previous = *index - 1;
+            *index <= action
+                || scanned
+                    .unknown_flags
+                    .binary_search_by_key(&previous, |(option, _)| *option)
+                    .is_err()
+                || ctx.argv[previous as usize]
+                    .as_literal()
+                    .is_none_or(|raw| raw.contains('='))
+        });
+        if scanned.operands.len() != count {
+            unresolved_boundary(
+                builder,
+                node,
+                BoundaryReason::PARTIAL_ANALYSIS,
+                BoundaryScope::Invocation,
+                DOMAINS,
+                None,
+                "backup selectors immediately after unread options may be detached option values",
+            );
+        }
+    }
+    retain_backup_selection(builder, ctx, node, scanned);
 }
 
 fn scanned_option_value<'a>(scanned: &'a Scanned, names: &[&str]) -> Option<&'a str> {
@@ -499,6 +559,9 @@ const BORG_SPEC: FlagSpec = FlagSpec {
         "--first",
         "--last",
         "--threshold",
+        "--sort-by",
+        "--checkpoint-interval",
+        "-c",
         "--keep-last",
         "--keep-secondly",
         "--keep-minutely",
@@ -550,16 +613,18 @@ impl CommandModel for Borg {
         DOMAINS
     }
     fn apply(&self, builder: &mut PlanBuilder, ctx: &InvocationCtx, node: ProvenanceRef) {
-        let scanned = scan(ctx.argv, &BORG_SPEC);
+        let mut scanned = scan(ctx.argv, &BORG_SPEC);
+        retain_backup_selection(builder, ctx, node, &mut scanned);
         let v2 = scanned.has(&["-r", "--repo"])
             || scanned
                 .operands
                 .first()
                 .is_some_and(|(_, w)| w.as_literal() == Some("repo-delete"));
+        let model_node = node;
         let node = reviewed_source_node(
             builder,
             ctx,
-            node,
+            model_node,
             if v2 { BORG2_SOURCE } else { BORG_SOURCE },
         );
         if !valid_options(ctx, &scanned, &BORG_SPEC, &[]) {
@@ -584,12 +649,12 @@ impl CommandModel for Borg {
         };
         let command = command.as_literal().unwrap();
         if scanned.has(&["--yes"]) {
-            reviewed_boundary(
+            builder.argument_rejection(model_node, "borg does not define --yes");
+            backup_boundary(
                 builder,
                 node,
                 "borg does not define --yes; repository deletion confirmation is interactive or environment-driven",
             );
-            return;
         }
         if !matches!(command, "delete" | "repo-delete" | "prune" | "compact") {
             backup_boundary(
@@ -644,11 +709,9 @@ impl CommandModel for Borg {
             );
             return;
         }
-        if scanned
-            .flags
-            .iter()
-            .any(|f| f.index < *command_index && !BORG_GLOBAL.contains(&f.name))
-            || (command != "prune" && !counts.is_empty())
+        if scanned.flags.iter().any(|f| {
+            f.index < *command_index && f.name != "--yes" && !BORG_GLOBAL.contains(&f.name)
+        }) || (command != "prune" && !counts.is_empty())
             || (command == "repo-delete"
                 && (filtered || scanned.has(&["-s", "--stats", "--quick-stats", "--save-space"])))
             || (command == "prune"
@@ -955,8 +1018,10 @@ impl CommandModel for Restic {
         DOMAINS
     }
     fn apply(&self, builder: &mut PlanBuilder, ctx: &InvocationCtx, node: ProvenanceRef) {
-        let node = reviewed_source_node(builder, ctx, node, RESTIC_SOURCE);
-        let scanned = scan(ctx.argv, &RESTIC_SPEC);
+        let model_node = node;
+        let node = reviewed_source_node(builder, ctx, model_node, RESTIC_SOURCE);
+        let mut scanned = scan(ctx.argv, &RESTIC_SPEC);
+        retain_backup_selection(builder, ctx, model_node, &mut scanned);
         if !valid_options(ctx, &scanned, &RESTIC_SPEC, RESTIC_BOOLS) {
             backup_boundary(
                 builder,
@@ -1042,15 +1107,20 @@ impl CommandModel for Restic {
             repository_effect(builder, ctx, node, repo.as_deref(), true, attrs);
             return;
         }
-        if boolean(ctx, &scanned, &["-n", "--dry-run"]) == Some(true)
-            || boolean(ctx, &scanned, &["--no-lock"]) == Some(true)
-        {
+        if boolean(ctx, &scanned, &["-n", "--dry-run"]) == Some(true) {
             reviewed_boundary(
                 builder,
                 node,
-                "restic forget dry-run does not remove snapshots; --no-lock without dry-run is invalid",
+                "restic forget dry-run does not remove snapshots",
             );
             return;
+        }
+        if boolean(ctx, &scanned, &["--no-lock"]) == Some(true) {
+            builder.argument_rejection(
+                model_node,
+                "restic forget rejects --no-lock without dry-run",
+            );
+            backup_boundary(builder, node, "restic forget --no-lock requires dry-run");
         }
         if scanned_option_value(&scanned, &["-g", "--group-by"]).is_some_and(|s| {
             !s.is_empty()
@@ -1198,6 +1268,7 @@ const VELERO_SPEC: FlagSpec = FlagSpec {
         "--namespace",
         "--kubeconfig",
         "--kubecontext",
+        "--colorized",
     ],
     known_flags: VELERO_BOOLS,
 };
@@ -1215,8 +1286,14 @@ impl CommandModel for Velero {
     }
     fn apply(&self, builder: &mut PlanBuilder, ctx: &InvocationCtx, node: ProvenanceRef) {
         let node = reviewed_source_node(builder, ctx, node, VELERO_SOURCE);
-        let scanned = scan(ctx.argv, &VELERO_SPEC);
-        if !valid_options(ctx, &scanned, &VELERO_SPEC, VELERO_BOOLS) {
+        let mut scanned = scan(ctx.argv, &VELERO_SPEC);
+        retain_backup_delete_selection(builder, ctx, node, &mut scanned);
+        if !valid_options(ctx, &scanned, &VELERO_SPEC, VELERO_BOOLS)
+            || scanned.values_of(&["--colorized"]).iter().any(|(_, word)| {
+                word.as_literal()
+                    .is_some_and(|value| !value.is_empty() && parse_go_cli_bool(value).is_none())
+            })
+        {
             backup_boundary(
                 builder,
                 node,
@@ -1348,6 +1425,7 @@ const KOPIA_SPEC: FlagSpec = FlagSpec {
         "--content-log-dir-max-files",
         "--content-log-dir-max-age",
         "--timezone",
+        "--metrics-push-job",
     ],
     known_flags: &[
         "--delete",
@@ -1363,6 +1441,13 @@ const KOPIA_SPEC: FlagSpec = FlagSpec {
         "--json-log-console",
         "--json-log-file",
         "--disable-color",
+        "--help",
+        "--no-help",
+        "--help-full",
+        "--no-help-full",
+        "--help-long",
+        "--help-man",
+        "--version",
     ],
 };
 
@@ -1379,7 +1464,33 @@ impl CommandModel for Kopia {
     }
     fn apply(&self, builder: &mut PlanBuilder, ctx: &InvocationCtx, node: ProvenanceRef) {
         let node = reviewed_source_node(builder, ctx, node, KOPIA_SOURCE);
-        let scanned = scan(ctx.argv, &KOPIA_SPEC);
+        let mut scanned = scan(ctx.argv, &KOPIA_SPEC);
+        // Kingpin runs help-full as an action in argv order. It can exit
+        // before the delete action only when the flag comes before `delete`.
+        let full_help_first = scanned.flags.iter().any(|flag| {
+            matches!(flag.name, "--help-full" | "--no-help-full")
+                && scanned
+                    .operands
+                    .get(1)
+                    .is_none_or(|(action, _)| flag.index < *action)
+        });
+        if full_help_first
+            || scanned.has(&[
+                "--help",
+                "--no-help",
+                "--help-long",
+                "--help-man",
+                "--version",
+            ])
+        {
+            reviewed_boundary(
+                builder,
+                node,
+                "kopia help or version does not delete backups",
+            );
+            return;
+        }
+        retain_backup_delete_selection(builder, ctx, node, &mut scanned);
         let operands = scanned
             .operands
             .iter()
@@ -1483,7 +1594,7 @@ impl CommandModel for Kopia {
 }
 
 // The options `expire` accepts besides the indexed `--repoN-*` and `--pgN-*`
-// families, which `pgbackrest_indexed_option` reads: they select the stanza,
+// families, which `pgbackrest_indexed_value` reads: they select the stanza,
 // the repository, the backup set, the retention, and the configuration, log,
 // lock and transport settings. None of them stops the expiration except
 // `--dry-run`.
@@ -1493,6 +1604,7 @@ const PGBACKREST_SPEC: FlagSpec = FlagSpec {
         "--repo",
         "--stanza",
         "--set",
+        "--archive-expire-before",
         "--config",
         "--config-path",
         "--config-include-path",
@@ -1508,6 +1620,7 @@ const PGBACKREST_SPEC: FlagSpec = FlagSpec {
         "--retention-archive-type",
         "--retention-history",
         "--process-max",
+        "--priority",
         "--buffer-size",
         "--io-timeout",
         "--protocol-timeout",
@@ -1524,6 +1637,12 @@ const PGBACKREST_SPEC: FlagSpec = FlagSpec {
     known_flags: &[
         "--dry-run",
         "--no-dry-run",
+        "--oldest",
+        "--no-oldest",
+        "--allow-root",
+        "--no-allow-root",
+        "--checksum-page-error",
+        "--no-checksum-page-error",
         "--neutral-umask",
         "--no-neutral-umask",
         "--log-timestamp",
@@ -1535,21 +1654,101 @@ const PGBACKREST_SPEC: FlagSpec = FlagSpec {
     ],
 };
 
-/// Whether an option the spec does not list is one of pgBackRest's indexed
-/// repository or cluster settings (`--repo1-path=…`, `--pg2-host=…`, and the
-/// unindexed `--repo-path=…`) with its value attached. A detached value is
-/// not accepted: the scan would have read it as an operand.
-fn pgbackrest_indexed_option(word: &Word) -> bool {
-    word.as_literal()
-        .and_then(|word| word.split_once('='))
-        .is_some_and(|(name, _)| {
-            ["--repo", "--pg"].iter().any(|family| {
-                name.strip_prefix(family).is_some_and(|rest| {
-                    let setting = rest.trim_start_matches(|c: char| c.is_ascii_digit());
-                    setting.len() > 1 && setting.starts_with('-')
-                })
-            })
-        })
+/// The pgBackRest parser accepts detached values for the indexed repository
+/// and cluster settings, along with their unindexed names.
+fn pgbackrest_indexed_value(name: &str) -> bool {
+    for (family, values) in [
+        (
+            "--repo",
+            &[
+                "path",
+                "type",
+                "host",
+                "host-cmd",
+                "host-config",
+                "host-config-path",
+                "host-config-include-path",
+                "host-port",
+                "host-user",
+                "host-type",
+                "host-ca-file",
+                "host-ca-path",
+                "host-cert-file",
+                "host-key-file",
+                "cipher-type",
+                "storage-ca-file",
+                "storage-ca-path",
+                "storage-host",
+                "storage-port",
+                "storage-tag",
+                "retention-full",
+                "retention-full-type",
+                "retention-diff",
+                "retention-archive",
+                "retention-archive-type",
+                "retention-history",
+                "azure-account",
+                "azure-container",
+                "azure-endpoint",
+                "azure-key-type",
+                "azure-uri-style",
+                "gcs-bucket",
+                "gcs-endpoint",
+                "gcs-key-type",
+                "gcs-user-project",
+                "s3-bucket",
+                "s3-endpoint",
+                "s3-key-type",
+                "s3-kms-key-id",
+                "s3-process-cmd",
+                "s3-region",
+                "s3-role",
+                "s3-service",
+                "s3-sts-host",
+                "s3-uri-style",
+                "sftp-host",
+                "sftp-host-port",
+                "sftp-host-user",
+                "sftp-host-key-hash-type",
+                "sftp-host-key-check-type",
+                "sftp-host-fingerprint",
+                "sftp-private-key-file",
+                "sftp-public-key-file",
+                "sftp-known-host",
+            ][..],
+        ),
+        (
+            "--pg",
+            &[
+                "path",
+                "port",
+                "user",
+                "database",
+                "socket-path",
+                "host",
+                "host-cmd",
+                "host-config",
+                "host-config-path",
+                "host-config-include-path",
+                "host-port",
+                "host-user",
+                "host-type",
+                "host-ca-file",
+                "host-ca-path",
+                "host-cert-file",
+                "host-key-file",
+            ][..],
+        ),
+    ] {
+        if let Some(rest) = name.strip_prefix(family)
+            && let Some(setting) = rest
+                .trim_start_matches(|c: char| c.is_ascii_digit())
+                .strip_prefix('-')
+        {
+            return values.contains(&setting);
+        }
+    }
+    false
 }
 
 struct PgBackRest;
@@ -1565,36 +1764,38 @@ impl CommandModel for PgBackRest {
     }
     fn apply(&self, builder: &mut PlanBuilder, ctx: &InvocationCtx, node: ProvenanceRef) {
         let node = reviewed_source_node(builder, ctx, node, PGBACKREST_SOURCE);
-        let scanned = scan(ctx.argv, &PGBACKREST_SPEC);
+        let value_flags = PGBACKREST_SPEC
+            .value_flags
+            .iter()
+            .copied()
+            .chain(
+                ctx.argv
+                    .iter()
+                    .skip(1)
+                    .map(|word| {
+                        word.literal_prefix()
+                            .split_once('=')
+                            .map_or(word.literal_prefix(), |(name, _)| name)
+                    })
+                    .filter(|name| pgbackrest_indexed_value(name)),
+            )
+            .collect::<Vec<_>>();
+        let scanned = scan(
+            ctx.argv,
+            &FlagSpec {
+                value_flags: &value_flags,
+                ..PGBACKREST_SPEC
+            },
+        );
         let command = scanned
             .operands
             .first()
             .and_then(|(_, word)| word.as_literal());
+        if matches!(command, Some("help" | "version")) {
+            return;
+        }
         let repo = scanned_option_value(&scanned, &["--repo"]);
-        // An unlisted flag is read only as an indexed setting. A listed
-        // value option needs a literal value, and a listed switch takes none.
-        let options_read = scanned
-            .unknown_flags
-            .iter()
-            .all(|(index, _)| pgbackrest_indexed_option(&ctx.argv[*index as usize]))
-            && scanned.flags.iter().all(|flag| {
-                if PGBACKREST_SPEC.value_flags.contains(&flag.name) {
-                    flag.value.as_ref().and_then(Word::as_literal).is_some()
-                } else {
-                    ctx.argv[flag.index as usize]
-                        .as_literal()
-                        .is_some_and(|word| !word.contains('='))
-                }
-            });
-        if !options_read
-            || scanned.operands.len() != 1
-            || command != Some("expire")
-            || repo.is_some_and(|value| {
-                value
-                    .parse::<u16>()
-                    .map_or(true, |number| number == 0 || number > 256)
-            })
-        {
+        if scanned.operands.len() != 1 || command != Some("expire") {
             backup_boundary(
                 builder,
                 node,
@@ -1602,14 +1803,16 @@ impl CommandModel for PgBackRest {
             );
             return;
         }
-        // The last of `--dry-run` and `--no-dry-run` decides.
-        if scanned
-            .flags
-            .iter()
-            .rev()
-            .find(|flag| matches!(flag.name, "--dry-run" | "--no-dry-run"))
-            .is_some_and(|flag| flag.name == "--dry-run")
-        {
+        unrecognized_arguments_boundary(builder, node, DOMAINS, &scanned.unknown_flags);
+        // A pgBackRest boolean may be bare or take an attached y/n.
+        let dry_run = scanned.flags.iter().rev().find_map(|flag| {
+            match (flag.name, ctx.argv[flag.index as usize].as_literal()?) {
+                ("--dry-run", "--dry-run" | "--dry-run=y") => Some(true),
+                ("--dry-run", "--dry-run=n") | ("--no-dry-run", "--no-dry-run") => Some(false),
+                _ => None,
+            }
+        });
+        if dry_run == Some(true) {
             backup_boundary(
                 builder,
                 node,
@@ -1660,12 +1863,36 @@ const DUPLICITY_SPEC: FlagSpec = FlagSpec {
     value_flags: &[
         "--archive-dir",
         "--name",
+        "--log-file",
+        "--log-fd",
+        "--timeout",
+        "--backend-retry-delay",
+        "--file-prefix",
+        "--file-prefix-manifest",
+        "--file-prefix-signature",
+        "--file-prefix-archive",
+        "--s3-endpoint-url",
+        "--s3-region-name",
+        "--s3-multipart-chunk-size",
+        "--s3-multipart-max-procs",
+        "--s3-multipart-max-timeout",
+        "--s3-multipart-max-tmpfile-size",
+        "--s3-kms-key-id",
+        "--s3-kms-grant",
+        "--tempdir",
         "--time-separator",
         "--num-retries",
         "--verbosity",
         "-v",
     ],
-    known_flags: &["--force", "--dry-run", "-h", "--help", "--version"],
+    known_flags: &[
+        "--force",
+        "--dry-run",
+        "--log-timestamp",
+        "-h",
+        "--help",
+        "--version",
+    ],
 };
 
 /// duplicity `remove-older-than TIME URL` and `remove-all[-inc-of]-but-n-full
@@ -1683,15 +1910,19 @@ impl CommandModel for Duplicity {
     }
     fn apply(&self, builder: &mut PlanBuilder, ctx: &InvocationCtx, node: ProvenanceRef) {
         let scanned = scan(ctx.argv, &DUPLICITY_SPEC);
-        if !valid_options(ctx, &scanned, &DUPLICITY_SPEC, &[]) {
-            backup_boundary(
-                builder,
-                node,
-                "duplicity options or operands are unknown, invalid or incomplete",
-            );
-            return;
-        }
-        if scanned.has(&["-h", "--help", "--version"]) {
+        let switch = |names: &[&str]| {
+            scanned.flags.iter().any(|flag| {
+                names.contains(&flag.name)
+                    && scanned
+                        .unknown_flags
+                        .binary_search_by_key(&flag.index, |(i, _)| *i)
+                        .is_err()
+                    && ctx.argv[flag.index as usize]
+                        .as_literal()
+                        .is_some_and(|word| !word.contains('='))
+            })
+        };
+        if switch(&["-h", "--help", "--version"]) {
             backup_boundary(
                 builder,
                 node,
@@ -1699,12 +1930,7 @@ impl CommandModel for Duplicity {
             );
             return;
         }
-        let operands = scanned
-            .operands
-            .iter()
-            .map(|(_, word)| word.as_literal().unwrap())
-            .collect::<Vec<_>>();
-        let [command, retention, target] = operands.as_slice() else {
+        let [(_, command), (_, retention), (_, target)] = scanned.operands.as_slice() else {
             backup_boundary(
                 builder,
                 node,
@@ -1712,7 +1938,16 @@ impl CommandModel for Duplicity {
             );
             return;
         };
-        let retained = match *command {
+        let (Some(command), Some(retention), Some(target)) = (
+            command.as_literal(),
+            retention.as_literal(),
+            target.as_literal(),
+        ) else {
+            backup_boundary(builder, node, "duplicity backup selection is not literal");
+            return;
+        };
+        unrecognized_arguments_boundary(builder, node, DOMAINS, &scanned.unknown_flags);
+        let retained = match command {
             "remove-older-than" => duplicity_interval(retention),
             "remove-all-but-n-full" | "remove-all-inc-of-but-n-full" => {
                 retention.parse::<u64>().is_ok_and(|count| count > 0)
@@ -1735,11 +1970,11 @@ impl CommandModel for Duplicity {
             return;
         }
         // Removal reports the backup sets it would delete until --force.
-        if !scanned.has(&["--force"]) || scanned.has(&["--dry-run"]) {
+        if !switch(&["--force"]) || switch(&["--dry-run"]) {
             reviewed_boundary(
                 builder,
                 node,
-                "duplicity removal without --force only reports the backup sets it would delete",
+                "duplicity preview only reports the backup sets it would delete",
             );
             return;
         }

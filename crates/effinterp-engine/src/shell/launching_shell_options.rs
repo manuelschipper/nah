@@ -3,17 +3,19 @@
 //! line. They decide whether aliases expand and whether `nocaseglob` is on
 //! before the script's first `shopt`.
 
+use crate::program_roles::{ProgramCapability, wrapper_has_capability};
 use std::collections::{BTreeSet, HashMap};
 
-use effinterp_proto::{ResourceExpr, ResourceIdentity};
+use effinterp_proto::{OsDialect, ResourceExpr, ResourceIdentity};
 
 use crate::builder::{PlanBuilder, ScriptInterpreter};
+use crate::models::BashOptions;
 
 use super::shell_env::VarEntry;
 
 /// The program that launched this script and its arguments, or None when
 /// there is none (the agent's own shell).
-fn launching_program(builder: &PlanBuilder) -> Option<(&str, &[ResourceExpr])> {
+fn launching_program(builder: &PlanBuilder) -> Option<(&str, Option<&str>, &[ResourceExpr])> {
     (0..builder.effects_len()).rev().find_map(|index| {
         let execution = builder.effect_execution(index)?;
         if builder.effect_operation(index) != Some("process.exec")
@@ -22,45 +24,76 @@ fn launching_program(builder: &PlanBuilder) -> Option<(&str, &[ResourceExpr])> {
             return None;
         }
         let ResourceExpr::Concrete {
-            identity: ResourceIdentity::Process {
-                executable, argv, ..
-            },
+            identity:
+                ResourceIdentity::Process {
+                    executable,
+                    path,
+                    argv,
+                    ..
+                },
         } = builder.effect_resource(index)?
         else {
             return None;
         };
-        Some((executable.as_str(), argv.as_slice()))
+        Some((executable.as_str(), path.as_deref(), argv.as_slice()))
     })
 }
 
 /// The options of the bash process that launched this script, or None when
 /// the nearest launch is another program or there is none (the agent's own
 /// shell).
-fn launching_bash_options(builder: &PlanBuilder) -> Option<&[ResourceExpr]> {
+pub(super) fn launching_bash_options(
+    builder: &PlanBuilder,
+    source: &str,
+    os: OsDialect,
+) -> Option<BashOptions> {
     launching_program(builder)
-        .filter(|(executable, _)| *executable == "bash")
-        .map(|(_, argv)| argv)
+        .filter(|(executable, _, _)| *executable == "bash")
+        .map(|(_, path, argv)| {
+            let path = builder.certified_executable.as_deref().or(path);
+            BashOptions::from_resource_arguments(argv, BashOptions::is_apple_system_bash(os, path))
+        })
+        .or_else(|| {
+            if matches!(
+                builder.script_interpreter(),
+                ScriptInterpreter::Program("bash")
+            ) {
+                shebang_bash_options(source, os)
+            } else {
+                None
+            }
+        })
 }
 
-/// Whether the shell reading this script may start with the `set` option
-/// `letter` (`name` after `-o`) on: the program that launched it names the
-/// option before its script or `-c` string (`bash -x script`, `sh -ac '…'`,
-/// `bash -o allexport`), or the inherited `SHELLOPTS` lists it. An option
-/// word Nah cannot read may select it.
-pub(super) fn inherited_set_option(
-    builder: &PlanBuilder,
-    vars: &HashMap<String, VarEntry>,
-    letter: char,
-    name: &str,
-) -> bool {
-    let listed = vars.get("SHELLOPTS").is_some_and(|entry| {
+fn environment_lists(vars: &HashMap<String, VarEntry>, variable: &str, setting: &str) -> bool {
+    vars.get(variable).is_some_and(|entry| {
         entry
             .value
             .as_deref()
-            .is_none_or(|value| value.split(':').any(|listed| listed == name))
-    });
+            .is_none_or(|value| value.split(':').any(|name| name == setting))
+    })
+}
+
+/// Whether the shell reading this script may start with the `set` option
+/// `letter` (`name` after `-o`, or bash's long `--name`) on: the program that
+/// launched it names the option before its script or `-c` string (`bash -x
+/// script`, `sh -ac '…'`, `bash -o allexport`, `bash --posix`), or the
+/// inherited `SHELLOPTS` lists it. An option word Nah cannot read may select
+/// it. `posix` has no letter.
+pub(super) fn inherited_set_option(
+    builder: &PlanBuilder,
+    bash: Option<&BashOptions>,
+    vars: &HashMap<String, VarEntry>,
+    letter: Option<char>,
+    name: &str,
+) -> bool {
+    let listed = bash.is_none_or(BashOptions::imports_shellopts)
+        && environment_lists(vars, "SHELLOPTS", name);
+    if let Some(bash) = bash {
+        return listed || bash.set_option(letter, name);
+    }
     let launched = || {
-        let (_, argv) = launching_program(builder)?;
+        let (_, _, argv) = launching_program(builder)?;
         let mut enabled = false;
         let mut words = argv.iter();
         while let Some(word) = words.next() {
@@ -72,12 +105,13 @@ pub(super) fn inherited_set_option(
                 "--rcfile" | "--init-file" => {
                     words.next();
                 }
+                long if long.strip_prefix("--") == Some(name) => enabled = true,
                 long if long.starts_with("--") => {}
                 cluster if cluster.starts_with(['-', '+']) => {
                     let on = cluster.starts_with('-');
                     for flag in cluster[1..].chars() {
                         match flag {
-                            flag if flag == letter => enabled = on,
+                            flag if Some(flag) == letter => enabled = on,
                             'o' | 'O' => match words.next() {
                                 Some(ResourceExpr::Literal { value }) => {
                                     if flag == 'o' && value == name {
@@ -103,6 +137,22 @@ pub(super) fn inherited_set_option(
     listed || launched().unwrap_or(false)
 }
 
+/// Whether the bash that launched this script starts with a `source NAME`
+/// search other than its default: in POSIX mode (`--posix`, `-o posix`, or
+/// `posix` in the inherited `SHELLOPTS`) or with `+O sourcepath`. An option
+/// word Nah cannot read may select either.
+pub(super) fn inherited_source_search_changed(
+    bash: Option<&BashOptions>,
+    vars: &HashMap<String, VarEntry>,
+) -> bool {
+    let listed = bash.is_none_or(BashOptions::imports_shellopts)
+        && environment_lists(vars, "SHELLOPTS", "posix");
+    listed
+        || bash.is_some_and(|options| {
+            options.set_option(None, "posix") || options.shopt("sourcepath") == Some(false)
+        })
+}
+
 /// Whether the shell reading this script expands aliases before any `shopt`,
 /// and whether it is established to be bash, whose `shopt` can turn that
 /// off. Bash expands none in a script unless it starts interactive, in POSIX
@@ -112,125 +162,71 @@ pub(super) fn inherited_set_option(
 /// reading is the more protective one.
 pub(super) fn inherited_alias_mode(
     builder: &PlanBuilder,
+    bash: Option<&BashOptions>,
     source: &str,
     vars: &HashMap<String, VarEntry>,
     unset: &BTreeSet<String>,
+    os: OsDialect,
 ) -> (bool, bool) {
-    let environment_lists = |name: &str, option: &str| {
-        vars.get(name).is_some_and(|entry| {
-            entry
-                .value
-                .as_deref()
-                .is_none_or(|value| value.split(':').any(|listed| listed == option))
-        })
-    };
     // Bash keys POSIX mode on the variable being present, even when empty.
-    let environment_enables = vars.contains_key("POSIXLY_CORRECT")
-        && !unset.contains("POSIXLY_CORRECT")
-        || environment_lists("SHELLOPTS", "posix")
-        || environment_lists("BASHOPTS", "expand_aliases");
-    let bash_options = match builder.script_interpreter() {
-        ScriptInterpreter::Program("bash") => {
-            Some(launching_bash_options(builder).map_or_else(Vec::new, <[_]>::to_vec))
-        }
-        // A script run by its path is read by the interpreter its `#!` line
-        // names.
-        ScriptInterpreter::Program(_) | ScriptInterpreter::Unknown => shebang_bash_options(source),
-        ScriptInterpreter::Root | ScriptInterpreter::Unresolved => None,
+    let environment_enables = |bash: Option<&BashOptions>| {
+        vars.contains_key("POSIXLY_CORRECT") && !unset.contains("POSIXLY_CORRECT")
+            || bash.is_none_or(BashOptions::imports_shellopts)
+                && environment_lists(vars, "SHELLOPTS", "posix")
+            || bash.is_none_or(BashOptions::imports_bashopts)
+                && environment_lists(vars, "BASHOPTS", "expand_aliases")
     };
-    match bash_options {
-        Some(options) => (
-            environment_enables || bash_starts_expanding_aliases(&options),
+    match builder.script_interpreter() {
+        ScriptInterpreter::Program("bash") => (
+            environment_enables(bash) || bash.is_some_and(BashOptions::expands_aliases),
             true,
         ),
-        None => (true, false),
+        // The interpreter of a script run directly by its path comes from its shebang.
+        ScriptInterpreter::Program(_) | ScriptInterpreter::Unknown => {
+            shebang_bash_options(source, os).map_or((true, false), |options| {
+                (
+                    environment_enables(Some(&options)) || options.expands_aliases(),
+                    true,
+                )
+            })
+        }
+        ScriptInterpreter::Root | ScriptInterpreter::Unresolved => (true, false),
     }
 }
 
 /// The options of a `#!` line naming bash, directly or through `env`.
-fn shebang_bash_options(source: &str) -> Option<Vec<ResourceExpr>> {
+fn shebang_bash_options(source: &str, os: OsDialect) -> Option<BashOptions> {
     let line = source.strip_prefix("#!")?.lines().next()?;
     let mut words = line.split_whitespace();
-    let mut program = words.next()?.rsplit('/').next()?;
-    if program == "env" {
+    let mut program = words.next()?;
+    if wrapper_has_capability(program.rsplit('/').next()?, ProgramCapability::Shebang) {
         program = words
             .by_ref()
             .find(|word| !word.starts_with('-') && !word.contains('='))?;
     }
-    (program == "bash").then(|| {
-        words
+    (program.rsplit('/').next() == Some("bash")).then(|| {
+        let argv = words
             .map(|word| ResourceExpr::Literal {
                 value: word.to_string(),
             })
-            .collect()
+            .collect::<Vec<_>>();
+        BashOptions::from_resource_arguments(
+            &argv,
+            BashOptions::is_apple_system_bash(os, Some(program)),
+        )
     })
 }
 
-/// Whether bash options turn alias expansion on: an interactive shell
-/// (`-i`, including in a cluster such as `-ic`), POSIX mode (`--posix`,
-/// `-o posix`) or `-O expand_aliases`. An option word Nah cannot read may
-/// select any of them.
-fn bash_starts_expanding_aliases(options: &[ResourceExpr]) -> bool {
-    let (mut interactive, mut posix, mut expand_aliases) = (false, false, false);
-    let mut words = options.iter();
-    while let Some(word) = words.next() {
-        let ResourceExpr::Literal { value: option } = word else {
-            return true;
-        };
-        match option.as_str() {
-            "--" | "-" => break,
-            "--posix" => posix = true,
-            "--rcfile" | "--init-file" => {
-                words.next();
-            }
-            long if long.starts_with("--") => {}
-            cluster if cluster.starts_with(['-', '+']) => {
-                let on = cluster.starts_with('-');
-                for letter in cluster[1..].chars() {
-                    match letter {
-                        'i' => interactive |= on,
-                        'o' | 'O' => match words.next() {
-                            Some(ResourceExpr::Literal { value }) => match (letter, value.as_str())
-                            {
-                                ('o', "posix") => posix = on,
-                                ('O', "expand_aliases") => expand_aliases = on,
-                                _ => {}
-                            },
-                            _ => return true,
-                        },
-                        _ => {}
-                    }
-                }
-            }
-            _ => break,
-        }
-    }
-    interactive || posix || expand_aliases
-}
-
-/// Whether the launching bash turned `nocaseglob` on with `-O nocaseglob`
-/// before the script's first line. A later `+O nocaseglob` turns it off again,
-/// and an option word that is not literal leaves it off.
-pub(super) fn inherited_nocaseglob(builder: &PlanBuilder) -> bool {
-    launching_bash_options(builder).is_some_and(|argv| {
-        let mut enabled = false;
-        let mut position = 0;
-        while position < argv.len() {
-            let ResourceExpr::Literal { value: option } = &argv[position] else {
-                return false;
-            };
-            if option == "-c" || option.starts_with("-c") && option.len() > 2 {
-                break;
-            }
-            if matches!(option.as_str(), "-O" | "+O")
-                && matches!(argv.get(position + 1), Some(ResourceExpr::Literal { value }) if value == "nocaseglob")
-            {
-                enabled = option == "-O";
-                position += 2;
-            } else {
-                position += 1;
-            }
-        }
-        enabled
-    })
+/// Whether the `shopt` option `name` may be on before the script's first
+/// line: the launching bash turned it on with `-O name` (a later `+O name`
+/// turns it off again), or the inherited `BASHOPTS` lists it. An option word
+/// Nah cannot read, or a `BASHOPTS` it cannot read, may turn it on.
+pub(super) fn inherited_shopt(
+    bash: Option<&BashOptions>,
+    vars: &HashMap<String, VarEntry>,
+    name: &str,
+) -> bool {
+    let listed =
+        bash.is_none_or(BashOptions::imports_bashopts) && environment_lists(vars, "BASHOPTS", name);
+    listed || bash.is_some_and(|options| options.uncertain || options.shopt(name) == Some(true))
 }

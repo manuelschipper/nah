@@ -21,12 +21,12 @@ use crate::control_flow::SiteFacts;
 use crate::flow::Descriptor;
 use crate::models::StdinValue;
 use crate::paths::join_cwd;
-use crate::value::unresolved_resource;
-use crate::word::Word;
+use crate::word::{Word, WordPart};
 
+use super::captured_file::stdin_after_assignments;
 use super::lex::{RedirKind, Seg, ShellDupTarget, ShellSpan, WordTok};
-use super::name_tables::{FunctionBinding, PathBindings};
-use super::parse::Simple;
+use super::name_tables::{AliasDefinition, FunctionBinding, PathBindings};
+use super::parse::ShellSimpleCommand;
 use super::referenced_inputs::referenced_inputs_with_substitutions;
 use super::saturation_memos::{function_head_group_key, function_head_key};
 use super::shell_env::{ArrayValue, ShellEnv};
@@ -36,36 +36,52 @@ use super::{
 };
 
 pub(super) mod arithmetic;
+mod builtin_options;
 mod captured_assignments;
-mod command_substitution;
-mod conditional_shell_state;
+pub(super) mod command_substitution;
+pub(in crate::shell) mod conditional_shell_state;
 mod deferred_process;
 mod directory_change;
 mod function_call;
+mod function_output;
 mod literal_output;
 mod nested_shell_source;
 mod obfuscated_command;
 mod path_binding_dispatch;
 mod process_execution;
-mod producer_wiring;
+pub(super) mod producer_wiring;
 pub(super) mod redirection;
 mod simple_command;
 pub(super) mod source_and_eval;
+mod startup_prompt;
 pub(super) mod variable_binding;
-mod word_expansion;
+pub(super) mod word_expansion;
+mod zsh_tcp;
 
 use conditional_shell_state::ConditionalShellState;
 use directory_change::{
-    DirectoryChange, directory_change, directory_target, host_runtime_cwd, physical_depth_after,
-    pwd_follows_cwd,
+    DirectoryChange, directory_change, directory_target, host_runtime_cwd, may_be_zsh,
+    physical_depth_after, pwd_follows_cwd,
 };
 use function_call::function_call_facts;
 use nested_shell_source::NestedShellMode;
-use variable_binding::bind_var;
-use word_expansion::{effective_ifs, var_node};
+use variable_binding::bind_scalar_variable;
+pub(super) use word_expansion::parameter_expansion::shell_sets_initial_value;
+use word_expansion::variable_expansion::variable_provenance_node;
 
 /// bash's fallback for a command name it cannot resolve.
 const COMMAND_NOT_FOUND_HANDLE: &str = "command_not_found_handle";
+
+fn word_holds_pid(word: &Word) -> bool {
+    word.as_literal().and_then(crate::positive_pid).is_some()
+        || word.parts.iter().any(|part| match part {
+            WordPart::Value(value) => {
+                value.background_launch().is_some() || value.captured_file_path().is_some()
+            }
+            WordPart::Union(words) => words.iter().any(word_holds_pid),
+            _ => false,
+        })
+}
 
 /// `unset -f NAME` removes the function NAME on every path where
 /// `readonly -f` did not fix it. A conditional unset keeps each such path
@@ -191,7 +207,7 @@ impl Shell<'_> {
         &self,
         builder: &mut PlanBuilder,
         env: &mut ShellEnv,
-        cmd: &Simple,
+        cmd: &ShellSimpleCommand,
         converted: &[Converted],
         name: Option<&str>,
         first_retained_token: Option<usize>,
@@ -430,6 +446,9 @@ impl Shell<'_> {
                     let refusals = self.nest.budget.function_depth_refusals();
                     env.function_heads_only = heads_only;
                     if let Some(condition) = &entry.source_condition {
+                        if persist {
+                            env.restrict_directory(condition, self.nest.limits);
+                        }
                         builder.push_bound_condition(condition.clone());
                     }
                     let recursive = env.active.iter().any(|active| active.0 == fname);
@@ -457,7 +476,7 @@ impl Shell<'_> {
                         facts = Some(entry_facts);
                     }
                     if let Some(state) = &mut state {
-                        state.observe(env);
+                        state.observe(env, self.nest.limits);
                     }
                     all_terminate &= entry_termination.is_some();
                     termination = entry_termination;
@@ -479,8 +498,11 @@ impl Shell<'_> {
                     builder.pop_condition();
                 }
             }
-            if let Some(state) = state {
-                state.merge(env, false);
+            if let Some(mut state) = state {
+                if pattern_dispatch {
+                    state.include_skipped_directory(self.nest.limits);
+                }
+                state.merge(env, false, None);
             }
             if pattern_dispatch {
                 // Matching functions do not exhaust an unresolved command head.
@@ -675,7 +697,7 @@ impl Shell<'_> {
                         provenance.extend(target.assign_nodes.iter().copied());
                         if let Some(name) = name {
                             if let Some(entry) = env.vars.get_mut(name) {
-                                provenance.push(var_node(
+                                provenance.push(variable_provenance_node(
                                     builder,
                                     self.scope,
                                     entry,
@@ -713,7 +735,12 @@ impl Shell<'_> {
                         }
                         let mut provenance = vec![node];
                         if let Some(entry) = env.vars.get_mut(&name) {
-                            provenance.push(var_node(builder, self.scope, entry, &env.chain_held));
+                            provenance.push(variable_provenance_node(
+                                builder,
+                                self.scope,
+                                entry,
+                                &env.chain_held,
+                            ));
                             provenance.extend(entry.antecedents.iter().copied());
                         }
                         crate::models::environment_disclosure(builder, Some(&name), provenance);
@@ -724,7 +751,12 @@ impl Shell<'_> {
                         let selected = selects(env, &name);
                         let entry = env.vars.get_mut(&name).unwrap();
                         if !env.unset.contains(&name) && selected {
-                            provenance.push(var_node(builder, self.scope, entry, &env.chain_held));
+                            provenance.push(variable_provenance_node(
+                                builder,
+                                self.scope,
+                                entry,
+                                &env.chain_held,
+                            ));
                         }
                     }
                     crate::models::environment_disclosure(builder, None, provenance);
@@ -788,6 +820,9 @@ impl Shell<'_> {
                             });
                         }
                         let source = words.join(" ");
+                        let call_site = self.span_node(builder, cmd.span);
+                        let from_subject = builder.source_from_subject(Some(call_site))
+                            && expanding.iter().all(|name| env.aliases[name].from_subject);
                         // The shell does not expand an alias again inside
                         // the text it is expanding (`alias rm='rm -f'`).
                         let hidden = expanding
@@ -800,6 +835,7 @@ impl Shell<'_> {
                             &source,
                             cmd.span,
                             NestedShellMode::Persist,
+                            Some(from_subject.into()),
                         );
                         for (name, definition) in hidden {
                             env.aliases.entry(name).or_insert(definition);
@@ -850,8 +886,19 @@ impl Shell<'_> {
                             continue;
                         };
                         env.unread_aliases.remove(name);
-                        env.aliases
-                            .insert(name.to_string(), (text.to_string(), target.span.end));
+                        let definition_site = self.span_node(builder, target.span);
+                        env.aliases.insert(
+                            name.to_string(),
+                            AliasDefinition {
+                                text: text.to_string(),
+                                end: target.span.end,
+                                from_subject: builder.source_from_subject(Some(definition_site))
+                                    && cmd.words.iter().any(|word| {
+                                        word.span == target.span
+                                            && command_substitution::spelled_text(word).is_some()
+                                    }),
+                            },
+                        );
                         env.alias_alternatives.remove(name);
                         if conditional || guarded {
                             env.uncertain_bindings.insert(name.to_string());
@@ -946,16 +993,76 @@ impl Shell<'_> {
                 }
                 None
             }
+            Some(name @ ("setopt" | "unsetopt"))
+                if matches!(
+                    builder.script_interpreter(),
+                    ScriptInterpreter::Program("zsh") | ScriptInterpreter::Unresolved
+                ) =>
+            {
+                let mut modeled = converted.len() > 1;
+                if persist {
+                    for word in &converted[1..] {
+                        let Some(option) = word.word.as_literal().filter(|option| *option != "-m")
+                        else {
+                            env.zsh_word_split = None;
+                            env.zsh_glob_subst = None;
+                            modeled = false;
+                            break;
+                        };
+                        let option = option.replace('_', "").to_ascii_lowercase();
+                        let (option, on) = match option.strip_prefix("no") {
+                            Some(option) => (option, name == "unsetopt"),
+                            None => (option.as_str(), name == "setopt"),
+                        };
+                        let setting = match option {
+                            "shwordsplit" => &mut env.zsh_word_split,
+                            "globsubst" => &mut env.zsh_glob_subst,
+                            _ => {
+                                modeled = false;
+                                continue;
+                            }
+                        };
+                        *setting = (!conditional || *setting == Some(on)).then_some(on);
+                    }
+                }
+                if modeled
+                    && persist
+                    && builder.script_interpreter() == ScriptInterpreter::Program("zsh")
+                {
+                    None
+                } else {
+                    let (execution, eligible) =
+                        self.run_command(builder, env, cmd, converted, stdin);
+                    model_eligible |= eligible;
+                    execution
+                }
+            }
             // `shopt` only changes shell behavior. Options that change how
             // this analysis must read the script are tracked; the rest stay
             // an explicit gap rather than a silent no-op.
             Some("shopt") => {
                 let mut enable = None;
                 for target in &converted[1..] {
+                    // Flags may be grouped, as in `-qs`; the last of `-s` and
+                    // `-u` decides.
+                    if let Some(flags) = target
+                        .word
+                        .as_literal()
+                        .and_then(|word| word.strip_prefix('-'))
+                        .filter(|flags| {
+                            !flags.is_empty() && flags.chars().all(|flag| "supqo".contains(flag))
+                        })
+                    {
+                        for flag in flags.chars() {
+                            match flag {
+                                's' => enable = Some(true),
+                                'u' => enable = Some(false),
+                                _ => {}
+                            }
+                        }
+                        continue;
+                    }
                     match target.word.as_literal() {
-                        Some("-s") => enable = Some(true),
-                        Some("-u") => enable = Some(false),
-                        Some("-q" | "-o" | "-p") => {}
                         // Only bash has `shopt`; any other shell, including
                         // one Nah cannot name, keeps expanding aliases.
                         Some("expand_aliases") if enable.is_some() => {
@@ -965,16 +1072,81 @@ impl Shell<'_> {
                         Some("nocaseglob") if enable.is_some() => {
                             env.nocaseglob = enable == Some(true);
                         }
+                        Some("dotglob") if enable.is_some() => {
+                            env.dotglob = enable == Some(true);
+                        }
+                        Some(option @ ("nullglob" | "failglob")) if enable.is_some() => {
+                            let on = enable == Some(true);
+                            if option == "nullglob" {
+                                env.nullglob = on;
+                            } else {
+                                env.failglob = on;
+                            }
+                            // What else a pattern that matches nothing does
+                            // under them is not modeled.
+                            if on {
+                                self.opaque_boundary(
+                                    builder,
+                                    BoundaryReason::UNRECOGNIZED_ARGUMENTS,
+                                    BoundaryClass::Unresolved,
+                                    "shopt option is not modeled",
+                                    target.span,
+                                );
+                            }
+                        }
+                        // An option Nah cannot read may turn any on.
+                        None if enable == Some(true) => {
+                            env.glob_ascii_ranges = false;
+                            env.nocaseglob = true;
+                            env.dotglob = true;
+                            env.nocasematch = true;
+                            env.nullglob = true;
+                            env.failglob = true;
+                            self.opaque_boundary(
+                                builder,
+                                BoundaryReason::UNRECOGNIZED_ARGUMENTS,
+                                BoundaryClass::Unresolved,
+                                "shopt option is not modeled",
+                                target.span,
+                            );
+                        }
                         Some("lastpipe") if enable.is_some() => {
                             env.lastpipe = enable == Some(true);
                         }
-                        _ => self.opaque_boundary(
-                            builder,
-                            BoundaryReason::UNRECOGNIZED_ARGUMENTS,
-                            BoundaryClass::Unresolved,
-                            "shopt option is not modeled",
-                            target.span,
-                        ),
+                        Some("sourcepath") => env.source_search_changed = true,
+                        option => {
+                            // A word Nah cannot read may be `-s`, which turns
+                            // on the options after it, or `sourcepath`.
+                            if option.is_none() && enable.is_none() {
+                                env.nullglob = true;
+                                env.failglob = true;
+                                env.nocasematch = true;
+                            }
+                            // Preserve the effect model's boundary for this
+                            // option; locale evidence also reads it at matches.
+                            if option == Some("nocasematch")
+                                && let Some(on) = enable
+                            {
+                                env.nocasematch = on;
+                            }
+                            if (env.bash || builder.script_interpreter() == ScriptInterpreter::Root)
+                                && option == Some("globasciiranges")
+                                && let Some(on) = enable
+                            {
+                                env.glob_ascii_ranges =
+                                    on && (!conditional || env.glob_ascii_ranges);
+                            } else if option.is_none() {
+                                env.glob_ascii_ranges = false;
+                            }
+                            env.source_search_changed |= option.is_none();
+                            self.opaque_boundary(
+                                builder,
+                                BoundaryReason::UNRECOGNIZED_ARGUMENTS,
+                                BoundaryClass::Unresolved,
+                                "shopt option is not modeled",
+                                target.span,
+                            );
+                        }
                     }
                 }
                 None
@@ -1018,7 +1190,7 @@ impl Shell<'_> {
                         .iter()
                         .flat_map(|argument| argument.producers.iter().cloned())
                         .collect();
-                    bind_var(
+                    bind_scalar_variable(
                         builder,
                         env,
                         name.to_string(),
@@ -1032,63 +1204,178 @@ impl Shell<'_> {
                 }
                 None
             }
-            Some(command @ ("cd" | "pushd")) => {
+            Some(command @ ("cd" | "pushd" | "popd")) => {
                 if persist {
-                    // A conditional directory change may not have run;
-                    // subsequent relative paths no longer have a known base.
-                    let home;
-                    let change = match directory_change(command, &converted[1..], env.physical_cd) {
-                        // `cd` with no operand behaves as `cd "$HOME"`.
-                        DirectoryChange::Home(physical) => {
-                            home = self.convert(
-                                builder,
-                                env,
-                                &WordTok {
-                                    segs: vec![Seg::Env {
-                                        name: "HOME".into(),
-                                        quoted: true,
-                                    }],
-                                    span: converted[0].span,
-                                },
-                                false,
-                                true,
-                            );
-                            directory_target(&home, physical)
+                    // A `popd` that takes a bottom entry which may be absent
+                    // may fail instead, so it may not enter that entry.
+                    use super::working_directory::{
+                        DirectoryOutcomes, DirectoryStack, StackTail, WorkingDirectory,
+                    };
+                    let before = WorkingDirectory::read(env);
+                    let may_skip_pop = command == "popd"
+                        && env.dir_stack.tail.last_entry_may_be_absent()
+                        && env.dir_stack.entries.len() == 1;
+                    let pop_stays_if_empty =
+                        may_skip_pop && env.dir_stack.tail == StackTail::OptionalCurrentDirectory;
+                    let implied;
+                    // What `cd -` enters, where that is unknown, so a
+                    // relative path after it still traces back to it.
+                    let mut previous_nodes = Vec::new();
+                    // The change fails before it moves anything: `cd -`
+                    // with OLDPWD unset, or `popd` with an empty stack.
+                    let mut failed = false;
+                    let change = directory_change(command, &converted[1..], env.physical_cd);
+                    // `cd` with no operand behaves as `cd "$HOME"`, and `cd -`
+                    // as `cd "$OLDPWD"`.
+                    let implied_by = match change {
+                        DirectoryChange::Home(physical) => Some(("HOME", physical)),
+                        DirectoryChange::Previous(physical) => Some(("OLDPWD", physical)),
+                        _ => None,
+                    };
+                    let previous = matches!(change, DirectoryChange::Previous(_));
+                    let change = if previous
+                        && self.parameter_is_set(env, "OLDPWD", None, false) == Some(false)
+                    {
+                        failed = true;
+                        env.cd_failed = true;
+                        DirectoryChange::Keep
+                    } else if let Some((name, physical)) = implied_by {
+                        implied = self.convert_word(
+                            builder,
+                            env,
+                            &WordTok {
+                                segs: vec![Seg::Env {
+                                    name: name.into(),
+                                    quoted: true,
+                                }],
+                                span: converted[0].span,
+                            },
+                            false,
+                            true,
+                        );
+                        if previous {
+                            previous_nodes.clone_from(&implied.assign_nodes);
                         }
-                        change => change,
+                        directory_target(&implied, physical)
+                    } else {
+                        match change {
+                            // `popd` enters the entry below the top of the
+                            // stack; with none it fails and changes nothing.
+                            DirectoryChange::Pop(physical) => {
+                                match env.dir_stack.entries.as_slice() {
+                                    [] if env.dir_stack.tail == StackTail::Complete => {
+                                        failed = true;
+                                        env.cd_failed = true;
+                                        DirectoryChange::Keep
+                                    }
+                                    [Some(directory), ..] => {
+                                        implied = self.convert_word(
+                                            builder,
+                                            env,
+                                            &WordTok {
+                                                segs: vec![Seg::Literal {
+                                                    text: directory.clone(),
+                                                    quoted: true,
+                                                }],
+                                                span: converted[0].span,
+                                            },
+                                            false,
+                                            true,
+                                        );
+                                        directory_target(&implied, physical)
+                                    }
+                                    _ => DirectoryChange::Unknown,
+                                }
+                            }
+                            change => change,
+                        }
                     };
                     let change = match change {
-                        DirectoryChange::Target(target, _) if env.captured_cwd => {
+                        DirectoryChange::Target(target, _)
+                            if env.captured_cwd
+                                && crate::paths::directory_change_uses_cwd(
+                                    target.word.as_literal().unwrap(),
+                                    self.nest.path_platform,
+                                ) =>
+                        {
                             DirectoryChange::Captured(target)
                         }
                         change => change,
                     };
+                    // A change that succeeds sets OLDPWD to the directory it
+                    // left, as `$PWD` named it.
+                    let left = match env.vars.get("PWD") {
+                        Some(entry) => entry.value.clone(),
+                        None => env
+                            .cwd
+                            .clone()
+                            .filter(|_| env.cwd_known && env.physical_depth.is_none()),
+                    };
+                    // `pushd` saves the shell's working directory, which a
+                    // `PWD` assignment does not change and a physical `cd`
+                    // resolved.
+                    let working = if command == "pushd" && env.cwd_known {
+                        match (&env.cwd_resource, env.physical_depth) {
+                            (Some(cwd), Some(_)) => {
+                                let use_site = [self.span_node(builder, converted[0].span)];
+                                match crate::models::common::physical_directory(
+                                    builder,
+                                    &cwd.clone(),
+                                    &use_site,
+                                ) {
+                                    ResourceExpr::Concrete {
+                                        identity: ResourceIdentity::FsPath { path },
+                                    } => Some(path),
+                                    _ => None,
+                                }
+                            }
+                            _ => env.cwd.clone(),
+                        }
+                    } else {
+                        None
+                    };
+                    let set_oldpwd = |builder: &mut PlanBuilder, env: &mut ShellEnv, may| {
+                        bind_scalar_variable(
+                            builder,
+                            env,
+                            "OLDPWD".into(),
+                            left.clone(),
+                            conditional || may,
+                            guarded,
+                            converted[0].span,
+                            Vec::new(),
+                            Vec::new(),
+                        );
+                        // Bash and dash export the OLDPWD a change sets; zsh
+                        // only one it inherited.
+                        if !may_be_zsh(builder) {
+                            env.exported.insert("OLDPWD".into());
+                        }
+                    };
                     if !matches!(change, DirectoryChange::Keep) {
                         pwd_follows_cwd(env);
                     }
+                    // Whether the change ran and entered its target.
+                    let mut entered = false;
+                    let mut observed_directory = false;
+                    let mut direct_relative_target = None;
                     match change {
+                        // `pushd -n` and `popd -n` change only the stack.
+                        DirectoryChange::Keep if command != "cd" && !failed => {
+                            env.dir_stack = DirectoryStack::unknown();
+                            env.directory_choices = None;
+                        }
                         DirectoryChange::Keep => {}
                         DirectoryChange::Captured(target) => {
+                            entered = true;
+                            set_oldpwd(builder, env, may_skip_pop);
                             env.captured_cwd = true;
                             let resource = crate::paths::resolve_fs_word_with_cwd_on_platform(
                                 &target.word,
                                 env.cwd_resource.clone(),
                                 self.nest.path_platform,
                             );
-                            env.cwd_resource = Some(if conditional {
-                                crate::value::SemanticValue::from(ResourceExpr::Union {
-                                    alternatives: vec![
-                                        env.cwd_resource.clone().unwrap_or(
-                                            ResourceExpr::Parameter { name: "cwd".into() },
-                                        ),
-                                        resource,
-                                    ],
-                                })
-                                .canonicalize(self.nest.limits.value_limits())
-                                .lower_resource()
-                            } else {
-                                resource
-                            });
+                            env.cwd_resource = Some(resource);
                             // A captured value that is one concrete path is the
                             // directory launched programs start in.
                             env.cwd = match &env.cwd_resource {
@@ -1119,15 +1406,14 @@ impl Shell<'_> {
                             ));
                         }
                         DirectoryChange::Target(target, physical)
-                            if !conditional
-                                && env.cwd_known
-                                && !(crate::paths::directory_change_uses_cwd(
-                                    target.word.as_literal().unwrap(),
-                                    self.nest.path_platform,
-                                ) && env.physical_depth.is_some_and(|depth| {
+                            if !crate::paths::directory_change_uses_cwd(
+                                target.word.as_literal().unwrap(),
+                                self.nest.path_platform,
+                            ) || env.cwd_known
+                                && env.physical_depth.is_none_or(|depth| {
                                     physical_depth_after(depth, target.word.as_literal().unwrap())
-                                        .is_none()
-                                })) =>
+                                        .is_some()
+                                }) =>
                         {
                             let target_text = target.word.as_literal().unwrap();
                             let lexical = crate::paths::resolve_fs_word_with_cwd_on_platform(
@@ -1138,15 +1424,20 @@ impl Shell<'_> {
                             'change: {
                                 // A change the host shows must fail leaves the
                                 // shell where it was.
-                                let Some(resource) = self.directory_destination(
+                                let Some((resource, directory_seen)) = self.directory_destination(
                                     builder,
                                     env,
                                     &cmd.assignments,
                                     target,
                                     lexical.clone(),
+                                    !previous,
                                 ) else {
+                                    env.cd_failed = true;
                                     break 'change;
                                 };
+                                entered = true;
+                                observed_directory = directory_seen;
+                                set_oldpwd(builder, env, may_skip_pop);
                                 let moved = resource != lexical;
                                 // A change CDPATH moved elsewhere is not below the
                                 // cwd by the target's spelling.
@@ -1154,6 +1445,14 @@ impl Shell<'_> {
                                     target_text,
                                     self.nest.path_platform,
                                 ) && !moved;
+                                if uses_cwd
+                                    && command == "cd"
+                                    && !physical
+                                    && !previous
+                                    && !directory_change::searches_cdpath(target_text)
+                                {
+                                    direct_relative_target = Some(target_text);
+                                }
                                 // A physical change marks a new entry point; a
                                 // relative logical one moves below the last.
                                 env.physical_depth = if physical {
@@ -1171,6 +1470,8 @@ impl Shell<'_> {
                                     _ => None,
                                 };
                                 env.cwd_resource = Some(resource);
+                                env.cwd_known = true;
+                                env.captured_cwd = false;
                                 let antecedents = self
                                     .scope
                                     .iter()
@@ -1208,36 +1509,115 @@ impl Shell<'_> {
                                 };
                             }
                         }
+                        // Where the change goes is not known, nor whether it
+                        // succeeds and sets OLDPWD.
                         DirectoryChange::Target(..)
                         | DirectoryChange::Home(_)
+                        | DirectoryChange::Previous(_)
+                        | DirectoryChange::Pop(_)
                         | DirectoryChange::Unknown => {
-                            env.captured_cwd = false;
-                            env.cwd_known = false;
-                            env.cwd = None;
-                            env.cwd_resource = Some(unresolved_resource("filesystem"));
-                            env.cwd_node = None;
-                            env.source_cwd = None;
-                            env.runtime_cwd = None;
+                            set_oldpwd(builder, env, true);
+                            env.forget_cwd();
+                            if !previous_nodes.is_empty() {
+                                let antecedents = self
+                                    .scope
+                                    .iter()
+                                    .copied()
+                                    .chain(previous_nodes)
+                                    .collect::<Vec<_>>();
+                                env.cwd_node = Some(builder.node(
+                                    ProvenanceKind::SourceSpan {
+                                        start: converted[0].span.start,
+                                        end: converted[0].span.end,
+                                    },
+                                    &antecedents,
+                                ));
+                            }
                         }
                     }
-                }
-                None
-            }
-            Some("popd") => {
-                if persist
-                    && !matches!(
-                        directory_change("popd", &converted[1..], false),
-                        DirectoryChange::Keep
-                    )
-                {
-                    pwd_follows_cwd(env);
-                    env.captured_cwd = false;
-                    env.cwd_known = false;
-                    env.cwd = None;
-                    env.cwd_resource = Some(unresolved_resource("filesystem"));
-                    env.cwd_node = None;
-                    env.source_cwd = None;
-                    env.runtime_cwd = None;
+                    // `pushd` puts the directory it left on the stack, and
+                    // `popd` takes off the entry it entered. A `cd` that
+                    // zsh may push leaves the stack unknown.
+                    if entered && command == "cd" && may_be_zsh(builder) {
+                        env.dir_stack = DirectoryStack::unknown();
+                    } else if entered {
+                        if command == "pushd" {
+                            if env.dir_stack.tail == StackTail::OptionalCurrentDirectory {
+                                env.dir_stack.tail = StackTail::OptionalLast;
+                            }
+                            env.dir_stack.entries.insert(0, working);
+                        } else if command == "popd" && !env.dir_stack.entries.is_empty() {
+                            env.dir_stack.entries.remove(0);
+                            if may_skip_pop {
+                                env.dir_stack.tail = StackTail::Complete;
+                            }
+                        }
+                    }
+                    // zsh's PUSHD_IGNORE_DUPS may remove the first entry
+                    // equal to its new cwd. Keep the prefix before that entry.
+                    if entered
+                        && matches!(command, "pushd" | "popd")
+                        && may_be_zsh(builder)
+                        && let Some(first_possible_duplicate) =
+                            env.dir_stack.entries.iter().position(|entry| {
+                                entry.is_none() || env.cwd.is_none() || entry == &env.cwd
+                            })
+                    {
+                        if env.dir_stack.tail == StackTail::Complete
+                            && matches!(env.dir_stack.entries.as_slice(), [Some(_)])
+                        {
+                            env.dir_stack.tail = StackTail::OptionalCurrentDirectory;
+                        } else {
+                            env.dir_stack.entries.truncate(first_possible_duplicate);
+                            env.dir_stack.tail = StackTail::Unknown;
+                        }
+                    }
+                    if entered {
+                        env.directory_choices = None;
+                        if let Some(target) = direct_relative_target {
+                            env.carry_relative_directory_choices(
+                                &before,
+                                target,
+                                self.nest.path_platform,
+                            );
+                        }
+                        let after = WorkingDirectory::read(env);
+                        let mut outcomes = DirectoryOutcomes::default();
+                        let negated = self.source[cmd.span.start as usize..]
+                            .trim_start()
+                            .starts_with('!');
+                        let status_condition = |success: bool| {
+                            self.source_condition(
+                                builder,
+                                effinterp_proto::ByteSpan {
+                                    start: cmd.span.start,
+                                    end: cmd.span.end,
+                                },
+                                effinterp_proto::ConditionKind::Branch,
+                                u32::from(!success),
+                                2,
+                                true,
+                                true,
+                            )
+                        };
+                        outcomes.add(
+                            !negated,
+                            after.under(&status_condition(true)),
+                            self.nest.limits,
+                        );
+                        // A directory can exist without the shell being able
+                        // to enter it. A status test must keep the path where
+                        // the change failed and left the shell where it was.
+                        outcomes.add(
+                            negated,
+                            before.under(&status_condition(false)),
+                            self.nest.limits,
+                        );
+                        if may_skip_pop && !(pop_stays_if_empty && observed_directory) {
+                            outcomes.join(self.nest.limits).unwrap().restore(env);
+                        }
+                        env.directory_outcomes = Some(Box::new(outcomes));
+                    }
                 }
                 None
             }
@@ -1248,7 +1628,14 @@ impl Shell<'_> {
                 // transparently), carrying its concealment classification.
                 if persist {
                     for assignment in &cmd.assignments {
-                        self.assign(builder, env, assignment, conditional, guarded);
+                        self.bind_shell_assignment(
+                            builder,
+                            env,
+                            assignment,
+                            conditional,
+                            guarded,
+                            false,
+                        );
                     }
                 }
                 let mut operands = 1;
@@ -1317,7 +1704,7 @@ impl Shell<'_> {
                     }
                     // Flags are not variable names: `export -f name` exports
                     // the named function, not a variable called `-f`.
-                    self.export(builder, env, target, persist, conditional, guarded);
+                    self.export_variable(builder, env, target, persist, conditional, guarded);
                     if persist
                         && let Some(name) = target
                             .word
@@ -1337,11 +1724,23 @@ impl Shell<'_> {
                         // environment, its inherited value still possible.
                         if unexport && !conditional {
                             env.exported.remove(name);
+                            env.export_conditions.remove(name);
                             env.unexported.insert(name.to_string());
                             env.unexported_nodes
                                 .insert(name.to_string(), self.span_node(builder, target.span));
-                        } else if !unexport {
-                            env.exported.insert(name.to_string());
+                        } else if unexport {
+                            // Where it ran, the name left the environment.
+                            if env.exported.contains(name) {
+                                env.export_conditions
+                                    .insert(name.to_string(), effinterp_proto::Condition::Widened);
+                            }
+                        } else {
+                            let condition = conditional.then(|| {
+                                builder
+                                    .current_condition()
+                                    .unwrap_or(effinterp_proto::Condition::Widened)
+                            });
+                            env.mark_exported(name, condition);
                             if assigned || !env.unset.contains(name) {
                                 env.unexported.remove(name);
                                 env.unexported_nodes.remove(name);
@@ -1382,10 +1781,16 @@ impl Shell<'_> {
                         && redir.fd.unwrap_or(0) == 0
                         && (redir.kind == RedirKind::Dup
                             || matches!(redir.kind, RedirKind::In | RedirKind::ReadWrite)
-                                && redir
-                                    .target
-                                    .as_ref()
-                                    .is_some_and(|target| parse::literal_text(target).is_none()))
+                                && redir.target.as_ref().is_some_and(|target| {
+                                    parse::unquoted_literal_text(target).is_none()
+                                        && (stdin
+                                            .and_then(|input| input.file.as_deref())
+                                            .and_then(Word::as_literal)
+                                            .is_none()
+                                            || !env.dispatch_stdin.converted_targets.contains_key(
+                                                &(target.span.start, target.span.end),
+                                            ))
+                                }))
                     {
                         self.opaque_boundary(
                             builder,
@@ -1419,13 +1824,6 @@ impl Shell<'_> {
                     input_producers.push(producer);
                 }
                 if builtin == "read" {
-                    // `IFS= read` splits and strips with the prefix
-                    // assignment's value, which lasts only for this command.
-                    let ifs = match cmd.assignments.iter().rfind(|a| a.name == "IFS") {
-                        Some(assignment) if assignment.value.segs.is_empty() => Some(String::new()),
-                        Some(assignment) => parse::command_name_text(&assignment.value),
-                        None => effective_ifs(env),
-                    };
                     self.read_builtin(
                         builder,
                         env,
@@ -1434,7 +1832,7 @@ impl Shell<'_> {
                         input_producers,
                         persist,
                         conditional,
-                        ifs.as_deref(),
+                        cmd,
                     );
                 } else {
                     self.mapfile_builtin(
@@ -1452,30 +1850,64 @@ impl Shell<'_> {
             // `local`/`declare`/`typeset`/`readonly` operands that look like
             // assignments bind like bare assignments; a bare `local NAME`
             // declares a fresh (non-environment) variable.
-            Some("local") | Some("declare") | Some("typeset") | Some("readonly") => {
-                // POSIX `readonly` takes only -p; bash also takes -a/-A/-f. Any
-                // other option (`readonly -l`, `readonly -i`) fails and binds
-                // nothing under these shells. zsh and ksh instead accept
-                // attribute options, so apply the rejection only for a shell
-                // established to reject them; any other (including an
-                // unestablished) dialect falls through to `declare_builtin`,
-                // which keeps the assigned value and its modeled attribute
-                // visible rather than dropping the evidence.
-                let rejects_attribute_options = matches!(
-                    builder.script_interpreter(),
-                    ScriptInterpreter::Root
-                        | ScriptInterpreter::Program("bash" | "sh" | "dash" | "ash")
-                );
-                let rejected = name == Some("readonly")
-                    && rejects_attribute_options
-                    && converted[1..]
-                        .iter()
-                        .map_while(|arg| arg.word.as_literal())
-                        .take_while(|text| text.starts_with('-') && *text != "--")
-                        .any(|text| text[1..].chars().any(|option| !"aAfp".contains(option)));
-                if persist && !rejected {
+            Some("local") | Some("declare") | Some("typeset") | Some("readonly") => 'declaration: {
+                if persist {
                     let local = name == Some("local");
                     let fixed = name == Some("readonly");
+                    // Bash and POSIX shells can refuse a readonly option. Keep
+                    // the previous value and what the accepted declaration binds.
+                    let operands = &converted[1..];
+                    let readonly_options = match builder.script_interpreter() {
+                        ScriptInterpreter::Root | ScriptInterpreter::Program("bash") => {
+                            Some("aAfp")
+                        }
+                        ScriptInterpreter::Program("sh" | "dash" | "ash") => Some("p"),
+                        _ => None,
+                    };
+                    let mut accepted = Vec::new();
+                    let mut rejected = false;
+                    if let Some(readonly_options) = readonly_options.filter(|_| fixed) {
+                        let option_count = operands
+                            .iter()
+                            .map_while(|arg| arg.word.as_literal())
+                            .take_while(|text| text.starts_with('-') && *text != "--")
+                            .count();
+                        for option in &operands[..option_count] {
+                            let spelling = option.word.as_literal().unwrap();
+                            if spelling == "--help" && readonly_options == "aAfp" {
+                                break 'declaration None;
+                            }
+                            let flags: String = if spelling.starts_with("--") {
+                                String::new()
+                            } else {
+                                spelling[1..]
+                                    .chars()
+                                    .filter(|flag| readonly_options.contains(*flag))
+                                    .collect()
+                            };
+                            rejected |= flags.len() + 1 != spelling.len();
+                            if !flags.is_empty() {
+                                let mut option = option.clone();
+                                option.word = Word::literal(format!("-{flags}"));
+                                accepted.push(option);
+                            }
+                        }
+                        if rejected {
+                            self.opaque_boundary(
+                                builder,
+                                BoundaryReason::UNRECOGNIZED_ARGUMENTS,
+                                BoundaryClass::Unresolved,
+                                "readonly may reject an option before assigning",
+                                cmd.span,
+                            );
+                            accepted.extend_from_slice(&operands[option_count..]);
+                        }
+                    }
+                    let operands = if rejected {
+                        accepted.as_slice()
+                    } else {
+                        operands
+                    };
                     let source_operands = first_retained_token
                         .and_then(|index| cmd.words.get(index + 1..))
                         .unwrap_or_default();
@@ -1483,12 +1915,13 @@ impl Shell<'_> {
                         builder,
                         env,
                         source_operands,
-                        &converted[1..],
+                        operands,
                         local,
                         conditional,
                         guarded,
+                        rejected,
                     );
-                    let options = converted[1..]
+                    let options = operands
                         .iter()
                         .map_while(|target| target.word.as_literal())
                         .take_while(|text| text.starts_with(['-', '+']) && *text != "--");
@@ -1526,7 +1959,7 @@ impl Shell<'_> {
                             }
                         }
                     }
-                    if !functions && (!given.is_empty() || !taken.is_empty()) {
+                    if !rejected && !functions && (!given.is_empty() || !taken.is_empty()) {
                         for target in &converted[1..] {
                             if let Some(name) = target
                                 .word
@@ -1556,7 +1989,7 @@ impl Shell<'_> {
                     {
                         source_and_eval::expand_sourced_assignments(builder);
                     }
-                    if readonly && (fixed || functions) {
+                    if !rejected && readonly && (fixed || functions) {
                         for target in &converted[1..] {
                             if let Some(name) = target
                                 .word
@@ -1589,7 +2022,12 @@ impl Shell<'_> {
                                 .map(|(name, _)| name)
                                 .or_else(|| target.word.as_literal())
                             {
-                                env.exported.insert(name.to_string());
+                                let condition = conditional.then(|| {
+                                    builder
+                                        .current_condition()
+                                        .unwrap_or(effinterp_proto::Condition::Widened)
+                                });
+                                env.mark_exported(name, condition);
                                 if target.word.split_assignment().is_some()
                                     || !env.unset.contains(name)
                                 {
@@ -1640,8 +2078,14 @@ impl Shell<'_> {
                                 text.strip_suffix(']').and_then(|text| text.split_once('['))
                                 && env.arrays.contains_key(name)
                             {
-                                env.arrays
-                                    .insert(name.to_string(), ArrayValue::Unknown(Vec::new()));
+                                env.arrays.insert(
+                                    name.to_string(),
+                                    ArrayValue::Unknown {
+                                        read: Vec::new(),
+                                        file_lines: false,
+                                        precmd_tail: Vec::new(),
+                                    },
+                                );
                                 continue;
                             }
                             if references_only {
@@ -1664,7 +2108,7 @@ impl Shell<'_> {
                             let text = resolved.as_str();
                             // `unset` also drops the attributes `declare` gave.
                             env.value_attributes.remove(text);
-                            bind_var(
+                            bind_scalar_variable(
                                 builder,
                                 env,
                                 text.to_string(),
@@ -1677,8 +2121,13 @@ impl Shell<'_> {
                             );
                             // An unset that may not run leaves the name
                             // exported with the unknown value bound above.
+                            // Where it did run the name is unset, not empty.
+                            if let Some(entry) = env.vars.get_mut(text) {
+                                entry.conditional_literal = None;
+                            }
                             if !conditional {
                                 env.exported.remove(text);
+                                env.export_conditions.remove(text);
                                 env.unexported.insert(text.to_string());
                                 env.unset.insert(text.to_string());
                                 env.startup_may_set.remove(text);
@@ -1691,8 +2140,61 @@ impl Shell<'_> {
                 }
                 None
             }
-            // `shift [N]` drops leading positional parameters.
-            Some("shift") => {
+            // `let EXPR...` assigns in this shell, and so does `((EXPR))`,
+            // which the parser reads as the command `(( EXPR`. Each
+            // expression that is a list of assignments over known values
+            // stores them in order; any other leaves every name it spells
+            // unknown, as a value the walk cannot spell does.
+            Some("let" | "((") => {
+                if persist {
+                    for argument in &converted[1..] {
+                        self.let_expression(
+                            builder,
+                            env,
+                            argument.word.as_literal(),
+                            conditional,
+                            guarded,
+                            cmd.span,
+                        );
+                    }
+                    if converted.len() > 1
+                        && converted[1..]
+                            .iter()
+                            .any(|argument| argument.word.as_literal().is_none())
+                    {
+                        self.opaque_boundary(
+                            builder,
+                            BoundaryReason::UNSUPPORTED_SHELL_SYNTAX,
+                            BoundaryClass::Unsupported,
+                            "let expression is not statically recoverable",
+                            cmd.span,
+                        );
+                    }
+                }
+                None
+            }
+            // `shift [N]` drops positional parameters; zsh also shifts named arrays.
+            Some("shift") => 'shift: {
+                if persist && builder.script_interpreter() == ScriptInterpreter::Program("zsh") {
+                    let mut named = false;
+                    for arg in &converted[1..] {
+                        match arg.word.as_literal() {
+                            Some(name) if env.arrays.contains_key(name) => {
+                                env.forget_array_elements(Some(name));
+                                named = true;
+                            }
+                            Some(_) => {}
+                            None => {
+                                env.forget_array_elements(None);
+                                env.positional = None;
+                                break 'shift None;
+                            }
+                        }
+                    }
+                    if named {
+                        break 'shift None;
+                    }
+                }
                 if persist && let Some(pos) = &mut env.positional {
                     let n: usize = converted
                         .get(1)
@@ -1706,7 +2208,7 @@ impl Shell<'_> {
             // `set` mostly toggles shell options, but the words from `--` or
             // the first non-option operand on replace the positional
             // parameters.
-            Some("set") => {
+            Some("set") => 'set: {
                 if converted
                     .iter()
                     .skip(1)
@@ -1727,12 +2229,47 @@ impl Shell<'_> {
                 }
                 if persist {
                     let words = &converted[1..];
+                    let zsh = builder.script_interpreter() == ScriptInterpreter::Program("zsh");
                     let mut i = 0;
                     while let Some(text) = words.get(i).and_then(|c| c.word.as_literal())
                         && text != "--"
                         && (text.starts_with('-') || text.starts_with('+'))
                     {
+                        // zsh's -A replaces an array, and +A overwrites its
+                        // leading elements. The name is attached or next.
+                        if zsh
+                            && let Some(at) = text[1..].find(['A', 'o', '-'])
+                            && text.as_bytes()[at + 1] == b'A'
+                        {
+                            let attached = &text[at + 2..];
+                            let target = if attached.is_empty() {
+                                words.get(i + 1).map(|word| word.word.as_literal())
+                            } else {
+                                Some(Some(attached))
+                            };
+                            if let Some(name) = target {
+                                env.forget_array_elements(name);
+                            }
+                            break 'set None;
+                        }
                         let on = text.starts_with('-');
+                        let option = words.get(i + 1).map(|word| word.word.as_literal());
+                        if text[1..].contains('C')
+                            || text.contains('o') && option == Some(Some("noclobber"))
+                        {
+                            env.noclobber = on || conditional && env.noclobber;
+                        } else if text.contains('o') && option == Some(None) {
+                            env.noclobber = true;
+                        }
+                        if text[1..].contains('m')
+                            || (text.contains('o')
+                                && words.get(i + 1).and_then(|c| c.word.as_literal())
+                                    == Some("monitor"))
+                        {
+                            // A conditional option change cannot establish that
+                            // job control stops lastpipe on every path.
+                            env.job_control = on && (!conditional || env.job_control);
+                        }
                         if text[1..].contains('P')
                             || (text.contains('o')
                                 && words.get(i + 1).and_then(|c| c.word.as_literal())
@@ -1747,6 +2284,13 @@ impl Shell<'_> {
                                     == Some("allexport"))
                         {
                             env.allexport = on || conditional && env.allexport;
+                        }
+                        if text[1..].contains('x')
+                            || (text.contains('o')
+                                && words.get(i + 1).and_then(|c| c.word.as_literal())
+                                    == Some("xtrace"))
+                        {
+                            env.xtrace = on || conditional && env.xtrace;
                         }
                         if on
                             && (text[1..].contains(['x', 'v'])
@@ -1767,8 +2311,30 @@ impl Shell<'_> {
                         {
                             env.expand_aliases = true;
                         }
+                        if text.contains('o') {
+                            match words.get(i + 1).map(|c| c.word.as_literal()) {
+                                Some(Some("posix")) => {
+                                    env.posix_mode = on || conditional && env.posix_mode;
+                                }
+                                Some(None) => env.posix_mode = true,
+                                _ => {}
+                            }
+                        }
+                        // POSIX mode stops `source NAME` falling back to the
+                        // working directory.
+                        if text.contains('o')
+                            && words.get(i + 1).is_some_and(|c| {
+                                matches!(c.word.as_literal(), Some("posix") | None)
+                            })
+                        {
+                            env.source_search_changed = true;
+                        }
                         // `-o OPTION` consumes the next word.
-                        i += if text.contains('o') { 2 } else { 1 };
+                        i += if text.contains('o') && (!zsh || text.ends_with('o')) {
+                            2
+                        } else {
+                            1
+                        };
                     }
                     if words.get(i).is_some() {
                         env.positional_set_changed = Some(true);
@@ -1778,7 +2344,13 @@ impl Shell<'_> {
                         Some(Some("--")) => env.positional = Some(words[i + 1..].to_vec()),
                         Some(Some(_)) => env.positional = Some(words[i..].to_vec()),
                         // A symbolic word may expand to options or operands.
-                        Some(None) => env.positional = None,
+                        Some(None) => {
+                            env.noclobber = true;
+                            env.positional = None;
+                            if zsh {
+                                env.forget_array_elements(None);
+                            }
+                        }
                     }
                 }
                 None
@@ -1788,12 +2360,19 @@ impl Shell<'_> {
             // program nests into it. `exec` with only options and
             // redirections replaces no program and falls through to
             // `redirects`.
-            Some("exec") => match exec_operands(converted) {
-                Some(start) => {
-                    if converted[1..start]
-                        .iter()
-                        .any(|word| word.word.as_literal().is_some_and(exec_clears_environment))
-                    {
+            Some("exec") => 'exec: {
+                let operands = exec_operands(converted);
+                if operands.rejected {
+                    self.opaque_boundary(
+                        builder,
+                        BoundaryReason::UNRECOGNIZED_ARGUMENTS,
+                        BoundaryClass::Unresolved,
+                        "exec may reject an option before replacing the shell",
+                        cmd.span,
+                    );
+                }
+                if let Some(start) = operands.start {
+                    if operands.clears_environment {
                         // The replaced program starts from an empty
                         // environment, so the shell's exported values do not
                         // reach it; that reset is not modeled.
@@ -1815,14 +2394,16 @@ impl Shell<'_> {
                             CoverageLevel::Partial,
                         );
                     }
-                    terminates = Some(Termination::Exec);
+                    if !operands.rejected {
+                        terminates = Some(Termination::Exec);
+                    }
                     let (execution, eligible) =
                         self.run_command(builder, env, cmd, &converted[start..], stdin);
                     model_eligible |= eligible;
-                    execution
+                    break 'exec execution;
                 }
-                None => None,
-            },
+                None
+            }
             Some("exit") => {
                 terminates = Some(Termination::Exit);
                 None
@@ -1892,79 +2473,31 @@ impl Shell<'_> {
             // `source`/`.` runs another file in the current shell environment.
             // Only a caller-admitted repository file may be followed.
             Some("source") | Some(".") => {
-                terminates = self.source_file(builder, env, converted, stdin, persist, conditional);
+                let assignments_from = builder.source_write_count();
+                terminates = self.with_prefix_bindings(
+                    builder,
+                    env,
+                    cmd,
+                    conditional,
+                    guarded,
+                    |builder, env| {
+                        let recaptured =
+                            stdin_after_assignments(stdin, assignments_from, self.nest, builder);
+                        let stdin = recaptured.as_ref().or(stdin);
+                        self.source_file(builder, env, converted, stdin, persist, conditional)
+                    },
+                );
                 None
             }
             Some("eval") => {
-                // Prefix assignments are part of a special builtin's environment and
-                // must be visible while eval runs. Bash restores those bindings after
-                // eval, while mutations to other names made by its body persist.
-                let mut prior_bindings = Vec::new();
-                for (index, assignment) in cmd.assignments.iter().enumerate() {
-                    if !cmd.assignments[..index]
-                        .iter()
-                        .any(|prior| prior.name == assignment.name)
-                    {
-                        prior_bindings.push((
-                            assignment.name.clone(),
-                            env.vars.get(&assignment.name).cloned(),
-                            env.arrays.get(&assignment.name).cloned(),
-                            env.exported.contains(&assignment.name),
-                            env.unexported.contains(&assignment.name),
-                            env.unset.contains(&assignment.name),
-                            env.unexported_nodes.get(&assignment.name).copied(),
-                        ));
-                    }
-                    self.assign(builder, env, assignment, conditional, guarded);
-                    env.exported.insert(assignment.name.clone());
-                    env.unexported.remove(&assignment.name);
-                    env.unset.remove(&assignment.name);
-                    env.unexported_nodes.remove(&assignment.name);
-                }
-                self.eval_builtin(builder, env, cmd, converted, persist);
-                for (name, variable, array, exported, unexported, unset, unexported_node) in
-                    prior_bindings
-                {
-                    match variable {
-                        Some(variable) => {
-                            env.vars.insert(name.clone(), variable);
-                        }
-                        None => {
-                            env.vars.remove(&name);
-                        }
-                    }
-                    match array {
-                        Some(array) => {
-                            env.arrays.insert(name.clone(), array);
-                        }
-                        None => {
-                            env.arrays.remove(&name);
-                        }
-                    }
-                    if exported {
-                        env.exported.insert(name.clone());
-                    } else {
-                        env.exported.remove(&name);
-                    }
-                    if unexported {
-                        env.unexported.insert(name.clone());
-                    } else {
-                        env.unexported.remove(&name);
-                    }
-                    if unset {
-                        env.unset.insert(name.clone());
-                    } else {
-                        env.unset.remove(&name);
-                    }
-                    match unexported_node {
-                        Some(node) => {
-                            env.unexported_nodes.insert(name, node);
-                        }
-                        None => {
-                            env.unexported_nodes.remove(&name);
-                        }
-                    }
-                }
+                self.with_prefix_bindings(
+                    builder,
+                    env,
+                    cmd,
+                    conditional,
+                    guarded,
+                    |builder, env| self.eval_builtin(builder, env, cmd, converted, persist),
+                );
                 None
             }
             // `trap ACTION [SIGNAL...]` defers ACTION — a shell command string —
@@ -1973,13 +2506,48 @@ impl Shell<'_> {
             // `''` reset or ignore the trap and carry no effect. A leading `--`
             // ends options, so the action is the word after it.
             Some("trap") => {
-                let action_index =
-                    if converted.get(1).and_then(|word| word.word.as_literal()) == Some("--") {
-                        2
-                    } else {
-                        1
-                    };
-                if let Some(action) = converted.get(action_index) {
+                let mut index = 1;
+                let mut listing = false;
+                let mut rejected = Vec::new();
+                while let Some(argument) = converted.get(index) {
+                    match argument.word.as_literal() {
+                        Some("--") => {
+                            index += 1;
+                            break;
+                        }
+                        Some("--help") => {
+                            listing = true;
+                            break;
+                        }
+                        Some(flag) if flag.starts_with('-') && flag != "-" => {
+                            if flag[1..]
+                                .bytes()
+                                .all(|option| matches!(option, b'l' | b'p' | b'P'))
+                            {
+                                listing = true;
+                            } else {
+                                rejected.push((flag, argument.span));
+                            }
+                        }
+                        _ => break,
+                    }
+                    index += 1;
+                }
+                for (flag, span) in rejected.into_iter().filter(|_| !listing) {
+                    self.opaque_boundary(
+                        builder,
+                        BoundaryReason::UNRECOGNIZED_ARGUMENTS,
+                        BoundaryClass::Unmodeled,
+                        &format!("unrecognized flags: {flag}"),
+                        span,
+                    );
+                }
+                // Installing an action requires a signal. A numeric first
+                // operand is a signal reset in Bash.
+                if !listing
+                    && let Some([action, _, ..]) = converted.get(index..)
+                    && !matches!(action.word.as_literal(), Some(signal) if signal.parse::<u8>().is_ok_and(|n| n <= 64))
+                {
                     // The action is walked here, once, but runs later.
                     if persist && !matches!(action.word.as_literal(), Some("-" | "")) {
                         env.observes_later_bindings = true;
@@ -1992,7 +2560,8 @@ impl Shell<'_> {
                                 env,
                                 code,
                                 action.span,
-                                NestedShellMode::Child,
+                                NestedShellMode::Deferred,
+                                None,
                             );
                         }
                         None => self.opaque_boundary(
@@ -2028,6 +2597,52 @@ impl Shell<'_> {
                 }
                 None
             }
+            Some("ztcp")
+                if matches!(
+                    builder.script_interpreter(),
+                    ScriptInterpreter::Program("zsh") | ScriptInterpreter::Unresolved
+                ) =>
+            {
+                self.zsh_tcp_open(builder, env, cmd, converted, persist, conditional, guarded);
+                None
+            }
+            Some("kill") if env.jobs.last.is_some() && !env.unread_source => {
+                let resolved = Self::resolve_job_operands(env, converted);
+                let (execution, eligible) = self.run_command(builder, env, cmd, &resolved, stdin);
+                model_eligible |= eligible;
+                execution
+            }
+            Some("wait") => {
+                self.record_wait_targets(
+                    builder,
+                    env,
+                    cmd,
+                    converted,
+                    persist,
+                    conditional,
+                    guarded,
+                );
+                env.jobs.forget_table();
+                None
+            }
+            Some("disown") if env.jobs.last.is_some() => {
+                env.jobs.forget_table();
+                if converted.len() == 1 {
+                    let (execution, eligible) =
+                        self.run_command(builder, env, cmd, converted, stdin);
+                    model_eligible |= eligible;
+                    execution
+                } else {
+                    None
+                }
+            }
+            Some("bg" | "fg") if env.jobs.last.is_some() => {
+                env.jobs.last = None;
+                env.jobs.forget_table();
+                let (execution, eligible) = self.run_command(builder, env, cmd, converted, stdin);
+                model_eligible |= eligible;
+                execution
+            }
             Some(builtin) if EFFECTLESS_BUILTINS.contains(&builtin) => None,
             _ => {
                 let (execution, eligible) = self.run_command(builder, env, cmd, converted, stdin);
@@ -2042,6 +2657,182 @@ impl Shell<'_> {
             ..SiteFacts::known(Vec::new())
         };
         (execution, terminates, facts, model_eligible)
+    }
+
+    #[inline(never)]
+    fn resolve_job_operands(env: &ShellEnv, converted: &[Converted]) -> Vec<Converted> {
+        let words = converted
+            .iter()
+            .map(|arg| arg.word.clone())
+            .collect::<Vec<_>>();
+        let mut resolved = converted.to_vec();
+        if let Some(start) =
+            crate::models::sysutils::process_signals::shell_kill_operands(&words, Word::as_literal)
+        {
+            for arg in resolved.iter_mut().skip(start) {
+                if arg
+                    .word
+                    .as_literal()
+                    .is_some_and(|text| text.starts_with('%'))
+                    && let Some(launch) = env.jobs.select(&arg.word)
+                {
+                    arg.word =
+                        Word::new(vec![WordPart::Value(ResourceExpr::background_job(launch))]);
+                }
+            }
+        }
+        resolved
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn record_wait_targets(
+        &self,
+        builder: &mut PlanBuilder,
+        env: &mut ShellEnv,
+        cmd: &ShellSimpleCommand,
+        converted: &[Converted],
+        persist: bool,
+        conditional: bool,
+        guarded: bool,
+    ) {
+        let Some((operands, output)) = super::job_values::wait_operands(converted) else {
+            return;
+        };
+        let offset = builder.current_source_span_offset();
+        let span = effinterp_proto::ByteSpan {
+            start: cmd.span.start.saturating_add(offset),
+            end: cmd.span.end.saturating_add(offset),
+        };
+        for arg in converted.iter().skip(operands) {
+            if let Some(launch) = env.jobs.select(&arg.word)
+                && (!env.unread_source || arg.word.as_literal().is_none())
+            {
+                let resource = if arg.word.as_literal().is_some() {
+                    ResourceExpr::background_job(launch)
+                } else {
+                    ResourceExpr::background_pid(launch)
+                };
+                builder.record_background_wait(span, resource);
+            }
+        }
+        if persist && let Some(output) = output {
+            // An interrupted or unsuccessful wait can leave this name
+            // unset. Even a single operand does not imply assignment.
+            let names: std::collections::BTreeSet<_> = match output {
+                super::job_values::WaitOutput::Named(name) => [name.to_owned()].into(),
+                super::job_values::WaitOutput::Unknown => {
+                    let scalars = env
+                        .vars
+                        .iter()
+                        .filter(|(_, entry)| {
+                            entry
+                                .value
+                                .iter()
+                                .chain(&entry.conditional_literal)
+                                .any(|text| crate::positive_pid(text).is_some())
+                                || entry
+                                    .word
+                                    .iter()
+                                    .chain(entry.conditional_word.iter().map(|word| &word.1))
+                                    .any(word_holds_pid)
+                        })
+                        .map(|(name, _)| name.clone());
+                    let arrays = env
+                        .arrays
+                        .iter()
+                        .filter(|(_, array)| {
+                            array
+                                .candidates()
+                                .iter()
+                                .flatten()
+                                .any(|arg| word_holds_pid(&arg.word))
+                        })
+                        .map(|(name, _)| name.clone());
+                    scalars.chain(arrays).collect()
+                }
+            };
+            for name in names {
+                if let Some(target) = env.reference_target(&name)
+                    && !env.readonly.contains(&target)
+                {
+                    env.forget_array_elements(Some(&target));
+                }
+                bind_scalar_variable(
+                    builder,
+                    env,
+                    name,
+                    None,
+                    conditional,
+                    guarded,
+                    cmd.span,
+                    Vec::new(),
+                    Vec::new(),
+                );
+            }
+        }
+    }
+
+    /// Store what one `let` expression `text` assigns, as bash evaluates it.
+    fn let_expression(
+        &self,
+        builder: &mut PlanBuilder,
+        env: &mut ShellEnv,
+        text: Option<&str>,
+        conditional: bool,
+        guarded: bool,
+        span: ShellSpan,
+    ) {
+        let Some(text) = text.filter(|text| arithmetic::may_assign(text)) else {
+            return;
+        };
+        // A name that is a nameref, an array or readonly does not store the
+        // value as a plain variable of that name.
+        let plain = |env: &ShellEnv, name: &str| {
+            !env.readonly.contains(name)
+                && !env.arrays.contains_key(name)
+                && !env.vars.get(name).is_some_and(|entry| entry.nameref)
+        };
+        let assignments = self
+            .expand_arithmetic(env, text)
+            .and_then(|expanded| arithmetic::arithmetic_assignments(&expanded));
+        if let Some(assignments) = assignments {
+            for (name, expression) in assignments {
+                let value = self
+                    .evaluate_arithmetic(env, &expression)
+                    .filter(|_| plain(env, &name));
+                if !plain(env, &name) {
+                    env.arrays.remove(&name);
+                }
+                bind_scalar_variable(
+                    builder,
+                    env,
+                    name,
+                    value.map(|value| value.to_string()),
+                    conditional,
+                    guarded,
+                    span,
+                    Vec::new(),
+                    Vec::new(),
+                );
+            }
+            return;
+        }
+        for name in arithmetic::arithmetic_counters(text) {
+            let target = env.reference_target(&name).unwrap_or_else(|| name.clone());
+            env.arrays.remove(&target);
+            bind_scalar_variable(
+                builder,
+                env,
+                target,
+                None,
+                conditional,
+                guarded,
+                span,
+                Vec::new(),
+                Vec::new(),
+            );
+        }
     }
 
     /// The text an alias expands to here: aliases are enabled, the name is
@@ -2062,14 +2853,14 @@ impl Shell<'_> {
             return None;
         }
         let defined_before = |name: &str| {
-            let (text, defined_end) = env.aliases.get(name)?;
-            if *defined_end == super::ALIAS_IN_EFFECT {
-                return Some(text.clone());
+            let definition = env.aliases.get(name)?;
+            if definition.end == super::ALIAS_IN_EFFECT {
+                return Some(definition.text.clone());
             }
             let between = self
                 .source
-                .get(*defined_end as usize..span.start as usize)?;
-            between.contains('\n').then(|| text.clone())
+                .get(definition.end as usize..span.start as usize)?;
+            between.contains('\n').then(|| definition.text.clone())
         };
         // The first word of an expansion is itself expanded, except an alias
         // already being expanded (`alias a=b b='rm -rf /'`).
@@ -2129,12 +2920,21 @@ pub(super) fn assigns_default(tok: &WordTok) -> bool {
 
 /// A head word spelled from literal text with some of it quoted or escaped.
 fn quoted_head(word: &WordTok) -> bool {
-    parse::literal_text(word).is_none() && parse::command_name_text(word).is_some()
+    parse::unquoted_literal_text(word).is_none() && parse::command_name_text(word).is_some()
 }
 
-fn exec_operands(converted: &[Converted]) -> Option<usize> {
+#[derive(Default)]
+struct ExecOperands {
+    start: Option<usize>,
+    rejected: bool,
+    clears_environment: bool,
+    help: bool,
+}
+
+fn exec_operands(converted: &[Converted]) -> ExecOperands {
     let mut index = 1;
-    'options: while let Some(text) = converted.get(index).and_then(|word| word.word.as_literal()) {
+    let mut operands = ExecOperands::default();
+    while let Some(text) = converted.get(index).and_then(|word| word.word.as_literal()) {
         if text == "--" {
             index += 1;
             break;
@@ -2142,33 +2942,36 @@ fn exec_operands(converted: &[Converted]) -> Option<usize> {
         if text.len() < 2 || !text.starts_with('-') {
             break;
         }
+        if text == "--help" {
+            operands.help = true;
+            return operands;
+        }
+        if text.starts_with("--") {
+            operands.rejected = true;
+            index += 1;
+            continue;
+        }
         let mut flags = text[1..].chars();
         let mut separate_argv0 = false;
         loop {
             match flags.next() {
-                Some('c' | 'l') => {}
+                Some('c') => operands.clears_environment = true,
+                Some('l') => {}
                 // The NAME is attached when this word has more characters.
                 Some('a') => {
                     separate_argv0 = flags.as_str().is_empty();
                     break;
                 }
-                // Not an option this grammar defines: the word is the command.
-                Some(_) => break 'options,
+                Some(_) => operands.rejected = true,
                 None => break,
             }
         }
-        index += 1 + usize::from(separate_argv0);
+        index += 1;
+        if separate_argv0 {
+            operands.rejected |= index == converted.len();
+            index += 1;
+        }
     }
-    (index < converted.len()).then_some(index)
-}
-
-/// Whether one parsed `exec` option word resets the replaced program's
-/// environment. Options are single letters, so `-cl` clears too.
-fn exec_clears_environment(text: &str) -> bool {
-    text.starts_with('-')
-        && !text.starts_with("--")
-        && text[1..]
-            .chars()
-            .take_while(|flag| *flag != 'a')
-            .any(|flag| flag == 'c')
+    operands.start = (index < converted.len()).then_some(index);
+    operands
 }

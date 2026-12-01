@@ -11,6 +11,47 @@ use crate::query::{
     Selector, Traversal,
 };
 
+/// Effect names in scope for one assertion. A binding borrows the enclosing
+/// scope for the duration of its nested assertion.
+enum BoundNames<'a> {
+    Empty,
+    Bound(&'a str, &'a BoundNames<'a>),
+}
+
+impl BoundNames<'_> {
+    fn contains(&self, name: &str) -> bool {
+        let mut scope = self;
+        while let Self::Bound(bound, outer) = scope {
+            if *bound == name {
+                return true;
+            }
+            scope = outer;
+        }
+        false
+    }
+}
+
+/// Which effect assertions have a closure. Check the absence mode after the
+/// structural walk so an invalid assertion or exhausted budget takes precedence.
+#[derive(Default)]
+struct EffectClosures {
+    present: bool,
+    absent: bool,
+}
+
+impl EffectClosures {
+    fn record(&mut self, closure: Option<&Closure>) -> Result<(), Refusal> {
+        match closure {
+            Some(Closure::DomainFullOrBoundaryFree { domain }) if domain.is_empty() => {
+                return Err(Refusal::InvalidInput("closure domain"));
+            }
+            Some(_) => self.present = true,
+            None => self.absent = true,
+        }
+        Ok(())
+    }
+}
+
 impl Query {
     pub fn new(assertion: Assertion) -> Self {
         Self {
@@ -45,65 +86,35 @@ impl Query {
         {
             return Err(Refusal::UnsupportedVersion(self.schema_version));
         }
+        let mut closures = EffectClosures::default();
         Self::validate_assertion(
             &self.assertion,
             self.schema_version,
-            &[],
+            &BoundNames::Empty,
             0,
             limits,
             &mut Budget(limits.max_steps),
+            &mut closures,
         )?;
-        Self::validate_closures(&self.assertion, absence)
-    }
-
-    fn validate_closure_domain(closure: Option<&Closure>) -> Result<(), Refusal> {
-        match closure {
-            Some(Closure::DomainFullOrBoundaryFree { domain }) if domain.is_empty() => {
-                Err(Refusal::InvalidInput("closure domain"))
+        match absence {
+            Absence::Closure if closures.absent => {
+                Err(Refusal::InvalidInput("effect closure required"))
             }
-            _ => Ok(()),
-        }
-    }
-
-    /// Every effect assertion declares a closure exactly when `absence` reads
-    /// it. Runs after the nesting depth is validated.
-    fn validate_closures(assertion: &Assertion, absence: Absence) -> Result<(), Refusal> {
-        let closure = match assertion {
-            Assertion::All { assertions } | Assertion::Any { assertions } => {
-                return assertions
-                    .iter()
-                    .try_for_each(|assertion| Self::validate_closures(assertion, absence));
-            }
-            Assertion::Not { assertion } => return Self::validate_closures(assertion, absence),
-            Assertion::BindEffect {
-                closure, assertion, ..
-            } => {
-                Self::validate_closures(assertion, absence)?;
-                closure
-            }
-            Assertion::Effect { closure, .. } | Assertion::RelatedEffect { closure, .. } => closure,
-            Assertion::Flow { .. }
-            | Assertion::SubjectKind { .. }
-            | Assertion::Coverage { .. }
-            | Assertion::TransferDestinations { .. }
-            | Assertion::Boundary { .. } => return Ok(()),
-        };
-        match (absence, closure) {
-            (Absence::Closure, Some(_)) | (Absence::Conclusive, None) => Ok(()),
-            (Absence::Closure, None) => Err(Refusal::InvalidInput("effect closure required")),
-            (Absence::Conclusive, Some(_)) => Err(Refusal::InvalidInput(
+            Absence::Conclusive if closures.present => Err(Refusal::InvalidInput(
                 "effect closure under conclusive absence",
             )),
+            _ => Ok(()),
         }
     }
 
     fn validate_assertion(
         assertion: &Assertion,
         schema_version: u32,
-        bindings: &[String],
+        bindings: &BoundNames<'_>,
         depth: usize,
         limits: QueryLimits,
         budget: &mut Budget,
+        closures: &mut EffectClosures,
     ) -> Result<(), Refusal> {
         budget.charge()?;
         if depth > limits.max_assertion_depth {
@@ -122,6 +133,7 @@ impl Query {
                         depth + 1,
                         limits,
                         budget,
+                        closures,
                     )?;
                 }
                 Ok(())
@@ -133,13 +145,14 @@ impl Query {
                 depth + 1,
                 limits,
                 budget,
+                closures,
             ),
             Assertion::Effect {
                 selector: inner,
                 closure,
             } => {
                 Self::validate_selector(inner, schema_version, limits, budget)?;
-                Self::validate_closure_domain(closure.as_ref())?;
+                closures.record(closure.as_ref())?;
                 Ok(())
             }
             Assertion::BindEffect {
@@ -171,16 +184,15 @@ impl Query {
                     )?;
                 }
                 Self::validate_selector(selector, schema_version, limits, budget)?;
-                Self::validate_closure_domain(closure.as_ref())?;
-                let mut nested = bindings.to_vec();
-                nested.push(name.clone());
+                closures.record(closure.as_ref())?;
                 Self::validate_assertion(
                     assertion,
                     schema_version,
-                    &nested,
+                    &BoundNames::Bound(name, bindings),
                     depth + 1,
                     limits,
                     budget,
+                    closures,
                 )
             }
             Assertion::RelatedEffect {
@@ -196,7 +208,7 @@ impl Query {
                 }
                 Self::validate_relationship(binding, *relationship, schema_version, bindings)?;
                 Self::validate_selector(selector, schema_version, limits, budget)?;
-                Self::validate_closure_domain(closure.as_ref())?;
+                closures.record(closure.as_ref())?;
                 Ok(())
             }
             Assertion::Flow {
@@ -258,7 +270,7 @@ impl Query {
                 }
                 Ok(())
             }
-            Assertion::Coverage { domain } => {
+            Assertion::Coverage { domain, of } => {
                 if schema_version < COVERAGE_SCHEMA_VERSION {
                     return Err(Refusal::InvalidInput(
                         "coverage assertion requires schema version 6",
@@ -266,6 +278,12 @@ impl Query {
                 }
                 if domain.is_empty() {
                     return Err(Refusal::InvalidInput("coverage domain"));
+                }
+                if of
+                    .as_ref()
+                    .is_some_and(|binding| !bindings.contains(binding))
+                {
+                    return Err(Refusal::InvalidInput("unbound coverage effect"));
                 }
                 Ok(())
             }
@@ -316,7 +334,7 @@ impl Query {
     fn validate_endpoint(
         endpoint: &Endpoint,
         schema_version: u32,
-        bindings: &[String],
+        bindings: &BoundNames<'_>,
         limits: QueryLimits,
         budget: &mut Budget,
     ) -> Result<(), Refusal> {
@@ -356,9 +374,9 @@ impl Query {
         binding: &str,
         relationship: EffectRelationship,
         schema_version: u32,
-        bindings: &[String],
+        bindings: &BoundNames<'_>,
     ) -> Result<(), Refusal> {
-        if !bindings.iter().any(|bound| bound == binding) {
+        if !bindings.contains(binding) {
             return Err(Refusal::InvalidInput("unbound effect reference"));
         }
         if relationship.same_resource && schema_version < SELECTION_SCHEMA_VERSION {

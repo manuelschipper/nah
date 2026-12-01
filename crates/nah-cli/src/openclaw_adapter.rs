@@ -1,4 +1,5 @@
-//! Native OpenClaw tool-call adapter over the shared `nah decide` seam.
+//! Native OpenClaw tool-call adapter over the shared `nah decide` seam, and
+//! the `after_tool_call` events that settle session memory.
 
 use std::io::{Read, Write};
 
@@ -13,7 +14,7 @@ use crate::adapter_fields::{
 };
 use crate::code_input::{CodeInput, CodeIntake};
 use crate::hook_adapter::{self, HookOutcome};
-use crate::runtime::{FailurePolicy, Runtime};
+use crate::runtime::{FailurePolicy, HookWiring, Runtime};
 
 const INVALID_OPENCLAW_TOOL_INPUT: &str = "invalid-openclaw-tool-input";
 
@@ -36,29 +37,48 @@ pub(crate) fn run<R: Read, W: Write, E: Write>(
     stderr: &mut E,
     failure_policy: FailurePolicy,
 ) -> u8 {
-    let request = serde_json::from_reader::<_, OpenClawHookInput>(stdin)
-        .map_err(|error| error.to_string())
-        .and_then(normalize_openclaw_hook_input);
+    let event = serde_json::from_reader::<_, hook_adapter::PluginEvent<OpenClawHookInput>>(stdin)
+        .map(|event| {
+            event.call_to_decide(Runtime::OpenClaw, |call| {
+                normalize_openclaw_hook_input(call)
+                    .ok()
+                    .map(|(request, _)| request)
+            })
+        });
+    let request = match event {
+        Ok(Some(call)) => normalize_openclaw_hook_input(call),
+        Ok(None) => return 0,
+        Err(error) => Err(error.to_string()),
+    };
     let output = match request {
         Ok((request, code)) => {
             match hook_adapter::decide_input(
                 (request, code.as_ref()),
                 stderr,
                 Runtime::OpenClaw,
+                HookWiring::User,
                 failure_policy,
             ) {
-                HookOutcome::Decision(decision) => decision.plugin_reply(),
+                HookOutcome::Decision(decision) => decision.noting_plugin_reply(),
                 HookOutcome::IrrelevantEvent => return 0,
                 HookOutcome::MalformedInput => hook_adapter::unavailable_plugin_reply(
                     failure_policy,
                     Runtime::OpenClaw,
                     hook_adapter::IntegrationUnavailable::MalformedInput,
                 )
-                .unwrap_or_else(|| hook_adapter::delegated_plugin_reply(false)),
+                .unwrap_or_else(|| hook_adapter::delegated_plugin_reply(None)),
                 HookOutcome::EvaluationUnavailable(kind) => {
                     hook_adapter::unavailable_plugin_reply(failure_policy, Runtime::OpenClaw, kind)
                 }
-                .unwrap_or_else(|| hook_adapter::delegated_plugin_reply(true)),
+                .unwrap_or_else(|| {
+                    hook_adapter::delegated_plugin_reply(Some(
+                        hook_adapter::delegated_unavailable_message(
+                            Runtime::OpenClaw,
+                            HookWiring::User,
+                            kind,
+                        ),
+                    ))
+                }),
             }
         }
         Err(_) => hook_adapter::unavailable_plugin_reply(
@@ -66,7 +86,7 @@ pub(crate) fn run<R: Read, W: Write, E: Write>(
             Runtime::OpenClaw,
             hook_adapter::IntegrationUnavailable::MalformedInput,
         )
-        .unwrap_or_else(|| hook_adapter::delegated_plugin_reply(false)),
+        .unwrap_or_else(|| hook_adapter::delegated_plugin_reply(None)),
     };
     hook_adapter::write_hook_reply_line(stdout, output);
     0

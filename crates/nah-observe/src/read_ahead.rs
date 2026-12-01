@@ -1,17 +1,17 @@
-//! Directories read ahead on a few threads while a walk decides, one
-//! directory at a time and in its own order, what it lists. Only the reads
-//! move: a walk takes each result where it would have read the directory
-//! itself, and reads any directory the threads have not yet reached, so it
-//! answers exactly as a walk on one thread does.
+//! Directories read ahead on a thread while a walk decides, one directory
+//! at a time and in its own order, what it lists. Only the reads move: a
+//! walk takes each result where it would have read the directory itself,
+//! and reads any directory the thread has not yet reached, so it answers
+//! exactly as a walk on one thread does.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Condvar, Mutex};
 
-/// Threads that read ahead for one walk. Two keep a lone walk on slow cores
-/// within its time budget; more only contend with the other decisions a
-/// busy host is running at once.
-const READ_AHEAD_THREADS: usize = if cfg!(target_family = "wasm") { 0 } else { 2 };
+/// Threads that read ahead for one walk. A walk asks for one directory at
+/// a time, the one it takes next, so a second thread would have nothing to
+/// read.
+const READ_AHEAD_THREADS: usize = if cfg!(target_family = "wasm") { 0 } else { 1 };
 
 /// The directories a walk asked to have read ahead, and their results.
 pub(crate) struct ReadAhead<T> {
@@ -30,7 +30,7 @@ struct State<T> {
 }
 
 impl<T: Send> ReadAhead<T> {
-    /// Runs `walk` while threads read each directory it asks for with
+    /// Runs `walk` while a thread reads each directory it asks for with
     /// `read`, and stops them, abandoning what they have not started, once
     /// it returns.
     pub(crate) fn run<R>(

@@ -72,11 +72,11 @@ fn evidence_graph_and_bridge_keep_their_pure_boundaries() {
     let root = workspace_root();
     let evidence_graph =
         std::fs::read_to_string(root.join("crates/nah-proto/src/effects.rs")).unwrap();
-    // Every production module of the bridge; its tests read the engine's
-    // sources from disk.
-    let bridge = std::fs::read_dir(root.join("crates/nah-effinterp/src/bridge"))
+    // Scan production Rust files, including submodules. The bridge's tests
+    // read the engine's sources from disk.
+    let bridge = rust_files(&root.join("crates/nah-effinterp/src/bridge"))
         .unwrap()
-        .map(|entry| entry.unwrap().path())
+        .into_iter()
         .filter(|path| !path.ends_with("tests.rs"))
         .map(|path| std::fs::read_to_string(path).unwrap())
         .collect::<String>();

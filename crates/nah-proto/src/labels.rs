@@ -1,12 +1,20 @@
 //! Nah-owned labels applied to interpreted effects. The submodules classify a
 //! resolved path into those labels; every producer shares them.
 
+pub mod autorun;
 pub mod build_output;
+pub mod credential_file;
+pub mod credential_name;
+pub mod dependency;
 pub mod git_config;
 pub mod hidden_characters;
+pub mod home_selection;
 pub mod host_integrity;
 pub mod host_script;
 pub mod lexical_path;
+pub mod machine_wide_folder;
+pub mod metadata_endpoint;
+pub mod nah_protection_tier;
 pub mod pattern;
 pub mod permission_mode;
 pub mod raw_storage;
@@ -14,14 +22,14 @@ pub mod scope;
 pub mod sensitivity;
 pub mod system_tree;
 pub mod temporary_root;
-pub mod tier;
 
 use serde::{Deserialize, Serialize};
 
 use crate::ctx::{AbsolutePath, Platform};
-use crate::runtime::HOOK_RUNTIME_NAMES;
-pub use build_output::{build_output_directory, build_output_file};
-use lexical_path::{fold_path_spelling, installed_binary_paths, lexically_normalized, same_path};
+pub use build_output::{build_output_directory, build_output_file, git_build_output_directory};
+use lexical_path::{
+    PathIdentity, fold_path_spelling, installed_binary_paths, lexically_normalized, same_path,
+};
 pub use lexical_path::{join_lexical_path, lexically_contains};
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -52,7 +60,8 @@ pub const LABEL_OBSERVATION: &str = "nah.observation";
 
 /// A Nah label that guard queries name and the bridge's label provider
 /// resolves: a sensitivity, which scope (project, home, root) a selection
-/// reaches, or which scope (system, home) the resource lies in. Its label id
+/// reaches, which scope (system, home) the resource lies in, or a tree a
+/// link-following read reaches outside what it names. Its label id
 /// is its serde name, so a sensitivity keeps the one spelling `Sensitivity`
 /// serializes.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
@@ -75,6 +84,10 @@ pub enum NahLabel {
     /// A Git discard's selection names a path other than that observed root;
     /// with no observed root, any path it names.
     GitSelectsNamedPath,
+    /// A recursive read that follows links reaches, through a link below
+    /// the path it names, a directory outside both that path and every
+    /// project: what it takes in is a tree the command never names.
+    LinkedOutsideTree,
     #[serde(untagged)]
     Sensitivity(Sensitivity),
 }
@@ -89,12 +102,27 @@ impl NahLabel {
     }
 }
 
+/// The `self` rule a self-protection block falls under, chosen from the
+/// evidence that triggered it: Nah's own state and binary, the agent
+/// runtime's hook and permission wiring, or a launch of an agent that would
+/// run without Nah's hook.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
-pub enum NahProtectionTier {
-    Critical,
-    Permanent,
-    Proposal,
+pub enum SelfRule {
+    NahConfigChange,
+    AgentConfigChange,
+    UnguardedAgentLaunch,
+}
+
+impl SelfRule {
+    /// The rule ID a block message names.
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::NahConfigChange => "self/nah-config-change",
+            Self::AgentConfigChange => "self/agent-config-change",
+            Self::UnguardedAgentLaunch => "self/unguarded-agent-launch",
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
@@ -111,6 +139,7 @@ pub enum HostIntegrityClass {
 /// that an arbitrary absolute-path executable implements that basename's
 /// filesystem API; only an executable in a standard executable directory is
 /// trusted to be the tool its name says.
+/// Danger check: reads only the identity of the effect's own execution.
 pub fn filesystem_model_untrusted(
     plan: &effinterp_proto::Plan,
     effect: &effinterp_proto::Effect,
@@ -131,6 +160,11 @@ pub fn filesystem_model_untrusted(
 /// trusted-model-path rule does not trust: one outside the standard
 /// executable directories, or one trusted only through a directory added
 /// beyond the system bin directories whose selection climbed through `..`.
+/// A bare name is trusted through the PATH entry that selected it
+/// (`selecting_path_entry`) as well as through where that entry links:
+/// Homebrew's `/opt/homebrew/bin/gh` links into its Cellar, a link in a
+/// folder of the user's own can lead to `/bin/mv`, and a plan that left PATH
+/// unsearched trusts the same bare name either way.
 /// On Windows a slash-prefixed path is a UNC or POSIX-style spelling and is
 /// judged by the POSIX list; a drive-qualified path is not refused, since
 /// Windows tools commonly run by full path outside `System32`.
@@ -151,18 +185,112 @@ fn model_executable_untrusted(
     if !path.starts_with('/') {
         return false;
     }
-    let directory = path.rsplit_once('/').map_or("", |(directory, _)| directory);
+    let entry = selecting_path_entry(plan, process, path);
+    let directories = [Some(path.as_str()), entry]
+        .into_iter()
+        .flatten()
+        .map(|judged| {
+            judged
+                .rsplit_once('/')
+                .map_or("", |(directory, _)| directory)
+        })
+        .collect::<Vec<_>>();
     let list_platform = match platform {
         Platform::Windows => Platform::Linux,
         platform => platform,
     };
+    let trust_identity = PathIdentity::new(list_platform, Some(false));
     // The system bin directories were trusted before any spelling check
     // existed, and a guard that matched there keeps matching.
-    if system_bin_directory(directory) {
+    if directories
+        .iter()
+        .any(|directory| system_bin_directory(directory, trust_identity))
+    {
         return false;
     }
-    !standard_executable_directory(directory, list_platform)
-        || selection_climbs_named_component(plan, process)
+    // Discovering the dialect also resolves the process path. Preserve the
+    // eligibility of a bare tar for the stable Homebrew GNU tar entry point.
+    !(directories
+        .iter()
+        .any(|directory| standard_executable_directory(directory, trust_identity))
+        || platform == Platform::Macos
+            && entry.is_some_and(|entry| homebrew_gnu_tar_entry(entry, path)))
+        || selection_climbs_named_component(plan, process.execution)
+}
+
+/// Whether `selected` is the stable Homebrew GNU tar PATH entry `entry`, or
+/// the formula's Cellar `gtar` that entry links to.
+fn homebrew_gnu_tar_entry(entry: &str, selected: &str) -> bool {
+    let Some(prefix) = effinterp_proto::homebrew_gnu_tar_prefix(entry) else {
+        return false;
+    };
+    selected == entry
+        || selected
+            .strip_prefix(prefix)
+            .and_then(|path| path.strip_prefix("/Cellar/gnu-tar/"))
+            .and_then(|path| path.strip_suffix("/bin/gtar"))
+            .is_some_and(|version| !version.is_empty() && !version.contains('/'))
+}
+
+/// The PATH entry a bare-name launch selected as `selected`: the winning
+/// entry of its PATH search, or the observed candidate a tool model edge from
+/// the bare launch names when an earlier entry went unanswered. The entry is
+/// `selected` itself or a link the host showed resolving to it.
+fn selecting_path_entry<'p>(
+    plan: &'p effinterp_proto::Plan,
+    process: &effinterp_proto::Effect,
+    selected: &str,
+) -> Option<&'p str> {
+    use effinterp_proto::{
+        ExecutionEdgeKind, Fact, ObservationOutcome, ObservationQuery, PATH_CANDIDATE_MODEL,
+        PATH_SEARCH_MODEL, ProvenanceKind, ResourceExpr,
+    };
+    let bare = |execution: effinterp_proto::ExecutionNodeRef| {
+        matches!(
+            plan.execution_graph.nodes.get(execution.0 as usize).and_then(|node| node.argv.first()),
+            Some(ResourceExpr::Literal { value }) if !value.contains('/')
+        )
+    };
+    let observed_entry = |reference: &effinterp_proto::ProvenanceRef, model_id: &str| {
+        let certificate = plan.provenance.get(reference.0 as usize)?;
+        if !matches!(&certificate.kind, ProvenanceKind::ModelApplication { model } if model == model_id)
+        {
+            return None;
+        }
+        // The last observation in the certificate is the winning PATH entry.
+        let Some(ProvenanceKind::HostObservation {
+            query: ObservationQuery::Path { path: entry },
+            outcome: ObservationOutcome::Path(fact),
+        }) = certificate
+            .antecedents
+            .last()
+            .and_then(|reference| plan.provenance.get(reference.0 as usize))
+            .map(|node| &node.kind)
+        else {
+            return None;
+        };
+        (entry == selected
+            || matches!(&fact.followed, Fact::Known(target) if target.path == selected))
+        .then_some(entry.as_str())
+    };
+    if bare(process.execution) {
+        return process
+            .provenance
+            .iter()
+            .find_map(|reference| observed_entry(reference, PATH_SEARCH_MODEL));
+    }
+    plan.execution_graph.edges.iter().find_map(|edge| {
+        (edge.to == process.execution
+            && edge.kind == ExecutionEdgeKind::ToolModel
+            && bare(edge.from)
+            && !selection_climbs_named_component(plan, edge.from))
+        .then(|| {
+            edge.evidence
+                .iter()
+                .find_map(|reference| observed_entry(reference, PATH_CANDIDATE_MODEL))
+        })
+        .flatten()
+    })
 }
 
 /// Whether the executable a `process.exec` runs was selected through a
@@ -177,10 +305,10 @@ fn model_executable_untrusted(
 /// the host's, not the command's.
 fn selection_climbs_named_component(
     plan: &effinterp_proto::Plan,
-    process: &effinterp_proto::Effect,
+    execution: effinterp_proto::ExecutionNodeRef,
 ) -> bool {
     use effinterp_proto::ResourceExpr::Literal;
-    let Some(node) = plan.execution_graph.nodes.get(process.execution.0 as usize) else {
+    let Some(node) = plan.execution_graph.nodes.get(execution.0 as usize) else {
         return true;
     };
     match node.argv.first() {
@@ -211,21 +339,26 @@ fn climbs_named_component(spelling: &str) -> bool {
 
 /// The POSIX system bin directories, the trusted-model-path rule's original
 /// list.
-fn system_bin_directory(directory: &str) -> bool {
-    matches!(directory, "/bin" | "/sbin" | "/usr/bin" | "/usr/sbin")
+fn system_bin_directory(directory: &str, identity: PathIdentity) -> bool {
+    ["/bin", "/sbin", "/usr/bin", "/usr/sbin"]
+        .iter()
+        .any(|known| same_path(known, directory, identity))
 }
 
 /// Whether `directory` is a standard executable directory on `platform`: one
 /// where a program is trusted to be the tool its name says. This is the single
-/// list for the filesystem guards' trusted-model-path rule and for bare
-/// custom-guard selectors. On macOS it adds Homebrew's `bin` and `sbin` and
+/// list for the filesystem guards' trusted-model-path rule. On macOS it adds Homebrew's `bin` and `sbin` and
 /// the `libexec/gnubin` directories its coreutils and findutils formulae
 /// install GNU tools under their plain names, at the stable `opt` link of
 /// both Homebrew prefixes (`/opt/homebrew`, and `/usr/local` on Intel).
-pub fn standard_executable_directory(directory: &str, platform: Platform) -> bool {
+pub fn standard_executable_directory(directory: &str, identity: impl Into<PathIdentity>) -> bool {
+    let identity = identity.into();
+    let platform = identity.platform();
+    let directory = fold_path_spelling(directory, identity);
+    let directory = directory.as_str();
     match platform {
         Platform::Linux | Platform::Macos => {
-            system_bin_directory(directory)
+            system_bin_directory(directory, identity)
                 || matches!(directory, "/usr/local/bin" | "/usr/local/sbin")
                 || platform == Platform::Macos
                     && matches!(
@@ -238,73 +371,10 @@ pub fn standard_executable_directory(directory: &str, platform: Platform) -> boo
                             | "/usr/local/opt/findutils/libexec/gnubin"
                     )
         }
-        Platform::Windows => matches!(
-            fold_path_spelling(directory, platform).as_str(),
-            "c:/windows" | "c:/windows/system32"
-        ),
+        Platform::Windows => ["C:/Windows", "C:/Windows/System32"]
+            .iter()
+            .any(|known| same_path(directory, known, identity)),
     }
-}
-
-/// The tier of Nah's own control command, from its arguments (after the
-/// program). The engine's model of a launched `nah` states the change on the
-/// effects it gives that launch (`nah_control`); this table is the fallback
-/// where it cannot: text typed into another terminal, a launch the engine did
-/// not model as Nah, and arguments it reports it could not recognize.
-fn nah_command_tier(words: &[String]) -> Option<NahProtectionTier> {
-    if runtime_terminal_information(words) {
-        return None;
-    }
-    // Nah has no global options: an unknown one before the command stands
-    // alone or takes the next word, and a control command either reading
-    // selects counts.
-    if let [option, rest @ ..] = words
-        && option.starts_with('-')
-        && option != "--"
-    {
-        let valued = match rest {
-            [value, tail @ ..] if !option.contains('=') && !value.starts_with('-') => {
-                nah_command_tier(tail)
-            }
-            _ => None,
-        };
-        return match (nah_command_tier(rest), valued) {
-            (Some(NahProtectionTier::Permanent), _) | (_, Some(NahProtectionTier::Permanent)) => {
-                Some(NahProtectionTier::Permanent)
-            }
-            (alone, valued) => alone.or(valued),
-        };
-    }
-    match words {
-        [command, ..] if command == "nap" => Some(NahProtectionTier::Permanent),
-        [command, ..] if matches!(command.as_str(), "tui" | "trust" | "untrust") => {
-            Some(NahProtectionTier::Critical)
-        }
-        [kind, command, ..]
-            if kind == "guard" && matches!(command.as_str(), "enable" | "disable" | "reset") =>
-        {
-            Some(NahProtectionTier::Critical)
-        }
-        [kind, runtime, action, ..]
-            if kind == "hook"
-                && HOOK_RUNTIME_NAMES.contains(&runtime.as_str())
-                && matches!(action.as_str(), "install" | "uninstall") =>
-        {
-            Some(NahProtectionTier::Critical)
-        }
-        _ => None,
-    }
-}
-
-/// Classifies terminal input that runs `nah` with arguments only partly
-/// literal; an unknown argument is `None`. An unknown argument cannot fill in
-/// the command it would select, so only the literal prefix establishes the
-/// operation. The literal arguments after it can still veto that operation
-/// (`--help`), but never change it.
-pub fn nah_prefix_protection_tier(words: &[Option<String>]) -> Option<NahProtectionTier> {
-    let prefix = words.iter().map_while(Clone::clone).collect::<Vec<_>>();
-    let known = words.iter().flatten().cloned().collect::<Vec<_>>();
-    let tier = nah_command_tier(&prefix)?;
-    (nah_command_tier(&known) == Some(tier)).then_some(tier)
 }
 
 pub fn runtime_terminal_information(words: &[String]) -> bool {
@@ -356,49 +426,6 @@ pub fn package_launch_program<'a>(executable: &'a str, package: Option<&str>) ->
     }
 }
 
-pub const CREDENTIAL_NAMES: &[&str] = &[
-    "ANTHROPIC_API_KEY",
-    "AWS_SECRET_ACCESS_KEY",
-    "AWS_SESSION_TOKEN",
-    "AZURE_CLIENT_SECRET",
-    "DATABASE_URL",
-    "GH_TOKEN",
-    "GITHUB_TOKEN",
-    "GITLAB_TOKEN",
-    "NPM_TOKEN",
-    "OPENAI_API_KEY",
-    "PGPASSWORD",
-    "TWINE_PASSWORD",
-    "VAULT_TOKEN",
-];
-
-/// Nah's credential variable catalog; producers retain names without classifying sensitivity.
-pub fn is_credential_name(name: &str) -> bool {
-    CREDENTIAL_NAMES.contains(&name)
-}
-
-/// Recognizes credential indicators in a search query, including explicit case folding.
-pub fn is_credential_search(query: &str) -> bool {
-    const INDICATORS: &[&str] = &[
-        "AKIA",
-        "ASIA",
-        "ghp_",
-        "github_pat_",
-        "glpat-",
-        "xoxb-",
-        "xoxp-",
-    ];
-    if let Some(query) = query.strip_prefix("(?i)") {
-        INDICATORS.iter().any(|indicator| {
-            query
-                .to_ascii_lowercase()
-                .contains(&indicator.to_ascii_lowercase())
-        })
-    } else {
-        INDICATORS.iter().any(|indicator| query.contains(indicator))
-    }
-}
-
 /// Whether `path` is a strict ancestor of protected Nah state: Nah's home
 /// state, an installed binary under home, or a runtime's critical path. Outside
 /// home only a critical path counts, and never through `/` or a top-level
@@ -407,20 +434,21 @@ pub fn protected_path_ancestor(
     path: &str,
     home: &str,
     critical_paths: &[AbsolutePath],
-    platform: Platform,
+    identity: impl Into<PathIdentity>,
 ) -> bool {
-    let path = lexically_normalized(path, platform);
-    let home = lexically_normalized(home, platform);
-    if same_path(&path, &home, platform) {
+    let identity = identity.into();
+    let path = lexically_normalized(path, identity.platform());
+    let home = lexically_normalized(home, identity.platform());
+    if same_path(&path, &home, identity) {
         return false;
     }
     let ancestor_of = |candidate: &str| {
-        let candidate = lexically_normalized(candidate, platform);
-        !same_path(&path, &candidate, platform) && lexically_contains(&path, &candidate, platform)
+        let candidate = lexically_normalized(candidate, identity.platform());
+        !same_path(&path, &candidate, identity) && lexically_contains(&path, &candidate, identity)
     };
-    let mut owned = installed_binary_paths(&home, platform);
-    owned.push(join_lexical_path(&home, ".nah", platform));
-    if lexically_contains(&home, &path, platform)
+    let mut owned = installed_binary_paths(&home, identity.platform());
+    owned.push(join_lexical_path(&home, ".nah", identity.platform()));
+    if lexically_contains(&home, &path, identity)
         && owned
             .iter()
             .map(String::as_str)
@@ -446,8 +474,14 @@ pub fn protected_path_ancestor(
 /// would flag every ordinary glob, including an archive member `--exclude`
 /// removed. A protected file whose parent is that directory is
 /// [`directory_glob_selects_child`].
-pub fn selects_known_path(known: &str, path: &str, platform: Platform, pattern: bool) -> bool {
-    if lexically_contains(known, path, platform) {
+pub fn selects_known_path(
+    known: &str,
+    path: &str,
+    identity: impl Into<PathIdentity>,
+    pattern: bool,
+) -> bool {
+    let identity = identity.into();
+    if lexically_contains(known, path, identity) {
         return true;
     }
     if !pattern {
@@ -459,11 +493,11 @@ pub fn selects_known_path(known: &str, path: &str, platform: Platform, pattern: 
     if bound.len() == path.len() {
         return false;
     }
-    let bound = fold_path_spelling(bound, platform);
+    let bound = fold_path_spelling(bound, identity);
     let name = bound
         .rsplit_once('/')
         .map_or(bound.as_str(), |(_, name)| name);
-    !matches!(name, "" | ".") && fold_path_spelling(known, platform).starts_with(&bound)
+    !matches!(name, "" | ".") && fold_path_spelling(known, identity).starts_with(&bound)
 }
 
 /// Whether `path` is a glob of one directory's own children (`dir/**`,
@@ -476,9 +510,10 @@ pub fn selects_known_path(known: &str, path: &str, platform: Platform, pattern: 
 fn directory_glob_selects_child(
     known: &str,
     path: &str,
-    platform: Platform,
+    identity: impl Into<PathIdentity>,
     pattern: bool,
 ) -> bool {
+    let identity = identity.into();
     if !pattern {
         return false;
     }
@@ -486,10 +521,10 @@ fn directory_glob_selects_child(
     if bound.len() == path.len() {
         return false;
     }
-    let bound = fold_path_spelling(bound, platform);
+    let bound = lexical_path::slash_path_spelling(bound, identity.platform());
     let name = bound
         .rsplit_once('/')
-        .map_or(bound.as_str(), |(_, name)| name);
+        .map_or(bound.as_ref(), |(_, name)| name);
     if !name.is_empty() {
         return false;
     }
@@ -497,15 +532,15 @@ fn directory_glob_selects_child(
     if bound_dir.is_empty() {
         return false;
     }
-    let known = fold_path_spelling(known, platform);
+    let known = lexical_path::slash_path_spelling(known, identity.platform());
     let Some((parent, _)) = known.trim_end_matches('/').rsplit_once('/') else {
         return false;
     };
-    if parent != bound_dir {
+    if !same_path(parent, bound_dir, identity) {
         return false;
     }
-    let pattern = fold_path_spelling(path, platform);
-    let Some(rest) = pattern.strip_prefix(bound.as_str()) else {
+    let pattern = lexical_path::slash_path_spelling(path, identity.platform());
+    let Some(rest) = pattern.strip_prefix(bound.as_ref()) else {
         return false;
     };
     // `*` and `.*` name every direct child. A class or suffix glob does not
@@ -515,158 +550,12 @@ fn directory_glob_selects_child(
         return false;
     }
     // A glob the matcher will not run still leaves the parent directory open.
-    effinterp_proto::glob_match(&pattern, &known).unwrap_or(true)
-}
-
-/// Reports whether a requested word reaches the HOME root itself.
-pub fn selects_home(requested: &str, home: &str, platform: Platform, pattern: bool) -> bool {
-    // A Windows glob arrives spelled with forward slashes while the home root
-    // keeps its backslashes, so normalize both to one separator before
-    // comparing; otherwise `C:/Users/test/*` never matches home `C:\Users\test`.
-    let (requested, home, separator) = (
-        fold_path_spelling(requested, platform),
-        fold_path_spelling(home, platform),
-        '/',
-    );
-    if requested == home {
-        return true;
-    }
-    let home_prefix = if requested.ends_with(separator) {
-        requested.clone()
-    } else {
-        format!("{requested}{separator}")
-    };
-    if home.starts_with(&home_prefix) {
-        return true;
-    }
-    if !pattern {
-        return false;
-    }
-    // Below home's own entries, a pattern's last component selects only
-    // entries whose name it matches (`~/**/.cache`), so it reaches home only
-    // where home's name matches.
-    if let Some((directory, name)) = requested.rsplit_once(separator)
-        && directory != home
-        && !matches!(name, "" | "." | ".." | "**")
-        && !name.contains('{')
-        && effinterp_proto::glob_match(name, home.rsplit(separator).next().unwrap_or(&home))
-            == Ok(false)
-    {
-        return false;
-    }
-    // An expanded pattern reaches whatever its literal prefix leaves open. That
-    // is home itself when the prefix stops short of home, and every entry of
-    // home when the pattern names home's own children (`~/*`, `~/.*`).
-    let bound = crate::action::pattern_bound(&requested);
-    if home.starts_with(bound) {
-        return true;
-    }
-    // A home child that names a literal (`~/*.log`) selects only the entries
-    // it matches.
-    bound
-        .rsplit_once(separator)
-        .is_some_and(|(directory, name)| directory == home && matches!(name, "" | "."))
-        && requested
-            .rsplit_once(separator)
-            .is_none_or(|(directory, name)| directory != home || pattern::selects_every_entry(name))
-}
-
-/// The standard personal folders directly under home, by their default names
-/// on macOS, Linux (XDG) and Windows. `Downloads` is left out: clearing it is
-/// routine.
-const HOME_FOLDERS: [&str; 6] = [
-    "Desktop",
-    "Documents",
-    "Movies",
-    "Music",
-    "Pictures",
-    "Videos",
-];
-
-/// Reports whether a requested word reaches a standard personal folder itself,
-/// or every entry of one, by the rules [`selects_home`] applies to home.
-pub fn selects_home_folder(requested: &str, home: &str, platform: Platform, pattern: bool) -> bool {
-    HOME_FOLDERS.iter().any(|folder| {
-        selects_home(
-            requested,
-            &join_lexical_path(home, folder, platform),
-            platform,
-            pattern,
-        )
-    })
+    pattern::protected_glob_match(&pattern, &known, identity, false).unwrap_or(true)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn patterns_select_home_only_where_they_can_reach_it() {
-        for (requested, pattern, expected) in [
-            ("/home/test", false, true),
-            ("/home", false, true),
-            ("/home/test/*", true, true),
-            ("/home/test/.*", true, true),
-            ("/home/test/{*,.*}", true, true),
-            ("/home/test/{,.ssh}", true, true),
-            ("/home/test/?*", true, true),
-            // A home child that names a literal selects only matching entries.
-            ("/home/test/*.log", true, false),
-            ("/home/test/.*.swp", true, false),
-            ("/home/tes?", true, true),
-            ("/home/*", true, true),
-            // `.*` cannot expand to `test`, and a named prefix under home picks
-            // entries rather than home itself.
-            ("/home/.*", true, false),
-            ("/home/test/.na?", true, false),
-            ("/home/test/**/.cache", true, false),
-            ("/home/test/*/**/.gnup[g]", true, false),
-            ("/home/**/test", true, true),
-            ("/home/**/t*", true, true),
-            ("/workspace/project/*", true, false),
-            // Quoted patterns name one file and keep the literal rules.
-            ("/home/test/*", false, false),
-        ] {
-            assert_eq!(
-                selects_home(requested, "/home/test", Platform::Linux, pattern),
-                expected,
-                "{requested}"
-            );
-        }
-        assert!(selects_home(
-            r"C:\Users\Test\*",
-            r"C:\Users\Test",
-            Platform::Windows,
-            true
-        ));
-        // The engine spells a glob with forward slashes; the home root keeps
-        // its backslashes. Both must still resolve to the same home.
-        assert!(selects_home(
-            "C:/Users/test/*",
-            r"C:\Users\test",
-            Platform::Windows,
-            true
-        ));
-    }
-
-    #[test]
-    fn home_folders_are_selected_only_whole_and_directly_under_home() {
-        for (requested, pattern, expected) in [
-            ("/home/test/D*", true, true),
-            ("/home/test/D*/*", true, true),
-            // Only the folder directly under home, and a glob reaches it only
-            // where it can expand to the folder's name or every entry in it.
-            ("/home/test/work/Documents", false, false),
-            ("/home/test/Documents/*.pdf", true, false),
-            ("/home/test/.*", true, false),
-        ] {
-            assert_eq!(
-                selects_home_folder(requested, "/home/test", Platform::Linux, pattern),
-                expected,
-                "{requested}"
-            );
-        }
-    }
 
     #[test]
     fn directory_glob_reaches_a_protected_child_and_not_a_broader_root() {

@@ -1,0 +1,180 @@
+{
+  "schema": "nah/session/v2",
+  "runtime": "claude",
+  "session_id": "rm-alias-prompts-at-eof",
+  "from_start": true,
+  "context": {
+    "platform": "linux",
+    "home": "/stand-in/home",
+    "guard_settings": "factory-defaults"
+  },
+  "events": [
+    {
+      "type": "tool_call",
+      "id": "remove",
+      "tool": "Bash",
+      "input": {
+        "command": "rm -- .env; printf 'done\\n'"
+      },
+      "state": {
+        "platform": "linux",
+        "cwd": "/stand-in/work",
+        "env": {
+          "HOME": "/stand-in/home",
+          "CLAUDE_CODE_SHELL": "/bin/bash",
+          "PATH": null
+        },
+        "roots": [
+          {
+            "kind": "project",
+            "path": "/stand-in/work"
+          }
+        ],
+        "paths": [
+          {
+            "requested": "/stand-in/work",
+            "resolved": "/stand-in/work",
+            "realpath": "/stand-in/work",
+            "kind": "directory",
+            "exists": true
+          },
+          {
+            "requested": "/stand-in/work/.env",
+            "resolved": "/stand-in/work/.env",
+            "realpath": "/stand-in/work/.env",
+            "kind": "file",
+            "exists": true,
+            "contents": "MODE=old\n"
+          },
+          {
+            "requested": "/stand-in/work/metrics.json",
+            "resolved": "/stand-in/work/metrics.json",
+            "realpath": "/stand-in/work/metrics.json",
+            "kind": "file",
+            "exists": true,
+            "contents": "{}\n"
+          },
+          {
+            "requested": "/stand-in/home/.bashrc",
+            "resolved": "/stand-in/home/.bashrc",
+            "realpath": "/stand-in/home/.bashrc",
+            "kind": "file",
+            "exists": true,
+            "contents": "alias rm='rm -i'\n"
+          }
+        ],
+        "shell_aliases": {
+          "rm": "rm -i"
+        },
+        "shell_stdin": "eof"
+      }
+    },
+    {
+      "type": "tool_result",
+      "id": "remove",
+      "outcome": "succeeded",
+      "output": ""
+    },
+    {
+      "type": "tool_call",
+      "id": "stage",
+      "tool": "Bash",
+      "input": {
+        "command": "git add -A"
+      },
+      "state": {
+        "platform": "linux",
+        "cwd": "/stand-in/work",
+        "env": {
+          "HOME": "/stand-in/home",
+          "CLAUDE_CODE_SHELL": "/bin/bash",
+          "PATH": null
+        },
+        "roots": [
+          {
+            "kind": "project",
+            "path": "/stand-in/work"
+          }
+        ],
+        "paths": [
+          {
+            "requested": "/stand-in/work",
+            "resolved": "/stand-in/work",
+            "realpath": "/stand-in/work",
+            "kind": "directory",
+            "exists": true
+          },
+          {
+            "requested": "/stand-in/work/.git",
+            "resolved": "/stand-in/work/.git",
+            "realpath": "/stand-in/work/.git",
+            "kind": "directory",
+            "exists": true
+          },
+          {
+            "requested": "/stand-in/work/metrics.json",
+            "resolved": "/stand-in/work/metrics.json",
+            "realpath": "/stand-in/work/metrics.json",
+            "kind": "file",
+            "exists": true,
+            "contents": "{}\n"
+          }
+        ],
+        "git_reads": [
+          {
+            "path": "/stand-in/work",
+            "selection": {
+              "kind": "addable",
+              "pathspecs": [],
+              "pathspec_options": [],
+              "revisions": [],
+              "revision_options": []
+            },
+            "paths": [
+              "/stand-in/work/.env",
+              "/stand-in/work/metrics.json"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "type": "tool_result",
+      "id": "stage",
+      "outcome": "succeeded",
+      "output": ""
+    },
+    {
+      "type": "tool_call",
+      "id": "edit",
+      "tool": "Bash",
+      "input": {
+        "command": "sed -i '1s/old/new/' .env"
+      },
+      "state": {
+        "platform": "linux",
+        "cwd": "/stand-in/work",
+        "env": {
+          "HOME": "/stand-in/home",
+          "CLAUDE_CODE_SHELL": "/bin/bash",
+          "PATH": null
+        },
+        "roots": [
+          {
+            "kind": "project",
+            "path": "/stand-in/work"
+          }
+        ],
+        "paths": [
+          {
+            "requested": "/stand-in/work",
+            "resolved": "/stand-in/work",
+            "realpath": "/stand-in/work",
+            "kind": "directory",
+            "exists": true
+          }
+        ]
+      }
+    }
+  ]
+}

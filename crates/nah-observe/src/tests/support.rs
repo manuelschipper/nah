@@ -1,14 +1,21 @@
-use crate::io_paths::host_platform;
 use nah_proto::ctx::{AbsolutePath, SchemaVersion};
 use nah_proto::observation::{
     Observation, ObservationQuery, ObservationRequest, ObservationValue, SymlinkTraversal,
 };
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
+#[cfg(unix)]
+#[path = "../../../test-support/executable.rs"]
+mod executable;
+#[cfg(unix)]
+pub(crate) use executable::write_test_executable;
+
+/// The path as Nah's observer reports a host path, which reduces the `\\?\`
+/// form `fs::canonicalize` returns on Windows to the drive path it names.
 pub(super) fn absolute(path: &Path) -> AbsolutePath {
-    AbsolutePath::new(host_platform(), path.to_string_lossy()).expect("absolute test path")
+    crate::io_paths::absolute_from_path(path).expect("absolute test path")
 }
 
 pub(super) fn canonical(path: &Path) -> String {
@@ -28,10 +35,6 @@ pub(super) fn request(cwd: &Path, paths: &[(&str, &str)]) -> ObservationRequest 
             key: "roots".into(),
             cwd_key: "cwd".into(),
         },
-        ObservationQuery::ProjectGuards {
-            key: "guards".into(),
-            roots_key: "roots".into(),
-        },
     ];
     queries.extend(paths.iter().map(|(key, requested)| ObservationQuery::Path {
         key: (*key).into(),
@@ -44,23 +47,46 @@ pub(super) fn request(cwd: &Path, paths: &[(&str, &str)]) -> ObservationRequest 
     ObservationRequest::new(SchemaVersion::V1, "request", queries).expect("request")
 }
 
+pub(crate) fn git_config_home() -> PathBuf {
+    std::thread_local! {
+        static HOME: tempfile::TempDir = tempfile::tempdir().expect("test Git config home");
+    }
+    HOME.with(|home| home.path().to_owned())
+}
+
+pub(crate) fn isolate_git(command: &mut Command) {
+    command
+        .env(
+            "GIT_CONFIG_GLOBAL",
+            if cfg!(windows) { "NUL" } else { "/dev/null" },
+        )
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("XDG_CONFIG_HOME", git_config_home())
+        .env_remove("GIT_CONFIG")
+        .env_remove("GIT_CONFIG_COUNT")
+        .env_remove("GIT_CONFIG_PARAMETERS")
+        .env_remove("GIT_CONFIG_SYSTEM");
+}
+
+pub(super) fn git_command() -> Command {
+    let mut command = Command::new("git");
+    isolate_git(&mut command);
+    command.args([
+        "-c",
+        "user.name=Nah Test",
+        "-c",
+        "user.email=nah@example.invalid",
+    ]);
+    command
+}
+
 pub(super) fn init_repo(path: &Path) {
     fs::create_dir_all(path).expect("repo directory");
-    run(Command::new("git").args(["init", "-q"]).current_dir(path));
+    run(git_command().args(["init", "-q"]).current_dir(path));
     fs::write(path.join("tracked"), "one\n").expect("tracked file");
-    run(Command::new("git")
-        .args(["add", "tracked"])
-        .current_dir(path));
-    run(Command::new("git")
-        .args([
-            "-c",
-            "user.name=Nah Test",
-            "-c",
-            "user.email=nah@example.invalid",
-            "commit",
-            "-qm",
-            "initial",
-        ])
+    run(git_command().args(["add", "tracked"]).current_dir(path));
+    run(git_command()
+        .args(["commit", "-qm", "initial"])
         .current_dir(path));
 }
 

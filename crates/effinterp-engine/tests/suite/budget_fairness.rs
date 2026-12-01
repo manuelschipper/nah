@@ -312,3 +312,236 @@ fn deadline_evidence_survives_finalization_byte_limit() {
             .any(|b| b.limit.as_deref() == Some("invocation_deadline"))
     );
 }
+
+/// A stand-in host where `/bin/rm` is an executable file and every other
+/// path is missing.
+struct BinRmHost;
+
+impl effinterp_engine::ObservationResolver for BinRmHost {
+    fn observe(
+        &self,
+        query: &effinterp_proto::ObservationQuery,
+        _: effinterp_engine::ObservationBudget,
+    ) -> effinterp_proto::ObservationOutcome {
+        use effinterp_proto::{
+            Fact, ObservationOutcome, ObservationQuery, ObservationRefusal, PathFact, PathKind,
+            PathTarget,
+        };
+        let ObservationQuery::Path { path } = query else {
+            return ObservationOutcome::Refused(ObservationRefusal::Unobserved);
+        };
+        let kind = if path == "/bin/rm" {
+            PathKind::File
+        } else {
+            PathKind::Missing
+        };
+        ObservationOutcome::Path(PathFact {
+            entry: path.clone(),
+            kind,
+            followed: Fact::Known(PathTarget {
+                path: path.clone(),
+                kind: Fact::Known(kind),
+            }),
+            link_text: None,
+            executable: (kind == PathKind::File).then_some(true),
+            folds_case: None,
+        })
+    }
+}
+
+fn deletes_srv_target(plan: &Plan) -> bool {
+    plan.effects.iter().any(|effect| {
+        effect.operation.0 == "filesystem.delete"
+            && matches!(&effect.resource, effinterp_proto::ResourceExpr::Concrete {
+                identity: effinterp_proto::ResourceIdentity::FsPath { path },
+            } if path == "/srv/target")
+    })
+}
+
+/// A login shell's startup files are walked in their own share of the
+/// deadline and their own steps. A profile too long for either is left
+/// unread, as a login shell's profile was before Nah read them, and says
+/// its allowance ran out. Nothing the
+/// cut walk modeled reaches the command typed after it, which is still
+/// walked to its end; a profile read in time keeps what it does.
+#[test]
+fn login_profile_past_its_share_leaves_the_command_judged() {
+    use effinterp_engine::{InvocationDeadline, SourceRequest, SourceResolver, SourceResponse};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::Duration;
+
+    struct Profile(String);
+    impl SourceResolver for Profile {
+        fn source_mutation_disjoint(
+            &self,
+            _: &effinterp_proto::ResourceExpr,
+            _: SourceRequest<'_>,
+        ) -> bool {
+            true
+        }
+        fn siblings(&self, path: &str) -> Option<Vec<String>> {
+            Some(
+                (path != "/home/u/.bash_profile" && path.starts_with("/home/u/"))
+                    .then(|| "/home/u/.bash_profile".to_string())
+                    .into_iter()
+                    .collect(),
+            )
+        }
+        fn resolve(&self, request: SourceRequest<'_>) -> SourceResponse {
+            if request.path == "/home/u/.bash_profile" {
+                SourceResponse::Source(self.0.as_bytes().to_vec())
+            } else {
+                SourceResponse::Refused(effinterp_engine::SourceRefusal::Unavailable(
+                    effinterp_engine::UnavailableReason::Missing,
+                ))
+            }
+        }
+    }
+    // Each reading of this clock costs a millisecond of CPU, so the time a
+    // walk spends is the number of deadline checks it makes.
+    static TICKS: AtomicU64 = AtomicU64::new(0);
+    fn ticking_cpu() -> Option<Duration> {
+        Some(Duration::from_millis(TICKS.fetch_add(1, Ordering::Relaxed)))
+    }
+    let subject = Subject::Shell {
+        source: "PATH=/bin HOME=/home/u bash -lc 'rm -rf /srv/target'".into(),
+        cwd: Some("/w".into()),
+        context: Default::default(),
+    };
+    let profile_paths = |plan: &Plan| {
+        plan.effects
+            .iter()
+            .filter_map(|effect| match &effect.resource {
+                effinterp_proto::ResourceExpr::Concrete {
+                    identity: effinterp_proto::ResourceIdentity::FsPath { path },
+                } if path.starts_with("/srv/from-profile") => Some(path.clone()),
+                _ => None,
+            })
+            .collect::<BTreeSet<_>>()
+            .len()
+    };
+    // (touch lines, a deadline, read in time): a short profile, one past
+    // its share of the deadline, and one past its steps with no deadline.
+    for (lines, timed, read) in [(4, true, true), (4_000, true, false), (6_000, false, false)] {
+        // A cut profile first removes the command's program: were the walk
+        // not undone whole, the command's search for `rm` would find none.
+        let mut profile = if read {
+            String::new()
+        } else {
+            "rm -f /bin/rm\n".to_string()
+        };
+        profile.extend((0..lines).map(|line| format!("touch /srv/from-profile-{line}\n")));
+        // 900 ms of CPU after the finalization reserve, and as much again
+        // for the startup files on top.
+        let deadline = timed.then(|| {
+            InvocationDeadline::after_cpu(
+                Duration::from_secs(1),
+                Duration::from_secs(1),
+                std::time::Instant::now() + Duration::from_secs(600),
+                ticking_cpu,
+            )
+        });
+        let plan = Engine::new()
+            .analyze_with_observations(
+                &subject,
+                deadline.as_ref(),
+                Some(&Profile(profile)),
+                Some(std::sync::Arc::new(BinRmHost)),
+            )
+            .unwrap();
+        validate_plan(&plan).unwrap();
+        assert_eq!(
+            plan.analysis.outcome,
+            effinterp_proto::AnalysisOutcome::Complete,
+            "{lines}"
+        );
+        assert!(
+            plan.boundaries.iter().all(|boundary| !matches!(
+                boundary.limit.as_deref(),
+                Some("invocation_deadline" | "max_analysis_steps")
+            )),
+            "{lines}: {:?}",
+            plan.boundaries
+        );
+        assert!(deletes_srv_target(&plan), "{lines}");
+        assert_eq!(profile_paths(&plan), if read { lines } else { 0 });
+        let unread_profile = plan.execution_graph.nodes.iter().find_map(|node| {
+            node.input.as_ref().filter(|input| {
+                node.boundary.is_some()
+                    && input.phase == effinterp_proto::ExecutionPhase::Startup
+                    && matches!(&input.selector,
+                        effinterp_proto::ExecutionSelector::Convention { name }
+                            if name == "Bash -l login profiles")
+            })
+        });
+        assert_eq!(
+            unread_profile.map(|input| &input.content),
+            (!read)
+                .then(|| effinterp_proto::ExecutionContent::Unobserved {
+                    reason: effinterp_proto::ExecutionInputReason::BudgetRefused {
+                        limit: "startup_allowance".into(),
+                    },
+                })
+                .as_ref(),
+            "{lines}"
+        );
+    }
+}
+
+/// A login profile's host observations are counted apart from the
+/// command's: a profile that sources more files than one analysis may ask
+/// about still leaves the command the requests that find its program.
+#[test]
+fn login_profile_observations_leave_the_command_its_own() {
+    use effinterp_engine::{SourceRequest, SourceResolver, SourceResponse};
+
+    struct Profile;
+    impl SourceResolver for Profile {
+        fn source_mutation_disjoint(
+            &self,
+            _: &effinterp_proto::ResourceExpr,
+            _: SourceRequest<'_>,
+        ) -> bool {
+            true
+        }
+        fn siblings(&self, _: &str) -> Option<Vec<String>> {
+            Some(Vec::new())
+        }
+        fn resolve(&self, request: SourceRequest<'_>) -> SourceResponse {
+            if request.path == "/home/u/.bash_profile" {
+                SourceResponse::Source(
+                    (0..100)
+                        .map(|tool| {
+                            format!("[ -f /opt/tool{tool}/env ] && . /opt/tool{tool}/env\n")
+                        })
+                        .collect::<String>()
+                        .into_bytes(),
+                )
+            } else {
+                SourceResponse::Refused(effinterp_engine::SourceRefusal::Unavailable(
+                    effinterp_engine::UnavailableReason::Missing,
+                ))
+            }
+        }
+    }
+    let plan = Engine::new()
+        .analyze_with_observations(
+            &Subject::Shell {
+                source: "PATH=/bin HOME=/home/u bash -lc 'rm -rf /srv/target'".into(),
+                cwd: Some("/w".into()),
+                context: Default::default(),
+            },
+            None,
+            Some(&Profile),
+            Some(std::sync::Arc::new(BinRmHost)),
+        )
+        .unwrap();
+    validate_plan(&plan).unwrap();
+    assert!(
+        plan.boundaries
+            .iter()
+            .any(|boundary| boundary.limit.as_deref() == Some("max_observation_requests")),
+        "the profile asks about more paths than one allowance holds"
+    );
+    assert!(deletes_srv_target(&plan));
+}

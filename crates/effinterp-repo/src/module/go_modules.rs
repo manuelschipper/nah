@@ -1,9 +1,9 @@
-//! Go modules from `go.mod`, the package a Go file declares, and the module that
-//! owns a directory.
+//! Go module paths from `go.mod`, package declarations, and import resolution.
 
 use std::collections::BTreeMap;
 use std::path::Path;
 
+use super::ModuleRegistry;
 use crate::{CRAWL_SKIP_DIRS, walked_repo_path};
 
 pub(super) fn go_module_source(source: &str) -> Option<String> {
@@ -95,5 +95,64 @@ pub(super) fn go_module_for_dir<'a>(
             .rsplit_once('/')
             .map(|(parent, _)| parent)
             .unwrap_or("");
+    }
+}
+
+impl ModuleRegistry {
+    /// Resolve a Go import by stripping its discovered module prefix. For a
+    /// module rooted at the repository root, `example.com/app/pkg/util` maps to
+    /// `pkg/util`. The first indexed Go file in path order represents the
+    /// package for the linker. Standard-library and external imports without a
+    /// matching module prefix stay unresolved.
+    pub(super) fn resolve_go_import(
+        &self,
+        importer_dir: &str,
+        import_path: &str,
+    ) -> Option<String> {
+        let sub = self.go_dir_for_import(importer_dir, import_path)?;
+        // Files in the package directory `sub` (BTreeMap keeps them sorted).
+        self.files
+            .keys()
+            .find(|p| p.ends_with(".go") && p.rsplit_once('/').map(|(d, _)| d).unwrap_or("") == sub)
+            .cloned()
+    }
+
+    fn go_dir_for_import(&self, importer_dir: &str, import_path: &str) -> Option<String> {
+        let importer_module =
+            go_module_for_dir(importer_dir, &self.go_modules).filter(|(_, module)| {
+                import_path == module.as_str()
+                    || import_path
+                        .strip_prefix(module.as_str())
+                        .is_some_and(|rest| rest.starts_with('/'))
+            });
+        let fallback = || {
+            let mut matches: Vec<_> = self
+                .go_modules
+                .iter()
+                .filter(|(_, module)| {
+                    import_path == module.as_str()
+                        || import_path
+                            .strip_prefix(module.as_str())
+                            .is_some_and(|rest| rest.starts_with('/'))
+                })
+                .collect();
+            matches.sort_by(|(left_dir, left_module), (right_dir, right_module)| {
+                right_module
+                    .len()
+                    .cmp(&left_module.len())
+                    .then_with(|| left_dir.len().cmp(&right_dir.len()))
+            });
+            matches.into_iter().next()
+        };
+        let (module_dir, module) = importer_module.or_else(fallback)?;
+        let sub = import_path
+            .strip_prefix(module)
+            .unwrap_or_default()
+            .trim_start_matches('/');
+        Some(match (module_dir.is_empty(), sub.is_empty()) {
+            (true, _) => sub.to_string(),
+            (_, true) => module_dir.clone(),
+            _ => format!("{module_dir}/{sub}"),
+        })
     }
 }

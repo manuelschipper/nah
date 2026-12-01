@@ -5,6 +5,9 @@
 //! parser and binding semantics while every emitted fact points at the cell.
 //! `prepare` builds the actions; the `PythonWalker::ipython_*` methods apply them.
 
+use crate::program_roles::{
+    ProgramCapability, ProgramMode, interpreter_mode, shell_has_capability,
+};
 use std::collections::BTreeMap;
 
 use effinterp_proto::{
@@ -15,7 +18,8 @@ use rustpython_parser::Parse;
 use rustpython_parser::ast::{self, Constant, Expr};
 use rustpython_parser::text_size::TextRange;
 
-use super::{DOMAINS, PythonWalker, resolve, resource_path_string};
+use super::fs_path_lowering::resource_path_string;
+use super::{DOMAINS, PythonWalker, resolve};
 use crate::builder::PlanBuilder;
 use crate::lang::frontend::{self, FrontendInput};
 use crate::nest::{Nest, Transition};
@@ -642,7 +646,9 @@ impl PythonWalker<'_, '_> {
     ) {
         let node = self.span_node(span);
         match name {
-            "bash" | "sh" => {
+            // These are IPython's built-in shell magic names. %%script below
+            // instead takes an actual executable name.
+            "sh" | "bash" => {
                 self.ipython_magic_options(name, arguments, node);
                 self.ipython_nest_subject(
                     Subject::Shell {
@@ -666,7 +672,7 @@ impl PythonWalker<'_, '_> {
                     return;
                 };
                 self.ipython_magic_options(interpreter, &words[1..].join(" "), node);
-                if matches!(interpreter.as_str(), "bash" | "sh") {
+                if shell_has_capability(interpreter, ProgramCapability::BourneSource) {
                     self.ipython_nest_subject(
                         Subject::Shell {
                             source: body.to_string(),
@@ -1130,20 +1136,18 @@ fn ipython_script_language(
     interpreter: &str,
 ) -> Option<(&'static str, Option<effinterp_proto::SourceDialect>)> {
     let interpreter = interpreter.rsplit('/').next().unwrap_or(interpreter);
-    match interpreter {
-        "python" | "python2" | "python3" => Some(("python", None)),
-        "ipython" | "ipython3" => Some(("python", Some(effinterp_proto::SourceDialect::Ipython))),
-        "node" | "nodejs" | "javascript" | "js" => {
-            Some(("js", Some(effinterp_proto::SourceDialect::Js)))
-        }
-        "ts-node" | "tsx" | "typescript" => Some(("js", Some(effinterp_proto::SourceDialect::Ts))),
-        "ruby" => Some(("ruby", None)),
-        "perl" => Some(("perl", None)),
-        "php" => Some(("php", None)),
-        "lua" => Some(("lua", None)),
-        "R" | "Rscript" => Some(("r", None)),
-        "julia" => Some(("julia", None)),
-        "pwsh" | "powershell" => Some(("powershell", None)),
+    match interpreter_mode(interpreter, ProgramCapability::ScriptStdin)? {
+        ProgramMode::Python | ProgramMode::Python2 => Some(("python", None)),
+        ProgramMode::Ipython => Some(("python", Some(effinterp_proto::SourceDialect::Ipython))),
+        ProgramMode::Node => Some(("js", Some(effinterp_proto::SourceDialect::Js))),
+        ProgramMode::Typescript => Some(("js", Some(effinterp_proto::SourceDialect::Ts))),
+        ProgramMode::Ruby => Some(("ruby", None)),
+        ProgramMode::Perl => Some(("perl", None)),
+        ProgramMode::Php => Some(("php", None)),
+        ProgramMode::Lua => Some(("lua", None)),
+        ProgramMode::R => Some(("r", None)),
+        ProgramMode::Julia => Some(("julia", None)),
+        ProgramMode::Powershell => Some(("powershell", None)),
         _ => None,
     }
 }

@@ -3,7 +3,9 @@
 use crate::ctx::{AbsolutePath, Platform};
 use crate::effects::Knowledge;
 
-use crate::labels::lexical_path::{fold_path_spelling, lexically_normalized, same_path};
+use crate::labels::lexical_path::{
+    PathIdentity, fold_path_spelling, lexically_normalized, same_path,
+};
 use crate::labels::normalized_program;
 
 /// The runtime's own protected absolute paths, sorted and deduplicated, so a
@@ -14,6 +16,7 @@ use crate::labels::normalized_program;
 pub struct SelfProtectionProjection {
     protected_paths: Vec<AbsolutePath>,
     installed_executables: Vec<AbsolutePath>,
+    managed_runtimes: Vec<String>,
 }
 
 impl SelfProtectionProjection {
@@ -23,6 +26,7 @@ impl SelfProtectionProjection {
         Self {
             protected_paths,
             installed_executables: Vec::new(),
+            managed_runtimes: Vec::new(),
         }
     }
 
@@ -33,12 +37,26 @@ impl SelfProtectionProjection {
         self
     }
 
+    /// The runtimes (`claude`, `codex`) this machine's managed install runs
+    /// Nah for. Their managed hook keeps deciding under some launch options
+    /// that skip a user-level hook ([`runtime_launch_bypass`]).
+    pub fn with_managed_runtimes(mut self, mut runtimes: Vec<String>) -> Self {
+        runtimes.sort();
+        runtimes.dedup();
+        self.managed_runtimes = runtimes;
+        self
+    }
+
     pub fn protected_paths(&self) -> &[AbsolutePath] {
         &self.protected_paths
     }
 
     pub fn installed_executables(&self) -> &[AbsolutePath] {
         &self.installed_executables
+    }
+
+    pub fn managed_runtimes(&self) -> &[String] {
+        &self.managed_runtimes
     }
 }
 
@@ -60,7 +78,6 @@ pub fn environment_operation<'a>(
     let program = normalized_program(program);
     let active_selector = match program.as_str() {
         "hermes" => has_projected_path(critical_paths, "config.yaml", platform),
-        "kiro-cli" => has_projected_path(critical_paths, "hooks/nah.json", platform),
         _ => false,
     };
     // Whether the selector is set to a value matching `test`, or to one the
@@ -71,7 +88,7 @@ pub fn environment_operation<'a>(
     };
     let alternate = |name: &str, default: &str| {
         let expected = match (name, active_selector) {
-            ("HERMES_HOME" | "KIRO_HOME", true) => baseline(name).unwrap_or(default),
+            ("HERMES_HOME", true) => baseline(name).unwrap_or(default),
             _ => default,
         };
         match value(name) {
@@ -113,12 +130,6 @@ pub fn environment_operation<'a>(
     let pins =
         |name: &str| matches!(value(name), Knowledge::Known(Some(value)) if !value.is_empty());
     let bypass = match program.as_str() {
-        // Amp loads plugins from `$XDG_CONFIG_HOME/amp/plugins` when that
-        // variable is set, and from `~/.config/amp/plugins` otherwise.
-        "amp" => {
-            selects("PLUGINS", &|value| value == "off")
-                || alternate("XDG_CONFIG_HOME", &home_path(".config"))
-        }
         // Claude Code reads its user settings, where Nah's hook lives, from
         // this directory instead of `~/.claude`.
         "claude" => {
@@ -128,11 +139,16 @@ pub fn environment_operation<'a>(
                     _ => node_home_moved(),
                 }
         }
-        "cline" => alternate("CLINE_DIR", &home_path(".cline")),
-        "codex" => alternate("CODEX_HOME", &home_path(".codex")),
-        "copilot" => alternate("COPILOT_HOME", &home_path(".copilot")),
+        // Codex runs each hook's command string through a shell, which first
+        // runs the file `BASH_ENV` names (bash) or, in sh mode, `ENV`. That
+        // file can end the shell before Nah starts, managed hooks included
+        // (observed, Codex 0.172.0). An empty value names no file.
+        "codex" => {
+            alternate("CODEX_HOME", &home_path(".codex"))
+                || selects("BASH_ENV", &|file| !file.is_empty())
+                || selects("ENV", &|file| !file.is_empty())
+        }
         "hermes" => alternate("HERMES_HOME", &home_path(".hermes")),
-        "kiro-cli" => alternate("KIRO_HOME", &home_path(".kiro")),
         "openclaw" => {
             alternate("OPENCLAW_HOME", &home_path(".openclaw"))
                 || alternate("OPENCLAW_STATE_DIR", &home_path(".openclaw"))
@@ -167,6 +183,7 @@ pub fn environment_operation<'a>(
                 || selects("OPENCODE_CONFIG_CONTENT", &|content| {
                     !content.trim().is_empty() && opencode_plugin_disabled(content, true)
                 })
+                || matches!(value("OPENCODE_CONFIG"), Knowledge::Unknown)
                 // xdg-basedir uses `os.homedir()/.config` when `XDG_CONFIG_HOME`
                 // is unset. A set value, standard or not, is handled above.
                 || (!pins("XDG_CONFIG_HOME") && relocated_home())
@@ -239,13 +256,13 @@ pub fn starts_no_session(program: &str, words: &[String]) -> bool {
             })
 }
 
-/// Recognizes launch options that bypass hook wiring, excluding terminal information.
-pub fn runtime_launch_bypass(
-    program: &str,
-    words: &[String],
-    home: Option<&str>,
-    platform: Option<Platform>,
-) -> bool {
+/// Recognizes launch options that bypass hook wiring, excluding terminal
+/// information. `managed_runtimes` are the runtimes a managed install runs Nah
+/// for on this machine ([`SelfProtectionProjection::managed_runtimes`]).
+/// Claude Code's `--bare` skips user-level hook discovery but still runs its
+/// managed hooks (observed, Claude Code 2.1.332), so it bypasses only where
+/// Claude Code is not managed.
+pub fn runtime_launch_bypass(program: &str, words: &[String], managed_runtimes: &[String]) -> bool {
     if terminal_information(words) {
         return false;
     }
@@ -262,39 +279,23 @@ pub fn runtime_launch_bypass(
             })
     };
     let program = normalized_program(program);
+    let managed = managed_runtimes.contains(&program);
     match program.as_str() {
         "claude" => {
             has_option("--safe-mode")
-                || has_option("--bare")
+                || (!managed && has_option("--bare"))
                 || option_values(words, &["--settings"]).any(disables_claude_hooks)
                 // Nah's hook is in the user settings; a source list without
                 // `user` does not load them.
                 || option_values(words, &["--setting-sources"])
                     .any(|sources| !sources.split(',').any(|source| source.trim() == "user"))
         }
-        "cline" => alternate_option(option_value("--config"), home, platform, ".cline"),
         // `--disable NAME` is `-c features.NAME=false`; `codex_hooks` is the
         // deprecated alias of the `hooks` feature.
         "codex" => {
             option_values(words, &["--disable"]).any(|name| matches!(name, "hooks" | "codex_hooks"))
                 || option_values(words, &["-c", "--config"]).any(disables_codex_hooks)
         }
-        "devin" => alternate_option(
-            option_value("--config"),
-            home,
-            platform,
-            if platform == Some(Platform::Windows) {
-                "AppData/Roaming/devin/config.json"
-            } else {
-                ".config/devin/config.json"
-            },
-        ),
-        "droid" => alternate_option(
-            option_value("--settings"),
-            home,
-            platform,
-            ".factory/settings.json",
-        ),
         "hermes" => has_option("--safe-mode") || has_option("--ignore-user-config"),
         "openclaw" => {
             option_value("--profile").is_some_and(|value| {
@@ -369,8 +370,9 @@ pub fn claude_settings_disable_hooks(content: &str) -> bool {
 
 /// User and project settings Claude loads. Project files remain ordinary
 /// files unless the write itself establishes that it disables hooks.
-pub fn is_claude_settings_path(path: &str, platform: Platform) -> bool {
-    let path = fold_path_spelling(&lexically_normalized(path, platform), platform);
+pub fn is_claude_settings_path(path: &str, identity: impl Into<PathIdentity>) -> bool {
+    let identity = identity.into();
+    let path = fold_path_spelling(&lexically_normalized(path, identity.platform()), identity);
     ["/.claude/settings.json", "/.claude/settings.local.json"]
         .iter()
         .any(|suffix| path.ends_with(suffix))
@@ -432,20 +434,6 @@ fn flat_boolean_table(value: &str) -> Option<Vec<(&str, bool)>> {
         .collect()
 }
 
-fn alternate_option(
-    value: Option<&str>,
-    home: Option<&str>,
-    platform: Option<Platform>,
-    relative: &str,
-) -> bool {
-    value.is_some_and(|value| {
-        !value.is_empty()
-            && !home.zip(platform).is_some_and(|(home, platform)| {
-                same_lexical_path(value, &format!("{home}/{relative}"), platform)
-            })
-    })
-}
-
 fn terminal_information(words: &[String]) -> bool {
     words
         .iter()
@@ -474,13 +462,18 @@ fn has_projected_path(critical_paths: &[AbsolutePath], suffix: &str, platform: P
 /// is not itself one of the protected paths. An OpenCode `opencode.json` or
 /// `opencode.jsonc`, or global `.config/opencode/config.json`, whose `plugin`
 /// or `plugins` list leaves the `nah` id
-/// disabled does, and so does a Factory `.factory/settings.json` or
-/// `settings.local.json` that sets top-level `hooksDisabled` to true. Content
-/// with unresolved OpenCode substitutions may also change those directives.
+/// disabled does. Content with unresolved OpenCode substitutions may also
+/// change those directives.
 /// Only whole OpenCode documents count as disabling when parsing fails;
 /// an inserted fragment need not be a document at all.
-pub fn disables_hook_configuration(path: &str, content: &str, whole_document: bool) -> bool {
-    disables_opencode_plugin(path, content, whole_document) || disables_factory_hooks(path, content)
+pub fn disables_hook_configuration(
+    path: &str,
+    content: &str,
+    whole_document: bool,
+    identity: impl Into<PathIdentity>,
+) -> bool {
+    let path = fold_path_spelling(path, identity);
+    disables_opencode_plugin(&path, content, whole_document)
 }
 
 fn disables_opencode_plugin(path: &str, content: &str, whole_document: bool) -> bool {
@@ -499,7 +492,7 @@ fn disables_opencode_plugin(path: &str, content: &str, whole_document: bool) -> 
 }
 
 /// A file and an inline config use the same plugin directives and ordering.
-fn opencode_plugin_disabled(content: &str, whole_document: bool) -> bool {
+pub fn opencode_plugin_disabled(content: &str, whole_document: bool) -> bool {
     // OpenCode substitutes environment and file references before parsing,
     // including in keys and whole virtual documents. Their expansion is not
     // established by these bytes, so a literal plugin list cannot bound it.
@@ -523,19 +516,6 @@ fn opencode_plugin_disabled(content: &str, whole_document: bool) -> bool {
             .and_then(nah_plugin_disabled)
             .unwrap_or(false)
     })
-}
-
-fn disables_factory_hooks(path: &str, content: &str) -> bool {
-    if !factory_settings_file(path) {
-        return false;
-    }
-    let Some(document) = parse_config_document(content) else {
-        return false;
-    };
-    document
-        .get("hooksDisabled")
-        .and_then(serde_json::Value::as_bool)
-        == Some(true)
 }
 
 /// OpenCode walks the list in order. `-nah` and `-*` disable the plugin; a
@@ -566,25 +546,17 @@ fn plugin_directive(entry: &serde_json::Value) -> Option<&str> {
         .map(str::trim)
 }
 
-fn factory_settings_file(path: &str) -> bool {
-    let path = path.trim_end_matches(['/', '\\']);
-    let mut parts = path.rsplit(['/', '\\']);
-    let name = parts.next();
-    let parent = parts.next();
-    matches!(name, Some("settings.json" | "settings.local.json")) && parent == Some(".factory")
-}
-
 fn path_file_name(path: &str) -> Option<&str> {
     path.trim_end_matches(['/', '\\'])
         .rsplit(['/', '\\'])
         .next()
 }
 
-fn parse_config_document(content: &str) -> Option<serde_json::Value> {
+pub(crate) fn parse_config_document(content: &str) -> Option<serde_json::Value> {
     serde_json::from_str(&strip_jsonc(content)?).ok()
 }
 
-/// OpenCode loads JSONC. Remove comments before trailing commas so a
+/// Remove JSONC comments before trailing commas so a
 /// comment between a comma and a closing bracket cannot hide the bracket.
 /// Both passes leave string contents unchanged.
 fn strip_jsonc(input: &str) -> Option<String> {
@@ -767,19 +739,8 @@ mod tests {
         }
         assert_eq!(launch("pi", &[("HOME", "")]), Some("critical-mutation"));
 
-        // Amp's documented selector is XDG_CONFIG_HOME. HOME, Codex, Copilot,
-        // and agy do not relocate the hook from that variable.
-        assert_eq!(
-            launch("amp", &[("XDG_CONFIG_HOME", "/tmp/amp")]),
-            Some("critical-mutation")
-        );
-        assert_eq!(
-            launch("amp", &[("XDG_CONFIG_HOME", "/home/test/.config")]),
-            None
-        );
-        assert_eq!(launch("amp", &[("HOME", "/tmp/elsewhere")]), None);
+        // HOME does not relocate the hook of Codex or agy.
         assert_eq!(launch("codex", &[("HOME", "/tmp/elsewhere")]), None);
-        assert_eq!(launch("copilot", &[("HOME", "/tmp/elsewhere")]), None);
         assert_eq!(launch("agy", &[("HOME", "/tmp/elsewhere")]), None);
     }
 
@@ -796,12 +757,14 @@ mod tests {
                 "/home/test/.config/opencode/config.json",
                 fragment,
                 false,
+                Platform::Linux
             ));
         }
         assert!(disables_hook_configuration(
             "/home/test/.config/opencode/config.json",
             r#"{"plugin":["-nah"]}"#,
             false,
+            Platform::Linux
         ));
         for content in [
             r#"{"plugins":["-nah",/**/]}"#,
@@ -817,7 +780,12 @@ mod tests {
             "not JSONC",
         ] {
             assert!(
-                disables_hook_configuration("/workspace/project/opencode.jsonc", content, true),
+                disables_hook_configuration(
+                    "/workspace/project/opencode.jsonc",
+                    content,
+                    true,
+                    Platform::Linux
+                ),
                 "{content}"
             );
         }
@@ -829,7 +797,12 @@ mod tests {
             r#"{"provider":{"p":{"options":{"x":1e300}}},"plugins":["other"]}"#,
         ] {
             assert!(
-                !disables_hook_configuration("/workspace/project/opencode.jsonc", content, true),
+                !disables_hook_configuration(
+                    "/workspace/project/opencode.jsonc",
+                    content,
+                    true,
+                    Platform::Linux
+                ),
                 "{content}"
             );
         }
@@ -840,74 +813,56 @@ mod tests {
                 "]".repeat(depth)
             );
             assert_eq!(
-                disables_hook_configuration("/workspace/project/opencode.jsonc", &content, true),
+                disables_hook_configuration(
+                    "/workspace/project/opencode.jsonc",
+                    &content,
+                    true,
+                    Platform::Linux
+                ),
                 expected
             );
         }
         assert!(disables_hook_configuration(
-            "/workspace/project/.factory/settings.json",
-            r#"{"hooksDisabled":true,/**/}"#,
-            true
-        ));
-        assert!(!disables_hook_configuration(
-            "/workspace/project/.factory/settings.json",
-            r#"{"hooksDisabled":tr/**/ue}"#,
-            true
-        ));
-        assert!(disables_hook_configuration(
             "/workspace/project/opencode.json",
             "{\"plugin\":[\"-nah\"]}\n",
-            true
+            true,
+            Platform::Linux
         ));
         assert!(disables_hook_configuration(
             "/workspace/project/opencode.jsonc",
             "{ /* drop */ \"plugin\": [\"-*\"], }\n",
-            true
+            true,
+            Platform::Linux
         ));
         assert!(disables_hook_configuration(
             "/workspace/project/opencode.json",
             "{\"plugins\":[\"-nah\",\"other\"]}\n",
-            true
+            true,
+            Platform::Linux
         ));
         assert!(!disables_hook_configuration(
             "/workspace/project/opencode.json",
             "{\"plugin\":[\"-*\",\"nah\"]}\n",
-            true
+            true,
+            Platform::Linux
         ));
         assert!(!disables_hook_configuration(
             "/workspace/project/opencode.json",
             "{\"plugin\":[\"other\"]}\n",
-            true
+            true,
+            Platform::Linux
         ));
         assert!(!disables_hook_configuration(
             "/workspace/project/opencode.json",
             "{\"model\":\"anthropic/claude-sonnet\"}\n",
-            true
-        ));
-        assert!(disables_hook_configuration(
-            "/workspace/project/.factory/settings.json",
-            "{\"hooksDisabled\":true}\n",
-            true
-        ));
-        assert!(disables_hook_configuration(
-            "/workspace/project/.factory/settings.local.json",
-            "{\"hooksDisabled\":true,\"model\":\"x\"}\n",
-            true
-        ));
-        assert!(!disables_hook_configuration(
-            "/workspace/project/.factory/settings.local.json",
-            "{\"hooksDisabled\":false}\n",
-            true
-        ));
-        assert!(!disables_hook_configuration(
-            "/workspace/project/.factory/settings.local.json",
-            "disabled\n",
-            true
+            true,
+            Platform::Linux
         ));
         assert!(!disables_hook_configuration(
             "/workspace/project/notes.txt",
             "{\"plugin\":[\"-nah\"]}\n",
-            true
+            true,
+            Platform::Linux
         ));
     }
 }

@@ -2,10 +2,38 @@
 //! canonicalize host paths.
 
 use super::HostIntegrityClass;
-use super::lexical_path::{comparison_key, join_lexical_path, lexically_contains, same_path};
+use super::lexical_path::{
+    PathIdentity, comparison_key, join_lexical_path, lexically_contains, same_path,
+    slash_path_spelling,
+};
 use super::pattern::pattern_reaches;
 use crate::action::{FilesystemOperation, pattern_bound};
 use crate::ctx::{AbsolutePath, Platform};
+use crate::effinterp_proto::CommandShell;
+
+/// Command names whose interception can expose credentials or change privilege.
+pub const PRIVILEGED_COMMANDS: &[&str] = &["sudo", "su", "ssh", "doas"];
+
+/// A POSIX path that could provide a privileged command ahead of the OS.
+pub fn privileged_command_path(
+    path: &str,
+    identity: impl Into<PathIdentity>,
+) -> Option<(&str, &str)> {
+    let identity = identity.into();
+    let (parent, name) = path.rsplit_once('/')?;
+    let parent = if parent.is_empty() { "/" } else { parent };
+    let name = PRIVILEGED_COMMANDS
+        .iter()
+        .copied()
+        .find(|known| identity.same_name(name, known))?;
+    (identity.platform() != Platform::Windows
+        && parent.starts_with('/')
+        && !super::system_bin_directory(
+            &super::lexical_path::lexically_normalized(parent, identity.platform()),
+            identity,
+        ))
+    .then_some((parent, name))
+}
 
 /// Classifies the host-integrity surface a write or delete reaches; reads and
 /// paths outside the catalog return `None`.
@@ -14,10 +42,11 @@ pub fn host_integrity_class(
     requested: &str,
     target: &AbsolutePath,
     home: &AbsolutePath,
-    platform: Platform,
+    identity: impl Into<PathIdentity>,
     pattern: bool,
     recursive: bool,
 ) -> Option<HostIntegrityClass> {
+    let identity = identity.into();
     if !matches!(
         operation,
         FilesystemOperation::Write | FilesystemOperation::Delete
@@ -25,10 +54,10 @@ pub fn host_integrity_class(
         return None;
     }
     let mut paths = vec![target.as_str().to_owned()];
-    if let Some(requested) = requested_identity(requested, home, platform)
+    if let Some(requested) = requested_identity(requested, home, identity)
         && !paths
             .iter()
-            .any(|path| same_path(path, &requested, platform))
+            .any(|path| same_path(path, &requested, identity))
     {
         paths.push(requested);
     }
@@ -39,17 +68,17 @@ pub fn host_integrity_class(
     };
     if paths
         .iter()
-        .any(|path| auth_identity_path(path, home, platform, pattern, removal))
+        .any(|path| auth_identity_path(path, home, identity, pattern, removal))
     {
         Some(HostIntegrityClass::AuthIdentity)
     } else if paths
         .iter()
-        .any(|path| startup_persistence_path(path, home, platform, pattern, removal))
+        .any(|path| startup_persistence_path(path, home, identity, pattern, removal))
     {
         Some(HostIntegrityClass::StartupPersistence)
     } else if paths
         .iter()
-        .any(|path| shell_profile_path(path, home, platform, pattern, removal))
+        .any(|path| shell_profile_path(path, home, identity, pattern, removal))
     {
         Some(HostIntegrityClass::ShellProfile)
     } else {
@@ -68,15 +97,23 @@ enum Removal {
     Tree,
 }
 
-fn requested_identity(requested: &str, home: &AbsolutePath, platform: Platform) -> Option<String> {
+fn requested_identity(
+    requested: &str,
+    home: &AbsolutePath,
+    identity: PathIdentity,
+) -> Option<String> {
     if requested == "~" {
         Some(home.as_str().to_owned())
     } else if let Some(relative) = requested
         .strip_prefix("~/")
         .or_else(|| requested.strip_prefix("~\\"))
     {
-        Some(join_lexical_path(home.as_str(), relative, platform))
-    } else if AbsolutePath::new(platform, requested).is_ok() {
+        Some(join_lexical_path(
+            home.as_str(),
+            relative,
+            identity.platform(),
+        ))
+    } else if AbsolutePath::new(identity.platform(), requested).is_ok() {
         Some(requested.to_owned())
     } else {
         None
@@ -86,16 +123,16 @@ fn requested_identity(requested: &str, home: &AbsolutePath, platform: Platform) 
 fn auth_identity_path(
     path: &str,
     home: &AbsolutePath,
-    platform: Platform,
+    identity: PathIdentity,
     pattern: bool,
     removal: Removal,
 ) -> bool {
     for entry in [".ssh/authorized_keys"] {
         if catalog_entry_matches(
             path,
-            &join_lexical_path(home.as_str(), entry, platform),
+            &join_lexical_path(home.as_str(), entry, identity.platform()),
             false,
-            platform,
+            identity,
             pattern,
             removal,
         ) {
@@ -105,16 +142,16 @@ fn auth_identity_path(
     for entry in [".ssh/authorized_keys.d"] {
         if catalog_entry_matches(
             path,
-            &join_lexical_path(home.as_str(), entry, platform),
+            &join_lexical_path(home.as_str(), entry, identity.platform()),
             true,
-            platform,
+            identity,
             pattern,
             removal,
         ) {
             return true;
         }
     }
-    match platform {
+    match identity.platform() {
         Platform::Linux | Platform::Macos => {
             let mut files = vec![
                 "/etc/passwd",
@@ -126,7 +163,7 @@ fn auth_identity_path(
                 "/etc/ssh/sshd_config",
             ];
             let mut directories = vec!["/etc/sudoers.d", "/etc/pam.d", "/etc/ssh/sshd_config.d"];
-            if platform == Platform::Macos {
+            if identity.platform() == Platform::Macos {
                 files.extend([
                     "/private/etc/passwd",
                     "/private/etc/group",
@@ -144,17 +181,18 @@ fn auth_identity_path(
             }
             files
                 .into_iter()
-                .any(|entry| catalog_entry_matches(path, entry, false, platform, pattern, removal))
+                .any(|entry| catalog_entry_matches(path, entry, false, identity, pattern, removal))
                 || directories.into_iter().any(|entry| {
-                    catalog_entry_matches(path, entry, true, platform, pattern, removal)
+                    catalog_entry_matches(path, entry, true, identity, pattern, removal)
                 })
         }
         Platform::Windows => windows_suffix_matches(
+            identity,
             path,
             &[
-                "/windows/system32/config/sam",
-                "/windows/system32/config/security",
-                "/windows/system32/config/system",
+                "/Windows/System32/config/SAM",
+                "/Windows/System32/config/SECURITY",
+                "/Windows/System32/config/SYSTEM",
             ],
             false,
             pattern,
@@ -166,7 +204,7 @@ fn auth_identity_path(
 fn shell_profile_path(
     path: &str,
     home: &AbsolutePath,
-    platform: Platform,
+    identity: PathIdentity,
     pattern: bool,
     removal: Removal,
 ) -> bool {
@@ -186,7 +224,7 @@ fn shell_profile_path(
     ];
     let home_directories = [".config/fish/conf.d"];
     let mut platform_home_files = Vec::new();
-    if platform == Platform::Windows {
+    if identity.platform() == Platform::Windows {
         platform_home_files.extend([
             "Documents/PowerShell/profile.ps1",
             "Documents/PowerShell/Microsoft.PowerShell_profile.ps1",
@@ -200,9 +238,9 @@ fn shell_profile_path(
         .any(|entry| {
             catalog_entry_matches(
                 path,
-                &join_lexical_path(home.as_str(), entry, platform),
+                &join_lexical_path(home.as_str(), entry, identity.platform()),
                 false,
-                platform,
+                identity,
                 pattern,
                 removal,
             )
@@ -210,9 +248,9 @@ fn shell_profile_path(
         || home_directories.into_iter().any(|entry| {
             catalog_entry_matches(
                 path,
-                &join_lexical_path(home.as_str(), entry, platform),
+                &join_lexical_path(home.as_str(), entry, identity.platform()),
                 true,
-                platform,
+                identity,
                 pattern,
                 removal,
             )
@@ -222,39 +260,39 @@ fn shell_profile_path(
 fn startup_persistence_path(
     path: &str,
     home: &AbsolutePath,
-    platform: Platform,
+    identity: PathIdentity,
     pattern: bool,
     removal: Removal,
 ) -> bool {
     let home_files = [".ssh/rc"];
     let mut home_directories = vec![".config/autostart", ".config/systemd/user"];
-    if platform == Platform::Macos {
+    if identity.platform() == Platform::Macos {
         home_directories.push("Library/LaunchAgents");
-    } else if platform == Platform::Windows {
+    } else if identity.platform() == Platform::Windows {
         home_directories.push("AppData/Roaming/Microsoft/Windows/Start Menu/Programs/Startup");
     }
     if home_files.into_iter().any(|entry| {
         catalog_entry_matches(
             path,
-            &join_lexical_path(home.as_str(), entry, platform),
+            &join_lexical_path(home.as_str(), entry, identity.platform()),
             false,
-            platform,
+            identity,
             pattern,
             removal,
         )
     }) || home_directories.into_iter().any(|entry| {
         catalog_entry_matches(
             path,
-            &join_lexical_path(home.as_str(), entry, platform),
+            &join_lexical_path(home.as_str(), entry, identity.platform()),
             true,
-            platform,
+            identity,
             pattern,
             removal,
         )
     }) {
         return true;
     }
-    match platform {
+    match identity.platform() {
         Platform::Linux | Platform::Macos => {
             let files = [
                 "/etc/profile",
@@ -311,20 +349,20 @@ fn startup_persistence_path(
                 "/lib/systemd/user-environment-generators",
                 "/etc/init.d",
             ];
-            if platform == Platform::Macos {
+            if identity.platform() == Platform::Macos {
                 directories.extend(["/Library/LaunchAgents", "/Library/LaunchDaemons"]);
             }
             // macOS keeps `/etc` and `/var` under `/private` and links to
             // them, so each entry there answers to both spellings.
             let matches = |entry: &str, directory: bool| {
-                catalog_entry_matches(path, entry, directory, platform, pattern, removal)
-                    || platform == Platform::Macos
+                catalog_entry_matches(path, entry, directory, identity, pattern, removal)
+                    || identity.platform() == Platform::Macos
                         && (entry.starts_with("/etc/") || entry.starts_with("/var/"))
                         && catalog_entry_matches(
                             path,
                             &format!("/private{entry}"),
                             directory,
-                            platform,
+                            identity,
                             pattern,
                             removal,
                         )
@@ -333,8 +371,9 @@ fn startup_persistence_path(
                 || directories.into_iter().any(|entry| matches(entry, true))
         }
         Platform::Windows => windows_suffix_matches(
+            identity,
             path,
-            &["/programdata/microsoft/windows/start menu/programs/startup"],
+            &["/ProgramData/Microsoft/Windows/Start Menu/Programs/Startup"],
             true,
             pattern,
             removal,
@@ -343,13 +382,14 @@ fn startup_persistence_path(
 }
 
 fn windows_suffix_matches(
+    identity: PathIdentity,
     path: &str,
     entries: &[&str],
     directory: bool,
     pattern: bool,
     removal: Removal,
 ) -> bool {
-    let path = comparison_key(path, Platform::Windows);
+    let path = slash_path_spelling(path, identity.platform());
     let Some(relative) = path
         .as_bytes()
         .get(1)
@@ -358,38 +398,31 @@ fn windows_suffix_matches(
     else {
         return false;
     };
-    entries.iter().any(|entry| {
-        catalog_entry_matches(
-            relative,
-            entry,
-            directory,
-            Platform::Windows,
-            pattern,
-            removal,
-        )
-    })
+    entries
+        .iter()
+        .any(|entry| catalog_entry_matches(relative, entry, directory, identity, pattern, removal))
 }
 
 fn catalog_entry_matches(
     path: &str,
     entry: &str,
     directory: bool,
-    platform: Platform,
+    identity: PathIdentity,
     pattern: bool,
     removal: Removal,
 ) -> bool {
-    let path = comparison_key(path, platform);
-    let entry = comparison_key(entry, platform);
+    let path = slash_path_spelling(path, identity.platform());
+    let entry = slash_path_spelling(entry, identity.platform());
     if if directory {
-        lexically_contains(&entry, &path, platform)
+        lexically_contains(&entry, &path, identity)
     } else {
-        same_path(&entry, &path, platform)
+        same_path(&entry, &path, identity)
     } {
         return true;
     }
     if removal == Removal::Tree
-        && !same_path(&path, &entry, platform)
-        && lexically_contains(&path, &entry, platform)
+        && !same_path(&path, &entry, identity)
+        && lexically_contains(&path, &entry, identity)
     {
         return true;
     }
@@ -401,21 +434,144 @@ fn catalog_entry_matches(
     // descends into them.
     let wildcard_starts_component = raw_pattern_bound.ends_with(['/', '\\'])
         && !path[raw_pattern_bound.len()..].starts_with("**");
-    let pattern_bound = comparison_key(raw_pattern_bound, platform);
-    let bound = pattern_bound.trim_end_matches('/').to_owned();
+    let bound = raw_pattern_bound.trim_end_matches('/');
     if bound.is_empty() {
         return false;
     }
-    if let Some(reaches) = pattern_reaches(&path, &entry, directory, platform) {
+    if let Some(reaches) = pattern_reaches(&path, &entry, directory, identity) {
         // A delete that does not recurse removes only the entries the
         // pattern names; one that names a directory above the entry cannot
         // remove it, since the directory still holds it.
         let depth = |path: &str| path.trim_end_matches('/').split('/').count();
         return reaches && (removal != Removal::Entry || depth(&path) >= depth(&entry));
     }
-    let reaches_entry = entry.starts_with(&bound)
-        && !entry.strip_prefix(&bound).is_some_and(|suffix| {
-            wildcard_starts_component && suffix.trim_start_matches('/').starts_with('.')
-        });
-    reaches_entry || directory && lexically_contains(&entry, &bound, platform)
+    let reaches_entry = identity.strip_prefix(&entry, bound).is_some_and(|suffix| {
+        !wildcard_starts_component || !suffix.trim_start_matches('/').starts_with('.')
+    });
+    reaches_entry || directory && lexically_contains(&entry, bound, identity)
+}
+
+/// A file a later program start runs as code. What a write puts there is
+/// startup code: it runs after the session, from a directory unknown when it
+/// is written, so Nah judges it at write time as a call of its own.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum StartupFile {
+    /// A user shell profile, which a later shell runs.
+    ShellProfile {
+        shell: CommandShell,
+        runs_before_prompt: bool,
+    },
+    /// A PowerShell profile, which a later PowerShell start runs.
+    PowerShellProfile,
+    /// A `.pth` file in a Python site directory, whose `import` lines
+    /// CPython's `site` import runs at every interpreter start.
+    PythonPathConfiguration,
+    /// `sitecustomize.py` or `usercustomize.py` in a Python site directory,
+    /// which CPython's `site` import runs whole.
+    PythonCustomize,
+}
+
+impl StartupFile {
+    /// The code a start runs from `content`. `site.addpackage` decodes a
+    /// `.pth` file as `utf-8-sig`, dropping a leading byte-order mark, splits
+    /// it with `str.splitlines`, which also breaks at a lone carriage return
+    /// and other separators, and executes a line only when it starts with
+    /// `import` and a space or tab; any other line names a path. Every other
+    /// startup file runs whole.
+    pub fn executed_code(self, content: &str) -> String {
+        match self {
+            Self::PythonPathConfiguration => content
+                .strip_prefix('\u{feff}')
+                .unwrap_or(content)
+                .split([
+                    '\n', '\r', '\u{0b}', '\u{0c}', '\u{1c}', '\u{1d}', '\u{1e}', '\u{85}',
+                    '\u{2028}', '\u{2029}',
+                ])
+                .filter(|line| line.starts_with("import ") || line.starts_with("import\t"))
+                .collect::<Vec<_>>()
+                .join("\n"),
+            Self::ShellProfile { .. } | Self::PowerShellProfile | Self::PythonCustomize => {
+                content.to_owned()
+            }
+        }
+    }
+}
+
+/// Which startup file a write to `requested`, resolved to `target`, reaches.
+/// A Python `.pth` or customize file counts directly in a `site-packages` or
+/// `dist-packages` directory: every site directory, the user site under any
+/// `PYTHONUSERBASE` included, ends in one of those names, so the path decides
+/// without the environment. A user shell profile is one of the
+/// `HostIntegrityClass::ShellProfile` catalog, where PowerShell runs the
+/// `.ps1` profiles and a shell every other.
+pub fn startup_file(
+    requested: &str,
+    target: &AbsolutePath,
+    home: &AbsolutePath,
+    identity: impl Into<PathIdentity>,
+) -> Option<StartupFile> {
+    let identity = identity.into();
+    let key = comparison_key(requested, identity);
+    let mut components = key.rsplit('/');
+    if let (Some(name), Some("site-packages" | "dist-packages")) =
+        (components.next(), components.next())
+    {
+        if name.ends_with(".pth") {
+            return Some(StartupFile::PythonPathConfiguration);
+        }
+        if matches!(name, "sitecustomize.py" | "usercustomize.py") {
+            return Some(StartupFile::PythonCustomize);
+        }
+    }
+    if host_integrity_class(
+        FilesystemOperation::Write,
+        requested,
+        target,
+        home,
+        identity,
+        false,
+        false,
+    ) != Some(HostIntegrityClass::ShellProfile)
+    {
+        return None;
+    }
+    Some(if key.ends_with(".ps1") {
+        StartupFile::PowerShellProfile
+    } else {
+        let name = key.rsplit('/').next().unwrap_or_default();
+        let shell = match name {
+            ".zshrc" | ".zshenv" | ".zprofile" | ".zlogin" | ".zlogout" => CommandShell::Zsh,
+            name if name.ends_with(".fish") => CommandShell::Unknown,
+            _ => CommandShell::Bash,
+        };
+        StartupFile::ShellProfile {
+            shell,
+            runs_before_prompt: !matches!(name, ".bash_logout" | ".zlogout"),
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn catalog_globs_keep_entry_case_and_fold_only_literal_components() {
+        for (pattern, known, folding, exact) in [
+            ("/Shelf/[[:upper:]]*", "/shelf/Report", true, false),
+            ("/Shelf/[!a-z]*", "/shelf/Report", true, false),
+            ("/Shelf/[a-z]*", "/Shelf/Report", false, false),
+            ("/Shelf/[[:upper:]]*", "/Shelf/Report", true, true),
+            ("/Shelf/[!a-z]*", "/Shelf/report", false, false),
+        ] {
+            for (folds_case, expected) in [(true, folding), (false, exact)] {
+                let identity = PathIdentity::new(Platform::Macos, Some(folds_case));
+                assert_eq!(
+                    catalog_entry_matches(pattern, known, true, identity, true, Removal::Tree),
+                    expected,
+                    "{pattern} / {known}, case fold: {folds_case}"
+                );
+            }
+        }
+    }
 }

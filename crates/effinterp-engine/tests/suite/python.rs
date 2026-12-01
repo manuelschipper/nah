@@ -69,8 +69,148 @@ fn render(expr: &ResourceExpr) -> String {
     }
 }
 
+#[test]
+fn separator_join_paths_reach_filesystem_effects_when_parts_are_known() {
+    let plan = py(r#"
+import os as system
+leaf = 'note.txt'
+path = system.sep.join(('/work', 'project', leaf))
+system.chmod(path, 0o600)
+system.unlink('/'.join(['', 'work', 'other.txt']))
+system.unlink(system.sep.join(['/work', input()]))
+"#);
+    assert!(
+        has(&plan, "filesystem.metadata", "/work/project/note.txt"),
+        "{:?}",
+        ops(&plan)
+    );
+    assert!(has(&plan, "filesystem.delete", "/work/other.txt"));
+    assert!(has(&plan, "filesystem.delete", "?filesystem"));
+    assert!(has_boundary(&plan, "unmodeled_dynamic"));
+}
+
 fn has(plan: &Plan, op: &str, resource: &str) -> bool {
     ops(plan).iter().any(|(o, r)| *o == op && r == resource)
+}
+
+#[test]
+fn rename_recovers_paths_written_to_a_dict_and_read_by_loop_key() {
+    let rename = concat!(
+        "for key in saved:\n",
+        "    os.replace(saved[key], os.path.join('/scratch/out', key))\n",
+    );
+    let literal_stores = "saved['a'] = 'a'\nsaved['b'] = 'b'\n";
+    for (setup, stores) in [
+        ("", literal_stores),
+        (
+            "",
+            "first = 'a'\nsaved['a'] = first\nsecond = 'b'\nsaved['b'] = second\n",
+        ),
+        (
+            "keys = ('a', 'b')\n",
+            "for key in keys:\n    saved[key] = key\n",
+        ),
+        ("", "for key in ('a', 'b'):\n    saved[key] = key\n"),
+    ] {
+        let plan = py(&format!("import os\n{setup}saved = {{}}\n{stores}{rename}"));
+        for key in ["a", "b"] {
+            assert!(has(&plan, "filesystem.move", &format!("/work/{key}")));
+            assert!(has(
+                &plan,
+                "filesystem.write",
+                &format!("/scratch/out/{key}")
+            ));
+        }
+    }
+
+    let removed = py(&format!(
+        "import os\nsaved = {{}}\n{literal_stores}saved.popitem()\n{rename}"
+    ));
+    assert!(removed.effects.iter().any(|effect| {
+        effect.operation.as_str() == "filesystem.move"
+            && matches!(effect.resource, ResourceExpr::Unresolved { .. })
+    }));
+    assert!(!has(&removed, "filesystem.move", "/work/b"));
+    assert!(!has(&removed, "filesystem.write", "/scratch/out/b"));
+
+    let finite = py(concat!(
+        "import os, tempfile\n",
+        "saved = {}\n",
+        "for key in ('a', 'b'):\n",
+        "    fd, temp = tempfile.mkstemp(dir='/scratch')\n",
+        "    saved[key] = temp\n",
+        "for key in saved:\n",
+        "    os.replace(saved[key], os.path.join('/scratch/out', key))\n",
+    ));
+    assert!(finite.effects.iter().any(|effect| {
+        effect.operation.as_str() == "filesystem.create"
+            && matches!(&effect.resource, ResourceExpr::Join { parts }
+                if matches!(&parts[..], [
+                    ResourceExpr::Concrete { identity: ResourceIdentity::FsPath { path } },
+                    ResourceExpr::Pattern { pattern: effinterp_proto::ResourcePattern::FsPath { glob, .. } }
+                ] if path == "/scratch" && glob == "tmp*"))
+    }));
+    assert!(finite.effects.iter().any(|effect| {
+        effect.operation.as_str() == "filesystem.move"
+            && matches!(effect.resource, ResourceExpr::Unresolved { .. })
+    }));
+    for key in ["a", "b"] {
+        assert!(!has(
+            &finite,
+            "filesystem.write",
+            &format!("/scratch/out/{key}")
+        ));
+    }
+}
+
+#[test]
+fn batched_rename_leaves_untraced_temporary_sources_unresolved() {
+    for (initializer, store, rename) in [
+        (
+            "[]",
+            "pending.append((tmp, entry))",
+            "for tmp, entry in pending:\n    os.replace(tmp, os.path.join(root, entry))",
+        ),
+        (
+            "{}",
+            "pending[entry] = tmp",
+            "for entry in pending:\n    os.replace(pending[entry], os.path.join(root, entry))",
+        ),
+    ] {
+        let plan = py(&format!(
+            concat!(
+                "\"Build temporary copies.\"\n",
+                "import os, tempfile\n",
+                "description = 'copy batch'\n",
+                "root = '/scratch'\n",
+                "pending = {}\n",
+                "for entry in os.listdir(root):\n",
+                "    fd, tmp = tempfile.mkstemp(dir=root)\n",
+                "    try:\n",
+                "        os.write(fd, open(os.path.join(root, entry), 'rb').read())\n",
+                "        {}\n",
+                "    except OSError:\n",
+                "        os.close(fd); os.remove(tmp); continue\n",
+                "{}\n",
+            ),
+            initializer, store, rename
+        ));
+        let allocation = plan
+            .effects
+            .iter()
+            .find(|effect| effect.operation.as_str() == "filesystem.create")
+            .unwrap();
+        let moved = plan
+            .effects
+            .iter()
+            .find(|effect| effect.operation.as_str() == "filesystem.move")
+            .unwrap();
+        assert!(!matches!(
+            allocation.resource,
+            ResourceExpr::Unresolved { .. }
+        ));
+        assert!(matches!(moved.resource, ResourceExpr::Unresolved { .. }));
+    }
 }
 
 fn code_source(plan: &Plan) -> Option<&str> {
@@ -1736,6 +1876,11 @@ fn every_modeled_star_export_reaches_its_model() {
         ("shutil", "copyfile('/copyfile', '/to')", "filesystem.read"),
         ("shutil", "copytree('/copytree', '/to')", "filesystem.read"),
         ("shutil", "move('/move', '/to')", "filesystem.move"),
+        (
+            "shutil",
+            "unpack_archive('/docs.zip', '/out')",
+            "filesystem.write",
+        ),
         ("subprocess", "run(['true'])", "process.exec"),
         ("subprocess", "call(['true'])", "process.exec"),
         ("subprocess", "check_call(['true'])", "process.exec"),
@@ -2113,7 +2258,7 @@ fn unmodeled_effectful_stdlib_call_is_a_loud_boundary() {
     // model covered surfaces as an explicit external_unmodeled boundary.
     for source in [
         "import shutil\nshutil.chown('/var/data', 'app')",
-        "import socket\nsocket.create_connection(('db.internal', 5432))",
+        "import socket\nsocket.create_server(('', 8080))",
         "import sqlite3\nsqlite3.connect('app.db')",
     ] {
         let plan = py(source);
@@ -2142,10 +2287,6 @@ fn external_boundaries_affect_only_the_domains_their_member_reaches() {
     // Each of these calls is exactly identified, so its boundary names the
     // domains that member can reach and no others.
     for (source, expected) in [
-        (
-            "import socket\nsocket.create_connection(('db.internal', 5432))",
-            vec!["network"],
-        ),
         (
             "import shutil\nshutil.chown('/var/data', 'app')",
             vec!["filesystem"],
@@ -4164,16 +4305,124 @@ fn pathlib_globs_include_hidden_names_in_local_and_external_dispatch() {
             )
             .unwrap();
             for effects in [&plan.effects, &external] {
+                // Only rglob descends; glob takes its root's own entries.
                 for tail in [".hidden", "visible", ".hidden/nested"] {
-                    assert!(effects.iter().any(|effect| {
+                    let reached = effects.iter().any(|effect| {
                         effect.operation.0 == "filesystem.read"
                             && matches!(&effect.resource, ResourceExpr::Pattern { pattern: effinterp_proto::ResourcePattern::FsPath { glob: pattern, .. } }
                                 if effinterp_proto::glob_match(pattern, &format!("{root}/{tail}")) == Ok(true))
-                    }), "{method} at {root}: {effects:?}");
+                    });
+                    assert_eq!(
+                        reached,
+                        method == "rglob" || !tail.contains('/'),
+                        "{method} at {root} {tail}: {effects:?}"
+                    );
                 }
             }
         }
     }
+
+    // A pathlib wildcard takes a name's leading `.`, and a glob reaches only
+    // the names its pattern can match, as case-sensitively as the call asks.
+    for (glob, recursive, keywords, target, expected) in [
+        ("*.txt", false, "", ".notes.txt", true),
+        ("*.txt", false, "", ".txt", true),
+        ("*.txt", false, "", ".env", false),
+        ("*.txt", false, "", "a/b.txt", false),
+        ("line_*.png", false, "", ".env", false),
+        ("*env", false, "", ".env", true),
+        ("?env", false, "", ".env", true),
+        ("[!a]env", false, "", ".env", true),
+        ("[ab]env", false, "", ".env", false),
+        ("[!.]env", false, "", ".env", false),
+        ("[a-z]env", false, "", ".env", false),
+        ("[+-.]env", false, "", ".env", true),
+        // fnmatch reads a leading `^` as a member, not a negation.
+        ("[^.]env", false, "", ".env", true),
+        ("[^x]env", false, "", ".env", false),
+        ("[^!]env", false, "", ".env", false),
+        // Case folding keeps a class's members: no letter or digit folds to `.`.
+        ("[0-9]*", false, ", case_sensitive=False", ".env", false),
+        ("[A-Z]*", false, ", case_sensitive=False", ".env", false),
+        ("[A-Z]*", false, ", case_sensitive=False", "readme", true),
+        ("[0-9]*", false, ", case_sensitive=False", "01-notes", true),
+        ("[!a-c]env", false, ", case_sensitive=False", "Benv", false),
+        ("[!a-c]env", false, ", case_sensitive=False", "denv", true),
+        ("*.py", true, "", ".venv/lib/.site.py", true),
+        ("*.py", true, "", ".env", false),
+        // Past the spelling budget, directory wildcards descend instead.
+        ("pkg/*/*/*.toml", false, "", "pkg/web/src/app.toml", true),
+        ("pkg/*/*/*.toml", false, "", "pkg/.w/.s/.toml", true),
+        ("pkg/*/*/*.toml", false, "", ".env", false),
+        ("pkg/*/*/*.toml", false, "", "pkg/web/.env", false),
+        ("*/*/*/*", false, "", "a/b/c/.d", true),
+        ("*/*/*/*", false, "", "a/.env", false),
+        ("*.TOML", false, "", "app.toml", false),
+        ("*.TOML", false, ", case_sensitive=True", "app.toml", false),
+        ("*.TOML", false, ", case_sensitive=False", "app.toml", true),
+        ("*.TOML", false, ", case_sensitive=False", ".env", false),
+        (
+            "Src/*.Toml",
+            false,
+            ", case_sensitive=False",
+            "src/.app.TOML",
+            true,
+        ),
+        ("[!x]env", false, ", case_sensitive=False", ".env", true),
+        (
+            "s*.txt",
+            false,
+            ", case_sensitive=False",
+            "\u{17f}a.TXT",
+            true,
+        ),
+        ("*.TOML", false, ", **options", "app.toml", true),
+    ] {
+        let method = if recursive { "rglob" } else { "glob" };
+        let plan = py(&format!(
+            "from pathlib import Path\nlist(Path('/tmp/root').{method}({glob:?}{keywords}))"
+        ));
+        let reached = plan.effects.iter().any(|effect| {
+            effect.operation.0 == "filesystem.read"
+                && matches!(&effect.resource, ResourceExpr::Pattern { pattern: effinterp_proto::ResourcePattern::FsPath { glob: pattern, .. } }
+                    if effinterp_proto::glob_match(pattern, &format!("/tmp/root/{target}")) == Ok(true))
+        });
+        assert_eq!(
+            reached, expected,
+            "{method}({glob}{keywords}) {target}: {:?}",
+            plan.effects
+        );
+    }
+    let external = python_external_method_effects(
+        "pathlib.Path",
+        "glob",
+        Some(ResourceExpr::Concrete {
+            identity: ResourceIdentity::FsPath {
+                path: "/tmp/root".into(),
+            },
+        }),
+        &[
+            ValueArgument::positional(
+                0,
+                ResourceExpr::Literal {
+                    value: "*.TOML".into(),
+                },
+            ),
+            ValueArgument {
+                name: Some("case_sensitive".into()),
+                index: 1,
+                value: ResourceExpr::Literal {
+                    value: "False".into(),
+                }
+                .into(),
+            },
+        ],
+    )
+    .unwrap();
+    assert!(external.iter().any(|effect| matches!(&effect.resource,
+        ResourceExpr::Pattern { pattern: effinterp_proto::ResourcePattern::FsPath { glob: pattern, .. } }
+            if effinterp_proto::glob_match(pattern, "/tmp/root/app.toml") == Ok(true)
+    )), "{external:?}");
 }
 
 #[test]
@@ -4206,7 +4455,7 @@ fn quiet_python_calls_require_exact_binding_and_safe_operands() {
         "print('data', file=writer)",
         "import json\njson.dump({}, writer)",
         "import json\njson.load(reader)",
-        "import logging\nlogging.basicConfig(filename='/tmp/log')",
+        "import logging\nlogging.basicConfig(**unknown)",
         "import os\nos.path.join(unknown, 'x')",
         "import sys\nsys.path = unknown\nsys.path.append('/x')",
         "from pathlib import Path\ndef f(x: Path):\n    x.read_text().strip()\nf(unknown)",
@@ -5457,10 +5706,19 @@ fn repeated_byte_values_preserve_later_effects() {
 }
 
 #[test]
-fn memory_tar_leaves_file_backed_calls_and_nested_effects_visible() {
-    let file = py("import tarfile\ntarfile.open('/archive.tar').extractall('/out')");
-    assert!(file.effects.is_empty());
-    assert!(has_boundary(&file, "external_unmodeled"));
+fn tar_models_keep_file_reads_and_extraction_scopes_visible() {
+    for source in [
+        "tarfile.open('/archive.tar').extractall('/out')",
+        "archive = tarfile.open('/archive.tar')\narchive.extractall(path='/out')",
+        "with tarfile.open('/archive.tar') as archive:\n    archive.extractall('/out')",
+    ] {
+        let file = py(&format!("import tarfile\n{source}"));
+        assert!(has(&file, "filesystem.read", "/archive.tar"));
+        assert!(file.effects.iter().any(|effect| {
+            effect.operation.as_str() == "filesystem.write"
+                && matches!(&effect.resource, ResourceExpr::Pattern { pattern: effinterp_proto::ResourcePattern::FsPath { glob, .. } } if glob == "/out/**")
+        }), "{source}");
+    }
     let nested = py(&MEMORY_TAR.replace(
         "io.BytesIO(payload)",
         "io.BytesIO(open('/payload', 'rb').read())",
@@ -5468,4 +5726,649 @@ fn memory_tar_leaves_file_backed_calls_and_nested_effects_visible() {
     assert!(has(&nested, "filesystem.read", "/payload"));
     assert!(has(&nested, "filesystem.write", "/out/settings.json"));
     assert!(has_boundary(&nested, "unmodeled_dynamic"));
+}
+
+fn assert_logging_levels(plan: &Plan, expected: &[(&str, Option<&str>, Option<&str>)]) {
+    let actual: Vec<_> = plan
+        .effects
+        .iter()
+        .filter(|effect| effect.attributes.contains_key("logging_api"))
+        .map(|effect| {
+            let ResourceExpr::Concrete {
+                identity: ResourceIdentity::FsPath { path },
+            } = &effect.resource
+            else {
+                panic!("expected a concrete log destination");
+            };
+            let level = |name| match effect.attributes.get(name) {
+                Some(AttrValue::String(level)) => Some(level.as_str()),
+                _ => None,
+            };
+            (
+                path.as_str(),
+                level("logging_level"),
+                level("logging_handler_level"),
+            )
+        })
+        .collect();
+    assert_eq!(actual, expected);
+}
+
+#[test]
+fn python_calls_bind_proved_keywords_and_partial_defaults() {
+    let plan = py(r#"
+from functools import partial
+name = 'captured.txt'
+options = {'file': name, 'mode': 'a'}
+name = 'rebound.txt'
+open(**options)
+writer = partial(open, 'partial.txt', mode='r')
+writer(mode='a')
+"#);
+    assert!(has(&plan, "filesystem.write", "/work/captured.txt"));
+    assert!(has(&plan, "filesystem.write", "/work/partial.txt"));
+    assert!(!has(&plan, "filesystem.read", "/work/partial.txt"));
+    assert!(!has(&plan, "filesystem.write", "/work/rebound.txt"));
+
+    let plan = py(r#"
+from functools import partial
+options = {'file': 'mutated.txt', 'mode': 'w'}
+outer = [options]
+outer[0]['file'] = input()
+open(**options)
+open(**{'file': 'duplicate.txt', 'mode': 'w'}, file='other.txt')
+open('positional.txt', **{'file': 'other.txt', 'mode': 'w'})
+writer = partial(getattr(unknown_module, input()), file='dynamic.txt', mode='w')
+writer()
+"#);
+    assert!(!has_op(&plan, "filesystem.write"));
+}
+
+#[test]
+fn python_logging_withholds_arguments_mutated_through_selected_aliases() {
+    let plan = py(r#"
+import logging
+options = {'level': 20, 'filename': 'stale.log'}
+active = options if choose else {}
+active['filename'] = 'changed.log'
+logging.basicConfig(**options)
+"#);
+    assert_logging_levels(&plan, &[]);
+
+    let plan = py(r#"
+import functools, logging
+configure = functools.partial(logging.basicConfig, filename='stale-partial.log')
+alias = configure or None
+alias.keywords['filename'] = 'changed-partial.log'
+configure()
+"#);
+    assert_logging_levels(&plan, &[]);
+
+    let plan = py(r#"
+import logging
+levels = logging.getLevelNamesMapping()
+mapping = levels or {}
+mapping['INFO'] = 40
+logging.basicConfig(filename='level.log', level=levels['INFO'])
+"#);
+    assert_logging_levels(&plan, &[("/work/level.log", None, Some("NOTSET"))]);
+
+    let plan = py(r#"
+import logging
+handler = logging.FileHandler('projected.log')
+options = {'handlers': (handler,)}
+selected = options['handlers'][0]
+selected.setLevel(40)
+logging.basicConfig(handlers=(handler,), level=20, force=True)
+"#);
+    assert_logging_levels(&plan, &[("/work/projected.log", Some("INFO"), None)]);
+}
+
+#[test]
+fn python_logging_saved_options_survive_unrelated_local_calls() {
+    for (imports, setup, configure) in [
+        (
+            "",
+            "opts = {'filename': 'run.log', 'level': 20}",
+            "logging.basicConfig(**opts)",
+        ),
+        (
+            "import functools",
+            "setup = functools.partial(logging.basicConfig, filename='run.log')",
+            "setup(level=20)",
+        ),
+    ] {
+        let plan = py(&format!(
+            "import logging\n{imports}\ndef banner():\n    print('starting')\n{setup}\nbanner()\n{configure}\nlogging.info('x')"
+        ));
+        assert_logging_levels(&plan, &[("/work/run.log", Some("INFO"), Some("NOTSET"))]);
+    }
+
+    let plan = py(r#"
+import logging
+message = 'starting'
+opts = {'filename': 'run.log', 'level': 20}
+def announce():
+    print(message)
+def banner(label):
+    announce()
+    print(label)
+def unrelated_rebinding():
+    global opts
+    opts = {}
+banner('loading')
+logging.basicConfig(**opts)
+logging.info('x')
+"#);
+    assert_logging_levels(&plan, &[("/work/run.log", Some("INFO"), Some("NOTSET"))]);
+}
+
+#[test]
+fn python_logging_call_reach_is_independent_of_effect_coverage() {
+    #[derive(serde::Deserialize)]
+    struct Case {
+        id: String,
+        source: String,
+        level: Option<String>,
+    }
+
+    for line in include_str!("../fixtures/python_logging_reach.jsonl").lines() {
+        let case: Case = serde_json::from_str(line).unwrap();
+        let plan = py(&case.source);
+        let writes: Vec<_> = plan
+            .effects
+            .iter()
+            .filter(|effect| effect.attributes.contains_key("logging_api"))
+            .collect();
+        let [write] = writes.as_slice() else {
+            panic!("{} expected one logging write, got {writes:?}", case.id);
+        };
+        assert_eq!(render(&write.resource), "/work/run.log", "{}", case.id);
+        assert_eq!(write.operation.as_str(), "filesystem.write", "{}", case.id);
+        let attributes = &write.attributes;
+        assert_eq!(
+            attributes.get("logging_level").cloned(),
+            case.level.map(AttrValue::String),
+            "{}",
+            case.id
+        );
+        assert_eq!(
+            attributes.get("logging_handler_level"),
+            Some(&AttrValue::String("NOTSET".into())),
+            "{}",
+            case.id
+        );
+        assert_eq!(
+            attributes.get("logging_mode"),
+            Some(&AttrValue::String("a".into())),
+            "{}",
+            case.id
+        );
+    }
+}
+
+#[test]
+fn python_logging_keeps_root_threshold_through_source_owned_serialization() {
+    let source = r#"
+import json, logging
+logging.basicConfig(filename='run.log')
+class Array:
+    def __init__(self, values):
+        self.values = values
+    def tolist(self):
+        return self.values
+class Model:
+    def __init__(self):
+        self.array = Array([1, 2])
+def serialize(value):
+    if hasattr(value, 'tolist'):
+        return {'length': len(value.tolist())}
+    if isinstance(value, dict):
+        return {k: serialize(v) for k, v in value.items()}
+    if hasattr(value, '__dict__'):
+        return {k: serialize(v) for k, v in vars(value).items() if not k.startswith('_')}
+    return value
+logging.error(json.dumps(serialize(Model()), sort_keys=True))
+"#;
+    assert_logging_levels(
+        &py(source),
+        &[("/work/run.log", Some("WARNING"), Some("NOTSET"))],
+    );
+
+    let changed = source.replace(
+        "return self.values",
+        "change_logging()\n        return self.values",
+    );
+    let changed =
+        format!("def change_logging():\n    logging.root.setLevel(logging.ERROR)\n{changed}");
+    assert_logging_levels(&py(&changed), &[("/work/run.log", None, Some("NOTSET"))]);
+
+    let foreign = source.replace("serialize(Model())", "serialize(external.object)");
+    let foreign = format!("import external\n{foreign}");
+    assert_logging_levels(&py(&foreign), &[("/work/run.log", None, Some("NOTSET"))]);
+
+    let stored_callback = source.replace(
+        "self.array = Array([1, 2])",
+        "self.tolist = lambda: logging.root.setLevel(logging.ERROR)",
+    );
+    assert_logging_levels(
+        &py(&stored_callback),
+        &[("/work/run.log", None, Some("NOTSET"))],
+    );
+}
+
+#[test]
+fn python_logging_withholds_options_that_a_local_call_can_reach() {
+    for (definition, call) in [
+        ("def tweak(d):\n    d['level'] = 40", "tweak(opts)"),
+        (
+            "def tweak():\n    opts['filename'] = 'other.log'",
+            "tweak()",
+        ),
+        (
+            "def tweak():\n    opts['level'] = 40\ndef relay():\n    tweak()",
+            "relay()",
+        ),
+        ("def tweak(d=opts):\n    d['level'] = 40", "tweak()"),
+        ("def tweak():\n    callback()", "tweak()"),
+    ] {
+        let plan = py(&format!(
+            "import logging\nopts = {{'filename': 'run.log', 'level': 20}}\n{definition}\n{call}\nlogging.basicConfig(**opts)\nlogging.error('x')"
+        ));
+        assert_logging_levels(&plan, &[]);
+    }
+
+    let plan = py(r#"
+import logging
+opts = {'filename': 'stale.log', 'level': 20, 'force': True}
+alias = opts
+kept = {'filename': 'kept.log', 'level': 20}
+def tweak():
+    opts['level'] = 40
+def relay():
+    tweak()
+relay()
+logging.basicConfig(**kept)
+logging.basicConfig(**alias)
+"#);
+    // Indirect access withdraws the same object under both names, while
+    // the separate mapping still establishes its destination.
+    assert!(!has(&plan, "filesystem.write", "/work/stale.log"));
+    assert!(has(&plan, "filesystem.write", "/work/kept.log"));
+}
+
+#[test]
+fn python_logging_binds_snapshotted_values_and_keeps_callable_identity() {
+    let plan = py(r#"
+from logging import basicConfig as config, addLevelName, critical, FileHandler, getLevelName
+from functools import partial
+def banner():
+    return 'ready'
+key = 'filename'
+options = {key: 'first.log', 'level': getLevelName('INFO')}
+banner()
+addLevelName(35, 'INFO')
+config(**options)
+critical('first')
+handler = FileHandler('second.log')
+bound = partial(config, handlers=(handler,), level=getLevelName('INFO'), force=True)
+config = FileHandler
+banner()
+handler.setLevel(10)
+bound()
+critical('second')
+"#);
+    assert_logging_levels(
+        &plan,
+        &[
+            ("/work/first.log", Some("INFO"), Some("NOTSET")),
+            ("/work/second.log", Some("35"), Some("DEBUG")),
+        ],
+    );
+}
+
+#[test]
+fn python_logging_does_not_reconfigure_an_occupied_root_without_force() {
+    let plan = py(r#"
+import functools, logging
+no_op = {'filename': 'ignored-keyword.log', 'level': logging.getLevelName('INFO')}
+partial_no_op = functools.partial(logging.basicConfig, filename='ignored-partial.log')
+forced = {'filename': 'forced.log', 'level': 40, 'force': True}
+logging.basicConfig(filename='first.log', level=20)
+logging.basicConfig(**no_op)
+partial_no_op()
+logging.basicConfig(**forced)
+"#);
+    assert_logging_levels(
+        &plan,
+        &[
+            ("/work/first.log", None, Some("NOTSET")),
+            ("/work/forced.log", Some("ERROR"), Some("NOTSET")),
+        ],
+    );
+
+    let plan = py(r#"
+import logging
+logging.basicConfig(filename='first.log', level=20)
+logging.basicConfig(**{'filename': 'unused.log', 'level': open('argument.txt', 'a'), 'level': 20})
+"#);
+    assert!(has(&plan, "filesystem.write", "/work/argument.txt"));
+    assert!(!has(&plan, "filesystem.write", "/work/unused.log"));
+
+    let plan = py(r#"
+import logging
+logging.warning('sets up a default root handler')
+logging.basicConfig(filename='ignored.log')
+"#);
+    assert_logging_levels(&plan, &[]);
+
+    // c1–c6 and c9, including the same fixed options as b2.
+    for (setup, intervening, configure) in [
+        (
+            "",
+            "",
+            "logging.basicConfig(filename='other.log', level=10)",
+        ),
+        (
+            "",
+            "x = 1",
+            "logging.basicConfig(filename='other.log', level=10)",
+        ),
+        (
+            "",
+            "print('configured')",
+            "logging.basicConfig(filename='other.log', level=10)",
+        ),
+        (
+            "",
+            "opts = {'filename': 'other.log', 'level': 10}",
+            "logging.basicConfig(**opts)",
+        ),
+        (
+            "opts = {'filename': 'other.log', 'level': 10}",
+            "",
+            "logging.basicConfig(**opts)",
+        ),
+        (
+            "import functools\nagain = functools.partial(logging.basicConfig, filename='other.log')",
+            "",
+            "again(level=10)",
+        ),
+        (
+            "",
+            "logging.info('first')",
+            "logging.basicConfig(filename='other.log', level=10)",
+        ),
+    ] {
+        let plan = py(&format!(
+            "import logging\n{setup}\nlogging.basicConfig(filename='run.log')\n{intervening}\n{configure}\nlogging.warning('x')"
+        ));
+        assert_logging_levels(&plan, &[("/work/run.log", Some("WARNING"), Some("NOTSET"))]);
+    }
+}
+
+#[test]
+fn python_logging_keeps_possible_opens_after_uncertain_configuration() {
+    for (intervening, configure, previous) in [
+        (
+            "logging.root.handlers.clear()",
+            "logging.basicConfig(filename='other.log', level=10)",
+            (None, None),
+        ),
+        (
+            "def again():\n    logging.basicConfig(filename='other.log', level=10)",
+            "again()",
+            (Some("WARNING"), Some("NOTSET")),
+        ),
+        (
+            "reconfigure()",
+            "logging.basicConfig(filename='other.log', level=10)",
+            (None, Some("NOTSET")),
+        ),
+        (
+            "",
+            "logging.basicConfig(filename='other.log', level=reconfigure())",
+            (None, Some("NOTSET")),
+        ),
+        (
+            "logging.shutdown()",
+            "logging.basicConfig(filename='other.log', level=10)",
+            (None, None),
+        ),
+        (
+            "logging.config.dictConfig(config)",
+            "logging.basicConfig(filename='other.log', level=10)",
+            (None, None),
+        ),
+        (
+            "logging.config.fileConfig('config.ini')",
+            "logging.basicConfig(filename='other.log', level=10)",
+            (None, None),
+        ),
+    ] {
+        let plan = py(&format!(
+            "import logging.config\nlogging.basicConfig(filename='run.log')\n{intervening}\n{configure}\nlogging.warning('x')"
+        ));
+        assert_logging_levels(
+            &plan,
+            &[
+                ("/work/run.log", previous.0, previous.1),
+                ("/work/other.log", None, None),
+            ],
+        );
+    }
+}
+
+#[test]
+fn python_logging_lookups_use_the_level_table_at_read_time() {
+    let plan = py(r#"
+from logging import addLevelName, basicConfig, getLevelName, getLevelNamesMapping, critical
+addLevelName(25, 'NOTICE')
+levels = getLevelNamesMapping()
+number = getLevelName('NOTICE')
+addLevelName(45, 'NOTICE')
+basicConfig(filename='copy.log', level=levels['NOTICE'])
+critical('record')
+basicConfig(filename='number.log', level=number, force=True)
+critical('record')
+basicConfig(filename='current.log', level=getLevelName(getLevelName(45)), force=True)
+"#);
+    assert_logging_levels(
+        &plan,
+        &[
+            ("/work/copy.log", Some("25"), Some("NOTSET")),
+            ("/work/number.log", Some("25"), Some("NOTSET")),
+            ("/work/current.log", Some("45"), Some("NOTSET")),
+        ],
+    );
+}
+
+#[test]
+fn python_logging_handler_collection_copies_keep_their_members() {
+    let plan = py(r#"
+import logging
+original = [logging.FileHandler('kept.log')]
+copied = tuple(original)
+original += [logging.FileHandler('later.log')]
+joined = [*copied] + list((logging.FileHandler('joined.log'),))
+logging.basicConfig(handlers=joined, level='INFO')
+"#);
+    assert_logging_levels(
+        &plan,
+        &[
+            ("/work/kept.log", Some("INFO"), Some("NOTSET")),
+            ("/work/later.log", None, Some("NOTSET")),
+            ("/work/joined.log", Some("INFO"), Some("NOTSET")),
+        ],
+    );
+}
+
+#[test]
+fn python_logging_follows_handler_identity_through_calls_and_propagation() {
+    let plan = py(r#"
+from logging import FileHandler as File, getLogger as get, basicConfig as config
+def make(path):
+    handler = File(path)
+    handler.setLevel(40)
+    return handler
+one = make('one.log')
+two = make('two.log')
+config(handlers=(one, two), level=10)
+get().setLevel('WARN')
+config(level='INFO')
+one.setLevel('CRITICAL')
+get().warning('root')
+parent = get('app')
+parent.setLevel('DEBUG')
+parent.propagate = False
+local = File('local.log')
+parent.addHandler(local)
+get('app.worker').info('child')
+"#);
+    assert_logging_levels(
+        &plan,
+        &[
+            ("/work/one.log", Some("WARNING"), Some("CRITICAL")),
+            ("/work/two.log", Some("WARNING"), Some("ERROR")),
+            ("/work/local.log", Some("DEBUG"), Some("NOTSET")),
+        ],
+    );
+}
+
+#[test]
+fn python_logging_joins_thresholds_at_record_sites_and_replaces_root_handlers() {
+    let plan = py(r#"
+import logging
+first = logging.FileHandler('first.log')
+first.setLevel('WARNING')
+logging.basicConfig(handlers=[first, logging.StreamHandler()], level='ERROR')
+child = logging.getLogger('child')
+child.setLevel('ERROR')
+child.debug('filtered at origin')
+logging.getLogger('other').setLevel('DEBUG')
+logging.getLogger('other').info('filtered at the handler')
+child.setLevel('INFO')
+child.log(40, 'propagates without checking root level')
+logging.basicConfig(filename='ignored.log', level='INFO')
+logging.basicConfig(filename='second.log', force=True, level='DEBUG')
+if input():
+    logging.getLogger().setLevel('ERROR')
+logging.info('threshold depends on branch')
+logging.basicConfig(filename='third.log', force=True, level='WARNING')
+logging.warning('root')
+child.info('child')
+"#);
+    assert_logging_levels(
+        &plan,
+        &[
+            ("/work/first.log", Some("INFO"), Some("WARNING")),
+            ("/work/second.log", None, Some("NOTSET")),
+            ("/work/third.log", None, Some("NOTSET")),
+        ],
+    );
+}
+
+#[test]
+fn python_logging_joins_early_returns_and_conditional_handler_rebinding() {
+    for (body, expected) in [
+        (
+            "    if flag:\n        return\n    if ready:\n        logging.root.setLevel('ERROR')\n    else:\n        logging.root.setLevel('ERROR')",
+            None,
+        ),
+        (
+            "    if flag:\n        return\n    else:\n        return\n    logging.root.setLevel('ERROR')",
+            Some("INFO"),
+        ),
+        (
+            "    try:\n        return\n    finally:\n        logging.root.setLevel('ERROR')",
+            Some("ERROR"),
+        ),
+    ] {
+        let plan = py(&format!(
+            "import logging\nlogging.basicConfig(filename='app.log', level='INFO')\ndef configure():\n{body}\nconfigure()\nlogging.critical('event')"
+        ));
+        assert_logging_levels(&plan, &[("/work/app.log", expected, Some("NOTSET"))]);
+    }
+
+    let plan = py(r#"
+import logging
+root = logging.getLogger()
+a = logging.FileHandler('a.log')
+b = logging.FileHandler('b.log')
+root.addHandler(a)
+root.setLevel('INFO')
+alias = a
+flag and (alias := b)
+alias.setLevel('ERROR')
+root.critical('event')
+"#);
+    assert_logging_levels(
+        &plan,
+        &[
+            ("/work/a.log", Some("INFO"), None),
+            ("/work/b.log", None, None),
+        ],
+    );
+}
+
+#[test]
+fn python_logging_tracks_receiver_references_and_mutable_list_aliases() {
+    let plan = py(r#"
+import logging
+first = logging.FileHandler('first.log')
+second = logging.FileHandler('second.log')
+handlers = [first]
+alias = handlers
+alias += [second]
+logging.basicConfig(handlers=handlers, level='WARNING')
+logging.root.setLevel('INFO')
+worker = logging.root.getChild('worker')
+worker.setLevel('DEBUG')
+one, two = handlers
+set_first = one.setLevel
+set_first('ERROR')
+for handler in [two]:
+    handler.setLevel('WARNING')
+worker.critical('event')
+"#);
+    assert_logging_levels(
+        &plan,
+        &[
+            ("/work/first.log", Some("DEBUG"), Some("ERROR")),
+            ("/work/second.log", Some("DEBUG"), Some("WARNING")),
+        ],
+    );
+
+    let plan = py(r#"
+import logging
+logger = logging.getLogger(__name__)
+h = logging.FileHandler('app.log')
+logger.addHandler(h)
+logger.setLevel('DEBUG')
+logger.setLevel(**options)
+h.setLevel(**options)
+logger.critical('event')
+"#);
+    assert_logging_levels(&plan, &[("/work/app.log", None, None)]);
+}
+
+#[test]
+fn python_logging_rebuilds_facts_after_unmodeled_collection_access() {
+    let plan = py(r#"
+import logging
+logging.basicConfig(filename='app.log', level='INFO')
+logging.critical('before')
+if input():
+    logging.root.handlers.clear()
+logging.basicConfig(filename='maybe.log', level='DEBUG')
+logging.basicConfig(filename='fresh.log', level='WARNING', force=True)
+"#);
+    assert_logging_levels(
+        &plan,
+        &[
+            ("/work/app.log", None, None),
+            ("/work/maybe.log", None, None),
+            ("/work/fresh.log", Some("WARNING"), Some("NOTSET")),
+        ],
+    );
 }

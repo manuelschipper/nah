@@ -282,14 +282,32 @@ fn cargo_non_mutating_modes_and_unresolved_selectors_do_not_claim_installation()
     }
     let format = analyze("cargo fmt --all", &[]);
     assert_eq!(paths(&format, "filesystem.write").len(), 1);
-    let package = analyze("cargo package", &[]);
-    assert!(
-        package
-            .boundaries
-            .iter()
-            .any(|boundary| boundary.reason == effinterp_proto::BoundaryReason::UNMODELED_HOOKS)
-    );
-    assert_eq!(paths(&package, "filesystem.write").len(), 1);
+    for command in [
+        "cargo package",
+        "cargo --future +stable package",
+        "cargo package --future --target-dir ./target",
+        "cargo package --target-dir=./target --future",
+        "cargo package --list=false",
+    ] {
+        let package = analyze(command, &[]);
+        assert!(
+            package.boundaries.iter().any(|boundary| boundary.reason
+                == effinterp_proto::BoundaryReason::UNMODELED_HOOKS),
+            "{command}"
+        );
+        assert_eq!(paths(&package, "filesystem.write").len(), 1, "{command}");
+    }
+    for command in [
+        "cargo --future package --list",
+        "cargo --color --offline package --list",
+        "cargo package --manifest-path --list",
+    ] {
+        let plan = analyze(command, &[]);
+        assert!(!paths(&plan, "filesystem.read").is_empty(), "{command}");
+        assert!(paths(&plan, "filesystem.write").is_empty(), "{command}");
+    }
+    let help = analyze("cargo package --future -h", &[]);
+    assert!(paths(&help, "filesystem.write").is_empty());
     for command in [
         "cargo yank --version 1.0.0 crate-name",
         "cargo yank crate-name@1.0.0",
@@ -394,12 +412,27 @@ fn cargo_resolves_package_binaries_only_from_the_supplied_install_registry() {
         ],
         "{removed:#?}"
     );
-    let other = analyze_with_registry("cargo uninstall other", REGISTRY);
-    assert_eq!(
-        paths(&other, "filesystem.delete"),
-        ["fs:/home/test/.cargo/bin/othertool"],
-        "{other:#?}"
-    );
+    for (command, rejected) in [
+        ("cargo uninstall other", false),
+        ("cargo --example-option uninstall other", true),
+        ("cargo uninstall other --example-option", true),
+    ] {
+        let other = analyze_with_registry(command, REGISTRY);
+        assert_eq!(
+            paths(&other, "filesystem.delete"),
+            ["fs:/home/test/.cargo/bin/othertool"],
+            "{command}"
+        );
+        assert_eq!(
+            other
+                .effects
+                .iter()
+                .any(|effect| effect.operation.0 == "process.exec"
+                    && effect.attributes.contains_key("argument_rejection")),
+            rejected,
+            "{command}"
+        );
+    }
     let versioned = analyze_with_registry("cargo uninstall --package nah-cli@1.0.0", REGISTRY);
     assert_eq!(
         paths(&versioned, "filesystem.delete"),

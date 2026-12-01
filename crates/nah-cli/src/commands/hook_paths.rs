@@ -126,6 +126,70 @@ pub(super) fn write_hook_json_atomically(
     write_hook_file_atomically(path, &bytes, errors)
 }
 
+/// Writes a file of a runtime's machine-wide managed configuration, which
+/// root writes and every agent account reads: the bytes go to a temporary
+/// file in the same directory, made a world-readable regular file (0644),
+/// read back and checked by `read_back_matches`, flushed, and renamed over
+/// `path`; then the directory is synced. The file belongs to the account
+/// that runs the install, root in production. A runtime silently skips a
+/// managed file its account cannot read, and Claude Code refuses to start on
+/// one that does not parse, so nothing reaches `path` unchecked. The parent
+/// directory must already exist, and the caller rejects a symlinked `path`
+/// first.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(super) fn write_managed_file_atomically(
+    path: &Path,
+    bytes: &[u8],
+    read_back_matches: impl Fn(&[u8]) -> bool,
+    errors: &HookFileWriteErrorCodes,
+) -> Result<(), String> {
+    use std::io::Read;
+
+    let parent = path
+        .parent()
+        .ok_or_else(|| errors.invalid_path.to_owned())?;
+    let mut temporary = tempfile::NamedTempFile::new_in(parent).map_err(|_| errors.write_failed)?;
+    crate::private_files::StateFileReaders::Everyone
+        .restrict(temporary.as_file())
+        .map_err(|_| errors.permissions.to_owned())?;
+    temporary
+        .write_all(bytes)
+        .map_err(|_| errors.write_failed)?;
+    temporary
+        .as_file()
+        .sync_all()
+        .map_err(|_| errors.write_failed)?;
+    let mut written = Vec::new();
+    temporary
+        .reopen()
+        .and_then(|mut file| file.read_to_end(&mut written))
+        .map_err(|_| errors.write_failed)?;
+    if !read_back_matches(&written) {
+        return Err(errors.write_failed.into());
+    }
+    temporary.persist(path).map_err(|_| errors.write_failed)?;
+    sync_parent_directory(parent).map_err(|_| errors.sync_failed.to_owned())
+}
+
+/// Writes `value` to a managed configuration file like
+/// [`write_managed_file_atomically`], as pretty-printed JSON with a trailing
+/// newline, checking that the file parses back to `value`.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(super) fn write_managed_json_atomically(
+    path: &Path,
+    value: &Value,
+    errors: &HookFileWriteErrorCodes,
+) -> Result<(), String> {
+    let mut bytes = serde_json::to_vec_pretty(value).map_err(|_| errors.write_failed)?;
+    bytes.push(b'\n');
+    write_managed_file_atomically(
+        path,
+        &bytes,
+        |written| serde_json::from_slice::<Value>(written).is_ok_and(|read| &read == value),
+        errors,
+    )
+}
+
 /// The operational error codes one runtime reports when reading its JSON hook
 /// configuration.
 pub(super) struct HookJsonReadErrorCodes {
@@ -137,21 +201,62 @@ pub(super) struct HookJsonReadErrorCodes {
 
 /// Reads a runtime's JSON hook configuration, which must be a JSON object. A
 /// missing file reads as an empty object. The caller rejects a symlinked
-/// `path` first.
+/// `path` first. Anything but a regular file fails as unreadable, and the
+/// open never waits: root's check of an agent account's files
+/// (`sudo nah hook <runtime> install --managed`) reads them, and a FIFO the
+/// account planted there must not hang it.
 pub(super) fn read_hook_json_object(
     path: &Path,
     errors: &HookJsonReadErrorCodes,
 ) -> Result<Value, String> {
-    let file = match File::open(path) {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(all(unix, not(target_os = "redox")))]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_NONBLOCK);
+    let file = match options.open(path) {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             return Ok(Value::Object(Map::new()));
         }
         Err(_) => return Err(errors.read_failed.into()),
     };
+    if !file.metadata().is_ok_and(|metadata| metadata.is_file()) {
+        return Err(errors.read_failed.into());
+    }
     let value: Value = serde_json::from_reader(file).map_err(|_| errors.invalid.to_owned())?;
     if !value.is_object() {
         return Err(errors.invalid.into());
     }
     Ok(value)
+}
+
+#[cfg(all(test, unix, not(target_os = "redox")))]
+mod tests {
+    use super::*;
+
+    /// A FIFO at a hook configuration path fails as unreadable at once. An
+    /// agent account can plant one where root's managed install reads that
+    /// account's user wiring, and a blocking open would hang the install.
+    #[test]
+    fn a_fifo_hook_file_fails_without_waiting_for_a_writer() {
+        let directory = tempfile::tempdir().unwrap();
+        let fifo = directory.path().join("settings.json");
+        let name = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: `name` is a valid NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let errors = HookJsonReadErrorCodes {
+                read_failed: "read-failed",
+                invalid: "invalid",
+            };
+            let _ = sender.send(read_hook_json_object(&fifo, &errors));
+        });
+        assert_eq!(
+            receiver
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .expect("reading the FIFO did not return"),
+            Err("read-failed".to_owned())
+        );
+    }
 }

@@ -1,0 +1,22 @@
+# The agent account's Codex configuration: every model request goes to the
+# stub model server inside the container, with no API key or login.
+model = "stub-model"
+model_provider = "stub"
+check_for_update_on_startup = false
+
+[model_providers.stub]
+name = "Stub model server"
+base_url = "http://127.0.0.1:8080/v1"
+wire_api = "responses"
+supports_websockets = false
+request_max_retries = 0
+stream_max_retries = 0
+
+[analytics]
+enabled = false
+
+[feedback]
+enabled = false
+
+[otel]
+exporter = "none"

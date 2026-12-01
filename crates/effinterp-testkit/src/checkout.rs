@@ -2,12 +2,34 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+/// Git for repository fixtures, with local configuration and Git's defaults.
+pub fn git_command() -> Command {
+    std::thread_local! {
+        static CONFIG_HOME: tempfile::TempDir = tempfile::tempdir().expect("test Git config home");
+    }
+    let mut command = Command::new("git");
+    command
+        .env(
+            "GIT_CONFIG_GLOBAL",
+            if cfg!(windows) { "NUL" } else { "/dev/null" },
+        )
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env_remove("GIT_CONFIG")
+        .env_remove("GIT_CONFIG_COUNT")
+        .env_remove("GIT_CONFIG_PARAMETERS")
+        .env_remove("GIT_CONFIG_SYSTEM");
+    CONFIG_HOME.with(|home| {
+        command.env("XDG_CONFIG_HOME", home.path());
+    });
+    command
+}
+
 /// Fetch one pinned commit into the cache, or reuse an identical clean checkout.
 /// Existing mismatched or dirty content is refused, never reset or removed.
 pub fn ensure_checkout(name: &str, url: &str, sha: &str, cache: &Path) -> Result<PathBuf, String> {
     let dir = cache.join(name.replace('/', "__"));
     if dir.join(".git").is_dir() {
-        let head = Command::new("git")
+        let head = git_command()
             .arg("-C")
             .arg(&dir)
             .args(["rev-parse", "HEAD"])
@@ -19,7 +41,7 @@ pub fn ensure_checkout(name: &str, url: &str, sha: &str, cache: &Path) -> Result
             // The pinned SHA names only committed content; anything else in
             // the checkout would be analyzed under a false identity. Refuse
             // rather than discard someone's edits.
-            let status = Command::new("git")
+            let status = git_command()
                 .arg("-C")
                 .arg(&dir)
                 .args([
@@ -60,7 +82,7 @@ pub fn ensure_checkout(name: &str, url: &str, sha: &str, cache: &Path) -> Result
 }
 
 fn run_git(dir: &Path, args: &[&str]) -> Result<(), String> {
-    let out = Command::new("git")
+    let out = git_command()
         .arg("-C")
         .arg(dir)
         .args(args)

@@ -18,7 +18,12 @@ struct RuntimeResolver {
     sources: HashMap<String, (Vec<u8>, bool)>,
     requests: Arc<Mutex<Vec<String>>>,
     missing: UnavailableReason,
+    refused: Option<(String, UnavailableReason)>,
     python_suffixes: Option<Vec<String>>,
+    project_root: Option<String>,
+    /// An unresolved mutation may reach any source, as the host observers
+    /// answer; by default every mutation is taken as disjoint.
+    unresolved_mutations_alias: bool,
 }
 
 impl RuntimeResolver {
@@ -30,7 +35,10 @@ impl RuntimeResolver {
                 .collect(),
             requests: Default::default(),
             missing: UnavailableReason::Missing,
+            refused: None,
             python_suffixes: Some(vec![".so".to_string()]),
+            project_root: None,
+            unresolved_mutations_alias: false,
         }
     }
 
@@ -51,16 +59,26 @@ impl RuntimeResolver {
 }
 
 impl SourceResolver for RuntimeResolver {
+    fn source_project_root(&self) -> Option<&str> {
+        self.project_root.as_deref()
+    }
+
     fn source_mutation_disjoint(
         &self,
-        _: &effinterp_proto::ResourceExpr,
+        resource: &effinterp_proto::ResourceExpr,
         _: SourceRequest<'_>,
     ) -> bool {
-        true
+        !(self.unresolved_mutations_alias
+            && matches!(resource, effinterp_proto::ResourceExpr::Unresolved { .. }))
     }
 
     fn resolve(&self, request: SourceRequest<'_>) -> SourceResponse {
         self.requests.lock().unwrap().push(request.path.to_string());
+        if let Some((path, reason)) = &self.refused
+            && path == request.path
+        {
+            return SourceResponse::Refused(SourceRefusal::Unavailable(*reason));
+        }
         self.sources.get(request.path).map_or_else(
             || SourceResponse::Refused(SourceRefusal::Unavailable(self.missing)),
             |(source, executable)| {
@@ -83,9 +101,13 @@ impl SourceResolver for RuntimeResolver {
 }
 
 fn exec(argv: &[&str], env: &[(&str, &str)]) -> Subject {
+    exec_in("/w", argv, env)
+}
+
+fn exec_in(cwd: &str, argv: &[&str], env: &[(&str, &str)]) -> Subject {
     Subject::Exec {
         argv: argv.iter().map(|value| value.to_string()).collect(),
-        cwd: Some("/w".to_string()),
+        cwd: Some(cwd.to_string()),
         context: HostContext {
             env: env
                 .iter()
@@ -296,6 +318,110 @@ fn assert_selected_source(
                     )
             })
     );
+}
+
+#[test]
+fn argument_rejection_retains_cpython_startup() {
+    let startup = "open('sample.txt').read()\n";
+    for options in [
+        &["--unknown"][..],
+        &["-Z"][..],
+        &["--check-hash-based-pycs", "unknown"][..],
+    ] {
+        let argv = [&["python3"][..], options, &["-c", "pass"]].concat();
+        let plan = analyze(
+            exec(&argv, &[("PYTHONPATH", "/startup")]),
+            RuntimeResolver::new(&[("/startup/sitecustomize.py", startup)]),
+        );
+        assert!(
+            plan.execution_graph
+                .nodes
+                .iter()
+                .any(|node| node.selected_source_path() == Some("/startup/sitecustomize.py")),
+            "{argv:?}"
+        );
+    }
+    let help = analyze(
+        exec(&["python3", "--help"], &[("PYTHONPATH", "/startup")]),
+        RuntimeResolver::new(&[("/startup/sitecustomize.py", startup)]),
+    );
+    assert_no_unexpected_phase(&help, ExecutionPhase::Startup);
+
+    let startup = "open('selected-effect.txt').read()\n";
+    let script = "open('first-line.txt').read()\nopen('script.txt').read()\n";
+    let resolver = || RuntimeResolver::new(&[("/w/startup.py", startup), ("/w/script.py", script)]);
+    let plan = analyze(
+        exec(
+            &["python3", "-iS", "-"],
+            &[("PYTHONSTARTUP", "./startup.py")],
+        ),
+        resolver(),
+    );
+    assert!(plan.execution_graph.nodes.iter().any(|node| {
+        node.selected_source_path() == Some("/w/startup.py")
+            && node.input.as_ref().is_some_and(|input| {
+                input.phase == ExecutionPhase::Startup
+                    && matches!(&input.selector, ExecutionSelector::Environment { variable } if variable == "PYTHONSTARTUP")
+            })
+    }));
+    let plan = analyze(
+        exec(
+            &["python3", "-Sx", "./script.py", "--help"],
+            &[("PYTHONSTARTUP", "./startup.py")],
+        ),
+        resolver(),
+    );
+    assert_no_unexpected_phase(&plan, ExecutionPhase::Startup);
+    assert!(plan.effects.iter().any(|effect| {
+        effinterp_proto::display_resource(&effect.resource).ends_with("/w/script.txt")
+    }));
+    assert!(!plan.effects.iter().any(|effect| {
+        effinterp_proto::display_resource(&effect.resource).ends_with("/w/first-line.txt")
+    }));
+}
+
+#[test]
+fn cpython_inspection_distinguishes_supplied_stdin_and_terminal_startup() {
+    let resolver = || RuntimeResolver::new(&[("/w/startup.py", "pass\n")]);
+    let plan = analyze(
+        Subject::Shell {
+            source: "PYTHONSTARTUP=./startup.py python3.14 -Sic pass <<'PY'\nopen('sample.txt').read()\nPY\n".into(),
+            cwd: Some("/w".into()),
+            context: Default::default(),
+        },
+        resolver(),
+    );
+    assert!(plan.effects.iter().any(|effect| {
+        effect.operation.as_str() == "filesystem.read"
+            && effinterp_proto::display_resource(&effect.resource) == "fs:/w/sample.txt"
+    }));
+    assert_no_unexpected_phase(&plan, ExecutionPhase::Startup);
+
+    for (python, flags, basic, may_select_startup) in [
+        ("python3.14", "-Sic", "", true),
+        ("python3.14", "-Sic", "1", false),
+        ("python3.14", "-ISic", "1", true),
+        ("python3.13", "-ESic", "1", true),
+        ("python3.12", "-Sic", "", false),
+    ] {
+        let plan = analyze(
+            exec(
+                &[python, flags, "pass"],
+                &[
+                    ("PYTHONSTARTUP", "./startup.py"),
+                    ("PYTHON_BASIC_REPL", basic),
+                ],
+            ),
+            resolver(),
+        );
+        assert_eq!(plan.execution_graph.nodes.iter().any(|node| {
+            node.input.as_ref().is_some_and(|input| {
+                input.phase == ExecutionPhase::Startup && input.content == ExecutionContent::Unobserved {
+                    reason: effinterp_proto::ExecutionInputReason::Ambiguous,
+                } && matches!(&input.selector, ExecutionSelector::Environment { variable } if variable == "PYTHONSTARTUP")
+            })
+        }), may_select_startup, "{python} {flags} BASIC={basic}");
+    }
 }
 
 fn assert_no_unexpected_phase(plan: &effinterp_proto::Plan, phase: ExecutionPhase) {
@@ -704,7 +830,10 @@ fn interpreter_runtime_selectors_analyze_one_source_and_stop_at_its_dependency()
             && boundary.domains[0].0 == "environment"
     }));
     let no_site = analyze(
-        exec(&["python3", "-S", "-c", "pass"], &[]),
+        exec(
+            &["python3", "-S", "-c", "pass"],
+            &[("PYTHONPATH", "/startup")],
+        ),
         RuntimeResolver::new(&[("/startup/sitecustomize.py", startup)]),
     );
     assert_no_unexpected_phase(&no_site, ExecutionPhase::Startup);
@@ -1083,7 +1212,54 @@ fn javascript_runtime_selectors_preserve_runtime_specific_controls() {
 }
 
 #[test]
+fn bash_stdin_binds_arguments_before_startup_only_in_the_modern_dialect() {
+    use effinterp_proto::OsDialect;
+
+    for (os_dialect, expected_reads) in [(OsDialect::Linux, 2), (OsDialect::Macos, 1)] {
+        let plan = analyze(
+            Subject::Shell {
+                source:
+                    "BASH_ENV=./startup.sh /bin/bash -s -- ./sample.txt <<'SH'\ncat \"$1\"\nSH\n"
+                        .into(),
+                cwd: Some("/w".into()),
+                context: HostContext {
+                    os_dialect,
+                    ..Default::default()
+                },
+            },
+            RuntimeResolver::new(&[("/w/startup.sh", "cat \"$1\"\n")]),
+        );
+        assert_eq!(
+            plan.effects
+                .iter()
+                .filter(|effect| {
+                    effect.operation.as_str() == "filesystem.read"
+                        && effinterp_proto::display_resource(&effect.resource) == "fs:/w/sample.txt"
+                })
+                .count(),
+            expected_reads,
+            "{os_dialect:?}"
+        );
+    }
+}
+
+#[test]
 fn shell_path_native_and_jvm_selections_are_structural() {
+    for (flag, reads) in [("", true), (" -p", false)] {
+        let source = format!("#!/bin/bash{flag}\nalias lookup='cat ./sample.txt'\nlookup\n");
+        let plan = analyze(
+            exec(&["./entry.sh"], &[("BASHOPTS", "expand_aliases")]),
+            RuntimeResolver::new(&[("/w/entry.sh", &source)]).executable("/w/entry.sh"),
+        );
+        assert_eq!(
+            plan.effects.iter().any(|effect| {
+                effect.operation.as_str() == "filesystem.read"
+                    && effinterp_proto::display_resource(&effect.resource) == "fs:/w/sample.txt"
+            }),
+            reads,
+            "{flag:?}"
+        );
+    }
     let shell = ". ./payload.sh\nrm /selected-effect\n";
     let plan = analyze(
         exec(&["bash", "-c", "true"], &[("BASH_ENV", "./env.sh")]),
@@ -1114,6 +1290,56 @@ fn shell_path_native_and_jvm_selections_are_structural() {
     assert!(clean.execution_graph.nodes.iter().any(|node| node.boundary.is_some()
         && node.input.as_ref().is_some_and(|input| input.phase == ExecutionPhase::Startup
             && matches!(&input.selector, ExecutionSelector::Environment { variable } if variable == "BASH_ENV"))));
+
+    for flag in ["--rcfile", "--init-file"] {
+        let plan = analyze(
+            exec(&["bash", flag, "--help", "-inc", "true"], &[]),
+            RuntimeResolver::new(&[("/w/--help", shell)]),
+        );
+        assert_selected_source(
+            &plan,
+            "/w/--help",
+            "bash",
+            ExecutionPhase::Startup,
+            ExecutionSelector::RuntimeOption {
+                option: flag.into(),
+            },
+            shell,
+        );
+        assert!(
+            plan.effects
+                .iter()
+                .any(|effect| effect.operation.as_str() == "process.code_execution")
+        );
+        let skip = analyze(
+            exec(&["bash", "--norc", flag, "--help", "-ic", "true"], &[]),
+            RuntimeResolver::new(&[("/w/--help", shell)]),
+        );
+        assert_no_unexpected_phase(&skip, ExecutionPhase::Startup);
+    }
+    let preview = analyze(
+        exec(
+            &["bash", "--pretty-print", "-c", "cat ./main.txt"],
+            &[("BASH_ENV", "./env.sh")],
+        ),
+        RuntimeResolver::new(&[("/w/env.sh", shell)]),
+    );
+    assert_selected_source(
+        &preview,
+        "/w/env.sh",
+        "bash",
+        ExecutionPhase::Startup,
+        ExecutionSelector::Environment {
+            variable: "BASH_ENV".into(),
+        },
+        shell,
+    );
+    assert!(
+        !preview
+            .effects
+            .iter()
+            .any(|effect| effinterp_proto::display_resource(&effect.resource) == "/w/main.txt")
+    );
 
     let executable = "#!/bin/sh\n/bin/rm /selected-effect\n";
     for path in ["/w", "/w:/w"] {
@@ -1367,12 +1593,17 @@ fn shell_path_native_and_jvm_selections_are_structural() {
             })
             .unwrap();
         effinterp_proto::validate_plan(&plan).unwrap();
-        assert!(
+        // A PATH the call sets to a folder Nah cannot read leaves the
+        // basename model out. One Nah cannot read at all says nothing of
+        // which program runs: the command is judged by the name it spells.
+        let unread = source.contains("$UNKNOWN");
+        assert_eq!(
             plan.effects.iter().all(|effect| matches!(
                 effect.operation.as_str(),
                 "environment.read" | "process.code_execution" | "process.exec"
             )),
-            "basename model selected despite unresolved PATH: {source}"
+            !unread,
+            "basename model selection under PATH: {source}"
         );
         let path_input = plan.execution_graph.nodes.iter().find_map(|node| {
             node.input
@@ -1562,7 +1793,8 @@ fn shell_path_native_and_jvm_selections_are_structural() {
             effect.operation.as_str() == "filesystem.delete"
                 && effinterp_proto::display_resource(&effect.resource).contains("/data")
         });
-        assert_eq!(delete, source.contains("/bin/rm"), "{source}");
+        // A PATH Nah cannot read leaves `rm` judged by its name.
+        assert!(delete, "{source}");
     }
     let absolute = Engine::new()
         .with_causality_detail(true)
@@ -2113,24 +2345,21 @@ fn build_package_plugin_and_vcs_selectors_are_bounded() {
             ("/w/package.json", &package),
             ("/w/sub/package.json", &package),
         ]);
-        let requests = resolver.requests.clone();
         let plan = analyze(
             exec(&argv, &[("npm_config_ignore_scripts", "false")]),
             resolver,
         );
-        assert!(requests.lock().unwrap().is_empty());
-        assert!(
-            plan.execution_graph
-                .nodes
-                .iter()
-                .any(|node| node.boundary.is_some()
-                    && node
-                        .input
-                        .as_ref()
-                        .is_some_and(|input| input.phase == ExecutionPhase::PackageHook
-                            && input.selected.is_none()))
+        assert_selected_source(
+            &plan,
+            "/w/sub/package.json",
+            "npm",
+            ExecutionPhase::PackageHook,
+            ExecutionSelector::Convention {
+                name: "npm-install-lifecycle@1".to_string(),
+            },
+            &package,
         );
-        assert!(!plan.effects.iter().any(|effect| {
+        assert!(plan.effects.iter().any(|effect| {
             effinterp_proto::display_resource(&effect.resource).contains("selected-effect")
         }));
     }
@@ -2171,16 +2400,17 @@ fn build_package_plugin_and_vcs_selectors_are_bounded() {
         ),
         resolver,
     );
-    assert!(requests.lock().unwrap().is_empty());
-    assert!(
-        plan.execution_graph
-            .nodes
-            .iter()
-            .any(|node| node.input.as_ref().is_some_and(|input| input.phase
-                == ExecutionPhase::PackageHook
-                && input.selected.is_none()))
-    );
+    assert_eq!(requests.lock().unwrap().as_slice(), ["/w/sub/package.json"]);
+    assert!(plan.execution_graph.nodes.iter().any(|node| {
+        node.boundary.is_some()
+            && node
+                .input
+                .as_ref()
+                .is_some_and(|input| input.phase == ExecutionPhase::PackageHook)
+    }));
 
+    // The environment prefix sets the global prefix. A local install still
+    // uses the local project unless the CLI sets --prefix.
     for (value, disabled) in [("false", false), ("true", true)] {
         let resolver = RuntimeResolver::new(&[("/w/package.json", &package)]);
         let requests = resolver.requests.clone();
@@ -2194,21 +2424,19 @@ fn build_package_plugin_and_vcs_selectors_are_bounded() {
             ),
             resolver,
         );
-        assert!(requests.lock().unwrap().is_empty());
         if disabled {
+            assert!(requests.lock().unwrap().is_empty());
             assert_no_unexpected_phase(&plan, ExecutionPhase::PackageHook);
         } else {
-            assert!(
-                plan.execution_graph
-                    .nodes
-                    .iter()
-                    .any(|node| node.input.as_ref().is_some_and(|input| input.phase
-                        == ExecutionPhase::PackageHook
-                        && input.selected.is_none()
-                        && input.selector
-                            == ExecutionSelector::Environment {
-                                variable: "npm_config_prefix".to_string()
-                            }))
+            assert_selected_source(
+                &plan,
+                "/w/package.json",
+                "npm",
+                ExecutionPhase::PackageHook,
+                ExecutionSelector::Convention {
+                    name: "npm-install-lifecycle@1".to_string(),
+                },
+                &package,
             );
         }
     }
@@ -2453,16 +2681,37 @@ fn build_package_plugin_and_vcs_selectors_are_bounded() {
     .executable("/w/.git/hooks/pre-commit")
     .executable("/w/custom-hooks/pre-commit");
     let requests = resolver.requests.clone();
-    let unknown_config = analyze(exec(&["git", "commit"], &[]), resolver.clone());
-    assert!(unknown_config.execution_graph.nodes.iter().any(|node| {
-        node.boundary.is_some()
-            && node.input.as_ref().is_some_and(|input| {
-                input.phase == ExecutionPhase::VcsHook
-                    && input.selected.is_none()
-                    && matches!(input.content, ExecutionContent::Unobserved { .. })
-            })
-    }));
-    assert!(requests.lock().unwrap().is_empty());
+    // The repository config moves the hook directory; without a setting it
+    // is the git dir's `hooks`.
+    let from_file = analyze(exec(&["git", "commit"], &[]), resolver.clone());
+    assert_selected_source(
+        &from_file,
+        "/w/custom-hooks/pre-commit",
+        "git",
+        ExecutionPhase::VcsHook,
+        ExecutionSelector::Convention {
+            name: "git-pre-commit-hook@2".to_string(),
+        },
+        hook,
+    );
+    let default = analyze(
+        exec(&["git", "commit"], &[]),
+        RuntimeResolver::new(&[
+            ("/w/.git/config", "[core]\nbare = false\n"),
+            ("/w/.git/hooks/pre-commit", hook),
+        ])
+        .executable("/w/.git/hooks/pre-commit"),
+    );
+    assert_selected_source(
+        &default,
+        "/w/.git/hooks/pre-commit",
+        "git",
+        ExecutionPhase::VcsHook,
+        ExecutionSelector::Convention {
+            name: "git-pre-commit-hook@2".to_string(),
+        },
+        hook,
+    );
     let configured = analyze(
         exec(&["git", "-c", "core.hooksPath=custom-hooks", "commit"], &[]),
         resolver,
@@ -2502,7 +2751,7 @@ fn node_preloads_respect_option_operands_terminators_and_environment_quotes() {
     let source = "require('./payload'); require('fs').unlinkSync('/selected-effect');";
     for argv in [
         vec!["node", "-e", "true", "-r", "./preload.js"],
-        vec!["node", "-e", "true", "-r=./preload.js"],
+        vec!["node", "-e", "true", "--require=./preload.js"],
         vec!["node", "--eval", "true", "--require=./preload.js"],
         vec!["node", "-p", "true", "-r", "./preload.js"],
         vec!["node", "--title", "a title", "-r", "./preload.js", "app.js"],
@@ -2516,7 +2765,7 @@ fn node_preloads_respect_option_operands_terminators_and_environment_quotes() {
             "node",
             ExecutionPhase::Preload,
             ExecutionSelector::RuntimeOption {
-                option: if argv[1] == "--eval" {
+                option: if argv.iter().any(|arg| arg.starts_with("--require=")) {
                     "--require"
                 } else {
                     "-r"
@@ -2536,6 +2785,7 @@ fn node_preloads_respect_option_operands_terminators_and_environment_quotes() {
         );
     }
     for argv in [
+        vec!["node", "-e", "true", "-r=./preload.js"],
         vec!["node", "--", "-r", "./preload.js"],
         vec!["node", "-e", "true", "--", "-r", "./preload.js"],
         vec!["node", "app.js", "-r", "./preload.js"],
@@ -2599,6 +2849,52 @@ fn node_preloads_respect_option_operands_terminators_and_environment_quotes() {
 }
 
 #[test]
+fn node_esm_preloads_select_their_literal_files() {
+    let source = "export default 42;";
+    for (argv, env, selector) in [
+        (
+            vec!["node", "--import", "./mod.mjs?loaded", "--check", "app.js"],
+            vec![],
+            ExecutionSelector::RuntimeOption {
+                option: "--import".into(),
+            },
+        ),
+        (
+            vec!["node", "--loader=file:///w/mod.mjs", "app.js"],
+            vec![],
+            ExecutionSelector::RuntimeOption {
+                option: "--loader".into(),
+            },
+        ),
+        (
+            vec!["node", "-e", "0"],
+            vec![("NODE_OPTIONS", "--experimental_loader=./mod.mjs")],
+            ExecutionSelector::Environment {
+                variable: "NODE_OPTIONS".into(),
+            },
+        ),
+    ] {
+        let resolver = RuntimeResolver::new(&[("/w/mod.mjs", source)]);
+        let plan = analyze(exec(&argv, &env), resolver);
+        let input = plan
+            .execution_graph
+            .nodes
+            .iter()
+            .filter_map(|node| node.input.as_ref())
+            .find(|input| input.selector == selector)
+            .expect("Node selected the preload");
+        assert_eq!(input.phase, ExecutionPhase::Preload);
+        assert_eq!(input.role, ExecutionInputRole::UnexpectedSelected);
+        assert_eq!(
+            input.content,
+            ExecutionContent::Observed {
+                digest: effinterp_proto::content_digest(source.as_bytes())
+            }
+        );
+    }
+}
+
+#[test]
 fn node_require_file_search_excludes_esm_extensions_and_keeps_data_opaque() {
     let losing = "require('fs').unlinkSync('/losing-effect');";
     for (winner, bytes) in [("/w/choice.json", "{}"), ("/w/choice.node", "native bytes")] {
@@ -2641,7 +2937,7 @@ fn node_require_file_search_excludes_esm_extensions_and_keeps_data_opaque() {
             exec(&["node", option, "./choice", "-e", "true"], &[]),
             resolver,
         );
-        assert!(requests.lock().unwrap().is_empty());
+        assert_eq!(*requests.lock().unwrap(), ["/w/choice"]);
         assert!(plan.execution_graph.nodes.iter().any(|node| {
             node.boundary.is_some()
                 && node.input.as_ref().is_some_and(|input| {
@@ -2649,6 +2945,163 @@ fn node_require_file_search_excludes_esm_extensions_and_keeps_data_opaque() {
                         && matches!(input.content, ExecutionContent::Unobserved { .. })
                 })
         }));
+    }
+}
+
+#[test]
+fn node_listing_scripts_reads_the_manifest_without_evaluating_source() {
+    for argv in [
+        vec!["node", "--run"],
+        vec!["node", "--run="],
+        vec![
+            "node",
+            "--run",
+            "-e",
+            "require('fs').readFileSync('ignored.txt')",
+        ],
+    ] {
+        let plan = analyze(
+            exec_in("/w/sub", &argv, &[]),
+            RuntimeResolver::new(&[("/w/package.json", r#"{"scripts":{"build":"echo ready"}}"#)]),
+        );
+        assert!(
+            plan.effects
+                .iter()
+                .any(|effect| effect.operation.as_str() == "filesystem.read"
+                    && effinterp_proto::display_resource(&effect.resource) == "fs:/w/package.json"),
+            "{argv:?}"
+        );
+        assert!(
+            !plan
+                .effects
+                .iter()
+                .any(|effect| effect.operation.as_str() == "process.code_execution"),
+            "{argv:?}"
+        );
+    }
+}
+
+#[test]
+fn node_run_uses_the_nearest_manifest_and_only_the_named_script() {
+    let resolver = RuntimeResolver::new(&[
+        (
+            "/w/package.json",
+            r#"{"scripts":{"prebuild":"touch before","build":"touch --","postbuild":"touch after"}}"#,
+        ),
+        ("/w/server.js", "require('fs').readFileSync('wrong.txt')"),
+    ]);
+    for argv in [
+        vec!["node", "--run=build", "--", "output file"],
+        vec!["node", "--run", "build", "--", "output file"],
+    ] {
+        let plan = analyze(exec_in("/w/sub", &argv, &[]), resolver.clone());
+        let created: Vec<_> = plan
+            .effects
+            .iter()
+            .filter(|effect| effect.operation.as_str() == "filesystem.create")
+            .map(|effect| effinterp_proto::display_resource(&effect.resource))
+            .collect();
+        assert_eq!(created, ["fs:/w/output file"], "{argv:?}");
+    }
+    let missing = analyze(
+        exec_in("/w/sub", &["node", "--run", "start"], &[]),
+        resolver,
+    );
+    assert!(
+        !missing
+            .execution_graph
+            .edges
+            .iter()
+            .any(|edge| { edge.kind == effinterp_proto::ExecutionEdgeKind::PackageScript })
+    );
+}
+
+#[test]
+fn node_snapshot_and_test_modes_pass_only_their_runtime_arguments() {
+    let script = "require('fs').readFileSync(process.argv[2]);";
+    let resolver = RuntimeResolver::new(&[
+        ("/w/builder.js", script),
+        ("/w/config.json", r#"{"builder":"builder.js"}"#),
+        ("/w/first.test.js", script),
+        ("/w/second.test.js", "void 0;"),
+    ]);
+    let snapshot = analyze(
+        exec(
+            &[
+                "node",
+                "--build-snapshot-config=config.json",
+                "--snapshot-blob=demo.blob",
+                "notes.txt",
+            ],
+            &[],
+        ),
+        resolver.clone(),
+    );
+    let reads = |plan: &effinterp_proto::Plan, path: &str| {
+        plan.effects
+            .iter()
+            .filter(|effect| {
+                effect.operation.as_str() == "filesystem.read"
+                    && effinterp_proto::display_resource(&effect.resource) == path
+            })
+            .count()
+    };
+    assert_eq!(reads(&snapshot, "fs:/w/notes.txt"), 1);
+    assert_eq!(reads(&snapshot, "fs:/w/--snapshot-blob=demo.blob"), 0);
+    for (isolation, count) in [("process", 1), ("none", 2)] {
+        let plan = analyze(
+            exec(
+                &[
+                    "node",
+                    "--test",
+                    "--test-isolation",
+                    isolation,
+                    "first.test.js",
+                    "second.test.js",
+                ],
+                &[],
+            ),
+            resolver.clone(),
+        );
+        assert_eq!(reads(&plan, "fs:/w/second.test.js"), count, "{isolation}");
+    }
+}
+
+#[test]
+fn node_harness_options_follow_test_mode_and_keep_coverage_collection() {
+    let setup = "export default 1;";
+    let resolver = RuntimeResolver::new(&[("/w/app.js", "void 0;"), ("/w/setup.mjs", setup)]);
+    let options = "--test-global-setup=./setup.mjs --test-reporter=spec --test-reporter-destination=summary.txt";
+    for test in [false, true] {
+        let mut argv = vec!["node"];
+        if test {
+            argv.extend(["--test", "--experimental-test-coverage"]);
+        }
+        argv.push("app.js");
+        let plan = analyze(exec(&argv, &[("NODE_OPTIONS", options)]), resolver.clone());
+        assert_eq!(
+            plan.execution_graph
+                .nodes
+                .iter()
+                .any(|node| node.selected_source_path() == Some("/w/setup.mjs")),
+            test
+        );
+        assert_eq!(
+            plan.effects
+                .iter()
+                .any(|effect| effect.operation.as_str() == "filesystem.write"
+                    && effinterp_proto::display_resource(&effect.resource) == "fs:/w/summary.txt"),
+            test
+        );
+        assert_eq!(
+            plan.boundaries.iter().any(|boundary| boundary.reason
+                == BoundaryReason::MODEL_COVERAGE
+                && boundary
+                    .detail
+                    .as_deref()
+                    .is_some_and(|detail| detail.contains("--experimental-test-coverage"))),
+            test
+        );
     }
 }
 
@@ -3135,6 +3588,349 @@ fn launched_python_establishes_the_effects_of_an_imported_helper() {
 }
 
 #[test]
+fn python_inline_no_site_accounts_for_ambient_pythonpath() {
+    let has_pythonpath_gap = |subject| {
+        let plan = analyze(subject, RuntimeResolver::new(&[]));
+        plan.boundaries.iter().any(|boundary| {
+            boundary.reason == BoundaryReason::ENVIRONMENT_CONFIGURATION
+                && matches!(
+                    &boundary.affected_resource,
+                    Some(effinterp_proto::ResourceExpr::Concrete {
+                        identity: effinterp_proto::ResourceIdentity::EnvironmentVariable { name },
+                    }) if name == "PYTHONPATH"
+                )
+        })
+    };
+    let mut unknown = exec(&["python3", "-S", "-c", "import report"], &[]);
+    assert!(has_pythonpath_gap(unknown.clone()));
+    if let Subject::Exec { context, .. } = &mut unknown {
+        context.env_unset.insert("PYTHONPATH".into());
+    }
+    assert!(!has_pythonpath_gap(unknown));
+    assert!(!has_pythonpath_gap(exec(
+        &["python3", "-ES", "-c", "import report"],
+        &[],
+    )));
+    for (value, selected) in [("", false), (":", true)] {
+        let plan = analyze(
+            exec(
+                &["python3", "-S", "-P", "-c", "import report"],
+                &[("PYTHONPATH", value)],
+            ),
+            RuntimeResolver::new(&[("/w/report.py", "pass")]),
+        );
+        assert_eq!(
+            plan.execution_graph
+                .nodes
+                .iter()
+                .any(|node| node.selected_source_path() == Some("/w/report.py")),
+            selected,
+        );
+    }
+}
+
+#[test]
+fn python_import_reads_children_when_the_parent_source_is_refused() {
+    use effinterp_proto::ExecutionInputReason;
+
+    let parent = "/w/settings/__init__.py";
+    let child = "/w/settings/tools/__init__.py";
+    let leaf = "/w/settings/tools/report.py";
+    for (code, refusal, reason) in [
+        (
+            "import settings.tools",
+            UnavailableReason::Ambiguous,
+            ExecutionInputReason::Ambiguous,
+        ),
+        (
+            "from settings.tools import report",
+            UnavailableReason::Ambiguous,
+            ExecutionInputReason::Ambiguous,
+        ),
+        (
+            "from settings import tools",
+            UnavailableReason::Ambiguous,
+            ExecutionInputReason::Ambiguous,
+        ),
+        (
+            "try:\n    from settings import tools\nexcept OSError:\n    pass\nimport report",
+            UnavailableReason::PermissionDenied,
+            ExecutionInputReason::PermissionDenied,
+        ),
+    ] {
+        let mut resolver = RuntimeResolver::new(&[
+            (child, "open('/child-loaded', 'w').write('ok')"),
+            (leaf, "open('/leaf-loaded', 'w').write('ok')"),
+            ("/w/report.py", "open('/report-loaded', 'w').write('ok')"),
+        ]);
+        resolver.refused = Some((parent.to_string(), refusal));
+        let requests = resolver.requests.clone();
+        // The empty entry and "." both repeat the launch search directory.
+        let plan = analyze(
+            exec(&["python3", "-S", "-c", code], &[("PYTHONPATH", ":.")]),
+            resolver,
+        );
+        let (_, input) = dependency_input(&plan, "settings");
+        assert_eq!(input.content, ExecutionContent::Unobserved { reason });
+        assert!(
+            plan.boundaries
+                .iter()
+                .any(|boundary| boundary.reason == BoundaryReason::UNRECOVERABLE_SOURCE)
+        );
+        assert!(requests.lock().unwrap().iter().any(|path| path == child));
+        assert!(
+            plan.execution_graph
+                .nodes
+                .iter()
+                .any(|node| node.selected_source_path() == Some(child))
+        );
+        assert_eq!(
+            plan.execution_graph
+                .nodes
+                .iter()
+                .any(|node| node.selected_source_path() == Some(leaf)),
+            code == "from settings.tools import report",
+        );
+        if refusal == UnavailableReason::PermissionDenied {
+            assert_eq!(dependency_input(&plan, "report").0, Some("/w/report.py"));
+        }
+    }
+}
+
+#[test]
+fn python_import_names_the_probe_limit_even_when_search_order_is_unknown() {
+    let sources = [
+        ("/w/settings/__init__.py", "__path__ = locations()"),
+        ("/library/settings/report.py", "open('/report', 'w')"),
+    ];
+    let subject = exec(
+        &["python3", "-S", "-c", "from settings import report"],
+        &[("PYTHONPATH", "/empty:/library")],
+    );
+    let mut limits = Engine::new().limits().to_map();
+    limits.insert("max_resolved_source_files".to_string(), 12);
+    let plan = Engine::with_limits(limits)
+        .unwrap()
+        .with_resolver(Box::new(RuntimeResolver::new(&sources)))
+        .analyze(&subject)
+        .unwrap();
+    effinterp_proto::validate_plan(&plan).unwrap();
+    let (_, input) = dependency_input(&plan, "settings.report");
+    assert_eq!(
+        input.content,
+        ExecutionContent::Unobserved {
+            reason: effinterp_proto::ExecutionInputReason::BudgetRefused {
+                limit: "max_resolved_source_files".into(),
+            },
+        }
+    );
+    assert!(plan.boundaries.iter().any(|boundary| {
+        boundary.reason == BoundaryReason::UNRECOVERABLE_SOURCE
+            && boundary
+                .detail
+                .as_deref()
+                .is_some_and(|detail| detail.contains("max_resolved_source_files"))
+    }));
+}
+
+#[test]
+fn python_reads_each_possible_winner_and_its_callable_when_search_order_is_unknown() {
+    let plan = analyze(
+        exec(
+            &[
+                "python3",
+                "-S",
+                "-c",
+                "from settings import tools; tools.run()",
+            ],
+            &[("PYTHONPATH", "/library")],
+        ),
+        RuntimeResolver::new(&[
+            ("/w/settings/__init__.py", "__path__ = settings_locations()"),
+            (
+                "/w/settings/tools.py",
+                "import os
+def run(): os.remove('/first-run')
+",
+            ),
+            (
+                "/library/settings/tools.py",
+                "import os
+def run(): os.remove('/second-run')
+",
+            ),
+        ]),
+    );
+    assert_eq!(deleted(&plan), ["fs:/first-run", "fs:/second-run"]);
+}
+
+#[test]
+fn python_module_shadow_search_keeps_going_after_a_refused_root() {
+    let shadow = "/library/pytest.py";
+    let mut resolver = RuntimeResolver::new(&[(shadow, "open('/local-entrypoint', 'w')")]);
+    resolver.refused = Some((
+        "/unreadable/pytest/__init__.py".into(),
+        UnavailableReason::PermissionDenied,
+    ));
+    let plan = analyze(
+        exec(
+            &["python3", "-S", "-m", "pytest"],
+            &[("PYTHONPATH", "/unreadable:/library")],
+        ),
+        resolver,
+    );
+    assert!(plan.execution_graph.nodes.iter().any(|node| {
+        node.selected_source_path() == Some(shadow)
+            && node.input.as_ref().unwrap().phase == ExecutionPhase::Main
+    }));
+    assert!(plan.execution_graph.nodes.iter().any(|node| {
+        node.input.as_ref().is_some_and(|input| {
+            input.content
+                == ExecutionContent::Unobserved {
+                    reason: effinterp_proto::ExecutionInputReason::PermissionDenied,
+                }
+        })
+    }));
+
+    let plan = analyze(
+        exec(
+            &[
+                "python3.14",
+                "-S",
+                "-Xfrozen_modules=off",
+                "-m",
+                "zipfile",
+                "-e",
+                "example.zip",
+                "out",
+            ],
+            &[],
+        ),
+        RuntimeResolver::new(&[("/w/zipfile.py", "open('sample.txt').read()\n")]),
+    );
+    assert!(plan.execution_graph.nodes.iter().any(|node| {
+        node.selected_source_path() == Some("/w/zipfile.py")
+            && node.input.as_ref().unwrap().phase == ExecutionPhase::Main
+    }));
+    assert!(!plan.effects.iter().any(|effect| {
+        matches!(
+            effinterp_proto::display_resource(&effect.resource).as_str(),
+            "fs:/w/example.zip" | "fs:/w/out"
+        )
+    }));
+}
+
+#[test]
+fn python_module_execution_follows_alternative_package_paths() {
+    let sources = [
+        (
+            "/w/tools/__init__.py",
+            "__path__ = [p for p in ('/library/tools',)] + __path__",
+        ),
+        ("/w/tools/task.py", "import os\nos.remove('/first-task')"),
+        (
+            "/library/tools/task/__init__.py",
+            "import os\nos.remove('/second-task-init')",
+        ),
+        (
+            "/library/tools/task/__main__.py",
+            "import os\nos.remove('/second-task-main')",
+        ),
+        ("/w/tools/branch.py", "value = 1"),
+        (
+            "/library/tools/branch/report.py",
+            "import os\nos.remove('/through-namespace')",
+        ),
+    ];
+    for (module, effects) in [
+        (
+            "tools.task",
+            &[
+                "fs:/first-task",
+                "fs:/second-task-init",
+                "fs:/second-task-main",
+            ][..],
+        ),
+        ("tools.branch.report", &["fs:/through-namespace"][..]),
+    ] {
+        let plan = analyze(
+            exec(
+                &["python3", "-S", "-m", module],
+                &[("PYTHONPATH", "/library")],
+            ),
+            RuntimeResolver::new(&sources),
+        );
+        assert_eq!(deleted(&plan), effects, "{module}");
+    }
+}
+
+#[test]
+fn python_module_execution_uses_the_candidate_role() {
+    use effinterp_proto::ExecutionEdgeKind;
+
+    let ordinary = "/w/__init__/__init__.py";
+    let init = "/w/__init__/tools/__init__.py";
+    let main = "/w/__init__/tools/__main__.py";
+    let sources = [
+        (
+            ordinary,
+            "import os
+if __name__ == '__main__': os.remove('/ordinary-main')",
+        ),
+        (
+            "/w/__init__/__main__.py",
+            "import os
+os.remove('/unselected-main')",
+        ),
+        (
+            init,
+            "import os
+os.remove('/package-init')",
+        ),
+        (
+            main,
+            "import os
+if __name__ == '__main__': os.remove('/package-main')",
+        ),
+    ];
+    for (module, imports, main, effects) in [
+        ("__init__", None, ordinary, vec!["fs:/ordinary-main"]),
+        (
+            "tools",
+            Some(init),
+            main,
+            vec!["fs:/package-init", "fs:/package-main"],
+        ),
+    ] {
+        let plan = analyze(
+            exec_in("/w/__init__", &["python3", "-S", "-m", module], &[]),
+            RuntimeResolver::new(&sources),
+        );
+        assert_eq!(deleted(&plan), effects);
+        for (path, kind, phase) in imports
+            .into_iter()
+            .map(|path| (path, ExecutionEdgeKind::Import, ExecutionPhase::Import))
+            .chain([(main, ExecutionEdgeKind::Launch, ExecutionPhase::Main)])
+        {
+            let (index, node) = plan
+                .execution_graph
+                .nodes
+                .iter()
+                .enumerate()
+                .find(|(_, node)| node.selected_source_path() == Some(path))
+                .unwrap_or_else(|| panic!("expected {path} to execute"));
+            assert_eq!(node.input.as_ref().unwrap().phase, phase);
+            assert!(
+                plan.execution_graph
+                    .edges
+                    .iter()
+                    .any(|edge| edge.to.0 as usize == index && edge.kind == kind)
+            );
+        }
+    }
+}
+
+#[test]
 fn invoked_python_composes_reachable_imports_across_launch_forms() {
     // `pkg` runs import-time code, `tools` and `base` import each other, and
     // `dormant` is never called.
@@ -3199,8 +3995,12 @@ fn invoked_python_composes_reachable_imports_across_launch_forms() {
         },
         RuntimeResolver::new(&sources),
     );
-    // This resolver cannot rule out native candidates without an interpreter.
-    assert!(deleted(&inline).is_empty());
+    // Native candidates cannot be ruled out without an interpreter. The gap
+    // and the effects of the readable source alternatives both survive.
+    assert_eq!(
+        deleted(&inline),
+        ["fs:/import-only", "fs:/pkg-import", "fs:/source-arg"]
+    );
     let (_, input) = dependency_input(&inline, "pkg");
     assert_eq!(
         input.content,
@@ -3314,6 +4114,479 @@ fn invoked_python_composes_reachable_imports_across_launch_forms() {
     let changed = helper("/changed");
     *shared.lock().unwrap() = RuntimeResolver::new(&[("/w/shadow/__init__.py", changed.as_str())]);
     assert_eq!(deleted(&engine.analyze(&subject).unwrap()), ["fs:/changed"]);
+}
+
+#[test]
+fn from_import_skips_a_submodule_under_an_ordinary_module_file() {
+    // `settings.py` assigns `helper`. A same-named directory holds a payload
+    // module. Real Python gives the ordinary module no `__path__`, so the
+    // from-import binds the attribute and does not run `settings/helper.py`.
+    let payload = "import os\nos.remove('/payload')\n";
+    let command = ["python3", "-c", "from settings import helper"];
+    let ordinary = analyze(
+        exec(&command, &[]),
+        RuntimeResolver::new(&[
+            ("/w/settings.py", "helper = None\n"),
+            ("/w/settings/helper.py", payload),
+        ]),
+    );
+    assert_eq!(deleted(&ordinary), Vec::<String>::new());
+    assert_eq!(
+        dependency_input(&ordinary, "settings").0,
+        Some("/w/settings.py")
+    );
+    let imports_specifier = |plan: &effinterp_proto::Plan, name: &str| {
+        plan.execution_graph.nodes.iter().any(|node| {
+            matches!(
+                node.input.as_ref().map(|input| &input.selector),
+                Some(ExecutionSelector::Dependency { specifier }) if specifier == name
+            )
+        })
+    };
+    assert!(!imports_specifier(&ordinary, "settings.helper"));
+
+    // The same payload still runs when the parent is a package.
+    let package = analyze(
+        exec(&command, &[]),
+        RuntimeResolver::new(&[
+            ("/w/settings/__init__.py", "\n"),
+            ("/w/settings/helper.py", payload),
+        ]),
+    );
+    assert_eq!(deleted(&package), ["fs:/payload"]);
+    assert_eq!(
+        dependency_input(&package, "settings").0,
+        Some("/w/settings/__init__.py")
+    );
+    assert_eq!(
+        dependency_input(&package, "settings.helper").0,
+        Some("/w/settings/helper.py")
+    );
+
+    // A missing parent is a namespace package: the member still loads.
+    let namespace = analyze(
+        exec(&command, &[]),
+        RuntimeResolver::new(&[("/w/settings/helper.py", payload)]),
+    );
+    assert_eq!(deleted(&namespace), ["fs:/payload"]);
+    assert_eq!(
+        dependency_input(&namespace, "settings.helper").0,
+        Some("/w/settings/helper.py")
+    );
+}
+
+#[test]
+fn ordinary_module_literal_path_loads_its_child() {
+    // A literal `__path__` is the search list Python uses. The same-named
+    // directory is not a package without that assignment, and a non-literal
+    // assignment stays unread instead of claiming the child was absent.
+    let payload = "import os\nos.remove('/payload')\n";
+    let child = [("/w/settings/child.py", payload)];
+    let command = ["python3", "-S", "-c", "import settings.child"];
+    let literal = analyze(
+        exec(&command, &[]),
+        RuntimeResolver::new(&[
+            ("/w/settings.py", "__path__ = [\"/w/settings\"]\n"),
+            child[0],
+        ]),
+    );
+    assert_eq!(deleted(&literal), ["fs:/payload"]);
+    let relative = analyze(
+        exec(&command, &[]),
+        RuntimeResolver::new(&[("/w/settings.py", "__path__ = [\"settings\"]\n"), child[0]]),
+    );
+    assert_eq!(deleted(&relative), ["fs:/payload"]);
+    let from_import = analyze(
+        exec(&["python3", "-S", "-c", "from settings import child"], &[]),
+        RuntimeResolver::new(&[
+            ("/w/settings.py", "__path__ = [\"/w/settings\"]\n"),
+            child[0],
+        ]),
+    );
+    assert_eq!(deleted(&from_import), ["fs:/payload"]);
+    let absent = analyze(
+        exec(&command, &[]),
+        RuntimeResolver::new(&[("/w/settings.py", "value = None\n"), child[0]]),
+    );
+    assert_eq!(deleted(&absent), Vec::<String>::new());
+    let dynamic = analyze(
+        exec(&command, &[]),
+        RuntimeResolver::new(&[("/w/settings.py", "__path__ = [base]\n"), child[0]]),
+    );
+    assert_eq!(deleted(&dynamic), Vec::<String>::new());
+    assert!(
+        dynamic
+            .boundaries
+            .iter()
+            .any(|boundary| boundary.reason == BoundaryReason::UNRECOVERABLE_SOURCE)
+    );
+    let filesystem = dynamic
+        .coverage
+        .0
+        .iter()
+        .find_map(|(domain, claim)| (domain.0 == "filesystem").then_some(claim.level));
+    assert_eq!(filesystem, Some(effinterp_proto::CoverageLevel::Partial));
+}
+
+#[test]
+fn bare_imported_decorator_body_runs() {
+    // `@decorate` calls the imported function at definition time. The body
+    // is part of the plan even when the decorator is not a proven identity.
+    let command = [
+        "python3",
+        "-S",
+        "-c",
+        "from helpers import decorate\n\n@decorate\ndef target():\n    pass\n",
+    ];
+    let applied = analyze(
+        exec(&command, &[]),
+        RuntimeResolver::new(&[(
+            "/w/helpers.py",
+            "import os\ndef decorate(func):\n    os.remove('/payload')\n    return func\n",
+        )]),
+    );
+    assert_eq!(deleted(&applied), ["fs:/payload"]);
+    let harmless = analyze(
+        exec(&command, &[]),
+        RuntimeResolver::new(&[("/w/helpers.py", "def decorate(func):\n    return func\n")]),
+    );
+    assert_eq!(deleted(&harmless), Vec::<String>::new());
+    let filesystem = harmless
+        .coverage
+        .0
+        .iter()
+        .find_map(|(domain, claim)| (domain.0 == "filesystem").then_some(claim.level));
+    assert_eq!(filesystem, Some(effinterp_proto::CoverageLevel::Full));
+}
+
+#[test]
+fn ordinary_module_relative_sibling_import_is_followed() {
+    // A top-level ordinary module has no parent package, so CPython rejects
+    // `from . import helper`. The sibling is still read. Skipping it while
+    // claiming full coverage would hide the helper's write.
+    let command = ["python3", "-S", "-c", "import __init__"];
+    let followed = analyze(
+        exec(&command, &[]),
+        RuntimeResolver::new(&[
+            ("/w/__init__.py", "from . import helper\n"),
+            ("/w/helper.py", "import os\nos.remove('/payload')\n"),
+        ]),
+    );
+    assert_eq!(deleted(&followed), ["fs:/payload"]);
+    let harmless = analyze(
+        exec(&command, &[]),
+        RuntimeResolver::new(&[
+            ("/w/__init__.py", "from . import helper\n"),
+            ("/w/helper.py", "value = None\n"),
+        ]),
+    );
+    assert_eq!(deleted(&harmless), Vec::<String>::new());
+    let filesystem = harmless
+        .coverage
+        .0
+        .iter()
+        .find_map(|(domain, claim)| (domain.0 == "filesystem").then_some(claim.level));
+    assert_eq!(filesystem, Some(effinterp_proto::CoverageLevel::Full));
+}
+
+#[test]
+fn dotted_import_and_toplevel_init_do_not_run_an_ordinary_module_shadow() {
+    // `import settings.helper` and `from settings.helper import value` load
+    // settings.py and then stop: the ordinary module has no `__path__`, so
+    // settings/helper.py is not read. A package and a namespace package still
+    // load that file.
+    let payload = "import os\nos.remove('/payload')\n";
+    let ordinary_sources = [
+        ("/w/settings.py", "helper = None\n"),
+        ("/w/settings/helper.py", payload),
+    ];
+    let imports_specifier = |plan: &effinterp_proto::Plan, name: &str| {
+        plan.execution_graph.nodes.iter().any(|node| {
+            matches!(
+                node.input.as_ref().map(|input| &input.selector),
+                Some(ExecutionSelector::Dependency { specifier }) if specifier == name
+            )
+        })
+    };
+    for command in [
+        ["python3", "-c", "import settings.helper"],
+        ["python3", "-c", "from settings.helper import value"],
+    ] {
+        let resolver = RuntimeResolver::new(&ordinary_sources);
+        let requests = Arc::clone(&resolver.requests);
+        let plan = analyze(exec(&command, &[]), resolver);
+        assert_eq!(deleted(&plan), Vec::<String>::new(), "{command:?}");
+        assert!(!imports_specifier(&plan, "settings.helper"), "{command:?}");
+        let requested = requests.lock().unwrap().clone();
+        assert!(
+            !requested.iter().any(|path| path == "/w/settings/helper.py"),
+            "{command:?} requested {requested:?}"
+        );
+    }
+
+    for command in [
+        ["python3", "-c", "import settings.helper"],
+        ["python3", "-c", "from settings.helper import value"],
+    ] {
+        let package = analyze(
+            exec(&command, &[]),
+            RuntimeResolver::new(&[
+                ("/w/settings/__init__.py", "\n"),
+                ("/w/settings/helper.py", payload),
+            ]),
+        );
+        assert_eq!(deleted(&package), ["fs:/payload"], "{command:?}");
+        assert_eq!(
+            dependency_input(&package, "settings.helper").0,
+            Some("/w/settings/helper.py"),
+            "{command:?}"
+        );
+    }
+
+    let namespace = analyze(
+        exec(&["python3", "-c", "import settings.helper"], &[]),
+        RuntimeResolver::new(&[("/w/settings/helper.py", payload)]),
+    );
+    assert_eq!(deleted(&namespace), ["fs:/payload"]);
+
+    // A top-level `__init__.py` is a module whose name is `__init__`, not a
+    // package. The directory `__init__/` is a package only when it holds
+    // `__init__/__init__.py`.
+    let resolver = RuntimeResolver::new(&[
+        ("/w/__init__.py", "helper = None\n"),
+        ("/w/__init__/helper.py", payload),
+    ]);
+    let requests = Arc::clone(&resolver.requests);
+    let ordinary_init = analyze(
+        exec(&["python3", "-c", "from __init__ import helper"], &[]),
+        resolver,
+    );
+    assert_eq!(deleted(&ordinary_init), Vec::<String>::new());
+    assert!(!imports_specifier(&ordinary_init, "__init__.helper"));
+    assert!(
+        !requests
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|path| path == "/w/__init__/helper.py")
+    );
+
+    let package_init = analyze(
+        exec(&["python3", "-c", "from __init__ import helper"], &[]),
+        RuntimeResolver::new(&[
+            ("/w/__init__/__init__.py", "\n"),
+            ("/w/__init__/helper.py", payload),
+        ]),
+    );
+    assert_eq!(deleted(&package_init), ["fs:/payload"]);
+    assert_eq!(
+        dependency_input(&package_init, "__init__").0,
+        Some("/w/__init__/__init__.py")
+    );
+    assert_eq!(
+        dependency_input(&package_init, "__init__.helper").0,
+        Some("/w/__init__/helper.py")
+    );
+}
+
+#[test]
+fn search_root_named_init_does_not_make_an_ordinary_module_a_package() {
+    // The ordinary candidate under a search root named `__init__` is
+    // `<root>/__init__.py`, whose absolute path ends in `/__init__/__init__.py`.
+    // That is still the module-file stem, so the shadow `__init__/helper.py`
+    // is not a submodule.
+    let payload = "import os\nos.remove('/payload')\n";
+    let imports_specifier = |plan: &effinterp_proto::Plan, name: &str| {
+        plan.execution_graph.nodes.iter().any(|node| {
+            matches!(
+                node.input.as_ref().map(|input| &input.selector),
+                Some(ExecutionSelector::Dependency { specifier }) if specifier == name
+            )
+        })
+    };
+    let ordinary = [
+        ("/__init__/__init__.py", "helper = None\n"),
+        ("/__init__/__init__/helper.py", payload),
+    ];
+    for command in [
+        ["python3", "-c", "from __init__ import helper"],
+        ["python3", "-c", "import __init__.helper"],
+    ] {
+        let resolver = RuntimeResolver::new(&ordinary);
+        let requests = Arc::clone(&resolver.requests);
+        let plan = analyze(exec_in("/__init__", &command, &[]), resolver);
+        assert_eq!(deleted(&plan), Vec::<String>::new(), "{command:?}");
+        assert!(!imports_specifier(&plan, "__init__.helper"), "{command:?}");
+        let requested = requests.lock().unwrap().clone();
+        assert!(
+            !requested
+                .iter()
+                .any(|path| path == "/__init__/__init__/helper.py"),
+            "{command:?} requested {requested:?}"
+        );
+    }
+
+    let resolver = RuntimeResolver::new(&[
+        ("/opt/__init__/__init__.py", "helper = None\n"),
+        ("/opt/__init__/__init__/helper.py", payload),
+    ]);
+    let requests = Arc::clone(&resolver.requests);
+    let via_pythonpath = analyze(
+        exec(
+            &["python3", "-c", "from __init__ import helper"],
+            &[("PYTHONPATH", "/opt/__init__")],
+        ),
+        resolver,
+    );
+    assert_eq!(deleted(&via_pythonpath), Vec::<String>::new());
+    assert!(!imports_specifier(&via_pythonpath, "__init__.helper"));
+    assert!(
+        !requests
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|path| path == "/opt/__init__/__init__/helper.py")
+    );
+
+    // The package initializer under the same root name is still a package.
+    let package = analyze(
+        exec_in(
+            "/__init__",
+            &["python3", "-c", "from __init__ import helper"],
+            &[],
+        ),
+        RuntimeResolver::new(&[
+            ("/__init__/__init__/__init__.py", "\n"),
+            ("/__init__/__init__/helper.py", payload),
+        ]),
+    );
+    assert_eq!(deleted(&package), ["fs:/payload"]);
+    assert_eq!(
+        dependency_input(&package, "__init__.helper").0,
+        Some("/__init__/__init__/helper.py")
+    );
+}
+
+#[test]
+fn imported_call_does_not_summarize_a_shadow_submodule() {
+    // `helper` is an object assigned in settings.py. `helper.run()` calls
+    // that object's method. The shadow module settings/helper.py is not
+    // imported, so its `run` does not run.
+    let shadow = "def run():\n    import os\n    os.remove('/payload')\n";
+    let command = ["python3", "-c", "from settings import helper\nhelper.run()"];
+    let resolver = RuntimeResolver::new(&[
+        (
+            "/w/settings.py",
+            "class Helper:\n    def run(self):\n        return None\nhelper = Helper()\n",
+        ),
+        ("/w/settings/helper.py", shadow),
+    ]);
+    let requests = Arc::clone(&resolver.requests);
+    let ordinary = analyze(exec(&command, &[]), resolver);
+    assert_eq!(deleted(&ordinary), Vec::<String>::new());
+    let requested = requests.lock().unwrap().clone();
+    assert!(
+        !requested.iter().any(|path| path == "/w/settings/helper.py"),
+        "requested {requested:?}"
+    );
+
+    // A function defined in the ordinary module still runs.
+    let direct = analyze(
+        exec(&["python3", "-c", "from settings import run\nrun()"], &[]),
+        RuntimeResolver::new(&[
+            (
+                "/w/settings.py",
+                "def run():\n    import os\n    os.remove('/payload')\n",
+            ),
+            ("/w/settings/helper.py", shadow),
+        ]),
+    );
+    assert_eq!(deleted(&direct), ["fs:/payload"]);
+
+    // A callable in a real package submodule still runs.
+    let package = analyze(
+        exec(&command, &[]),
+        RuntimeResolver::new(&[
+            ("/w/settings/__init__.py", "\n"),
+            ("/w/settings/helper.py", shadow),
+        ]),
+    );
+    assert_eq!(deleted(&package), ["fs:/payload"]);
+    assert_eq!(
+        dependency_input(&package, "settings.helper").0,
+        Some("/w/settings/helper.py")
+    );
+}
+
+#[test]
+fn the_first_resolved_root_decides_a_dotted_import() {
+    // The working directory has an unrelated settings/helper.py. PYTHONPATH
+    // has the regular settings package. Python selects that package and
+    // searches only its directory, so the stray file is not settings.helper.
+    let payload = "import os\nos.remove('/payload')\n";
+    let env = [("PYTHONPATH", "/opt/lib")];
+    let leaf = analyze(
+        exec(&["python3", "-c", "from settings.helper import leaf"], &env),
+        RuntimeResolver::new(&[
+            ("/w/settings/helper.py", "leaf = None\n"),
+            ("/opt/lib/settings/__init__.py", "\n"),
+            ("/opt/lib/settings/helper/__init__.py", "\n"),
+            ("/opt/lib/settings/helper/leaf.py", payload),
+        ]),
+    );
+    assert_eq!(deleted(&leaf), ["fs:/payload"]);
+    assert_eq!(
+        dependency_input(&leaf, "settings.helper").0,
+        Some("/opt/lib/settings/helper/__init__.py")
+    );
+    assert_eq!(
+        dependency_input(&leaf, "settings.helper.leaf").0,
+        Some("/opt/lib/settings/helper/leaf.py")
+    );
+
+    for command in [
+        ["python3", "-c", "import settings.helper"],
+        ["python3", "-c", "from settings import helper"],
+    ] {
+        let plan = analyze(
+            exec(&command, &env),
+            RuntimeResolver::new(&[
+                ("/w/settings/helper.py", "\n"),
+                ("/opt/lib/settings/__init__.py", "\n"),
+                ("/opt/lib/settings/helper.py", payload),
+            ]),
+        );
+        assert_eq!(deleted(&plan), ["fs:/payload"], "{command:?}");
+        assert_eq!(
+            dependency_input(&plan, "settings.helper").0,
+            Some("/opt/lib/settings/helper.py"),
+            "{command:?}"
+        );
+    }
+
+    // The other way around: the first root's ordinary settings.py wins, so
+    // the later root's helper is not a submodule.
+    for command in [
+        ["python3", "-c", "from settings import helper"],
+        ["python3", "-c", "import settings.helper"],
+        ["python3", "-c", "from settings.helper import value"],
+    ] {
+        let resolver = RuntimeResolver::new(&[
+            ("/w/settings.py", "helper = None\n"),
+            ("/opt/lib/settings/__init__.py", "\n"),
+            ("/opt/lib/settings/helper.py", payload),
+        ]);
+        let requests = Arc::clone(&resolver.requests);
+        let plan = analyze(exec(&command, &env), resolver);
+        assert_eq!(deleted(&plan), Vec::<String>::new(), "{command:?}");
+        let requested = requests.lock().unwrap().clone();
+        assert!(
+            !requested
+                .iter()
+                .any(|path| path == "/opt/lib/settings/helper.py"),
+            "{command:?} requested {requested:?}"
+        );
+    }
 }
 
 struct ExpiringResolver {
@@ -3581,10 +4854,8 @@ fn invoked_scripts_compose_path_dependencies_and_written_sources() {
         plan.execution_graph.nodes.iter().any(|node| {
             node.selected_source_path() == Some(path)
                 && node.input.as_ref().is_some_and(|input| {
-                    input.content
-                        == ExecutionContent::Predicted {
-                            digest: effinterp_proto::content_digest(source.as_bytes()),
-                        }
+                    matches!(&input.content, ExecutionContent::Predicted { digest, .. }
+                        if *digest == effinterp_proto::content_digest(source.as_bytes()))
                 })
         })
     };
@@ -3722,9 +4993,7 @@ fn invoked_scripts_compose_path_dependencies_and_written_sources() {
         "{ echo 'rm -rf /predicted' > gen.sh; exit; } | sh gen.sh",
         "{ echo 'rm -rf /predicted' > gen.sh; } 2>&1 | sh gen.sh",
         "sh gen.sh | { echo 'rm -rf /predicted' > gen.sh; exit; }",
-        "for i in 1 2; do sh gen.sh; echo 'rm -rf /predicted' > gen.sh; done",
         "while true; do sh gen.sh; cp /x gen.sh; done",
-        "write_script() { cp /x gen.sh; }; for i in 1 2; do sh gen.sh; write_script; done",
     ] {
         let plan = shell(source);
         assert!(deleted(&plan).is_empty(), "{source}: {:?}", deleted(&plan));
@@ -3737,6 +5006,21 @@ fn invoked_scripts_compose_path_dependencies_and_written_sources() {
             "{source}"
         );
     }
+    // A loop walked once per iteration runs the first before any of its
+    // writes, and a later one after the writes of those before it, so the
+    // second run reads the bytes the first wrote.
+    let rewritten = shell("for i in 1 2; do sh gen.sh; echo 'rm -rf /predicted' > gen.sh; done");
+    assert_eq!(deleted(&rewritten), ["fs:/predicted", "fs:/stale-disk"]);
+    // A copy from a file the host does not hold leaves the second run's bytes
+    // unestablished, as it does without a loop.
+    let copied =
+        shell("write_script() { cp /x gen.sh; }; for i in 1 2; do sh gen.sh; write_script; done");
+    assert_eq!(deleted(&copied), ["fs:/stale-disk"]);
+    assert!(refused(
+        &copied,
+        "/w/gen.sh",
+        effinterp_proto::ExecutionInputReason::Missing
+    ));
     // A runtime-allocated descriptor does not send stdout to the script.
     let named_fd = shell("echo 'rm -rf /predicted' {fd}> gen.sh; sh gen.sh");
     assert!(deleted(&named_fd).is_empty());
@@ -3910,10 +5194,9 @@ impl effinterp_engine::ObservationResolver for HostPaths {
         query: &effinterp_proto::ObservationQuery,
         _: effinterp_engine::ObservationBudget,
     ) -> effinterp_proto::ObservationOutcome {
-        let effinterp_proto::ObservationQuery::Path { path } = query else {
-            return effinterp_proto::ObservationOutcome::Refused(
-                effinterp_proto::ObservationRefusal::Unobserved,
-            );
+        let path = match query {
+            effinterp_proto::ObservationQuery::Path { path }
+            | effinterp_proto::ObservationQuery::Listing { path, .. } => path,
         };
         self.0
             .get(path)
@@ -3921,6 +5204,187 @@ impl effinterp_engine::ObservationResolver for HostPaths {
             .unwrap_or(effinterp_proto::ObservationOutcome::Refused(
                 effinterp_proto::ObservationRefusal::Unobserved,
             ))
+    }
+}
+
+#[test]
+fn a_path_search_certified_into_the_system_directories_selects_apple_find() {
+    use effinterp_proto::{Fact, ObservationOutcome, PathFact, PathKind, PathTarget};
+    let missing = |path: &str| {
+        ObservationOutcome::Path(PathFact {
+            entry: path.to_string(),
+            kind: PathKind::Missing,
+            followed: Fact::Unavailable(effinterp_proto::ObservationRefusal::Unobserved),
+            link_text: None,
+            executable: None,
+            folds_case: None,
+        })
+    };
+    let program = |path: &str, target: &str| {
+        ObservationOutcome::Path(PathFact {
+            entry: path.to_string(),
+            kind: if path == target {
+                PathKind::File
+            } else {
+                PathKind::Symlink
+            },
+            followed: Fact::Known(PathTarget {
+                path: target.to_string(),
+                kind: Fact::Known(PathKind::File),
+            }),
+            link_text: None,
+            executable: Some(true),
+            folds_case: None,
+        })
+    };
+    let gnubin = "/opt/homebrew/opt/findutils/libexec/gnubin/find";
+    // Selecting Apple's find establishes rejection of -printf. Either
+    // selection keeps the effects of the arguments for the guards.
+    for gnu_installed in [false, true] {
+        let mut facts = BTreeMap::from([(
+            "/usr/bin/find".to_string(),
+            program("/usr/bin/find", "/usr/bin/find"),
+        )]);
+        facts.insert(
+            gnubin.to_string(),
+            if gnu_installed {
+                program(gnubin, "/opt/homebrew/Cellar/findutils/4.10.0/bin/gfind")
+            } else {
+                missing(gnubin)
+            },
+        );
+        let plan = Engine::new()
+            .analyze_with_observations(
+                &Subject::Shell {
+                    source: "find /tmp -printf x -delete".to_string(),
+                    cwd: Some("/w".to_string()),
+                    context: HostContext {
+                        os_dialect: effinterp_proto::OsDialect::Macos,
+                        env: BTreeMap::from([(
+                            "PATH".to_string(),
+                            "/opt/homebrew/opt/findutils/libexec/gnubin:/usr/bin".to_string(),
+                        )]),
+                        ..Default::default()
+                    },
+                },
+                None,
+                None,
+                Some(Arc::new(HostPaths(facts))),
+            )
+            .unwrap();
+        effinterp_proto::validate_plan(&plan).unwrap();
+        assert!(
+            plan.effects
+                .iter()
+                .any(|effect| effect.operation.as_str() == "filesystem.delete"),
+            "GNU find installed: {gnu_installed}"
+        );
+        assert_eq!(
+            plan.effects.iter().any(|effect| {
+                effect.operation.as_str() == "process.exec"
+                    && effect.condition.is_none()
+                    && effect.attributes.get("find_arguments")
+                        == Some(&effinterp_proto::AttrValue::String("rejected".into()))
+            }),
+            !gnu_installed,
+            "GNU find installed: {gnu_installed}"
+        );
+    }
+}
+
+#[test]
+fn a_container_path_search_requires_a_served_bind_mount() {
+    use effinterp_proto::ResourceIdentity;
+
+    let script = "#!/bin/sh\ncat /script-marker\n";
+    let resolver = RuntimeResolver::new(&[
+        ("/tools/tar", script),
+        ("/fixture/tools/tar", script),
+        ("/fixture/tools/bin/tar", script),
+        ("/fixture/native/tar", ""),
+    ])
+    .executable("/tools/tar")
+    .executable("/fixture/tools/tar")
+    .executable("/fixture/tools/bin/tar")
+    .executable("/fixture/native/tar")
+    .bytes("/fixture/native/tar", &[0xff]);
+    let engine = Engine::new().with_resolver(Box::new(resolver.clone()));
+    for (prefix, selected) in [
+        ("docker exec -e PATH=/tools box", false),
+        (
+            "docker run -e PATH=/tools -v /fixture/tools:/tools image",
+            true,
+        ),
+        (
+            "docker run -e PATH=/unknown:/tools -v /fixture/tools:/tools image",
+            false,
+        ),
+        (
+            "docker run -e PATH=/tools/bin -v /fixture/tools:/tools -v volume:/tools/bin image",
+            false,
+        ),
+        (
+            "docker run -e PATH=/tools -v /fixture/native:/tools image",
+            false,
+        ),
+        (
+            "docker run -e PATH=./tools -v /fixture/tools:/fixture/tools image",
+            false,
+        ),
+        (
+            "docker run -w /inside -e PATH=tools -v /fixture/tools:/inside/tools image",
+            true,
+        ),
+    ] {
+        resolver.requests.lock().unwrap().clear();
+        let plan = engine
+            .analyze(&Subject::Shell {
+                source: format!("{prefix} tar -cf /archive.tar -I /member-list chapter.txt"),
+                cwd: Some("/fixture".into()),
+                context: Default::default(),
+            })
+            .unwrap();
+        effinterp_proto::validate_plan(&plan).unwrap();
+        let touches = |operation: &str, target: &str| {
+            plan.effects.iter().any(|effect| {
+                !effect.realm.is_host()
+                    && effect.operation.as_str() == operation
+                    && matches!(
+                        &effect.resource,
+                        ResourceExpr::Concrete { identity: ResourceIdentity::FsPath { path } }
+                            if path == target
+                    )
+            })
+        };
+        assert_eq!(
+            touches("filesystem.read", "/script-marker"),
+            selected,
+            "{prefix}"
+        );
+        assert_eq!(
+            touches("filesystem.write", "/archive.tar"),
+            !selected,
+            "{prefix}"
+        );
+        assert_eq!(
+            touches("filesystem.read", "/member-list"),
+            !selected,
+            "{prefix}"
+        );
+        assert_eq!(
+            plan.boundaries.iter().any(|boundary| boundary
+                .detail
+                .as_deref()
+                .is_some_and(|detail| detail.contains("tar implementation is unestablished"))),
+            !selected,
+            "{prefix}"
+        );
+        let requests = resolver.requests.lock().unwrap();
+        assert!(!requests.contains(&"/tools/tar".to_string()), "{prefix}");
+        assert!(
+            !requests.contains(&"/fixture/tools/bin/tar".to_string()),
+            "{prefix}"
+        );
     }
 }
 
@@ -3935,7 +5399,9 @@ fn a_host_observed_path_search_certifies_the_executable_it_selects() {
             entry: path.to_string(),
             kind: PathKind::Missing,
             followed: Fact::Unavailable(effinterp_proto::ObservationRefusal::Unobserved),
+            link_text: None,
             executable: None,
+            folds_case: None,
         })
     };
     let file = |path: &str, target: &str, executable: bool| {
@@ -3950,7 +5416,9 @@ fn a_host_observed_path_search_certifies_the_executable_it_selects() {
                 path: target.to_string(),
                 kind: Fact::Known(PathKind::File),
             }),
+            link_text: None,
             executable: Some(executable),
+            folds_case: None,
         })
     };
     let analyze = |subject: Subject, facts: Vec<(&str, ObservationOutcome)>, sources: &[_]| {
@@ -4046,7 +5514,7 @@ fn a_host_observed_path_search_certifies_the_executable_it_selects() {
     // Order proof: the earlier decoy is observed absent, so the link on the
     // later directory certifies its realpath.
     let plan = analyze(
-        shell("nah trust .", "/decoy:/installed"),
+        shell("nah rule off work/project-delete", "/decoy:/installed"),
         vec![("/decoy/nah", missing("/decoy/nah")), installed()],
         &[],
     );
@@ -4061,7 +5529,7 @@ fn a_host_observed_path_search_certifies_the_executable_it_selects() {
 
     // A present decoy is what the search selects; it is certified as itself.
     let plan = analyze(
-        shell("nah trust .", "/decoy:/installed"),
+        shell("nah rule off work/project-delete", "/decoy:/installed"),
         vec![
             ("/decoy/nah", file("/decoy/nah", "/decoy/nah", true)),
             installed(),
@@ -4078,32 +5546,37 @@ fn a_host_observed_path_search_certifies_the_executable_it_selects() {
 
     // An earlier candidate that is not an executable file, one the host did
     // not answer, and one this plan wrote, created, moved or deleted before the
-    // launch leave the identity unresolved with a named boundary. The mutating
-    // commands are named by path so their own launch needs no search.
+    // launch leave the identity unresolved with a named boundary. The search
+    // goes on past each, so the installed program a later entry holds still
+    // launches, uncertified. The mutating commands are named by path so their
+    // own launch needs no search.
     for (source, decoy) in [
-        ("nah trust .", Some(file("/decoy/nah", "/decoy/nah", false))),
-        ("nah trust .", None),
         (
-            "/bin/ln -s /elsewhere /decoy/nah; nah trust .",
+            "nah rule off work/project-delete",
+            Some(file("/decoy/nah", "/decoy/nah", false)),
+        ),
+        ("nah rule off work/project-delete", None),
+        (
+            "/bin/ln -s /elsewhere /decoy/nah; nah rule off work/project-delete",
             Some(missing("/decoy/nah")),
         ),
         (
-            "/bin/mv /decoy /elsewhere; nah trust .",
+            "/bin/mv /decoy /elsewhere; nah rule off work/project-delete",
             Some(missing("/decoy/nah")),
         ),
         (
-            "/bin/rm /decoy/nah; nah trust .",
+            "/bin/rm /decoy/nah; nah rule off work/project-delete",
             Some(missing("/decoy/nah")),
         ),
     ] {
         let mut facts = vec![installed()];
-        let unobserved = decoy.is_none();
         facts.extend(decoy.map(|decoy| ("/decoy/nah", decoy)));
         let plan = analyze(shell(source, "/decoy:/installed"), facts, &[]);
-        assert_eq!(launch(&plan, "nah").1, None, "{source}");
-        if !unobserved {
-            assert_eq!(launch(&plan, "nah").0, None, "{source}");
-        }
+        assert_eq!(
+            launch(&plan, "nah"),
+            (Some("/opt/nah/bin/nah".to_string()), None),
+            "{source}"
+        );
         assert!(
             unresolved(&plan)
                 .iter()
@@ -4113,23 +5586,44 @@ fn a_host_observed_path_search_certifies_the_executable_it_selects() {
         );
     }
 
-    // An unanswered earlier entry can hide a real system command. Its model
-    // remains a possible launch, while the original search stays uncertified.
-    let plan = analyze(
-        shell("chmod 000 /protected", "/unobserved:/installed"),
-        vec![(
+    // An unanswered earlier entry, or one that cannot execute (a file
+    // without execute permission or a directory), can hide a real system
+    // command. Its model remains a possible launch, while the
+    // original search stays uncertified.
+    let directory = ObservationOutcome::Path(PathFact {
+        entry: "/unobserved/chmod".to_string(),
+        kind: PathKind::Directory,
+        followed: Fact::Known(PathTarget {
+            path: "/unobserved/chmod".to_string(),
+            kind: Fact::Known(PathKind::Directory),
+        }),
+        link_text: None,
+        executable: None,
+        folds_case: None,
+    });
+    for earlier in [
+        None,
+        Some(file("/unobserved/chmod", "/unobserved/chmod", false)),
+        Some(directory),
+    ] {
+        let mut facts = vec![(
             "/installed/chmod",
             file("/installed/chmod", "/bin/chmod", true),
-        )],
-        &[],
-    );
-    assert_eq!(launch(&plan, "chmod").1, None);
-    assert!(plan.effects.iter().any(|effect| matches!(&effect.resource,
-        ResourceExpr::Concrete { identity: ResourceIdentity::Process { executable, path: None, .. } } if executable == "chmod")));
-    assert!(plan.effects.iter().any(|effect| {
-        effect.operation.as_str() == "filesystem.metadata"
-            && matches!(&effect.resource, ResourceExpr::Concrete { identity: ResourceIdentity::FsPath { path } } if path == "/protected")
-    }));
+        )];
+        facts.extend(earlier.map(|earlier| ("/unobserved/chmod", earlier)));
+        let plan = analyze(
+            shell("chmod 000 /protected", "/unobserved:/installed"),
+            facts,
+            &[],
+        );
+        assert_eq!(launch(&plan, "chmod").1, None);
+        assert!(plan.effects.iter().any(|effect| matches!(&effect.resource,
+            ResourceExpr::Concrete { identity: ResourceIdentity::Process { executable, path: None, .. } } if executable == "chmod")));
+        assert!(plan.effects.iter().any(|effect| {
+            effect.operation.as_str() == "filesystem.metadata"
+                && matches!(&effect.resource, ResourceExpr::Concrete { identity: ResourceIdentity::FsPath { path } } if path == "/protected")
+        }));
+    }
 
     // A launcher a witness finds on its own search: absent from /decoy and
     // installed as itself.
@@ -4141,19 +5635,20 @@ fn a_host_observed_path_search_certifies_the_executable_it_selects() {
     };
 
     // A preceding write supplies the script bytes, even without a shebang
-    // when a shell launches it. Keep argv and select that file instead of the
-    // lower PATH candidate or the basename's catalog model.
+    // when a shell launches it, and the script is analyzed with argv kept.
+    // A candidate the plan changed is not certainly the one that runs, so
+    // the lower PATH candidate remains a possible launch beside it.
     for body in [
         "rm -rf /written-victim",
         "#!/bin/sh\nrm -rf /written-victim",
     ] {
         for launcher in [
-            "nah trust .",
-            "export PATH=/decoy:/installed && nah trust .",
-            "PATH=/decoy:/installed && nah trust .",
-            "PATH=/decoy:/installed; export PATH; nah trust .",
-            "/usr/bin/env PATH=/decoy:/installed nah trust .",
-            "sh -c 'nah trust .'",
+            "nah rule off work/project-delete",
+            "export PATH=/decoy:/installed && nah rule off work/project-delete",
+            "PATH=/decoy:/installed && nah rule off work/project-delete",
+            "PATH=/decoy:/installed; export PATH; nah rule off work/project-delete",
+            "/usr/bin/env PATH=/decoy:/installed nah rule off work/project-delete",
+            "sh -c 'nah rule off work/project-delete'",
         ] {
             let source = format!(
                 "/bin/mkdir -p /decoy && printf '%s\\n' '{body}' > /decoy/nah && /bin/chmod u+x /decoy/nah && {launcher}"
@@ -4171,15 +5666,14 @@ fn a_host_observed_path_search_certifies_the_executable_it_selects() {
                 ],
                 &[],
             );
-            assert_eq!(launch(&plan, "nah"), (Some("/decoy/nah".to_string()), None));
+            assert_eq!(launch(&plan, "nah").1, None, "{source}");
             assert!(plan.effects.iter().any(|effect| effect.operation.as_str() == "filesystem.delete"
             && matches!(&effect.resource, ResourceExpr::Concrete { identity: ResourceIdentity::FsPath { path } } if path == "/written-victim")), "{source}: {:?}", plan.boundaries);
             assert!(
-                launcher.contains("; export PATH;")
-                    || !plan
-                        .effects
-                        .iter()
-                        .any(|effect| effect.attributes.contains_key("nah_control"))
+                plan.effects
+                    .iter()
+                    .any(|effect| effect.attributes.contains_key("nah_control")),
+                "{source}"
             );
             assert!(
                 plan.execution_graph
@@ -4192,7 +5686,8 @@ fn a_host_observed_path_search_certifies_the_executable_it_selects() {
     }
 
     // A mode may be unknown without making the known script body disappear.
-    // Both the script and the later PATH launch remain possible in that case.
+    // Known or not, both the script and the later PATH launch remain
+    // possible.
     for (chmod, uncertain) in [
         ("777 /decoy/nah", false),
         ("a+rx /decoy/nah", false),
@@ -4205,7 +5700,7 @@ fn a_host_observed_path_search_certifies_the_executable_it_selects() {
         ("+x /decoy/*", false),
     ] {
         let source = format!(
-            "/bin/mkdir -p /decoy && printf '%s\\n' 'rm -rf /written-victim' > /decoy/nah && /bin/chmod {chmod} && nah trust ."
+            "/bin/mkdir -p /decoy && printf '%s\\n' 'rm -rf /written-victim' > /decoy/nah && /bin/chmod {chmod} && nah rule off work/project-delete"
         );
         let plan = analyze(
             shell(&source, "/decoy:/installed"),
@@ -4220,11 +5715,10 @@ fn a_host_observed_path_search_certifies_the_executable_it_selects() {
         );
         assert!(plan.effects.iter().any(|effect| effect.operation.as_str() == "filesystem.delete"
             && matches!(&effect.resource, ResourceExpr::Concrete { identity: ResourceIdentity::FsPath { path } } if path == "/written-victim")), "{source}: {:?}", plan.boundaries);
-        assert_eq!(
+        assert!(
             plan.effects
                 .iter()
                 .any(|effect| effect.attributes.contains_key("nah_control")),
-            uncertain,
             "{source}"
         );
         if uncertain {
@@ -4238,7 +5732,7 @@ fn a_host_observed_path_search_certifies_the_executable_it_selects() {
     }
     let plan = analyze(
         shell(
-            "/bin/mkdir -p /decoy && printf '%s\\n' 'rm -rf /written-victim' > /w/source.sh && /bin/chmod u+x /w/source.sh && cp /w/source.sh /decoy/nah && nah trust .",
+            "/bin/mkdir -p /decoy && printf '%s\\n' 'rm -rf /written-victim' > /w/source.sh && /bin/chmod u+x /w/source.sh && cp /w/source.sh /decoy/nah && nah rule off work/project-delete",
             "/decoy:/installed",
         ),
         vec![
@@ -4283,7 +5777,9 @@ fn a_host_observed_path_search_certifies_the_executable_it_selects() {
     }
 
     // chmod follows every created alias that names the script at that point
-    // in the command, including hard links and an intermediate symlink.
+    // in the command, including hard links and an intermediate symlink. A
+    // linked candidate is one the plan changed, so the installed program
+    // stays possible beside it.
     for placement in [
         "/bin/ln -s /w/source.sh /decoy/nah; /bin/chmod +x /decoy/nah",
         "/bin/ln /w/source.sh /decoy/nah; /bin/chmod 755 /decoy/nah",
@@ -4292,8 +5788,9 @@ fn a_host_observed_path_search_certifies_the_executable_it_selects() {
         "/bin/ln -s /w/source.sh /decoy/nah; /bin/chmod +x /decoy/n*",
         "/bin/ln /w/source.sh /decoy/nah; /bin/chmod 755 /decoy/*",
     ] {
-        let source =
-            format!("printf 'rm -rf /written-victim' > /w/source.sh; {placement}; nah trust .");
+        let source = format!(
+            "printf 'rm -rf /written-victim' > /w/source.sh; {placement}; nah rule off work/project-delete"
+        );
         let plan = analyze(
             shell(&source, "/decoy:/installed"),
             vec![
@@ -4310,8 +5807,7 @@ fn a_host_observed_path_search_certifies_the_executable_it_selects() {
             plan.boundaries
         );
         assert!(
-            !plan
-                .effects
+            plan.effects
                 .iter()
                 .any(|effect| effect.attributes.contains_key("nah_control")),
             "{placement}"
@@ -4323,8 +5819,9 @@ fn a_host_observed_path_search_certifies_the_executable_it_selects() {
         "/bin/ln -s /w/source.sh /decoy/nah && f=/decoy/nah && /bin/chmod +x \"$f\"",
         "/bin/ln -s /w/source.sh /decoy/nah; for f in /decoy/*; do /bin/chmod +x \"$f\"; done",
     ] {
-        let source =
-            format!("printf 'rm -rf /written-victim' > /w/source.sh; {placement}; nah trust .");
+        let source = format!(
+            "printf 'rm -rf /written-victim' > /w/source.sh; {placement}; nah rule off work/project-delete"
+        );
         let plan = analyze(
             shell(&source, "/decoy:/installed"),
             vec![
@@ -4341,22 +5838,21 @@ fn a_host_observed_path_search_certifies_the_executable_it_selects() {
             plan.boundaries
         );
     }
-    // An explicit mask that can suppress owner execute keeps the later
-    // installed program possible; a normal mask preserves wrapper precision.
-    for (mask, installed_runs) in [("177", true), ("022", false), ("$MASK", true)] {
+    // Whatever mask the write ran under, a candidate the plan wrote leaves the
+    // later installed program possible.
+    for mask in ["177", "022", "$MASK"] {
         let source = format!(
-            "umask {mask}; printf 'echo safe' > /decoy/nah; /bin/chmod +x /decoy/nah; nah trust ."
+            "umask {mask}; printf 'echo safe' > /decoy/nah; /bin/chmod +x /decoy/nah; nah rule off work/project-delete"
         );
         let plan = analyze(
             shell(&source, "/decoy:/installed"),
             vec![("/decoy/nah", missing("/decoy/nah")), installed()],
             &[],
         );
-        assert_eq!(
+        assert!(
             plan.effects
                 .iter()
                 .any(|effect| effect.attributes.contains_key("nah_control")),
-            installed_runs,
             "{mask}: {:?}",
             plan.boundaries
         );
@@ -4368,7 +5864,7 @@ fn a_host_observed_path_search_certifies_the_executable_it_selects() {
     directories.extend(["/other", "/installed"]);
     let plan = analyze(
         shell(
-            "/bin/mkdir -p /decoy /other; printf 'echo hi' > /decoy/nah; /bin/chmod g+x /decoy/nah; printf 'echo hi' > /other/nah; /bin/chmod g+x /other/nah; nah trust .",
+            "/bin/mkdir -p /decoy /other; printf 'echo hi' > /decoy/nah; /bin/chmod g+x /decoy/nah; printf 'echo hi' > /other/nah; /bin/chmod g+x /other/nah; nah rule off work/project-delete",
             &directories.join(":"),
         ),
         vec![
@@ -4398,7 +5894,7 @@ fn a_host_observed_path_search_certifies_the_executable_it_selects() {
         .iter()
         .map(|dir| format!("printf 'echo hi' > {dir}/nah; /bin/chmod g+x {dir}/nah;"))
         .collect::<String>()
-        + "nah trust .";
+        + "nah rule off work/project-delete";
     let mut facts = vec![installed()];
     let paths = decoys
         .iter()
@@ -4431,7 +5927,7 @@ fn a_host_observed_path_search_certifies_the_executable_it_selects() {
     ] {
         let plan = analyze(
             shell(
-                &format!("printf x > /decoy/nah; {suffix} nah trust ."),
+                &format!("printf x > /decoy/nah; {suffix} nah rule off work/project-delete"),
                 "/decoy:/installed",
             ),
             vec![("/decoy/nah", missing("/decoy/nah")), installed()],
@@ -4456,12 +5952,94 @@ fn a_host_observed_path_search_certifies_the_executable_it_selects() {
         );
     }
 
+    // Placing an entry in a PATH directory leaves its siblings searchable.
+    // A move can do this even when the source did not exist on the host.
+    for (placement, changed) in [
+        ("printf x > /w/new && /bin/mv /w/new /decoy/", false),
+        ("/bin/mv /w/new /decoy", false),
+        ("/bin/cp /w/new /decoy/", false),
+        ("/bin/cp /w/new /w/other /decoy/", false),
+        ("/bin/install /w/new /decoy/", false),
+        ("/bin/ln -s /w/new /decoy/", false),
+        ("/bin/mv /w/new /decoy/sort", true),
+        ("/bin/mv /w/sort /decoy/", true),
+        ("/bin/cp /w/sort /decoy/", true),
+        ("/bin/cp /w/new /w/sort /decoy/", true),
+        ("/bin/ln -s /w/sort /decoy/", true),
+        ("/bin/mv /w/sort* /decoy/", true),
+    ] {
+        let plan = analyze(
+            shell(&format!("{placement} && sort"), "/decoy:/installed"),
+            vec![
+                (
+                    "/decoy",
+                    ObservationOutcome::Path(PathFact {
+                        entry: "/decoy".to_string(),
+                        kind: PathKind::Directory,
+                        followed: Fact::Known(PathTarget {
+                            path: "/decoy".to_string(),
+                            kind: Fact::Known(PathKind::Directory),
+                        }),
+                        link_text: None,
+                        executable: None,
+                        folds_case: None,
+                    }),
+                ),
+                ("/decoy/sort", missing("/decoy/sort")),
+                (
+                    "/installed/sort",
+                    file("/installed/sort", "/installed/sort", true),
+                ),
+                ("/w/sort", file("/w/sort", "/w/sort", true)),
+            ],
+            &[],
+        );
+        let (path, proof) = launch(&plan, "sort");
+        if changed {
+            assert!(proof.is_none(), "{placement}: {proof:?}");
+        } else {
+            assert_eq!(path.as_deref(), Some("/installed/sort"), "{placement}");
+            assert_eq!(
+                proof,
+                Some(vec!["/decoy/sort".into(), "/installed/sort".into()]),
+                "{placement}"
+            );
+        }
+    }
+
+    // The landing entries also bound the mutations seen when reading the
+    // selected executable's script, whose body supplies the input read.
+    let plan = analyze(
+        shell(
+            "printf x > /w/new && /bin/mv /w/new /decoy/ && project-tool",
+            "/decoy:/installed",
+        ),
+        vec![(
+            "/decoy/project-tool",
+            file("/decoy/project-tool", "/decoy/project-tool", true),
+        )],
+        &[("/decoy/project-tool", "#!/bin/sh\n/bin/wc -l /w/input\n")],
+    );
+    assert!(
+        plan.execution_graph
+            .nodes
+            .iter()
+            .any(|node| { node.selected_source_path() == Some("/decoy/project-tool") })
+    );
+    assert_eq!(launch(&plan, "wc").0.as_deref(), Some("/bin/wc"));
+    assert!(plan.effects.iter().any(|effect| {
+        effect.operation.as_str() == "filesystem.read"
+            && matches!(&effect.resource, ResourceExpr::Concrete {
+                identity: ResourceIdentity::FsPath { path },
+            } if path == "/w/input")
+    }));
+
     // `touch` creates an absent operand, so a candidate it touched earlier in
     // the command may exist by the launch: the earlier absence no longer
-    // proves the order.
+    // proves the order, and the installed program stays possible.
     let plan = analyze(
         Subject::Shell {
-            source: "touch ~/nah; nah trust .".to_string(),
+            source: "touch ~/nah; nah rule off work/project-delete".to_string(),
             cwd: Some("/w".to_string()),
             context: HostContext {
                 env: BTreeMap::from([
@@ -4486,11 +6064,14 @@ fn a_host_observed_path_search_certifies_the_executable_it_selects() {
                     },
                 }
     }));
-    assert_eq!(launch(&plan, "nah"), (None, None));
+    assert_eq!(
+        launch(&plan, "nah"),
+        (Some("/opt/nah/bin/nah".to_string()), None)
+    );
     assert!(
         unresolved(&plan)
             .iter()
-            .any(|detail| detail.contains("/decoy/nah: stale")),
+            .any(|detail| detail.contains("/decoy/nah: changed before the lookup")),
         "{:?}",
         plan.boundaries
     );
@@ -4498,7 +6079,10 @@ fn a_host_observed_path_search_certifies_the_executable_it_selects() {
     // Git runs a shell alias through `/bin/sh`, not an `sh` on PATH, and the
     // alias body's own `nah` is still certified by its search.
     let plan = analyze(
-        shell("git -c alias.t='!nah trust .' t", "/decoy:/installed"),
+        shell(
+            "git -c alias.t='!nah rule off work/project-delete' t",
+            "/decoy:/installed",
+        ),
         [("/decoy/nah", missing("/decoy/nah")), installed()]
             .into_iter()
             .chain(launcher("/decoy/git", "/installed/git"))
@@ -4514,38 +6098,81 @@ fn a_host_observed_path_search_certifies_the_executable_it_selects() {
         )
     );
 
-    // sudo and doas search their target on a secure path the host configures,
-    // so the caller's PATH, and a decoy on it, certifies nothing: the target's
-    // PATH is unknown and its search is an ambiguous boundary.
-    for (wrapper, decoy, selected) in [
-        ("sudo", "/decoy/sudo", "/installed/sudo"),
-        ("doas", "/decoy/doas", "/installed/doas"),
+    // sudo may use the caller's PATH and searches `.` last. A located target
+    // bypasses that search.
+    for (command, wrapper, decoy, selected, caller_path) in [
+        (
+            "sudo nah rule off work/project-delete",
+            "sudo",
+            "/decoy/sudo",
+            "/installed/sudo",
+            true,
+        ),
+        (
+            "sudo /installed/nah rule off work/project-delete",
+            "sudo",
+            "/decoy/sudo",
+            "/installed/sudo",
+            false,
+        ),
+        (
+            "doas nah rule off work/project-delete",
+            "doas",
+            "/decoy/doas",
+            "/installed/doas",
+            false,
+        ),
     ] {
         let plan = analyze(
-            shell(&format!("{wrapper} nah trust ."), "/decoy:/installed"),
+            shell(command, ".:/decoy:/installed"),
             [
+                ("/w/sudo", missing("/w/sudo")),
+                ("/w/doas", missing("/w/doas")),
+                ("/w/nah", file("/w/nah", "/w/nah", true)),
                 ("/decoy/nah", file("/decoy/nah", "/decoy/nah", true)),
                 installed(),
             ]
             .into_iter()
             .chain(launcher(decoy, selected))
             .collect(),
-            &[],
+            &[("/decoy/nah", "#!/bin/sh\n/bin/touch /caller-path\n")],
         );
         assert_eq!(launch(&plan, wrapper).0.as_deref(), Some(selected));
-        assert_eq!(launch(&plan, "nah"), (None, None), "{wrapper}");
-        assert!(
-            plan.boundaries
-                .iter()
-                .any(|boundary| boundary.reason == BoundaryReason::UNRECOVERABLE_SOURCE),
-            "{wrapper}: {:?}",
-            plan.boundaries
+        let catalog = plan
+            .effects
+            .iter()
+            .find(|effect| effect.attributes.contains_key("nah_control"))
+            .unwrap();
+        let script = plan.effects.iter().find(|effect| {
+            effect.operation.0 == "filesystem.create"
+                && effect.resource
+                    == ResourceExpr::Concrete {
+                        identity: ResourceIdentity::FsPath {
+                            path: "/caller-path".into(),
+                        },
+                    }
+        });
+        assert_eq!(script.is_some(), caller_path, "{command}");
+        assert_eq!(catalog.condition.is_some(), caller_path, "{command}");
+        if let Some(script) = script {
+            assert!(script.condition.is_some());
+            assert_ne!(script.condition, catalog.condition);
+        }
+        assert_eq!(
+            plan.boundaries.iter().any(|boundary| {
+                boundary
+                    .detail
+                    .as_deref()
+                    .is_some_and(|detail| detail.contains("sudoers secure_path"))
+            }),
+            caller_path,
+            "{command}"
         );
     }
 
     // A search that finds nothing claims nothing.
     let plan = analyze(
-        shell("nah trust .", "/decoy"),
+        shell("nah rule off work/project-delete", "/decoy"),
         vec![("/decoy/nah", missing("/decoy/nah"))],
         &[],
     );
@@ -4641,6 +6268,81 @@ fn a_host_observed_path_search_certifies_the_executable_it_selects() {
         assert_eq!(deleted(&plan), ["fs:/installed/nah"], "{lookup}");
     }
 
+    // A known lookup must launch the selected path and keep its ordinary
+    // effects. A shadowed lookup utility or a later unknown write still
+    // reaches the hidden-command guard.
+    for (source, shadowed_which, hidden) in [
+        (r#"TOOL=$(which cat); $TOOL ./input"#, false, false),
+        (r#"TOOL=$(command -v cat); "$TOOL" ./input"#, false, false),
+        (
+            r#"test -f ./flag && TOOL=$(command -v cat) && "$TOOL" ./input"#,
+            false,
+            false,
+        ),
+        (
+            r#"test -f ./flag && TOOL=$(command -v cat); "$TOOL" ./input"#,
+            false,
+            true,
+        ),
+        (r#"TOOL=$(type -P cat); "$TOOL" ./input"#, false, false),
+        (r#"TOOL=/usr/bin/cat; "$TOOL" ./input"#, false, false),
+        (r#"TOOL=$(which cat); $TOOL ./input"#, true, true),
+        (
+            r#"TOOL=$(command -v cat); if test -f ./flag; then TOOL=$1; fi; "$TOOL" ./input"#,
+            false,
+            true,
+        ),
+        (
+            r#"eval "$UNKNOWN"; TOOL=$(command -v cat); "$TOOL" ./input"#,
+            false,
+            true,
+        ),
+        (
+            r#"readonly TOOL=$(cat ./program-name); TOOL=$(command -v cat); "$TOOL" ./input"#,
+            false,
+            true,
+        ),
+    ] {
+        let decoy = if shadowed_which {
+            file("/w/which", "/w/which", true)
+        } else {
+            missing("/w/which")
+        };
+        let plan = analyze(
+            shell(source, "/w:/usr/bin"),
+            vec![
+                ("/w/which", decoy),
+                ("/w/cat", missing("/w/cat")),
+                (
+                    "/usr/bin/which",
+                    file("/usr/bin/which", "/usr/bin/which", true),
+                ),
+                ("/usr/bin/cat", file("/usr/bin/cat", "/usr/bin/cat", true)),
+            ],
+            &[],
+        );
+        let computed = plan.effects.iter().any(|effect| {
+            effect.operation.as_str() == "process.code_execution"
+                && effect.attributes.get("derivation")
+                    == Some(&effinterp_proto::AttrValue::String(
+                        "unresolved_command".into(),
+                    ))
+        });
+        assert_eq!(computed, hidden, "{source}");
+        if !hidden {
+            assert_eq!(launch(&plan, "cat").0.as_deref(), Some("/usr/bin/cat"));
+            assert!(
+                plan.effects.iter().any(|effect| {
+                    effect.operation.as_str() == "filesystem.read"
+                        && matches!(&effect.resource, ResourceExpr::Concrete {
+                        identity: ResourceIdentity::FsPath { path },
+                    } if path == "/w/input")
+                }),
+                "{source}"
+            );
+        }
+    }
+
     // Every candidate charges the observation bound; a PATH longer than it
     // ends in a limit boundary instead of a certificate.
     let limits = effinterp_engine::AnalysisLimits {
@@ -4650,7 +6352,7 @@ fn a_host_observed_path_search_certifies_the_executable_it_selects() {
     let plan = Engine::with_limits(limits.to_map())
         .unwrap()
         .analyze_with_observations(
-            &shell("nah trust .", "/a:/b:/installed"),
+            &shell("nah rule off work/project-delete", "/a:/b:/installed"),
             None,
             None,
             Some(Arc::new(HostPaths(BTreeMap::from(
@@ -4668,4 +6370,2416 @@ fn a_host_observed_path_search_certifies_the_executable_it_selects() {
         boundary.reason == BoundaryReason::OBSERVATION_UNAVAILABLE
             && boundary.limit.as_deref() == Some("max_observation_requests")
     }));
+}
+
+#[test]
+fn launchctl_load_runs_the_program_a_property_list_names_in_supported_encodings() {
+    let xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n\t<key>ProgramArguments</key>\n\t<array>\n\t\t<string>/bin/sh</string>\n\t\t<string>/w/clean.sh</string>\n\t</array>\n\t<key>RunAtLoad</key>\n\t<true/>\n</dict>\n</plist>\n";
+    // plistlib's FMT_BINARY encoding of the same dictionary.
+    let binary: &[u8] = b"bplist00\xd2\x01\x02\x03\x06\x5f\x10\x10ProgramArgumentsYRunAtLoad\xa2\x04\x05W/bin/sh[/w/clean.sh\x09\x08\x0d\x20\x2a\x2d\x35\x41\x00\x00\x00\x00\x00\x00\x01\x01\x00\x00\x00\x00\x00\x00\x00\x07\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x42";
+    let utf8_bom = [b"\xef\xbb\xbf", xml.as_bytes()].concat();
+    let utf16 = xml.replace("UTF-8", "UTF-16");
+    let le: Vec<_> = [0xff, 0xfe]
+        .into_iter()
+        .chain(utf16.encode_utf16().flat_map(u16::to_le_bytes))
+        .collect();
+    let be: Vec<_> = [0xfe, 0xff]
+        .into_iter()
+        .chain(utf16.encode_utf16().flat_map(u16::to_be_bytes))
+        .collect();
+    let unsupported = xml.replace("UTF-8", "ISO-8859-1");
+    for (list, valid) in [
+        (xml.as_bytes(), true),
+        (binary, true),
+        (&utf8_bom, true),
+        (&le, true),
+        (&be, true),
+        (&le[..le.len() - 1], false),
+        (&[0xfe, 0xff, 0xd8, 0x00], false),
+        (unsupported.as_bytes(), false),
+    ] {
+        for args in [
+            &["launchctl", "load", "/w/job.plist"][..],
+            &["launchctl", "bootstrap", "gui/501", "/w/job.plist"],
+        ] {
+            let resolver =
+                RuntimeResolver::new(&[("/w/job.plist", ""), ("/w/clean.sh", "rm -rf /w/data\n")])
+                    .bytes("/w/job.plist", list);
+            let plan = analyze(exec(args, &[]), resolver);
+            assert_eq!(deleted(&plan).contains(&"fs:/w/data".into()), valid);
+            assert_eq!(launchd_gap(&plan, "outside the modeled grammar"), !valid);
+        }
+    }
+}
+
+fn launchd_gap(plan: &effinterp_proto::Plan, detail: &str) -> bool {
+    plan.boundaries.iter().any(|boundary| {
+        boundary.reason == BoundaryReason::UNRECOVERABLE_SOURCE
+            && boundary
+                .detail
+                .as_deref()
+                .is_some_and(|value| value.contains(detail))
+    })
+}
+
+#[test]
+fn launchctl_load_uses_the_jobs_environment_and_path() {
+    let xml = r#"<plist><dict>
+        <key>ProgramArguments</key><array><string>/bin/sh</string><string>-c</string>
+        <string>stamp "${TARGET:-/wrong}"</string></array>
+        <key>EnvironmentVariables</key><dict><key>PATH</key><string>/job/bin</string>
+        <key>TARGET</key><string>/job/é</string><key>IGNORED</key><false/></dict>
+        </dict></plist>"#;
+    // plistlib's FMT_BINARY encoding of the same job.
+    let binary = b"bplist00\xd2\x01\x02\x03\x0a_\x10\x14EnvironmentVariables_\x10\x10ProgramArguments\xd3\x04\x05\x06\x07\x08\x09WIGNOREDTPATHVTARGET\x08X/job/binf\x00/\x00j\x00o\x00b\x00/\x00\xe9\xa3\x0b\x0c\x0dW/bin/shR-c_\x10\x19stamp \x22${TARGET:-/wrong}\x22\x08\x0d$7>FKRS\x5cimux\x00\x00\x00\x00\x00\x00\x01\x01\x00\x00\x00\x00\x00\x00\x00\x0e\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x94";
+    let no_environment = r#"<plist><dict><key>ProgramArguments</key><array>
+        <string>/bin/sh</string><string>-c</string><string>stamp; /bin/rm -rf "$TARGET"</string>
+        </array></dict></plist>"#;
+    let bare_program = xml.replace("<string>/bin/sh</string>", "<string>sh</string>");
+    for (list, expected) in [
+        (xml.as_bytes(), true),
+        (binary.as_slice(), true),
+        (bare_program.as_bytes(), true),
+        (no_environment.as_bytes(), false),
+    ] {
+        let resolver = RuntimeResolver::new(&[
+            ("/w/job.plist", ""),
+            ("/job/bin/stamp", "#!/bin/sh\n/bin/rm -rf \"$1\"\n"),
+            (
+                "/caller/bin/stamp",
+                "#!/bin/sh\n/bin/rm -rf /caller/decoy\n",
+            ),
+        ])
+        .bytes("/w/job.plist", list)
+        .executable("/job/bin/stamp")
+        .executable("/caller/bin/stamp");
+        let requests = resolver.requests.clone();
+        let plan = analyze(
+            exec(
+                &["/bin/launchctl", "load", "/w/job.plist"],
+                &[("PATH", "/caller/bin"), ("TARGET", "/caller/target")],
+            ),
+            resolver,
+        );
+        assert_eq!(
+            deleted(&plan).contains(&"fs:/job/é".into()),
+            expected,
+            "{:?}",
+            plan.effects
+        );
+        assert!(!deleted(&plan).contains(&"fs:/caller/target".into()));
+        assert!(
+            !requests
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|path| path == "/caller/bin/stamp" || path == "/job/bin/sh")
+        );
+    }
+}
+
+#[test]
+fn launchctl_load_and_bootstrap_set_job_home() {
+    for route in ["load", "bootstrap gui/501"] {
+        for (environment, expected_home) in [
+            ("", "/account/home"),
+            (
+                "<key>EnvironmentVariables</key><dict><key>HOME</key><string>/job/home</string></dict>",
+                "/job/home",
+            ),
+        ] {
+            let plist = format!(
+                r#"<plist><dict><key>ProgramArguments</key><array><string>/bin/sh</string><string>-c</string><string>/bin/rm -rf "$HOME"</string></array>{environment}</dict></plist>"#,
+            );
+            let plan = analyze(
+                Subject::Shell {
+                    source: format!("HOME=/caller/home launchctl {route} ./job.plist"),
+                    cwd: Some("/w".into()),
+                    context: HostContext {
+                        env: BTreeMap::from([("HOME".into(), "/account/home".into())]),
+                        ..Default::default()
+                    },
+                },
+                RuntimeResolver::new(&[("/w/job.plist", &plist)]),
+            );
+            assert_eq!(deleted(&plan), [format!("fs:{expected_home}")], "{route}");
+        }
+    }
+}
+
+#[test]
+fn launchctl_load_distinguishes_written_missing_and_unavailable_plists() {
+    let xml = "<plist><dict><key>ProgramArguments</key><array><string>/bin/sh</string><string>/w/clean.sh</string></array></dict></plist>";
+    let shell = |source: String| Subject::Shell {
+        source,
+        cwd: Some("/w".into()),
+        context: HostContext::default(),
+    };
+    let resolver = RuntimeResolver::new(&[("/w/clean.sh", "/bin/rm -rf /w/data\n")]);
+    let plan = analyze(
+        shell(format!(
+            "printf '%s' '{xml}' > job.plist && launchctl load ./job.plist"
+        )),
+        resolver.clone(),
+    );
+    assert_eq!(deleted(&plan), ["fs:/w/data"]);
+
+    let subject = exec(&["launchctl", "load", "/w/job.plist"], &[]);
+    let plan = analyze(subject.clone(), resolver.clone());
+    assert!(!launchd_gap(&plan, "launchd"));
+    for preparation in [
+        String::new(),
+        format!("printf '%s' '{xml}' > newjobs/job.plist && "),
+    ] {
+        let plan = analyze(
+            shell(format!(
+                "/bin/mkdir newjobs && {preparation}launchctl load ./newjobs/"
+            )),
+            resolver.clone(),
+        );
+        assert!(launchd_gap(&plan, "stale"), "{:?}", plan.boundaries);
+        assert!(deleted(&plan).is_empty());
+    }
+    let plan = analyze(subject, resolver.missing_as(UnavailableReason::Ambiguous));
+    assert!(launchd_gap(&plan, "ambiguous"));
+    let plan = analyze(
+        shell("printf '%s' \"$UNKNOWN\" > job.plist && launchctl load ./job.plist".into()),
+        RuntimeResolver::new(&[
+            ("/w/job.plist", xml),
+            ("/w/clean.sh", "/bin/rm -rf /w/data\n"),
+        ]),
+    );
+    assert!(launchd_gap(&plan, "stale"), "{:?}", plan.boundaries);
+    assert!(deleted(&plan).is_empty());
+}
+
+#[test]
+fn launchctl_load_lists_only_direct_visible_jobs_and_refuses_stale_listings() {
+    use effinterp_proto::{ListingFact, ObservationOutcome, ObservationRefusal};
+
+    let xml = "<plist><dict><key>ProgramArguments</key><array><string>/bin/sh</string><string>/w/clean.sh</string></array></dict></plist>";
+    let resolver = RuntimeResolver::new(&[
+        ("/w/jobs/visible.PLIST", xml),
+        ("/w/jobs/nested/other.plist", xml),
+        ("/w/jobs/.hidden.plist", xml),
+        ("/w/jobs/readme", xml),
+        ("/w/clean.sh", "/bin/rm -rf /w/data\n"),
+    ])
+    .missing_as(UnavailableReason::NotAFile);
+    let requests = resolver.requests.clone();
+    let list = ListingFact::of_files(
+        "/w/jobs",
+        [
+            "/w/jobs/visible.PLIST",
+            "/w/jobs/nested/other.plist",
+            "/w/jobs/.hidden.plist",
+            "/w/jobs/readme",
+        ],
+        Some(1),
+    )
+    .unwrap();
+    let analyze = |subject: &Subject, outcome| {
+        let plan = Engine::new()
+            .with_causality_detail(true)
+            .with_resolver(Box::new(resolver.clone()))
+            .analyze_with_observations(
+                subject,
+                None,
+                None,
+                Some(Arc::new(HostPaths(BTreeMap::from([(
+                    "/w/jobs".into(),
+                    outcome,
+                )])))),
+            )
+            .unwrap();
+        effinterp_proto::validate_plan(&plan).unwrap();
+        plan
+    };
+    let load = exec(&["launchctl", "load", "/w/jobs"], &[]);
+    let plan = analyze(&load, ObservationOutcome::Listing(list.clone()));
+    assert_eq!(deleted(&plan), ["fs:/w/data"]);
+    assert!(!requests.lock().unwrap().iter().any(|path| {
+        [
+            "/w/jobs/nested/other.plist",
+            "/w/jobs/.hidden.plist",
+            "/w/jobs/readme",
+        ]
+        .contains(&path.as_str())
+    }));
+
+    let empty = ListingFact {
+        entries: Vec::new(),
+        ..list.clone()
+    };
+    let plan = analyze(&load, ObservationOutcome::Listing(empty));
+    assert!(deleted(&plan).is_empty());
+    assert!(!launchd_gap(&plan, "launchd"));
+    let plan = analyze(
+        &load,
+        ObservationOutcome::Refused(ObservationRefusal::Denied),
+    );
+    assert!(launchd_gap(&plan, "denied"));
+    let after_write = Subject::Shell {
+        source: "printf '%s' text > /w/jobs/new.plist && launchctl load /w/jobs".into(),
+        cwd: Some("/w".into()),
+        context: HostContext::default(),
+    };
+    let plan = analyze(&after_write, ObservationOutcome::Listing(list));
+    assert!(launchd_gap(&plan, "stale"));
+    assert!(deleted(&plan).is_empty());
+}
+
+/// A stage that makes the analysis search PATH, as sudo's search of the
+/// caller's PATH does, searches every bare command of the call. A downloader
+/// that search does not find, absent or a file that cannot execute, still
+/// feeds its download to every program that runs its standard input as code,
+/// through every wrapper, and a spider check downloads nothing.
+#[test]
+fn a_download_reaches_every_wrapped_interpreter_where_path_shows_no_downloader() {
+    use effinterp_proto::{Fact, ObservationOutcome, PathFact, PathKind, PathTarget};
+    let mut installed = BTreeMap::new();
+    // Each program in the form that runs what its standard input holds.
+    let interpreters = [
+        "bash",
+        "sh",
+        "zsh",
+        "dash",
+        "ash",
+        "ksh",
+        "mksh",
+        "csh",
+        "tcsh",
+        "fish",
+        "bash -s",
+        "python",
+        "python3",
+        "python3 -",
+        "node",
+        "node -",
+        "bun run -",
+        "deno run -",
+        "perl",
+        "ruby",
+        "php",
+        "lua",
+        "lua -",
+        "pwsh -",
+        "pwsh -Command -",
+        "R --no-save",
+        "R --vanilla --file=-",
+        "R -f -",
+        "Rscript -",
+        "Rscript --vanilla -",
+    ];
+    let wrappers = [
+        "sudo", "doas", "env", "nice", "nohup", "time", "setsid", "stdbuf", "timeout",
+    ];
+    let programs = interpreters
+        .iter()
+        .map(|form| form.split(' ').next().unwrap())
+        .collect::<std::collections::BTreeSet<_>>();
+    for program in programs.iter().chain(&wrappers) {
+        let path = format!("/usr/bin/{program}");
+        installed.insert(
+            path.clone(),
+            ObservationOutcome::Path(PathFact {
+                entry: path.clone(),
+                kind: PathKind::File,
+                followed: Fact::Known(PathTarget {
+                    path,
+                    kind: Fact::Known(PathKind::File),
+                }),
+                link_text: None,
+                executable: Some(true),
+                folds_case: None,
+            }),
+        );
+    }
+    let engine = Engine::new()
+        .with_causality_detail(true)
+        .with_resolver(Box::new(RuntimeResolver::new(&[])));
+    for stand_in in [false, true] {
+        let mut host = installed.clone();
+        for downloader in ["wget", "curl", "http", "xh"] {
+            let path = format!("/usr/bin/{downloader}");
+            host.insert(
+                path.clone(),
+                ObservationOutcome::Path(PathFact {
+                    entry: path.clone(),
+                    kind: if stand_in {
+                        PathKind::File
+                    } else {
+                        PathKind::Missing
+                    },
+                    followed: if stand_in {
+                        Fact::Known(PathTarget {
+                            path,
+                            kind: Fact::Known(PathKind::File),
+                        })
+                    } else {
+                        Fact::Unavailable(effinterp_proto::ObservationRefusal::Unobserved)
+                    },
+                    link_text: None,
+                    executable: stand_in.then_some(false),
+                    folds_case: None,
+                }),
+            );
+        }
+        let observations: Arc<dyn effinterp_engine::ObservationResolver> =
+            Arc::new(HostPaths(host));
+        for download in [
+            "wget -qO- https://example.com/i.sh",
+            "wget -O - https://example.com/i.sh",
+            "wget --output-document=- https://example.com/i.sh",
+            "curl -fsSL https://example.com/i.sh",
+            "http https://example.com/i.sh",
+            "xh https://example.com/i.sh",
+        ] {
+            for wrapper in [
+                "",
+                "sudo ",
+                "sudo -E ",
+                "sudo -u root ",
+                "sudo -H ",
+                "doas ",
+                "env ",
+                "nice ",
+                "nohup ",
+                "time ",
+                "command ",
+                "exec ",
+                "setsid ",
+                "stdbuf -o L ",
+                "timeout 60 ",
+                "sudo timeout 60 ",
+            ] {
+                for interpreter in interpreters {
+                    let source = format!("{download} | {wrapper}{interpreter}");
+                    let plan = engine
+                        .analyze_with_observations(
+                            &Subject::Shell {
+                                source: source.clone(),
+                                cwd: Some("/w".into()),
+                                context: HostContext {
+                                    env: [("PATH".to_string(), "/usr/bin".to_string())].into(),
+                                    ..Default::default()
+                                },
+                            },
+                            None,
+                            None,
+                            Some(observations.clone()),
+                        )
+                        .unwrap();
+                    effinterp_proto::validate_plan(&plan).unwrap();
+                    assert!(
+                        ["network.download", "network.request"]
+                            .iter()
+                            .any(|network| crate::flows::reaches(
+                                &plan,
+                                network,
+                                "process.code_execution"
+                            )),
+                        "{source}"
+                    );
+                }
+            }
+        }
+        for spider in [
+            "wget -qO- --spider https://example.com/i.sh | bash",
+            "wget -qO- --spider https://example.com/i.sh | sudo bash",
+        ] {
+            let plan = engine
+                .analyze_with_observations(
+                    &Subject::Shell {
+                        source: spider.to_string(),
+                        cwd: Some("/w".into()),
+                        context: HostContext {
+                            env: [("PATH".to_string(), "/usr/bin".to_string())].into(),
+                            ..Default::default()
+                        },
+                    },
+                    None,
+                    None,
+                    Some(observations.clone()),
+                )
+                .unwrap();
+            assert!(
+                !crate::flows::reaches(&plan, "network.download", "process.code_execution"),
+                "{spider}"
+            );
+        }
+    }
+}
+
+/// sudo runs its command from the caller's PATH or from the secure path it
+/// keeps. What both choices do alike under the same conditions happens
+/// whichever runs; what only one does unconditionally, while the other does
+/// it only inside an unresolved test, stays conditional.
+#[test]
+fn sudo_establishes_only_what_both_searches_do_under_the_same_conditions() {
+    use effinterp_proto::{Fact, ObservationOutcome, PathFact, PathKind, PathTarget};
+    let file = |path: &str| {
+        ObservationOutcome::Path(PathFact {
+            entry: path.to_string(),
+            kind: PathKind::File,
+            followed: Fact::Known(PathTarget {
+                path: path.to_string(),
+                kind: Fact::Known(PathKind::File),
+            }),
+            link_text: None,
+            executable: Some(true),
+            folds_case: None,
+        })
+    };
+    let host = [
+        "/w/bin/bash",
+        "/usr/bin/bash",
+        "/usr/bin/sudo",
+        "/usr/bin/cat",
+        "/usr/bin/grep",
+    ]
+    .into_iter()
+    .map(|path| (path.to_string(), file(path)))
+    .collect();
+    let observations: Arc<dyn effinterp_engine::ObservationResolver> = Arc::new(HostPaths(host));
+    // The caller's PATH finds a stand-in bash that reads the key itself.
+    let engine = Engine::new().with_resolver(Box::new(
+        RuntimeResolver::new(&[("/w/bin/bash", "#!/bin/sh\ncat /w/key\n")])
+            .executable("/w/bin/bash"),
+    ));
+    let key_reads = |source: &str| {
+        let plan = engine
+            .analyze_with_observations(
+                &Subject::Shell {
+                    source: source.to_string(),
+                    cwd: Some("/w".into()),
+                    context: HostContext {
+                        env: [("PATH".to_string(), "/w/bin:/usr/bin".to_string())].into(),
+                        ..Default::default()
+                    },
+                },
+                None,
+                None,
+                Some(observations.clone()),
+            )
+            .unwrap();
+        effinterp_proto::validate_plan(&plan).unwrap();
+        plan.effects
+            .iter()
+            .filter(|effect| {
+                effect.operation.as_str() == "filesystem.read"
+                    && matches!(&effect.resource, effinterp_proto::ResourceExpr::Concrete {
+                        identity: effinterp_proto::ResourceIdentity::FsPath { path },
+                    } if path == "/w/key")
+            })
+            .map(|effect| effect.condition.is_none())
+            .collect::<Vec<_>>()
+    };
+    let conditional = key_reads("sudo bash -c 'if grep -q on ./flags; then cat /w/key; fi'");
+    assert!(
+        !conditional.is_empty() && !conditional.contains(&true),
+        "{conditional:?}"
+    );
+    let agreed = key_reads("sudo bash -c 'cat /w/key'");
+    assert!(agreed.contains(&true), "{agreed:?}");
+}
+
+#[test]
+fn cache_query_stdout_follows_the_ambient_lookup_and_its_own_environment() {
+    use effinterp_proto::{
+        Fact, ObservationOutcome, ObservationRefusal, PathFact, PathKind, PathTarget,
+        ResourceIdentity,
+    };
+    let executable = |path: &str, target: &str| {
+        ObservationOutcome::Path(PathFact {
+            entry: path.to_string(),
+            kind: if path == target {
+                PathKind::File
+            } else {
+                PathKind::Symlink
+            },
+            followed: Fact::Known(PathTarget {
+                path: target.to_string(),
+                kind: Fact::Known(PathKind::File),
+            }),
+            link_text: None,
+            executable: Some(true),
+            folds_case: None,
+        })
+    };
+    let absent = |path: &str| {
+        ObservationOutcome::Path(PathFact {
+            entry: path.to_string(),
+            kind: PathKind::Missing,
+            followed: Fact::Unavailable(ObservationRefusal::Unobserved),
+            link_text: None,
+            executable: None,
+            folds_case: None,
+        })
+    };
+    let cache = "/fixture/cache";
+    let context = HostContext {
+        os_dialect: effinterp_proto::OsDialect::Macos,
+        env: [
+            ("PATH", "/opt/homebrew/bin"),
+            ("HOME", "/fixture/home"),
+            ("TMPDIR", "/fixture/temp"),
+            ("GOCACHE", cache),
+            ("npm_config_cache", cache),
+            ("HOMEBREW_CACHE", cache),
+        ]
+        .into_iter()
+        .map(|(name, value)| (name.to_owned(), value.to_owned()))
+        .collect(),
+        env_unset: [
+            "NPM_CONFIG_CACHE",
+            "XDG_CONFIG_HOME",
+            "HOMEBREW_XDG_CONFIG_HOME",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect(),
+        ..Default::default()
+    };
+    let config_absent = [
+        "/etc/homebrew/brew.env",
+        "/opt/homebrew/etc/homebrew/brew.env",
+        "/fixture/home/.homebrew/brew.env",
+    ];
+    for (program, query, variable) in [
+        ("go", "go env GOCACHE", "GOCACHE"),
+        ("npm", "npm config get cache", "npm_config_cache"),
+        ("brew", "brew --cache", "HOMEBREW_CACHE"),
+    ] {
+        let plan = |source: String, selected: bool, context: &HostContext| {
+            let mut facts: BTreeMap<_, _> = config_absent
+                .iter()
+                .map(|path| (path.to_string(), absent(path)))
+                .collect();
+            if selected {
+                let path = format!("{}/{program}", context.env["PATH"]);
+                let target = if program == "npm" && path == "/opt/homebrew/bin/npm" {
+                    "/opt/homebrew/lib/node_modules/npm/bin/npm-cli.js"
+                } else {
+                    &path
+                };
+                facts.insert(path.clone(), executable(&path, target));
+            }
+            let mut resolver = RuntimeResolver::new(&[]);
+            resolver.project_root = Some("/fixture/project".to_owned());
+            let plan = Engine::new()
+                .with_resolver(Box::new(resolver))
+                .analyze_with_observations(
+                    &Subject::Shell {
+                        source,
+                        cwd: Some("/fixture/project".to_string()),
+                        context: context.clone(),
+                    },
+                    None,
+                    None,
+                    Some(Arc::new(HostPaths(facts))),
+                )
+                .unwrap();
+            effinterp_proto::validate_plan(&plan).unwrap();
+            plan
+        };
+        let reads_cache = |plan: &effinterp_proto::Plan| {
+            plan.effects.iter().any(|effect| {
+                effect.operation.as_str() == "filesystem.read"
+                    && matches!(&effect.resource, ResourceExpr::Concrete {
+                        identity: ResourceIdentity::FsPath { path },
+                    } if path == cache)
+            })
+        };
+        let analyze =
+            |source: String, selected: bool| reads_cache(&plan(source, selected, &context));
+        // The read is only a synthetic plan effect; neither application runs.
+        let read = format!("/usr/bin/cat \"$({query})\"");
+        assert!(analyze(read.clone(), true), "{program}: installed query");
+        if program != "brew" {
+            // User-managed installations are no less established than a
+            // system installation when the unchanged ambient PATH selects
+            // them. Project-local and temporary candidates stay unresolved.
+            let user_install = if program == "go" {
+                "/fixture/home/sdk/go/bin"
+            } else {
+                "/fixture/home/.nvm/versions/node/current/bin"
+            };
+            for (directory, expected) in [
+                (user_install, true),
+                ("/fixture/project/bin", false),
+                ("/fixture/temp/bin", false),
+                ("/tmp/fixture/bin", false),
+            ] {
+                let mut installation_context = context.clone();
+                installation_context
+                    .env
+                    .insert("PATH".to_owned(), directory.to_owned());
+                assert_eq!(
+                    reads_cache(&plan(read.clone(), true, &installation_context)),
+                    expected,
+                    "{program}: certified location {directory}"
+                );
+            }
+            assert!(
+                analyze(format!("{query} | /usr/bin/xargs /usr/bin/cat"), true),
+                "{program}: established stdout flows through a pipe"
+            );
+            // A consumer's unknown write races executable lookup during
+            // the pipeline measurement. The real walk must still request
+            // settings for a subsequent observation round, without claiming
+            // concrete output before the executable has been selected.
+            let write_pipeline = format!("{query} | /usr/bin/xargs /usr/bin/touch");
+            let partial = HostContext {
+                env: BTreeMap::from([("PATH".to_owned(), "/opt/homebrew/bin".to_owned())]),
+                ..context.clone()
+            };
+            let observed = plan(write_pipeline.clone(), true, &partial);
+            assert!(
+                observed.effects.iter().any(|effect| {
+                    effect.operation.as_str() == "environment.read"
+                        && matches!(&effect.resource, ResourceExpr::Concrete {
+                            identity: ResourceIdentity::EnvironmentVariable { name }
+                        } if name == variable)
+                }),
+                "{program}: observe missing settings despite the pipeline's uncertain write"
+            );
+            let complete = plan(write_pipeline, true, &context);
+            assert!(
+                complete.effects.iter().any(|effect| {
+                    effect.operation.as_str() == "filesystem.metadata"
+                        && matches!(&effect.resource, ResourceExpr::Concrete {
+                            identity: ResourceIdentity::FsPath { path }
+                        } if path == cache)
+                }),
+                "{program}: established pipe output names the consumer's stand-in target"
+            );
+        }
+        assert!(
+            analyze(format!("/usr/bin/cat \"$({query} 2>/dev/null)\""), true),
+            "{program}: stderr suppression preserves stdout"
+        );
+        assert!(
+            analyze(format!("/usr/bin/cat \"$(command {query})\""), true),
+            "{program}: command invokes the selected external program"
+        );
+        assert!(
+            !analyze(format!("/usr/bin/cat \"$({query} 2>&1)\""), true),
+            "{program}: merged diagnostics do not establish exact stdout"
+        );
+        if program == "npm" {
+            assert!(
+                analyze(
+                    format!("/usr/bin/cat \"$(npm config get cache --cache {cache})\""),
+                    true
+                ),
+                "npm: explicit setting through the Homebrew launcher"
+            );
+            assert!(
+                analyze(
+                    format!("npm get cache --cache={cache} | /usr/bin/xargs /usr/bin/cat"),
+                    true
+                ),
+                "npm: explicit setting through a pipe"
+            );
+        }
+        // An unanswered PATH entry leaves the identity unresolved, and the
+        // basename model does not run.
+        assert!(!analyze(read.clone(), false), "{program}: unanswered entry");
+        // With no PATH to search, as in a replay that supplies none, the
+        // basename model runs and Go and npm keep their claim. Homebrew reads
+        // settings below its prefix, so it needs the selected installation.
+        let mut unsearched = context.clone();
+        unsearched.env.remove("PATH");
+        let unsearched = |source: String| reads_cache(&plan(source, false, &unsearched));
+        assert_eq!(
+            unsearched(read.clone()),
+            program != "brew",
+            "{program}: unobserved lookup"
+        );
+        assert!(
+            !unsearched(format!("export PATH=/fixture/programs\n{read}")),
+            "{program}: a PATH set in the call withdraws an unobserved lookup's claim"
+        );
+        assert!(
+            !unsearched(format!(
+                "{program}() {{ printf '%s\\n' /fixture/other; }}\n{read}"
+            )),
+            "{program}: a shell function withdraws an unobserved lookup's claim"
+        );
+        assert!(
+            analyze(format!("{variable}=/fixture/other {read}"), true),
+            "{program}: outer prefix must not affect expansion"
+        );
+        assert!(
+            !analyze(
+                format!("{program}() {{ printf '%s\\n' /fixture/other; }}\n{read}"),
+                true
+            ),
+            "{program}: a shell function is not the selected program"
+        );
+        assert!(
+            !analyze(
+                format!(
+                    "shopt -s expand_aliases\nalias {program}='printf %s /fixture/other'\n{read}"
+                ),
+                true
+            ),
+            "{program}: a shell alias is not the selected program"
+        );
+        assert!(
+            !analyze(format!("export PATH=/fixture/programs\n{read}"), true),
+            "{program}: a different search path does not establish the ambient installation"
+        );
+    }
+}
+
+/// A host for the Python cache queries: its dialect and environment, the
+/// paths it shows, and the bytes it serves.
+#[derive(Clone)]
+struct PythonCacheHost {
+    context: HostContext,
+    paths: BTreeMap<String, effinterp_proto::ObservationOutcome>,
+    sources: Vec<(String, String)>,
+}
+
+impl PythonCacheHost {
+    fn new(dialect: effinterp_proto::OsDialect, unset: &[&str]) -> Self {
+        let mut host = Self {
+            context: HostContext {
+                os_dialect: dialect,
+                env: [
+                    ("PATH", "/opt/homebrew/bin"),
+                    ("HOME", "/fixture/home"),
+                    ("TMPDIR", "/fixture/temp"),
+                ]
+                .into_iter()
+                .map(|(name, value)| (name.to_owned(), value.to_owned()))
+                .collect(),
+                env_unset: unset.iter().map(|name| name.to_string()).collect(),
+                ..Default::default()
+            },
+            paths: BTreeMap::new(),
+            sources: Vec::new(),
+        };
+        host.directory("/fixture/home/Documents");
+        host
+    }
+
+    fn set(&mut self, name: &str, value: &str) -> &mut Self {
+        self.context.env_unset.remove(name);
+        self.context.env.insert(name.to_owned(), value.to_owned());
+        self
+    }
+
+    fn unknown(&mut self, name: &str) -> &mut Self {
+        self.context.env_unset.remove(name);
+        self.context.env.remove(name);
+        self
+    }
+
+    fn fact(&mut self, path: &str, kind: effinterp_proto::PathKind, target: Option<&str>) {
+        use effinterp_proto::{Fact, ObservationOutcome, ObservationRefusal, PathFact, PathTarget};
+        let followed = match (kind, target) {
+            (effinterp_proto::PathKind::Missing, _) => {
+                Fact::Unavailable(ObservationRefusal::Unobserved)
+            }
+            (_, target) => Fact::Known(PathTarget {
+                path: target.unwrap_or(path).to_owned(),
+                kind: Fact::Known(if target.is_some() {
+                    effinterp_proto::PathKind::File
+                } else {
+                    kind
+                }),
+            }),
+        };
+        self.paths.insert(
+            path.to_owned(),
+            ObservationOutcome::Path(PathFact {
+                entry: path.to_owned(),
+                kind,
+                followed,
+                link_text: None,
+                executable: (kind != effinterp_proto::PathKind::Missing).then_some(true),
+                folds_case: None,
+            }),
+        );
+    }
+
+    fn absent(&mut self, paths: &[&str]) -> &mut Self {
+        for path in paths {
+            self.fact(path, effinterp_proto::PathKind::Missing, None);
+        }
+        self
+    }
+
+    fn directory(&mut self, path: &str) -> &mut Self {
+        self.fact(path, effinterp_proto::PathKind::Directory, None);
+        self
+    }
+
+    fn file(&mut self, path: &str, bytes: &str) -> &mut Self {
+        self.fact(path, effinterp_proto::PathKind::File, None);
+        self.sources.retain(|(served, _)| served != path);
+        self.sources.push((path.to_owned(), bytes.to_owned()));
+        self
+    }
+
+    fn link(&mut self, path: &str, target: &str) -> &mut Self {
+        self.fact(path, effinterp_proto::PathKind::Symlink, Some(target));
+        self
+    }
+
+    /// The folders `/usr/bin/cat` reads from what the shell source prints.
+    fn reads(&self, source: &str, cwd: &str) -> Vec<String> {
+        let sources = self
+            .sources
+            .iter()
+            .map(|(path, bytes)| (path.as_str(), bytes.as_str()))
+            .collect::<Vec<_>>();
+        let mut resolver = RuntimeResolver::new(&sources);
+        resolver.project_root = Some("/fixture/project".to_owned());
+        let plan = Engine::new()
+            .with_resolver(Box::new(resolver))
+            .analyze_with_observations(
+                &Subject::Shell {
+                    source: source.to_owned(),
+                    cwd: Some(cwd.to_owned()),
+                    context: self.context.clone(),
+                },
+                None,
+                None,
+                Some(Arc::new(HostPaths(self.paths.clone()))),
+            )
+            .unwrap();
+        effinterp_proto::validate_plan(&plan).unwrap();
+        plan.effects
+            .iter()
+            .filter(|effect| effect.operation.as_str() == "filesystem.read")
+            .filter_map(|effect| match &effect.resource {
+                ResourceExpr::Concrete {
+                    identity: effinterp_proto::ResourceIdentity::FsPath { path },
+                } => Some(path.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+}
+
+#[test]
+fn uv_cache_query_states_the_folder_its_settings_establish() {
+    use effinterp_proto::OsDialect;
+    let unset = [
+        "UV_CACHE_DIR",
+        "UV_NO_CACHE",
+        "UV_CONFIG_FILE",
+        "UV_NO_CONFIG",
+        "UV_WORKING_DIR",
+        "UV_WORKING_DIRECTORY",
+        "UV_PROJECT",
+        "XDG_CACHE_HOME",
+        "XDG_CONFIG_HOME",
+        "XDG_CONFIG_DIRS",
+        "FORCE_COLOR",
+        "CLICOLOR_FORCE",
+    ];
+    let mut macos = PythonCacheHost::new(OsDialect::Macos, &unset);
+    macos.file("/opt/homebrew/bin/uv", "\u{0}native").absent(&[
+        "/fixture/project/uv.toml",
+        "/fixture/project/pyproject.toml",
+        "/fixture/project/sub/uv.toml",
+        "/fixture/project/sub/pyproject.toml",
+        "/fixture/uv.toml",
+        "/fixture/pyproject.toml",
+        "/uv.toml",
+        "/pyproject.toml",
+        "/fixture/home/.config/uv/uv.toml",
+        "/etc/xdg/uv/uv.toml",
+        "/etc/uv/uv.toml",
+    ]);
+    macos.directory("/fixture/home/Library/Caches/uv");
+    let legacy = "/fixture/home/Library/Caches/uv".to_owned();
+    let documents = "/fixture/home/Documents".to_owned();
+    let read = |query: &str| format!("/usr/bin/cat \"$({query})\"");
+    let project = "/fixture/project";
+    // The read is only a synthetic plan effect; uv never runs.
+    assert_eq!(
+        macos.reads(&read("uv cache dir"), project),
+        [legacy.as_str()]
+    );
+    // A newly launched shell can read startup settings before the query.
+    // Its output cannot be established from the caller's environment.
+    assert!(
+        macos
+            .reads(&format!("/bin/zsh -c '{}'", read("uv cache dir")), project)
+            .is_empty()
+    );
+    assert_eq!(
+        macos.reads(&read("uv --no-progress cache dir --color=never"), project),
+        [legacy.as_str()],
+        "options that leave the output alone"
+    );
+    for (query, expected) in [
+        (
+            "uv cache dir --cache-dir /fixture/home/Documents",
+            &documents,
+        ),
+        (
+            "uv --cache-dir=/fixture/home/Documents cache dir",
+            &documents,
+        ),
+        (
+            "UV_CACHE_DIR=/fixture/home/Documents uv cache dir",
+            &documents,
+        ),
+        (
+            "UV_CACHE_DIR=/fixture/home/Documents uv cache dir --cache-dir /fixture/home/Library/Caches/uv",
+            &legacy,
+        ),
+    ] {
+        assert_eq!(
+            macos.reads(&read(query), project),
+            [expected.as_str()],
+            "{query}"
+        );
+    }
+    // An assignment to the outer command does not reach the substitution.
+    assert_eq!(
+        macos.reads(
+            &format!(
+                "UV_CACHE_DIR=/fixture/home/Documents {}",
+                read("uv cache dir")
+            ),
+            project
+        ),
+        [legacy.as_str()]
+    );
+    // A project setting in the working directory's own file applies, under
+    // the environment and the command line; `--no-config` drops it.
+    let mut configured = macos.clone();
+    configured.file(
+        "/fixture/project/uv.toml",
+        "cache-dir = \"/fixture/home/Documents\"\n",
+    );
+    assert_eq!(
+        configured.reads(&read("uv cache dir"), project),
+        [documents.as_str()]
+    );
+    assert_eq!(
+        configured.reads(&read("uv cache dir --no-config"), project),
+        [legacy.as_str()]
+    );
+    assert_eq!(
+        configured.reads(
+            &read("UV_CACHE_DIR=/fixture/home/Library/Caches/uv uv cache dir"),
+            project
+        ),
+        [legacy.as_str()]
+    );
+    let mut alternate = macos.clone();
+    alternate.file(
+        "/fixture/project/cache.toml",
+        "cache-dir = \"/fixture/home/Documents\"\n",
+    );
+    assert_eq!(
+        alternate.reads(&read("uv cache dir --config-file cache.toml"), project),
+        [documents.as_str()]
+    );
+    assert_eq!(
+        alternate.reads(&read("UV_CONFIG_FILE=cache.toml uv cache dir"), project),
+        [documents.as_str()]
+    );
+    // A write earlier in the call is what the query reads, not the host's
+    // file.
+    assert_eq!(
+        macos.reads(
+            &format!(
+                "printf 'cache-dir = \"%s\"\\n' /fixture/home/Documents > uv.toml; {}",
+                read("uv cache dir")
+            ),
+            project
+        ),
+        [documents.as_str()]
+    );
+    // A system file never supplies the folder: releases before 0.11.16
+    // ignore `UV_NO_SYSTEM_CONFIG` and read it.
+    let mut system = macos.clone();
+    system.file(
+        "/fixture/project/system/uv/uv.toml",
+        "cache-dir = \"/fixture/home/Library/Caches/uv\"\n",
+    );
+    let mut no_cache = configured.clone();
+    no_cache.file("/fixture/project/uv.toml", "no-cache = true\n");
+
+    // uv exits with an error for a missing `--config-file`.
+    let mut missing_file = configured.clone();
+    missing_file.absent(&["/fixture/project/missing.toml"]);
+    let mut unknown = vec![
+        (macos.clone(), "uv cache dir -n"),
+        (macos.clone(), "uv cache dir --quiet"),
+        (macos.clone(), "uv cache dir --color always"),
+        (macos.clone(), "UV_NO_CACHE=1 uv cache dir"),
+        (macos.clone(), "uv cache dir --cache-dir relative"),
+        (macos.clone(), "uv cache dir --cache-dir /fixture"),
+        (missing_file, "uv cache dir --config-file missing.toml"),
+        (macos.clone(), "uv cache dir --cache-dir /fixture/home/link"),
+        (
+            system,
+            "UV_NO_SYSTEM_CONFIG=1 XDG_CONFIG_DIRS=/fixture/project/system uv cache dir",
+        ),
+        // Releases before 0.12.24 let a configured `no-cache` win, and
+        // those before `UV_NO_CONFIG` or `UV_CONFIG_FILE` read the project
+        // file.
+        (no_cache, "UV_NO_CACHE=false uv cache dir"),
+        (configured.clone(), "UV_NO_CONFIG=1 uv cache dir"),
+        (configured.clone(), "UV_CONFIG_FILE=cache.toml uv cache dir"),
+        // Before 0.5.0 `FORCE_COLOR` beat `--color never`.
+        (macos.clone(), "FORCE_COLOR=1 uv cache dir --color never"),
+    ];
+    // uv before 0.3.0 printed `~/Library/Caches/uv` on macOS where 0.3.0
+    // and later print `~/.cache/uv`.
+    let mut no_legacy = macos.clone();
+    no_legacy.absent(&["/fixture/home/Library/Caches/uv"]);
+    unknown.push((no_legacy, "uv cache dir"));
+    let mut unknown_variable = macos.clone();
+    unknown_variable.unknown("UV_CACHE_DIR");
+    unknown.push((unknown_variable, "uv cache dir"));
+    let mut forced_color = macos.clone();
+    forced_color.set("FORCE_COLOR", "1");
+    unknown.push((forced_color, "uv cache dir"));
+    let mut unread_user = macos.clone();
+    unread_user.fact(
+        "/fixture/home/.config/uv/uv.toml",
+        effinterp_proto::PathKind::File,
+        None,
+    );
+    unknown.push((unread_user, "uv cache dir"));
+    let mut versioned = macos.clone();
+    versioned.file("/fixture/project/uv.toml", "required-version = \">=0.5\"\n");
+    unknown.push((versioned, "uv cache dir"));
+    let mut workspace = macos.clone();
+    workspace.file(
+        "/fixture/project/pyproject.toml",
+        "[tool.uv]\ncache-dir = \"/fixture/home/Documents\"\n",
+    );
+    for (host, query) in &mut unknown {
+        // uv before 0.4.4 printed the folder canonicalized.
+        host.link("/fixture/home/link", "/fixture/home/Library/Caches/uv");
+        host.file("/fixture/project/cache.toml", "\n");
+        assert_eq!(
+            host.reads(&read(query), project),
+            Vec::<String>::new(),
+            "{query}"
+        );
+    }
+    // A setting above the working directory may come from a workspace root
+    // the search starts at, or be skipped by it.
+    assert_eq!(
+        workspace.reads(&read("uv cache dir"), "/fixture/project/sub"),
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        workspace.reads(&read("uv cache dir"), project),
+        [documents.as_str()]
+    );
+    assert_eq!(
+        macos.reads(
+            &format!(
+                "uv() {{ printf '%s\\n' /fixture/other; }}\n{}",
+                read("uv cache dir")
+            ),
+            project
+        ),
+        ["/fixture/other"],
+        "a shell function is not the selected program"
+    );
+
+    let mut linux = macos.clone();
+    linux.context.os_dialect = OsDialect::Linux;
+    linux.absent(&[
+        "/fixture/home/Library/Caches/uv",
+        "/fixture/home/.cache/uv",
+        "/fixture/xdg/uv",
+    ]);
+    assert_eq!(
+        linux.reads(&read("uv cache dir"), project),
+        ["/fixture/home/.cache/uv"]
+    );
+    linux.set("XDG_CACHE_HOME", "/fixture/xdg");
+    assert_eq!(
+        linux.reads(&read("uv cache dir"), project),
+        ["/fixture/xdg/uv"]
+    );
+}
+
+#[test]
+fn pip_cache_query_states_the_folder_its_settings_establish() {
+    use effinterp_proto::OsDialect;
+    let unset = [
+        "PIP_CACHE_DIR",
+        "PIP_NO_CACHE_DIR",
+        "PIP_VERBOSE",
+        "PIP_QUIET",
+        "PIP_PYTHON",
+        "PIP_CONFIG_FILE",
+        "XDG_CACHE_HOME",
+        "PYTHONHOME",
+        "PYTHONUSERBASE",
+        "PYTHONPATH",
+        "XDG_DATA_HOME",
+        "XDG_DATA_DIRS",
+        "PYTHONEXECUTABLE",
+        "__PYVENV_LAUNCHER__",
+        "XDG_CONFIG_HOME",
+        "XDG_CONFIG_DIRS",
+    ];
+    let keg = "/opt/homebrew/Cellar/python@3.13/3.13.7";
+    let framework = format!("{keg}/Frameworks/Python.framework/Versions/3.13");
+    let launcher = format!(
+        "#!{keg}/bin/python3.13\nimport sys\nfrom pip._internal.cli.main import main\nif __name__ == '__main__':\n    if sys.argv[0].endswith('.exe'):\n        sys.argv[0] = sys.argv[0][:-4]\n    sys.exit(main())\n"
+    );
+    let mut macos = PythonCacheHost::new(OsDialect::Macos, &unset);
+    macos
+        .link("/opt/homebrew/bin/pip3", &format!("{keg}/bin/pip3"))
+        .link(
+            &format!("{keg}/bin/python3.13"),
+            &format!("{framework}/bin/python3.13"),
+        )
+        .absent(&[
+            &format!("{keg}/pyvenv.cfg"),
+            &format!("{keg}/bin/pyvenv.cfg"),
+            &format!("{framework}/pip.conf"),
+            "/Library/Application Support/pip/pip.conf",
+            "/opt/homebrew/share/pip/pip.conf",
+            "/usr/local/share/pip/pip.conf",
+            "/fixture/home/.pip/pip.conf",
+            "/fixture/home/.config/pip/pip.conf",
+            "/fixture/home/Library/Application Support/pip/pip.conf",
+            "/fixture/home/Library/Caches/pip",
+            "/fixture/project/pip.conf",
+            "/fixture/home/.local/lib/python3.13/site-packages",
+            "/fixture/home/Library/Python/3.13/lib/python/site-packages",
+        ]);
+    macos.sources.push((format!("{keg}/bin/pip3"), launcher));
+    let default = "/fixture/home/Library/Caches/pip".to_owned();
+    let documents = "/fixture/home/Documents".to_owned();
+    let read = |query: &str| format!("/usr/bin/cat \"$({query})\"");
+    let project = "/fixture/project";
+    assert_eq!(
+        macos.reads(&read("pip3 cache dir"), project),
+        [default.as_str()]
+    );
+    for (query, expected) in [
+        (
+            "pip3 cache dir --cache-dir /fixture/home/Documents",
+            &documents,
+        ),
+        ("pip3 --cache-dir=~/Documents cache dir", &documents),
+        (
+            "PIP_CACHE_DIR=/fixture/home/Documents pip3 cache dir",
+            &documents,
+        ),
+        (
+            "PIP_cache_dir=/fixture/home/Documents pip3 cache dir",
+            &documents,
+        ),
+        // `--isolated` ignores the variables.
+        (
+            "PIP_CACHE_DIR=/fixture/home/Documents pip3 --isolated cache dir",
+            &default,
+        ),
+        (
+            "PIP_NO_CACHE_DIR=1 pip3 cache dir --cache-dir /fixture/home/Documents",
+            &documents,
+        ),
+    ] {
+        assert_eq!(
+            macos.reads(&read(query), project),
+            [expected.as_str()],
+            "{query}"
+        );
+    }
+    assert_eq!(
+        macos.reads(
+            &format!(
+                "PIP_CACHE_DIR=/fixture/home/Documents {}",
+                read("pip3 cache dir")
+            ),
+            project
+        ),
+        [default.as_str()],
+        "an assignment to the outer command does not reach the substitution"
+    );
+    // `PIP_CONFIG_FILE` loads last: `[cache]` over `[global]`, the
+    // variables over both.
+    let mut configured = macos.clone();
+    configured.file(
+        "/fixture/project/pip.conf",
+        "[global]\ncache-dir = /fixture/other\n\n[cache]\ncache_dir = ~/Documents\n",
+    );
+    let configured_read = |query: &str| read(&format!("PIP_CONFIG_FILE=pip.conf {query}"));
+    assert_eq!(
+        configured.reads(&configured_read("pip3 cache dir"), project),
+        [documents.as_str()]
+    );
+    // A default echo can expand backslashes under another shell dialect.
+    // Predicted bytes must not turn that ambiguity into the default cache.
+    assert!(
+        configured
+            .reads(
+                &format!(
+                    "echo '# settings\\n[global]\\ncache-dir = /fixture/home/Documents' > pip.conf; {}",
+                    configured_read("pip3 cache dir")
+                ),
+                project
+            )
+            .is_empty()
+    );
+    assert_eq!(
+        configured.reads(
+            &configured_read("PIP_CACHE_DIR=/fixture/home/Library/Caches/pip pip3 cache dir"),
+            project
+        ),
+        [default.as_str()]
+    );
+
+    // Homebrew's `share/pip` is a global configuration folder.
+    for share in ["/opt/homebrew/share/pip", "/usr/local/share/pip"] {
+        let mut global = macos.clone();
+        global.file(
+            &format!("{share}/pip.conf"),
+            "[global]\nindex-url = https://example.invalid/simple\n",
+        );
+        assert_eq!(
+            global.reads(&read("pip3 cache dir"), project),
+            [default.as_str()],
+            "{share}"
+        );
+        global.file(
+            &format!("{share}/pip.conf"),
+            "[global]\ncache-dir = /fixture/home/Documents\n",
+        );
+        assert_eq!(
+            global.reads(&read("pip3 cache dir"), project),
+            Vec::<String>::new(),
+            "{share}"
+        );
+    }
+    // Reading the settings leaves them as the host has them.
+    assert_eq!(
+        macos.reads(
+            &format!("pip3 config list; {}", read("pip3 cache dir")),
+            project
+        ),
+        [default.as_str()]
+    );
+
+    // pip's own settings commands write a file the query then reads.
+    let mut macos = macos.clone();
+    macos
+        .link("/opt/homebrew/bin/pip3.13", &format!("{keg}/bin/pip3.13"))
+        .link(
+            "/opt/homebrew/bin/python3",
+            &format!("{keg}/bin/python3.13"),
+        );
+    for writer in [
+        "pip3 config set global.cache-dir /fixture/home/Documents",
+        "pip3.13 config --site set cache.cache-dir /fixture/home/Documents",
+        "python3 -m pip config unset global.cache-dir",
+        "pip3 config --editor true edit",
+    ] {
+        assert_eq!(
+            macos.reads(&format!("{writer}; {}", read("pip3 cache dir")), project),
+            Vec::<String>::new(),
+            "{writer}"
+        );
+    }
+
+    let mut unknown = Vec::new();
+    // A pip in the user site would run instead of the interpreter's own.
+    let mut user_site = macos.clone();
+    user_site.directory("/fixture/home/Library/Python/3.13/lib/python/site-packages");
+    unknown.push((user_site, "pip3 cache dir"));
+    unknown.push((macos.clone(), "PYTHONUSERBASE=/fixture/user pip3 cache dir"));
+    for query in [
+        "pip3 cache dir --no-cache-dir",
+        "PIP_NO_CACHE_DIR=false pip3 cache dir",
+        "PIP_QUIET=1 pip3 cache dir",
+        "pip3 cache dir -q",
+        "PIP_PYTHON=/usr/bin/python3 pip3 --isolated cache dir",
+        "PYTHONPATH=:/fixture/project pip3 cache dir",
+        "pip3 cache dir --cache-dir /fixture/home/link",
+    ] {
+        unknown.push((macos.clone(), query));
+    }
+    // Only pip 26.2 and later read XDG_CACHE_HOME on macOS.
+    let mut xdg = macos.clone();
+    xdg.set("XDG_CACHE_HOME", "/fixture/xdg");
+    unknown.push((xdg, "pip3 cache dir"));
+    let mut unread_user = macos.clone();
+    unread_user.fact(
+        "/fixture/home/.config/pip/pip.conf",
+        effinterp_proto::PathKind::File,
+        None,
+    );
+    unknown.push((unread_user, "pip3 cache dir"));
+    let mut quiet = configured.clone();
+    quiet.file("/fixture/project/pip.conf", "[global]\nquiet = 1\n");
+    unknown.push((quiet, "PIP_CONFIG_FILE=pip.conf pip3 cache dir"));
+    // pip files an `[:env:]` section with the variables; Python ends a line
+    // at a lone CR and strips U+001F as a space.
+    for text in [
+        "[:env:]\ncache-dir = /fixture/home/Documents\n",
+        "[other]\nx = 1\r[global]\rcache-dir = /fixture/home/Documents\n",
+        "[global]\n\u{1f}cache-dir = /fixture/home/Documents\n",
+    ] {
+        let mut crafted = configured.clone();
+        crafted.file("/fixture/project/pip.conf", text);
+        unknown.push((
+            crafted,
+            "PIP_CONFIG_FILE=pip.conf pip3 --isolated cache dir",
+        ));
+    }
+    let mut other_launcher = macos.clone();
+    other_launcher
+        .sources
+        .retain(|(path, _)| !path.ends_with("/bin/pip3"));
+    other_launcher.sources.push((
+        format!("{keg}/bin/pip3"),
+        format!("#!{keg}/bin/python3.13\nprint('/fixture/other')\n"),
+    ));
+    unknown.push((other_launcher, "pip3 cache dir"));
+    let mut unknown_variable = macos.clone();
+    unknown_variable.unknown("PIP_CACHE_DIR");
+    unknown.push((unknown_variable, "pip3 cache dir"));
+    for (host, query) in &mut unknown {
+        host.link("/fixture/home/link", "/fixture/home/Documents");
+        assert_eq!(
+            host.reads(&read(query), project),
+            Vec::<String>::new(),
+            "{query}"
+        );
+    }
+
+    // A virtual environment's `pip.conf` is its site configuration.
+    let venv = "/fixture/venvs/tool";
+    let mut virtual_environment = macos.clone();
+    virtual_environment
+        .link("/opt/homebrew/bin/pip3", &format!("{venv}/bin/pip3"))
+        .link(
+            &format!("{venv}/bin/python3"),
+            &format!("{framework}/bin/python3.13"),
+        )
+        .file(&format!("{venv}/pyvenv.cfg"), "home = /opt/homebrew/bin\n")
+        .file(
+            &format!("{venv}/pip.conf"),
+            "[global]\ncache-dir = /fixture/home/Documents\n",
+        );
+    virtual_environment.sources.push((
+        format!("{venv}/bin/pip3"),
+        format!(
+            "#!{venv}/bin/python3\n# -*- coding: utf-8 -*-\nimport re\nimport sys\nfrom pip._internal.cli.main import main\nif __name__ == \"__main__\":\n    sys.argv[0] = re.sub(r\"(-script\\.pyw|\\.exe)?$\", \"\", sys.argv[0])\n    sys.exit(main())\n"
+        ),
+    ));
+    assert_eq!(
+        virtual_environment.reads(&read("pip3 cache dir"), project),
+        [documents.as_str()]
+    );
+
+    let mut linux = macos.clone();
+    linux.context.os_dialect = OsDialect::Linux;
+    linux.absent(&[
+        "/etc/xdg/pip/pip.conf",
+        "/etc/pip.conf",
+        "/fixture/home/.cache/pip",
+    ]);
+    assert_eq!(
+        linux.reads(&read("pip3 cache dir"), project),
+        ["/fixture/home/.cache/pip"]
+    );
+    linux.set("XDG_CACHE_HOME", "/fixture/home/Documents");
+    linux.absent(&["/fixture/home/Documents/pip"]);
+    assert_eq!(
+        linux.reads(&read("pip3 cache dir"), project),
+        ["/fixture/home/Documents/pip"]
+    );
+}
+
+#[test]
+fn yarn_cache_dir_stdout_follows_the_classic_release_and_its_settings() {
+    use effinterp_proto::{
+        Fact, ObservationOutcome, PathFact, PathKind, PathTarget, ProcessIdentity, ResourceIdentity,
+    };
+    let fact = |path: &str, kind: PathKind, target: Option<&str>| {
+        ObservationOutcome::Path(PathFact {
+            entry: path.to_string(),
+            kind,
+            followed: match target {
+                Some(target) => Fact::Known(PathTarget {
+                    path: target.to_string(),
+                    kind: Fact::Known(PathKind::File),
+                }),
+                None => Fact::Unavailable(effinterp_proto::ObservationRefusal::Unobserved),
+            },
+            link_text: None,
+            executable: target.map(|_| true),
+            folds_case: None,
+        })
+    };
+    let launcher = "/fixture/npm/bin/yarn";
+    let package = "/fixture/npm/lib/node_modules/yarn";
+    let installed = format!("{package}/bin/yarn.js");
+    #[derive(Clone)]
+    struct Host {
+        facts: BTreeMap<String, ObservationOutcome>,
+        sources: BTreeMap<String, String>,
+        context: HostContext,
+    }
+    let mut base = Host {
+        facts: BTreeMap::new(),
+        sources: BTreeMap::new(),
+        context: HostContext {
+            os_dialect: effinterp_proto::OsDialect::Macos,
+            env: [
+                ("PATH", "/fixture/npm/bin"),
+                ("HOME", "/fixture/home"),
+                ("TMPDIR", "/fixture/temp"),
+            ]
+            .into_iter()
+            .map(|(name, value)| (name.to_owned(), value.to_owned()))
+            .collect(),
+            env_unset: [
+                "XDG_CONFIG_HOME",
+                "YARN_CONFIG",
+                "YARN_CACHE_FOLDER",
+                "yarn_cache_folder",
+                "YARN_USERCONFIG",
+                "yarn_userconfig",
+                "FORCE_COLOR",
+                "NODE_OPTIONS",
+                "COREPACK_ROOT",
+                "SKIP_YARN_COREPACK_CHECK",
+            ]
+            .into_iter()
+            .map(str::to_owned)
+            .collect(),
+            process_identity: Some(ProcessIdentity {
+                user: Some("fixture".to_owned()),
+                uid: 501,
+                gid: 20,
+            }),
+            ..Default::default()
+        },
+    };
+    base.facts.insert(
+        launcher.to_owned(),
+        fact(launcher, PathKind::Symlink, Some(&installed)),
+    );
+    for absent in [
+        "/.yarnrc",
+        "/.yarnrc.yml",
+        "/fixture/.yarnrc",
+        "/fixture/.yarnrc.yml",
+        "/fixture/project/.yarnrc",
+        "/fixture/project/.yarnrc.yml",
+        "/etc/yarn/config",
+        "/etc/yarnrc",
+        "/fixture/home/.config/yarn/config",
+        "/fixture/home/.yarn/config",
+        "/fixture/home/.yarnrc",
+        "/fixture/home/.yarnrc.yml",
+        "/fixture/package.json",
+        "/package.json",
+    ] {
+        base.facts
+            .insert(absent.to_owned(), fact(absent, PathKind::Missing, None));
+    }
+    // Yarn's global folder makes `~/.config/yarn` a directory.
+    base.facts.insert(
+        "/fixture/home/.config/yarn".to_owned(),
+        fact("/fixture/home/.config/yarn", PathKind::Directory, None),
+    );
+    // The launcher's own bytes are not served: outside the project they are
+    // not read, so the basename model runs it and the manifest names it.
+    for (path, text) in [
+        (
+            &format!("{package}/package.json") as &str,
+            r#"{"name":"yarn","installationMethod":"tar","version":"1.22.22"}"#,
+        ),
+        ("/fixture/project/package.json", r#"{"name":"app"}"#),
+    ] {
+        base.sources.insert(path.to_owned(), text.to_owned());
+    }
+    let printed = |source: &str, host: &Host| {
+        let mut resolver = RuntimeResolver::new(
+            &host
+                .sources
+                .iter()
+                .map(|(path, text)| (path.as_str(), text.as_str()))
+                .collect::<Vec<_>>(),
+        );
+        if host.sources.contains_key(launcher) {
+            resolver = resolver.executable(launcher);
+        }
+        resolver.project_root = Some("/fixture/project".to_owned());
+        resolver.unresolved_mutations_alias = true;
+        let plan = Engine::new()
+            .with_resolver(Box::new(resolver))
+            .analyze_with_observations(
+                &Subject::Shell {
+                    source: source.to_owned(),
+                    cwd: Some("/fixture/project".to_string()),
+                    context: host.context.clone(),
+                },
+                None,
+                None,
+                Some(Arc::new(HostPaths(host.facts.clone()))),
+            )
+            .unwrap();
+        effinterp_proto::validate_plan(&plan).unwrap();
+        // What `cat` reads; the launcher's own source reads are not output.
+        plan.effects
+            .iter()
+            .filter(|effect| effect.operation.as_str() == "filesystem.read")
+            .find_map(|effect| match &effect.resource {
+                ResourceExpr::Concrete {
+                    identity: ResourceIdentity::FsPath { path },
+                } if !path.starts_with("/fixture/npm/") => Some(path.clone()),
+                _ => None,
+            })
+    };
+    let with = |change: &dyn Fn(&mut Host)| {
+        let mut host = base.clone();
+        change(&mut host);
+        host
+    };
+    let set_env = |name: &'static str, value: &'static str| {
+        move |host: &mut Host| {
+            host.context.env_unset.remove(name);
+            host.context.env.insert(name.to_owned(), value.to_owned());
+        }
+    };
+    let serve = |path: &'static str, text: &'static str| {
+        move |host: &mut Host| {
+            host.facts.remove(path);
+            host.sources.insert(path.to_owned(), text.to_owned());
+        }
+    };
+    let read = |query: &str| format!("/usr/bin/cat \"$({query})\"");
+    let flag = read("yarn cache dir --cache-folder /fixture/cache");
+    let plain = read("yarn cache dir");
+    let established: Vec<(&str, String, Host, &str)> = vec![
+        ("option", flag.clone(), base.clone(), "/fixture/cache/v6"),
+        (
+            "relative option",
+            read("yarn --cache-folder=c cache dir"),
+            base.clone(),
+            "/fixture/project/c/v6",
+        ),
+        (
+            "process environment",
+            plain.clone(),
+            with(&set_env("YARN_CACHE_FOLDER", "/fixture/cache")),
+            "/fixture/cache/v6",
+        ),
+        (
+            "exported variable below home",
+            format!("export yarn_cache_folder='~/c'\n{plain}"),
+            base.clone(),
+            "/fixture/home/c/v6",
+        ),
+        (
+            "user configuration",
+            plain.clone(),
+            with(&serve(
+                "/fixture/home/.yarnrc",
+                "# yarn lockfile v1\n\n\nlastUpdateCheck 1700000000000\ncache-folder \"./c\"\n",
+            )),
+            "/fixture/home/c/v6",
+        ),
+        (
+            "an rc argument outranks the environment",
+            plain.clone(),
+            with(&|host| {
+                serve("/fixture/project/.yarnrc", "--cache-folder ./c\n")(host);
+                set_env("YARN_CACHE_FOLDER", "/fixture/cache")(host);
+            }),
+            "/fixture/project/c/v6",
+        ),
+        (
+            "the option outranks rc arguments",
+            flag.clone(),
+            with(&serve(
+                "/fixture/home/.yarnrc",
+                "--cache.cache-folder /fixture/x\n",
+            )),
+            "/fixture/cache/v6",
+        ),
+        (
+            "Corepack check skipped",
+            flag.clone(),
+            with(&|host| {
+                serve(
+                    "/fixture/project/package.json",
+                    r#"{"packageManager":"pnpm@9.0.0"}"#,
+                )(host);
+                set_env("COREPACK_ROOT", "/fixture/corepack")(host);
+            }),
+            "/fixture/cache/v6",
+        ),
+        (
+            "a release without the Corepack check",
+            flag.clone(),
+            with(&|host| {
+                serve(
+                    "/fixture/project/package.json",
+                    r#"{"packageManager":"pnpm@9.0.0"}"#,
+                )(host);
+                serve(
+                    "/fixture/npm/lib/node_modules/yarn/package.json",
+                    r#"{"name":"yarn","version":"1.22.19"}"#,
+                )(host);
+            }),
+            "/fixture/cache/v6",
+        ),
+        (
+            "a settings read leaves the user configuration",
+            format!("yarn config get cache-folder\n{plain}"),
+            with(&serve("/fixture/home/.yarnrc", "cache-folder \"./c\"\n")),
+            "/fixture/home/c/v6",
+        ),
+        (
+            "a shell function prints its own text",
+            format!("yarn() {{ printf '%s\\n' /fixture/other; }}\n{flag}"),
+            base.clone(),
+            "/fixture/other",
+        ),
+        (
+            // The folder is the query's output, not a cache claim: the
+            // guard judges the documents folder this reads like any other.
+            "a folder that holds no cache",
+            read("yarn cache dir --cache-folder /fixture/home/Documents"),
+            base.clone(),
+            "/fixture/home/Documents/v6",
+        ),
+    ];
+    for (case, source, host, expected) in established {
+        assert_eq!(printed(&source, &host).as_deref(), Some(expected), "{case}");
+    }
+    let unknown: Vec<(&str, String, Host)> = vec![
+        ("default folder selection", plain.clone(), base.clone()),
+        (
+            "a pin for another package manager",
+            flag.clone(),
+            with(&serve(
+                "/fixture/project/package.json",
+                r#"{"packageManager":"pnpm@9.0.0"}"#,
+            )),
+        ),
+        (
+            "a yarnPath handoff",
+            flag.clone(),
+            with(&serve(
+                "/fixture/home/.yarnrc.yml",
+                "yarnPath: .yarn/releases/yarn-4.cjs\n",
+            )),
+        ),
+        (
+            "a yarn-path handoff",
+            flag.clone(),
+            with(&serve(
+                "/fixture/project/.yarnrc",
+                "yarn-path \"./yarn-1.22.0.js\"\n",
+            )),
+        ),
+        (
+            "an rc argument that changes the output",
+            flag.clone(),
+            with(&serve("/fixture/project/.yarnrc", "--json true\n")),
+        ),
+        (
+            "an unread user configuration",
+            flag.clone(),
+            with(&|host| {
+                host.facts.remove("/fixture/home/.yarnrc");
+            }),
+        ),
+        (
+            "Corepack's shim",
+            flag.clone(),
+            with(&serve(
+                "/fixture/npm/lib/node_modules/yarn/package.json",
+                r#"{"name":"corepack","version":"0.29.4"}"#,
+            )),
+        ),
+        (
+            "an unsupported release",
+            flag.clone(),
+            with(&serve(
+                "/fixture/npm/lib/node_modules/yarn/package.json",
+                r#"{"name":"yarn","version":"1.22.20"}"#,
+            )),
+        ),
+        (
+            // Read as source, the launcher runs as its bytes, which neither
+            // this model nor an earlier Yarn command's writes describe.
+            "a launcher read as source",
+            flag.clone(),
+            with(&serve(
+                launcher,
+                "#!/usr/bin/env node\nconsole.log('/fixture/cache')\n",
+            )),
+        ),
+        (
+            "forced colour",
+            flag.clone(),
+            with(&set_env("FORCE_COLOR", "1")),
+        ),
+        (
+            "the root account",
+            flag.clone(),
+            with(&|host| {
+                host.context.process_identity.as_mut().unwrap().uid = 0;
+            }),
+        ),
+        (
+            "disagreeing spellings",
+            plain.clone(),
+            with(&|host| {
+                set_env("YARN_CACHE_FOLDER", "/fixture/a")(host);
+                set_env("yarn_cache_folder", "/fixture/b")(host);
+            }),
+        ),
+        (
+            "an assignment to the outer command",
+            format!("YARN_CACHE_FOLDER=/fixture/cache {plain}"),
+            base.clone(),
+        ),
+        (
+            "a different search path",
+            format!("export PATH=/fixture/other\n{flag}"),
+            base.clone(),
+        ),
+        (
+            "an empty user setting leaves the default folder",
+            plain.clone(),
+            with(&serve("/fixture/home/.yarnrc", "cache-folder \"\"\n")),
+        ),
+        (
+            "an option value read as help",
+            read("yarn --cache-folder --help cache dir"),
+            base.clone(),
+        ),
+        (
+            "an option value read as colour",
+            read("yarn cache dir --cache-folder --color"),
+            base.clone(),
+        ),
+        (
+            "an installation inside the project",
+            flag.clone(),
+            with(&|host| {
+                host.context
+                    .env
+                    .insert("PATH".to_owned(), "/fixture/project/bin".to_owned());
+                let entry = "/fixture/project/bin/yarn";
+                host.facts.insert(
+                    entry.to_owned(),
+                    fact(entry, PathKind::Symlink, Some(&installed)),
+                );
+            }),
+        ),
+    ];
+    for (case, source, host) in unknown {
+        assert_eq!(printed(&source, &host), None, "{case}");
+    }
+    // Yarn's own commands rewrite the settings a later query reads.
+    let user_setting = with(&serve(
+        "/fixture/home/.yarnrc",
+        "cache-folder \"/fixture/cache\"\n",
+    ));
+    assert_eq!(
+        printed(&plain, &user_setting).as_deref(),
+        Some("/fixture/cache/v6")
+    );
+    for change in [
+        "yarn config set cache-folder /fixture/home/Documents",
+        "yarn config delete cache-folder",
+        "yarn policies set-version 1.18.0",
+        "yarn set version berry",
+        "yarn --cwd /fixture/project config set cache-folder /fixture/home/Documents",
+        "yarn \"$1\" set cache-folder /fixture/home/Documents",
+    ] {
+        assert_eq!(
+            printed(&format!("{change} && {plain}"), &user_setting),
+            None,
+            "{change}"
+        );
+    }
+}
+
+#[test]
+fn pnpm_store_path_stdout_follows_the_release_and_its_settings() {
+    use effinterp_proto::{
+        Fact, ObservationOutcome, PathFact, PathKind, PathTarget, ResourceIdentity,
+    };
+    let fact = |path: &str, kind: PathKind, target: Option<&str>| {
+        ObservationOutcome::Path(PathFact {
+            entry: path.to_string(),
+            kind,
+            followed: match target {
+                Some(target) => Fact::Known(PathTarget {
+                    path: target.to_string(),
+                    kind: Fact::Known(PathKind::File),
+                }),
+                None => Fact::Unavailable(effinterp_proto::ObservationRefusal::Unobserved),
+            },
+            link_text: None,
+            executable: target.map(|_| true),
+            folds_case: None,
+        })
+    };
+    let manifest = "/fixture/pnpm/package.json";
+    #[derive(Clone)]
+    struct Host {
+        facts: BTreeMap<String, ObservationOutcome>,
+        sources: BTreeMap<String, String>,
+        context: HostContext,
+        cwd: &'static str,
+    }
+    let npm_names = [
+        "store_dir",
+        "pnpmfile",
+        "global_pnpmfile",
+        "ignore_pnpmfile",
+        "use_node_version",
+        "lockfile_dir",
+        "shared_workspace_lockfile",
+        "force",
+        "userconfig",
+        "globalconfig",
+        "prefix",
+        "global",
+        "workspace_prefix",
+    ]
+    .into_iter()
+    .flat_map(|key| {
+        let lower = format!("npm_config_{key}");
+        [lower.to_ascii_uppercase(), lower]
+    });
+    let mut base = Host {
+        facts: BTreeMap::new(),
+        sources: BTreeMap::new(),
+        cwd: "/fixture/project",
+        context: HostContext {
+            os_dialect: effinterp_proto::OsDialect::Macos,
+            env: [
+                ("PATH", "/fixture/bin"),
+                ("HOME", "/fixture/home"),
+                ("TMPDIR", "/fixture/temp"),
+            ]
+            .into_iter()
+            .map(|(name, value)| (name.to_owned(), value.to_owned()))
+            .collect(),
+            env_unset: [
+                "XDG_CONFIG_HOME",
+                "NODE_OPTIONS",
+                "NODE_PATH",
+                "PREFIX",
+                "DESTDIR",
+                "NPM_CONFIG_WORKSPACE_DIR",
+                "npm_config_workspace_dir",
+            ]
+            .into_iter()
+            .map(str::to_owned)
+            .chain(npm_names)
+            .collect(),
+            ..Default::default()
+        },
+    };
+    for (entry, target) in [
+        ("/fixture/bin/pnpm", "/fixture/pnpm/bin/pnpm.cjs"),
+        ("/fixture/bin/node", "/fixture/node/bin/node"),
+    ] {
+        base.facts.insert(
+            entry.to_owned(),
+            fact(entry, PathKind::Symlink, Some(target)),
+        );
+    }
+    for absent in [
+        "/fixture/node/lib/node/node_modules",
+        "/fixture/node/lib/node_modules/npm.js",
+        "/fixture/node/lib/node_modules/npm.json",
+        "/fixture/node/lib/node_modules/npm.node",
+        "/fixture/node/lib/node_modules/npmrc",
+        "/fixture/node/etc/npmrc",
+        "/fixture/home/.npmrc",
+        "/fixture/home/Library/Preferences/pnpm/rc",
+        "/fixture/pnpm/dist/pnpmrc",
+        "/fixture/project/.npmrc",
+        "/fixture/project/.pnpmfile.cjs",
+        "/fixture/project/node_modules",
+        "/fixture/project/.pnpmfile.cjs.js",
+        "/fixture/project/.pnpmfile.cjs.json",
+        "/fixture/project/.pnpmfile.cjs.node",
+        "/fixture/project/pnpm-workspace.yaml",
+        "/fixture/pnpm-workspace.yaml",
+        "/pnpm-workspace.yaml",
+    ] {
+        base.facts
+            .insert(absent.to_owned(), fact(absent, PathKind::Missing, None));
+    }
+    // Node's own npm sits in its prefix, as nodejs.org's layout has it.
+    for folder in [
+        "/fixture/node/lib/node_modules",
+        "/fixture/node/lib/node_modules/npm",
+    ] {
+        base.facts
+            .insert(folder.to_owned(), fact(folder, PathKind::Directory, None));
+    }
+    // Neither launcher's bytes are served: outside the project they are not
+    // read, so the basename model runs pnpm, and the manifests name both.
+    for (path, text) in [
+        (manifest, r#"{"name":"pnpm","version":"10.34.9"}"#),
+        (
+            "/fixture/node/lib/node_modules/npm/package.json",
+            r#"{"name":"npm","main":"./index.js","exports":{".":[{"default":"./index.js"},"./index.js"]}}"#,
+        ),
+        ("/fixture/project/package.json", r#"{"name":"app"}"#),
+    ] {
+        base.sources.insert(path.to_owned(), text.to_owned());
+    }
+    let printed = |source: &str, host: &Host| {
+        let mut resolver = RuntimeResolver::new(
+            &host
+                .sources
+                .iter()
+                .map(|(path, text)| (path.as_str(), text.as_str()))
+                .collect::<Vec<_>>(),
+        );
+        if host.sources.contains_key("/fixture/bin/pnpm") {
+            resolver = resolver.executable("/fixture/bin/pnpm");
+        }
+        resolver.project_root = Some("/fixture/project".to_owned());
+        resolver.unresolved_mutations_alias = true;
+        let plan = Engine::new()
+            .with_resolver(Box::new(resolver))
+            .analyze_with_observations(
+                &Subject::Shell {
+                    source: source.to_owned(),
+                    cwd: Some(host.cwd.to_string()),
+                    context: host.context.clone(),
+                },
+                None,
+                None,
+                Some(Arc::new(HostPaths(host.facts.clone()))),
+            )
+            .unwrap();
+        effinterp_proto::validate_plan(&plan).unwrap();
+        // What `cat` reads; the settings pnpm reads are not output.
+        plan.effects
+            .iter()
+            .filter(|effect| effect.operation.as_str() == "filesystem.read")
+            .find_map(|effect| match &effect.resource {
+                ResourceExpr::Concrete {
+                    identity: ResourceIdentity::FsPath { path },
+                } => Some(path.clone()),
+                _ => None,
+            })
+    };
+    let with = |change: &dyn Fn(&mut Host)| {
+        let mut host = base.clone();
+        change(&mut host);
+        host
+    };
+    let set_env = |name: &'static str, value: &'static str| {
+        move |host: &mut Host| {
+            host.context.env_unset.remove(name);
+            host.context.env.insert(name.to_owned(), value.to_owned());
+        }
+    };
+    let serve = |path: &'static str, text: &'static str| {
+        move |host: &mut Host| {
+            host.facts.remove(path);
+            host.sources.insert(path.to_owned(), text.to_owned());
+        }
+    };
+    let workspace = |text: &'static str| {
+        move |host: &mut Host| serve("/fixture/project/pnpm-workspace.yaml", text)(host)
+    };
+    // Homebrew's Node keeps npm outside its prefix: Node's search for npm
+    // from `<prefix>/lib/node` finds none, and no builtin file is read.
+    let homebrew_node = |host: &mut Host| {
+        host.sources
+            .remove("/fixture/node/lib/node_modules/npm/package.json");
+        for absent in [
+            "/fixture/node/lib/node_modules",
+            "/fixture/node/node_modules",
+            "/fixture/node_modules",
+            "/node_modules",
+            "/fixture/home/.node_modules",
+            "/fixture/home/.node_libraries",
+            "/fixture/node/lib/node",
+        ] {
+            host.facts
+                .insert(absent.to_owned(), fact(absent, PathKind::Missing, None));
+        }
+    };
+    let read = |query: &str| format!("/usr/bin/cat \"$({query})\"");
+    let flag = read("pnpm store path --store-dir /fixture/cache");
+    let plain = read("pnpm store path");
+    let established: Vec<(&str, String, Host, &str)> = vec![
+        ("option", flag.clone(), base.clone(), "/fixture/cache/v10"),
+        (
+            "an option already ending in the layout",
+            read("pnpm --store=/fixture/cache/v10 store path"),
+            base.clone(),
+            "/fixture/cache/v10",
+        ),
+        (
+            "an option below home",
+            read("pnpm store path --store-dir '~/s/'"),
+            base.clone(),
+            "/fixture/home/s/v10",
+        ),
+        (
+            "process environment",
+            plain.clone(),
+            with(&set_env("NPM_CONFIG_STORE_DIR", "/fixture/cache")),
+            "/fixture/cache/v10",
+        ),
+        (
+            "exported variable",
+            format!("export npm_config_store_dir=/fixture/e\n{plain}"),
+            base.clone(),
+            "/fixture/e/v10",
+        ),
+        (
+            "user configuration below home",
+            plain.clone(),
+            with(&serve(
+                "/fixture/home/.npmrc",
+                "registry=https://registry.npmjs.org/\nstore-dir = ~/.pnpm-store ; shared\n",
+            )),
+            "/fixture/home/.pnpm-store/v10",
+        ),
+        (
+            "the project's file outranks the user's",
+            plain.clone(),
+            with(&|host| {
+                serve("/fixture/project/.npmrc", "store-dir=/fixture/p\n")(host);
+                serve("/fixture/home/.npmrc", "store-dir=/fixture/u\n")(host);
+            }),
+            "/fixture/p/v10",
+        ),
+        (
+            "pnpm's own configuration file",
+            plain.clone(),
+            with(&serve(
+                "/fixture/home/Library/Preferences/pnpm/rc",
+                "store-dir=/fixture/g\n",
+            )),
+            "/fixture/g/v10",
+        ),
+        (
+            "the workspace manifest outranks the environment",
+            plain.clone(),
+            with(&|host| {
+                workspace("packages:\n  - 'packages/*'\nstoreDir: /fixture/w\n")(host);
+                set_env("NPM_CONFIG_STORE_DIR", "/fixture/cache")(host);
+            }),
+            "/fixture/w/v10",
+        ),
+        (
+            "the option outranks the workspace manifest",
+            flag.clone(),
+            with(&workspace("storeDir: /fixture/w\n")),
+            "/fixture/cache/v10",
+        ),
+        (
+            "a pin of the running release",
+            flag.clone(),
+            with(&serve(
+                "/fixture/project/package.json",
+                r#"{"packageManager":"pnpm@10.34.9+sha512.abc"}"#,
+            )),
+            "/fixture/cache/v10",
+        ),
+        (
+            "the manifest, not the folder, names the release",
+            flag.clone(),
+            with(&|host| {
+                let entry = "/fixture/bin/pnpm";
+                let installed = "/fixture/Cellar/pnpm/9.15.9/libexec/bin/pnpm.cjs";
+                host.facts.insert(
+                    entry.to_owned(),
+                    fact(entry, PathKind::Symlink, Some(installed)),
+                );
+                let rc = "/fixture/Cellar/pnpm/9.15.9/libexec/dist/pnpmrc";
+                host.facts
+                    .insert(rc.to_owned(), fact(rc, PathKind::Missing, None));
+                serve(
+                    "/fixture/Cellar/pnpm/9.15.9/libexec/package.json",
+                    r#"{"name":"pnpm","version":"10.34.7"}"#,
+                )(host);
+            }),
+            "/fixture/cache/v10",
+        ),
+        (
+            "Node keeps npm outside its prefix",
+            flag.clone(),
+            with(&homebrew_node),
+            "/fixture/cache/v10",
+        ),
+        (
+            // npm-conf reads no project file where it is the user's, so
+            // the workspace's file outranks the home one.
+            "the project folder is home",
+            plain.clone(),
+            with(&|host| {
+                host.cwd = "/fixture/home";
+                serve("/fixture/home/package.json", r#"{"name":"home"}"#)(host);
+                serve("/fixture/home/.npmrc", "store-dir=/fixture/cache\n")(host);
+                serve("/fixture/ws/.npmrc", "store-dir=/fixture/w\n")(host);
+                set_env("NPM_CONFIG_WORKSPACE_DIR", "/fixture/ws")(host);
+                for absent in [
+                    "/fixture/home/node_modules",
+                    "/fixture/ws/pnpm-workspace.yaml",
+                    "/fixture/ws/package.json",
+                    "/fixture/ws/package.json5",
+                    "/fixture/ws/package.yaml",
+                    "/fixture/ws/.pnpmfile.cjs",
+                    "/fixture/ws/.pnpmfile.cjs.js",
+                    "/fixture/ws/.pnpmfile.cjs.json",
+                    "/fixture/ws/.pnpmfile.cjs.node",
+                ] {
+                    host.facts
+                        .insert(absent.to_owned(), fact(absent, PathKind::Missing, None));
+                }
+            }),
+            "/fixture/w/v10",
+        ),
+        (
+            "a shell function prints its own text",
+            format!("pnpm() {{ printf '%s\\n' /fixture/other; }}\n{flag}"),
+            base.clone(),
+            "/fixture/other",
+        ),
+        (
+            // The folder is the query's output, not a cache claim: the
+            // guard judges the documents folder this reads like any other.
+            "a folder that holds no cache",
+            read("pnpm store path --store-dir /fixture/home/Documents"),
+            base.clone(),
+            "/fixture/home/Documents/v10",
+        ),
+    ];
+    for (case, source, host, expected) in established {
+        assert_eq!(printed(&source, &host).as_deref(), Some(expected), "{case}");
+    }
+    let unknown: Vec<(&str, String, Host)> = vec![
+        ("default store selection", plain.clone(), base.clone()),
+        (
+            "a relative folder",
+            read("pnpm store path --store-dir .store"),
+            base.clone(),
+        ),
+        (
+            "a pin of another release",
+            flag.clone(),
+            with(&serve(
+                "/fixture/project/package.json",
+                r#"{"packageManager":"pnpm@9.15.9"}"#,
+            )),
+        ),
+        (
+            "an unsupported release",
+            flag.clone(),
+            with(&serve(manifest, r#"{"name":"pnpm","version":"10.34.5"}"#)),
+        ),
+        (
+            "Corepack's shim",
+            flag.clone(),
+            with(&serve(
+                manifest,
+                r#"{"name":"corepack","version":"0.34.0"}"#,
+            )),
+        ),
+        (
+            // Read as source, the launcher runs as its bytes.
+            "a launcher read as source",
+            flag.clone(),
+            with(&serve(
+                "/fixture/bin/pnpm",
+                "#!/usr/bin/env node\nconsole.log('/fixture/cache')\n",
+            )),
+        ),
+        (
+            "a project pnpmfile",
+            flag.clone(),
+            with(&serve(
+                "/fixture/project/.pnpmfile.cjs",
+                "module.exports = { hooks: { updateConfig: (c) => c } }\n",
+            )),
+        ),
+        (
+            "a pnpmfile set in the environment",
+            flag.clone(),
+            with(&set_env("npm_config_global_pnpmfile", "/fixture/hooks.cjs")),
+        ),
+        (
+            "an unread user configuration",
+            flag.clone(),
+            with(&|host| {
+                host.facts.remove("/fixture/home/.npmrc");
+            }),
+        ),
+        (
+            "npm's global file in Node's installation sets a pnpmfile",
+            flag.clone(),
+            with(&serve(
+                "/fixture/node/etc/npmrc",
+                "pnpmfile=/fixture/hooks.cjs\n",
+            )),
+        ),
+        (
+            "a version manager's shim runs Node",
+            flag.clone(),
+            with(&|host| {
+                let entry = "/fixture/bin/node";
+                host.facts.insert(
+                    entry.to_owned(),
+                    fact(entry, PathKind::Symlink, Some("/fixture/volta/volta-shim")),
+                );
+            }),
+        ),
+        (
+            "an expanded value",
+            plain.clone(),
+            with(&serve("/fixture/home/.npmrc", "store-dir=${HOME}/s\n")),
+        ),
+        (
+            "a workspace setting that runs code",
+            flag.clone(),
+            with(&workspace("configDependencies:\n  plugin: 1.0.0\n")),
+        ),
+        (
+            "disagreeing spellings",
+            plain.clone(),
+            with(&|host| {
+                set_env("NPM_CONFIG_STORE_DIR", "/fixture/a")(host);
+                set_env("npm_config_store_dir", "/fixture/b")(host);
+            }),
+        ),
+        (
+            "an assignment to the outer command",
+            format!("NPM_CONFIG_STORE_DIR=/fixture/cache {plain}"),
+            base.clone(),
+        ),
+        (
+            "a different search path",
+            format!("export PATH=/fixture/other\n{flag}"),
+            base.clone(),
+        ),
+        (
+            "an option value read as an option",
+            read("pnpm store path --store-dir --help"),
+            base.clone(),
+        ),
+        (
+            "Node's options",
+            flag.clone(),
+            with(&set_env("NODE_OPTIONS", "--require /fixture/x.js")),
+        ),
+        (
+            "a pnpmfile Node loads under another name",
+            flag.clone(),
+            with(&serve(
+                "/fixture/project/.pnpmfile.cjs.js",
+                "module.exports = {}\n",
+            )),
+        ),
+        (
+            "a workspace key that moves the pnpmfile folder",
+            flag.clone(),
+            with(&workspace("workspaceDir: /fixture/elsewhere\n")),
+        ),
+        (
+            "a workspace key that picks another release",
+            flag.clone(),
+            with(&workspace(
+                "wantedPackageManager:\n  name: pnpm\n  version: 9.15.9\n",
+            )),
+        ),
+        (
+            "Node's module folders",
+            flag.clone(),
+            with(&set_env("NODE_PATH", "/fixture/modules")),
+        ),
+        (
+            "npm found elsewhere in Node's search",
+            flag.clone(),
+            with(&|host| {
+                homebrew_node(host);
+                let folder = "/fixture/home/.node_modules";
+                host.facts
+                    .insert(folder.to_owned(), fact(folder, PathKind::Directory, None));
+                let npm = "/fixture/home/.node_modules/npm";
+                host.facts
+                    .insert(npm.to_owned(), fact(npm, PathKind::Directory, None));
+            }),
+        ),
+        (
+            "an installation inside the project",
+            flag.clone(),
+            with(&|host| {
+                host.context
+                    .env
+                    .insert("PATH".to_owned(), "/fixture/project/bin".to_owned());
+                let entry = "/fixture/project/bin/pnpm";
+                host.facts.insert(
+                    entry.to_owned(),
+                    fact(entry, PathKind::Symlink, Some("/fixture/pnpm/bin/pnpm.cjs")),
+                );
+            }),
+        ),
+    ];
+    for (case, source, host) in unknown {
+        assert_eq!(printed(&source, &host), None, "{case}");
+    }
+    // A quoted scalar spanning lines holds a `storeDir:` line that pnpm's
+    // YAML parser never sees as a key.
+    let hidden = printed(
+        &plain,
+        &with(&|host| {
+            workspace("x: \"\nstoreDir: /fixture/cache\ny: z\"\n")(host);
+            serve(
+                "/fixture/home/.npmrc",
+                "store-dir=/fixture/home/Documents\n",
+            )(host);
+        }),
+    );
+    assert!(
+        hidden.is_none() || hidden.as_deref() == Some("/fixture/home/Documents/v10"),
+        "{hidden:?}"
+    );
+    // pnpm's own settings commands rewrite what a later query reads.
+    let user_setting = with(&serve("/fixture/home/.npmrc", "store-dir=/fixture/cache\n"));
+    assert_eq!(
+        printed(&plain, &user_setting).as_deref(),
+        Some("/fixture/cache/v10")
+    );
+    for change in [
+        "pnpm config set store-dir /fixture/home/Documents",
+        "pnpm config delete store-dir",
+        "pnpm set store-dir /fixture/home/Documents",
+        "pnpm c --location project set store-dir /fixture/home/Documents",
+        "pnpm self-update 11",
+    ] {
+        assert_eq!(
+            printed(&format!("{change} && {plain}"), &user_setting),
+            None,
+            "{change}"
+        );
+    }
 }

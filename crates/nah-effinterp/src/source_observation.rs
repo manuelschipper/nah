@@ -1,22 +1,23 @@
 // Bounded host source observations demanded by the engine.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::Mutex;
 
 use effinterp_engine::{
-    InvocationDeadline, SourceNamespace, SourceRefusal, SourceRequest, SourceResolver,
-    SourceResponse, UnavailableReason,
+    AnalysisLimits, InvocationDeadline, SourceNamespace, SourcePurpose, SourceRefusal,
+    SourceRequest, SourceResolver, SourceResponse, UnavailableReason,
 };
 use effinterp_proto::{
     ResourceExpr, ResourceIdentity, ResourcePattern, native_extension_candidate,
 };
 use nah_observe::{
-    SourceFileUnavailable, native_extension_candidates_absent, observe_source_directory,
-    observe_source_file, source_file_admitted_beside_root, source_mutation_disjoint,
+    SourceAdmission, SourceFileUnavailable, native_extension_candidates_absent,
+    observe_source_directory, observe_source_file, source_mutation_disjoint,
     source_repository_root,
 };
-use nah_proto::ctx::AbsolutePath;
+use nah_proto::ctx::{AbsolutePath, Platform};
+use nah_proto::labels::{join_lexical_path, lexical_path::fold_path_spelling, lexically_contains};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
@@ -83,8 +84,24 @@ pub trait SourceProvider: SourceResolver {
     fn observations(&self) -> Vec<SourceObservation>;
 }
 
+/// Where a demand's file may live: the script an interpreter launch runs, and
+/// the file a command named by its own path runs, are served wherever they
+/// live, every other source only beneath the admitted root.
+fn admission(purpose: SourcePurpose) -> SourceAdmission {
+    if matches!(
+        purpose,
+        SourcePurpose::LaunchedScript | SourcePurpose::LaunchedExecutable
+    ) {
+        SourceAdmission::LaunchedScript
+    } else {
+        SourceAdmission::WithinRoot
+    }
+}
+
 /// Serves demanded scripts and imports beneath the invocation's repository (or
 /// cwd outside a repository), plus named runtime records, under one deadline.
+/// The script a launch runs, by an interpreter or by its own path, is served
+/// wherever it lives.
 ///
 /// It reads each demanded path exactly once, executes nothing, fetches nothing,
 /// crawls no unrelated file, and consults no repository index, snapshot, or
@@ -95,9 +112,10 @@ pub(crate) struct HostSourceObservations {
     admitted_root: AbsolutePath,
     max_source_bytes: u64,
     deadline: InvocationDeadline,
-    /// Memoized responses keyed by demanded path, so one observation reads one
-    /// file once however often the engine demands it.
-    served: Mutex<BTreeMap<String, SourceResponse>>,
+    /// Memoized responses keyed by demanded path and its admission, so one
+    /// observation reads one file once however often the engine demands it
+    /// for the same purpose.
+    served: Mutex<BTreeMap<(String, SourceAdmission), SourceResponse>>,
     /// Memoized sibling answers keyed by demanded path, so one observation
     /// lists one directory once.
     listed: Mutex<BTreeMap<String, Option<Vec<String>>>>,
@@ -113,7 +131,12 @@ impl HostSourceObservations {
         max_source_bytes: u64,
         deadline: InvocationDeadline,
     ) -> Self {
-        let admitted_root = source_repository_root(&root).unwrap_or_else(|| root.clone());
+        let repository = root.clone();
+        let admitted_root = nah_observe::observe_within_deadline(deadline.wall_stop(), move || {
+            source_repository_root(&repository)
+        })
+        .flatten()
+        .unwrap_or_else(|| root.clone());
         Self {
             root,
             admitted_root,
@@ -126,10 +149,22 @@ impl HostSourceObservations {
         }
     }
 
-    fn observe(&self, demanded: &str) -> SourceResponse {
+    fn observe(&self, demanded: &str, admission: SourceAdmission) -> SourceResponse {
         let requested = Path::new(self.root.as_str()).join(demanded);
-        let requested = requested.to_str().expect("source path is UTF-8");
-        match observe_source_file(&self.admitted_root, requested, self.max_source_bytes) {
+        let requested = requested.to_str().expect("source path is UTF-8").to_owned();
+        let (root, max_source_bytes) = (self.admitted_root.clone(), self.max_source_bytes);
+        let observed = nah_observe::observe_within_deadline(self.deadline.wall_stop(), move || {
+            observe_source_file(&root, &requested, max_source_bytes, admission)
+        });
+        let Some(observed) = observed else {
+            return self.refuse(
+                demanded,
+                SourceRefusal::Limit {
+                    limit: SOURCE_DEADLINE_LIMIT,
+                },
+            );
+        };
+        match observed {
             Ok(observed) => {
                 self.record(SourceObservation::Observed {
                     demanded: demanded.to_owned(),
@@ -156,7 +191,15 @@ impl HostSourceObservations {
             self.record_unavailable(demanded, SOURCE_DEADLINE_LIMIT);
             return None;
         }
-        match observe_source_directory(&self.admitted_root, &directory) {
+        let (root, listed) = (self.admitted_root.clone(), directory.clone());
+        let entries = nah_observe::observe_within_deadline(self.deadline.wall_stop(), move || {
+            observe_source_directory(&root, &listed)
+        });
+        let Some(entries) = entries else {
+            self.record_unavailable(demanded, SOURCE_DEADLINE_LIMIT);
+            return None;
+        };
+        match entries {
             Ok(entries) => {
                 let entries = entries
                     .iter()
@@ -207,13 +250,18 @@ impl SourceProvider for HostSourceObservations {
 }
 
 impl SourceResolver for HostSourceObservations {
+    fn source_project_root(&self) -> Option<&str> {
+        Some(self.admitted_root.as_str())
+    }
+
     fn resolve(&self, request: SourceRequest<'_>) -> SourceResponse {
         // Expiry stops further reads; already observed sources stay answerable.
         let mut served = self
             .served
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        if let Some(response) = served.get(request.path) {
+        let key = (request.path.to_owned(), admission(request.purpose));
+        if let Some(response) = served.get(&key) {
             return response.clone();
         }
         if self.deadline.expired() {
@@ -229,9 +277,9 @@ impl SourceResolver for HostSourceObservations {
                 SourceRefusal::Unavailable(UnavailableReason::NamespaceDenied),
             )
         } else {
-            self.observe(request.path)
+            self.observe(request.path, key.1)
         };
-        served.insert(request.path.to_owned(), response.clone());
+        served.insert(key, response.clone());
         response
     }
 
@@ -271,17 +319,29 @@ impl SourceResolver for HostSourceObservations {
         changed.into_iter().all(|written| {
             *disjoint
                 .entry((written.to_owned(), request.path.to_owned()))
-                .or_insert_with(|| source_mutation_disjoint(&self.root, written, request.path))
+                .or_insert_with(|| {
+                    let (root, written, source) = (
+                        self.root.clone(),
+                        written.to_owned(),
+                        request.path.to_owned(),
+                    );
+                    nah_observe::observe_within_deadline(self.deadline.wall_stop(), move || {
+                        source_mutation_disjoint(&root, &written, &source)
+                    })
+                    .unwrap_or(false)
+                })
         })
     }
 
     fn python_native_candidates_absent(&self, request: SourceRequest<'_>) -> bool {
-        request.namespace == SourceNamespace::Host
-            && native_extension_candidates_absent(
-                &self.admitted_root,
-                request.path,
-                native_extension_candidate,
-            )
+        if request.namespace != SourceNamespace::Host {
+            return false;
+        }
+        let (root, requested) = (self.admitted_root.clone(), request.path.to_owned());
+        nah_observe::observe_within_deadline(self.deadline.wall_stop(), move || {
+            native_extension_candidates_absent(&root, &requested, native_extension_candidate)
+        })
+        .unwrap_or(false)
     }
 }
 
@@ -297,6 +357,9 @@ pub enum DeclaredSource {
     Unreadable,
     /// The path exists and is not a regular file.
     NotAFile,
+    /// The path is a regular file larger than the engine's source limit, so a
+    /// host read would refuse it unread.
+    TooLarge,
 }
 
 /// Serves the sources a caller declared, under the admission rule
@@ -308,6 +371,7 @@ pub enum DeclaredSource {
 /// observes more than the invocation it replays could.
 pub struct DeclaredSourceObservations {
     root: AbsolutePath,
+    platform: Platform,
     admitted_root: String,
     declared: BTreeMap<String, DeclaredSource>,
     /// Entry identities a caller declared for one directory, keyed by that
@@ -315,15 +379,17 @@ pub struct DeclaredSourceObservations {
     /// its entries stay unobserved rather than empty.
     listings: BTreeMap<String, Vec<String>>,
     /// The identity each declared spelling reaches, every link on it
-    /// followed. A declared world has no hard links and no case folding, so
-    /// two identities name one entry exactly when they are equal.
+    /// followed. Windows keys fold case and use slash separators; POSIX
+    /// keys keep their case. A declared world has no hard links.
     realpaths: BTreeMap<String, String>,
-    /// Memoized responses keyed by demanded path, so one demand yields one
-    /// observation however often the engine repeats it.
-    served: Mutex<BTreeMap<String, SourceResponse>>,
+    /// Memoized responses keyed by demanded path and its admission, so one
+    /// demand yields one observation however often the engine repeats it.
+    served: Mutex<BTreeMap<(String, SourceAdmission), SourceResponse>>,
     /// Memoized sibling answers, for the same reason.
     listed: Mutex<BTreeMap<String, Option<Vec<String>>>>,
     observations: Mutex<Vec<SourceObservation>>,
+    archive_snapshots: Option<Mutex<BTreeMap<String, Vec<u8>>>>,
+    retained_pid_files: BTreeSet<String>,
 }
 
 impl DeclaredSourceObservations {
@@ -338,27 +404,56 @@ impl DeclaredSourceObservations {
         listings: BTreeMap<String, Vec<String>>,
         realpaths: BTreeMap<String, String>,
     ) -> Self {
-        let mut admitted_root = root.as_str().to_owned();
-        for ancestor in Path::new(root.as_str()).ancestors() {
-            if ancestor
-                .join(".git")
-                .to_str()
-                .and_then(|path| declared.get(path))
+        // The declared filesystem may be POSIX even when replayed on Windows.
+        let platform = if AbsolutePath::new(Platform::Windows, root.as_str()).is_ok() {
+            Platform::Windows
+        } else {
+            Platform::Linux
+        };
+        let key = |path: &str| fold_path_spelling(path, platform);
+        let (declared, listings, realpaths) = if platform == Platform::Windows {
+            (
+                declared
+                    .into_iter()
+                    .map(|(path, source)| (key(&path), source))
+                    .collect(),
+                listings
+                    .into_iter()
+                    .map(|(path, entries)| (key(&path), entries))
+                    .collect(),
+                realpaths
+                    .into_iter()
+                    .map(|(path, real)| (key(&path), key(&real)))
+                    .collect(),
+            )
+        } else {
+            (declared, listings, realpaths)
+        };
+        let mut admitted_root = key(root.as_str());
+        let root_key = key(root.as_str());
+        let ancestors = if platform == Platform::Windows {
+            windows_ancestors(&root_key).collect::<Vec<_>>()
+        } else {
+            Path::new(&root_key)
+                .ancestors()
+                .filter_map(Path::to_str)
+                .collect()
+        };
+        for ancestor in ancestors {
+            if declared
+                .get(&key(&join_lexical_path(ancestor, ".git", platform)))
                 .is_some_and(|entry| !matches!(entry, DeclaredSource::NotAFile))
             {
                 break;
             }
-            if ancestor
-                .join(".git/HEAD")
-                .to_str()
-                .is_some_and(|head| declared.contains_key(head))
-            {
-                admitted_root = ancestor.to_str().expect("source root is UTF-8").to_owned();
+            if declared.contains_key(&key(&join_lexical_path(ancestor, ".git/HEAD", platform))) {
+                admitted_root = ancestor.to_owned();
                 break;
             }
         }
         Self {
             root,
+            platform,
             admitted_root,
             declared,
             listings,
@@ -366,54 +461,131 @@ impl DeclaredSourceObservations {
             served: Mutex::new(BTreeMap::new()),
             listed: Mutex::new(BTreeMap::new()),
             observations: Mutex::new(Vec::new()),
+            archive_snapshots: None,
+            retained_pid_files: BTreeSet::new(),
         }
+    }
+
+    pub fn with_retained_pid_files(mut self, files: impl Iterator<Item = String>) -> Self {
+        self.retained_pid_files.extend(
+            files
+                .map(|path| fold_path_spelling(&path, self.platform))
+                .filter(|path| declared_contains(&self.admitted_root, path, self.platform)),
+        );
+        self
+    }
+
+    pub fn with_archive_snapshots(mut self) -> Self {
+        self.archive_snapshots = Some(Mutex::default());
+        self
+    }
+
+    pub fn take_archive_snapshots(&self) -> BTreeMap<String, Vec<u8>> {
+        self.archive_snapshots
+            .as_ref()
+            .map_or_else(BTreeMap::new, |snapshots| {
+                std::mem::take(&mut *snapshots.lock().unwrap_or_else(|error| error.into_inner()))
+            })
     }
 
     /// Resolve `demanded` the way a host read does: a relative path joins the
     /// root, an undeclared path does not exist, and a declared path outside
-    /// the admitted work tree escapes it unless it is a named runtime record.
-    fn admit(&self, demanded: &str) -> Result<(String, &DeclaredSource), UnavailableReason> {
-        let requested = Path::new(demanded);
-        let resolved = if requested.is_absolute() {
-            requested.to_path_buf()
+    /// the admitted work tree escapes it unless it is a named runtime record
+    /// or the script a launch runs.
+    fn admit(
+        &self,
+        demanded: &str,
+        admission: SourceAdmission,
+    ) -> Result<(String, &DeclaredSource), UnavailableReason> {
+        let path = self
+            .resolve_spelling(demanded)
+            .ok_or(UnavailableReason::Missing)?;
+        let declared = self.declared.get(&path).ok_or(UnavailableReason::Missing)?;
+        let admitted = if self.platform == Platform::Windows {
+            admission.admits_declared(&self.admitted_root, &path, self.platform)
         } else {
-            Path::new(self.root.as_str()).join(requested)
+            admission.admits(Path::new(&self.admitted_root), Path::new(&path))
         };
-        let path = resolved.to_str().ok_or(UnavailableReason::Missing)?;
-        let declared = self.declared.get(path).ok_or(UnavailableReason::Missing)?;
-        if !resolved.starts_with(&self.admitted_root)
-            && !source_file_admitted_beside_root(&resolved)
-        {
+        if !admitted {
             return Err(UnavailableReason::Escapes);
         }
-        Ok((path.to_owned(), declared))
+        Ok((path, declared))
+    }
+
+    /// Resolve a declaration in the replay's path syntax, not the current host's.
+    fn resolve_spelling(&self, path: &str) -> Option<String> {
+        if self.platform == Platform::Windows {
+            let resolved = if windows_absolute(path) {
+                path.to_owned()
+            } else if path.starts_with(['/', '\\']) || path.as_bytes().get(1) == Some(&b':') {
+                // A drive-relative or rooted-without-drive path needs the
+                // runtime's drive state, which the declaration does not supply.
+                return None;
+            } else {
+                join_lexical_path(self.root.as_str(), path, self.platform)
+            };
+            Some(fold_path_spelling(&resolved, self.platform))
+        } else if path.starts_with('/') {
+            Some(path.to_owned())
+        } else {
+            Some(join_lexical_path(self.root.as_str(), path, self.platform))
+        }
     }
 
     /// The identity `path` reaches: that of its nearest declared spelling,
     /// with the names beneath it kept. `None` when a `..` is left to resolve
     /// against something undeclared.
-    fn identity(&self, path: &str) -> Option<std::path::PathBuf> {
+    fn identity(&self, path: &str) -> Option<String> {
+        let path = self.resolve_spelling(path)?;
+        if self.platform == Platform::Windows {
+            for ancestor in windows_ancestors(&path) {
+                if let Some(real) = self.realpaths.get(ancestor) {
+                    let rest = path.strip_prefix(ancestor)?.trim_start_matches('/');
+                    if rest.split('/').any(|part| matches!(part, "." | "..")) {
+                        return None;
+                    }
+                    return Some(if rest.is_empty() {
+                        real.clone()
+                    } else {
+                        fold_path_spelling(
+                            &join_lexical_path(real, rest, self.platform),
+                            self.platform,
+                        )
+                    });
+                }
+            }
+            return (!path.split('/').any(|part| part == "..")).then_some(path);
+        }
         use std::path::Component;
-        let path = Path::new(self.root.as_str()).join(path);
+        let path = Path::new(&path);
         for ancestor in path.ancestors() {
             if let Some(real) = ancestor
                 .to_str()
                 .and_then(|spelling| self.realpaths.get(spelling))
             {
                 let rest = path.strip_prefix(ancestor).ok()?;
-                return rest
+                if !rest
                     .components()
                     .all(|part| matches!(part, Component::Normal(_)))
-                    .then(|| Path::new(real).join(rest));
+                {
+                    return None;
+                }
+                let rest = rest.to_str()?;
+                return Some(if rest.is_empty() {
+                    real.clone()
+                } else {
+                    join_lexical_path(real, rest, self.platform)
+                });
             }
         }
         path.components()
             .all(|part| matches!(part, Component::RootDir | Component::Normal(_)))
-            .then_some(path)
+            .then(|| path.to_str().map(str::to_owned))
+            .flatten()
     }
 
-    fn serve(&self, demanded: &str) -> SourceResponse {
-        match self.admit(demanded) {
+    fn serve(&self, demanded: &str, admission: SourceAdmission) -> SourceResponse {
+        match self.admit(demanded, admission) {
             Ok((path, DeclaredSource::Contents(bytes))) => {
                 self.record(SourceObservation::Observed {
                     demanded: demanded.to_owned(),
@@ -427,6 +599,11 @@ impl DeclaredSourceObservations {
                 self.refuse(demanded, UnavailableReason::Ambiguous)
             }
             Ok((_, DeclaredSource::NotAFile)) => self.refuse(demanded, UnavailableReason::NotAFile),
+            Ok((_, DeclaredSource::TooLarge)) => {
+                let refusal = source_refusal(SourceFileUnavailable::TooLarge);
+                self.record_unavailable(demanded, refusal_reason(refusal));
+                SourceResponse::Refused(refusal)
+            }
             Err(reason) => self.refuse(demanded, reason),
         }
     }
@@ -438,12 +615,13 @@ impl DeclaredSourceObservations {
             self.record_unavailable(demanded, UnavailableReason::NamespaceDenied.as_str());
             return None;
         };
+        let directory = fold_path_spelling(&directory, self.platform);
         let Some(entries) = self.listings.get(&directory) else {
             self.record_unavailable(demanded, UnavailableReason::Missing.as_str());
             return None;
         };
         // A declared directory outside the root escapes it just as a real one does.
-        if !Path::new(&directory).starts_with(&self.admitted_root) {
+        if !declared_contains(&self.admitted_root, &directory, self.platform) {
             self.record_unavailable(demanded, UnavailableReason::Escapes.as_str());
             return None;
         }
@@ -486,21 +664,54 @@ impl SourceProvider for DeclaredSourceObservations {
 }
 
 impl SourceResolver for DeclaredSourceObservations {
+    fn source_project_root(&self) -> Option<&str> {
+        Some(self.admitted_root.as_str())
+    }
+
+    fn retains_pid_file(&self, path: &str) -> bool {
+        self.retained_pid_files
+            .contains(&fold_path_spelling(path, self.platform))
+    }
+
+    fn records_archive_writes(&self) -> bool {
+        self.archive_snapshots.is_some()
+    }
+
+    fn record_archive_bytes(&self, bytes: &[u8], limits: &AnalysisLimits) -> Option<String> {
+        let snapshots = self.archive_snapshots.as_ref()?;
+        if bytes.len() as u64 > limits.max_source_bytes {
+            return None;
+        }
+        let key = format!("{:x}", Sha256::digest(bytes));
+        let mut snapshots = snapshots.lock().unwrap_or_else(|error| error.into_inner());
+        if !snapshots.contains_key(&key) {
+            let retained = snapshots.values().map(Vec::len).sum::<usize>();
+            if retained as u64 + bytes.len() as u64 > limits.max_analysis_bytes
+                || snapshots.len() as u64 >= limits.max_resolved_source_files
+            {
+                return None;
+            }
+            snapshots.insert(key.clone(), bytes.to_vec());
+        }
+        Some(key)
+    }
+
     fn resolve(&self, request: SourceRequest<'_>) -> SourceResponse {
         let mut served = self
             .served
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        if let Some(response) = served.get(request.path) {
+        let key = (request.path.to_owned(), admission(request.purpose));
+        if let Some(response) = served.get(&key) {
             return response.clone();
         }
         let response = if request.namespace == SourceNamespace::Repository {
             // Nah indexes no repository view, whoever supplies the bytes.
             self.refuse(request.path, UnavailableReason::NamespaceDenied)
         } else {
-            self.serve(request.path)
+            self.serve(request.path, key.1)
         };
-        served.insert(request.path.to_owned(), response.clone());
+        served.insert(key, response.clone());
         response
     }
 
@@ -519,8 +730,13 @@ impl SourceResolver for DeclaredSourceObservations {
         };
         changed_paths(resource).is_some_and(|changed| {
             changed.into_iter().all(|written| {
-                self.identity(written)
-                    .is_some_and(|written| !source.starts_with(written))
+                self.identity(written).is_some_and(|written| {
+                    if self.platform == Platform::Windows {
+                        !lexically_contains(&written, &source, self.platform)
+                    } else {
+                        !Path::new(&source).starts_with(&written)
+                    }
+                })
             })
         })
     }
@@ -548,8 +764,9 @@ impl SourceResolver for DeclaredSourceObservations {
         let Some(directory) = sibling_directory(request.path) else {
             return false;
         };
+        let directory = fold_path_spelling(&directory, self.platform);
         if request.namespace != SourceNamespace::Host
-            || !Path::new(&directory).starts_with(&self.admitted_root)
+            || !declared_contains(&self.admitted_root, &directory, self.platform)
         {
             return false;
         }
@@ -561,9 +778,36 @@ impl SourceResolver for DeclaredSourceObservations {
             None => !self
                 .declared
                 .keys()
-                .any(|path| Path::new(path).starts_with(&directory)),
+                .any(|path| declared_contains(&directory, path, self.platform)),
         }
     }
+}
+
+fn declared_contains(root: &str, path: &str, platform: Platform) -> bool {
+    if platform == Platform::Windows {
+        lexically_contains(root, path, platform)
+    } else {
+        Path::new(path).starts_with(root)
+    }
+}
+
+/// Windows UNC and drive spelling must be recognized even on Unix hosts.
+fn windows_absolute(path: &str) -> bool {
+    AbsolutePath::new(Platform::Windows, path.replace('/', "\\")).is_ok()
+}
+
+/// Windows ancestors preserve the drive or UNC share root, not the host's root.
+fn windows_ancestors(path: &str) -> impl Iterator<Item = &str> {
+    std::iter::successors(Some(path), |path| {
+        let (parent, _) = path.rsplit_once('/')?;
+        if parent.len() == 2 && path.len() > 3 && parent.ends_with(':') {
+            Some(&path[..3])
+        } else if windows_absolute(parent) {
+            Some(parent)
+        } else {
+            None
+        }
+    })
 }
 
 /// Every filesystem path a change to `resource` can reach, or `None` when the
@@ -614,7 +858,7 @@ fn source_refusal(unavailable: SourceFileUnavailable) -> SourceRefusal {
             SourceRefusal::Unavailable(UnavailableReason::Ambiguous)
         }
         SourceFileUnavailable::Denied => {
-            SourceRefusal::Unavailable(UnavailableReason::DependencyDenied)
+            SourceRefusal::Unavailable(UnavailableReason::PermissionDenied)
         }
     }
 }
@@ -766,7 +1010,7 @@ mod tests {
 
     #[test]
     fn declared_sources_serve_only_admitted_declarations() {
-        let root = AbsolutePath::new(Platform::Linux, "/workspace/project").unwrap();
+        let root = AbsolutePath::new(Platform::Linux, "/workspace/project/subdir").unwrap();
         let sources = DeclaredSourceObservations::new(
             root,
             BTreeMap::from([
@@ -849,6 +1093,93 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn declared_posix_sources_join_using_fixture_separators() {
+        let sources = DeclaredSourceObservations::new(
+            AbsolutePath::new(Platform::Linux, "/repo/src").unwrap(),
+            BTreeMap::from([(
+                "/repo/src/tool.py".into(),
+                DeclaredSource::Contents(Vec::new()),
+            )]),
+            BTreeMap::new(),
+            BTreeMap::from([("/repo/src".into(), "/actual/src".into())]),
+        );
+        assert_eq!(
+            sources.resolve(request("tool.py")),
+            SourceResponse::Source(Vec::new())
+        );
+        assert_eq!(
+            sources.identity("tool.py").as_deref(),
+            Some("/actual/src/tool.py")
+        );
+        assert_eq!(
+            sources.identity("/repo/src").as_deref(),
+            Some("/actual/src")
+        );
+    }
+
+    // A Windows replay must serve the same file on a Unix host and keep a
+    // change through a differently cased alias from being called disjoint.
+    #[test]
+    fn declared_windows_sources_use_the_replayed_path_syntax() {
+        let root = AbsolutePath::new(Platform::Windows, r"C:\Work\Project\src").unwrap();
+        let sources = DeclaredSourceObservations::new(
+            root,
+            BTreeMap::from([
+                (
+                    r"C:\Work\Project\.git\HEAD".into(),
+                    DeclaredSource::Contents(Vec::new()),
+                ),
+                (
+                    r"C:\Work\Project\src\Tool.py".into(),
+                    DeclaredSource::Contents(b"print('ok')".to_vec()),
+                ),
+                (
+                    r"D:\Tools\Tool.py".into(),
+                    DeclaredSource::Contents(Vec::new()),
+                ),
+            ]),
+            BTreeMap::new(),
+            BTreeMap::from([(r"C:\Work\Project\src".into(), r"C:\Actual\Source".into())]),
+        );
+        assert_eq!(sources.source_project_root(), Some("c:/work/project"));
+        for path in [
+            "tool.py",
+            r"C:\WORK\Project\src\TOOL.py",
+            "c:/work/project/src/tool.py",
+        ] {
+            assert_eq!(
+                sources.resolve(request(path)),
+                SourceResponse::Source(b"print('ok')".to_vec())
+            );
+        }
+        assert_eq!(
+            sources.resolve(request(r"D:\Tools\Tool.py")),
+            SourceResponse::Refused(SourceRefusal::Unavailable(UnavailableReason::Escapes))
+        );
+        assert_eq!(
+            sources.resolve(SourceRequest {
+                purpose: SourcePurpose::LaunchedExecutable,
+                ..request(r"D:\Tools\Tool.py")
+            }),
+            SourceResponse::Source(Vec::new())
+        );
+        let changed = |path: &str| ResourceExpr::Concrete {
+            identity: ResourceIdentity::FsPath { path: path.into() },
+        };
+        assert!(
+            !sources.source_mutation_disjoint(
+                &changed(r"c:\actual\SOURCE\tool.py"),
+                request("tool.py")
+            )
+        );
+        assert!(!sources.source_mutation_disjoint(
+            &changed(r"C:\Actual\Source"),
+            request("C:/Work/Project/src/TOOL.py")
+        ));
+        assert!(sources.source_mutation_disjoint(&changed(r"C:\Actual\Other"), request("tool.py")));
     }
 
     #[test]

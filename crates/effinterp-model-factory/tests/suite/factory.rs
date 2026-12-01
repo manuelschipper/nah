@@ -189,9 +189,9 @@ impl Drop for TempCatalog {
 }
 
 const ISOLATED_MODELS: [(&str, &str); 3] = [
-    ("jq", "tranche/transfer-archive-process/jq.json"),
-    ("col", "tranche/transfer-archive-process/col.json"),
-    ("kind", "tranche/containers/kind.json"),
+    ("jq", "transfer-archive-process/jq.json"),
+    ("col", "transfer-archive-process/col.json"),
+    ("kind", "containers/kind.json"),
 ];
 
 // Copy a live document into the catalog with a synthesized canonical-plan

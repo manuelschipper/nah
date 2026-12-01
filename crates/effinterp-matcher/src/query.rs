@@ -3,6 +3,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::sync::Arc;
 
 use effinterp_proto::{
     AttrValue, BoundaryClass, BoundaryRef, Domain, EffectId, EffectQuery, ExecutionAssurance,
@@ -54,7 +55,15 @@ impl Query {
 
     /// Every effect selector the query names, bound, related or asserted.
     pub fn effect_selectors(&self) -> Vec<&Selector> {
-        self.assertion.effect_selectors()
+        let mut selectors = Vec::new();
+        self.visit_effect_selectors(|selector| selectors.push(selector));
+        selectors
+    }
+
+    /// Visit the selectors in assertion order, including a binding's selector
+    /// before those in its nested assertion.
+    pub fn visit_effect_selectors<'a>(&'a self, mut visit: impl FnMut(&'a Selector)) {
+        self.assertion.visit_effect_selectors(&mut visit);
     }
 }
 
@@ -70,27 +79,30 @@ impl Assertion {
         }
     }
 
-    fn effect_selectors(&self) -> Vec<&Selector> {
+    fn visit_effect_selectors<'a>(&'a self, visit: &mut impl FnMut(&'a Selector)) {
         match self {
             Self::All { assertions } | Self::Any { assertions } => {
-                assertions.iter().flat_map(Self::effect_selectors).collect()
+                for assertion in assertions {
+                    assertion.visit_effect_selectors(visit);
+                }
             }
-            Self::Not { assertion } => assertion.effect_selectors(),
+            Self::Not { assertion } => assertion.visit_effect_selectors(visit),
             Self::Effect { selector, .. } | Self::RelatedEffect { selector, .. } => {
-                vec![selector]
+                visit(selector);
             }
             Self::BindEffect {
                 selector,
                 assertion,
                 ..
-            } => std::iter::once(selector)
-                .chain(assertion.effect_selectors())
-                .collect(),
+            } => {
+                visit(selector);
+                assertion.visit_effect_selectors(visit);
+            }
             Self::Flow { .. }
             | Self::SubjectKind { .. }
             | Self::Coverage { .. }
             | Self::TransferDestinations { .. }
-            | Self::Boundary { .. } => vec![],
+            | Self::Boundary { .. } => {}
         }
     }
 }
@@ -122,7 +134,7 @@ pub enum Assertion {
         selector: Selector,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         closure: Option<Closure>,
-        assertion: Box<Assertion>,
+        assertion: Arc<Assertion>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         related: Option<EffectRelation>,
     },
@@ -142,12 +154,21 @@ pub enum Assertion {
         destination: Endpoint,
         traversal: Traversal,
         provenance: RouteProvenance,
+        #[serde(default, skip_serializing_if = "FlowAbsence::is_causal_coverage")]
+        absence: FlowAbsence,
     },
     /// The plan's invocation subject is one of these kinds.
     SubjectKind { kinds: Vec<SubjectKind> },
     /// Schema 6: the plan claims Full coverage of `domain` and names no gap
-    /// in it. A missing, Partial or gapped claim disproves it.
-    Coverage { domain: String },
+    /// in it. A missing, Partial or gapped claim disproves it. With `of`, the
+    /// coverage of the bound effect's own reading, a danger check's form:
+    /// only a gap that doubts it (`Plan::boundary_doubts_execution`)
+    /// disproves it, and a gap of a separate command beside it does not.
+    Coverage {
+        domain: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        of: Option<String>,
+    },
     /// Schema 6: the bound effect's content reaches exactly `count`
     /// destinations, and each satisfies `destination`. A destination is the
     /// resource interaction at the end of a content-preserving transfer edge
@@ -740,6 +761,27 @@ pub enum ByteFlowEdgeKind {
     ContentPreservingTransfer,
     Alias,
     StateTransition,
+}
+
+/// How a flow assertion reads a route it did not find.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FlowAbsence {
+    /// No route only under full causal coverage and a complete traversal;
+    /// otherwise unknown. A check built on there being no route, such as an
+    /// excuse that a value never leaves, needs this proof.
+    #[default]
+    CausalCoverage,
+    /// No route found is no route, whatever the coverage: for a route that
+    /// would itself excuse an effect, such as a removal that ends a labeled
+    /// state, since doubt about an excuse never counts as the excuse.
+    Conclusive,
+}
+
+impl FlowAbsence {
+    fn is_causal_coverage(&self) -> bool {
+        *self == Self::CausalCoverage
+    }
 }
 
 /// What provenance every occurrence on a flow route must carry.

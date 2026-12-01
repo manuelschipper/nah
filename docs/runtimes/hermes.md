@@ -28,10 +28,12 @@ Restart Hermes. Remove only nah's owned hook with:
 nah hook hermes uninstall
 ```
 
-The installer honors `HERMES_HOME`, adds one owned entry under
-`hooks.pre_tool_call` in `$HERMES_HOME/config.yaml`, and records consent for
-only nah's command in Hermes' allowlist format. Existing hooks, consent
-entries, and configuration are preserved.
+The installer honors `HERMES_HOME`, adds one owned entry under each of
+`hooks.pre_tool_call` and `hooks.post_tool_call` in `$HERMES_HOME/config.yaml`,
+and records consent for only nah's commands in Hermes' allowlist format.
+Existing hooks, consent entries, and configuration are preserved. Rerun the
+install after upgrading; `status` reports `reinstall required` until the
+`post_tool_call` hook is there.
 
 ## Behavior
 
@@ -49,9 +51,24 @@ or extended code payloads, and future tools remain opaque. Tool calls that
 own nah decision; live-verified with Hermes v2026.9.24 (package 0.21.5) for a
 nested `terminal` pipeline and `write_file`. Blocks return Hermes'
 documented `decision: block` response. Every other call delegates by returning
-no directive, preserving Hermes' approval flow. Malformed input does the same.
-By default, failure returns no directive and fixed feedback; fail-closed blocks
-returned failures and refusals.
+no directive, preserving Hermes' approval flow. An evaluation failure that
+yields no block returns no directive, and fixed feedback when what nah
+evaluated shows an operation an enabled rule judges. Fail-closed denies
+explicit failures and malformed input while the adapter can answer. Hermes's
+handling when the hook cannot answer follows its installed policy.
+
+The hook sees Hermes's own working directory. `terminal` runs from the
+session's directory on its configured backend. The `post_tool_call` hook
+settles session memory keyed by `conversation_id`, which survives compression
+and which delegated subagents share.
+A `terminal` command returned while it still runs settles nothing, so what it
+proposed counts as run.
+
+Hermes abandons a hook that outlives `plugins.hook_callback_timeout` (30 s by
+default) and skips it for 60 s. A skipped pre-call blocks, even fail-open; a
+skipped post-call is lost, so what the call proposed counts as run. nah's
+hooks time out at 5 and 10 s. Whether Hermes hooks its agent-loop tools
+(`todo_list`, `memory`, `session_search`, `delegate_task`) is unconfirmed.
 
 ## Boundaries
 

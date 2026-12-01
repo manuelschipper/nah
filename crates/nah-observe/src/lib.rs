@@ -6,42 +6,60 @@
 
 //! Tool-world observation I/O between planning and finalization.
 //! Fulfils an ObservationRequest into exactly bound cwd, root, environment,
-//! user-home, path, Git state, and project shipped-guard facts, and answers the
-//! engine's directory listings. Extension execution, caches, general
-//! configuration, and logging belong elsewhere.
+//! user-home, path, Git state, Git hook directory, and project shipped-guard
+//! facts, and answers the engine's directory listings. Extension execution,
+//! caches, general configuration, and logging belong elsewhere.
 
+mod archive_members;
+mod bounded;
+mod committed_files;
 mod descendants;
 mod directory_entries;
+mod git_hooks;
 mod git_read;
 mod git_state;
+mod github_cli;
 mod ignored_entries;
+mod installed_packages;
 mod io_paths;
 mod listing;
+mod nested_repository;
 mod path_facts;
-mod project_guards;
+mod project_file;
 mod read_ahead;
+mod ref_deletion;
 mod roots;
+pub mod session_reads;
 mod source_files;
+mod staged_after;
 mod user_homes;
 
-pub use io_paths::normalize_windows_observed_path;
-pub use listing::observe_listing;
+pub use bounded::observe_within_deadline;
+pub use git_state::{
+    git_filter_drivers_disabled, git_moves_logged, git_reflog_objects, git_unproven_by_index,
+    spelled_as_listed,
+};
+pub use io_paths::{normalize_windows_observed_path, read_regular_file};
+pub use listing::{DecisionListings, observe_listing};
 pub use source_files::{
-    ObservedSourceFile, SourceFileUnavailable, native_extension_candidates_absent,
-    observe_source_directory, observe_source_file, source_file_admitted_beside_root,
-    source_mutation_disjoint, source_repository_root,
+    ObservedSourceFile, SourceAdmission, SourceFileUnavailable, native_extension_candidates_absent,
+    observe_source_directory, observe_source_file, source_mutation_disjoint,
+    source_repository_root,
 };
 
 use directory_entries::passed;
 use io_paths::{has_reparse_ancestor, observed_path};
 use nah_proto::ctx::{AbsolutePath, SchemaVersion};
 use nah_proto::observation::{
-    BindingError, DescendantObservation, EnvObservation, IgnoredEntriesObservation, Observation,
-    ObservationFact, ObservationFailure, ObservationQuery, ObservationRequest, ObservationValue,
-    Observed, PathObservation, Root, SymlinkTraversal,
+    BindingError, DescendantObservation, EnvObservation, GitStateObservation,
+    IgnoredEntriesObservation, Observation, ObservationFact, ObservationFailure, ObservationQuery,
+    ObservationRequest, ObservationValue, Observed, PathObservation, Root, RootKind,
+    SymlinkTraversal,
 };
-pub use path_facts::{observe_executable, observe_path};
-use project_guards::observe_project_guards;
+pub use path_facts::{observe_executable, observe_link_text, observe_path};
+pub use project_file::ignored_project_file;
+pub use ref_deletion::{ListedRef, deleted_reflogs, deleted_refs};
+pub use roots::git_command;
 use roots::{GitWait, discover_roots};
 use std::collections::BTreeMap;
 use std::fs;
@@ -146,20 +164,31 @@ pub(crate) fn fulfill_with_git(
         git,
         GitWait::per_spawn(timeout),
         descendants::DescendantBudget::default(),
-        &mut None,
+        &mut DecisionFacts::default(),
         ASSEMBLY_COST,
     )
 }
 
 /// The observation behind one decision, which may ask several requests of
 /// the same cwd. Each is answered like [`fulfill_observation_request`], but
-/// the cwd's roots are discovered once and reused by every later request,
+/// repeated root and Git state queries reuse the decision's first answer,
 /// and no git subprocess runs past the decision's deadline. Nothing outlives
-/// the decision.
+/// the decision: a request still unanswered just past the deadline, held by
+/// a filesystem call that does not return, is answered as if nothing could
+/// be observed, and the call is abandoned to the thread making it.
 pub struct DecisionObservation {
     git: PathBuf,
     wait: GitWait,
+    facts: DecisionFacts,
+}
+
+#[derive(Default)]
+struct DecisionFacts {
     roots: Option<(AbsolutePath, Observed<Vec<Root>>)>,
+    git_state_probe: Option<git_state::RepositoryProbe>,
+    git_states: BTreeMap<String, (ObservationQuery, Observed<GitStateObservation>)>,
+    nested_searches: nested_repository::NestedSearches,
+    listings: DecisionListings,
 }
 
 impl DecisionObservation {
@@ -171,31 +200,138 @@ impl DecisionObservation {
                 per_spawn: GIT_TIMEOUT,
                 deadline: Some(deadline),
             },
-            roots: None,
+            facts: DecisionFacts::default(),
+        }
+    }
+
+    /// This observation, taking a directory `listings` read whole rather
+    /// than reading it again.
+    pub fn with_listings(mut self, listings: DecisionListings) -> Self {
+        self.facts.listings = listings;
+        self
+    }
+
+    /// This observation, waiting at most `per_spawn` for each git
+    /// subprocess instead of the shipped git timeout.
+    pub fn with_git_timeout(self, per_spawn: Duration) -> Self {
+        Self {
+            wait: GitWait {
+                per_spawn,
+                ..self.wait
+            },
+            ..self
         }
     }
 
     pub fn fulfill(&mut self, request: &ObservationRequest) -> Result<Observation, BindingError> {
-        fulfill_with_git_and_budget(
-            request,
-            &self.git,
-            self.wait,
-            descendants::DescendantBudget::default(),
-            &mut self.roots,
-            ASSEMBLY_COST,
-        )
+        let asked = request.clone();
+        let git = self.git.clone();
+        let wait = self.wait;
+        let mut facts = std::mem::take(&mut self.facts);
+        let deadline = self.wait.deadline.expect("a decision's deadline");
+        let answered = bounded::run_bounded(deadline + bounded::OVERRUN, move || {
+            let observed = fulfill_with_git_and_budget(
+                &asked,
+                &git,
+                wait,
+                descendants::DescendantBudget::default(),
+                &mut facts,
+                ASSEMBLY_COST,
+            );
+            (observed, facts)
+        });
+        match answered {
+            Ok((observed, facts)) => {
+                self.facts = facts;
+                observed
+            }
+            Err(_) => unanswered(request),
+        }
     }
 }
 
-/// `discovered` holds the roots last discovered and the cwd they were
-/// discovered for; a request about another cwd discovers its own and
-/// replaces them.
+/// `request` answered as if nothing on the host could be observed, as a
+/// decision's observation is that did not answer in time: every fact is
+/// unavailable but the environment, which this process holds.
+fn unanswered(request: &ObservationRequest) -> Result<Observation, BindingError> {
+    let unavailable = ObservationFailure::Unavailable;
+    let facts = request
+        .queries()
+        .iter()
+        .cloned()
+        .map(|query| {
+            let value = match &query {
+                ObservationQuery::Cwd { .. } => ObservationValue::Cwd {
+                    observed: Observed::Error { error: unavailable },
+                },
+                ObservationQuery::Roots { .. } => ObservationValue::Roots {
+                    observed: Observed::Error { error: unavailable },
+                },
+                ObservationQuery::Env { name, .. } => ObservationValue::Env {
+                    observed: observe_env(name),
+                },
+                ObservationQuery::CredentialEnvironment { .. } => {
+                    ObservationValue::CredentialEnvironment {
+                        variables: observe_credential_environment(),
+                    }
+                }
+                ObservationQuery::GitHubCliHosts { .. } => ObservationValue::GitHubCliHosts {
+                    hosts: Default::default(),
+                },
+                ObservationQuery::UserHome { .. } => ObservationValue::UserHome {
+                    observed: Observed::Error { error: unavailable },
+                },
+                ObservationQuery::ProcessIdentity { .. } => ObservationValue::ProcessIdentity {
+                    observed: Observed::Error { error: unavailable },
+                },
+                ObservationQuery::Path { .. } => ObservationValue::Path {
+                    observed: Observed::Error { error: unavailable },
+                },
+                ObservationQuery::GitState { .. } => ObservationValue::GitState {
+                    observed: Observed::Error { error: unavailable },
+                },
+                ObservationQuery::GitHooks { .. } => ObservationValue::GitHooks {
+                    observed: Observed::Error { error: unavailable },
+                },
+                ObservationQuery::GitRead { .. } => ObservationValue::GitRead {
+                    observed: Observed::Error { error: unavailable },
+                },
+                ObservationQuery::IgnoredEntries { .. } => ObservationValue::IgnoredEntries {
+                    observed: Observed::Error { error: unavailable },
+                },
+                ObservationQuery::NestedRepository { .. } => ObservationValue::NestedRepository {
+                    observed: Observed::Error { error: unavailable },
+                },
+                ObservationQuery::CredentialFiles { .. } => ObservationValue::CredentialFiles {
+                    labels: BTreeMap::new(),
+                },
+                ObservationQuery::CommittedFiles { .. } => ObservationValue::CommittedFiles {
+                    paths: std::collections::BTreeSet::new(),
+                },
+                ObservationQuery::GrepNonMatching { .. } => {
+                    ObservationValue::GrepNonMatching { paths: Vec::new() }
+                }
+                ObservationQuery::InstalledPackages { .. } => ObservationValue::InstalledPackages {
+                    observed: Observed::Error { error: unavailable },
+                },
+                ObservationQuery::ArchiveMembers { .. } => ObservationValue::ArchiveMembers {
+                    observed: Observed::Error { error: unavailable },
+                },
+            };
+            ObservationFact::new(query, value)
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    Observation::new(SchemaVersion::V1, request.request_id(), facts)
+}
+
+/// `cached` holds roots and Git state already observed
+/// for this decision, including between environment-binding rounds.
 fn fulfill_with_git_and_budget(
     request: &ObservationRequest,
     git: &Path,
     wait: GitWait,
     mut descendant_budget: descendants::DescendantBudget,
-    discovered: &mut Option<(AbsolutePath, Observed<Vec<Root>>)>,
+    cached: &mut DecisionFacts,
     cost: AssemblyCost,
 ) -> Result<Observation, BindingError> {
     if request
@@ -278,30 +414,56 @@ fn fulfill_with_git_and_budget(
         ..wait
     };
     let roots = match &cwd {
-        Observed::Ok { value } => match discovered {
+        Observed::Ok { value } => match &mut cached.roots {
             Some((cwd, roots)) if cwd == value => roots.clone(),
-            _ => discovered
+            roots => roots
                 .insert((value.clone(), discover_roots(value, git, waiting(&owed))))
                 .1
                 .clone(),
         },
         Observed::Error { error } => Observed::Error { error: *error },
     };
+    // The directories this observation's walks read whole, and those the
+    // decision's listings read, which no later walk or search reads again.
+    let mut listings = ignored_entries::Listings::within(cached.listings.clone());
+    if matches!(cwd, Observed::Ok { .. }) {
+        git_state::observe_delete_batches(
+            request.queries(),
+            git,
+            waiting(&owed),
+            &mut cached.git_states,
+            &mut cached.git_state_probe,
+            &mut cached.nested_searches,
+            &listings,
+        );
+    }
     let mut descendant_cache =
         BTreeMap::<(String, SymlinkTraversal, bool), Observed<PathObservation>>::new();
     // One answer per directory, shared by its fact and by a walk that skips
     // what it lists, and the directories its walk read, which a descendant
     // walk of the same tree then does not read again.
     let mut ignored_cache = BTreeMap::<String, Observed<IgnoredEntriesObservation>>::new();
-    let mut listings = ignored_entries::Listings::new();
 
-    // Every query but the walks first, so a walk, the one answer that can
-    // be cut short, starts knowing all the time the others took.
+    let searches =
+        |query: &&ObservationQuery| matches!(query, ObservationQuery::NestedRepository { .. });
+    // Every query but the walks and repository searches first, so those,
+    // the answers that can be cut short, start knowing all the time the
+    // others took. The searches go last: they only guard a delete, and
+    // leave the walks the budget they had before searches were asked.
     let facts = request
         .queries()
         .iter()
-        .filter(|query| !matches!(query, ObservationQuery::GrepNonMatching { .. }) && !walks(query))
+        .filter(|query| {
+            !matches!(
+                query,
+                ObservationQuery::GrepNonMatching { .. }
+                    | ObservationQuery::CredentialFiles { .. }
+                    | ObservationQuery::CommittedFiles { .. }
+            ) && !walks(query)
+                && !searches(query)
+        })
         .chain(request.queries().iter().filter(walks))
+        .chain(request.queries().iter().filter(searches))
         .cloned()
         .map(|query| {
             let value = match &query {
@@ -314,8 +476,40 @@ fn fulfill_with_git_and_budget(
                 ObservationQuery::Env { name, .. } => ObservationValue::Env {
                     observed: observe_env(name),
                 },
+                ObservationQuery::CredentialEnvironment { .. } => {
+                    ObservationValue::CredentialEnvironment {
+                        variables: observe_credential_environment(),
+                    }
+                }
+                ObservationQuery::GitHubCliHosts { home, .. } => ObservationValue::GitHubCliHosts {
+                    hosts: if passed(cutoff(&owed)) {
+                        Default::default()
+                    } else {
+                        github_cli::hosts(home)
+                    },
+                },
                 ObservationQuery::UserHome { name, .. } => ObservationValue::UserHome {
                     observed: observe_user_home(name),
+                },
+                ObservationQuery::InstalledPackages {
+                    directory,
+                    ecosystem,
+                    names,
+                    ..
+                } => ObservationValue::InstalledPackages {
+                    observed: installed_packages::observe_installed_packages(
+                        Path::new(directory.as_str()),
+                        *ecosystem,
+                        names,
+                    ),
+                },
+                ObservationQuery::ArchiveMembers {
+                    archive, zip_only, ..
+                } => ObservationValue::ArchiveMembers {
+                    observed: archive_members::observe_archive_members(
+                        Path::new(archive.as_str()),
+                        *zip_only,
+                    ),
                 },
                 ObservationQuery::ProcessIdentity { .. } => ObservationValue::ProcessIdentity {
                     observed: user_homes::observe_process_identity(),
@@ -413,22 +607,69 @@ fn fulfill_with_git_and_budget(
                         }
                     },
                 },
-                ObservationQuery::ProjectGuards { .. } => ObservationValue::ProjectGuards {
-                    observation: observe_project_guards(&roots)?,
-                },
                 ObservationQuery::GitState {
+                    key,
                     requested,
-                    inspect_untracked,
+                    repository,
+                    filesystem_delete,
+                    pathspecs,
+                    pathspec_options,
+                    requires_no_replace_refs,
+                    restores,
+                    untracked,
+                    inspect_history,
+                    head_targets,
+                    deleted_refs,
+                    revisions,
                     ..
                 } => ObservationValue::GitState {
                     observed: match &cwd {
-                        Observed::Ok { .. } => git_state::observe_git_state(
-                            requested,
-                            *inspect_untracked,
-                            git,
-                            waiting(&owed),
-                        ),
+                        Observed::Ok { .. } => {
+                            if let Some((asked, value)) = cached.git_states.get(key)
+                                && asked == &query
+                            {
+                                value.clone()
+                            } else {
+                                let observed = git_state::observe_git_state(
+                                    &mut cached.git_state_probe,
+                                    requested,
+                                    repository,
+                                    *filesystem_delete,
+                                    *requires_no_replace_refs,
+                                    pathspecs,
+                                    pathspec_options,
+                                    restores.as_ref(),
+                                    *untracked,
+                                    *inspect_history,
+                                    head_targets,
+                                    deleted_refs,
+                                    revisions,
+                                    git,
+                                    waiting(&owed),
+                                );
+                                cached
+                                    .git_states
+                                    .insert(key.clone(), (query.clone(), observed.clone()));
+                                observed
+                            }
+                        }
                         Observed::Error { error } => Observed::Error { error: *error },
+                    },
+                },
+                // Git runs only where the roots found a repository.
+                ObservationQuery::GitHooks { .. } => ObservationValue::GitHooks {
+                    observed: match (&cwd, &roots) {
+                        (Observed::Ok { value: cwd }, Observed::Ok { value: roots })
+                            if roots.iter().any(|root| root.kind() == RootKind::Project) =>
+                        {
+                            git_hooks::observe_git_hooks(cwd.as_str(), git, waiting(&owed))
+                        }
+                        (Observed::Ok { .. }, Observed::Ok { .. }) => Observed::Error {
+                            error: ObservationFailure::NotFound,
+                        },
+                        (Observed::Error { error }, _) | (_, Observed::Error { error }) => {
+                            Observed::Error { error: *error }
+                        }
                     },
                 },
                 ObservationQuery::GitRead {
@@ -460,7 +701,23 @@ fn fulfill_with_git_and_budget(
                         },
                     }
                 }
-                ObservationQuery::GrepNonMatching { .. } => {
+                ObservationQuery::NestedRepository { requested, .. } => {
+                    ObservationValue::NestedRepository {
+                        observed: nested_repository::observe_nested_repository(
+                            &match &cwd {
+                                Observed::Ok { value } => observe_path(value, requested),
+                                Observed::Error { error } => Observed::Error { error: *error },
+                            },
+                            &mut descendant_budget,
+                            cutoff(&owed),
+                            &mut cached.nested_searches,
+                            &listings,
+                        ),
+                    }
+                }
+                ObservationQuery::GrepNonMatching { .. }
+                | ObservationQuery::CredentialFiles { .. }
+                | ObservationQuery::CommittedFiles { .. } => {
                     unreachable!("handled after path observations")
                 }
             };
@@ -497,10 +754,14 @@ fn fulfill_with_git_and_budget(
                         let Observed::Ok { value: root } = &cwd else {
                             return None;
                         };
+                        // The search reads every file its listing names,
+                        // inside the project or not, and only Nah reads
+                        // these bytes, to match them.
                         observe_source_file(
                             root,
                             path.as_str(),
-                            nah_proto::literal_grep::MAX_FILE_BYTES,
+                            nah_proto::grep_search::MAX_FILE_BYTES,
+                            SourceAdmission::LaunchedScript,
                         )
                         .ok()
                         .map(|observed| observed.bytes)
@@ -512,6 +773,49 @@ fn fulfill_with_git_and_budget(
                 ObservationValue::GrepNonMatching { paths },
             )?);
         }
+    }
+
+    for query in request.queries() {
+        let ObservationQuery::CredentialFiles { paths, files, .. } = query else {
+            continue;
+        };
+        let mut labels = BTreeMap::new();
+        if let Observed::Ok { value: root } = &cwd {
+            let platform = io_paths::host_platform();
+            let candidates =
+                nah_proto::observation::credential_file_candidates(&facts, paths, files, platform);
+            for (path, format) in candidates {
+                if passed(cutoff(&owed)) {
+                    break;
+                }
+                // An explicit selection can be outside the project, such
+                // as the user's package-manager configuration.
+                if let Ok(file) = observe_source_file(
+                    root,
+                    path.as_str(),
+                    format.max_file_bytes(),
+                    SourceAdmission::LaunchedScript,
+                ) && let Some(label) = format.sensitivity(&file.bytes)
+                {
+                    labels.insert(path.clone(), label);
+                }
+            }
+        }
+        facts.push(ObservationFact::new(
+            query.clone(),
+            ObservationValue::CredentialFiles { labels },
+        )?);
+    }
+
+    for query in request.queries() {
+        if !matches!(query, ObservationQuery::CommittedFiles { .. }) {
+            continue;
+        }
+        let paths = committed_files::committed_staged_files(&facts, git, || waiting(&owed));
+        facts.push(ObservationFact::new(
+            query.clone(),
+            ObservationValue::CommittedFiles { paths },
+        )?);
     }
 
     Observation::new(SchemaVersion::V1, request.request_id(), facts)
@@ -535,7 +839,8 @@ fn unwalked(path: &PathObservation) -> PathObservation {
         path.resolved().clone(),
         path.realpath().cloned(),
         path.kind(),
-    );
+    )
+    .with_folds_case(path.folds_case());
     if let Some(target_kind) = path.target_kind() {
         unwalked = unwalked.with_target_kind(target_kind);
     }
@@ -583,7 +888,7 @@ pub(crate) fn fulfill_with_descendant_budget(
         Path::new("git"),
         GitWait::per_spawn(GIT_TIMEOUT),
         budget,
-        &mut None,
+        &mut DecisionFacts::default(),
         ASSEMBLY_COST,
     )
 }
@@ -604,7 +909,7 @@ pub(crate) fn fulfill_at_cost(
             deadline: Some(deadline),
         },
         descendants::DescendantBudget::default(),
-        &mut None,
+        &mut DecisionFacts::default(),
         cost,
     )
 }
@@ -636,6 +941,15 @@ fn observe_env(name: &str) -> Observed<EnvObservation> {
             },
         },
     }
+}
+
+/// The credential-shaped variables of this process's environment that hold
+/// Unicode text.
+fn observe_credential_environment() -> std::collections::BTreeMap<String, String> {
+    std::env::vars_os()
+        .filter_map(|(name, value)| Some((name.into_string().ok()?, value.into_string().ok()?)))
+        .filter(|(name, _)| nah_proto::labels::credential_name::is_credential_shaped_name(name))
+        .collect()
 }
 
 #[cfg(test)]

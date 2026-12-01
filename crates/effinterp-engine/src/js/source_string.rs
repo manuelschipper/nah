@@ -7,21 +7,24 @@ use std::collections::{HashMap, HashSet};
 
 use effinterp_proto::ResourceExpr;
 use oxc_ast::ast::{
-    ArrayExpressionElement, BindingPattern, CallExpression, ChainElement,
-    ExportDefaultDeclarationKind, Expression, ImportDeclarationSpecifier, Statement,
+    Argument, ArrayExpression, ArrayExpressionElement, BindingPattern, CallExpression,
+    ChainElement, ExportDefaultDeclarationKind, Expression, ImportDeclarationSpecifier, Statement,
 };
 use oxc_ast_visit::{Visit, walk};
 use oxc_span::GetSpan;
 
 use super::aggregate_alias::{AggregateAliasPaths, project_aggregate_alias_paths};
-use super::resolve::{self, ParamEnv};
-use super::{
-    Bindings, ObjectPropertyProjection, SourceStringNames, array_element,
-    array_element_is_string_concatenation, array_literal_len, collect_scope_binding_names,
-    expression_flow_key, literal_property_name, member_flow_key, object_property,
-    object_property_is_string_concatenation, object_property_projection,
-    string_conversion_argument, unparen,
+use super::binding_paths::{expression_flow_key, member_flow_key};
+use super::bindings::{Bindings, collect_scope_binding_names};
+use super::call_arguments::{logical_call_argument, logical_call_argument_at_matches};
+use super::expression_values::unparen;
+use super::literal_members::{
+    ObjectPropertyProjection, array_element, array_elements_at_position_match, array_literal_len,
+    literal_property_name, object_property, object_property_projection,
 };
+use super::resolve::{self, JsResourceBindings};
+use super::source_string_state::{SourceStringNames, SourceStringState};
+use super::walker::JsWalker;
 use crate::lang::frontend::MAX_WALK_DEPTH;
 
 pub(super) fn collect_source_string_bindings(statements: &[Statement<'_>]) -> HashSet<String> {
@@ -76,7 +79,7 @@ pub(super) fn collect_source_string_bindings(statements: &[Statement<'_>]) -> Ha
 /// the parts a filesystem or network domain.
 pub(super) fn source_string_resource(
     expr: &Expression<'_>,
-    env: &ParamEnv,
+    env: &JsResourceBindings,
     unbounded: &SourceStringNames,
     process_runtime: bool,
     evaluated: &EvaluatedSourceStrings,
@@ -157,7 +160,7 @@ pub(super) fn source_string_resource(
                 && let Some(name) = resolve::process_env_name(member)
                 && !name.is_empty()
             {
-                Some(resolve::environment_value(&name, member.span.start))
+                Some(resolve::js_environment_value(&name, member.span.start))
             } else if let Some(name) =
                 source_member_binding_name(&member.object, member.property.name.as_str())
                 && !unbounded.contains(&name)
@@ -184,7 +187,7 @@ pub(super) fn source_string_resource(
                 && let Some(name) = literal_property_name(&member.expression)
                 && !name.is_empty()
             {
-                Some(resolve::environment_value(&name, member.span.start))
+                Some(resolve::js_environment_value(&name, member.span.start))
             } else {
                 let property = literal_property_name(&member.expression)?;
                 if let Some(name) = source_member_binding_name(&member.object, &property)
@@ -205,7 +208,7 @@ pub(super) fn source_string_resource(
                     && let Some(name) = resolve::process_env_name(member)
                     && !name.is_empty()
                 {
-                    Some(resolve::environment_value(&name, member.span.start))
+                    Some(resolve::js_environment_value(&name, member.span.start))
                 } else if let Some(name) =
                     source_member_binding_name(&member.object, member.property.name.as_str())
                     && !unbounded.contains(&name)
@@ -232,7 +235,7 @@ pub(super) fn source_string_resource(
                     && let Some(name) = literal_property_name(&member.expression)
                     && !name.is_empty()
                 {
-                    Some(resolve::environment_value(&name, member.span.start))
+                    Some(resolve::js_environment_value(&name, member.span.start))
                 } else {
                     let property = literal_property_name(&member.expression)?;
                     if let Some(name) = source_member_binding_name(&member.object, &property)
@@ -261,7 +264,7 @@ pub(super) fn source_string_resource(
 
 fn source_string_parts(
     expr: &Expression<'_>,
-    env: &ParamEnv,
+    env: &JsResourceBindings,
     unbounded: &SourceStringNames,
     process_runtime: bool,
     evaluated: &EvaluatedSourceStrings,
@@ -333,14 +336,14 @@ pub(super) type EvaluatedSourceStrings = HashMap<(u32, u32), SourceStringValue>;
 /// host context supplies, so a call to it evaluates to that variable.
 pub(super) fn is_home_directory_call(call: &CallExpression<'_>, bindings: &Bindings) -> bool {
     call.arguments.is_empty()
-        && resolve::resolve_callee(unparen(&call.callee), bindings)
+        && resolve::resolve_js_api_callee(unparen(&call.callee), bindings)
             .is_some_and(|callee| callee.module == "os" && callee.function == "homedir")
 }
 
 pub(super) fn home_directory_value(call: &CallExpression<'_>) -> SourceStringValue {
     SourceStringValue {
         resource: Some(crate::value::home_directory_resource(
-            resolve::environment_value("HOME", call.span.start),
+            resolve::js_environment_value("HOME", call.span.start),
         )),
         concatenation: false,
     }
@@ -352,7 +355,7 @@ pub(super) fn home_directory_value(call: &CallExpression<'_>) -> SourceStringVal
 /// reads no environment value, or the module can rewrite one first.
 pub(super) fn summary_environment_path(
     expr: &Expression<'_>,
-    env: &ParamEnv,
+    env: &JsResourceBindings,
     process_runtime: bool,
     bindings: &Bindings,
 ) -> Option<ResourceExpr> {
@@ -413,9 +416,30 @@ pub(super) fn append_source_string_parts(parts: &mut Vec<ResourceExpr>, resource
     }
 }
 
+/// An array literal has its own elements and cannot have an own `join` method.
+pub(super) fn array_join_receiver<'r, 'a>(
+    call: &'r CallExpression<'a>,
+) -> Option<&'r ArrayExpression<'a>> {
+    let receiver = match unparen(&call.callee) {
+        Expression::StaticMemberExpression(member) if member.property.name == "join" => {
+            &member.object
+        }
+        Expression::ComputedMemberExpression(member)
+            if literal_property_name(&member.expression).as_deref() == Some("join") =>
+        {
+            &member.object
+        }
+        _ => return None,
+    };
+    let Expression::ArrayExpression(array) = unparen(receiver) else {
+        return None;
+    };
+    Some(array)
+}
+
 pub(super) fn is_string_concatenation(
     expr: &Expression<'_>,
-    source_env: &ParamEnv,
+    source_env: &JsResourceBindings,
     evaluated: &EvaluatedSourceStrings,
 ) -> bool {
     let expr = unparen(expr);
@@ -645,7 +669,7 @@ pub(super) fn project_object_source_binding<'r, 'a>(
 
 pub(super) fn is_global_undefined(
     expression: &Expression<'_>,
-    source_env: &ParamEnv,
+    source_env: &JsResourceBindings,
     unbounded_source_env: &SourceStringNames,
 ) -> bool {
     matches!(unparen(expression), Expression::Identifier(id) if id.name.as_str() == "undefined")
@@ -657,7 +681,7 @@ pub(super) fn set_source_string_binding(
     name: &str,
     resource: Option<ResourceExpr>,
     concatenation: bool,
-    source_env: &mut ParamEnv,
+    source_env: &mut JsResourceBindings,
     unbounded_source_env: &mut SourceStringNames,
 ) {
     match resource {
@@ -678,9 +702,9 @@ pub(super) fn set_source_string_binding(
 pub(super) fn bind_source_string_pattern<'r, 'a>(
     pattern: &BindingPattern<'a>,
     value: SourceBindingValue<'r, 'a>,
-    argument_env: &ParamEnv,
+    argument_env: &JsResourceBindings,
     argument_unbounded: &SourceStringNames,
-    source_env: &mut ParamEnv,
+    source_env: &mut JsResourceBindings,
     unbounded_source_env: &mut SourceStringNames,
     argument_process_runtime: bool,
     process_runtime: bool,
@@ -856,7 +880,7 @@ fn source_member_binding_name(object: &Expression<'_>, property: &str) -> Option
     member_flow_key(object, property)
 }
 
-fn source_binding_is_string_concatenation(name: &str, source_env: &ParamEnv) -> bool {
+fn source_binding_is_string_concatenation(name: &str, source_env: &JsResourceBindings) -> bool {
     if let Some(resource) = source_env.get(name) {
         return matches!(resource, ResourceExpr::Join { .. });
     }
@@ -888,7 +912,7 @@ fn member_source_value<'a, 'b>(
 fn member_source_is_string_concatenation(
     object: &Expression<'_>,
     property: &str,
-    source_env: &ParamEnv,
+    source_env: &JsResourceBindings,
     evaluated: &EvaluatedSourceStrings,
 ) -> bool {
     object_property_is_string_concatenation(object, property, source_env, evaluated)
@@ -900,7 +924,7 @@ fn member_source_is_string_concatenation(
 
 pub(super) fn aggregate_member_is_string_concatenation(
     expr: &Expression<'_>,
-    source_env: &ParamEnv,
+    source_env: &JsResourceBindings,
     evaluated: &EvaluatedSourceStrings,
 ) -> bool {
     if let Some(name) = expression_flow_key(expr) {
@@ -975,11 +999,232 @@ pub(super) struct SourceStringValue {
 
 pub(super) fn mark_unbounded_source_string(
     name: &str,
-    source_env: &mut ParamEnv,
+    source_env: &mut JsResourceBindings,
     unbounded_source_env: &mut SourceStringNames,
 ) {
     if !matches!(source_env.get(name), Some(ResourceExpr::Join { .. })) {
         source_env.remove(name);
     }
     unbounded_source_env.insert(name.to_string());
+}
+
+fn string_conversion_argument<'a, 'b>(expr: &'b Expression<'a>) -> Option<&'b Expression<'a>> {
+    let Expression::CallExpression(call) = unparen(expr) else {
+        return None;
+    };
+    let Expression::Identifier(callee) = unparen(&call.callee) else {
+        return None;
+    };
+    if callee.name != "String" {
+        return None;
+    }
+    logical_call_argument(&call.arguments, 0).and_then(|(argument, _)| argument)
+}
+
+impl<'a> JsWalker<'_, 'a> {
+    pub(super) fn capture_array_join(&mut self, call: &CallExpression<'a>) {
+        let Some(array) = array_join_receiver(call) else {
+            return;
+        };
+        if self.bindings.member_was_reassigned("Array.prototype.join") {
+            return;
+        }
+        let resource = self.array_join_string(call, array).filter(|resource| {
+            self.charge_state_bytes(crate::limits::resource_bytes(resource), call.span)
+        });
+        self.evaluated_source_strings.insert(
+            (call.span.start, call.span.end),
+            SourceStringValue {
+                resource,
+                concatenation: true,
+            },
+        );
+    }
+
+    fn array_join_string(
+        &self,
+        call: &CallExpression<'a>,
+        array: &ArrayExpression<'a>,
+    ) -> Option<ResourceExpr> {
+        if array.elements.len() > self.nest.limits.value_limits().max_cardinality {
+            return None;
+        }
+        let separator = match call.arguments.as_slice() {
+            [] => ",".into(),
+            [argument] => match source_string_resource(
+                argument.as_expression()?,
+                &self.source_env,
+                &self.unbounded_source_env,
+                self.process_runtime,
+                &self.evaluated_source_strings,
+            )? {
+                ResourceExpr::Literal { value } => value,
+                _ => return None,
+            },
+            _ => return None,
+        };
+        let mut parts = Vec::new();
+        let mut bytes = separator
+            .len()
+            .saturating_mul(array.elements.len().saturating_sub(1)) as u64;
+        for (index, element) in array.elements.iter().enumerate() {
+            let expression = element.as_expression()?;
+            // The array visitor captures the element before later elements or
+            // the separator argument can change any of its bindings.
+            let value = self
+                .evaluated_source_strings
+                .get(&source_expression_key(expression))?
+                .resource
+                .as_ref()?;
+            bytes = bytes.saturating_add(crate::limits::resource_bytes(value));
+            if bytes > self.nest.limits.max_source_bytes {
+                return None;
+            }
+            if index != 0 {
+                parts.push(ResourceExpr::Literal {
+                    value: separator.clone(),
+                });
+            }
+            append_source_string_parts(&mut parts, value.clone());
+        }
+        Some(ResourceExpr::Join { parts })
+    }
+
+    pub(super) fn sink_string_concatenation(
+        &self,
+        expr: &Expression<'a>,
+        domain: &str,
+        state: Option<&SourceStringState>,
+    ) -> Option<ResourceExpr> {
+        if !self.is_string_concatenation_at(expr, state) {
+            return None;
+        }
+        let source_env = state.map_or(&self.source_env, |state| &state.source_env);
+        let unbounded_source_env = state.map_or(&self.unbounded_source_env, |state| {
+            &state.unbounded_source_env
+        });
+        let ResourceExpr::Join { mut parts } = source_string_resource(
+            expr,
+            source_env,
+            unbounded_source_env,
+            self.process_runtime,
+            &self.evaluated_source_strings,
+        )?
+        else {
+            return None;
+        };
+        parts.retain(|part| !matches!(part, ResourceExpr::Literal { value } if value.is_empty()));
+        let resource =
+            crate::value::sink_typed_concat(parts, domain, self.runtime_cwd_resource.clone());
+        let resource = match effinterp_proto::normalize_resource(
+            resource,
+            effinterp_proto::PathPlatform::Posix,
+        ) {
+            ResourceExpr::Concrete {
+                identity: effinterp_proto::ResourceIdentity::FsPath { path },
+            }
+            | ResourceExpr::Literal { value: path } => {
+                crate::paths::resolve_fs_path_with_cwd(&path, self.runtime_cwd_resource.clone())
+            }
+            resource => resource,
+        };
+        (!matches!(resource, ResourceExpr::Unresolved { .. })).then_some(resource)
+    }
+
+    pub(super) fn is_string_concatenation(&self, expr: &Expression<'a>) -> bool {
+        is_string_concatenation(expr, &self.source_env, &self.evaluated_source_strings)
+    }
+
+    pub(super) fn is_string_concatenation_at(
+        &self,
+        expr: &Expression<'a>,
+        state: Option<&SourceStringState>,
+    ) -> bool {
+        is_string_concatenation(
+            expr,
+            state.map_or(&self.source_env, |state| &state.source_env),
+            &self.evaluated_source_strings,
+        )
+    }
+
+    pub(super) fn logical_call_argument_has_concatenation(
+        &self,
+        arguments: &[Argument<'a>],
+        wanted: usize,
+        argument_states: &[SourceStringState],
+    ) -> bool {
+        logical_call_argument_at_matches(arguments, wanted, |syntax_index, expression| {
+            self.is_string_concatenation_at(expression, argument_states.get(syntax_index))
+        })
+    }
+}
+
+fn array_element_is_string_concatenation(
+    expr: &Expression<'_>,
+    wanted: usize,
+    source_env: &JsResourceBindings,
+    evaluated: &EvaluatedSourceStrings,
+) -> bool {
+    let mut min_index = 0;
+    let mut max_index = Some(0);
+    array_elements_at_position_match(
+        expr,
+        wanted,
+        0,
+        &mut min_index,
+        &mut max_index,
+        &mut |_, expression| is_string_concatenation(expression, source_env, evaluated),
+    )
+}
+
+fn object_property_is_string_concatenation(
+    expr: &Expression<'_>,
+    wanted: &str,
+    source_env: &JsResourceBindings,
+    evaluated: &EvaluatedSourceStrings,
+) -> bool {
+    let object = match unparen(expr) {
+        Expression::AwaitExpression(awaited) => {
+            return object_property_is_string_concatenation(
+                &awaited.argument,
+                wanted,
+                source_env,
+                evaluated,
+            );
+        }
+        Expression::ObjectExpression(object) => object,
+        _ => return false,
+    };
+    for property in object.properties.iter().rev() {
+        match property {
+            oxc_ast::ast::ObjectPropertyKind::ObjectProperty(property) => {
+                match property.key.static_name() {
+                    Some(name) if name == wanted => {
+                        return is_string_concatenation(&property.value, source_env, evaluated);
+                    }
+                    Some(_) => {}
+                    None => {}
+                }
+            }
+            oxc_ast::ast::ObjectPropertyKind::SpreadProperty(spread) => {
+                match object_property_projection(&spread.argument, wanted) {
+                    ObjectPropertyProjection::Value(value) => {
+                        return is_string_concatenation(value, source_env, evaluated);
+                    }
+                    ObjectPropertyProjection::Missing => {}
+                    ObjectPropertyProjection::Unbounded => {
+                        if object_property_is_string_concatenation(
+                            &spread.argument,
+                            wanted,
+                            source_env,
+                            evaluated,
+                        ) {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
 }

@@ -38,8 +38,9 @@ qualified Windows support matrix.
 
 ## Uninstall
 
-This removes both installed executables and only the user PATH entry written by
-the installer.
+This removes both installed executables and every matching literal
+`%USERPROFILE%\AppData\Local\Programs\nah` entry from the user PATH. Manually
+added equivalent paths in a different spelling may remain.
 
 <!-- nah:windows-uninstall:start -->
 ```powershell

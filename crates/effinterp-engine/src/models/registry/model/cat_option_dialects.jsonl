@@ -1,0 +1,4 @@
+{"tool":"cat","dialect":"GNU coreutils","scope":"global","spelling":"-A","arity":"flag","source":"src/cat.c:102","url":"https://github.com/coreutils/coreutils/blob/v9.7/src/cat.c#L102"}
+{"tool":"cat","dialect":"GNU coreutils","scope":"global","spelling":"-E","arity":"flag","source":"src/cat.c:105","url":"https://github.com/coreutils/coreutils/blob/v9.7/src/cat.c#L105"}
+{"tool":"cat","dialect":"GNU coreutils","scope":"global","spelling":"-T","arity":"flag","source":"src/cat.c:111","url":"https://github.com/coreutils/coreutils/blob/v9.7/src/cat.c#L111"}
+{"tool":"cat","dialect":"macOS","scope":"global","spelling":"-l","arity":"flag","source":"cat/cat.1:79","url":"https://github.com/apple-oss-distributions/text_cmds/blob/592aaf8a50aa5810ee8183df20f0ba48bb23aa7e/cat/cat.1#L79"}

@@ -2,8 +2,8 @@ use effinterp_engine::{
     Engine, SourceRefusal, SourceRequest, SourceResolver, SourceResponse, UnavailableReason,
 };
 use effinterp_proto::{
-    ArtifactEcosystem, ArtifactReference, Plan, ResourceExpr, ResourceIdentity, Subject,
-    validate_plan,
+    ArtifactEcosystem, ArtifactReference, BoundaryReason, Plan, ResourceExpr, ResourceIdentity,
+    Subject, validate_plan,
 };
 
 struct Manifest(&'static str);
@@ -34,6 +34,10 @@ fn analyze(source: &str, manifest: Option<&'static str>) -> Plan {
     } else {
         Engine::new()
     };
+    analyze_with_engine(&engine, source)
+}
+
+fn analyze_with_engine(engine: &Engine, source: &str) -> Plan {
     let plan = engine
         .analyze(&Subject::Shell {
             source: source.into(),
@@ -62,7 +66,7 @@ fn lit(value: &str) -> ResourceExpr {
 }
 
 #[test]
-fn literal_package_publication_has_typed_request_and_rejects_unknown_controls() {
+fn literal_package_publication_has_typed_requests_and_keeps_recognized_operands() {
     let archive = analyze("npm publish package.tgz", Some(PACKAGE));
     assert!(archive.effects.iter().any(|effect| {
         effect.operation.as_str() == "artifact.publish"
@@ -162,6 +166,28 @@ fn literal_package_publication_has_typed_request_and_rejects_unknown_controls() 
         "uv publish --trusted-publishing always --no-attestations --offline dist/pkg.whl",
         "hatch publish -r main -n --initialize-auth -o foo=bar dist/pkg.whl",
         "hatch publish --publisher index --yes",
+        "hatch --data-dir --help publish",
+        "hatch publish --repo -h",
+        "cargo --future +stable publish -pfixture --index=https://example.invalid/index",
+        "cargo --future workspaces publish patch --registry fixture",
+        "cargo publish -vpnh",
+        "cargo publish -n=false",
+        "uv --directory ./project --future publish ./dist/fixture.whl",
+        "poetry publish --future --repository fixture",
+        "dotnet --future nuget push -s:https://example.invalid/index ./fixture.nupkg",
+        "nuget --future push ./fixture.nupkg -source https://example.invalid/index",
+        "nuget push ./fixture.nupkg -Help --future -Help-",
+        "flit --ini-file=./pyproject.toml --future publish --format wheel",
+        "hatch publish --dry-run",
+        "twine upload --dry-run ./dist/fixture.whl",
+        "python -m twine --future upload ./dist/fixture.whl",
+        "python -m flit publish --future",
+        "python -m poetry publish --future",
+        "python -m hatch publish ./dist/fixture.whl --future",
+        "python -m uv publish ./dist/fixture.whl --future",
+        "poetry publish --repository",
+        "hatch publish --repo",
+        "flit publish --repository",
         // An option npm's reading does not understand keeps the request.
         "npm publish --access",
     ] {
@@ -175,22 +201,40 @@ fn literal_package_publication_has_typed_request_and_rejects_unknown_controls() 
     }
     for command in [
         "pnpm publish package.tgz --tag",
-        "yarn npm publish --unknown",
         "yarn npm publish --registry https://registry.example",
         "yarn npm publish package.tgz",
         "bun publish package.tgz --access",
         "gem push pkg.gem --otp",
         "python -m twine check dist/pkg.whl",
-        "poetry publish --repository",
-        "hatch publish --repo",
-        "flit publish --repository",
         "pnpm dlx --package npm publish",
         "npm publish package.tgz --dry-run",
         "pnpm publish package.tgz --dry-run",
+        "pnpm --dry-run publish package.tgz",
+        "pnpm --dry-run true publish package.tgz",
+        "pnpm --unknown --dry-run publish package.tgz",
         "yarn npm publish --dry-run",
         "bun publish package.tgz --dry-run",
-        "hatch publish --dry-run",
-        "twine upload --dry-run dist/pkg.whl",
+        "cargo --future publish --dry-run",
+        "cargo --future ws publish --dry-run",
+        "cargo --future help publish",
+        "cargo --future search publish",
+        "cargo -vh publish",
+        "cargo publish -vh",
+        "cargo publish --registry --help",
+        "poetry publish --future --dry-run",
+        "uv publish --future --dry-run",
+        "flit -V publish --future",
+        "dotnet nuget --future push -h",
+        "nuget push ./fixture.nupkg --future -Help",
+        "nuget push -Sour ./fixture-feed",
+        "nuget push -sR ./fixture-feed",
+        "hatch -h publish",
+        "hatch publish -h",
+        "python3 -m hatch publish --future -h",
+        "hatch publish --repo -h --help",
+        "python -m twine upload --future -h",
+        "twine --future check ./dist/fixture.whl",
+        "twine upload --future --repository ./dist/fixture.whl",
         // Only a bare or system-directory path establishes the tool.
         "/usr/local/bin/npm publish --no-dry-run",
         "./bun publish package.tgz --access public",
@@ -207,7 +251,7 @@ fn literal_package_publication_has_typed_request_and_rejects_unknown_controls() 
     }
     let invalid = analyze("gem push --unknown pkg.gem", None);
     assert!(
-        !invalid
+        invalid
             .effects
             .iter()
             .any(|effect| effect.operation.as_str() == "artifact.publish")
@@ -236,6 +280,43 @@ fn literal_package_publication_has_typed_request_and_rejects_unknown_controls() 
             .all(|boundary| boundary.reason
                 != effinterp_proto::BoundaryReason::UNRECOGNIZED_ARGUMENTS)
     );
+    for command in [
+        "pnpm publish -h",
+        "pnpm publish --help --unknown",
+        "pnpm publish --version",
+        "bun publish -h",
+        "yarn npm publish -h",
+        "yarn npm publish --help=0",
+        "npm -Z publish --help",
+        "npm -Z exec --help -- fixture-bin",
+    ] {
+        assert!(
+            analyze(command, None).effects.iter().all(|effect| {
+                !matches!(
+                    effect.operation.as_str(),
+                    "artifact.publish" | "network.download" | "network.upload"
+                )
+            }),
+            "{command}"
+        );
+    }
+    for command in [
+        "pnpm --dry-run --dry-run=false publish",
+        "pnpm --dry-run publish --no-dry-run",
+        "pnpm publish --dry-run --dry-run false",
+        "pnpm publish --help --no-help",
+        "pnpm publish -h false",
+        "pnpm publish --help --No-help",
+        "pnpm --dry-run --No-dry-run publish",
+    ] {
+        assert!(
+            analyze(command, None)
+                .effects
+                .iter()
+                .any(|effect| { effect.operation.as_str() == "artifact.publish_request" }),
+            "{command}"
+        );
+    }
     let dry = analyze("uv publish --dry-run dist/pkg.whl", None);
     assert!(
         !dry.effects
@@ -243,11 +324,31 @@ fn literal_package_publication_has_typed_request_and_rejects_unknown_controls() 
             .any(|effect| effect.operation.as_str() == "artifact.publish")
     );
     for command in [
+        "cargo publish -n",
+        "cargo publish -vn",
+        "cargo --color --offline publish --dry-run",
+    ] {
+        let plan = analyze(command, None);
+        assert!(
+            plan.effects
+                .iter()
+                .any(|effect| effect.operation.as_str() == "network.request"),
+            "{command}"
+        );
+        assert!(
+            plan.effects.iter().all(|effect| !matches!(
+                effect.operation.as_str(),
+                "artifact.publish_request" | "artifact.publish" | "network.upload"
+            )),
+            "{command}"
+        );
+    }
+    for command in [
         "cargo publish junk",
         "poetry publish junk",
         "flit publish junk",
         "gem yank example",
-        "gem push -v pkg.gem",
+        "gem -v push pkg.gem",
     ] {
         let plan = analyze(command, None);
         assert!(
@@ -330,6 +431,13 @@ fn literal_package_publication_has_typed_request_and_rejects_unknown_controls() 
             "registry_name",
             "private-feed",
         ),
+        (
+            "nuget push renamed.nupkg -sOuR private-feed",
+            "registry_name",
+            "private-feed",
+        ),
+        ("hatch publish --repo -staging", "registry_name", "-staging"),
+        ("hatch publish --repo=-staging", "registry_name", "-staging"),
         (
             "cargo publish --registry private",
             "registry_name",
@@ -505,11 +613,9 @@ fn artifact_command_behavior_matrix() {
             "missing artifact boundary: {command}"
         );
     }
-    // A prefix moves an unpublish's package directory, an undefined option
-    // may take `sub` as its value, and a missing or unproven value may
-    // relocate or suppress it: the request stays, its package unresolved.
+    // An undefined option may take `sub` as its value, and a missing or
+    // unproven value may relocate or suppress the request. Its package stays unresolved.
     for command in [
-        "npm --prefix sub unpublish",
         "npm --unknown sub publish",
         "npm publish --registry",
         "npm publish --dry-run=maybe",
@@ -849,6 +955,10 @@ fn artifact_command_behavior_matrix() {
             "artifact.publish",
         ),
         (
+            "gh release create v2 --repo github.example/acme/api --unknown",
+            "artifact.publish",
+        ),
+        (
             "gh release new --draft=true v2 -R github.example/acme/api",
             "artifact.create",
         ),
@@ -867,6 +977,20 @@ fn artifact_command_behavior_matrix() {
             ArtifactReference::Tag { value: lit("v2") },
         );
         assert_eq!(artifacts(&plan).len(), 1);
+    }
+    for draft in ["--draft=1", "-d=T", "--draft=TRUE"] {
+        let plan = analyze(
+            &format!("gh release create v2 {draft} --verify-tag=1 -R acme/api"),
+            None,
+        );
+        assert_eq!(artifacts(&plan)[0].0, "artifact.create", "{draft}");
+        assert!(
+            !plan
+                .boundaries
+                .iter()
+                .any(|gap| gap.domains.iter().any(|d| d.0 == "git")),
+            "{draft}"
+        );
     }
     let draft_asset = analyze("gh release create v2 --draft false -R acme/api", None);
     assert_eq!(artifacts(&draft_asset)[0].0, "artifact.create");
@@ -903,7 +1027,7 @@ fn artifact_command_behavior_matrix() {
     );
     assert!(!delete.effects.iter().any(|e| e.operation.domain() == "git"));
     let stdin = analyze(
-        "printf notes | gh release create v2 --notes-file - -R acme/api",
+        "printf notes | gh release create v2 --notes unused --notes-file - -R acme/api",
         None,
     );
     assert!(
@@ -948,8 +1072,6 @@ fn artifact_command_behavior_matrix() {
         "npm publish https://example/pkg.tgz",
         "gh release create v2 --repo",
         "gh release create v2 --draft=maybe",
-        "gh release create v2 --unknown",
-        "gh release create v2 --notes hi --notes-file x",
     ] {
         let plan = analyze(command, Some(PACKAGE));
         assert!(artifacts(&plan).is_empty(), "false artifact for {command}");
@@ -978,6 +1100,329 @@ fn artifact_command_behavior_matrix() {
             .iter()
             .any(|effect| effect.operation.as_str() == "artifact.publish")
     );
+}
+
+#[test]
+fn npm_project_controls_preserve_the_subcommand() {
+    let baseline = analyze("npm ls", None);
+    for command in [
+        "npm --global ls",
+        "npm --global=ls",
+        "npm --global=false ls",
+        "npm --global true ls",
+        "npm --ignore-scripts ls",
+        "npm --ignore-scripts=ls",
+        "npm --ignore-scripts=true ls",
+        "npm --ignore-scripts false ls",
+        "npm --prefix sub ls",
+        "npm --prefix=install ls",
+        "npm --script-shell /bin/bash ls",
+        "npm --script-shell=/bin/bash ls",
+        "npm --workspace name ls",
+        "npm --workspace=run ls",
+        "npm --workspaces ls",
+        "npm --workspaces=true ls",
+        "npm --workspaces null ls",
+        "npm --no-workspaces=false ls",
+        "npm --no-workspaces=null ls",
+    ] {
+        let plan = analyze(command, None);
+        assert_eq!(plan.boundaries, baseline.boundaries, "{command}");
+    }
+    for command in [
+        "npm --prefix sub run test --help",
+        "npm --workspace name --version run test",
+        "npm --global ci",
+        "npm --global=true clean-install",
+        "npm_config_global=true npm ci",
+    ] {
+        let plan = analyze(command, Some(r#"{"scripts":{"test":"touch test-output"}}"#));
+        assert!(plan.boundaries.is_empty(), "{command}");
+        assert!(
+            !plan
+                .effects
+                .iter()
+                .any(|effect| effect.operation.as_str() != "process.exec"),
+            "{command}"
+        );
+    }
+    let local_ci = analyze("npm_config_global=true npm --global=false ci", None);
+    assert!(
+        local_ci
+            .effects
+            .iter()
+            .any(|effect| effect.operation.as_str() == "network.download")
+    );
+}
+
+struct WorkspaceManifests;
+
+impl SourceResolver for WorkspaceManifests {
+    fn source_mutation_disjoint(&self, _: &ResourceExpr, _: SourceRequest<'_>) -> bool {
+        true
+    }
+
+    fn siblings(&self, _: &str) -> Option<Vec<String>> {
+        None
+    }
+
+    fn resolve(&self, request: SourceRequest<'_>) -> SourceResponse {
+        let manifest = match request.path {
+            "/w/package.json" => {
+                r#"{"name":"root","version":"1.2.3","scripts":{"check":"touch wrong-project","prepack":"touch root-packed"}}"#
+            }
+            "/w/app/package.json" => {
+                r#"{"workspaces":["modules/one","modules/two","modules/missing"],"scripts":{"check":"touch wrong-project"}}"#
+            }
+            "/w/app/modules/one/package.json" => {
+                r#"{"name":"module-one","version":"1.2.3","scripts":{"precheck":"touch before","check":"touch -- one","postcheck":"touch after","preinstall":"touch installed","preversion":"touch versioned","prepack":"touch packed"}}"#
+            }
+            "/w/app/modules/two/package.json" => {
+                r#"{"version":"2.0.0","scripts":{"check":"touch -- two"}}"#
+            }
+            "/w/dist/package.json" => {
+                r#"{"name":"dist","version":"1.2.3","scripts":{"prepublishOnly":"touch distribution","precheck":"touch before","check":"touch main","postcheck":"touch after"}}"#
+            }
+            "/w/dist/.npmrc" => "ignore-scripts=true\n",
+            "/w/mixed/package.json" => r#"{"workspaces":["tools","packages/{one,two}"]}"#,
+            "/w/mixed/tools/package.json" => r#"{"scripts":{"check":"touch tools-checked"}}"#,
+            _ => {
+                return SourceResponse::Refused(SourceRefusal::Unavailable(
+                    UnavailableReason::Missing,
+                ));
+            }
+        };
+        SourceResponse::Source(manifest.as_bytes().to_vec())
+    }
+}
+
+#[test]
+fn npm_scripts_use_the_selected_manifest_directory_and_shell() {
+    let engine = Engine::new().with_resolver(Box::new(WorkspaceManifests));
+    let plan = analyze_with_engine(
+        &engine,
+        "npm --prefix=app --workspace module-one --workspace=two --ignore-scripts --script-shell=/bin/bash run check -- --argument",
+    );
+    let writes = |plan: &Plan| {
+        plan.effects
+            .iter()
+            .filter(|effect| effect.operation.as_str() == "filesystem.create")
+            .filter_map(|effect| match &effect.resource {
+                ResourceExpr::Concrete {
+                    identity: ResourceIdentity::FsPath { path },
+                } => Some(path.clone()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let paths = writes(&plan);
+    for path in ["/w/app/modules/one/one", "/w/app/modules/two/two"] {
+        assert!(paths.contains(&path.to_string()), "{paths:?}");
+    }
+    assert!(
+        !paths
+            .iter()
+            .any(|path| ["/before", "/after", "/wrong-project"]
+                .iter()
+                .any(|end| path.ends_with(end))),
+        "{paths:?}"
+    );
+    let shell_commands = plan
+        .execution_graph
+        .nodes
+        .iter()
+        .filter_map(|node| match &node.subject {
+            Subject::Exec { argv, cwd, .. }
+                if argv.first().is_some_and(|arg| arg == "/bin/bash") =>
+            {
+                Some((argv, cwd.as_deref()))
+            }
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    for (cwd, script) in [
+        ("/w/app/modules/one", "touch -- one"),
+        ("/w/app/modules/two", "touch -- two"),
+    ] {
+        assert!(
+            shell_commands
+                .iter()
+                .any(|(argv, actual_cwd)| *actual_cwd == Some(cwd)
+                    && argv[1] == "-c"
+                    && argv[2].starts_with(script)
+                    && argv[2].contains("--argument")),
+            "{shell_commands:?}"
+        );
+    }
+
+    let all = analyze_with_engine(&engine, "npm --prefix app --workspaces run check");
+    let paths = writes(&all);
+    for path in [
+        "/w/app/modules/one/before",
+        "/w/app/modules/one/after",
+        "/w/app/modules/two/two",
+    ] {
+        assert!(paths.contains(&path.to_string()), "{paths:?}");
+    }
+    assert!(
+        all.boundaries
+            .iter()
+            .any(|b| b.reason == BoundaryReason::UNRESOLVED_PACKAGE_SCRIPT)
+    );
+
+    for (command, output) in [
+        (
+            "npm --prefix /w/app/modules/one --script-shell /bin/bash install",
+            "installed",
+        ),
+        (
+            "npm --prefix app --workspace module-one --script-shell=/bin/bash version patch",
+            "versioned",
+        ),
+        (
+            "npm --prefix app --workspace=module-one --script-shell=/bin/bash pack --dry-run",
+            "packed",
+        ),
+    ] {
+        let plan = analyze_with_engine(&engine, command);
+        assert!(
+            writes(&plan).contains(&format!("/w/app/modules/one/{output}")),
+            "{command}"
+        );
+        assert!(plan.execution_graph.nodes.iter().any(|node| matches!(&node.subject, Subject::Exec { argv, .. } if argv.first().is_some_and(|arg| arg == "/bin/bash"))), "{command}");
+        let disabled = analyze_with_engine(&engine, &format!("{command} --ignore-scripts=true"));
+        assert!(
+            !writes(&disabled).contains(&format!("/w/app/modules/one/{output}")),
+            "{command}"
+        );
+    }
+
+    for command in [
+        "npm --prefix app/modules/one run check",
+        "npm --prefix=app/modules/one run check",
+        "npm run check --prefix app/modules/one",
+        "npm run check --prefix=app/modules/one",
+        "npm run --prefix=app/modules/one check",
+        "npm --global --prefix=app/modules/one run check",
+    ] {
+        let plan = analyze_with_engine(&engine, command);
+        assert!(
+            writes(&plan).contains(&"/w/app/modules/one/one".to_string()),
+            "{command}"
+        );
+        assert!(
+            !writes(&plan).contains(&"/w/wrong-project".to_string()),
+            "{command}"
+        );
+    }
+    let listing = analyze_with_engine(
+        &engine,
+        "npm --omit-lockfile-registry-resolved --prefix app --workspace module-one version",
+    );
+    for path in ["/w/app/package.json", "/w/app/modules/one/package.json"] {
+        assert!(listing.effects.iter().any(|effect| {
+            effect.operation.as_str() == "filesystem.read"
+                && effinterp_proto::display_resource(&effect.resource) == format!("fs:{path}")
+        }));
+    }
+    assert!(writes(&listing).is_empty());
+    assert!(!listing.boundaries.iter().any(|boundary| {
+        boundary.reason == BoundaryReason::UNRECOGNIZED_ARGUMENTS
+            || boundary.reason == BoundaryReason::UNMODELED_SUBCOMMAND
+    }));
+    let unpublish = analyze_with_engine(&engine, "npm --prefix /w/app/modules/one unpublish");
+    assert!(artifacts(&unpublish).iter().any(|(_, identity)| matches!(identity, ResourceIdentity::Artifact { name, .. } if **name == lit("module-one"))));
+    let absent = analyze_with_engine(&engine, "npm --prefix missing run check");
+    assert!(
+        absent
+            .boundaries
+            .iter()
+            .any(|b| b.reason == BoundaryReason::UNRESOLVED_PACKAGE_SCRIPT)
+    );
+    assert!(writes(&absent).is_empty());
+
+    for selector in ["--workspace tools", "--workspaces"] {
+        let plan =
+            analyze_with_engine(&engine, &format!("npm --prefix mixed {selector} run check"));
+        assert!(writes(&plan).contains(&"/w/mixed/tools/tools-checked".to_string()));
+        assert!(
+            plan.boundaries
+                .iter()
+                .any(|b| b.reason == BoundaryReason::UNRESOLVED_PACKAGE_SCRIPT)
+        );
+    }
+    for command in [
+        "npm --prefix dist run check",
+        "npm --zz-unknown --prefix dist run check",
+        "npm --prefix dist run check --zz-unknown",
+    ] {
+        let plan = analyze_with_engine(&engine, command);
+        assert_eq!(writes(&plan), ["/w/dist/main"], "{command}");
+    }
+    let override_cli = analyze_with_engine(
+        &engine,
+        "npm --prefix dist --ignore-scripts=false run check",
+    );
+    assert_eq!(
+        writes(&override_cli),
+        ["/w/dist/before", "/w/dist/main", "/w/dist/after"]
+    );
+
+    for (command, expected) in [
+        (
+            "npm --prefix app --workspace module-one publish ./dist --dry-run",
+            "/w/dist/distribution",
+        ),
+        (
+            "npm --prefix app --workspace module-one publish . --dry-run",
+            "/w/app/modules/one/packed",
+        ),
+        ("npm --script-shell=bash pack . --dry-run", "/w/root-packed"),
+    ] {
+        let plan = analyze_with_engine(&engine, command);
+        assert_eq!(writes(&plan), [expected], "{command}");
+    }
+}
+
+#[test]
+fn positional_npm_exec_runs_under_the_selected_shell_and_separates_install_hooks() {
+    for command in [
+        "npm --script-shell=bash exec -- npm ls",
+        "npm --script-shell bash exec --package=npm -- npm ls",
+        "npm --script-shell=bash --ignore-scripts exec -- npm ls",
+        "npm --script-shell=bash --ignore-scripts exec --package=npm -- npm ls",
+    ] {
+        let plan = analyze(command, None);
+        assert!(
+            plan.execution_graph
+                .nodes
+                .iter()
+                .any(|node| matches!(&node.subject,
+                    Subject::Exec { argv, .. } if argv.first().is_some_and(|name| name == "bash")
+                )),
+            "{command}"
+        );
+        assert!(
+            plan.boundaries
+                .iter()
+                .any(|b| b.reason == BoundaryReason::UNMODELED_SUBCOMMAND
+                    && b.detail.as_deref() == Some("npm ls")),
+            "{command}"
+        );
+        assert_eq!(
+            plan.boundaries
+                .iter()
+                .any(|b| b.reason == BoundaryReason::PACKAGE_SCRIPTS),
+            !command.contains("--ignore-scripts"),
+            "{command}"
+        );
+        assert!(
+            plan.effects
+                .iter()
+                .any(|effect| effect.operation.as_str() == "network.download"),
+            "{command}"
+        );
+    }
 }
 
 #[test]
@@ -1069,11 +1514,8 @@ fn registry_owners_preserve_actions_and_reject_incomplete_selection() {
         "cargo owner --list crate-name",
         "cargo owner --add",
         "cargo owner --remove --registry crates-io",
-        "cargo owner --add alice crate-name --dry-run",
         "gem owner rack",
         "gem owner rack --add",
-        "gem owner rack -a alice --dry-run",
-        "gem owner rack -a alice --unknown",
         "gem owner -a alice",
     ] {
         let plan = analyze(command, None);
@@ -1085,6 +1527,30 @@ fn registry_owners_preserve_actions_and_reject_incomplete_selection() {
             "{command}"
         );
         assert!(!plan.boundaries.is_empty(), "{command}");
+    }
+    // Neither `cargo owner` nor `gem owner` defines --dry-run; an option the
+    // reading does not know keeps the change the other words name.
+    for command in [
+        "cargo owner --add alice crate-name --dry-run",
+        "gem owner rack -a alice --dry-run",
+        "gem owner rack -a alice --unknown",
+        "gem --unknown owner rack -a alice",
+        "pnpm --unknown owner rm alice left-pad",
+        "yarn owner remove alice left-pad --unknown",
+    ] {
+        let plan = analyze(command, None);
+        assert!(
+            plan.effects
+                .iter()
+                .any(|effect| effect.operation.as_str() == "artifact.owner_change"),
+            "{command}"
+        );
+        assert!(
+            plan.boundaries
+                .iter()
+                .any(|boundary| boundary.reason.as_str() == "unrecognized_arguments"),
+            "{command}"
+        );
     }
     let owners = analyze("npm owner ls left-pad", None);
     assert!(owners.boundaries.is_empty());
@@ -1144,15 +1610,36 @@ fn registry_owners_preserve_actions_and_reject_incomplete_selection() {
 
 #[test]
 fn gem_yank_attached_version() {
-    let plan = analyze("gem yank example -v1.2.3 -v1.2.3", None);
-    assert!(
-        plan.effects.iter().any(
-            |effect| effect.operation.as_str() == "artifact.yank_request"
-                && effect.attributes.get("version")
-                    == Some(&effinterp_proto::AttrValue::String("1.2.3".into()))
-        ),
-        "an attached short version value selects the yanked version"
-    );
+    for command in [
+        "gem yank example -v1.2.3 -v1.2.3",
+        "gem --unknown yank example -v1.2.3 -v1.2.3",
+        "gem yank example -v1.2.3 -v1.2.3 --unknown",
+    ] {
+        let plan = analyze(command, None);
+        assert!(
+            plan.effects.iter().any(|effect| {
+                effect.operation.as_str() == "artifact.yank_request"
+                    && effect.attributes.get("version")
+                        == Some(&effinterp_proto::AttrValue::String("1.2.3".into()))
+                    && effect.attributes.get("package")
+                        == Some(&effinterp_proto::AttrValue::String("example".into()))
+            }),
+            "{command}"
+        );
+    }
+    for command in [
+        "gem -v yank example",
+        "gem yank example -v1.2.3 -h",
+        "gem --unknown yank example -v1.2.3 --help",
+    ] {
+        assert!(
+            analyze(command, None)
+                .effects
+                .iter()
+                .all(|effect| { effect.operation.as_str() != "artifact.yank_request" }),
+            "{command}"
+        );
+    }
 }
 
 #[test]
@@ -1164,8 +1651,13 @@ fn npm_repeated_boolean_last_wins() {
             .any(|(operation, _)| *operation == "artifact.delete"),
         "the later --no-dry-run makes the unpublish real"
     );
-    let dry = analyze("npm unpublish api@1.2.3 --no-dry-run --dry-run", None);
-    assert!(artifacts(&dry).is_empty());
+    for command in [
+        "npm unpublish api@1.2.3 --no-dry-run --dry-run",
+        "npm --unknown unpublish api@1.2.3 --dry-run",
+        "npm -Z unpublish api@1.2.3 --dry-run",
+    ] {
+        assert!(artifacts(&analyze(command, None)).is_empty(), "{command}");
+    }
 }
 
 #[test]

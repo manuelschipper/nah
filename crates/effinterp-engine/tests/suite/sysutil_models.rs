@@ -2,7 +2,8 @@
 
 use effinterp_engine::Engine;
 use effinterp_proto::{
-    AttrValue, HostContext, Plan, ResourceExpr, ResourceIdentity, Subject, validate_plan,
+    AttrValue, HostContext, OsDialect, Plan, ResourceExpr, ResourceIdentity, ResourcePattern,
+    Subject, validate_plan,
 };
 
 fn plan(argv: &[&str]) -> Plan {
@@ -92,6 +93,211 @@ fn find_delete_applies_selectors_to_the_deleted_set() {
         } if glob == "/data/**/*.log"
     ));
     assert!(!del.attributes.contains_key("recursive"));
+
+    let p = plan(&["find", "/data", "-mindepth", "1", "-delete"]);
+    let mut globs = Vec::new();
+    for effect in p
+        .effects
+        .iter()
+        .filter(|e| e.operation.0 == "filesystem.delete")
+    {
+        let ResourceExpr::Pattern {
+            pattern: effinterp_proto::ResourcePattern::FsPath { glob, .. },
+        } = &effect.resource
+        else {
+            panic!("find must exclude the start path at depth zero");
+        };
+        globs.push(glob.as_str());
+        assert_eq!(
+            effect.attributes.get("recursive"),
+            Some(&AttrValue::Bool(true))
+        );
+    }
+    assert_eq!(globs, ["/data/*", "/data/.*"]);
+
+    let p = plan(&["find", "-mindepth", "1", "-delete"]);
+    let targets: Vec<_> = p
+        .effects
+        .iter()
+        .filter(|effect| effect.operation.0 == "filesystem.delete")
+        .map(fs_path)
+        .collect();
+    assert_eq!(targets, [Some("/w")]);
+
+    // A later `-delete` reaches what the expression before it leaves, which
+    // the model does not compute: it may delete the start path's tree, and
+    // the boundary says the selection may be narrower. Its own `-o` branch
+    // selecting every file is that tree too.
+    for test in [
+        &["-mtime", "+7"][..],
+        &["-size", "+1M"],
+        &["-empty"],
+        &["-type", "f"],
+    ] {
+        let mut argv = vec!["find", "/data", "-name", "*.log", "-delete", "-o"];
+        argv.extend(test);
+        argv.push("-delete");
+        let p = plan(&argv);
+        let delete = p
+            .effects
+            .iter()
+            .find(|e| e.operation.0 == "filesystem.delete" && fs_path(e) == Some("/data"))
+            .unwrap_or_else(|| panic!("{argv:?}: {:?}", p.effects));
+        assert_eq!(
+            delete.attributes.get("recursive"),
+            Some(&AttrValue::Bool(true))
+        );
+        assert!(
+            p.boundaries
+                .iter()
+                .any(|boundary| boundary.reason == effinterp_proto::BoundaryReason::MODEL_COVERAGE),
+            "{argv:?}: {:?}",
+            p.boundaries
+        );
+    }
+
+    // A branch whose entry type the model applies keeps that narrowing, as
+    // the same tests before a lone `-delete` do, not the whole tree. `.` is
+    // a directory, so `-type l` or `-type s` cannot select the start path.
+    for (kind, narrowed) in [
+        ("l", effinterp_proto::FsEntryKind::Symlink),
+        ("s", effinterp_proto::FsEntryKind::Other),
+    ] {
+        let argv = [
+            "find", ".", "-name", "*.log", "-delete", "-o", "-type", kind, "-delete",
+        ];
+        let p = plan(&argv);
+        let deletes: Vec<_> = p
+            .effects
+            .iter()
+            .filter(|e| e.operation.0 == "filesystem.delete")
+            .collect();
+        assert!(
+            deletes.iter().all(|e| fs_path(e) != Some("/w")),
+            "{argv:?}: {deletes:?}"
+        );
+        assert!(
+            deletes.iter().any(|e| matches!(
+                &e.resource,
+                ResourceExpr::Pattern {
+                    pattern: ResourcePattern::FsPath { glob, narrowing },
+                } if glob == "/w/**" && narrowing.kinds == [narrowed]
+            )),
+            "{argv:?}: {deletes:?}"
+        );
+    }
+}
+
+#[test]
+fn find_large_partial_cleanup_keeps_each_path_visible_to_guards() {
+    use effinterp_engine::{ObservationBudget, ObservationResolver};
+    use effinterp_proto::{
+        Fact, ListingFact, ObservationOutcome, ObservationQuery, ObservationRefusal, PathFact,
+        PathKind, PathTarget,
+    };
+
+    struct ListedFiles(Vec<String>);
+    impl ObservationResolver for ListedFiles {
+        fn observe(&self, query: &ObservationQuery, _: ObservationBudget) -> ObservationOutcome {
+            match query {
+                ObservationQuery::Path { path } if path == "/w/cache" => {
+                    ObservationOutcome::Path(PathFact {
+                        entry: path.clone(),
+                        kind: PathKind::Directory,
+                        followed: Fact::Known(PathTarget {
+                            path: path.clone(),
+                            kind: Fact::Known(PathKind::Directory),
+                        }),
+                        link_text: None,
+                        executable: None,
+                        folds_case: None,
+                    })
+                }
+                ObservationQuery::Listing { path, depth } if path == "/w/cache" => {
+                    ObservationOutcome::Listing(
+                        ListingFact::of_files(path, self.0.iter().map(String::as_str), *depth)
+                            .unwrap(),
+                    )
+                }
+                _ => ObservationOutcome::Refused(ObservationRefusal::Unobserved),
+            }
+        }
+    }
+
+    let selected: Vec<_> = (0..64)
+        .map(|n| format!("/w/cache/part-{n:02}.o"))
+        .chain(["/w/cache/late.a".to_owned()])
+        .collect();
+    let files = std::sync::Arc::new(ListedFiles(
+        selected
+            .iter()
+            .cloned()
+            .chain(["/w/cache/keep".into()])
+            .collect(),
+    ));
+    for action in ["-delete", "-exec rm -f {} +"] {
+        let subject = Subject::Shell {
+            source: format!(r"find cache \( -name '*.o' -o -name late.a \) {action}"),
+            cwd: Some("/w".into()),
+            context: HostContext::default(),
+        };
+        let plan = Engine::new()
+            .analyze_with_observations(&subject, None, None, Some(files.clone()))
+            .unwrap();
+        validate_plan(&plan).unwrap();
+        let paths: std::collections::BTreeSet<_> = plan
+            .effects
+            .iter()
+            .filter(|effect| effect.operation.as_str() == "filesystem.delete")
+            .map(|effect| fs_path(effect).expect("each selected path has its own delete"))
+            .collect();
+        assert_eq!(
+            paths,
+            selected.iter().map(String::as_str).collect(),
+            "{action}"
+        );
+    }
+}
+
+#[test]
+fn find_rejected_options_keep_roots_and_selectors() {
+    let original = plan(&["find", "/data", "-name", "--pattern", "-delete"]);
+    assert!(has(&original, "filesystem.delete", "/data/--pattern"));
+    assert!(
+        !original
+            .effects
+            .iter()
+            .any(|effect| effect.attributes.contains_key("argument_rejection"))
+    );
+    for argv in [
+        [
+            "find",
+            "--bad-option",
+            "/data",
+            "-name",
+            "--pattern",
+            "-delete",
+        ],
+        [
+            "find",
+            "/data",
+            "-name",
+            "--pattern",
+            "-delete",
+            "--bad-option",
+        ],
+    ] {
+        let p = plan(&argv);
+        assert!(has(&p, "filesystem.read", "/data"));
+        assert!(has(&p, "filesystem.delete", "/data/--pattern"));
+        assert!(!has(&p, "filesystem.delete", "/data"));
+        assert!(
+            p.effects
+                .iter()
+                .any(|effect| effect.operation.0 == "process.exec"
+                    && effect.attributes.contains_key("argument_rejection"))
+        );
+    }
 }
 
 #[test]
@@ -132,20 +338,65 @@ fn find_output_file_actions_write_the_file_they_name() {
         .iter()
         .filter(|e| e.operation.0 == "filesystem.write");
     assert_eq!(writes.count(), 1);
+
+    // Parsing can truncate one output file before find rejects a predicate.
+    let rejected = find_for_platform(
+        OsDialect::Linux,
+        &[
+            "/usr/bin/find",
+            "/srv",
+            "-fprint",
+            "/out/before",
+            "-type",
+            "z",
+            "-delete",
+            "-fprint",
+            "/out/after",
+        ],
+    );
+    assert!(find_rejection(&rejected));
+    assert!(has(&rejected, "filesystem.write", "/out/before"));
+    assert!(has(&rejected, "filesystem.write", "/out/after"));
+    assert!(has(&rejected, "filesystem.read", "/srv"));
+    assert!(has_op(&rejected, "filesystem.delete"));
 }
 
 #[test]
 fn find_exec_nests_the_command_with_root_and_descendant_matches() {
-    // An action without its `;` or `+` terminator is a usage error: find
-    // reports it and exits before it traverses the root or runs the command.
-    let malformed = plan(&["find", "/tmp", "-exec", "rm", "-rf", "/", "{}"]);
-    assert!(!has_op(&malformed, "filesystem.delete"));
-    assert!(!has(&malformed, "filesystem.read", "/tmp"));
-    assert!(
-        malformed.boundaries.is_empty(),
-        "{:?}",
-        malformed.boundaries
-    );
+    let malformed = [
+        "/usr/bin/find",
+        "/tmp",
+        "-delete",
+        "-exec",
+        "rm",
+        "-rf",
+        "/",
+        "{}",
+    ];
+    for platform in [OsDialect::Macos, OsDialect::Linux] {
+        let p = find_for_platform(platform, &malformed);
+        assert!(find_rejection(&p), "{platform:?}");
+        assert!(has(&p, "filesystem.delete", "/"));
+        assert!(has(&p, "filesystem.read", "/tmp"));
+
+        let symbolic = Engine::new()
+            .analyze(&Subject::Shell {
+                source: "/usr/bin/find /tmp -exec /bin/rm -rf \"$TARGET\"".into(),
+                cwd: Some("/w".into()),
+                context: HostContext {
+                    os_dialect: platform,
+                    ..Default::default()
+                },
+            })
+            .unwrap();
+        validate_plan(&symbolic).unwrap();
+        assert!(!find_rejection(&symbolic), "{platform:?}");
+        assert!(has_op(&symbolic, "filesystem.delete"), "{platform:?}");
+    }
+    let unknown = plan(&malformed);
+    assert!(!find_rejection(&unknown));
+    assert!(has(&unknown, "filesystem.read", "/tmp"));
+    assert!(has_op(&unknown, "filesystem.delete"));
     let p = context_plan(&["find", "/tmp", "-type", "f", "-exec", "rm", "-f", "{}", ";"]);
     assert!(has_op(&p, "filesystem.delete"));
     let del = p
@@ -168,10 +419,669 @@ fn find_exec_nests_the_command_with_root_and_descendant_matches() {
         &n.subject,
         Subject::Exec { argv, .. } if argv.first().map(String::as_str) == Some("rm")
     )));
+    for child_arg in ["--help", "--review-input"] {
+        let p = context_plan(&["gfind", "/data", "-exec", "echo", "+", child_arg, "{}", ";"]);
+        assert!(has(&p, "filesystem.read", "/data"));
+        assert!(p.execution_graph.nodes.iter().any(|node| matches!(
+            &node.subject,
+            Subject::Exec { argv, .. } if argv.starts_with(&["echo".into(), "+".into(), child_arg.into()])
+        )));
+        assert!(
+            p.effects
+                .iter()
+                .all(|effect| !effect.attributes.contains_key("argument_rejection"))
+        );
+    }
+
+    // GNU 4.10 requires a standalone placeholder before '+'. The rejected
+    // spelling still leaves the independent child and traversal effects.
+    for replacement in ["{}", "item={}"] {
+        let p = find_for_platform(
+            OsDialect::Linux,
+            &["/usr/bin/find", "/tmp", "-exec", "echo", replacement, "+"],
+        );
+        assert_eq!(find_rejection(&p), replacement != "{}");
+        assert!(has(&p, "filesystem.read", "/tmp"));
+        assert!(p.effects.iter().any(|effect| matches!(
+            &effect.resource,
+            ResourceExpr::Concrete { identity: ResourceIdentity::Process { executable, .. } }
+                if effect.operation.0 == "process.exec" && executable == "echo"
+        )));
+    }
+
+    let p = Engine::new()
+        .analyze(&Subject::Shell {
+            source: r"find cache* ! -name '*.o' -exec rm -f {} \;".into(),
+            cwd: Some("/w".into()),
+            context: HostContext::default(),
+        })
+        .unwrap();
+    validate_plan(&p).unwrap();
+    let targets: Vec<_> = p
+        .effects
+        .iter()
+        .filter(|effect| effect.operation.0 == "filesystem.delete")
+        .map(|effect| &effect.resource)
+        .collect();
+    assert!(matches!(
+        targets.as_slice(),
+        [ResourceExpr::Unresolved { .. }]
+    ));
+}
+
+fn find_for_platform(platform: OsDialect, argv: &[&str]) -> Plan {
+    let p = Engine::new()
+        .analyze(&Subject::Exec {
+            argv: argv.iter().map(|s| s.to_string()).collect(),
+            cwd: Some("/w".to_string()),
+            context: HostContext {
+                os_dialect: platform,
+                ..Default::default()
+            },
+        })
+        .unwrap();
+    validate_plan(&p).unwrap();
+    p
+}
+
+fn find_rejection(plan: &Plan) -> bool {
+    plan.effects.iter().any(|effect| {
+        effect.operation.0 == "process.exec"
+            && effect.attributes.get("find_arguments")
+                == Some(&AttrValue::String("rejected".into()))
+    })
 }
 
 #[test]
-fn find_exec_without_a_root_uses_the_current_directory() {
+fn find_argument_rejection_does_not_remove_traversal() {
+    // Apple ignores explicit AND; GNU needs its right-hand expression.
+    // Apple accepts a size suffix even when more text follows that suffix.
+    // GNU accepts an unknown -D debug flag with a warning.
+    for (platform, args, rejects) in [
+        (OsDialect::Macos, vec!["/srv", "-delete", "-a"], false),
+        (OsDialect::Linux, vec!["/srv", "-delete", "-a"], true),
+        (
+            OsDialect::Macos,
+            vec!["/srv", "-size", "1kextra", "-delete"],
+            false,
+        ),
+        (
+            OsDialect::Linux,
+            vec!["/srv", "-size", "1kextra", "-delete"],
+            true,
+        ),
+        (
+            OsDialect::Linux,
+            vec!["-D", "unrecognized", "/srv", "-delete"],
+            false,
+        ),
+        (OsDialect::Linux, vec!["-D", "", "/srv", "-delete"], true),
+        (
+            OsDialect::Macos,
+            vec!["/srv", "-name", "-type", "-delete"],
+            false,
+        ),
+        (
+            OsDialect::Linux,
+            vec!["/srv", "-name", "-type", "-delete"],
+            false,
+        ),
+        (
+            OsDialect::Linux,
+            vec!["/srv", "-mtime", "0.5", "-delete"],
+            false,
+        ),
+        (
+            OsDialect::Macos,
+            vec!["/srv", "-mtime", "1h30m", "-delete"],
+            false,
+        ),
+        (
+            OsDialect::Linux,
+            vec![
+                "/srv",
+                "-regextype",
+                "posix-extended",
+                "-regex",
+                "[",
+                "-delete",
+            ],
+            true,
+        ),
+    ] {
+        let mut argv = vec!["/usr/bin/find"];
+        argv.extend(args);
+        let p = find_for_platform(platform, &argv);
+        assert_eq!(find_rejection(&p), rejects, "{platform:?} {argv:?}");
+        assert!(has_op(&p, "filesystem.read"), "{platform:?} {argv:?}");
+    }
+
+    // If an unmatched glob disappears, -s can become a valid leading option.
+    for (source, rejects) in [
+        (
+            "/usr/bin/find /stand-in/roots/* -maxdepth 1 -printf '%p' -delete",
+            true,
+        ),
+        (
+            "/usr/bin/find /stand-in/roots/* -s /stand-in/target -delete",
+            false,
+        ),
+    ] {
+        let p = Engine::new()
+            .analyze(&Subject::Shell {
+                source: source.into(),
+                cwd: Some("/w".into()),
+                context: HostContext {
+                    os_dialect: OsDialect::Macos,
+                    ..Default::default()
+                },
+            })
+            .unwrap();
+        validate_plan(&p).unwrap();
+        assert_eq!(find_rejection(&p), rejects, "{source}");
+        assert!(has_op(&p, "filesystem.read"), "{source}");
+    }
+}
+
+#[test]
+fn find_keeps_parse_time_io_and_reads_only_the_dialect_roots() {
+    use OsDialect::{Linux, Macos};
+    let apple = find_for_platform(
+        Macos,
+        &[
+            "/usr/bin/find",
+            "-EPf./left",
+            "-f",
+            "./right",
+            "./third",
+            "-fprint",
+            "./output",
+            "-delete",
+        ],
+    );
+    assert!(has(&apple, "filesystem.read", "/w/left"));
+    assert!(has(&apple, "filesystem.read", "/w/right"));
+    assert!(has(&apple, "filesystem.delete", "/w/left"));
+    assert!(!has_op(&apple, "filesystem.write"));
+    assert!(!has(&apple, "filesystem.read", "/w/output"));
+    for info in ["--help", "--version", "-help", "-version"] {
+        let recovered = find_for_platform(
+            Macos,
+            &["/usr/bin/find", info, "-f./left", "./right", "-print"],
+        );
+        assert!(has(&recovered, "filesystem.read", "/w/left"), "{info}");
+        assert!(has(&recovered, "filesystem.read", "/w/right"), "{info}");
+        assert!(!has(&recovered, "filesystem.read", "/w"), "{info}");
+    }
+
+    let gnu = find_for_platform(
+        Linux,
+        &[
+            "/usr/bin/find",
+            ".",
+            "-newer",
+            "./reference",
+            "-fprint",
+            "./before",
+            "--help",
+            "-fprint",
+            "./after",
+        ],
+    );
+    assert!(has(&gnu, "filesystem.read", "/w/reference"));
+    assert!(has(&gnu, "filesystem.write", "/w/before"));
+    assert!(!has(&gnu, "filesystem.read", "/w"));
+    assert!(!has(&gnu, "filesystem.write", "/w/after"));
+    let debug_help = find_for_platform(
+        Linux,
+        &[
+            "/usr/bin/find",
+            "-D",
+            "tree,help",
+            ".",
+            "-fprint",
+            "./output",
+        ],
+    );
+    assert!(!has_op(&debug_help, "filesystem.write"));
+    assert!(!has_op(&debug_help, "filesystem.read"));
+    let quit = find_for_platform(
+        Linux,
+        &[
+            "/usr/bin/find",
+            ".",
+            "-quit",
+            "-delete",
+            "-fprintf",
+            "./output",
+            "-version",
+        ],
+    );
+    assert!(has(&quit, "filesystem.write", "/w/output"));
+    assert!(!has_op(&quit, "filesystem.delete"));
+    let execdir = find_for_platform(
+        Linux,
+        &[
+            "/usr/bin/find",
+            ".",
+            "-maxdepth",
+            "0",
+            "-execdir",
+            "cat",
+            "notes",
+            ";",
+        ],
+    );
+    assert!(has(&execdir, "filesystem.read", "/w/notes"));
+    let multiple = find_for_platform(
+        Linux,
+        &[
+            "/usr/bin/find",
+            ".",
+            "-name",
+            "*.tmp",
+            "-delete",
+            ",",
+            "-name",
+            "*.bak",
+            "-delete",
+        ],
+    );
+    assert!(!has(&multiple, "filesystem.delete", "/w"));
+    for suffix in [".tmp", ".bak"] {
+        assert!(multiple.effects.iter().any(|effect| {
+            matches!(
+                &effect.resource,
+                ResourceExpr::Pattern {
+                    pattern: ResourcePattern::FsPath { glob, .. },
+                } if effect.operation.as_str() == "filesystem.delete" && glob.ends_with(suffix)
+            )
+        }));
+    }
+    let from_list = find_for_platform(
+        Linux,
+        &[
+            "/usr/bin/find",
+            "-files0-from",
+            "roots",
+            "-exec",
+            "/bin/cat",
+            "notes",
+            ";",
+        ],
+    );
+    assert!(has(&from_list, "filesystem.read", "/w/roots"));
+    assert!(has(&from_list, "filesystem.read", "/w/notes"));
+    assert!(!has(&from_list, "filesystem.read", "/w"));
+}
+
+#[test]
+fn find_stops_traversal_at_quit_and_keeps_synchronous_action_order() {
+    use effinterp_engine::{ObservationBudget, ObservationResolver};
+    use effinterp_proto::{
+        Fact, ObservationOutcome, ObservationQuery, ObservationRefusal, PathFact, PathKind,
+        PathTarget,
+    };
+    use std::sync::Arc;
+
+    struct FindEntries;
+    impl ObservationResolver for FindEntries {
+        fn observe(&self, query: &ObservationQuery, _: ObservationBudget) -> ObservationOutcome {
+            let ObservationQuery::Path { path } = query else {
+                return ObservationOutcome::Refused(ObservationRefusal::Unobserved);
+            };
+            let kind = if matches!(path.as_str(), "/w" | "/w/tree") {
+                PathKind::Directory
+            } else {
+                PathKind::File
+            };
+            ObservationOutcome::Path(PathFact {
+                entry: path.clone(),
+                kind,
+                followed: Fact::Known(PathTarget {
+                    path: path.clone(),
+                    kind: Fact::Known(kind),
+                }),
+                link_text: None,
+                executable: None,
+                folds_case: None,
+            })
+        }
+    }
+    let plan = |args: &[&str]| {
+        Engine::new()
+            .analyze_with_observations(
+                &Subject::Exec {
+                    argv: std::iter::once("/usr/bin/find")
+                        .chain(args.iter().copied())
+                        .map(str::to_owned)
+                        .collect(),
+                    cwd: Some("/w".into()),
+                    context: HostContext {
+                        os_dialect: OsDialect::Linux,
+                        ..Default::default()
+                    },
+                },
+                None,
+                None,
+                Some(Arc::new(FindEntries)),
+            )
+            .unwrap()
+    };
+    let stopped = plan(&[
+        "notes",
+        "tree",
+        "-maxdepth",
+        "1",
+        "-print",
+        "-quit",
+        "-delete",
+    ]);
+    assert!(has(&stopped, "filesystem.read", "/w/notes"));
+    assert!(!has(&stopped, "filesystem.read", "/w/tree"));
+    assert!(!has_op(&stopped, "filesystem.delete"));
+    let batch = plan(&["notes", "tree", "-exec", "/bin/cat", "{}", "+", "-quit"]);
+    assert!(!has(&batch, "filesystem.read", "/w/tree"));
+    assert_eq!(
+        batch
+            .effects
+            .iter()
+            .filter(|effect| {
+                effect.operation.as_str() == "filesystem.read"
+                    && fs_path(effect) == Some("/w/notes")
+            })
+            .count(),
+        2,
+    );
+    let conditional = plan(&[
+        "tree", "-name", "*.old", "-fprint", "list", "-quit", "-exec", "/bin/cat", "notes", ";",
+    ]);
+    assert!(has(&conditional, "filesystem.write", "/w/list"));
+    assert!(!has(&conditional, "filesystem.read", "/w/notes"));
+    let alternative = plan(&[
+        "tree", "-name", "*.old", "-quit", "-o", "-exec", "/bin/cat", "notes", ";",
+    ]);
+    assert!(has(&alternative, "filesystem.read", "/w/notes"));
+    let ordered = plan(&[
+        "notes",
+        "-maxdepth",
+        "0",
+        "-exec",
+        "/bin/cat",
+        "{}",
+        ";",
+        "-delete",
+    ]);
+    let child_read = ordered
+        .effects
+        .iter()
+        .position(|effect| {
+            effect.operation.as_str() == "filesystem.read"
+                && effect.attributes.get("follow_links") == Some(&AttrValue::Bool(true))
+                && fs_path(effect) == Some("/w/notes")
+        })
+        .unwrap();
+    let delete = ordered
+        .effects
+        .iter()
+        .position(|effect| {
+            effect.operation.as_str() == "filesystem.delete" && fs_path(effect) == Some("/w/notes")
+        })
+        .unwrap();
+    assert!(child_read < delete);
+}
+
+#[test]
+fn find_checks_depth_permission_and_regex_type_operands() {
+    for platform in [OsDialect::Macos, OsDialect::Linux] {
+        for (primary, operand, rejects) in [
+            ("-maxdepth", "-1", true),
+            ("-mindepth", "-1", true),
+            ("-maxdepth", "0", false),
+            ("-perm", "0999", true),
+            ("-perm", "u=z", true),
+            ("-perm", "+644", false),
+            ("-perm", "u=rw,g=u", false),
+        ] {
+            let p = find_for_platform(
+                platform,
+                &["/usr/bin/find", "/srv", primary, operand, "-delete"],
+            );
+            assert_eq!(
+                find_rejection(&p),
+                rejects,
+                "{platform:?} {primary} {operand}"
+            );
+            assert!(has_op(&p, "filesystem.read"));
+        }
+    }
+    for (primary, operand, rejects) in [
+        ("-perm", "+x=644", false),
+        ("-perm", "/000", false),
+        ("-regextype", "typo", true),
+        ("-regextype", "findutils-default", false),
+    ] {
+        let p = find_for_platform(
+            OsDialect::Linux,
+            &["/usr/bin/find", "/srv", primary, operand, "-delete"],
+        );
+        assert_eq!(find_rejection(&p), rejects, "{primary} {operand}");
+        assert!(has_op(&p, "filesystem.read"));
+    }
+}
+
+#[test]
+fn find_regex_rejection_uses_the_dialect_at_that_primary() {
+    for (platform, args, rejects) in [
+        (OsDialect::Macos, vec![".", "-regex", "("], false),
+        (OsDialect::Macos, vec!["-EL", ".", "-regex", "("], true),
+        (OsDialect::Macos, vec![".", "-iregex", r"\("], true),
+        (OsDialect::Macos, vec![".", "-regex", r"base\)"], true),
+        (OsDialect::Linux, vec![".", "-regex", r"\("], true),
+        (OsDialect::Linux, vec![".", "-regex", r"base\)"], true),
+        (
+            OsDialect::Linux,
+            vec![".", "-regex", "(", "-regextype", "posix-extended"],
+            false,
+        ),
+        (
+            OsDialect::Linux,
+            vec![".", "-regextype", "posix-extended", "-regex", "("],
+            true,
+        ),
+        (
+            OsDialect::Linux,
+            vec![".", "-regextype", "posix-extended", "-regex", "base)"],
+            false,
+        ),
+        (OsDialect::Linux, vec![".", "-regex", "[]]"], false),
+        (
+            OsDialect::Linux,
+            vec![".", "-regextype", "awk", "-regex", r"[a\]"],
+            true,
+        ),
+        (
+            OsDialect::Linux,
+            vec![".", "-regextype", "posix-basic", "-regex", r"[a\]"],
+            false,
+        ),
+    ] {
+        let mut argv = vec!["/usr/bin/find"];
+        argv.extend(args);
+        let plan = find_for_platform(platform, &argv);
+        assert_eq!(find_rejection(&plan), rejects, "{platform:?}: {argv:?}");
+        assert!(has_op(&plan, "filesystem.read"));
+    }
+}
+
+#[test]
+fn find_regex_checks_patterns_past_named_classes_and_distinguishes_intervals() {
+    for (platform, args, rejects) in [
+        (
+            OsDialect::Macos,
+            vec![".", "-iregex", "[[:digit:]]/x["],
+            true,
+        ),
+        (
+            OsDialect::Linux,
+            vec![".", "-iregex", "[[:digit:]]/x["],
+            true,
+        ),
+        (
+            OsDialect::Linux,
+            vec![".", "-iregex", "[[:digit:]]/x[]]"],
+            false,
+        ),
+        (OsDialect::Linux, vec![".", "-iregex", "[[:digit:]"], false),
+        (
+            OsDialect::Macos,
+            vec!["-E", ".", "-regex", "[[:digit:]]{5,2}"],
+            true,
+        ),
+        (
+            OsDialect::Macos,
+            vec![".", "-regex", r"report\{05,02\}"],
+            true,
+        ),
+        (OsDialect::Macos, vec![".", "-regex", "report{5,2}"], false),
+        (
+            OsDialect::Macos,
+            vec!["-E", ".", "-regex", "report{2,5}"],
+            false,
+        ),
+        (
+            OsDialect::Macos,
+            vec!["-E", ".", "-regex", "report|{5,2}"],
+            false,
+        ),
+    ] {
+        let mut argv = vec!["/usr/bin/find"];
+        argv.extend(args);
+        let plan = find_for_platform(platform, &argv);
+        assert_eq!(find_rejection(&plan), rejects, "{platform:?}: {argv:?}");
+        assert!(has_op(&plan, "filesystem.read"));
+    }
+}
+
+#[test]
+fn find_start_point_conflicts_keep_writes_and_recovered_actions() {
+    for args in [
+        vec!["/srv", "-files0-from", "./roots"],
+        vec!["-files0-from", "-", "-ok", "echo", "{}", ";"],
+        vec!["-okdir", "echo", "{}", ";", "-files0-from", "-"],
+    ] {
+        let mut argv = vec!["/usr/bin/find"];
+        let confirms = args.iter().any(|arg| matches!(*arg, "-ok" | "-okdir"));
+        argv.extend(args);
+        argv.extend(["-fprint", "/out/list", "-delete"]);
+        let p = find_for_platform(OsDialect::Linux, &argv);
+        assert!(find_rejection(&p), "{argv:?}");
+        assert!(has(&p, "filesystem.write", "/out/list"));
+        assert!(has_op(&p, "filesystem.read"));
+        assert!(has_op(&p, "filesystem.delete"));
+        assert_eq!(
+            p.effects.iter().any(|effect| matches!(
+                &effect.resource,
+                ResourceExpr::Concrete { identity: ResourceIdentity::Process { executable, .. } }
+                    if effect.operation.0 == "process.exec" && executable == "echo"
+            )),
+            confirms
+        );
+    }
+    let p = find_for_platform(
+        OsDialect::Linux,
+        &[
+            "/usr/bin/find",
+            "-files0-from",
+            "-",
+            "-ok",
+            "echo",
+            "{}",
+            ";",
+            "-files0-from",
+            "./roots",
+        ],
+    );
+    assert!(!find_rejection(&p));
+    assert!(has_op(&p, "filesystem.read"));
+}
+
+#[test]
+fn find_rejection_depends_on_the_prefix_in_its_own_launch() {
+    for platform in [OsDialect::Macos, OsDialect::Linux] {
+        for (source, rejects) in [
+            (
+                r#"/usr/bin/./find /stand-in -maxdepth bad -name "$(date)" -delete"#,
+                true,
+            ),
+            (
+                r#"/usr/bin/find /stand-in -maxdepth bad -name *.tmp -delete"#,
+                true,
+            ),
+            (
+                r#"if maybe; then primary=-true; else primary=-invalid; fi; /usr/bin/find /stand-in "$primary" -delete"#,
+                false,
+            ),
+        ] {
+            let p = Engine::new()
+                .analyze(&Subject::Shell {
+                    source: source.into(),
+                    cwd: Some("/w".into()),
+                    context: HostContext {
+                        os_dialect: platform,
+                        ..Default::default()
+                    },
+                })
+                .unwrap();
+            validate_plan(&p).unwrap();
+            assert_eq!(find_rejection(&p), rejects, "{platform:?} {source}");
+            assert!(has_op(&p, "filesystem.read"));
+            if source.contains("$(date)") {
+                assert!(p.effects.iter().any(|effect| matches!(
+                    &effect.resource,
+                    ResourceExpr::Concrete { identity: ResourceIdentity::Process { executable, .. } }
+                        if effect.operation.0 == "process.exec" && executable == "date"
+                )));
+            }
+        }
+    }
+}
+
+#[test]
+fn find_rejection_keeps_actions_after_unrecognized_primaries_and_values() {
+    for platform in [OsDialect::Macos, OsDialect::Linux] {
+        for expression in [
+            &["-unfamiliar", "-delete"][..],
+            &["-type", "z", "-delete"][..],
+            &["-type", "-delete"][..],
+            &["-unfamiliar", "-exec", "rm", "-f", "/out/file", ";"][..],
+        ] {
+            let mut argv = vec!["/usr/bin/find", "/out/file"];
+            argv.extend(expression);
+            let p = find_for_platform(platform, &argv);
+            assert!(find_rejection(&p), "{platform:?} {expression:?}");
+            assert!(
+                has(&p, "filesystem.delete", "/out/file"),
+                "{platform:?} {expression:?}"
+            );
+        }
+        let p = find_for_platform(
+            platform,
+            &["/usr/bin/find", "/out/file", "-name", "-delete"],
+        );
+        assert!(!find_rejection(&p));
+        assert!(!has_op(&p, "filesystem.delete"));
+    }
+    let p = find_for_platform(
+        OsDialect::Macos,
+        &["/usr/bin/find", "/out/file", "-printf", "-delete"],
+    );
+    assert!(find_rejection(&p));
+    assert!(has(&p, "filesystem.delete", "/out/file"));
+}
+
+#[test]
+fn find_uses_the_current_directory_only_when_no_start_path_is_given() {
     let p = context_plan(&["find", "-exec", "rm", "-f", "{}", ";"]);
     let del = p
         .effects
@@ -189,6 +1099,11 @@ fn find_exec_without_a_root_uses_the_current_directory() {
     assert!(alternatives.iter().any(
         |resource| matches!(resource, ResourceExpr::Pattern { pattern: effinterp_proto::ResourcePattern::FsPath { glob: pattern, .. } } if pattern == "/w/**")
     ));
+
+    let empty_path = context_plan(&["find", "", "-delete"]);
+    assert!(!empty_path.effects.iter().any(|effect| {
+        effect.operation.0 == "filesystem.delete" || effect.operation.0 == "filesystem.read"
+    }));
 }
 
 #[test]
@@ -340,7 +1255,11 @@ fn unzip_list_reads_the_archive_and_does_not_write() {
         vec!["-q-q", "-l"],
         vec!["-l", "-Pl"],
         vec!["-v", "--l"],
+        vec!["---ql"],
         vec!["-l", "/tmp/a.zip", "-x", "-l"],
+        vec!["-Z", "-1"],
+        vec!["-Z1"],
+        vec!["--qq-wrong", "-Z1"],
     ] {
         let mut argv = vec!["unzip"];
         argv.extend(options);
@@ -350,7 +1269,13 @@ fn unzip_list_reads_the_archive_and_does_not_write() {
                 argv: argv.iter().map(|arg| arg.to_string()).collect(),
                 cwd: Some("/w".into()),
                 context: HostContext {
-                    env_unset: ["UNZIP".into(), "UNZIPOPT".into()].into(),
+                    env_unset: [
+                        "UNZIP".into(),
+                        "UNZIPOPT".into(),
+                        "ZIPINFO".into(),
+                        "ZIPINFOOPT".into(),
+                    ]
+                    .into(),
                     ..Default::default()
                 },
             })
@@ -361,6 +1286,119 @@ fn unzip_list_reads_the_archive_and_does_not_write() {
                 .iter()
                 .all(|effect| effect.operation.0 != "filesystem.write"),
             "{argv:?}"
+        );
+        assert_eq!(
+            p.effects
+                .iter()
+                .any(|effect| effect.operation.0 == "process.exec"
+                    && effect.attributes.contains_key("argument_rejection")),
+            argv[1] == "--qq-wrong"
+        );
+    }
+}
+
+#[test]
+fn unzip_unknown_long_option_retains_an_unresolved_extraction() {
+    for (options, variable) in [
+        (vec!["--catalog-option"], None),
+        (vec!["--novel"], None),
+        (vec!["-l", "--catalog-option"], None),
+        (vec!["-l"], Some("--catalog-option=example")),
+    ] {
+        let mut context = HostContext {
+            env_unset: ["UNZIP".into(), "UNZIPOPT".into()].into(),
+            ..Default::default()
+        };
+        if let Some(variable) = variable {
+            context.env_unset.remove("UNZIP");
+            context.env.insert("UNZIP".into(), variable.into());
+        }
+        let p = Engine::new()
+            .analyze(&Subject::Exec {
+                argv: ["unzip"]
+                    .into_iter()
+                    .chain(options)
+                    .chain(["/workspace/example.zip", "-d", "out"])
+                    .map(str::to_string)
+                    .collect(),
+                cwd: Some("/workspace".into()),
+                context,
+            })
+            .unwrap();
+        validate_plan(&p).unwrap();
+        assert!(has(&p, "filesystem.read", "/workspace/example.zip"));
+        let write = p
+            .effects
+            .iter()
+            .find(|e| e.operation.0 == "filesystem.write")
+            .unwrap();
+        assert!(matches!(&write.resource, ResourceExpr::Pattern {
+            pattern: effinterp_proto::ResourcePattern::FsPath { glob, .. }
+        } if glob == "/workspace/out/**"));
+        assert_eq!(
+            write.attributes.get("archive_extraction"),
+            Some(&AttrValue::Bool(true))
+        );
+        assert!(!write.attributes.contains_key("extracts_archive"));
+        assert!(
+            p.boundaries
+                .iter()
+                .any(|b| b.reason == effinterp_proto::BoundaryReason::UNRECOGNIZED_ARGUMENTS)
+        );
+    }
+}
+
+#[test]
+fn unzip_rejection_keeps_the_named_member_and_destination() {
+    for (first, rejects) in [("--qq-wrong", true), ("-d", false)] {
+        let argv = if rejects {
+            vec!["unzip", first, "a.zip", "member", "-d", "--qq-wrong"]
+        } else {
+            vec!["unzip", first, "--qq-wrong", "a.zip", "member"]
+        };
+        let p = Engine::new()
+            .analyze(&Subject::Exec {
+                argv: argv.into_iter().map(str::to_owned).collect(),
+                cwd: Some("/w".into()),
+                context: HostContext {
+                    env_unset: ["UNZIP".into(), "UNZIPOPT".into()].into(),
+                    ..Default::default()
+                },
+            })
+            .unwrap();
+        validate_plan(&p).unwrap();
+        assert!(has(&p, "filesystem.read", "/w/a.zip"));
+        assert!(has(&p, "filesystem.write", "/w/--qq-wrong/member"));
+        assert_eq!(
+            p.effects
+                .iter()
+                .any(|effect| effect.operation.0 == "process.exec"
+                    && effect.attributes.contains_key("argument_rejection")),
+            rejects
+        );
+    }
+    for (program, rejects) in [("unzip", true), ("/usr/bin/unzip", false)] {
+        let p = Engine::new()
+            .analyze(&Subject::Exec {
+                argv: [program, "a.zip", "--qq-wrong", "-d", "out"]
+                    .map(str::to_owned)
+                    .into(),
+                cwd: Some("/w".into()),
+                context: HostContext {
+                    os_dialect: effinterp_proto::OsDialect::Macos,
+                    env_unset: ["UNZIP".into(), "UNZIPOPT".into()].into(),
+                    ..Default::default()
+                },
+            })
+            .unwrap();
+        validate_plan(&p).unwrap();
+        assert!(has(&p, "filesystem.write", "/w/out/--qq-wrong"));
+        assert_eq!(
+            p.effects
+                .iter()
+                .any(|effect| effect.operation.0 == "process.exec"
+                    && effect.attributes.contains_key("argument_rejection")),
+            rejects
         );
     }
 }
@@ -472,6 +1510,8 @@ fn cpio_extract_writes_the_directory() {
         (vec!["-i", "--quiet"], true),
         (vec!["-idm", "--no-absolute-filenames"], true),
         (vec!["-i", "--frobnicate"], true),
+        (vec!["-i", "--li"], true),
+        (vec!["-i", "--list=value"], true),
     ] {
         let mut argv = vec!["cpio", "-D", "/out"];
         argv.extend(options);
@@ -499,13 +1539,38 @@ fn cpio_extract_writes_the_directory() {
     ]);
     assert!(has(&p, "filesystem.read", "/tmp/a.cpio"));
     assert!(has(&p, "filesystem.read", "/tmp/pat"));
-    let listed = plan(&["cpio", "-it", "-H", "newc", "-D", "/out"]);
-    assert!(
-        listed
-            .effects
-            .iter()
-            .all(|effect| effect.operation.0 != "filesystem.write")
-    );
+    for list in ["-t", "--list", "--lis"] {
+        let listed = plan(&["cpio", "-i", list, "-H", "newc", "-D", "/out"]);
+        assert!(!has_op(&listed, "filesystem.write"), "{list}");
+    }
+}
+
+#[test]
+fn tar_listing_requires_a_supported_spelling_for_its_dialect() {
+    for (argv, writes) in [
+        (&["tar", "--list", "-f", "example.tar"][..], false),
+        (
+            &["tar", "-xf", "example.tar", "-C", "out", "--lis"][..],
+            true,
+        ),
+        (&["bsdtar", "--lis", "-f", "example.tar"][..], false),
+    ] {
+        let p = plan(argv);
+        assert!(has(&p, "filesystem.read", "/w/example.tar"), "{argv:?}");
+        assert_eq!(has_op(&p, "filesystem.write"), writes, "{argv:?}");
+    }
+    for program in ["tar", "bsdtar"] {
+        let invalid = plan(&[program, "-xf", "example.tar", "--list=value"]);
+        assert!(!has(&invalid, "filesystem.read", "/w/example.tar"));
+        assert!(!has_op(&invalid, "filesystem.write"));
+        assert!(invalid.boundaries.iter().any(|boundary| {
+            boundary.reason == effinterp_proto::BoundaryReason::MODEL_COVERAGE
+                && boundary
+                    .detail
+                    .as_deref()
+                    .is_some_and(|detail| detail.contains("--list"))
+        }));
+    }
 }
 
 #[test]
@@ -595,15 +1660,27 @@ fn gzip_stdout_and_nontransforming_modes_do_not_mutate_inputs() {
 #[test]
 fn gzip_refuses_to_invent_outputs_for_unresolved_grammars() {
     for argv in [
-        &["gzip", "--quiet=garbage", "/tmp/big.log"][..],
-        &["gzip", "-S", "/bad", "/tmp/big.log"],
-        &["gzip", "--future", "value", "/tmp/big.log"],
+        &["gzip", "-S", "/bad", "/tmp/big.log"][..],
         &["gzip", "-Z", "/tmp/big.log"],
     ] {
         let p = plan(argv);
         assert!(!has_op(&p, "filesystem.write"), "{argv:?}");
         assert!(!has_op(&p, "filesystem.delete"), "{argv:?}");
         assert!(!p.boundaries.is_empty(), "{argv:?}");
+    }
+    for argv in [
+        &["gzip", "--quiet=garbage", "/tmp/big.log"][..],
+        &["gzip", "--future", "value", "/tmp/big.log"],
+    ] {
+        let p = plan(argv);
+        assert!(has(&p, "filesystem.read", "/tmp/big.log"), "{argv:?}");
+        assert!(has(&p, "filesystem.write", "/tmp/big.log.gz"), "{argv:?}");
+        assert!(has(&p, "filesystem.delete", "/tmp/big.log"), "{argv:?}");
+        assert!(
+            p.boundaries
+                .iter()
+                .any(|b| b.reason.as_str() == "unrecognized_arguments")
+        );
     }
 
     let recursive = plan(&["gzip", "-r", "/tmp/tree"]);
@@ -638,6 +1715,99 @@ fn gzip_refuses_to_invent_outputs_for_unresolved_grammars() {
     assert!(!inherited.boundaries.is_empty());
 }
 
+#[test]
+fn stream_decoders_state_every_file_they_read_write_or_remove() {
+    // LZ4 removes its input after decoding, even to stdout, unless a later
+    // `-k` keeps it; Zstandard ignores `--rm` when it writes to stdout.
+    let removed = plan(&["lz4", "-dc", "--rm", "/w/a.lz4"]);
+    assert!(has(&removed, "filesystem.delete", "/w/a.lz4"));
+    let kept = plan(&["lz4", "-dc", "--rm", "-k", "/w/a.lz4"]);
+    assert!(!has_op(&kept, "filesystem.delete"));
+    let to_stdout = plan(&["zstd", "-dc", "--rm", "/w/a.zst"]);
+    assert!(!has_op(&to_stdout, "filesystem.delete"));
+
+    // A native output argument receives the decoded bytes.
+    for (argv, output) in [
+        (
+            &["zstd", "-d", "--rm", "-o", "/w/out", "/w/a.zst"][..],
+            "/w/out",
+        ),
+        (&["lz4", "-d", "/w/a.lz4", "/w/out"], "/w/out"),
+    ] {
+        let p = plan(argv);
+        assert!(has(&p, "filesystem.write", output), "{argv:?}");
+        assert!(has_op(&p, "process.stream_transform"), "{argv:?}");
+    }
+    assert!(has(
+        &plan(&["zstd", "-d", "--rm", "-o", "/w/out", "/w/a.zst"]),
+        "filesystem.delete",
+        "/w/a.zst"
+    ));
+
+    // A dictionary and a member list are files the decode reads.
+    assert!(has(
+        &plan(&["zstd", "-dc", "-D", "/w/dict", "/w/a.zst"]),
+        "filesystem.read",
+        "/w/dict"
+    ));
+    for argv in [
+        &["7z", "x", "-so", "/w/a.7z", "@/w/list"][..],
+        &["7z", "x", "-so", "/w/a.7z", "-i@/w/list"],
+    ] {
+        assert!(has(&plan(argv), "filesystem.read", "/w/list"), "{argv:?}");
+    }
+
+    let list = plan(&["lz4cat", "--list", "/w/a.lz4"]);
+    assert!(!has_op(&list, "process.stream_transform"));
+}
+
+#[test]
+fn argument_rejection_retains_explicit_stream_decode() {
+    for (argv, path) in [
+        (&["7z", "x", "-so", "-zinvented", "/w/a.7z"][..], "/w/a.7z"),
+        (&["7z", "e", "-i@", "/w/a.7z", "-so"][..], "/w/a.7z"),
+        (&["7z", "x", "-so", "/w/a.7z", "@"], "/w/a.7z"),
+        (&["zstdcat", "--invented", "/w/a.zst"], "/w/a.zst"),
+        (&["zstdcat", "-Z", "--", "/w/a.zst"], "/w/a.zst"),
+        (&["zstd", "-dc", "--invented=value", "/w/a.zst"], "/w/a.zst"),
+    ] {
+        let p = plan(argv);
+        assert!(has_op(&p, "process.stream_transform"), "{argv:?}");
+        assert!(has(&p, "filesystem.read", path), "{argv:?}");
+        assert!(
+            p.boundaries
+                .iter()
+                .any(|b| b.reason.as_str() == "unrecognized_arguments"),
+            "{argv:?}"
+        );
+    }
+}
+
+#[test]
+fn argument_rejection_keeps_decoder_display_modes_out_of_data_flow() {
+    for argv in [
+        &["xzcat", "--long-help", "sample.xz"][..],
+        &["lzcat", "--info-memory", "sample.lzma"],
+        &["xzcat", "--robot", "--info-memory", "sample.xz"],
+        &["7z", "x", "-h", "-so", "sample.7z"],
+        &["7z", "e", "-so", "sample.7z", "-?"],
+        &["7za", "x", "--help", "-so", "sample.7z"],
+    ] {
+        let p = plan(argv);
+        assert!(!has_op(&p, "filesystem.read"), "{argv:?}");
+        assert!(!has_op(&p, "process.stream_transform"), "{argv:?}");
+    }
+    for argv in [
+        &["xzcat", "--", "--long-help"][..],
+        &["xzcat", "--info-memory=invalid", "sample.xz"],
+        &["7z", "x", "-so", "--", "-h"],
+    ] {
+        let p = plan(argv);
+        assert!(has_op(&p, "filesystem.read"), "{argv:?}");
+        assert!(has_op(&p, "process.stream_transform"), "{argv:?}");
+    }
+}
+
 // --- chattr ---
 
 #[test]
@@ -650,6 +1820,31 @@ fn chattr_is_a_metadata_change_not_a_mode_write() {
     }));
     // The +i spec is not itself a path.
     assert!(!p.effects.iter().any(|e| fs_path(e) == Some("/w/+i")));
+}
+
+#[test]
+fn install_directory_effect_carries_its_explicit_mode() {
+    for argv in [
+        &["install", "-d", "-m", "600", "dir"][..],
+        &["install", "--directory", "--mode=600", "dir"][..],
+    ] {
+        let p = plan(argv);
+        let directory = p
+            .effects
+            .iter()
+            .find(|effect| {
+                effect.operation.0 == "filesystem.create" && fs_path(effect) == Some("/w/dir")
+            })
+            .unwrap();
+        assert_eq!(
+            directory.attributes.get("directory"),
+            Some(&AttrValue::Bool(true))
+        );
+        assert_eq!(
+            directory.attributes.get("mode"),
+            Some(&AttrValue::String("600".into()))
+        );
+    }
 }
 
 #[test]
@@ -674,6 +1869,7 @@ fn setfacl_specs_are_not_metadata_targets_and_edits_are_permission_changes() {
         assert!(p.effects.iter().any(|effect| {
             effect.operation.as_str() == "filesystem.metadata"
                 && effect.attributes.get("action") == Some(&AttrValue::String("chmod".into()))
+                && effect.attributes.get("acl_edit") == Some(&AttrValue::Bool(true))
                 && effect.request_assurance == effinterp_proto::RequestAssurance::Exact
         }));
     }
@@ -807,6 +2003,37 @@ fn metadata_changes(p: &Plan) -> Vec<(String, String, bool, bool)> {
             )
         })
         .collect()
+}
+
+#[test]
+fn apple_chmod_keeps_acl_targets_at_the_option_boundary() {
+    // A rejected leading option used to hide the entire permission grant.
+    // After the ACL and its entry, a dashed word is a file.
+    let plan = Engine::new()
+        .analyze(&Subject::Exec {
+            argv: [
+                "/bin/chmod",
+                "--unknown",
+                "+a",
+                "everyone allow write",
+                "--help",
+            ]
+            .map(str::to_owned)
+            .to_vec(),
+            cwd: Some("/w".into()),
+            context: effinterp_proto::HostContext {
+                os_dialect: effinterp_proto::OsDialect::Macos,
+                ..Default::default()
+            },
+        })
+        .unwrap();
+    assert_eq!(
+        metadata_changes(&plan),
+        vec![("/w/--help".into(), "chmod".into(), false, true)]
+    );
+    assert!(plan.effects.iter().any(|effect| {
+        effect.operation.0 == "process.exec" && effect.attributes.contains_key("argument_rejection")
+    }));
 }
 
 #[test]

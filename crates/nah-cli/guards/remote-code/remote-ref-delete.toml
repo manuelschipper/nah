@@ -1,0 +1,36 @@
+summary = "Blocks pushes that delete a remote branch or tag, or prune remote refs."
+
+replaces = ["git-ref-delete"]
+
+description = '''
+This rule stops a push that deletes a branch or tag on a remote (`:ref`,
+`--delete`) or prunes remote refs (`--prune`, `--mirror`), and the same
+deletion through a hosting API such as `gh api -X DELETE` on a ref. Deleting
+the remote's default branch is `remote-code/force-push`, and deleting the
+whole repository `remote-code/repo-delete`.
+'''
+
+limits = '''
+Nah cannot see whether a remote branch is still in use, or whether a clone
+elsewhere keeps its commits.
+'''
+
+default_reason = '''
+It is off by default because deleting merged branches is routine
+maintenance. `work/branch-delete` covers local refs.
+'''
+
+kind = "mistake"
+
+next_step = "Leave the remote branch or tag in place."
+
+passes = []
+
+[[blocks]]
+row = "git-ref-delete.push-delete-refspec"
+why = "An empty source in :old deletes the remote branch old."
+tui = true
+
+[[blocks]]
+row = "git-ref-delete.gh-api-delete-ref"
+why = "The DELETE request removes the branch ref on GitHub."

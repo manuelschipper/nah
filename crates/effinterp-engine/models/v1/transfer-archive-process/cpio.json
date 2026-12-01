@@ -1,0 +1,108 @@
+{
+  "schema": "effinterp/model/v1",
+  "identity": "blake3:faaaeecf1d138bb0259d21d04baf9c8a786851166d1a26304735850ee7067174",
+  "provenance": {
+    "author": "human",
+    "sources": [
+      {
+        "uri": "fixture:tests/fixtures/model_tranche/tranche_sources.json#p18b/transfer-archive-process/cpio@v1",
+        "digest": "blake3:e9b900ce7e8df254457a5c0080aea761ee60aeeae10ef4d29d65a51c38139b98"
+      }
+    ]
+  },
+  "applicability": {
+    "platforms": [
+      {
+        "kind": "any"
+      }
+    ],
+    "versions": [
+      {
+        "target": "cpio",
+        "requirement": "reviewed-exact-surface@2026-08-26"
+      }
+    ]
+  },
+  "assurance": "fixture_verified",
+  "evidence": {
+    "fixtures": [
+      {
+        "kind": "fact_assertions",
+        "name": "p18b/transfer-archive-process/cpio@v1",
+        "path": "../../tests/fixtures/model_tranche/cpio.json",
+        "digest": "blake3:9dfd07baded3da9a216e38740c92dea476609d603fd52ac3bb455aad2e1da41f"
+      }
+    ],
+    "negative_tests": [
+      {
+        "name": "cpio-near-name-does-not-activate",
+        "subject": {
+          "kind": "exec",
+          "argv": [
+            "cpio-not-the-command",
+            "-i",
+            "-F",
+            "/work/archive.cpio"
+          ],
+          "cwd": "/work"
+        },
+        "absent_operations": [
+          "filesystem.read",
+          "filesystem.write"
+        ],
+        "absent_boundaries": [
+          "unrecognized_arguments"
+        ]
+      }
+    ],
+    "mutation_tests": [],
+    "expected_facts": [
+      "filesystem.read",
+      "filesystem.write"
+    ],
+    "expected_boundaries": [
+      "unrecognized_arguments"
+    ]
+  },
+  "entries": [
+    {
+      "kind": "command",
+      "id": "p18b/transfer-archive-process/cpio@v1",
+      "commands": [
+        "cpio"
+      ],
+      "fragments": [],
+      "flags": [
+        {
+          "names": [
+            "-F"
+          ],
+          "takes_value": true
+        },
+        {
+          "names": [
+            "-i"
+          ],
+          "takes_value": false
+        }
+      ],
+      "positionals": [],
+      "mutually_exclusive": [],
+      "effects": [],
+      "invocations": [],
+      "bindings": [],
+      "unsupported": {
+        "reason": "unrecognized_arguments",
+        "class": "unmodeled",
+        "domains": [
+          "filesystem",
+          "process"
+        ],
+        "unknown_flags": true,
+        "extra_operands": true
+      },
+      "subcommands": [],
+      "modes": []
+    }
+  ]
+}

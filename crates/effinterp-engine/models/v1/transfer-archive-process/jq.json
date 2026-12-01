@@ -1,0 +1,738 @@
+{
+  "schema": "effinterp/model/v1",
+  "identity": "blake3:1f6a9439d8eac852c20dc999c1a6dfe171d098115392294d641d14857f318d7c",
+  "provenance": {
+    "author": "human",
+    "sources": [
+      {
+        "uri": "fixture:tests/fixtures/model_tranche/tranche_sources.json#p18b/transfer-archive-process/jq@v1",
+        "digest": "blake3:e9b900ce7e8df254457a5c0080aea761ee60aeeae10ef4d29d65a51c38139b98"
+      }
+    ]
+  },
+  "applicability": {
+    "platforms": [
+      {
+        "kind": "any"
+      }
+    ],
+    "versions": [
+      {
+        "target": "jq",
+        "requirement": "reviewed-exact-surface@2026-08-26"
+      }
+    ]
+  },
+  "assurance": "fixture_verified",
+  "evidence": {
+    "fixtures": [
+      {
+        "kind": "fact_assertions",
+        "name": "p18b/transfer-archive-process/jq@v1",
+        "path": "../../tests/fixtures/model_tranche/jq.json",
+        "digest": "blake3:700dce59ca3298848b03859f576df24c8b689481fde054e17dc086b6bf55da45"
+      }
+    ],
+    "negative_tests": [
+      {
+        "name": "jq-near-name-does-not-activate",
+        "subject": {
+          "kind": "exec",
+          "argv": [
+            "jq-not-the-command",
+            "-r",
+            ".name",
+            "/work/input.json"
+          ],
+          "cwd": "/work"
+        },
+        "absent_operations": [
+          "filesystem.read"
+        ],
+        "absent_boundaries": [
+          "unrecognized_arguments"
+        ]
+      }
+    ],
+    "mutation_tests": [
+      {
+        "name": "p18b/transfer-archive-process/jq@v1-mutation",
+        "mutation": "drop_first_effect"
+      }
+    ],
+    "expected_facts": [
+      "environment.read",
+      "filesystem.read"
+    ],
+    "expected_boundaries": [
+      "unrecognized_arguments"
+    ]
+  },
+  "entries": [
+    {
+      "kind": "command",
+      "id": "p18b/transfer-archive-process/jq@v1",
+      "commands": [
+        "jq"
+      ],
+      "fragments": [],
+      "inert": true,
+      "flags": [
+        {
+          "names": [
+            "--raw-output",
+            "-r"
+          ],
+          "takes_value": false
+        },
+        {
+          "names": [
+            "--compact-output",
+            "-c"
+          ],
+          "takes_value": false
+        },
+        {
+          "names": [
+            "--slurp",
+            "-s"
+          ],
+          "takes_value": false
+        },
+        {
+          "names": [
+            "--null-input",
+            "-n"
+          ],
+          "takes_value": false
+        },
+        {
+          "names": [
+            "--arg"
+          ],
+          "takes_value": true,
+          "named_value": true
+        },
+        {
+          "names": [
+            "--argjson"
+          ],
+          "takes_value": true,
+          "named_value": true
+        },
+        {
+          "names": [
+            "--rawfile"
+          ],
+          "takes_value": true,
+          "named_value": true
+        },
+        {
+          "names": [
+            "--slurpfile"
+          ],
+          "takes_value": true,
+          "named_value": true
+        },
+        {
+          "names": [
+            "-f"
+          ],
+          "takes_value": true
+        },
+        {
+          "names": [
+            "--from-file"
+          ],
+          "takes_value": true
+        },
+        {
+          "names": [
+            "--indent"
+          ],
+          "takes_value": true
+        },
+        {
+          "names": [
+            "-e"
+          ],
+          "takes_value": false
+        },
+        {
+          "names": [
+            "-j"
+          ],
+          "takes_value": false
+        },
+        {
+          "names": [
+            "-S"
+          ],
+          "takes_value": false
+        },
+        {
+          "names": [
+            "-a"
+          ],
+          "takes_value": false
+        },
+        {
+          "names": [
+            "-M"
+          ],
+          "takes_value": false
+        },
+        {
+          "names": [
+            "-C"
+          ],
+          "takes_value": false
+        },
+        {
+          "names": [
+            "--tab"
+          ],
+          "takes_value": false
+        },
+        {
+          "names": [
+            "--args"
+          ],
+          "takes_value": false
+        },
+        {
+          "names": [
+            "--jsonargs"
+          ],
+          "takes_value": false
+        }
+      ],
+      "positionals": [],
+      "mutually_exclusive": [],
+      "effects": [],
+      "invocations": [],
+      "bindings": [],
+      "unsupported": {
+        "reason": "unrecognized_arguments",
+        "class": "unmodeled",
+        "domains": [
+          "filesystem",
+          "process"
+        ],
+        "unknown_flags": true,
+        "extra_operands": false
+      },
+      "subcommands": [],
+      "modes": [
+        {
+          "name": "inline-filter",
+          "when": {
+            "flag_present": [],
+            "flag_absent": [],
+            "flag_value_present": [],
+            "flag_value_absent": [
+              "-f",
+              "--from-file"
+            ],
+            "reads_stdin": false
+          },
+          "flags": [],
+          "positionals": [
+            {
+              "name": "filter",
+              "index": 0,
+              "variadic": false,
+              "required": true,
+              "unless_value_flags": []
+            },
+            {
+              "name": "files",
+              "index": 1,
+              "variadic": true,
+              "required": false,
+              "unless_value_flags": []
+            }
+          ],
+          "mutually_exclusive": [],
+          "effects": [
+            {
+              "source": {
+                "kind": "positional",
+                "name": "files"
+              },
+              "when": {
+                "flag_present": [],
+                "flag_absent": [
+                  "--args",
+                  "--jsonargs"
+                ],
+                "flag_value_present": [],
+                "flag_value_absent": [],
+                "reads_stdin": false
+              },
+              "skip_literals": [
+                "-"
+              ],
+              "emit": [
+                {
+                  "operation": "filesystem.read",
+                  "resource": {
+                    "kind": "filesystem",
+                    "path": {
+                      "kind": "current"
+                    }
+                  },
+                  "attributes": {
+                    "access_purpose": {
+                      "kind": "constant_string",
+                      "value": "program_input"
+                    }
+                  },
+                  "modality": "may"
+                }
+              ]
+            },
+            {
+              "source": {
+                "kind": "positional",
+                "name": "filter"
+              },
+              "when": {
+                "literal_values": [
+                  {
+                    "source": {
+                      "kind": "positional",
+                      "name": "filter"
+                    },
+                    "shape": {
+                      "kind": "jq_environment_read",
+                      "read": "whole"
+                    },
+                    "allow_missing": false,
+                    "matches": true
+                  }
+                ],
+                "flag_present": [],
+                "flag_absent": [],
+                "flag_value_present": [],
+                "flag_value_absent": [],
+                "reads_stdin": false
+              },
+              "skip_literals": [],
+              "emit": [
+                {
+                  "operation": "environment.read",
+                  "resource": {
+                    "kind": "pattern",
+                    "pattern": {
+                      "family": "environment_variable",
+                      "name_glob": {
+                        "kind": "literal",
+                        "value": "*"
+                      }
+                    }
+                  },
+                  "attributes": {
+                    "output": {
+                      "kind": "constant_string",
+                      "value": "stdout"
+                    }
+                  },
+                  "modality": "may"
+                }
+              ]
+            }
+          ],
+          "invocations": [],
+          "bindings": [
+            {
+              "when": {
+                "flag_present": [],
+                "flag_absent": [],
+                "flag_value_present": [],
+                "flag_value_absent": [],
+                "reads_stdin": false
+              },
+              "from": {
+                "kind": "effect",
+                "operation": "environment.read",
+                "selection": "all"
+              },
+              "to": {
+                "kind": "port",
+                "port": "stdout"
+              }
+            },
+            {
+              "when": {
+                "flag_present": [],
+                "flag_absent": [],
+                "flag_value_present": [],
+                "flag_value_absent": [],
+                "reads_stdin": false
+              },
+              "from": {
+                "kind": "effect",
+                "operation": "filesystem.read",
+                "selection": "all"
+              },
+              "to": {
+                "kind": "port",
+                "port": "stdout"
+              }
+            },
+            {
+              "when": {
+                "positional_may_be_stdio": [
+                  "files"
+                ],
+                "flag_present": [],
+                "flag_absent": [
+                  "-n",
+                  "--null-input"
+                ],
+                "flag_value_present": [],
+                "flag_value_absent": [],
+                "reads_stdin": false
+              },
+              "from": {
+                "kind": "port",
+                "port": "stdin"
+              },
+              "to": {
+                "kind": "port",
+                "port": "stdout"
+              }
+            },
+            {
+              "when": {
+                "flag_present": [
+                  "--args",
+                  "--jsonargs"
+                ],
+                "flag_absent": [
+                  "-n",
+                  "--null-input"
+                ],
+                "flag_value_present": [],
+                "flag_value_absent": [],
+                "reads_stdin": false
+              },
+              "from": {
+                "kind": "port",
+                "port": "stdin"
+              },
+              "to": {
+                "kind": "port",
+                "port": "stdout"
+              }
+            }
+          ],
+          "boundaries": [
+            {
+              "when": {
+                "literal_values": [
+                  {
+                    "source": {
+                      "kind": "positional",
+                      "name": "filter"
+                    },
+                    "shape": {
+                      "kind": "jq_environment_read",
+                      "read": "unresolved"
+                    },
+                    "allow_missing": false,
+                    "matches": true
+                  }
+                ],
+                "flag_present": [],
+                "flag_absent": [],
+                "flag_value_present": [],
+                "flag_value_absent": [],
+                "reads_stdin": false
+              },
+              "reason": "unparsed_script",
+              "class": "unmodeled",
+              "domains": [
+                "environment"
+              ],
+              "detail": "the filter reads the process environment in a form this model does not resolve"
+            },
+            {
+              "when": {
+                "literal_values": [
+                  {
+                    "source": {
+                      "kind": "positional",
+                      "name": "filter"
+                    },
+                    "shape": {
+                      "kind": "nonempty"
+                    },
+                    "allow_missing": true,
+                    "matches": false
+                  },
+                  {
+                    "source": {
+                      "kind": "positional",
+                      "name": "filter"
+                    },
+                    "shape": {
+                      "kind": "one_of",
+                      "values": [
+                        ""
+                      ]
+                    },
+                    "allow_missing": true,
+                    "matches": false
+                  }
+                ],
+                "flag_present": [],
+                "flag_absent": [],
+                "flag_value_present": [],
+                "flag_value_absent": [],
+                "reads_stdin": false
+              },
+              "reason": "dynamic_source",
+              "class": "unresolved",
+              "domains": [
+                "environment"
+              ]
+            }
+          ],
+          "unsupported": {
+            "reason": "unrecognized_arguments",
+            "class": "unmodeled",
+            "domains": [
+              "filesystem",
+              "process"
+            ],
+            "unknown_flags": true,
+            "extra_operands": true
+          }
+        },
+        {
+          "name": "file-filter",
+          "when": {
+            "flag_present": [],
+            "flag_absent": [],
+            "flag_value_present": [
+              "-f",
+              "--from-file"
+            ],
+            "flag_value_absent": [],
+            "reads_stdin": false
+          },
+          "flags": [],
+          "positionals": [
+            {
+              "name": "files",
+              "index": 0,
+              "variadic": true,
+              "required": false,
+              "unless_value_flags": []
+            }
+          ],
+          "mutually_exclusive": [],
+          "effects": [
+            {
+              "source": {
+                "kind": "positional",
+                "name": "files"
+              },
+              "when": {
+                "flag_present": [],
+                "flag_absent": [
+                  "--args",
+                  "--jsonargs"
+                ],
+                "flag_value_present": [],
+                "flag_value_absent": [],
+                "reads_stdin": false
+              },
+              "skip_literals": [
+                "-"
+              ],
+              "emit": [
+                {
+                  "operation": "filesystem.read",
+                  "resource": {
+                    "kind": "filesystem",
+                    "path": {
+                      "kind": "current"
+                    }
+                  },
+                  "attributes": {
+                    "access_purpose": {
+                      "kind": "constant_string",
+                      "value": "program_input"
+                    }
+                  },
+                  "modality": "may"
+                }
+              ]
+            }
+          ],
+          "invocations": [],
+          "bindings": [
+            {
+              "when": {
+                "flag_present": [],
+                "flag_absent": [],
+                "flag_value_present": [],
+                "flag_value_absent": [],
+                "reads_stdin": false
+              },
+              "from": {
+                "kind": "effect",
+                "operation": "filesystem.read",
+                "selection": "all"
+              },
+              "to": {
+                "kind": "port",
+                "port": "stdout"
+              }
+            },
+            {
+              "when": {
+                "positional_may_be_stdio": [
+                  "files"
+                ],
+                "flag_present": [],
+                "flag_absent": [
+                  "-n",
+                  "--null-input"
+                ],
+                "flag_value_present": [],
+                "flag_value_absent": [],
+                "reads_stdin": false
+              },
+              "from": {
+                "kind": "port",
+                "port": "stdin"
+              },
+              "to": {
+                "kind": "port",
+                "port": "stdout"
+              }
+            },
+            {
+              "when": {
+                "flag_present": [
+                  "--args",
+                  "--jsonargs"
+                ],
+                "flag_absent": [
+                  "-n",
+                  "--null-input"
+                ],
+                "flag_value_present": [],
+                "flag_value_absent": [],
+                "reads_stdin": false
+              },
+              "from": {
+                "kind": "port",
+                "port": "stdin"
+              },
+              "to": {
+                "kind": "port",
+                "port": "stdout"
+              }
+            }
+          ],
+          "boundaries": [
+            {
+              "when": {
+                "flag_present": [],
+                "flag_absent": [],
+                "flag_value_present": [],
+                "flag_value_absent": [],
+                "reads_stdin": false
+              },
+              "reason": "unparsed_script",
+              "class": "unmodeled",
+              "domains": [
+                "environment"
+              ],
+              "detail": "the filter file is not read, so a read of the process environment in it is not resolved"
+            }
+          ],
+          "unsupported": {
+            "reason": "unrecognized_arguments",
+            "class": "unmodeled",
+            "domains": [
+              "filesystem",
+              "process"
+            ],
+            "unknown_flags": true,
+            "extra_operands": true
+          }
+        },
+        {
+          "name": "file-options",
+          "when": {
+            "flag_present": [],
+            "flag_absent": [],
+            "flag_value_present": [],
+            "flag_value_absent": [],
+            "reads_stdin": false
+          },
+          "flags": [],
+          "positionals": [],
+          "mutually_exclusive": [],
+          "effects": [
+            {
+              "source": {
+                "kind": "flag_values",
+                "flags": [
+                  "--rawfile",
+                  "--slurpfile",
+                  "-f",
+                  "--from-file"
+                ]
+              },
+              "when": {
+                "flag_present": [],
+                "flag_absent": [],
+                "flag_value_present": [],
+                "flag_value_absent": [],
+                "reads_stdin": false
+              },
+              "skip_literals": [],
+              "emit": [
+                {
+                  "operation": "filesystem.read",
+                  "resource": {
+                    "kind": "filesystem",
+                    "path": {
+                      "kind": "current"
+                    }
+                  },
+                  "attributes": {
+                    "access_purpose": {
+                      "kind": "constant_string",
+                      "value": "program_input"
+                    }
+                  },
+                  "modality": "may"
+                }
+              ]
+            }
+          ],
+          "invocations": [],
+          "bindings": [],
+          "unsupported": {
+            "reason": "unrecognized_arguments",
+            "class": "unmodeled",
+            "domains": [
+              "filesystem",
+              "process"
+            ],
+            "unknown_flags": true,
+            "extra_operands": false
+          }
+        }
+      ]
+    }
+  ]
+}

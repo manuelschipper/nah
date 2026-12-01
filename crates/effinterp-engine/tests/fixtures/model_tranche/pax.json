@@ -55,75 +55,62 @@
         "kind": "exec",
         "argv": [
           "pax",
-          "-r"
+          "-r",
+          "-f",
+          "docs.tar"
         ],
         "cwd": "/work"
       },
-      "required_boundaries": [
+      "required_effects": [
         {
           "query": {
             "assertion": {
-              "boundary": {
-                "class": "unmodeled",
-                "detail": {
-                  "equals": "missing positionals: input"
-                },
-                "domains": {
-                  "all_of": [
-                    "filesystem",
-                    "process"
+              "effect": {
+                "selector": {
+                  "operation": {
+                    "exact": "filesystem.write"
+                  },
+                  "resource": {
+                    "rendered": {
+                      "projection": "resource",
+                      "text": {
+                        "equals": "filesystem:/work/**"
+                      }
+                    }
+                  },
+                  "attributes": [
+                    {
+                      "name": "archive_path_mode",
+                      "test": {
+                        "equals": "absolute"
+                      }
+                    },
+                    {
+                      "name": "extracts_archive",
+                      "test": {
+                        "equals": "/work/docs.tar"
+                      }
+                    }
                   ]
                 },
-                "provenance": "nonempty",
-                "reason": "missing_required_arguments"
+                "closure": {
+                  "domain_full_or_boundary_free": {
+                    "domain": "filesystem"
+                  }
+                }
               }
             },
             "schema_version": 2
           },
-          "class": "unmodeled",
-          "domains": [
-            "filesystem",
-            "process"
-          ]
-        },
-        {
-          "query": {
-            "assertion": {
-              "boundary": {
-                "class": "unmodeled",
-                "domains": {
-                  "all_of": [
-                    "filesystem",
-                    "process"
-                  ]
-                },
-                "provenance": "nonempty",
-                "reason": "unmodeled_archive_output"
-              }
-            },
-            "schema_version": 2
-          },
-          "class": "unmodeled",
-          "domains": [
-            "filesystem",
-            "process"
-          ]
+          "modality": "may"
         }
       ],
       "coverage": {
         "filesystem": {
-          "level": "partial",
-          "gaps": [
-            0,
-            1
-          ]
+          "level": "full"
         },
         "process": {
-          "level": "partial",
-          "gaps": [
-            0,
-            1
-          ]
+          "level": "full"
         }
       }
     }

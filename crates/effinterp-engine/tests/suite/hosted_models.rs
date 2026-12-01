@@ -15,6 +15,424 @@ fn analyze(argv: &[&str]) -> Plan {
     plan
 }
 
+#[test]
+fn github_release_download_links_the_named_asset_across_unknown_options() {
+    use effinterp_proto::{CausalReason, OccurrenceKind, display_resource};
+
+    for position in [1, 2, 7] {
+        let mut argv = vec![
+            "gh",
+            "release",
+            "download",
+            "v1",
+            "--dir=downloads",
+            "-p",
+            "guide.txt",
+        ];
+        argv.insert(position, "--example-option");
+        let plan = Engine::new()
+            .with_causality_detail(true)
+            .analyze(&Subject::Exec {
+                argv: argv.iter().map(|word| (*word).into()).collect(),
+                cwd: Some("/work".into()),
+                context: Default::default(),
+            })
+            .unwrap();
+        validate_plan(&plan).unwrap();
+        let graph = plan.causality.graph.unwrap();
+        let write = graph.nodes.iter().find(|node| matches!(&node.occurrence,
+            OccurrenceKind::ResourceInteraction { operation, resource, .. }
+            if operation.as_str() == "filesystem.write" && display_resource(resource) == "fs:/work/downloads/guide.txt"
+        )).unwrap_or_else(|| panic!("missing named write: {argv:?}"));
+        assert!(graph.edges.iter().any(|edge| edge.to == write.id && edge.reason == CausalReason::ResourceTransfer
+            && graph.nodes.iter().any(|node| node.id == edge.from && matches!(&node.occurrence,
+                OccurrenceKind::ResourceInteraction { operation, .. } if operation.as_str() == "network.download"
+            ))), "{argv:?}");
+    }
+    for output in [
+        vec!["--output", "renamed.md"],
+        vec!["-O=renamed.md"],
+        vec!["-Orenamed.md"],
+    ] {
+        let mut argv = vec!["gh", "release", "download", "v1", "-pguide.txt"];
+        argv.extend(output);
+        let plan = analyze(&argv);
+        let mut writes = plan
+            .effects
+            .iter()
+            .filter(|effect| effect.operation.as_str() == "filesystem.write");
+        assert_eq!(
+            display_resource(&writes.next().expect("explicit output").resource),
+            "fs:/work/renamed.md"
+        );
+        assert!(writes.next().is_none(), "{argv:?}");
+    }
+    let stdout = analyze(&["gh", "release", "download", "v1", "-pguide.txt", "-O-"]);
+    assert!(
+        stdout
+            .effects
+            .iter()
+            .all(|effect| effect.operation.as_str() != "filesystem.write")
+    );
+    for options in [
+        &["--archive=unknown", "-Orenamed.md"][..],
+        &["--archive=zip", "-pguide.txt", "-Orenamed.md"],
+        &["-pguide.txt", "-Orenamed.md", "--dir=downloads"],
+        &["-pguide.txt", "--clobber", "--skip-existing"],
+    ] {
+        let mut argv = vec!["gh", "release", "download", "v1"];
+        argv.extend_from_slice(options);
+        let plan = analyze(&argv);
+        assert!(
+            plan.effects.iter().all(|effect| !matches!(
+                effect.operation.as_str(),
+                "network.request" | "network.download" | "filesystem.write"
+            )),
+            "{argv:?}"
+        );
+        assert!(
+            plan.boundaries
+                .iter()
+                .any(|gap| gap.reason.as_str() == "unrecognized_arguments"),
+            "{argv:?}"
+        );
+    }
+    let help = analyze(&[
+        "gh",
+        "--example-option",
+        "release",
+        "download",
+        "--help",
+        "-p",
+        "guide.txt",
+    ]);
+    assert!(help.effects.iter().all(|effect| !matches!(
+        effect.operation.as_str(),
+        "network.download" | "filesystem.write"
+    )));
+}
+
+#[test]
+fn github_issue_artifact_output_checks_collisions_and_directory_destinations() {
+    use effinterp_engine::{ObservationBudget, ObservationResolver};
+    use effinterp_proto::{
+        Fact, ObservationOutcome, ObservationQuery, ObservationRefusal, PathFact, PathKind,
+        display_resource,
+    };
+    use std::sync::Arc;
+
+    struct Destinations;
+    impl ObservationResolver for Destinations {
+        fn observe(&self, query: &ObservationQuery, _: ObservationBudget) -> ObservationOutcome {
+            let ObservationQuery::Path { path } = query else {
+                return ObservationOutcome::Refused(ObservationRefusal::Unobserved);
+            };
+            let kind = match path.as_str() {
+                "/work/notes.md" => PathKind::File,
+                "/work/docs" => PathKind::Directory,
+                "/work/new.md" => PathKind::Missing,
+                _ => return ObservationOutcome::Refused(ObservationRefusal::Unobserved),
+            };
+            ObservationOutcome::Path(PathFact {
+                entry: path.clone(),
+                kind,
+                followed: Fact::Unavailable(ObservationRefusal::Unobserved),
+                link_text: None,
+                executable: None,
+                folds_case: None,
+            })
+        }
+    }
+    for (args, expected) in [
+        (&["--output=notes.md"][..], None),
+        (&["--skip-existing", "-Onotes.md"], None),
+        (&["--clobber", "-O", "notes.md"], Some("fs:/work/notes.md")),
+        (&["--output=new.md"], Some("fs:/work/new.md")),
+        (&["--output=docs"], None),
+    ] {
+        let plan = Engine::new()
+            .analyze_with_observations(
+                &Subject::Exec {
+                    argv: ["gh", "issue", "artifact", "download", "142", "2"]
+                        .iter()
+                        .chain(args)
+                        .map(|arg| (*arg).into())
+                        .collect(),
+                    cwd: Some("/work".into()),
+                    context: HostContext {
+                        os_dialect: effinterp_proto::OsDialect::Linux,
+                        ..Default::default()
+                    },
+                },
+                None,
+                None,
+                Some(Arc::new(Destinations)),
+            )
+            .unwrap();
+        validate_plan(&plan).unwrap();
+        let writes: Vec<_> = plan
+            .effects
+            .iter()
+            .filter(|e| e.operation.as_str() == "filesystem.write")
+            .map(|e| display_resource(&e.resource))
+            .collect();
+        assert_eq!(writes, expected.into_iter().collect::<Vec<_>>(), "{args:?}");
+    }
+    let unknown = analyze(&[
+        "gh",
+        "issue",
+        "artifact",
+        "download",
+        "142",
+        "2",
+        "--skip-existing",
+        "-Onotes.md",
+    ]);
+    assert!(unknown.boundaries.iter().any(|boundary| {
+        boundary
+            .domains
+            .iter()
+            .any(|domain| domain.0 == "filesystem")
+            && boundary
+                .detail
+                .as_deref()
+                .is_some_and(|detail| detail.contains("--skip-existing"))
+    }));
+}
+
+#[test]
+fn github_cli_option_effects_follow_effective_values_and_source_selection() {
+    use effinterp_proto::display_resource;
+
+    for method in ["--method=GET", "--method=get", "-XgEt"] {
+        let plan = analyze(&["gh", "api", method, "fixture"]);
+        assert!(
+            plan.effects
+                .iter()
+                .any(|e| e.operation.as_str() == "network.request"),
+            "{method}"
+        );
+    }
+    for argv in [
+        &["gh", "issue", "create", "--recover", "draft.json"][..],
+        &["gh", "pr", "create", "--recover=draft.json"],
+    ] {
+        let plan = analyze(argv);
+        assert!(
+            plan.boundaries.iter().any(|boundary| {
+                boundary.affected_resource.as_ref().is_some_and(|path| {
+                    display_resource(path) == "fs:/work/draft.json"
+                        && boundary
+                            .domains
+                            .iter()
+                            .any(|domain| domain.0 == "filesystem")
+                })
+            }),
+            "{argv:?}"
+        );
+    }
+    for (options, expected) in [
+        (vec!["--add", "guide.md"], "fs:/work/guide.md"),
+        (vec!["-aoutput.md", "guide.md"], "fs:/work/guide.md"),
+        (vec!["-a-"], "fs:/work/-"),
+    ] {
+        let mut argv = vec!["gh", "gist", "edit", "fixture"];
+        argv.extend(options);
+        let plan = analyze(&argv);
+        let reads = plan
+            .effects
+            .iter()
+            .filter(|e| e.operation.as_str() == "filesystem.read")
+            .map(|e| display_resource(&e.resource))
+            .collect::<Vec<_>>();
+        assert!(reads.iter().any(|read| read == expected), "{argv:?}");
+        assert!(
+            reads.iter().all(|read| read != "fs:/work/output.md"),
+            "{argv:?}"
+        );
+    }
+    let review = analyze(&[
+        "gh",
+        "pr",
+        "review",
+        "42",
+        "--comment",
+        "-Fbackup.md",
+        "-F",
+        "guide.md",
+    ]);
+    assert!(
+        review
+            .effects
+            .iter()
+            .any(|e| e.operation.as_str() == "filesystem.read"
+                && display_resource(&e.resource) == "fs:/work/guide.md")
+    );
+    assert!(
+        review
+            .effects
+            .iter()
+            .all(|e| display_resource(&e.resource) != "fs:/work/backup.md")
+    );
+
+    let upgrade = analyze(&[
+        "gh",
+        "extension",
+        "upgrade",
+        "--all",
+        "--dry-run",
+        "--dry-run=false",
+    ]);
+    assert!(
+        upgrade
+            .effects
+            .iter()
+            .any(|e| e.operation.as_str() == "filesystem.write")
+    );
+    assert!(upgrade.boundaries.iter().all(|gap| {
+        gap.detail
+            .as_deref()
+            .is_none_or(|d| !d.contains("--dry-run"))
+    }));
+
+    for (argv, name) in [
+        (
+            &["gh", "release", "edit", "v1", "--draft=false"][..],
+            "--draft",
+        ),
+        (
+            &["gh", "repo", "edit", "fixture/sample", "--enable-issues=0"],
+            "--enable-issues",
+        ),
+        (
+            &["gh", "issue", "artifact", "view", "42", "1", "--version=2"],
+            "--version",
+        ),
+        (
+            &["gh", "label", "edit", "bug", "--color", "FF0000"],
+            "--color",
+        ),
+    ] {
+        assert!(
+            analyze(argv)
+                .boundaries
+                .iter()
+                .any(|gap| gap.detail.as_deref().is_some_and(|d| d.contains(name))),
+            "{argv:?}"
+        );
+    }
+    let unset = analyze(&["gh", "repo", "set-default", "-u"]);
+    assert!(
+        unset
+            .effects
+            .iter()
+            .all(|e| e.operation.as_str() != "network.upload")
+    );
+    assert!(
+        unset
+            .boundaries
+            .iter()
+            .any(|gap| gap.domains.iter().any(|d| d.0 == "git")
+                && gap.detail.as_deref().is_some_and(|d| d.contains("--unset")))
+    );
+    let dash = analyze(&["gh", "codespace", "select", "--file", "-"]);
+    assert!(
+        dash.effects
+            .iter()
+            .any(|e| e.operation.as_str() == "filesystem.write"
+                && display_resource(&e.resource) == "fs:/work/-")
+    );
+}
+
+#[test]
+fn platform_information_and_previews_suppress_cloud_deletes() {
+    for (argv, deletes) in [
+        (vec!["modal", "-h", "volume", "delete", "fixture"], false),
+        (vec!["modal", "volume", "delete", "fixture", "-h"], false),
+        (
+            vec![
+                "modal",
+                "--profile",
+                "fixture",
+                "--version",
+                "volume",
+                "delete",
+                "fixture",
+            ],
+            false,
+        ),
+        (
+            vec!["modal", "volume", "delete", "fixture", "--version"],
+            true,
+        ),
+        (
+            vec!["modal", "volume", "delete", "fixture", "--env", "-h"],
+            true,
+        ),
+        (vec!["wrangler", "delete", "fixture", "--dryRun"], false),
+        (
+            vec![
+                "wrangler",
+                "--unknown",
+                "delete",
+                "fixture",
+                "--dryRun",
+                "true",
+            ],
+            false,
+        ),
+        (
+            vec!["wrangler", "delete", "fixture", "--dryRun=false"],
+            true,
+        ),
+        (
+            vec!["wrangler", "delete", "fixture", "--dry-run", "--no-dryRun"],
+            true,
+        ),
+        (
+            vec![
+                "wrangler",
+                "delete",
+                "fixture",
+                "--dry-run=false",
+                "--dryRun=true",
+            ],
+            false,
+        ),
+    ] {
+        let plan = analyze(&argv);
+        assert_eq!(
+            plan.effects
+                .iter()
+                .any(|effect| effect.operation.as_str() == "cloud.resource.delete"),
+            deletes,
+            "{argv:?}",
+        );
+    }
+}
+
+#[test]
+fn turso_selects_its_shell_before_the_option_terminator() {
+    for (command, executes) in [
+        (&["--", "db", "shell"][..], false),
+        (&["db", "--", "shell"][..], false),
+        (&["db", "shell", "--"][..], true),
+        (&["db", "shell", "--unknown"][..], true),
+    ] {
+        let mut argv = vec!["turso"];
+        argv.extend_from_slice(command);
+        argv.extend(["fixture", "DROP TABLE sample"]);
+        let plan = analyze(&argv);
+        assert_eq!(
+            plan.effects
+                .iter()
+                .any(|effect| effect.operation.as_str() == "database.schema_drop"),
+            executes,
+            "{argv:?}",
+        );
+    }
+}
+
 fn deletions(plan: &Plan) -> Vec<&Effect> {
     plan.effects
         .iter()
@@ -505,14 +923,6 @@ fn gh_confirmed_symbolic_repository_deletion_keeps_bounded_targets() {
 fn hosted_negative_controls_do_not_claim_deletion() {
     let long_key = "A".repeat(256);
     for argv in [
-        vec![
-            "gh",
-            "api",
-            "-h=false",
-            "-X",
-            "DELETE",
-            "repos/owner/project",
-        ],
         vec!["glab", "variable", "delete", &long_key],
         vec!["gh", "release", "delete", "v1", "--repo", "bare-name"],
         vec!["glab", "ssh-key", "delete", "42", "--page", "08"],
@@ -593,13 +1003,7 @@ fn hosted_negative_controls_do_not_claim_deletion() {
         vec!["gh", "release", "delete", "v1", "--repo", "owner/"],
         vec!["gh", "repo", "delete", "owner/repo", "--help"],
         vec!["glab", "project", "delete", "group/repo", "-h"],
-        vec!["gh", "repo", "delete", "owner/repo", "--dry-run"],
-        vec!["gh", "repo", "delete", "owner/repo", "--cleanup-tag=false"],
-        vec!["gh", "repo", "delete", "owner/repo", "-y=maybe"],
-        vec!["gh", "release", "delete", "v1", "--all=false"],
         vec!["glab", "repo", "delete", "group/repo", "--with-tag=false"],
-        vec!["gh", "cache", "delete", "key", "--user=false"],
-        vec!["glab", "release", "delete", "v1", "--unknown"],
         vec!["gh", "release", "delete"],
         vec!["gh", "repo", "delete", "first", "second"],
         vec![
@@ -617,6 +1021,15 @@ fn hosted_negative_controls_do_not_claim_deletion() {
         vec!["glab", "secret", "delete", "KEY"],
         vec!["glab", "cache", "delete", "--all"],
         vec!["gh", "project", "delete", "1"],
+        vec![
+            "gh",
+            "--example-option",
+            "api",
+            "--help",
+            "-X",
+            "DELETE",
+            "repos/o/r",
+        ],
         vec![
             "gh",
             "repo",
@@ -703,6 +1116,39 @@ fn hosted_negative_controls_do_not_claim_deletion() {
         effects[0].attributes.get("all"),
         Some(&AttrValue::Bool(true))
     );
+
+    // gh defines a persistent long help flag without a shorthand. The
+    // pflag implicit -h exits immediately, even with an attached value.
+    for option in ["-h", "-h=false", "-ih"] {
+        let plan = analyze(&["gh", "api", option, "-X", "DELETE", "repos/owner/project"]);
+        assert!(deletions(&plan).is_empty(), "{option}");
+    }
+
+    // pflag refuses an option value it cannot parse and an option the command
+    // does not define, but the model's option list may lag the CLI's, so a
+    // refused option keeps the deletion the other words request.
+    for argv in [
+        vec![
+            "gh",
+            "api",
+            "-i=maybe",
+            "-X",
+            "DELETE",
+            "repos/owner/project",
+        ],
+        vec!["gh", "issue", "delete", "42", "--unknown"],
+        vec!["gh", "repo", "delete", "owner/repo", "--dry-run"],
+        vec!["glab", "release", "delete", "v1", "--unknown"],
+    ] {
+        let plan = analyze(&argv);
+        assert!(!deletions(&plan).is_empty(), "{argv:?}");
+        assert!(
+            plan.boundaries
+                .iter()
+                .any(|boundary| boundary.reason.as_str() == "unrecognized_arguments"),
+            "{argv:?}"
+        );
+    }
 }
 
 #[test]
@@ -1362,25 +1808,6 @@ fn hosted_api_delete_routes_distinguish_assurance_and_reject_invalid_controls() 
             "DELETE",
             "projects/123",
         ],
-        // pflag refuses an option value it cannot parse, and an option the
-        // command does not define at all.
-        vec![
-            "gh",
-            "api",
-            "-i=maybe",
-            "-X",
-            "DELETE",
-            "repos/owner/project",
-        ],
-        vec![
-            "gh",
-            "api",
-            "-h=false",
-            "-X",
-            "DELETE",
-            "repos/owner/project",
-        ],
-        vec!["gh", "issue", "delete", "42", "--unknown"],
         vec![
             "gh",
             "api",
@@ -1442,11 +1869,21 @@ fn hosted_api_delete_routes_distinguish_assurance_and_reject_invalid_controls() 
     ] {
         let plan = analyze(&argv);
         assert!(deletions(&plan).is_empty(), "{argv:?}");
-        assert!(
-            plan.boundaries.is_empty(),
-            "{argv:?}: {:?}",
-            plan.boundaries
-        );
+        if argv.contains(&"--cache") {
+            assert!(
+                plan.boundaries.iter().any(|gap| gap
+                    .detail
+                    .as_deref()
+                    .is_some_and(|detail| detail.contains("--cache"))),
+                "{argv:?}"
+            );
+        } else {
+            assert!(
+                plan.boundaries.is_empty(),
+                "{argv:?}: {:?}",
+                plan.boundaries
+            );
+        }
     }
     for template in [
         "{{break}}",
@@ -1579,15 +2016,33 @@ fn confirmed_hosted_deletes_require_effective_confirmation_and_complete_grammar(
                 ResourceExpr::Unresolved { .. }
             ));
         }
+        for suffix in [vec!["--yes", "--help"], vec!["--yes", "extra"]] {
+            let argv: Vec<_> = prefix.iter().chain(&suffix).copied().collect();
+            assert!(deletions(&analyze(&argv)).is_empty(), "{argv:?}");
+        }
+        // None of these commands defines --dry-run; an option or value the
+        // command refuses keeps the request the known words state.
         for suffix in [
-            vec!["--yes", "--help"],
             vec!["--yes", "--dry-run"],
             vec!["--yes", "--unknown"],
             vec!["--yes=invalid"],
-            vec!["--yes", "extra"],
         ] {
             let argv: Vec<_> = prefix.iter().chain(&suffix).copied().collect();
-            assert!(deletions(&analyze(&argv)).is_empty(), "{argv:?}");
+            let plan = analyze(&argv);
+            let requests = deletions(&plan);
+            assert!(!requests.is_empty(), "{argv:?}");
+            assert!(
+                requests
+                    .iter()
+                    .all(|request| request.request_assurance == RequestAssurance::Exact),
+                "{argv:?}"
+            );
+            assert!(
+                plan.boundaries
+                    .iter()
+                    .any(|boundary| boundary.reason.as_str() == "unrecognized_arguments"),
+                "{argv:?}"
+            );
         }
     }
     for argv in [
@@ -1615,20 +2070,35 @@ fn confirmed_hosted_deletes_require_effective_confirmation_and_complete_grammar(
         vec!["gh", "release", "delete", "v1"],
         vec!["gh", "release", "delete-asset", "v1", "app.tgz"],
     ] {
-        for suffix in [vec![], vec!["-y"], vec!["--yes=false"]] {
-            let argv: Vec<_> = prefix.iter().chain(&suffix).copied().collect();
-            exact_deletion(&argv, "resource", Modality::MustOnSuccess);
-        }
+        // An option the model does not know keeps the deletion too.
         for suffix in [
-            vec!["--yes", "--help"],
+            vec![],
+            vec!["-y"],
+            vec!["--yes=false"],
             vec!["--yes", "--unknown"],
-            vec!["--yes", "extra"],
-            // An option only gh api defines is rejected before any request.
             vec!["--slurp"],
         ] {
             let argv: Vec<_> = prefix.iter().chain(&suffix).copied().collect();
+            exact_deletion(&argv, "resource", Modality::MustOnSuccess);
+        }
+        for suffix in [vec!["--yes", "--help"], vec!["--yes", "extra"]] {
+            let argv: Vec<_> = prefix.iter().chain(&suffix).copied().collect();
             assert!(deletions(&analyze(&argv)).is_empty(), "{argv:?}");
         }
+    }
+    for argv in [
+        &["gh", "release", "delete", "v1", "--all=false"][..],
+        &["gh", "cache", "delete", "key", "--user=false"],
+        &["gh", "repo", "delete", "owner/repo", "-y=maybe"],
+    ] {
+        let plan = analyze(argv);
+        assert_eq!(deletions(&plan).len(), 1, "{argv:?}");
+        assert!(
+            plan.boundaries
+                .iter()
+                .any(|gap| gap.reason.as_str() == "unrecognized_arguments"),
+            "{argv:?}"
+        );
     }
     // After `--`, `--help` is the tag to delete.
     exact_deletion(
@@ -1636,9 +2106,23 @@ fn confirmed_hosted_deletes_require_effective_confirmation_and_complete_grammar(
         "resource",
         Modality::MustOnSuccess,
     );
-    for argv in [
-        vec!["gh", "release", "delete-asset", "v1"],
-        vec![
+    let release = analyze(&[
+        "gh",
+        "release",
+        "delete",
+        "--discussion-category",
+        "v1",
+        "--yes",
+    ]);
+    assert!(
+        release
+            .effects
+            .iter()
+            .any(|effect| effect.operation.as_str() == "artifact.delete")
+    );
+    assert!(deletions(&analyze(&["gh", "release", "delete-asset", "v1"])).is_empty());
+    exact_deletion(
+        &[
             "gh",
             "release",
             "delete-asset",
@@ -1646,9 +2130,9 @@ fn confirmed_hosted_deletes_require_effective_confirmation_and_complete_grammar(
             "app.tgz",
             "--cleanup-tag",
         ],
-    ] {
-        assert!(deletions(&analyze(&argv)).is_empty(), "{argv:?}");
-    }
+        "resource",
+        Modality::MustOnSuccess,
+    );
     let conditional = Engine::new()
         .analyze(&Subject::Shell {
             source: "test -e marker && gh repo delete owner/repo --yes".into(),
@@ -1745,6 +2229,11 @@ fn api_resource_delete_routes_are_exact() {
     ] {
         exact_deletion(
             &["gh", "api", "-X", "DELETE", route],
+            "resource",
+            MustOnSuccess,
+        );
+        exact_deletion(
+            &["gh", "--example-option", "api", "-X", "DELETE", route],
             "resource",
             MustOnSuccess,
         );
@@ -1860,17 +2349,23 @@ fn prompted_verb_deletions_are_guaranteed_when_gh_would_not_refuse_them() {
     for argv in [
         vec!["gh", "issue", "delete", "42", "--help"],
         vec!["gh", "issue", "delete", "42", "43"],
-        vec!["gh", "issue", "delete", "42", "-y"],
-        // Options gh only defines for other subcommands are rejected before
-        // any request, short spellings included.
-        vec!["gh", "issue", "delete", "42", "--slurp"],
         vec!["gh", "issue", "delete", "42", "-q", "."],
     ] {
         assert!(deletions(&analyze(&argv)).is_empty(), "{argv:?}");
     }
-    // gh gist delete has no -y shorthand, so it never confirms the deletion.
-    let plan = analyze(&["gh", "gist", "delete", "0123456789abcdef", "-y"]);
-    assert!(deletions(&plan).is_empty());
+    // The reading without a foreign flag still requests the prompted deletion.
+    for option in ["-y", "--slurp"] {
+        exact_deletion(
+            &["gh", "issue", "delete", "42", option],
+            "resource",
+            MustOnSuccess,
+        );
+    }
+    exact_deletion(
+        &["gh", "gist", "delete", "0123456789abcdef", "-y"],
+        "resource",
+        May,
+    );
     // With no selector gh gist delete picks the gist interactively.
     exact_deletion(&["gh", "gist", "delete", "--yes"], "resource", May);
 }
@@ -1980,6 +2475,7 @@ fn hosted_ref_writes_state_the_push_they_request() {
         (
             &[
                 "gh",
+                "--example-option",
                 "api",
                 "-iXPATCH",
                 "repos/o/r/git/refs/heads/main",
@@ -2181,7 +2677,7 @@ fn hosted_ref_writes_state_the_push_they_request() {
         // A ref write joins its one destination, named as a push names it,
         // to whether it is deleted. The declarative `gh repo sync` model
         // states its branch as `destination_0`.
-        if argv[1] == "api" {
+        if argv.contains(&"api") {
             assert_eq!(
                 request.attributes.get("deleted_destinations"),
                 destination
@@ -2206,7 +2702,7 @@ fn hosted_ref_writes_state_the_push_they_request() {
         }
         assert_eq!(
             plan.boundaries.is_empty(),
-            exact && destination.is_some(),
+            exact && destination.is_some() && !argv.contains(&"--example-option"),
             "{argv:?}: {:?}",
             plan.boundaries
         );

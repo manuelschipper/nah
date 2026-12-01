@@ -26,7 +26,7 @@ documentation, news, crawler files, install script, og card, and WASM engine.
   snapshots.
 - `wasm/` — the "Try it yourself" engine: the real decision pipeline
   (the effect engine → `nah-effinterp` → `nah-policy` via `nah-cli`'s
-  `decide_with`) compiled to wasm32-wasip1, deciding against a fixed
+  `decide_replay`) compiled to wasm32-wasip1, deciding against a fixed
   synthetic machine with shipped defaults. The playground shows a loading
   message until the engine arrives and is hidden if WebAssembly or TextEncoder
   is unavailable, or engine loading fails.
@@ -97,19 +97,22 @@ AR_wasm32_wasip1=$HOME/toolchains/wasi-sdk/bin/llvm-ar \
 cargo build --release --lib --target wasm32-wasip1
 ```
 
-Then prove it still tells the truth — the native harness runs the same
-code and must match `nah test --json` (with built-in defaults) on every
-command:
+The native harness runs the same pipeline as the browser, with a fixed
+synthetic Linux machine and shipped rule defaults. Use it to check the
+playground's core verdict and reason:
 
 ```
 cargo build --release --bin harness
 ./target/release/harness < commands.txt   # one command per line
-HOME=$(mktemp -d) nah test --json "<command>"   # compare per command
 ```
 
 ## Editing rules
 
-Copy voice and truthfulness rules live in `.internal/COPY.md`. The short
-version: guard names and reason text are never paraphrased — they must
-match `nah test --json` output clause-for-clause. Re-diff after any
-change to `crates/nah-inline`, `crates/nah-policy`, or the hook messages.
+When comparing with `nah test --json`, use equivalent inputs, observations
+and rule settings. Compare the `decision` verdict and reason to the harness's
+core fields. The human dry run also assembles the operator guidance.
+
+Follow the documentation scope in [AGENTS.md](../AGENTS.md). Keep rule IDs
+exact and label abbreviated walkthrough reasons as summaries. Recheck affected
+examples after changes to `crates/nah-effinterp`, `crates/nah-policy`, or
+`crates/nah-cli` hook messages.

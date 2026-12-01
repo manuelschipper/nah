@@ -271,7 +271,7 @@ mod tests {
 
     fn document(path: &str) -> effinterp_model_schema::DeclarationDocument {
         let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../effinterp-engine/models/v1/tranche")
+            .join("../effinterp-engine/models/v1")
             .join(path);
         serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
     }

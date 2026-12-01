@@ -5,11 +5,11 @@ use nah_proto::ctx::AbsolutePath;
 use nah_proto::ctx::Platform;
 use nah_proto::ctx::SchemaVersion;
 use nah_proto::observation::{
-    DescendantObservation, ObservationQuery, ObservationRequest, ObservationValue, Observed,
-    PathKind, PathObservation, SymlinkTraversal,
+    DescendantObservation, ObservationFailure, ObservationQuery, ObservationRequest,
+    ObservationValue, Observed, PathKind, PathObservation, SymlinkTraversal,
 };
 use std::fs;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[test]
 fn descendants_are_observed_only_when_requested_and_depth_is_bounded() {
@@ -94,8 +94,10 @@ fn symlink_targets_are_followed_only_when_requested() {
         else {
             panic!("path observation");
         };
-        // An unfollowed link is an entry the snapshot does not list.
+        // An unfollowed link is an entry the snapshot does not list, and
+        // one its links do not name.
         assert_eq!(path.descendants().unwrap().unlisted_entries(), !sees_target);
+        assert_eq!(path.descendants().unwrap().names_every_link(), sees_target);
         assert_eq!(
             path.descendants().unwrap().paths().iter().any(|path| {
                 path.as_str()
@@ -133,6 +135,8 @@ fn symlink_targets_are_followed_only_when_requested() {
     };
     assert!(path.descendants().unwrap().complete());
     assert!(path.descendants().unwrap().unlisted_entries());
+    // It leads nowhere, so the snapshot still names every link.
+    assert!(path.descendants().unwrap().names_every_link());
 
     // So are a special file and the entries of an unreadable directory.
     use std::os::unix::fs::PermissionsExt;
@@ -289,6 +293,67 @@ fn descendant_budget_charges_roots_and_is_shared_across_walks() {
         )
         .complete()
     );
+}
+
+/// Reading ahead takes no budget the walk does not: a walk its entry
+/// budget cuts short lists no entry past it, however many directories it
+/// found before.
+#[test]
+fn a_walk_cut_short_lists_no_further_than_its_budget() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("root");
+    for directory in ["a", "b", "c", "d"] {
+        fs::create_dir_all(root.join(directory)).unwrap();
+        for file in 0..100 {
+            fs::write(root.join(directory).join(format!("f{file}")), "").unwrap();
+        }
+    }
+    let cutoff = crate::descendants::Cutoff::new(None, Duration::ZERO, Duration::ZERO);
+    let descendants = crate::descendants::observe_descendants(
+        &PathObservation::new(absolute(&root), None, PathKind::Directory),
+        SymlinkTraversal::None,
+        None,
+        &crate::ignored_entries::Listings::new(),
+        &mut crate::descendants::DescendantBudget::limited(50),
+        &cutoff,
+    );
+    assert!(!descendants.complete());
+    // The root itself takes one entry of the budget and its listing four;
+    // the first directory the walk enters is read one entry past the 45
+    // left, which the count charges with the entry the read stops at, and
+    // no other directory is read.
+    assert_eq!(cutoff.listed(), 4 + 46 + 1);
+}
+
+/// A walk takes each directory the decision's listing read whole, as a
+/// `find` has the engine list the tree a walk then observes, rather than
+/// reading it again: an entry made after the listing is not among what the
+/// walk finds.
+#[test]
+fn a_walk_takes_the_directories_the_decision_listed() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(temp.path()).unwrap().join("root");
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(root.join("src/listed.js"), "").unwrap();
+    let listings = crate::DecisionListings::default();
+    crate::observe_listing(&absolute(&root), root.to_str().unwrap(), None, &listings).unwrap();
+    fs::write(root.join("src/later.js"), "").unwrap();
+    let descendants = crate::descendants::observe_descendants(
+        &PathObservation::new(absolute(&root), None, PathKind::Directory),
+        SymlinkTraversal::None,
+        None,
+        &crate::ignored_entries::Listings::within(listings),
+        &mut crate::descendants::DescendantBudget::default(),
+        &crate::descendants::Cutoff::new(None, Duration::ZERO, Duration::ZERO),
+    );
+    let found = |name: &str| {
+        descendants
+            .paths()
+            .iter()
+            .any(|path| path.as_str() == root.join("src").join(name).to_str().unwrap())
+    };
+    assert!(found("listed.js"));
+    assert!(!found("later.js"));
 }
 
 #[test]
@@ -450,9 +515,8 @@ fn followed_file_symlinks_record_visible_and_canonical_names() {
     );
 }
 
-/// A walk still under way at the decision's deadline stops there: its
-/// snapshot is incomplete rather than running the decision past its budget,
-/// and the walk for a search's ignored entries answers nothing.
+/// An expired decision still observes the path, skips its walk, and gives
+/// no ignored entries. Both walks can finish with time left.
 #[test]
 fn a_walk_stops_at_the_decision_deadline() {
     let temp = tempfile::tempdir().unwrap();
@@ -476,10 +540,9 @@ fn a_walk_stops_at_the_decision_deadline() {
         cwd_key: "cwd".into(),
     });
     let request = ObservationRequest::new(SchemaVersion::V1, "request", queries).unwrap();
+    // Exercise the walk's cutoff without racing the outer worker timeout.
     let observe = |deadline| {
-        let observation = crate::DecisionObservation::until(deadline)
-            .fulfill(&request)
-            .unwrap();
+        let observation = crate::fulfill_at_cost(&request, deadline, crate::ASSEMBLY_COST).unwrap();
         let ObservationValue::Path {
             observed: Observed::Ok { value: path },
         } = value(&observation, "path")
@@ -490,21 +553,26 @@ fn a_walk_stops_at_the_decision_deadline() {
         else {
             panic!("ignored entries observation");
         };
-        (
-            path.descendants().unwrap().clone(),
-            matches!(ignored, Observed::Ok { .. }),
-        )
+        (path.descendants().unwrap().clone(), ignored.clone())
     };
 
-    let (expired, ignored) = observe(std::time::Instant::now());
+    let (expired, ignored) = observe(Instant::now());
     assert!(!expired.complete());
+    assert!(expired.paths().is_empty());
     assert!(expired.unlisted_entries());
-    assert!(!ignored);
-    let (unhurried, ignored) =
-        observe(std::time::Instant::now() + std::time::Duration::from_secs(60));
+    assert!(matches!(
+        ignored,
+        Observed::Error {
+            error: ObservationFailure::Unavailable
+        }
+    ));
+    let (unhurried, ignored) = observe(Instant::now() + Duration::from_secs(60));
     assert!(unhurried.complete());
     assert_eq!(unhurried.paths().len(), 400);
-    assert!(ignored);
+    assert!(matches!(
+        ignored,
+        Observed::Ok { value } if value.entries().iter().any(|entry| entry.path() == ".env")
+    ));
 }
 
 fn descendant_request(
@@ -551,6 +619,142 @@ fn a_directory_read_that_fails_partway_is_listed_incomplete() {
     assert!(descendants.unlisted_entries());
 }
 
+/// A dataless File Provider folder, whose open would ask its provider to
+/// fetch it, is neither opened nor entered: the walk lists what lies beside
+/// it and leaves the snapshot incomplete.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_walk_neither_opens_nor_enters_a_dataless_folder() {
+    let temp = tempfile::tempdir().unwrap();
+    let tree = fs::canonicalize(temp.path()).unwrap().join("tree");
+    fs::create_dir_all(tree.join("cloud")).unwrap();
+    fs::write(tree.join("cloud/report"), "").unwrap();
+    fs::write(tree.join("local"), "").unwrap();
+    crate::io_paths::simulated::make_dataless(&tree.join("cloud"));
+    let walk = |root: &std::path::Path| {
+        crate::descendants::observe_descendants(
+            &PathObservation::new(absolute(root), None, PathKind::Directory),
+            SymlinkTraversal::None,
+            None,
+            &crate::ignored_entries::Listings::new(),
+            &mut crate::descendants::DescendantBudget::default(),
+            &crate::descendants::Cutoff::new(None, Duration::ZERO, Duration::ZERO),
+        )
+    };
+
+    let descendants = walk(&tree);
+    assert_eq!(
+        descendants.paths(),
+        [absolute(&tree.join("local"))].as_slice()
+    );
+    assert!(!descendants.complete());
+    assert!(descendants.unlisted_entries());
+    // Walked from the folder itself, the walk does not open it either.
+    let descendants = walk(&tree.join("cloud"));
+    assert!(descendants.paths().is_empty());
+    assert!(!descendants.complete());
+}
+
+/// A directory whose open the kernel holds, as it holds one of a File
+/// Provider folder whose provider does not answer, costs a read no more
+/// than it can wait, and a walk without a deadline no more than the
+/// longest wait for an open; while the open is still held, the directory
+/// is refused at once, and once it returns it is read again.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_held_directory_open_is_waited_for_no_longer_than_a_read_can_wait() {
+    use crate::directory_entries::bulk::{OPEN_WAIT, simulated};
+    use crate::directory_entries::read_directory;
+    use std::io::ErrorKind;
+    use std::sync::atomic::AtomicUsize;
+
+    let temp = tempfile::tempdir().unwrap();
+    let tree = fs::canonicalize(temp.path()).unwrap().join("tree");
+    fs::create_dir_all(tree.join("held")).unwrap();
+    fs::write(tree.join("held/report"), "").unwrap();
+    fs::write(tree.join("local"), "").unwrap();
+    let held = tree.join("held");
+    let read = |until: Instant| {
+        read_directory(&held, &AtomicUsize::new(usize::MAX), &|| false, Some(until))
+    };
+
+    let open = simulated::hold_next_open(&held);
+    let started = Instant::now();
+    let deadline = started + OPEN_WAIT / 2;
+    assert_eq!(read(deadline).err().unwrap().kind(), ErrorKind::TimedOut);
+    assert!(open.entered.try_recv().expect("open entered") < deadline);
+    assert!(started.elapsed() < OPEN_WAIT);
+    // Another open would succeed now: the stall is only for the first call.
+    let refused = Instant::now();
+    let retry = read(refused + Duration::from_secs(60));
+    assert!(refused.elapsed() < OPEN_WAIT);
+    assert_eq!(retry.err().unwrap().kind(), ErrorKind::TimedOut);
+    drop(open);
+
+    let recovery = Instant::now() + Duration::from_secs(10);
+    let answered = loop {
+        match read(recovery) {
+            Ok(listed) => break listed,
+            Err(error) => assert_eq!(error.kind(), ErrorKind::TimedOut),
+        }
+        assert!(Instant::now() < recovery, "directory did not reopen");
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    assert!(answered.whole);
+    assert_eq!(answered.entries.len(), 1);
+    assert_eq!(answered.entries[0].as_ref().unwrap().name, "report");
+
+    let open = simulated::hold_next_open(&held);
+    let walked = Instant::now();
+    let descendants = crate::descendants::observe_descendants(
+        &PathObservation::new(absolute(&tree), None, PathKind::Directory),
+        SymlinkTraversal::None,
+        None,
+        &crate::ignored_entries::Listings::new(),
+        &mut crate::descendants::DescendantBudget::default(),
+        &crate::descendants::Cutoff::new(None, Duration::ZERO, Duration::ZERO),
+    );
+    open.entered.try_recv().expect("walk entered the open");
+    assert!(walked.elapsed() < 3 * OPEN_WAIT);
+    assert_eq!(
+        descendants.paths(),
+        [absolute(&tree.join("local"))].as_slice()
+    );
+    assert!(!descendants.complete());
+}
+
+/// A decision's observation held past its deadline by a filesystem call that
+/// does not return, here the listing of a directory once open, answers just
+/// past the deadline as if nothing could be observed, and the call is
+/// abandoned to the thread making it.
+#[cfg(target_os = "macos")]
+#[test]
+fn an_observation_held_past_its_deadline_answers_as_unobserved() {
+    let temp = tempfile::tempdir().unwrap();
+    let tree = fs::canonicalize(temp.path()).unwrap().join("tree");
+    fs::create_dir(&tree).unwrap();
+    fs::write(tree.join("report"), "").unwrap();
+    let listing = crate::directory_entries::bulk::simulated::hold_next_listing(&tree);
+    let request = descendant_request(temp.path(), "tree", SymlinkTraversal::None);
+
+    let deadline = Instant::now() + Duration::from_secs(120);
+    let observation =
+        crate::bounded::simulated::expire_after_entry(deadline, listing.entered, || {
+            crate::DecisionObservation::until(deadline)
+                .fulfill(&request)
+                .unwrap()
+        });
+    assert!(matches!(
+        value(&observation, "path"),
+        ObservationValue::Path {
+            observed: Observed::Error {
+                error: ObservationFailure::Unavailable
+            }
+        }
+    ));
+    drop(listing.release);
+}
+
 /// An observation holds no more than the time left before its deadline can
 /// assemble: each walk stops once the paths it lists would not fit, a copy
 /// of a snapshot that would not fit is left unlisted, and a tree is
@@ -576,7 +780,6 @@ fn an_observation_holds_what_it_can_assemble_by_its_deadline() {
     for directory in 0..70 {
         fs::create_dir(temp.path().join(format!("empty{directory:02}"))).unwrap();
     }
-    fs::write(temp.path().join("notdir"), "").unwrap();
     for (directory, subdirectories) in [("ignoring25", 25), ("ignoring40", 40)] {
         for subdirectory in 0..subdirectories {
             fs::create_dir_all(
@@ -687,7 +890,12 @@ fn an_observation_holds_what_it_can_assemble_by_its_deadline() {
     // path that cannot be walked owe a tree's answer.
     let beside = |plain| {
         let mut walked = named("q", 1, &|_| "small".into());
-        walked.extend(named("r", 69, &|index| format!("notdir/child{index:02}")));
+        // A name with a control character is refused before any filesystem
+        // call on every host. A path below a regular file would not do:
+        // Unix refuses it as not a directory, but Windows reports it missing.
+        walked.extend(named("r", 69, &|index| {
+            format!("unwalkable\u{7}{index:02}")
+        }));
         observe(&walked, plain, per_tree)
     };
     assert!(snapshot(&beside(&[]), "q00").complete());
@@ -817,4 +1025,42 @@ fn an_observation_holds_what_it_can_assemble_by_its_deadline() {
         unreachable!()
     };
     assert!(!unstarted.complete() && unstarted.paths().is_empty());
+}
+
+/// A directory another process removes after the walk read its parent, as a
+/// concurrent `nah test` removes its scratch folder from a shared temporary
+/// directory, is absent, and the snapshot stays complete. Marking it
+/// incomplete made a recursive delete over the tree block on some runs
+/// (`persistence/auth-files-modify`, its readings through links unknown) and
+/// delegate on the rest.
+#[test]
+fn a_directory_removed_while_the_walk_runs_leaves_the_snapshot_complete() {
+    use crate::directory_entries::removals::remove_after_read;
+
+    let temp = tempfile::tempdir().unwrap();
+    // The walker uses the protocol path, without Windows' extended prefix.
+    let root = std::path::PathBuf::from(canonical(temp.path()));
+    for directory in ["kept", "gone"] {
+        fs::create_dir(root.join(directory)).unwrap();
+        fs::write(root.join(directory).join("f.swp"), "swap").unwrap();
+    }
+    remove_after_read(&root, &root.join("gone"));
+
+    let descendants = crate::descendants::observe_descendants(
+        &PathObservation::new(absolute(&root), None, PathKind::Directory),
+        SymlinkTraversal::None,
+        None,
+        &crate::ignored_entries::Listings::new(),
+        &mut crate::descendants::DescendantBudget::default(),
+        &crate::descendants::Cutoff::new(None, Duration::ZERO, Duration::ZERO),
+    );
+    assert!(descendants.complete());
+    assert_eq!(
+        descendants
+            .paths()
+            .iter()
+            .map(AbsolutePath::as_str)
+            .collect::<Vec<_>>(),
+        [canonical(&root.join("kept/f.swp"))]
+    );
 }

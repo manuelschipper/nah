@@ -43,11 +43,13 @@ impl ObservationResolver for Files {
         ObservationOutcome::Path(PathFact {
             entry: path.clone(),
             kind,
+            link_text: None,
             executable: None,
             followed: Fact::Known(PathTarget {
                 path: path.clone(),
                 kind: Fact::Known(kind),
             }),
+            folds_case: None,
         })
     }
 }
@@ -176,6 +178,16 @@ fn apply_modes_separate_worktree_index_and_reporting_effects() {
                 .any(|effect| effect.operation.as_str() == "git.index_write"),
             matches!(options, "--cached" | "--cached --apply --check")
         );
+    }
+    // A negated or malformed report selector cannot turn a patch into
+    // a preview. An effective report selector still suppresses the write.
+    for (options, creates) in [
+        ("--check --no-check", true),
+        ("--check=1", true),
+        ("--check --apply --no-apply", false),
+    ] {
+        let plan = analyze(&inline(options, &patch), "/w", &[]);
+        assert_eq!(!writes(&plan).is_empty(), creates, "{options}");
     }
     for options in [
         "--3way",

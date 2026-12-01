@@ -1,18 +1,70 @@
 //! Recognizes a repository's Git configuration file and whether its text
 //! holds a credential; it reads no file.
 
-use super::lexical_path::fold_path_spelling;
-use crate::ctx::Platform;
+use super::lexical_path::{PathIdentity, fold_path_spelling, join_lexical_path, same_path};
+use crate::ctx::AbsolutePath;
 
 /// Whether `path` names a repository's own configuration: a `config` or
 /// `config.worktree` inside a `.git` directory, which also covers a
 /// submodule's (`.git/modules/<name>/config`) and a linked worktree's
 /// (`.git/worktrees/<name>/config.worktree`).
-pub fn is_git_config_path(path: &str, platform: Platform) -> bool {
-    let path = fold_path_spelling(path, platform);
+pub fn is_git_config_path(path: &str, identity: impl Into<PathIdentity>) -> bool {
+    let path = fold_path_spelling(path, identity);
     let mut components = path.split('/').filter(|component| !component.is_empty());
     matches!(components.next_back(), Some("config" | "config.worktree"))
         && components.any(|component| component == ".git")
+}
+
+/// The standard user configuration locations. A config elsewhere needs
+/// evidence that Git loads it, since its name alone says nothing.
+pub fn is_user_git_config_path(
+    path: &str,
+    home: &AbsolutePath,
+    identity: impl Into<PathIdentity>,
+) -> bool {
+    let identity = identity.into();
+    [".gitconfig", ".config/git/config"]
+        .into_iter()
+        .any(|name| {
+            same_path(
+                path,
+                &join_lexical_path(home.as_str(), name, identity.platform()),
+                identity,
+            )
+        })
+}
+
+/// Section and variable names whose settings Git can use to launch code.
+/// A shell alias also runs code when its value starts with `!`.
+pub const GIT_COMMAND_KEYS: &[(&str, &[&str])] = &[
+    (
+        "core",
+        &[
+            "hookspath",
+            "fsmonitor",
+            "sshcommand",
+            "pager",
+            "editor",
+            "askpass",
+        ],
+    ),
+    ("sequence", &["editor"]),
+    ("diff", &["external", "textconv", "command"]),
+    ("filter", &["clean", "smudge", "process"]),
+    ("merge", &["driver"]),
+    ("credential", &["helper"]),
+    ("gpg", &["program"]),
+];
+
+pub fn git_setting_runs_command(key: &str, value: &str) -> bool {
+    let (Some((section, _)), Some((_, variable))) = (key.split_once('.'), key.rsplit_once('.'))
+    else {
+        return false;
+    };
+    GIT_COMMAND_KEYS.iter().any(|(name, vars)| {
+        section.eq_ignore_ascii_case(name)
+            && vars.iter().any(|name| variable.eq_ignore_ascii_case(name))
+    }) || section.eq_ignore_ascii_case("alias") && value.starts_with('!')
 }
 
 /// Whether Git configuration text holds a credential: a URL whose userinfo
@@ -128,7 +180,7 @@ const TOKEN_PREFIXES: &[&str] = &[
 /// Whether a configuration line holds a URL with a credential in its
 /// userinfo: a password, or a username that is a token of a known format
 /// (`TOKEN_PREFIXES`).
-fn holds_credentialed_url(line: &str) -> bool {
+pub(super) fn holds_credentialed_url(line: &str) -> bool {
     line.match_indices("://").any(|(at, _)| {
         let authority = line[at + 3..]
             .split(|character: char| {
@@ -168,6 +220,7 @@ fn sets_authorization_header(line: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ctx::Platform;
 
     #[test]
     fn a_config_is_a_secret_only_for_the_credentials_it_spells() {

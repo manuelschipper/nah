@@ -908,7 +908,7 @@
       "family": "jq",
       "origin": {
         "kind": "synthetic",
-        "purpose": "An unreviewed jq option keeps its boundary and invents no read."
+        "purpose": "An unreviewed jq option keeps its boundary and the read its file operand names."
       },
       "subject": {
         "kind": "shell",
@@ -916,8 +916,11 @@
         "cwd": "/work"
       },
       "model": "p18b/transfer-archive-process/jq@v1",
-      "absent_operations": [
-        "filesystem.read"
+      "effects": [
+        {
+          "operation": "filesystem.read",
+          "resource": "fs:/work/input.json"
+        }
       ],
       "boundaries": [
         "unrecognized_arguments"

@@ -2,8 +2,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::Serialize;
 
-use super::repo_query::RepoQueryValidationError;
-use super::{canonical_path, valid_boundary_id, valid_fact_id, validate_resource};
+use super::blake3_digest::{valid_boundary_id, valid_fact_id};
+use super::repo_query::{RepoQueryValidationError, canonical_repo_path};
+use super::resource_expr::validate_resource_expr_structure;
 use crate::effect::Operation;
 use crate::occurrence::OccurrenceId;
 use crate::payload::{BoundaryRow, EffectsReport, Indeterminate, Payload, ReachReport};
@@ -69,7 +70,7 @@ fn occurrence_evidence(
 }
 fn resource(value: &ResourceExpr, path: &str, errors: &mut Vec<RepoQueryValidationError>) {
     let mut failures = Vec::new();
-    validate_resource(0, value, &mut failures);
+    validate_resource_expr_structure(0, value, &mut failures);
     if !failures.is_empty()
         || (crate::normalize_resource(value.clone(), crate::PathPlatform::Posix) != *value
             && crate::normalize_resource(value.clone(), crate::PathPlatform::Windows) != *value)
@@ -102,7 +103,7 @@ impl EnvelopeRefs<'_> {
         }
     }
     fn source(&self, value: &str, path: &str, errors: &mut Vec<RepoQueryValidationError>) {
-        if !canonical_path(value) || !self.source_paths.contains(value) {
+        if !canonical_repo_path(value) || !self.source_paths.contains(value) {
             invalid(errors, path);
         }
     }

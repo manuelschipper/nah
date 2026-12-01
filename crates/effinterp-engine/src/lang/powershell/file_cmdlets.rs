@@ -25,7 +25,7 @@ pub(super) fn file_cmdlet(
     assigned: bool,
 ) -> (bool, Vec<u32>) {
     let cmdlet = &file.cmdlet;
-    let bound = match bind_cmdlet_parameters(arguments, cmdlet) {
+    let bound = match bind_cmdlet_parameters(builder, node, arguments, cmdlet) {
         Ok(bound) => bound,
         Err(detail) => {
             powershell_boundary(builder, node, detail);
@@ -92,7 +92,7 @@ pub(super) fn new_item(
     location: Option<&str>,
     node: ProvenanceRef,
 ) -> bool {
-    let bound = match bind_cmdlet_parameters(arguments, &NEW_ITEM) {
+    let bound = match bind_cmdlet_parameters(builder, node, arguments, &NEW_ITEM) {
         Ok(bound) => bound,
         Err(detail) => {
             powershell_boundary(builder, node, detail);

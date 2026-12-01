@@ -4,8 +4,8 @@
 use ignore::Match;
 use ignore::gitignore::{Gitignore, GitignoreBuilder, Glob};
 use nah_proto::observation::{
-    IgnoredEntriesObservation, IgnoredEntry, MAX_DESCENDANT_DEPTH, MAX_IGNORED_ENTRIES,
-    ObservationFailure, Observed,
+    IgnoredEntriesObservation, IgnoredEntry, MAX_DESCENDANT_DEPTH, MAX_DESCENDANT_ENTRIES,
+    MAX_IGNORED_ENTRIES, ObservationFailure, Observed,
 };
 use std::collections::{BTreeSet, HashMap};
 
@@ -13,16 +13,18 @@ use std::fs;
 use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::directory_entries::{
     DirectoryEntry, ENTRIES_PER_DEADLINE_CHECK, EntryKind, Listed, passed, read_directory,
 };
-use crate::read_ahead::ReadAhead;
+use crate::listing::DecisionListings;
 
-/// Most directory entries the walk below the observed directory reads: a
-/// larger tree is answered for with nothing ignored.
+/// Most directory entries the walk below the observed directory reads, the
+/// last directory it enters read whole: past it, the walk answers for
+/// nothing ignored.
 const WALK_MAX_ENTRIES: usize = 50_000;
 
 /// Most ignore files read for one observation.
@@ -45,24 +47,71 @@ const GIT_CONFIG_MAX_BYTES: u64 = 64 * 1024;
 /// directory's real path, so a later walk of the same tree in the same
 /// observation reads none of them again; and how many directories and
 /// entries they keep, which take time to release when the observation
-/// returns.
+/// returns. A directory the decision's other listings read whole
+/// (`DecisionListings`) is not read again either.
 #[derive(Default)]
 pub(crate) struct Listings {
-    read: HashMap<PathBuf, Vec<DirectoryEntry>>,
+    read: HashMap<PathBuf, Arc<[DirectoryEntry]>>,
     kept: usize,
+    decision: DecisionListings,
 }
 
 impl Listings {
+    #[cfg(test)]
     pub(crate) fn new() -> Self {
         Self::default()
     }
 
-    pub(crate) fn get(&self, directory: &Path) -> Option<&Vec<DirectoryEntry>> {
-        self.read.get(directory)
+    /// Listings that also hold what the decision's other listings read.
+    pub(crate) fn within(decision: DecisionListings) -> Self {
+        Self {
+            decision,
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn get(&self, directory: &Path) -> Option<Arc<[DirectoryEntry]>> {
+        self.read
+            .get(directory)
+            .cloned()
+            .or_else(|| self.decision.get(directory))
     }
 
     pub(crate) const fn kept(&self) -> usize {
         self.kept
+    }
+
+    /// The entries of `directory` as `read_directory` gives them, each taken
+    /// from `remaining` while the read is not `expired`, from a listing held
+    /// here where one is, so a directory another walk of the decision read
+    /// whole is not read again.
+    pub(crate) fn read_directory(
+        &self,
+        directory: &Path,
+        remaining: &AtomicUsize,
+        expired: &dyn Fn() -> bool,
+        until: Option<Instant>,
+    ) -> std::io::Result<Listed> {
+        let Some(listed) = self.get(directory) else {
+            return read_directory(directory, remaining, expired, until);
+        };
+        let taken = listed
+            .iter()
+            .take_while(|_| {
+                !expired()
+                    && remaining
+                        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
+                            left.checked_sub(1)
+                        })
+                        .is_ok()
+            })
+            .cloned()
+            .map(Ok)
+            .collect::<Vec<_>>();
+        Ok(Listed {
+            whole: taken.len() == listed.len(),
+            entries: taken,
+        })
     }
 
     /// Keeps the listing of `directory`, releasing any it replaces: a
@@ -70,7 +119,7 @@ impl Listings {
     /// that overlaps this one, is kept once.
     fn insert(&mut self, directory: PathBuf, entries: Vec<DirectoryEntry>) {
         self.kept += 1 + entries.len();
-        if let Some(replaced) = self.read.insert(directory, entries) {
+        if let Some(replaced) = self.read.insert(directory, entries.into()) {
             self.kept -= 1 + replaced.len();
         }
     }
@@ -118,6 +167,14 @@ const SEARCH_IGNORE_FILES: [&str; 2] = [".ignore", ".rgignore"];
 /// - An ignore file that is not a regular file read whole, holds a line
 ///   ripgrep could not parse, or does not fit the bounds on ignore files,
 ///   reports nothing, as does a walk that reads too many entries.
+/// - The walk enters no directory once it has read as many entries as a
+///   walk of the descendants of `directory` may take
+///   (`MAX_DESCENDANT_ENTRIES`), and lists nothing in one it did not enter.
+///   It walks the tree in that walk's order and spends no more on the way,
+///   never entering `.git`, so that walk lists no entry it did not decide;
+///   reading further would only read what neither walk takes. It reads
+///   whole each directory it enters, whose ignore files decide what it
+///   holds.
 /// - Nothing inside `.git`, and no entry whose name is not Unicode, is
 ///   listed.
 ///
@@ -135,19 +192,35 @@ pub(crate) fn observe_ignored_entries(
     deadline: Option<Instant>,
     per_kept: Duration,
 ) -> Observed<IgnoredEntriesObservation> {
-    observe_ignored_entries_within(directory, WALK_MAX_ENTRIES, listings, deadline, per_kept)
+    observe_ignored_entries_within(
+        directory,
+        WALK_MAX_ENTRIES,
+        MAX_DESCENDANT_ENTRIES,
+        listings,
+        deadline,
+        per_kept,
+    )
 }
 
 /// Observes like [`observe_ignored_entries`], reading at most `walk_entries`
-/// directory entries.
+/// directory entries and entering no directory once it has read
+/// `entered_entries`.
 pub(crate) fn observe_ignored_entries_within(
     directory: &str,
     walk_entries: usize,
+    entered_entries: usize,
     listings: &mut Listings,
     deadline: Option<Instant>,
     per_kept: Duration,
 ) -> Observed<IgnoredEntriesObservation> {
-    match ignored_entries(directory, walk_entries, listings, deadline, per_kept) {
+    match ignored_entries(
+        directory,
+        walk_entries,
+        entered_entries,
+        listings,
+        deadline,
+        per_kept,
+    ) {
         Ok(value) => Observed::Ok { value },
         Err(error) => Observed::Error { error },
     }
@@ -156,6 +229,7 @@ pub(crate) fn observe_ignored_entries_within(
 fn ignored_entries(
     directory: &str,
     walk_entries: usize,
+    entered_entries: usize,
     listings: &mut Listings,
     deadline: Option<Instant>,
     per_kept: Duration,
@@ -209,7 +283,7 @@ fn ignored_entries(
         above = Some(Rc::new(rules));
     }
     let expired = || passed(cutoff(deadline));
-    let listing = listing(&real, &remaining, &expired)?.ok_or(unavailable)?;
+    let listing = listing(&real, &remaining, &expired, cutoff(deadline))?.ok_or(unavailable)?;
     let rules = Rc::new(
         reader
             .directory_rules(&real, &|name| listed(&listing, name), above)?
@@ -241,94 +315,91 @@ fn ignored_entries(
     let mut entries = Vec::new();
     // Each directory to walk with the rules above it, and, for `directory`
     // itself, its own rules and entries. Another is read when it is walked,
-    // or ahead of that.
+    // in the order a walk of the descendants takes, and none is read ahead
+    // of it: a directory read ahead the walk then stops before would be
+    // read for nothing.
     let mut pending = vec![(real.clone(), String::new(), rules, Some(listing), 0)];
-    ReadAhead::run(
-        |directory| self::listing(directory, &remaining, &expired),
-        |read_ahead| {
-            while let Some((directory, prefix, rules, listing, depth)) = pending.pop() {
-                if expired() {
-                    return Err(unavailable);
-                }
-                let (rules, listing) = match listing {
-                    Some(listing) => (rules, listing),
-                    None => {
-                        // What cannot be read is not listed.
-                        let Some(below) = read_ahead
-                            .take(&directory)
-                            .unwrap_or_else(|| self::listing(&directory, &remaining, &expired))?
-                        else {
-                            continue;
-                        };
-                        // A directory holding an ignore file that may
-                        // re-include what an outer rule ignores, as named
-                        // above.
-                        let overruled = below.iter().any(|held| {
-                            held.name == ".gitignore" && held.kind != EntryKind::File
-                                || SEARCH_IGNORE_FILES.iter().any(|name| held.name == *name)
-                        });
-                        if overruled {
-                            listings.insert(directory, below);
-                            continue;
-                        }
-                        let Some(inner) = reader.directory_rules(
-                            &directory,
-                            &|name| listed(&below, name),
-                            Some(rules),
-                        )?
-                        else {
-                            listings.insert(directory, below);
-                            continue;
-                        };
-                        (Rc::new(inner), below)
-                    }
+    while let Some((directory, prefix, rules, listing, depth)) = pending.pop() {
+        if expired() {
+            return Err(unavailable);
+        }
+        let (rules, listing) = match listing {
+            Some(listing) => (rules, listing),
+            None if walk_entries - remaining.load(Ordering::Relaxed) >= entered_entries => {
+                break;
+            }
+            None => {
+                // What cannot be read is not listed.
+                let Some(below) =
+                    self::listing(&directory, &remaining, &expired, cutoff(deadline))?
+                else {
+                    continue;
                 };
-                #[cfg(test)]
-                let deadline = expiring::on_listing(&directory, deadline);
-                // Deciding the entries of a large directory takes long
-                // enough to run past the deadline on its own.
-                for (index, entry) in listing.iter().enumerate() {
-                    if index % ENTRIES_PER_DEADLINE_CHECK == 0 && passed(cutoff(deadline)) {
+                // A directory holding an ignore file that may
+                // re-include what an outer rule ignores, as named
+                // above.
+                let overruled = below.iter().any(|held| {
+                    held.name == ".gitignore" && held.kind != EntryKind::File
+                        || SEARCH_IGNORE_FILES.iter().any(|name| held.name == *name)
+                });
+                if overruled {
+                    listings.insert(directory, below);
+                    continue;
+                }
+                let Some(inner) = reader.directory_rules(
+                    &directory,
+                    &|name| listed(&below, name),
+                    Some(rules),
+                )?
+                else {
+                    listings.insert(directory, below);
+                    continue;
+                };
+                (Rc::new(inner), below)
+            }
+        };
+        #[cfg(test)]
+        let deadline = expiring::on_listing(&directory, deadline);
+        // Deciding the entries of a large directory takes long
+        // enough to run past the deadline on its own.
+        for (index, entry) in listing.iter().enumerate() {
+            if index % ENTRIES_PER_DEADLINE_CHECK == 0 && passed(cutoff(deadline)) {
+                return Err(unavailable);
+            }
+            let Some(name) = entry.name.to_str() else {
+                continue;
+            };
+            let path = directory.join(name);
+            let is_directory = entry.kind == EntryKind::Directory;
+            match rules
+                .decide(&path, is_directory)
+                .or(global.matched(&path, is_directory))
+            {
+                Match::Ignore(glob) => {
+                    if entries.len() == MAX_IGNORED_ENTRIES {
                         return Err(unavailable);
                     }
-                    let Some(name) = entry.name.to_str() else {
-                        continue;
-                    };
-                    let path = directory.join(name);
-                    let is_directory = entry.kind == EntryKind::Directory;
-                    match rules
-                        .decide(&path, is_directory)
-                        .or(global.matched(&path, is_directory))
-                    {
-                        Match::Ignore(glob) => {
-                            if entries.len() == MAX_IGNORED_ENTRIES {
-                                return Err(unavailable);
-                            }
-                            let from = glob.from().ok_or(unavailable)?;
-                            entries.push(IgnoredEntry::new(
-                                format!("{prefix}{name}{}", if is_directory { "/" } else { "" }),
-                                glob.original().to_owned(),
-                                from.strip_prefix(&real).ok().and_then(slash_separated),
-                            ));
-                        }
-                        _ if is_directory && name != ".git" && depth + 1 < MAX_DESCENDANT_DEPTH => {
-                            read_ahead.ask(&path);
-                            pending.push((
-                                path,
-                                format!("{prefix}{name}/"),
-                                rules.clone(),
-                                None,
-                                depth + 1,
-                            ));
-                        }
-                        _ => {}
-                    }
+                    let from = glob.from().ok_or(unavailable)?;
+                    entries.push(IgnoredEntry::new(
+                        format!("{prefix}{name}{}", if is_directory { "/" } else { "" }),
+                        glob.original().to_owned(),
+                        from.strip_prefix(&real).ok().and_then(slash_separated),
+                    ));
                 }
-                listings.insert(directory, listing);
+                _ if is_directory && name != ".git" && depth + 1 < MAX_DESCENDANT_DEPTH => {
+                    pending.push((
+                        path,
+                        format!("{prefix}{name}/"),
+                        rules.clone(),
+                        None,
+                        depth + 1,
+                    ));
+                }
+                _ => {}
             }
-            Ok(())
-        },
-    )?;
+        }
+        listings.insert(directory, listing);
+    }
     IgnoredEntriesObservation::new(entries, reader.rule_files.into_iter().collect())
         .map_err(|_| unavailable)
 }
@@ -609,12 +680,21 @@ fn global_excludes_file() -> Option<(PathBuf, Vec<PathBuf>)> {
     {
         return None;
     }
-    // The home directory ripgrep reads, as `std::env::home_dir` answers it.
-    let home = std::env::home_dir();
-    let configuration = std::env::var_os("XDG_CONFIG_HOME")
-        .filter(|value| !value.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| home.as_ref().map(|home| home.join(".config")));
+    #[cfg(test)]
+    let (home, configuration) = {
+        let home = crate::tests::support::git_config_home();
+        (Some(home.clone()), Some(home))
+    };
+    #[cfg(not(test))]
+    let (home, configuration) = {
+        // The home directory ripgrep reads, as `std::env::home_dir` answers it.
+        let home = std::env::home_dir();
+        let configuration = std::env::var_os("XDG_CONFIG_HOME")
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| home.as_ref().map(|home| home.join(".config")));
+        (home, configuration)
+    };
     let configuration_files = [
         home.as_ref().map(|home| home.join(".gitconfig")),
         configuration
@@ -692,8 +772,12 @@ fn small_text(path: &Path, max_bytes: u64) -> Result<Option<String>, Observation
 
 /// The regular file at `path`, opened through links without waiting on a
 /// FIFO or a device: Ok(None) where nothing is there, and unavailable where
-/// something other than a regular file is, or it cannot be opened.
+/// something other than a regular file is, a dataless one is, or it cannot
+/// be opened.
 fn open_regular(path: &Path) -> Result<Option<fs::File>, ObservationFailure> {
+    if fs::metadata(path).is_ok_and(|metadata| crate::io_paths::dataless(path, &metadata)) {
+        return Err(ObservationFailure::Unavailable);
+    }
     let mut options = fs::OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
@@ -716,17 +800,18 @@ fn open_regular(path: &Path) -> Result<Option<fs::File>, ObservationFailure> {
 
 /// The entries of `directory` with their types, as a walk that does not
 /// follow links sees them, each taken from `remaining`: Ok(None) where the
-/// directory cannot be read, and unavailable once `remaining` runs out or
-/// the read is `expired`.
+/// directory cannot be read, or is not open by `until`, and unavailable
+/// once `remaining` runs out or the read is `expired`.
 fn listing(
     directory: &Path,
     remaining: &AtomicUsize,
     expired: &dyn Fn() -> bool,
+    until: Option<Instant>,
 ) -> Result<Option<Vec<DirectoryEntry>>, ObservationFailure> {
     if expired() {
         return Err(ObservationFailure::Unavailable);
     }
-    match read_directory(directory, remaining, expired) {
+    match read_directory(directory, remaining, expired, until) {
         Err(_) => Ok(None),
         Ok(Listed { whole: false, .. }) => Err(ObservationFailure::Unavailable),
         Ok(Listed { entries, .. }) => Ok(entries.into_iter().collect::<Result<_, _>>().ok()),
@@ -784,6 +869,8 @@ pub(crate) mod expiring {
     static DIRECTORY: Mutex<Option<PathBuf>> = Mutex::new(None);
 
     /// The next walk to list `directory` finds its deadline passed there.
+    /// Only the Unix-only bounded-read test sets it.
+    #[cfg(unix)]
     pub(crate) fn once_listed(directory: &Path) {
         *DIRECTORY.lock().expect("expiring directory") = Some(directory.to_path_buf());
     }

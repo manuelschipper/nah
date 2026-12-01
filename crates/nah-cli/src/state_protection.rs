@@ -1,6 +1,9 @@
-//! Owns the access boundary for Nah-managed state under the user's home directory.
+//! Owns the access boundary for Nah-managed state: the state directory under
+//! the user's home and the owned-path check of root-owned managed state.
 
 use std::fs::File;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+use std::path::Path;
 use std::path::PathBuf;
 
 use nah_proto::ctx::{AbsolutePath, Platform};
@@ -46,6 +49,122 @@ pub(crate) fn validate_private_file(file: &File) -> Result<(), StateProtectionEr
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct StateProtectionError;
+
+/// Why a path fails [`check_owned_path`], naming the entry that failed.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum OwnedPathError {
+    /// The entry, or a link on the way to it, is owned by another account.
+    ForeignOwner(PathBuf),
+    /// The entry is group- or world-writable.
+    Writable(PathBuf),
+    /// The entry cannot be examined: it is missing or unreadable, or the
+    /// path runs through too many links.
+    Unexamined(PathBuf),
+    /// The entry is safe but not the regular file its reader needs.
+    NotRegularFile(PathBuf),
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+impl std::fmt::Display for OwnedPathError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::ForeignOwner(path) => {
+                write!(formatter, "{} is owned by another account", path.display())
+            }
+            Self::Writable(path) => {
+                write!(formatter, "{} is group- or world-writable", path.display())
+            }
+            Self::Unexamined(path) => write!(formatter, "{} cannot be examined", path.display()),
+            Self::NotRegularFile(path) => {
+                write!(formatter, "{} is not a regular file", path.display())
+            }
+        }
+    }
+}
+
+/// The owned-path check: `path` is safe from every account but `owner` and
+/// root when its real path and every ancestor of it are owned by `owner` or
+/// root and not group- or world-writable, and each link on the way is owned
+/// by `owner` or root. A link's own mode is not checked; only its owner can
+/// change it. Returns the real path and the metadata of the entry it names.
+///
+/// Managed mode checks `managed.json` with it, `owner` root; tests pass their
+/// own uid.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(crate) fn check_owned_path(
+    path: &Path,
+    owner: u32,
+) -> Result<(PathBuf, std::fs::Metadata), OwnedPathError> {
+    use std::ffi::OsString;
+    use std::os::unix::fs::MetadataExt;
+    use std::path::Component;
+
+    /// Links followed before the path counts as a loop, as Linux's
+    /// `MAXSYMLINKS`.
+    const MAX_LINKS: usize = 40;
+    let trusted = |metadata: &std::fs::Metadata| metadata.uid() == owner || metadata.uid() == 0;
+    // Components still to walk, the next one last.
+    let push_components = |pending: &mut Vec<OsString>, path: &Path| {
+        let names = path.components().filter_map(|component| match component {
+            Component::Normal(name) => Some(name.to_owned()),
+            Component::ParentDir => Some(OsString::from("..")),
+            Component::RootDir | Component::CurDir | Component::Prefix(_) => None,
+        });
+        let at = pending.len();
+        pending.extend(names);
+        pending[at..].reverse();
+    };
+    if !path.is_absolute() {
+        return Err(OwnedPathError::Unexamined(path.to_owned()));
+    }
+    let mut real = PathBuf::from("/");
+    let mut metadata =
+        std::fs::symlink_metadata(&real).map_err(|_| OwnedPathError::Unexamined(real.clone()))?;
+    if !trusted(&metadata) {
+        return Err(OwnedPathError::ForeignOwner(real));
+    }
+    if metadata.mode() & 0o022 != 0 {
+        return Err(OwnedPathError::Writable(real));
+    }
+    let mut pending = Vec::new();
+    push_components(&mut pending, path);
+    let mut links = 0;
+    while let Some(name) = pending.pop() {
+        if name == ".." {
+            // `real` holds no link, so its parent is the real parent, whose
+            // entries were already checked.
+            real.pop();
+            metadata = std::fs::symlink_metadata(&real)
+                .map_err(|_| OwnedPathError::Unexamined(real.clone()))?;
+            continue;
+        }
+        let entry = real.join(&name);
+        let entry_metadata = std::fs::symlink_metadata(&entry)
+            .map_err(|_| OwnedPathError::Unexamined(entry.clone()))?;
+        if !trusted(&entry_metadata) {
+            return Err(OwnedPathError::ForeignOwner(entry));
+        }
+        if entry_metadata.file_type().is_symlink() {
+            links += 1;
+            let target = std::fs::read_link(&entry)
+                .ok()
+                .filter(|_| links <= MAX_LINKS)
+                .ok_or_else(|| OwnedPathError::Unexamined(entry.clone()))?;
+            if target.is_absolute() {
+                real = PathBuf::from("/");
+            }
+            push_components(&mut pending, &target);
+            continue;
+        }
+        if entry_metadata.mode() & 0o022 != 0 {
+            return Err(OwnedPathError::Writable(entry));
+        }
+        real = entry;
+        metadata = entry_metadata;
+    }
+    Ok((real, metadata))
+}
 
 #[cfg(windows)]
 mod windows {

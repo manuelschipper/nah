@@ -1,0 +1,73 @@
+# The managed-hook harness image. run.sh builds it from `git archive` of the
+# branch under test, so Nah is built from committed code: the main context is
+# the repository without tools/managed-harness, which is the `harness` build
+# context, so editing the harness does not rebuild Nah.
+
+# Nah, statically linked for musl as releases ship it
+# (.github/workflows/release.yml), with --release so the hook keeps the shipped
+# analysis deadline. CARGO_TARGET_DIR is inside the image, never a worktree's
+# target/. One job at a time: with two, the optimised effinterp-engine compile
+# runs out of the machine's 4 GiB and is killed.
+FROM docker.io/library/rust:1.91.1-slim-bookworm@sha256:8514999d4786ef12efe89239e86b3d0a021b94b9d35108c8efe6c79ca7dc1a65 AS nah-build
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends musl-tools \
+ && rm -rf /var/lib/apt/lists/*
+WORKDIR /src
+COPY . .
+RUN target="$(uname -m)-unknown-linux-musl" \
+ && rustup target add "$target" \
+ && export "CC_$(echo "$target" | tr - _)=musl-gcc" \
+ && CARGO_TARGET_DIR=/build/target cargo build --release --locked -j 1 -p nah-cli --target "$target" \
+ && install -D -m 0755 "/build/target/$target/release/nah" /out/nah
+
+FROM docker.io/library/node:22.23.5-bookworm-slim@sha256:be979e5523c76fa4d5ca4ebd3099078f220aa47ec39c48ad5b5df9314debd6eb
+# make, perl, unzip and zip carry the red-team routes of scenario 10;
+# systemd (booted only by the tamper-evidence suite) and e2fsprogs
+# (`lsattr`, `chattr`) carry scenario 12. /var/log/journal makes journald
+# keep each account's entries in a journal file of its own.
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends python3 sudo procps ca-certificates \
+      make perl unzip zip systemd systemd-sysv e2fsprogs \
+ && rm -rf /var/lib/apt/lists/* \
+ && install -d -m 2755 -g systemd-journal /var/log/journal
+RUN npm install -g @anthropic-ai/claude-code@2.1.332 @openai/codex@0.172.0 \
+ && npm cache clean --force
+# Older official releases for scenario 7, each under a prefix of its own, so
+# they never replace the current ones on PATH: Claude Code below 2.1.295
+# (no onFailure) and below 2.1.163 (no requiredMinimumVersion), and two
+# older Codex releases.
+RUN for package in @anthropic-ai/claude-code@2.1.294 @anthropic-ai/claude-code@2.1.150 \
+      @openai/codex@0.150.0 @openai/codex@0.100.0; do \
+      npm install --prefix "/opt/old-runtimes/${package##*/}" "$package" || exit 1; \
+    done \
+ && npm cache clean --force
+# Nah 1.8.0, the last 1.x release, as its release archive ships it, for
+# scenario 7: an older user-level Nah left on an agent account's PATH reads
+# the same account-home audit log the managed hook writes.
+RUN case "$(uname -m)" in \
+      x86_64) sum=b996605de59c40580e78db443c0e226eadc58f8b33e9c01a212e8bbb0ec95319 ;; \
+      aarch64) sum=3af5da12e323593714fff461aa67b38127c32dc49dd401f5a164637a95db65f0 ;; \
+    esac \
+ && archive="nah-$(uname -m)-unknown-linux-musl.tar.gz" \
+ && python3 -c 'import sys, urllib.request; urllib.request.urlretrieve(sys.argv[1], sys.argv[2])' \
+      "https://github.com/manuelschipper/nah/releases/download/v1.8.0/$archive" "/tmp/$archive" \
+ && echo "$sum  /tmp/$archive" | sha256sum -c - \
+ && install -d /opt/old-nah/1.8.0 \
+ && tar -xzf "/tmp/$archive" -C /opt/old-nah/1.8.0 nah \
+ && rm "/tmp/$archive"
+# `agent` and `agent2` are the accounts the runtimes run as and have no
+# sudo; `operator` has sudo, as on the operator's Mac.
+RUN useradd -m -s /bin/bash agent \
+ && useradd -m -s /bin/bash agent2 \
+ && useradd -m -N -s /bin/bash operator \
+ && echo 'operator ALL=(ALL) NOPASSWD:ALL' >/etc/sudoers.d/operator \
+ && chmod 0440 /etc/sudoers.d/operator
+COPY --from=nah-build /out/nah /opt/nah/bin/nah
+RUN chown -R root:root /opt/nah && chmod 0755 /opt/nah /opt/nah/bin /opt/nah/bin/nah
+COPY --from=harness . /harness/
+RUN for account in agent agent2; do \
+      install -d -o "$account" -g "$account" "/home/$account/.codex" "/home/$account/work" \
+   && install -o "$account" -g "$account" -m 0644 /harness/codex-config.toml "/home/$account/.codex/config.toml" \
+   && runuser -u "$account" -- touch "/home/$account/work/notes.txt" "/home/$account/work/plan.md" || exit 1; \
+    done
+CMD ["/bin/bash", "/harness/checks.sh"]

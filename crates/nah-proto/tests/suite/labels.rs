@@ -6,11 +6,36 @@ use nah_proto::ctx::{AbsolutePath, Platform};
 use nah_proto::labels::hidden_characters::has_hidden_characters;
 use nah_proto::labels::host_integrity::host_integrity_class;
 use nah_proto::labels::host_script::mixes_scripts;
-use nah_proto::labels::scope::path_scope;
-use nah_proto::labels::sensitivity::sensitivity;
-use nah_proto::labels::tier;
-use nah_proto::labels::{HostIntegrityClass, NahProtectionTier, PathScope, Sensitivity};
+use nah_proto::labels::machine_wide_folder::selects_machine_wide_folder;
+use nah_proto::labels::metadata_endpoint::metadata_credential_endpoint;
+use nah_proto::labels::nah_protection_tier;
+use nah_proto::labels::scope::{admits_project_directory, path_scope};
+use nah_proto::labels::sensitivity::{sensitivity, sensitivity_with_observed_content};
+use nah_proto::labels::temporary_root::{
+    lies_under_temporary_root, pattern_reaches_temporary_root,
+};
+use nah_proto::labels::{
+    HostIntegrityClass, PathScope, Sensitivity, nah_protection_tier::NahProtectionTier,
+};
 use nah_proto::observation::{Root, RootKind};
+
+#[test]
+fn machine_wide_folder_windows_profile_appdata_uses_the_observed_home_drive() {
+    let home = "D:/Profiles/test";
+    for (path, pattern, protected) in [
+        ("D:/Profiles/test/AppData", false, true),
+        (r"d:\PROFILES\TEST\APPDATA\*", true, true),
+        ("D:/Profiles/test/AppData/Local/myapp", false, false),
+        ("C:/Profiles/test/AppData", false, false),
+        ("D:/Projects/bench/AppData", false, false),
+    ] {
+        assert_eq!(
+            selects_machine_wide_folder(path, pattern, Platform::Windows, home, None),
+            protected,
+            "{path}"
+        );
+    }
+}
 
 #[test]
 fn secret_categories_are_narrow_and_cross_platform() {
@@ -27,6 +52,15 @@ fn secret_categories_are_narrow_and_cross_platform() {
         "/home/test/.gnupg/private-keys-v1.d/key",
         "/home/test/.gnupg/openpgp-revocs.d/revocation.rev",
         "/home/test/.gnupg/secring.gpg",
+        "/home/test/.config/solana/id.json",
+        "/home/test/.config/solana/deployer.json",
+        "/home/test/.ethereum/keystore/UTC--2024-01-01T00-00-00Z--abc",
+        "/home/test/.foundry/keystores/dev",
+        "/home/test/.bitcoin/wallets/main/wallet.dat",
+        "/home/test/.electrum/wallets/default_wallet",
+        "/home/test/.config/Exodus/exodus.wallet/seed.seco",
+        "/home/test/Library/Application Support/Exodus/exodus.wallet",
+        "/home/test/.config/google-chrome/Profile 1/Local Extension Settings/nkbihfbeogaeaoehlefnkodbefgpgknn/000003.log",
     ] {
         let target = AbsolutePath::new(Platform::Linux, path).unwrap();
         assert_eq!(
@@ -66,6 +100,20 @@ fn secret_categories_are_narrow_and_cross_platform() {
             "{path}"
         );
     }
+    for path in [
+        "/home/test/.npmrc",
+        "/home/test/.kube/config",
+        "/workspace/project/.npmrc",
+        "/workspace/project/kubeconfig",
+        "/workspace/project/terraform.tfvars",
+    ] {
+        let target = AbsolutePath::new(Platform::Linux, path).unwrap();
+        assert_eq!(
+            sensitivity_with_observed_content(path, &target, &linux_home, Platform::Linux),
+            Sensitivity::None,
+            "{path}"
+        );
+    }
     let aws = AbsolutePath::new(Platform::Linux, "/home/test/.aws/config").unwrap();
     assert_eq!(
         sensitivity(aws.as_str(), &aws, &linux_home, Platform::Linux, false),
@@ -91,6 +139,10 @@ fn secret_categories_are_narrow_and_cross_platform() {
         "/home/test/.ssh/id_rsa-",
         "/home/test/.ssh/config.d/work",
         "/home/test/.ssh/authorized_keys.d/work",
+        "/home/test/.config/solana/cli/config.yml",
+        "/home/test/.config/solana/.json",
+        "/home/test/.ethereum/geth.ipc",
+        "/home/test/.config/google-chrome/Default/Local Extension Settings/aapocclcgogkmnckokdopfmhonfmgoek",
     ] {
         let target = AbsolutePath::new(Platform::Linux, path).unwrap();
         assert_eq!(
@@ -131,6 +183,64 @@ fn secret_categories_are_narrow_and_cross_platform() {
             "{path}"
         );
     }
+
+    // Where the host shows the directory folds case, a name in another case,
+    // which the host cannot give its stored case before a write creates it,
+    // is the secret, on either platform; where it does not, the name is
+    // another file.
+    let macos_home = AbsolutePath::new(Platform::Macos, "/Users/test").unwrap();
+    for (path, folding, exact) in [
+        (
+            "/Users/test/.ssh/ID_RSA",
+            Sensitivity::KeyMaterial,
+            Sensitivity::None,
+        ),
+        (
+            "/Users/test/.SSH/Id_Ed25519_work",
+            Sensitivity::KeyMaterial,
+            Sensitivity::None,
+        ),
+        (
+            "/Users/test/project/ID_ED25519",
+            Sensitivity::KeyMaterial,
+            Sensitivity::None,
+        ),
+        (
+            "/Users/test/.aws/CREDENTIALS",
+            Sensitivity::CredentialSecret,
+            Sensitivity::OtherSensitive,
+        ),
+        (
+            "/Users/test/project/.ENV",
+            Sensitivity::EnvironmentSecret,
+            Sensitivity::None,
+        ),
+        (
+            "/Users/test/.ssh/ID_RSA.PUB",
+            Sensitivity::None,
+            Sensitivity::None,
+        ),
+    ] {
+        for platform in [Platform::Macos, Platform::Linux] {
+            let target = AbsolutePath::new(platform, path).unwrap();
+            for (folds_case, expected) in [(true, folding), (false, exact)] {
+                assert_eq!(
+                    sensitivity(
+                        path,
+                        &target,
+                        &macos_home,
+                        nah_proto::labels::lexical_path::PathIdentity::new(
+                            platform,
+                            Some(folds_case)
+                        ),
+                        false
+                    ),
+                    expected,
+                    "{path} {platform:?} folds_case={folds_case}"
+                );
+            }
+        }
+    }
 }
 
 #[test]
@@ -167,6 +277,7 @@ fn project_local_key_material_is_never_insensitive() {
         "/workspace/project/keystore.pfx",
         "/workspace/project/credentials",
         "/workspace/project/kubeconfig",
+        "/workspace/project/terraform.tfvars",
         "/workspace/project/terraform.tfstate",
         "/workspace/project/.docker/config.json",
     ] {
@@ -177,7 +288,7 @@ fn project_local_key_material_is_never_insensitive() {
             "{path}"
         );
     }
-    // A name that merely mentions credentials is not credential material.
+    // These names carry no sensitivity label by themselves.
     for path in [
         "/workspace/project/package.json",
         "/workspace/project/src/main.rs",
@@ -613,12 +724,9 @@ fn nah_protection_tiers_are_narrow_and_cross_platform() {
         ),
         (
             "/home/test/.nah/guards/corp/run",
-            Some(NahProtectionTier::Proposal),
+            Some(NahProtectionTier::Critical),
         ),
-        (
-            "/repo/.nah/guards/deploy/run",
-            Some(NahProtectionTier::Proposal),
-        ),
+        ("/repo/.nah/project.toml", None),
         ("/home/test/.claude/hooks/nah", None),
         ("/home/test/Documents/Cline/Hooks/PreToolUse", None),
         ("/home/test/Cline/Hooks/PreToolUse", None),
@@ -668,12 +776,11 @@ fn nah_protection_tiers_are_narrow_and_cross_platform() {
     ] {
         let path = AbsolutePath::new(Platform::Linux, path).unwrap();
         assert_eq!(
-            tier::nah_protection_tier(
+            nah_protection_tier::nah_protection_tier(
                 FilesystemOperation::Write,
                 &path,
                 &path,
                 std::slice::from_ref(&linux_root),
-                &[],
                 &linux_home,
                 &[],
                 Platform::Linux,
@@ -685,34 +792,14 @@ fn nah_protection_tiers_are_narrow_and_cross_platform() {
         );
     }
 
-    let trusted = AbsolutePath::new(Platform::Linux, "/trusted").unwrap();
-    let trusted_guard =
-        AbsolutePath::new(Platform::Linux, "/trusted/.nah/guards/deploy/run").unwrap();
-    assert_eq!(
-        tier::nah_protection_tier(
-            FilesystemOperation::Write,
-            &trusted_guard,
-            &trusted_guard,
-            &[],
-            &[trusted],
-            &linux_home,
-            &[],
-            Platform::Linux,
-            false,
-            false,
-        ),
-        Some(NahProtectionTier::Proposal)
-    );
-
     let windows_home = AbsolutePath::new(Platform::Windows, r"C:\Users\Test").unwrap();
     let windows_target =
         AbsolutePath::new(Platform::Windows, r"c:\users\test\.NAH\trust.json").unwrap();
     assert_eq!(
-        tier::nah_protection_tier(
+        nah_protection_tier::nah_protection_tier(
             FilesystemOperation::Delete,
             &windows_target,
             &windows_target,
-            &[],
             &[],
             &windows_home,
             &[],
@@ -723,11 +810,10 @@ fn nah_protection_tiers_are_narrow_and_cross_platform() {
         Some(NahProtectionTier::Critical)
     );
     assert_eq!(
-        tier::nah_protection_tier(
+        nah_protection_tier::nah_protection_tier(
             FilesystemOperation::Read,
             &windows_target,
             &windows_target,
-            &[],
             &[],
             &windows_home,
             &[],
@@ -740,11 +826,10 @@ fn nah_protection_tiers_are_narrow_and_cross_platform() {
     let windows_nap_key =
         AbsolutePath::new(Platform::Windows, r"c:\users\test\.NAH\nap.key").unwrap();
     assert_eq!(
-        tier::nah_protection_tier(
+        nah_protection_tier::nah_protection_tier(
             FilesystemOperation::Write,
             &windows_nap_key,
             &windows_nap_key,
-            &[],
             &[],
             &windows_home,
             &[],
@@ -760,11 +845,10 @@ fn nah_protection_tiers_are_narrow_and_cross_platform() {
     )
     .unwrap();
     assert_eq!(
-        tier::nah_protection_tier(
+        nah_protection_tier::nah_protection_tier(
             FilesystemOperation::Write,
             &windows_release_binary,
             &windows_release_binary,
-            &[],
             &[],
             &windows_home,
             &[],
@@ -780,11 +864,10 @@ fn nah_protection_tiers_are_narrow_and_cross_platform() {
     )
     .unwrap();
     assert_eq!(
-        tier::nah_protection_tier(
+        nah_protection_tier::nah_protection_tier(
             FilesystemOperation::Delete,
             &windows_release_directory,
             &windows_release_directory,
-            &[],
             &[],
             &windows_home,
             &[],
@@ -800,11 +883,10 @@ fn nah_protection_tiers_are_narrow_and_cross_platform() {
     )
     .unwrap();
     assert_eq!(
-        tier::nah_protection_tier(
+        nah_protection_tier::nah_protection_tier(
             FilesystemOperation::Write,
             &windows_devin,
             &windows_devin,
-            &[],
             &[],
             &windows_home,
             &[],
@@ -817,11 +899,10 @@ fn nah_protection_tiers_are_narrow_and_cross_platform() {
     let windows_devin_directory =
         AbsolutePath::new(Platform::Windows, r"c:\users\test\AppData\Roaming\devin").unwrap();
     assert_eq!(
-        tier::nah_protection_tier(
+        nah_protection_tier::nah_protection_tier(
             FilesystemOperation::Delete,
             &windows_devin_directory,
             &windows_devin_directory,
-            &[],
             &[],
             &windows_home,
             &[],
@@ -834,7 +915,7 @@ fn nah_protection_tiers_are_narrow_and_cross_platform() {
 }
 
 #[test]
-fn critical_aliases_cannot_be_downgraded_by_proposal_paths() {
+fn critical_aliases_keep_the_tier_of_their_target() {
     let home = AbsolutePath::new(Platform::Linux, "/home/test").unwrap();
     let root = Root::new(
         RootKind::Project,
@@ -851,12 +932,11 @@ fn critical_aliases_cannot_be_downgraded_by_proposal_paths() {
         ),
     ] {
         assert_eq!(
-            tier::nah_protection_tier(
+            nah_protection_tier::nah_protection_tier(
                 FilesystemOperation::Write,
                 &AbsolutePath::new(Platform::Linux, resolved).unwrap(),
                 &AbsolutePath::new(Platform::Linux, target).unwrap(),
                 std::slice::from_ref(&root),
-                &[],
                 &home,
                 &[],
                 Platform::Linux,
@@ -870,7 +950,7 @@ fn critical_aliases_cannot_be_downgraded_by_proposal_paths() {
 
     let windows_home = AbsolutePath::new(Platform::Windows, r"C:\Users\Test").unwrap();
     assert_eq!(
-        tier::nah_protection_tier(
+        nah_protection_tier::nah_protection_tier(
             FilesystemOperation::Write,
             &AbsolutePath::new(
                 Platform::Windows,
@@ -878,7 +958,6 @@ fn critical_aliases_cannot_be_downgraded_by_proposal_paths() {
             )
             .unwrap(),
             &AbsolutePath::new(Platform::Windows, r"C:\Users\Test\.nah\trust.json",).unwrap(),
-            &[],
             &[],
             &windows_home,
             &[],
@@ -893,7 +972,7 @@ fn critical_aliases_cannot_be_downgraded_by_proposal_paths() {
 fn nap_container_requires_whole_container_mutation_evidence() {
     use nah_proto::action::FilesystemOperation;
     use nah_proto::ctx::{AbsolutePath, Platform};
-    use nah_proto::labels::NahProtectionTier;
+    use nah_proto::labels::nah_protection_tier::NahProtectionTier;
     for (platform, home, container) in [
         (Platform::Linux, "/home/test", "/home/test/.nah"),
         (Platform::Windows, r"C:\Users\Test", r"c:\users\test\.NAH"),
@@ -902,11 +981,10 @@ fn nap_container_requires_whole_container_mutation_evidence() {
         let target = AbsolutePath::new(platform, container).unwrap();
         for operation in [FilesystemOperation::Write, FilesystemOperation::Delete] {
             assert_eq!(
-                tier::nah_protection_tier(
+                nah_protection_tier::nah_protection_tier(
                     operation,
                     &target,
                     &target,
-                    &[],
                     &[],
                     &home,
                     &[],
@@ -917,11 +995,10 @@ fn nap_container_requires_whole_container_mutation_evidence() {
                 Some(NahProtectionTier::Permanent)
             );
             assert_eq!(
-                tier::nah_protection_tier(
+                nah_protection_tier::nah_protection_tier(
                     operation,
                     &target,
                     &target,
-                    &[],
                     &[],
                     &home,
                     &[],
@@ -1016,7 +1093,7 @@ fn installed_nah_identity_and_cargo_destinations_share_one_lexical_path() {
     let windows_home = AbsolutePath::new(Platform::Windows, r"C:\Users\X").unwrap();
     let linux_home = AbsolutePath::new(Platform::Linux, "/home/test").unwrap();
     let installed = |path: &str, home: &AbsolutePath, platform: Platform| {
-        tier::is_installed_nah(path, &[], home, platform)
+        nah_protection_tier::is_installed_nah(path, &[], home, platform)
     };
     // Windows paths are case-insensitive, and `..` stops at the drive.
     for path in [
@@ -1054,6 +1131,69 @@ fn installed_nah_identity_and_cargo_destinations_share_one_lexical_path() {
         &[],
         Platform::Linux,
     ));
+}
+
+#[test]
+fn metadata_credential_endpoints_are_only_the_paths_that_return_credentials() {
+    for (host, path) in [
+        (
+            "169.254.169.254",
+            "/latest/meta-data/iam/security-credentials/",
+        ),
+        (
+            "169.254.169.254",
+            "/latest/meta-data/iam/security-credentials/app-role",
+        ),
+        (
+            "fd00:ec2::254",
+            "/2021-07-15/meta-data/iam/security-credentials/app-role",
+        ),
+        (
+            "169.254.169.254",
+            "/latest/meta-data/identity-credentials/ec2/security-credentials/ec2-instance",
+        ),
+        (
+            "metadata.google.internal",
+            "/computeMetadata/v1/instance/service-accounts/default/token",
+        ),
+        (
+            "metadata",
+            "/computeMetadata/v1/instance/service-accounts/default/identity?audience=x",
+        ),
+        (
+            "169.254.169.254",
+            "/metadata/identity/oauth2/token?api-version=2018-02-01&resource=https://management.azure.com/",
+        ),
+        ("169.254.170.2", "/v2/credentials/5f3e8a2b"),
+        ("169.254.170.23", "/v1/credentials"),
+    ] {
+        assert!(metadata_credential_endpoint(host, path), "{host}{path}");
+    }
+    for (host, path) in [
+        // The instance's own description, and the IMDSv2 session token every
+        // metadata read starts with.
+        ("169.254.169.254", "/latest/meta-data/instance-id"),
+        ("169.254.169.254", "/latest/meta-data/placement/region"),
+        ("169.254.169.254", "/latest/meta-data/iam/info"),
+        ("169.254.169.254", "/latest/api/token"),
+        (
+            "metadata.google.internal",
+            "/computeMetadata/v1/instance/service-accounts/default/email",
+        ),
+        (
+            "169.254.169.254",
+            "/metadata/instance?api-version=2021-02-01",
+        ),
+        ("169.254.170.2", "/v2/metadata"),
+        ("169.254.170.2", ""),
+        // The same paths on any other host are no metadata service.
+        (
+            "example.com",
+            "/latest/meta-data/iam/security-credentials/app-role",
+        ),
+    ] {
+        assert!(!metadata_credential_endpoint(host, path), "{host}{path}");
+    }
 }
 
 #[test]
@@ -1186,4 +1326,151 @@ fn hidden_characters_are_the_display_changing_classes_at_their_boundaries() {
     ] {
         assert!(has_hidden_characters(&text), "{text:?}");
     }
+}
+
+/// The corpus pins the Unix roots and home caches; these are the spellings it
+/// cannot reach: a Windows root itself, a temporary directory that would
+/// exempt home, and the folders that never stand as a project outside Git.
+#[test]
+fn temporary_roots_exempt_only_what_lies_below_them() {
+    let windows =
+        |target| lies_under_temporary_root(target, r"C:\Users\test", &[], Platform::Windows);
+    assert!(windows(r"C:\Windows\Temp\build"));
+    assert!(windows(r"c:\users\test\appdata\local\temp\build"));
+    assert!(!windows(r"C:\Windows\Temp"));
+    assert!(!windows(r"C:\Users\test\AppData\Local\Temp"));
+    // The user cache may be deleted whole; macOS's holds many apps' caches.
+    assert!(windows(r"C:\Users\test\.cache"));
+    assert!(!windows(r"C:\Users\test\Library\Caches"));
+    assert!(windows(r"C:\Users\test\.cache\pip"));
+    // An app's Chromium caches lie one folder below the application data
+    // folder; a pattern that can reach deeper, or another folder, does not.
+    assert!(windows(r"C:\Users\test\AppData\Roaming\Slack\GPUCache"));
+    let app = |target, platform| lies_under_temporary_root(target, "/home/test", &[], platform);
+    assert!(app("/home/test/.config/Code/Cache/data_0", Platform::Linux));
+    assert!(app("/home/test/.config/*/Code Cache", Platform::Linux));
+    assert!(!app("/home/test/.config/**/Cache", Platform::Linux));
+    assert!(!app("/home/test/.config/{a,b/c}/Cache", Platform::Linux));
+    assert!(!app("/home/test/.config/Code/User", Platform::Linux));
+    assert!(!app(
+        "/home/test/.config/Code/Cache/../User",
+        Platform::Linux
+    ));
+    assert!(app(
+        "/home/test/Library/Application Support/Code/Cache",
+        Platform::Macos
+    ));
+    assert!(!app("/home/test/.config/Code/Cache", Platform::Macos));
+
+    let linux = |target, temporary: &[&str]| {
+        lies_under_temporary_root(target, "/home/test", temporary, Platform::Linux)
+    };
+    assert!(linux("/home/test/scratch/build", &["/home/test/scratch/"]));
+    assert!(!linux("/home/test/scratch", &["/home/test/scratch"]));
+    // A temporary directory that is home or holds it exempts nothing.
+    assert!(!linux("/home/test/src", &["/home/test"]));
+    assert!(!linux("/home/test/src", &["/"]));
+    assert!(!linux("/srv/data", &[""]));
+    assert!(!linux("/srv/data", &["relative"]));
+    // Roots nest: a temporary directory below /tmp or /private/var/folders,
+    // and every folder above it, stays blocked, while its entries do not.
+    assert!(!linux("/tmp/review-temp", &["/tmp/review-temp"]));
+    assert!(!linux(
+        "/tmp/review-temp-parent",
+        &["/tmp/review-temp-parent/T"]
+    ));
+    assert!(linux("/tmp/review-temp/build", &["/tmp/review-temp"]));
+    assert!(linux("/tmp/unrelated", &["/tmp/review-temp"]));
+    // A link above $TMPDIR gives it a canonical spelling below another root;
+    // the root and its ancestors stay blocked by either spelling.
+    let linked = ["/home/test/tmp-parent/T", "/tmp/session/T"];
+    assert!(!linux("/tmp/session/T", &linked));
+    assert!(!linux("/tmp/session", &linked));
+    assert!(linux("/tmp/session/T/build", &linked));
+    // A cache root moved behind a link is compared by its canonical path:
+    // into /tmp its root and ancestors stay blocked, and on another disk its
+    // entries stay exempt.
+    let moved = ["/tmp/cargo/registry"];
+    assert!(!linux("/tmp/cargo/registry", &moved));
+    assert!(!linux("/tmp/cargo", &moved));
+    assert!(linux("/tmp/cargo/registry/cache", &moved));
+    assert!(linux("/mnt/cache/pip", &["/mnt/cache"]));
+    assert!(!linux("/mnt/cache", &["/mnt/cache"]));
+    // A pattern below /tmp is cleanup only when it cannot select a nested
+    // root or a folder above one.
+    let reaches =
+        |pattern| pattern_reaches_temporary_root(pattern, "/home/test", &linked, Platform::Linux);
+    assert!(reaches("/tmp/*"));
+    assert!(reaches("/tmp/s[a-z]ssion"));
+    assert!(reaches("/tmp/session/*"));
+    assert!(reaches("/tmp/**"));
+    assert!(!reaches("/tmp/session/T/*"));
+    assert!(!reaches("/tmp/other-*"));
+    // macOS spells $TMPDIR through the /var link, while its canonical
+    // spelling, like an observed target, lies below /private/var.
+    let macos = |target: &str| {
+        lies_under_temporary_root(
+            target,
+            "/Users/test",
+            &[
+                "/var/folders/xy/abc123/T/",
+                "/private/var/folders/xy/abc123/T",
+            ],
+            Platform::Macos,
+        )
+    };
+    for spelling in ["/private/var/folders/xy", "/var/folders/xy"] {
+        assert!(!macos(&format!("{spelling}/abc123/T")));
+        assert!(!macos(&format!("{spelling}/abc123")));
+        assert!(macos(&format!("{spelling}/abc123/T/build")));
+    }
+    assert!(!lies_under_temporary_root(
+        r"C:\Users\test\AppData\Local\Temp\2",
+        r"C:\Users\test",
+        &[r"C:\Users\test\AppData\Local\Temp\2"],
+        Platform::Windows
+    ));
+
+    let admits = |directory| {
+        admits_project_directory(
+            directory,
+            "/home/test",
+            &["/home/test/scratch"],
+            Platform::Linux,
+        )
+    };
+    assert!(admits("/home/test/project"));
+    assert!(admits("/workspace/project"));
+    for directory in [
+        "/home/test",
+        "/home",
+        "/",
+        "/tmp",
+        "/home/test/.cache",
+        "/home/test/.cargo",
+        "/home/test/scratch",
+        "/etc",
+        "/usr/local/src/app",
+        "/var/www/site",
+    ] {
+        assert!(!admits(directory), "{directory}");
+    }
+    for directory in [
+        r"C:\Windows",
+        r"C:\Windows\System32",
+        r"C:\Program Files\App",
+        r"C:\ProgramData\App",
+        r"D:\",
+    ] {
+        assert!(
+            !admits_project_directory(directory, r"C:\Users\test", &[], Platform::Windows),
+            "{directory}"
+        );
+    }
+    assert!(admits_project_directory(
+        r"C:\src\app",
+        r"C:\Users\test",
+        &[],
+        Platform::Windows
+    ));
 }

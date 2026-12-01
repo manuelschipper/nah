@@ -1,0 +1,5298 @@
+{
+  "schema": "effinterp/model/v1",
+  "identity": "blake3:0a5770ebee40f7c238401910e64aad84a7e0bae19d141bbb652a98ee319fcb39",
+  "provenance": {
+    "author": "human",
+    "sources": [
+      {
+        "uri": "fixture:tests/fixtures/model_tranche/devtools_sources.json#p18b/devtools/rg@v1",
+        "digest": "blake3:d70078f7b4f5c9fb52df95639e588b80bfa4a7c7f94b1c3f571cc19bb1ceadb1"
+      }
+    ]
+  },
+  "applicability": {
+    "platforms": [
+      {
+        "kind": "any"
+      }
+    ],
+    "versions": [
+      {
+        "target": "rg",
+        "requirement": "reviewed-exact-surface@2026-09-06"
+      }
+    ]
+  },
+  "assurance": "fixture_verified",
+  "evidence": {
+    "fixtures": [
+      {
+        "kind": "fact_assertions",
+        "name": "p18b/devtools/rg@v1",
+        "path": "../../tests/fixtures/model_tranche/rg.json",
+        "digest": "blake3:4d5fbff52e61adec5199a1e022857a304464eb0a4b6485d110cd52476ff2950b"
+      }
+    ],
+    "negative_tests": [
+      {
+        "name": "rg-near-name-does-not-activate",
+        "subject": {
+          "kind": "exec",
+          "argv": [
+            "rg-not-the-command"
+          ],
+          "cwd": "/work"
+        },
+        "absent_operations": [
+          "filesystem.read"
+        ],
+        "absent_boundaries": [
+          "input_determined_arguments"
+        ]
+      }
+    ],
+    "mutation_tests": [
+      {
+        "name": "p18b/devtools/rg@v1-mutation",
+        "mutation": "drop_first_effect"
+      }
+    ],
+    "expected_facts": [
+      "filesystem.read"
+    ],
+    "expected_boundaries": [
+      "input_determined_arguments",
+      "unmodeled_subprocess",
+      "unrecognized_arguments"
+    ]
+  },
+  "entries": [
+    {
+      "kind": "command",
+      "id": "p18b/devtools/rg@v1",
+      "commands": [
+        "rg"
+      ],
+      "fragments": [],
+      "flags": [
+        {
+          "names": [
+            "--file",
+            "-f"
+          ],
+          "takes_value": true
+        },
+        {
+          "names": [
+            "--regexp",
+            "-e"
+          ],
+          "takes_value": true
+        },
+        {
+          "names": [
+            "--glob",
+            "-g"
+          ],
+          "takes_value": true
+        },
+        {
+          "names": [
+            "--type",
+            "-t"
+          ],
+          "takes_value": true
+        },
+        {
+          "names": [
+            "--pre"
+          ],
+          "takes_value": true
+        },
+        {
+          "names": [
+            "--ignore-file"
+          ],
+          "takes_value": true
+        },
+        {
+          "names": [
+            "--files"
+          ],
+          "takes_value": false
+        },
+        {
+          "names": [
+            "--search-zip",
+            "-z"
+          ],
+          "takes_value": false
+        },
+        {
+          "names": [
+            "--files-with-matches",
+            "-l"
+          ],
+          "takes_value": false
+        },
+        {
+          "names": [
+            "--files-without-match"
+          ],
+          "takes_value": false
+        },
+        {
+          "names": [
+            "--count",
+            "-c"
+          ],
+          "takes_value": false
+        },
+        {
+          "names": [
+            "--count-matches"
+          ],
+          "takes_value": false
+        },
+        {
+          "names": [
+            "--only-matching",
+            "-o"
+          ],
+          "takes_value": false
+        },
+        {
+          "names": [
+            "--json"
+          ],
+          "takes_value": false
+        },
+        {
+          "names": [
+            "--vimgrep"
+          ],
+          "takes_value": false
+        },
+        {
+          "names": [
+            "--quiet",
+            "-q"
+          ],
+          "takes_value": false
+        },
+        {
+          "names": [
+            "--line-number",
+            "-n"
+          ],
+          "takes_value": false
+        },
+        {
+          "names": [
+            "--heading"
+          ],
+          "takes_value": false
+        },
+        {
+          "names": [
+            "--no-heading"
+          ],
+          "takes_value": false
+        },
+        {
+          "names": [
+            "--color"
+          ],
+          "takes_value": true
+        },
+        {
+          "names": [
+            "--ignore-case",
+            "-i"
+          ],
+          "takes_value": false
+        },
+        {
+          "names": [
+            "--no-ignore"
+          ],
+          "takes_value": false
+        },
+        {
+          "names": [
+            "--hidden",
+            "-."
+          ],
+          "takes_value": false
+        },
+        {
+          "names": [
+            "--no-config"
+          ],
+          "takes_value": false
+        },
+        {
+          "names": [
+            "--follow",
+            "-L"
+          ],
+          "takes_value": false
+        },
+        {
+          "names": [
+            "--unrestricted",
+            "-u"
+          ],
+          "takes_value": false
+        },
+        {
+          "names": [
+            "--encoding",
+            "-E"
+          ],
+          "takes_value": true
+        },
+        {
+          "names": [
+            "--engine"
+          ],
+          "takes_value": true
+        },
+        {
+          "names": [
+            "--max-count",
+            "-m"
+          ],
+          "takes_value": true
+        },
+        {
+          "names": [
+            "--threads",
+            "-j"
+          ],
+          "takes_value": true
+        },
+        {
+          "names": [
+            "--dfa-size-limit"
+          ],
+          "takes_value": true
+        },
+        {
+          "names": [
+            "--regex-size-limit"
+          ],
+          "takes_value": true
+        },
+        {
+          "names": [
+            "--pre-glob"
+          ],
+          "takes_value": true
+        },
+        {
+          "names": [
+            "--iglob"
+          ],
+          "takes_value": true
+        },
+        {
+          "names": [
+            "--max-depth",
+            "-d"
+          ],
+          "takes_value": true
+        },
+        {
+          "names": [
+            "--max-filesize"
+          ],
+          "takes_value": true
+        },
+        {
+          "names": [
+            "--type-not",
+            "-T"
+          ],
+          "takes_value": true
+        },
+        {
+          "names": [
+            "--type-add"
+          ],
+          "takes_value": true
+        },
+        {
+          "names": [
+            "--type-clear"
+          ],
+          "takes_value": true
+        },
+        {
+          "names": [
+            "--after-context",
+            "-A"
+          ],
+          "takes_value": true
+        },
+        {
+          "names": [
+            "--before-context",
+            "-B"
+          ],
+          "takes_value": true
+        },
+        {
+          "names": [
+            "--context",
+            "-C"
+          ],
+          "takes_value": true
+        },
+        {
+          "names": [
+            "--colors"
+          ],
+          "takes_value": true
+        },
+        {
+          "names": [
+            "--context-separator"
+          ],
+          "takes_value": true
+        },
+        {
+          "names": [
+            "--field-context-separator"
+          ],
+          "takes_value": true
+        },
+        {
+          "names": [
+            "--field-match-separator"
+          ],
+          "takes_value": true
+        },
+        {
+          "names": [
+            "--hyperlink-format"
+          ],
+          "takes_value": true
+        },
+        {
+          "names": [
+            "--max-columns",
+            "-M"
+          ],
+          "takes_value": true
+        },
+        {
+          "names": [
+            "--path-separator"
+          ],
+          "takes_value": true
+        },
+        {
+          "names": [
+            "--replace",
+            "-r"
+          ],
+          "takes_value": true
+        },
+        {
+          "names": [
+            "--sort"
+          ],
+          "takes_value": true
+        },
+        {
+          "names": [
+            "--sortr"
+          ],
+          "takes_value": true
+        },
+        {
+          "names": [
+            "--generate"
+          ],
+          "takes_value": true
+        },
+        {
+          "names": [
+            "--case-sensitive",
+            "-s"
+          ],
+          "takes_value": false
+        },
+        {
+          "names": [
+            "--crlf"
+          ],
+          "takes_value": false
+        },
+        {
+          "names": [
+            "--fixed-strings",
+            "-F"
+          ],
+          "takes_value": false
+        },
+        {
+          "names": [
+            "--invert-match",
+            "-v"
+          ],
+          "takes_value": false
+        },
+        {
+          "names": [
+            "--line-regexp",
+            "-x"
+          ],
+          "takes_value": false
+        },
+        {
+          "names": [
+            "--mmap"
+          ],
+          "takes_value": false
+        },
+        {
+          "names": [
+            "--multiline",
+            "-U"
+          ],
+          "takes_value": false
+        },
+        {
+          "names": [
+            "--multiline-dotall"
+          ],
+          "takes_value": false
+        },
+        {
+          "names": [
+            "--no-unicode"
+          ],
+          "takes_value": false
+        },
+        {
+          "names": [
+            "--null-data"
+          ],
+          "takes_value": false
+        },
+        {
+          "names": [
+            "--pcre2",
+            "-P"
+          ],
+          "takes_value": false
+        },
+        {
+          "names": [
+            "--smart-case",
+            "-S"
+          ],
+          "takes_value": false
+        },
+        {
+          "names": [
+            "--stop-on-nonmatch"
+          ],
+          "takes_value": false
+        },
+        {
+          "names": [
+            "--text",
+            "-a"
+          ],
+          "takes_value": false
+        },
+        {
+          "names": [
+            "--word-regexp",
+            "-w"
+          ],
+          "takes_value": false
+        },
+        {
+          "names": [
+            "--auto-hybrid-regex"
+          ],
+          "takes_value": false
+        },
+        {
+          "names": [
+            "--no-pcre2-unicode"
+          ],
+          "takes_value": false
+        },
+        {
+          "names": [
+            "--binary"
+          ],
+          "takes_value": false
+        },
+        {
+          "names": [
+            "--glob-case-insensitive"
+          ],
+          "takes_value": false
+        },
+        {
+          "names": [
+            "--ignore-file-case-insensitive"
+          ],
+          "takes_value": false
+        },
+        {
+          "names": [
+            "--no-ignore-dot"
+          ],
+          "takes_value": false
+        },
+        {
+          "names": [
+            "--no-ignore-exclude"
+          ],
+          "takes_value": false
+        },
+        {
+          "names": [
+            "--no-ignore-files"
+          ],
+          "takes_value": false
+        },
+        {
+          "names": [
+            "--no-ignore-global"
+          ],
+          "takes_value": false
+        },
+        {
+          "names": [
+            "--no-ignore-parent"
+          ],
+          "takes_value": false
+        },
+        {
+          "names": [
+            "--no-ignore-vcs"
+          ],
+          "takes_value": false
+        },
+        {
+          "names": [
+            "--no-require-git"
+          ],
+          "takes_value": false
+        },
+        {
+          "names": [
+            "--one-file-system"
+          ],
+          "takes_value": false
+        },
+        {
+          "names": [
+            "--block-buffered"
+          ],
+          "takes_value": false
+        },
+        {
+          "names": [
+            "--byte-offset",
+            "-b"
+          ],
+          "takes_value": false
+        },
+        {
+          "names": [
+            "--column"
+          ],
+          "takes_value": false
+        },
+        {
+          "names": [
+            "--help",
+            "-h"
+          ],
+          "takes_value": false
+        },
+        {
+          "names": [
+            "--include-zero"
+          ],
+          "takes_value": false
+        },
+        {
+          "names": [
+            "--line-buffered"
+          ],
+          "takes_value": false
+        },
+        {
+          "names": [
+            "--no-line-number",
+            "-N"
+          ],
+          "takes_value": false
+        },
+        {
+          "names": [
+            "--max-columns-preview"
+          ],
+          "takes_value": false
+        },
+        {
+          "names": [
+            "--null",
+            "-0"
+          ],
+          "takes_value": false
+        },
+        {
+          "names": [
+            "--passthru"
+          ],
+          "takes_value": false
+        },
+        {
+          "names": [
+            "--pretty",
+            "-p"
+          ],
+          "takes_value": false
+        },
+        {
+          "names": [
+            "--trim"
+          ],
+          "takes_value": false
+        },
+        {
+          "names": [
+            "--with-filename",
+            "-H"
+          ],
+          "takes_value": false
+        },
+        {
+          "names": [
+            "--no-filename",
+            "-I"
+          ],
+          "takes_value": false
+        },
+        {
+          "names": [
+            "--sort-files"
+          ],
+          "takes_value": false
+        },
+        {
+          "names": [
+            "--debug"
+          ],
+          "takes_value": false
+        },
+        {
+          "names": [
+            "--no-ignore-messages"
+          ],
+          "takes_value": false
+        },
+        {
+          "names": [
+            "--no-messages"
+          ],
+          "takes_value": false
+        },
+        {
+          "names": [
+            "--stats"
+          ],
+          "takes_value": false
+        },
+        {
+          "names": [
+            "--trace"
+          ],
+          "takes_value": false
+        },
+        {
+          "names": [
+            "--pcre2-version"
+          ],
+          "takes_value": false
+        },
+        {
+          "names": [
+            "--type-list"
+          ],
+          "takes_value": false
+        },
+        {
+          "names": [
+            "--version",
+            "-V"
+          ],
+          "takes_value": false
+        },
+        {
+          "names": [
+            "--no-hidden"
+          ],
+          "takes_value": false
+        },
+        {
+          "names": [
+            "--no-follow"
+          ],
+          "takes_value": false
+        },
+        {
+          "names": [
+            "--no-text"
+          ],
+          "takes_value": false
+        },
+        {
+          "names": [
+            "--no-column"
+          ],
+          "takes_value": false
+        },
+        {
+          "names": [
+            "--no-mmap"
+          ],
+          "takes_value": false
+        },
+        {
+          "names": [
+            "--no-multiline"
+          ],
+          "takes_value": false
+        },
+        {
+          "names": [
+            "--no-multiline-dotall"
+          ],
+          "takes_value": false
+        },
+        {
+          "names": [
+            "--no-pcre2"
+          ],
+          "takes_value": false
+        },
+        {
+          "names": [
+            "--no-search-zip"
+          ],
+          "takes_value": false
+        },
+        {
+          "names": [
+            "--no-stats"
+          ],
+          "takes_value": false
+        },
+        {
+          "names": [
+            "--no-trim"
+          ],
+          "takes_value": false
+        },
+        {
+          "names": [
+            "--no-json"
+          ],
+          "takes_value": false
+        },
+        {
+          "names": [
+            "--no-crlf"
+          ],
+          "takes_value": false
+        },
+        {
+          "names": [
+            "--no-fixed-strings"
+          ],
+          "takes_value": false
+        },
+        {
+          "names": [
+            "--no-invert-match"
+          ],
+          "takes_value": false
+        },
+        {
+          "names": [
+            "--no-binary"
+          ],
+          "takes_value": false
+        },
+        {
+          "names": [
+            "--no-byte-offset"
+          ],
+          "takes_value": false
+        },
+        {
+          "names": [
+            "--no-glob-case-insensitive"
+          ],
+          "takes_value": false
+        },
+        {
+          "names": [
+            "--no-one-file-system"
+          ],
+          "takes_value": false
+        },
+        {
+          "names": [
+            "--no-sort-files"
+          ],
+          "takes_value": false
+        },
+        {
+          "names": [
+            "--no-auto-hybrid-regex"
+          ],
+          "takes_value": false
+        },
+        {
+          "names": [
+            "--no-block-buffered"
+          ],
+          "takes_value": false
+        },
+        {
+          "names": [
+            "--no-line-buffered"
+          ],
+          "takes_value": false
+        },
+        {
+          "names": [
+            "--no-include-zero"
+          ],
+          "takes_value": false
+        },
+        {
+          "names": [
+            "--no-max-columns-preview"
+          ],
+          "takes_value": false
+        },
+        {
+          "names": [
+            "--no-ignore-file-case-insensitive"
+          ],
+          "takes_value": false
+        },
+        {
+          "names": [
+            "--no-context-separator"
+          ],
+          "takes_value": false
+        },
+        {
+          "names": [
+            "--ignore"
+          ],
+          "takes_value": false
+        },
+        {
+          "names": [
+            "--ignore-dot"
+          ],
+          "takes_value": false
+        },
+        {
+          "names": [
+            "--ignore-exclude"
+          ],
+          "takes_value": false
+        },
+        {
+          "names": [
+            "--ignore-files"
+          ],
+          "takes_value": false
+        },
+        {
+          "names": [
+            "--ignore-global"
+          ],
+          "takes_value": false
+        },
+        {
+          "names": [
+            "--ignore-parent"
+          ],
+          "takes_value": false
+        },
+        {
+          "names": [
+            "--ignore-vcs"
+          ],
+          "takes_value": false
+        },
+        {
+          "names": [
+            "--ignore-messages"
+          ],
+          "takes_value": false
+        },
+        {
+          "names": [
+            "--messages"
+          ],
+          "takes_value": false
+        },
+        {
+          "names": [
+            "--require-git"
+          ],
+          "takes_value": false
+        },
+        {
+          "names": [
+            "--unicode"
+          ],
+          "takes_value": false
+        },
+        {
+          "names": [
+            "--pcre2-unicode"
+          ],
+          "takes_value": false
+        }
+      ],
+      "positionals": [
+        {
+          "name": "pattern",
+          "index": 0,
+          "variadic": false,
+          "required": false,
+          "unless_value_flags": [
+            "-e",
+            "--regexp",
+            "-f",
+            "--file"
+          ]
+        },
+        {
+          "name": "paths",
+          "index": 1,
+          "variadic": true,
+          "required": false,
+          "unless_value_flags": []
+        }
+      ],
+      "mutually_exclusive": [],
+      "effects": [
+        {
+          "source": {
+            "kind": "positional",
+            "name": "paths"
+          },
+          "when": {
+            "flag_all_present": [
+              "--no-config"
+            ],
+            "flag_present": [],
+            "flag_absent": [
+              "--files",
+              "--files-with-matches",
+              "-l",
+              "--files-without-match",
+              "--count",
+              "-c",
+              "--count-matches",
+              "--quiet",
+              "-q"
+            ],
+            "flag_value_present": [],
+            "flag_value_absent": [
+              "-e",
+              "--regexp",
+              "-f",
+              "--file"
+            ],
+            "reads_stdin": false
+          },
+          "skip_literals": [
+            "-"
+          ],
+          "emit": [
+            {
+              "operation": "filesystem.read",
+              "resource": {
+                "kind": "filesystem",
+                "path": {
+                  "kind": "current"
+                }
+              },
+              "attributes": {
+                "access_purpose": {
+                  "kind": "constant_string",
+                  "value": "program_input"
+                },
+                "content_filter": {
+                  "kind": "constant_bool",
+                  "value": true
+                },
+                "follow_links": {
+                  "kind": "flag_present",
+                  "flags": [
+                    "--follow",
+                    "-L"
+                  ]
+                },
+                "hidden_entries_skipped": {
+                  "kind": "flag_absent",
+                  "flags": [
+                    "--hidden",
+                    "-.",
+                    "--unrestricted",
+                    "-u"
+                  ]
+                },
+                "ignore_files_honoured": {
+                  "kind": "flag_absent",
+                  "flags": [
+                    "--no-ignore",
+                    "--no-ignore-vcs",
+                    "--no-ignore-parent",
+                    "--no-ignore-exclude",
+                    "--no-ignore-global",
+                    "--unrestricted",
+                    "-u",
+                    "--ignore-file-case-insensitive"
+                  ]
+                },
+                "output_mode": {
+                  "kind": "constant_string",
+                  "value": "content"
+                },
+                "query": {
+                  "kind": "value",
+                  "value": {
+                    "kind": "positional",
+                    "name": "pattern"
+                  }
+                },
+                "recursive": {
+                  "kind": "constant_bool",
+                  "value": true
+                },
+                "search_filters_unmodeled": {
+                  "kind": "flag_present",
+                  "flags": [
+                    "--iglob",
+                    "--glob-case-insensitive",
+                    "--type-add",
+                    "--type-clear"
+                  ]
+                },
+                "search_globs": {
+                  "kind": "flag_values",
+                  "flags": [
+                    "--glob",
+                    "-g"
+                  ]
+                },
+                "search_types": {
+                  "kind": "flag_values",
+                  "flags": [
+                    "--type",
+                    "-t"
+                  ]
+                }
+              },
+              "modality": "may"
+            }
+          ]
+        },
+        {
+          "source": {
+            "kind": "positional",
+            "name": "paths"
+          },
+          "when": {
+            "flag_present": [],
+            "flag_absent": [
+              "--files",
+              "--files-with-matches",
+              "-l",
+              "--files-without-match",
+              "--count",
+              "-c",
+              "--count-matches",
+              "--quiet",
+              "-q",
+              "--no-config"
+            ],
+            "flag_value_present": [],
+            "flag_value_absent": [
+              "-e",
+              "--regexp",
+              "-f",
+              "--file"
+            ],
+            "environment_gates": [
+              {
+                "names": [
+                  "RIPGREP_CONFIG_PATH"
+                ],
+                "matches": true
+              }
+            ],
+            "reads_stdin": false
+          },
+          "skip_literals": [
+            "-"
+          ],
+          "emit": [
+            {
+              "operation": "filesystem.read",
+              "resource": {
+                "kind": "filesystem",
+                "path": {
+                  "kind": "current"
+                }
+              },
+              "attributes": {
+                "access_purpose": {
+                  "kind": "constant_string",
+                  "value": "program_input"
+                },
+                "content_filter": {
+                  "kind": "constant_bool",
+                  "value": true
+                },
+                "follow_links": {
+                  "kind": "flag_present",
+                  "flags": [
+                    "--follow",
+                    "-L"
+                  ]
+                },
+                "hidden_entries_skipped": {
+                  "kind": "flag_absent",
+                  "flags": [
+                    "--hidden",
+                    "-.",
+                    "--unrestricted",
+                    "-u"
+                  ]
+                },
+                "ignore_files_honoured": {
+                  "kind": "flag_absent",
+                  "flags": [
+                    "--no-ignore",
+                    "--no-ignore-vcs",
+                    "--no-ignore-parent",
+                    "--no-ignore-exclude",
+                    "--no-ignore-global",
+                    "--unrestricted",
+                    "-u",
+                    "--ignore-file-case-insensitive"
+                  ]
+                },
+                "output_mode": {
+                  "kind": "constant_string",
+                  "value": "content"
+                },
+                "query": {
+                  "kind": "value",
+                  "value": {
+                    "kind": "positional",
+                    "name": "pattern"
+                  }
+                },
+                "recursive": {
+                  "kind": "constant_bool",
+                  "value": true
+                },
+                "search_filters_unmodeled": {
+                  "kind": "flag_present",
+                  "flags": [
+                    "--iglob",
+                    "--glob-case-insensitive",
+                    "--type-add",
+                    "--type-clear"
+                  ]
+                },
+                "search_globs": {
+                  "kind": "flag_values",
+                  "flags": [
+                    "--glob",
+                    "-g"
+                  ]
+                },
+                "search_types": {
+                  "kind": "flag_values",
+                  "flags": [
+                    "--type",
+                    "-t"
+                  ]
+                }
+              },
+              "modality": "may"
+            }
+          ]
+        },
+        {
+          "source": {
+            "kind": "positional",
+            "name": "paths"
+          },
+          "when": {
+            "flag_present": [],
+            "flag_absent": [
+              "--files",
+              "--files-with-matches",
+              "-l",
+              "--files-without-match",
+              "--count",
+              "-c",
+              "--count-matches",
+              "--quiet",
+              "-q",
+              "--no-config"
+            ],
+            "flag_value_present": [],
+            "flag_value_absent": [
+              "-e",
+              "--regexp",
+              "-f",
+              "--file"
+            ],
+            "environment_supplied": false,
+            "reads_stdin": false
+          },
+          "skip_literals": [
+            "-"
+          ],
+          "emit": [
+            {
+              "operation": "filesystem.read",
+              "resource": {
+                "kind": "filesystem",
+                "path": {
+                  "kind": "current"
+                }
+              },
+              "attributes": {
+                "access_purpose": {
+                  "kind": "constant_string",
+                  "value": "program_input"
+                },
+                "content_filter": {
+                  "kind": "constant_bool",
+                  "value": true
+                },
+                "follow_links": {
+                  "kind": "flag_present",
+                  "flags": [
+                    "--follow",
+                    "-L"
+                  ]
+                },
+                "output_mode": {
+                  "kind": "constant_string",
+                  "value": "content"
+                },
+                "query": {
+                  "kind": "value",
+                  "value": {
+                    "kind": "positional",
+                    "name": "pattern"
+                  }
+                },
+                "recursive": {
+                  "kind": "constant_bool",
+                  "value": true
+                }
+              },
+              "modality": "may"
+            }
+          ]
+        },
+        {
+          "source": {
+            "kind": "positional",
+            "name": "paths"
+          },
+          "when": {
+            "flag_present": [],
+            "flag_absent": [
+              "--files",
+              "--files-with-matches",
+              "-l",
+              "--files-without-match",
+              "--count",
+              "-c",
+              "--count-matches",
+              "--quiet",
+              "-q",
+              "--no-config"
+            ],
+            "flag_value_present": [],
+            "flag_value_absent": [
+              "-e",
+              "--regexp",
+              "-f",
+              "--file"
+            ],
+            "environment_gates": [
+              {
+                "names": [
+                  "RIPGREP_CONFIG_PATH"
+                ],
+                "matches": false
+              }
+            ],
+            "reads_stdin": false
+          },
+          "skip_literals": [
+            "-"
+          ],
+          "emit": [
+            {
+              "operation": "filesystem.read",
+              "resource": {
+                "kind": "filesystem",
+                "path": {
+                  "kind": "current"
+                }
+              },
+              "attributes": {
+                "access_purpose": {
+                  "kind": "constant_string",
+                  "value": "program_input"
+                },
+                "content_filter": {
+                  "kind": "constant_bool",
+                  "value": true
+                },
+                "follow_links": {
+                  "kind": "flag_present",
+                  "flags": [
+                    "--follow",
+                    "-L"
+                  ]
+                },
+                "output_mode": {
+                  "kind": "constant_string",
+                  "value": "content"
+                },
+                "query": {
+                  "kind": "value",
+                  "value": {
+                    "kind": "positional",
+                    "name": "pattern"
+                  }
+                },
+                "recursive": {
+                  "kind": "constant_bool",
+                  "value": true
+                }
+              },
+              "modality": "may"
+            }
+          ]
+        },
+        {
+          "source": {
+            "kind": "argument",
+            "index": 0
+          },
+          "when": {
+            "flag_all_present": [
+              "--no-config"
+            ],
+            "flag_present": [],
+            "flag_absent": [
+              "--files",
+              "--files-with-matches",
+              "-l",
+              "--files-without-match",
+              "--count",
+              "-c",
+              "--count-matches",
+              "--quiet",
+              "-q"
+            ],
+            "flag_value_present": [],
+            "flag_value_absent": [
+              "-e",
+              "--regexp",
+              "-f",
+              "--file"
+            ],
+            "max_operands": 1,
+            "reads_stdin": false
+          },
+          "skip_literals": [],
+          "emit": [
+            {
+              "operation": "filesystem.read",
+              "resource": {
+                "kind": "filesystem",
+                "path": {
+                  "kind": "cwd"
+                }
+              },
+              "attributes": {
+                "access_purpose": {
+                  "kind": "constant_string",
+                  "value": "program_input"
+                },
+                "content_filter": {
+                  "kind": "constant_bool",
+                  "value": true
+                },
+                "follow_links": {
+                  "kind": "flag_present",
+                  "flags": [
+                    "--follow",
+                    "-L"
+                  ]
+                },
+                "hidden_entries_skipped": {
+                  "kind": "flag_absent",
+                  "flags": [
+                    "--hidden",
+                    "-.",
+                    "--unrestricted",
+                    "-u"
+                  ]
+                },
+                "ignore_files_honoured": {
+                  "kind": "flag_absent",
+                  "flags": [
+                    "--no-ignore",
+                    "--no-ignore-vcs",
+                    "--no-ignore-parent",
+                    "--no-ignore-exclude",
+                    "--no-ignore-global",
+                    "--unrestricted",
+                    "-u",
+                    "--ignore-file-case-insensitive"
+                  ]
+                },
+                "output_mode": {
+                  "kind": "constant_string",
+                  "value": "content"
+                },
+                "query": {
+                  "kind": "value",
+                  "value": {
+                    "kind": "positional",
+                    "name": "pattern"
+                  }
+                },
+                "recursive": {
+                  "kind": "constant_bool",
+                  "value": true
+                },
+                "search_filters_unmodeled": {
+                  "kind": "flag_present",
+                  "flags": [
+                    "--iglob",
+                    "--glob-case-insensitive",
+                    "--type-add",
+                    "--type-clear"
+                  ]
+                },
+                "search_globs": {
+                  "kind": "flag_values",
+                  "flags": [
+                    "--glob",
+                    "-g"
+                  ]
+                },
+                "search_types": {
+                  "kind": "flag_values",
+                  "flags": [
+                    "--type",
+                    "-t"
+                  ]
+                }
+              },
+              "modality": "may"
+            }
+          ]
+        },
+        {
+          "source": {
+            "kind": "argument",
+            "index": 0
+          },
+          "when": {
+            "flag_present": [],
+            "flag_absent": [
+              "--files",
+              "--files-with-matches",
+              "-l",
+              "--files-without-match",
+              "--count",
+              "-c",
+              "--count-matches",
+              "--quiet",
+              "-q",
+              "--no-config"
+            ],
+            "flag_value_present": [],
+            "flag_value_absent": [
+              "-e",
+              "--regexp",
+              "-f",
+              "--file"
+            ],
+            "environment_gates": [
+              {
+                "names": [
+                  "RIPGREP_CONFIG_PATH"
+                ],
+                "matches": true
+              }
+            ],
+            "max_operands": 1,
+            "reads_stdin": false
+          },
+          "skip_literals": [],
+          "emit": [
+            {
+              "operation": "filesystem.read",
+              "resource": {
+                "kind": "filesystem",
+                "path": {
+                  "kind": "cwd"
+                }
+              },
+              "attributes": {
+                "access_purpose": {
+                  "kind": "constant_string",
+                  "value": "program_input"
+                },
+                "content_filter": {
+                  "kind": "constant_bool",
+                  "value": true
+                },
+                "follow_links": {
+                  "kind": "flag_present",
+                  "flags": [
+                    "--follow",
+                    "-L"
+                  ]
+                },
+                "hidden_entries_skipped": {
+                  "kind": "flag_absent",
+                  "flags": [
+                    "--hidden",
+                    "-.",
+                    "--unrestricted",
+                    "-u"
+                  ]
+                },
+                "ignore_files_honoured": {
+                  "kind": "flag_absent",
+                  "flags": [
+                    "--no-ignore",
+                    "--no-ignore-vcs",
+                    "--no-ignore-parent",
+                    "--no-ignore-exclude",
+                    "--no-ignore-global",
+                    "--unrestricted",
+                    "-u",
+                    "--ignore-file-case-insensitive"
+                  ]
+                },
+                "output_mode": {
+                  "kind": "constant_string",
+                  "value": "content"
+                },
+                "query": {
+                  "kind": "value",
+                  "value": {
+                    "kind": "positional",
+                    "name": "pattern"
+                  }
+                },
+                "recursive": {
+                  "kind": "constant_bool",
+                  "value": true
+                },
+                "search_filters_unmodeled": {
+                  "kind": "flag_present",
+                  "flags": [
+                    "--iglob",
+                    "--glob-case-insensitive",
+                    "--type-add",
+                    "--type-clear"
+                  ]
+                },
+                "search_globs": {
+                  "kind": "flag_values",
+                  "flags": [
+                    "--glob",
+                    "-g"
+                  ]
+                },
+                "search_types": {
+                  "kind": "flag_values",
+                  "flags": [
+                    "--type",
+                    "-t"
+                  ]
+                }
+              },
+              "modality": "may"
+            }
+          ]
+        },
+        {
+          "source": {
+            "kind": "argument",
+            "index": 0
+          },
+          "when": {
+            "flag_present": [],
+            "flag_absent": [
+              "--files",
+              "--files-with-matches",
+              "-l",
+              "--files-without-match",
+              "--count",
+              "-c",
+              "--count-matches",
+              "--quiet",
+              "-q",
+              "--no-config"
+            ],
+            "flag_value_present": [],
+            "flag_value_absent": [
+              "-e",
+              "--regexp",
+              "-f",
+              "--file"
+            ],
+            "environment_supplied": false,
+            "max_operands": 1,
+            "reads_stdin": false
+          },
+          "skip_literals": [],
+          "emit": [
+            {
+              "operation": "filesystem.read",
+              "resource": {
+                "kind": "filesystem",
+                "path": {
+                  "kind": "cwd"
+                }
+              },
+              "attributes": {
+                "access_purpose": {
+                  "kind": "constant_string",
+                  "value": "program_input"
+                },
+                "content_filter": {
+                  "kind": "constant_bool",
+                  "value": true
+                },
+                "follow_links": {
+                  "kind": "flag_present",
+                  "flags": [
+                    "--follow",
+                    "-L"
+                  ]
+                },
+                "output_mode": {
+                  "kind": "constant_string",
+                  "value": "content"
+                },
+                "query": {
+                  "kind": "value",
+                  "value": {
+                    "kind": "positional",
+                    "name": "pattern"
+                  }
+                },
+                "recursive": {
+                  "kind": "constant_bool",
+                  "value": true
+                }
+              },
+              "modality": "may"
+            }
+          ]
+        },
+        {
+          "source": {
+            "kind": "argument",
+            "index": 0
+          },
+          "when": {
+            "flag_present": [],
+            "flag_absent": [
+              "--files",
+              "--files-with-matches",
+              "-l",
+              "--files-without-match",
+              "--count",
+              "-c",
+              "--count-matches",
+              "--quiet",
+              "-q",
+              "--no-config"
+            ],
+            "flag_value_present": [],
+            "flag_value_absent": [
+              "-e",
+              "--regexp",
+              "-f",
+              "--file"
+            ],
+            "environment_gates": [
+              {
+                "names": [
+                  "RIPGREP_CONFIG_PATH"
+                ],
+                "matches": false
+              }
+            ],
+            "max_operands": 1,
+            "reads_stdin": false
+          },
+          "skip_literals": [],
+          "emit": [
+            {
+              "operation": "filesystem.read",
+              "resource": {
+                "kind": "filesystem",
+                "path": {
+                  "kind": "cwd"
+                }
+              },
+              "attributes": {
+                "access_purpose": {
+                  "kind": "constant_string",
+                  "value": "program_input"
+                },
+                "content_filter": {
+                  "kind": "constant_bool",
+                  "value": true
+                },
+                "follow_links": {
+                  "kind": "flag_present",
+                  "flags": [
+                    "--follow",
+                    "-L"
+                  ]
+                },
+                "output_mode": {
+                  "kind": "constant_string",
+                  "value": "content"
+                },
+                "query": {
+                  "kind": "value",
+                  "value": {
+                    "kind": "positional",
+                    "name": "pattern"
+                  }
+                },
+                "recursive": {
+                  "kind": "constant_bool",
+                  "value": true
+                }
+              },
+              "modality": "may"
+            }
+          ]
+        },
+        {
+          "source": {
+            "kind": "positional",
+            "name": "paths"
+          },
+          "when": {
+            "flag_all_present": [
+              "--no-config"
+            ],
+            "flag_present": [
+              "--files-with-matches",
+              "-l",
+              "--files-without-match"
+            ],
+            "flag_absent": [
+              "--files",
+              "--count",
+              "-c",
+              "--count-matches",
+              "--quiet",
+              "-q"
+            ],
+            "flag_value_present": [],
+            "flag_value_absent": [
+              "-e",
+              "--regexp",
+              "-f",
+              "--file"
+            ],
+            "reads_stdin": false
+          },
+          "skip_literals": [
+            "-"
+          ],
+          "emit": [
+            {
+              "operation": "filesystem.read",
+              "resource": {
+                "kind": "filesystem",
+                "path": {
+                  "kind": "current"
+                }
+              },
+              "attributes": {
+                "access_purpose": {
+                  "kind": "constant_string",
+                  "value": "program_input"
+                },
+                "content_filter": {
+                  "kind": "constant_bool",
+                  "value": true
+                },
+                "follow_links": {
+                  "kind": "flag_present",
+                  "flags": [
+                    "--follow",
+                    "-L"
+                  ]
+                },
+                "hidden_entries_skipped": {
+                  "kind": "flag_absent",
+                  "flags": [
+                    "--hidden",
+                    "-.",
+                    "--unrestricted",
+                    "-u"
+                  ]
+                },
+                "ignore_files_honoured": {
+                  "kind": "flag_absent",
+                  "flags": [
+                    "--no-ignore",
+                    "--no-ignore-vcs",
+                    "--no-ignore-parent",
+                    "--no-ignore-exclude",
+                    "--no-ignore-global",
+                    "--unrestricted",
+                    "-u",
+                    "--ignore-file-case-insensitive"
+                  ]
+                },
+                "output_mode": {
+                  "kind": "constant_string",
+                  "value": "filenames"
+                },
+                "query": {
+                  "kind": "value",
+                  "value": {
+                    "kind": "positional",
+                    "name": "pattern"
+                  }
+                },
+                "recursive": {
+                  "kind": "constant_bool",
+                  "value": true
+                },
+                "search_filters_unmodeled": {
+                  "kind": "flag_present",
+                  "flags": [
+                    "--iglob",
+                    "--glob-case-insensitive",
+                    "--type-add",
+                    "--type-clear"
+                  ]
+                },
+                "search_globs": {
+                  "kind": "flag_values",
+                  "flags": [
+                    "--glob",
+                    "-g"
+                  ]
+                },
+                "search_types": {
+                  "kind": "flag_values",
+                  "flags": [
+                    "--type",
+                    "-t"
+                  ]
+                }
+              },
+              "modality": "may"
+            }
+          ]
+        },
+        {
+          "source": {
+            "kind": "positional",
+            "name": "paths"
+          },
+          "when": {
+            "flag_present": [
+              "--files-with-matches",
+              "-l",
+              "--files-without-match"
+            ],
+            "flag_absent": [
+              "--files",
+              "--count",
+              "-c",
+              "--count-matches",
+              "--quiet",
+              "-q",
+              "--no-config"
+            ],
+            "flag_value_present": [],
+            "flag_value_absent": [
+              "-e",
+              "--regexp",
+              "-f",
+              "--file"
+            ],
+            "environment_gates": [
+              {
+                "names": [
+                  "RIPGREP_CONFIG_PATH"
+                ],
+                "matches": true
+              }
+            ],
+            "reads_stdin": false
+          },
+          "skip_literals": [
+            "-"
+          ],
+          "emit": [
+            {
+              "operation": "filesystem.read",
+              "resource": {
+                "kind": "filesystem",
+                "path": {
+                  "kind": "current"
+                }
+              },
+              "attributes": {
+                "access_purpose": {
+                  "kind": "constant_string",
+                  "value": "program_input"
+                },
+                "content_filter": {
+                  "kind": "constant_bool",
+                  "value": true
+                },
+                "follow_links": {
+                  "kind": "flag_present",
+                  "flags": [
+                    "--follow",
+                    "-L"
+                  ]
+                },
+                "hidden_entries_skipped": {
+                  "kind": "flag_absent",
+                  "flags": [
+                    "--hidden",
+                    "-.",
+                    "--unrestricted",
+                    "-u"
+                  ]
+                },
+                "ignore_files_honoured": {
+                  "kind": "flag_absent",
+                  "flags": [
+                    "--no-ignore",
+                    "--no-ignore-vcs",
+                    "--no-ignore-parent",
+                    "--no-ignore-exclude",
+                    "--no-ignore-global",
+                    "--unrestricted",
+                    "-u",
+                    "--ignore-file-case-insensitive"
+                  ]
+                },
+                "output_mode": {
+                  "kind": "constant_string",
+                  "value": "filenames"
+                },
+                "query": {
+                  "kind": "value",
+                  "value": {
+                    "kind": "positional",
+                    "name": "pattern"
+                  }
+                },
+                "recursive": {
+                  "kind": "constant_bool",
+                  "value": true
+                },
+                "search_filters_unmodeled": {
+                  "kind": "flag_present",
+                  "flags": [
+                    "--iglob",
+                    "--glob-case-insensitive",
+                    "--type-add",
+                    "--type-clear"
+                  ]
+                },
+                "search_globs": {
+                  "kind": "flag_values",
+                  "flags": [
+                    "--glob",
+                    "-g"
+                  ]
+                },
+                "search_types": {
+                  "kind": "flag_values",
+                  "flags": [
+                    "--type",
+                    "-t"
+                  ]
+                }
+              },
+              "modality": "may"
+            }
+          ]
+        },
+        {
+          "source": {
+            "kind": "positional",
+            "name": "paths"
+          },
+          "when": {
+            "flag_present": [
+              "--files-with-matches",
+              "-l",
+              "--files-without-match"
+            ],
+            "flag_absent": [
+              "--files",
+              "--count",
+              "-c",
+              "--count-matches",
+              "--quiet",
+              "-q",
+              "--no-config"
+            ],
+            "flag_value_present": [],
+            "flag_value_absent": [
+              "-e",
+              "--regexp",
+              "-f",
+              "--file"
+            ],
+            "environment_supplied": false,
+            "reads_stdin": false
+          },
+          "skip_literals": [
+            "-"
+          ],
+          "emit": [
+            {
+              "operation": "filesystem.read",
+              "resource": {
+                "kind": "filesystem",
+                "path": {
+                  "kind": "current"
+                }
+              },
+              "attributes": {
+                "access_purpose": {
+                  "kind": "constant_string",
+                  "value": "program_input"
+                },
+                "content_filter": {
+                  "kind": "constant_bool",
+                  "value": true
+                },
+                "follow_links": {
+                  "kind": "flag_present",
+                  "flags": [
+                    "--follow",
+                    "-L"
+                  ]
+                },
+                "output_mode": {
+                  "kind": "constant_string",
+                  "value": "filenames"
+                },
+                "query": {
+                  "kind": "value",
+                  "value": {
+                    "kind": "positional",
+                    "name": "pattern"
+                  }
+                },
+                "recursive": {
+                  "kind": "constant_bool",
+                  "value": true
+                }
+              },
+              "modality": "may"
+            }
+          ]
+        },
+        {
+          "source": {
+            "kind": "positional",
+            "name": "paths"
+          },
+          "when": {
+            "flag_present": [
+              "--files-with-matches",
+              "-l",
+              "--files-without-match"
+            ],
+            "flag_absent": [
+              "--files",
+              "--count",
+              "-c",
+              "--count-matches",
+              "--quiet",
+              "-q",
+              "--no-config"
+            ],
+            "flag_value_present": [],
+            "flag_value_absent": [
+              "-e",
+              "--regexp",
+              "-f",
+              "--file"
+            ],
+            "environment_gates": [
+              {
+                "names": [
+                  "RIPGREP_CONFIG_PATH"
+                ],
+                "matches": false
+              }
+            ],
+            "reads_stdin": false
+          },
+          "skip_literals": [
+            "-"
+          ],
+          "emit": [
+            {
+              "operation": "filesystem.read",
+              "resource": {
+                "kind": "filesystem",
+                "path": {
+                  "kind": "current"
+                }
+              },
+              "attributes": {
+                "access_purpose": {
+                  "kind": "constant_string",
+                  "value": "program_input"
+                },
+                "content_filter": {
+                  "kind": "constant_bool",
+                  "value": true
+                },
+                "follow_links": {
+                  "kind": "flag_present",
+                  "flags": [
+                    "--follow",
+                    "-L"
+                  ]
+                },
+                "output_mode": {
+                  "kind": "constant_string",
+                  "value": "filenames"
+                },
+                "query": {
+                  "kind": "value",
+                  "value": {
+                    "kind": "positional",
+                    "name": "pattern"
+                  }
+                },
+                "recursive": {
+                  "kind": "constant_bool",
+                  "value": true
+                }
+              },
+              "modality": "may"
+            }
+          ]
+        },
+        {
+          "source": {
+            "kind": "argument",
+            "index": 0
+          },
+          "when": {
+            "flag_all_present": [
+              "--no-config"
+            ],
+            "flag_present": [
+              "--files-with-matches",
+              "-l",
+              "--files-without-match"
+            ],
+            "flag_absent": [
+              "--files",
+              "--count",
+              "-c",
+              "--count-matches",
+              "--quiet",
+              "-q"
+            ],
+            "flag_value_present": [],
+            "flag_value_absent": [
+              "-e",
+              "--regexp",
+              "-f",
+              "--file"
+            ],
+            "max_operands": 1,
+            "reads_stdin": false
+          },
+          "skip_literals": [],
+          "emit": [
+            {
+              "operation": "filesystem.read",
+              "resource": {
+                "kind": "filesystem",
+                "path": {
+                  "kind": "cwd"
+                }
+              },
+              "attributes": {
+                "access_purpose": {
+                  "kind": "constant_string",
+                  "value": "program_input"
+                },
+                "content_filter": {
+                  "kind": "constant_bool",
+                  "value": true
+                },
+                "follow_links": {
+                  "kind": "flag_present",
+                  "flags": [
+                    "--follow",
+                    "-L"
+                  ]
+                },
+                "hidden_entries_skipped": {
+                  "kind": "flag_absent",
+                  "flags": [
+                    "--hidden",
+                    "-.",
+                    "--unrestricted",
+                    "-u"
+                  ]
+                },
+                "ignore_files_honoured": {
+                  "kind": "flag_absent",
+                  "flags": [
+                    "--no-ignore",
+                    "--no-ignore-vcs",
+                    "--no-ignore-parent",
+                    "--no-ignore-exclude",
+                    "--no-ignore-global",
+                    "--unrestricted",
+                    "-u",
+                    "--ignore-file-case-insensitive"
+                  ]
+                },
+                "output_mode": {
+                  "kind": "constant_string",
+                  "value": "filenames"
+                },
+                "query": {
+                  "kind": "value",
+                  "value": {
+                    "kind": "positional",
+                    "name": "pattern"
+                  }
+                },
+                "recursive": {
+                  "kind": "constant_bool",
+                  "value": true
+                },
+                "search_filters_unmodeled": {
+                  "kind": "flag_present",
+                  "flags": [
+                    "--iglob",
+                    "--glob-case-insensitive",
+                    "--type-add",
+                    "--type-clear"
+                  ]
+                },
+                "search_globs": {
+                  "kind": "flag_values",
+                  "flags": [
+                    "--glob",
+                    "-g"
+                  ]
+                },
+                "search_types": {
+                  "kind": "flag_values",
+                  "flags": [
+                    "--type",
+                    "-t"
+                  ]
+                }
+              },
+              "modality": "may"
+            }
+          ]
+        },
+        {
+          "source": {
+            "kind": "argument",
+            "index": 0
+          },
+          "when": {
+            "flag_present": [
+              "--files-with-matches",
+              "-l",
+              "--files-without-match"
+            ],
+            "flag_absent": [
+              "--files",
+              "--count",
+              "-c",
+              "--count-matches",
+              "--quiet",
+              "-q",
+              "--no-config"
+            ],
+            "flag_value_present": [],
+            "flag_value_absent": [
+              "-e",
+              "--regexp",
+              "-f",
+              "--file"
+            ],
+            "environment_gates": [
+              {
+                "names": [
+                  "RIPGREP_CONFIG_PATH"
+                ],
+                "matches": true
+              }
+            ],
+            "max_operands": 1,
+            "reads_stdin": false
+          },
+          "skip_literals": [],
+          "emit": [
+            {
+              "operation": "filesystem.read",
+              "resource": {
+                "kind": "filesystem",
+                "path": {
+                  "kind": "cwd"
+                }
+              },
+              "attributes": {
+                "access_purpose": {
+                  "kind": "constant_string",
+                  "value": "program_input"
+                },
+                "content_filter": {
+                  "kind": "constant_bool",
+                  "value": true
+                },
+                "follow_links": {
+                  "kind": "flag_present",
+                  "flags": [
+                    "--follow",
+                    "-L"
+                  ]
+                },
+                "hidden_entries_skipped": {
+                  "kind": "flag_absent",
+                  "flags": [
+                    "--hidden",
+                    "-.",
+                    "--unrestricted",
+                    "-u"
+                  ]
+                },
+                "ignore_files_honoured": {
+                  "kind": "flag_absent",
+                  "flags": [
+                    "--no-ignore",
+                    "--no-ignore-vcs",
+                    "--no-ignore-parent",
+                    "--no-ignore-exclude",
+                    "--no-ignore-global",
+                    "--unrestricted",
+                    "-u",
+                    "--ignore-file-case-insensitive"
+                  ]
+                },
+                "output_mode": {
+                  "kind": "constant_string",
+                  "value": "filenames"
+                },
+                "query": {
+                  "kind": "value",
+                  "value": {
+                    "kind": "positional",
+                    "name": "pattern"
+                  }
+                },
+                "recursive": {
+                  "kind": "constant_bool",
+                  "value": true
+                },
+                "search_filters_unmodeled": {
+                  "kind": "flag_present",
+                  "flags": [
+                    "--iglob",
+                    "--glob-case-insensitive",
+                    "--type-add",
+                    "--type-clear"
+                  ]
+                },
+                "search_globs": {
+                  "kind": "flag_values",
+                  "flags": [
+                    "--glob",
+                    "-g"
+                  ]
+                },
+                "search_types": {
+                  "kind": "flag_values",
+                  "flags": [
+                    "--type",
+                    "-t"
+                  ]
+                }
+              },
+              "modality": "may"
+            }
+          ]
+        },
+        {
+          "source": {
+            "kind": "argument",
+            "index": 0
+          },
+          "when": {
+            "flag_present": [
+              "--files-with-matches",
+              "-l",
+              "--files-without-match"
+            ],
+            "flag_absent": [
+              "--files",
+              "--count",
+              "-c",
+              "--count-matches",
+              "--quiet",
+              "-q",
+              "--no-config"
+            ],
+            "flag_value_present": [],
+            "flag_value_absent": [
+              "-e",
+              "--regexp",
+              "-f",
+              "--file"
+            ],
+            "environment_supplied": false,
+            "max_operands": 1,
+            "reads_stdin": false
+          },
+          "skip_literals": [],
+          "emit": [
+            {
+              "operation": "filesystem.read",
+              "resource": {
+                "kind": "filesystem",
+                "path": {
+                  "kind": "cwd"
+                }
+              },
+              "attributes": {
+                "access_purpose": {
+                  "kind": "constant_string",
+                  "value": "program_input"
+                },
+                "content_filter": {
+                  "kind": "constant_bool",
+                  "value": true
+                },
+                "follow_links": {
+                  "kind": "flag_present",
+                  "flags": [
+                    "--follow",
+                    "-L"
+                  ]
+                },
+                "output_mode": {
+                  "kind": "constant_string",
+                  "value": "filenames"
+                },
+                "query": {
+                  "kind": "value",
+                  "value": {
+                    "kind": "positional",
+                    "name": "pattern"
+                  }
+                },
+                "recursive": {
+                  "kind": "constant_bool",
+                  "value": true
+                }
+              },
+              "modality": "may"
+            }
+          ]
+        },
+        {
+          "source": {
+            "kind": "argument",
+            "index": 0
+          },
+          "when": {
+            "flag_present": [
+              "--files-with-matches",
+              "-l",
+              "--files-without-match"
+            ],
+            "flag_absent": [
+              "--files",
+              "--count",
+              "-c",
+              "--count-matches",
+              "--quiet",
+              "-q",
+              "--no-config"
+            ],
+            "flag_value_present": [],
+            "flag_value_absent": [
+              "-e",
+              "--regexp",
+              "-f",
+              "--file"
+            ],
+            "environment_gates": [
+              {
+                "names": [
+                  "RIPGREP_CONFIG_PATH"
+                ],
+                "matches": false
+              }
+            ],
+            "max_operands": 1,
+            "reads_stdin": false
+          },
+          "skip_literals": [],
+          "emit": [
+            {
+              "operation": "filesystem.read",
+              "resource": {
+                "kind": "filesystem",
+                "path": {
+                  "kind": "cwd"
+                }
+              },
+              "attributes": {
+                "access_purpose": {
+                  "kind": "constant_string",
+                  "value": "program_input"
+                },
+                "content_filter": {
+                  "kind": "constant_bool",
+                  "value": true
+                },
+                "follow_links": {
+                  "kind": "flag_present",
+                  "flags": [
+                    "--follow",
+                    "-L"
+                  ]
+                },
+                "output_mode": {
+                  "kind": "constant_string",
+                  "value": "filenames"
+                },
+                "query": {
+                  "kind": "value",
+                  "value": {
+                    "kind": "positional",
+                    "name": "pattern"
+                  }
+                },
+                "recursive": {
+                  "kind": "constant_bool",
+                  "value": true
+                }
+              },
+              "modality": "may"
+            }
+          ]
+        },
+        {
+          "source": {
+            "kind": "positional",
+            "name": "paths"
+          },
+          "when": {
+            "flag_all_present": [
+              "--no-config"
+            ],
+            "flag_present": [
+              "--count",
+              "-c",
+              "--count-matches",
+              "--quiet",
+              "-q"
+            ],
+            "flag_absent": [
+              "--files"
+            ],
+            "flag_value_present": [],
+            "flag_value_absent": [
+              "-e",
+              "--regexp",
+              "-f",
+              "--file"
+            ],
+            "reads_stdin": false
+          },
+          "skip_literals": [
+            "-"
+          ],
+          "emit": [
+            {
+              "operation": "filesystem.read",
+              "resource": {
+                "kind": "filesystem",
+                "path": {
+                  "kind": "current"
+                }
+              },
+              "attributes": {
+                "access_purpose": {
+                  "kind": "constant_string",
+                  "value": "program_input"
+                },
+                "content_filter": {
+                  "kind": "constant_bool",
+                  "value": true
+                },
+                "follow_links": {
+                  "kind": "flag_present",
+                  "flags": [
+                    "--follow",
+                    "-L"
+                  ]
+                },
+                "hidden_entries_skipped": {
+                  "kind": "flag_absent",
+                  "flags": [
+                    "--hidden",
+                    "-.",
+                    "--unrestricted",
+                    "-u"
+                  ]
+                },
+                "ignore_files_honoured": {
+                  "kind": "flag_absent",
+                  "flags": [
+                    "--no-ignore",
+                    "--no-ignore-vcs",
+                    "--no-ignore-parent",
+                    "--no-ignore-exclude",
+                    "--no-ignore-global",
+                    "--unrestricted",
+                    "-u",
+                    "--ignore-file-case-insensitive"
+                  ]
+                },
+                "output_mode": {
+                  "kind": "constant_string",
+                  "value": "count"
+                },
+                "query": {
+                  "kind": "value",
+                  "value": {
+                    "kind": "positional",
+                    "name": "pattern"
+                  }
+                },
+                "recursive": {
+                  "kind": "constant_bool",
+                  "value": true
+                },
+                "search_filters_unmodeled": {
+                  "kind": "flag_present",
+                  "flags": [
+                    "--iglob",
+                    "--glob-case-insensitive",
+                    "--type-add",
+                    "--type-clear"
+                  ]
+                },
+                "search_globs": {
+                  "kind": "flag_values",
+                  "flags": [
+                    "--glob",
+                    "-g"
+                  ]
+                },
+                "search_types": {
+                  "kind": "flag_values",
+                  "flags": [
+                    "--type",
+                    "-t"
+                  ]
+                }
+              },
+              "modality": "may"
+            }
+          ]
+        },
+        {
+          "source": {
+            "kind": "positional",
+            "name": "paths"
+          },
+          "when": {
+            "flag_present": [
+              "--count",
+              "-c",
+              "--count-matches",
+              "--quiet",
+              "-q"
+            ],
+            "flag_absent": [
+              "--files",
+              "--no-config"
+            ],
+            "flag_value_present": [],
+            "flag_value_absent": [
+              "-e",
+              "--regexp",
+              "-f",
+              "--file"
+            ],
+            "environment_gates": [
+              {
+                "names": [
+                  "RIPGREP_CONFIG_PATH"
+                ],
+                "matches": true
+              }
+            ],
+            "reads_stdin": false
+          },
+          "skip_literals": [
+            "-"
+          ],
+          "emit": [
+            {
+              "operation": "filesystem.read",
+              "resource": {
+                "kind": "filesystem",
+                "path": {
+                  "kind": "current"
+                }
+              },
+              "attributes": {
+                "access_purpose": {
+                  "kind": "constant_string",
+                  "value": "program_input"
+                },
+                "content_filter": {
+                  "kind": "constant_bool",
+                  "value": true
+                },
+                "follow_links": {
+                  "kind": "flag_present",
+                  "flags": [
+                    "--follow",
+                    "-L"
+                  ]
+                },
+                "hidden_entries_skipped": {
+                  "kind": "flag_absent",
+                  "flags": [
+                    "--hidden",
+                    "-.",
+                    "--unrestricted",
+                    "-u"
+                  ]
+                },
+                "ignore_files_honoured": {
+                  "kind": "flag_absent",
+                  "flags": [
+                    "--no-ignore",
+                    "--no-ignore-vcs",
+                    "--no-ignore-parent",
+                    "--no-ignore-exclude",
+                    "--no-ignore-global",
+                    "--unrestricted",
+                    "-u",
+                    "--ignore-file-case-insensitive"
+                  ]
+                },
+                "output_mode": {
+                  "kind": "constant_string",
+                  "value": "count"
+                },
+                "query": {
+                  "kind": "value",
+                  "value": {
+                    "kind": "positional",
+                    "name": "pattern"
+                  }
+                },
+                "recursive": {
+                  "kind": "constant_bool",
+                  "value": true
+                },
+                "search_filters_unmodeled": {
+                  "kind": "flag_present",
+                  "flags": [
+                    "--iglob",
+                    "--glob-case-insensitive",
+                    "--type-add",
+                    "--type-clear"
+                  ]
+                },
+                "search_globs": {
+                  "kind": "flag_values",
+                  "flags": [
+                    "--glob",
+                    "-g"
+                  ]
+                },
+                "search_types": {
+                  "kind": "flag_values",
+                  "flags": [
+                    "--type",
+                    "-t"
+                  ]
+                }
+              },
+              "modality": "may"
+            }
+          ]
+        },
+        {
+          "source": {
+            "kind": "positional",
+            "name": "paths"
+          },
+          "when": {
+            "flag_present": [
+              "--count",
+              "-c",
+              "--count-matches",
+              "--quiet",
+              "-q"
+            ],
+            "flag_absent": [
+              "--files",
+              "--no-config"
+            ],
+            "flag_value_present": [],
+            "flag_value_absent": [
+              "-e",
+              "--regexp",
+              "-f",
+              "--file"
+            ],
+            "environment_supplied": false,
+            "reads_stdin": false
+          },
+          "skip_literals": [
+            "-"
+          ],
+          "emit": [
+            {
+              "operation": "filesystem.read",
+              "resource": {
+                "kind": "filesystem",
+                "path": {
+                  "kind": "current"
+                }
+              },
+              "attributes": {
+                "access_purpose": {
+                  "kind": "constant_string",
+                  "value": "program_input"
+                },
+                "content_filter": {
+                  "kind": "constant_bool",
+                  "value": true
+                },
+                "follow_links": {
+                  "kind": "flag_present",
+                  "flags": [
+                    "--follow",
+                    "-L"
+                  ]
+                },
+                "output_mode": {
+                  "kind": "constant_string",
+                  "value": "count"
+                },
+                "query": {
+                  "kind": "value",
+                  "value": {
+                    "kind": "positional",
+                    "name": "pattern"
+                  }
+                },
+                "recursive": {
+                  "kind": "constant_bool",
+                  "value": true
+                }
+              },
+              "modality": "may"
+            }
+          ]
+        },
+        {
+          "source": {
+            "kind": "positional",
+            "name": "paths"
+          },
+          "when": {
+            "flag_present": [
+              "--count",
+              "-c",
+              "--count-matches",
+              "--quiet",
+              "-q"
+            ],
+            "flag_absent": [
+              "--files",
+              "--no-config"
+            ],
+            "flag_value_present": [],
+            "flag_value_absent": [
+              "-e",
+              "--regexp",
+              "-f",
+              "--file"
+            ],
+            "environment_gates": [
+              {
+                "names": [
+                  "RIPGREP_CONFIG_PATH"
+                ],
+                "matches": false
+              }
+            ],
+            "reads_stdin": false
+          },
+          "skip_literals": [
+            "-"
+          ],
+          "emit": [
+            {
+              "operation": "filesystem.read",
+              "resource": {
+                "kind": "filesystem",
+                "path": {
+                  "kind": "current"
+                }
+              },
+              "attributes": {
+                "access_purpose": {
+                  "kind": "constant_string",
+                  "value": "program_input"
+                },
+                "content_filter": {
+                  "kind": "constant_bool",
+                  "value": true
+                },
+                "follow_links": {
+                  "kind": "flag_present",
+                  "flags": [
+                    "--follow",
+                    "-L"
+                  ]
+                },
+                "output_mode": {
+                  "kind": "constant_string",
+                  "value": "count"
+                },
+                "query": {
+                  "kind": "value",
+                  "value": {
+                    "kind": "positional",
+                    "name": "pattern"
+                  }
+                },
+                "recursive": {
+                  "kind": "constant_bool",
+                  "value": true
+                }
+              },
+              "modality": "may"
+            }
+          ]
+        },
+        {
+          "source": {
+            "kind": "argument",
+            "index": 0
+          },
+          "when": {
+            "flag_all_present": [
+              "--no-config"
+            ],
+            "flag_present": [
+              "--count",
+              "-c",
+              "--count-matches",
+              "--quiet",
+              "-q"
+            ],
+            "flag_absent": [
+              "--files"
+            ],
+            "flag_value_present": [],
+            "flag_value_absent": [
+              "-e",
+              "--regexp",
+              "-f",
+              "--file"
+            ],
+            "max_operands": 1,
+            "reads_stdin": false
+          },
+          "skip_literals": [],
+          "emit": [
+            {
+              "operation": "filesystem.read",
+              "resource": {
+                "kind": "filesystem",
+                "path": {
+                  "kind": "cwd"
+                }
+              },
+              "attributes": {
+                "access_purpose": {
+                  "kind": "constant_string",
+                  "value": "program_input"
+                },
+                "content_filter": {
+                  "kind": "constant_bool",
+                  "value": true
+                },
+                "follow_links": {
+                  "kind": "flag_present",
+                  "flags": [
+                    "--follow",
+                    "-L"
+                  ]
+                },
+                "hidden_entries_skipped": {
+                  "kind": "flag_absent",
+                  "flags": [
+                    "--hidden",
+                    "-.",
+                    "--unrestricted",
+                    "-u"
+                  ]
+                },
+                "ignore_files_honoured": {
+                  "kind": "flag_absent",
+                  "flags": [
+                    "--no-ignore",
+                    "--no-ignore-vcs",
+                    "--no-ignore-parent",
+                    "--no-ignore-exclude",
+                    "--no-ignore-global",
+                    "--unrestricted",
+                    "-u",
+                    "--ignore-file-case-insensitive"
+                  ]
+                },
+                "output_mode": {
+                  "kind": "constant_string",
+                  "value": "count"
+                },
+                "query": {
+                  "kind": "value",
+                  "value": {
+                    "kind": "positional",
+                    "name": "pattern"
+                  }
+                },
+                "recursive": {
+                  "kind": "constant_bool",
+                  "value": true
+                },
+                "search_filters_unmodeled": {
+                  "kind": "flag_present",
+                  "flags": [
+                    "--iglob",
+                    "--glob-case-insensitive",
+                    "--type-add",
+                    "--type-clear"
+                  ]
+                },
+                "search_globs": {
+                  "kind": "flag_values",
+                  "flags": [
+                    "--glob",
+                    "-g"
+                  ]
+                },
+                "search_types": {
+                  "kind": "flag_values",
+                  "flags": [
+                    "--type",
+                    "-t"
+                  ]
+                }
+              },
+              "modality": "may"
+            }
+          ]
+        },
+        {
+          "source": {
+            "kind": "argument",
+            "index": 0
+          },
+          "when": {
+            "flag_present": [
+              "--count",
+              "-c",
+              "--count-matches",
+              "--quiet",
+              "-q"
+            ],
+            "flag_absent": [
+              "--files",
+              "--no-config"
+            ],
+            "flag_value_present": [],
+            "flag_value_absent": [
+              "-e",
+              "--regexp",
+              "-f",
+              "--file"
+            ],
+            "environment_gates": [
+              {
+                "names": [
+                  "RIPGREP_CONFIG_PATH"
+                ],
+                "matches": true
+              }
+            ],
+            "max_operands": 1,
+            "reads_stdin": false
+          },
+          "skip_literals": [],
+          "emit": [
+            {
+              "operation": "filesystem.read",
+              "resource": {
+                "kind": "filesystem",
+                "path": {
+                  "kind": "cwd"
+                }
+              },
+              "attributes": {
+                "access_purpose": {
+                  "kind": "constant_string",
+                  "value": "program_input"
+                },
+                "content_filter": {
+                  "kind": "constant_bool",
+                  "value": true
+                },
+                "follow_links": {
+                  "kind": "flag_present",
+                  "flags": [
+                    "--follow",
+                    "-L"
+                  ]
+                },
+                "hidden_entries_skipped": {
+                  "kind": "flag_absent",
+                  "flags": [
+                    "--hidden",
+                    "-.",
+                    "--unrestricted",
+                    "-u"
+                  ]
+                },
+                "ignore_files_honoured": {
+                  "kind": "flag_absent",
+                  "flags": [
+                    "--no-ignore",
+                    "--no-ignore-vcs",
+                    "--no-ignore-parent",
+                    "--no-ignore-exclude",
+                    "--no-ignore-global",
+                    "--unrestricted",
+                    "-u",
+                    "--ignore-file-case-insensitive"
+                  ]
+                },
+                "output_mode": {
+                  "kind": "constant_string",
+                  "value": "count"
+                },
+                "query": {
+                  "kind": "value",
+                  "value": {
+                    "kind": "positional",
+                    "name": "pattern"
+                  }
+                },
+                "recursive": {
+                  "kind": "constant_bool",
+                  "value": true
+                },
+                "search_filters_unmodeled": {
+                  "kind": "flag_present",
+                  "flags": [
+                    "--iglob",
+                    "--glob-case-insensitive",
+                    "--type-add",
+                    "--type-clear"
+                  ]
+                },
+                "search_globs": {
+                  "kind": "flag_values",
+                  "flags": [
+                    "--glob",
+                    "-g"
+                  ]
+                },
+                "search_types": {
+                  "kind": "flag_values",
+                  "flags": [
+                    "--type",
+                    "-t"
+                  ]
+                }
+              },
+              "modality": "may"
+            }
+          ]
+        },
+        {
+          "source": {
+            "kind": "argument",
+            "index": 0
+          },
+          "when": {
+            "flag_present": [
+              "--count",
+              "-c",
+              "--count-matches",
+              "--quiet",
+              "-q"
+            ],
+            "flag_absent": [
+              "--files",
+              "--no-config"
+            ],
+            "flag_value_present": [],
+            "flag_value_absent": [
+              "-e",
+              "--regexp",
+              "-f",
+              "--file"
+            ],
+            "environment_supplied": false,
+            "max_operands": 1,
+            "reads_stdin": false
+          },
+          "skip_literals": [],
+          "emit": [
+            {
+              "operation": "filesystem.read",
+              "resource": {
+                "kind": "filesystem",
+                "path": {
+                  "kind": "cwd"
+                }
+              },
+              "attributes": {
+                "access_purpose": {
+                  "kind": "constant_string",
+                  "value": "program_input"
+                },
+                "content_filter": {
+                  "kind": "constant_bool",
+                  "value": true
+                },
+                "follow_links": {
+                  "kind": "flag_present",
+                  "flags": [
+                    "--follow",
+                    "-L"
+                  ]
+                },
+                "output_mode": {
+                  "kind": "constant_string",
+                  "value": "count"
+                },
+                "query": {
+                  "kind": "value",
+                  "value": {
+                    "kind": "positional",
+                    "name": "pattern"
+                  }
+                },
+                "recursive": {
+                  "kind": "constant_bool",
+                  "value": true
+                }
+              },
+              "modality": "may"
+            }
+          ]
+        },
+        {
+          "source": {
+            "kind": "argument",
+            "index": 0
+          },
+          "when": {
+            "flag_present": [
+              "--count",
+              "-c",
+              "--count-matches",
+              "--quiet",
+              "-q"
+            ],
+            "flag_absent": [
+              "--files",
+              "--no-config"
+            ],
+            "flag_value_present": [],
+            "flag_value_absent": [
+              "-e",
+              "--regexp",
+              "-f",
+              "--file"
+            ],
+            "environment_gates": [
+              {
+                "names": [
+                  "RIPGREP_CONFIG_PATH"
+                ],
+                "matches": false
+              }
+            ],
+            "max_operands": 1,
+            "reads_stdin": false
+          },
+          "skip_literals": [],
+          "emit": [
+            {
+              "operation": "filesystem.read",
+              "resource": {
+                "kind": "filesystem",
+                "path": {
+                  "kind": "cwd"
+                }
+              },
+              "attributes": {
+                "access_purpose": {
+                  "kind": "constant_string",
+                  "value": "program_input"
+                },
+                "content_filter": {
+                  "kind": "constant_bool",
+                  "value": true
+                },
+                "follow_links": {
+                  "kind": "flag_present",
+                  "flags": [
+                    "--follow",
+                    "-L"
+                  ]
+                },
+                "output_mode": {
+                  "kind": "constant_string",
+                  "value": "count"
+                },
+                "query": {
+                  "kind": "value",
+                  "value": {
+                    "kind": "positional",
+                    "name": "pattern"
+                  }
+                },
+                "recursive": {
+                  "kind": "constant_bool",
+                  "value": true
+                }
+              },
+              "modality": "may"
+            }
+          ]
+        },
+        {
+          "source": {
+            "kind": "operands",
+            "selection": "all"
+          },
+          "when": {
+            "flag_all_present": [
+              "--no-config"
+            ],
+            "flag_present": [
+              "--files"
+            ],
+            "flag_absent": [],
+            "flag_value_present": [],
+            "flag_value_absent": [],
+            "reads_stdin": false
+          },
+          "skip_literals": [],
+          "emit": [
+            {
+              "operation": "filesystem.read",
+              "resource": {
+                "kind": "filesystem",
+                "path": {
+                  "kind": "current"
+                }
+              },
+              "attributes": {
+                "follow_links": {
+                  "kind": "flag_present",
+                  "flags": [
+                    "--follow",
+                    "-L"
+                  ]
+                },
+                "metadata": {
+                  "kind": "constant_bool",
+                  "value": true
+                },
+                "output_mode": {
+                  "kind": "constant_string",
+                  "value": "filenames"
+                },
+                "recursive": {
+                  "kind": "constant_bool",
+                  "value": true
+                }
+              },
+              "modality": "may"
+            }
+          ]
+        },
+        {
+          "source": {
+            "kind": "operands",
+            "selection": "all"
+          },
+          "when": {
+            "flag_present": [
+              "--files"
+            ],
+            "flag_absent": [
+              "--no-config"
+            ],
+            "flag_value_present": [],
+            "flag_value_absent": [],
+            "environment_gates": [
+              {
+                "names": [
+                  "RIPGREP_CONFIG_PATH"
+                ],
+                "matches": true
+              }
+            ],
+            "reads_stdin": false
+          },
+          "skip_literals": [],
+          "emit": [
+            {
+              "operation": "filesystem.read",
+              "resource": {
+                "kind": "filesystem",
+                "path": {
+                  "kind": "current"
+                }
+              },
+              "attributes": {
+                "follow_links": {
+                  "kind": "flag_present",
+                  "flags": [
+                    "--follow",
+                    "-L"
+                  ]
+                },
+                "metadata": {
+                  "kind": "constant_bool",
+                  "value": true
+                },
+                "output_mode": {
+                  "kind": "constant_string",
+                  "value": "filenames"
+                },
+                "recursive": {
+                  "kind": "constant_bool",
+                  "value": true
+                }
+              },
+              "modality": "may"
+            }
+          ]
+        },
+        {
+          "source": {
+            "kind": "operands",
+            "selection": "all"
+          },
+          "when": {
+            "flag_present": [
+              "--files"
+            ],
+            "flag_absent": [
+              "--no-config"
+            ],
+            "flag_value_present": [],
+            "flag_value_absent": [],
+            "environment_supplied": false,
+            "reads_stdin": false
+          },
+          "skip_literals": [],
+          "emit": [
+            {
+              "operation": "filesystem.read",
+              "resource": {
+                "kind": "filesystem",
+                "path": {
+                  "kind": "current"
+                }
+              },
+              "attributes": {
+                "follow_links": {
+                  "kind": "flag_present",
+                  "flags": [
+                    "--follow",
+                    "-L"
+                  ]
+                },
+                "metadata": {
+                  "kind": "constant_bool",
+                  "value": true
+                },
+                "output_mode": {
+                  "kind": "constant_string",
+                  "value": "filenames"
+                },
+                "recursive": {
+                  "kind": "constant_bool",
+                  "value": true
+                }
+              },
+              "modality": "may"
+            }
+          ]
+        },
+        {
+          "source": {
+            "kind": "operands",
+            "selection": "all"
+          },
+          "when": {
+            "flag_present": [
+              "--files"
+            ],
+            "flag_absent": [
+              "--no-config"
+            ],
+            "flag_value_present": [],
+            "flag_value_absent": [],
+            "environment_gates": [
+              {
+                "names": [
+                  "RIPGREP_CONFIG_PATH"
+                ],
+                "matches": false
+              }
+            ],
+            "reads_stdin": false
+          },
+          "skip_literals": [],
+          "emit": [
+            {
+              "operation": "filesystem.read",
+              "resource": {
+                "kind": "filesystem",
+                "path": {
+                  "kind": "current"
+                }
+              },
+              "attributes": {
+                "follow_links": {
+                  "kind": "flag_present",
+                  "flags": [
+                    "--follow",
+                    "-L"
+                  ]
+                },
+                "metadata": {
+                  "kind": "constant_bool",
+                  "value": true
+                },
+                "output_mode": {
+                  "kind": "constant_string",
+                  "value": "filenames"
+                },
+                "recursive": {
+                  "kind": "constant_bool",
+                  "value": true
+                }
+              },
+              "modality": "may"
+            }
+          ]
+        },
+        {
+          "source": {
+            "kind": "argument",
+            "index": 0
+          },
+          "when": {
+            "flag_all_present": [
+              "--no-config"
+            ],
+            "flag_present": [
+              "--files"
+            ],
+            "flag_absent": [],
+            "flag_value_present": [],
+            "flag_value_absent": [],
+            "max_operands": 0,
+            "reads_stdin": false
+          },
+          "skip_literals": [],
+          "emit": [
+            {
+              "operation": "filesystem.read",
+              "resource": {
+                "kind": "filesystem",
+                "path": {
+                  "kind": "cwd"
+                }
+              },
+              "attributes": {
+                "follow_links": {
+                  "kind": "flag_present",
+                  "flags": [
+                    "--follow",
+                    "-L"
+                  ]
+                },
+                "metadata": {
+                  "kind": "constant_bool",
+                  "value": true
+                },
+                "output_mode": {
+                  "kind": "constant_string",
+                  "value": "filenames"
+                },
+                "recursive": {
+                  "kind": "constant_bool",
+                  "value": true
+                }
+              },
+              "modality": "may"
+            }
+          ]
+        },
+        {
+          "source": {
+            "kind": "argument",
+            "index": 0
+          },
+          "when": {
+            "flag_present": [
+              "--files"
+            ],
+            "flag_absent": [
+              "--no-config"
+            ],
+            "flag_value_present": [],
+            "flag_value_absent": [],
+            "environment_gates": [
+              {
+                "names": [
+                  "RIPGREP_CONFIG_PATH"
+                ],
+                "matches": true
+              }
+            ],
+            "max_operands": 0,
+            "reads_stdin": false
+          },
+          "skip_literals": [],
+          "emit": [
+            {
+              "operation": "filesystem.read",
+              "resource": {
+                "kind": "filesystem",
+                "path": {
+                  "kind": "cwd"
+                }
+              },
+              "attributes": {
+                "follow_links": {
+                  "kind": "flag_present",
+                  "flags": [
+                    "--follow",
+                    "-L"
+                  ]
+                },
+                "metadata": {
+                  "kind": "constant_bool",
+                  "value": true
+                },
+                "output_mode": {
+                  "kind": "constant_string",
+                  "value": "filenames"
+                },
+                "recursive": {
+                  "kind": "constant_bool",
+                  "value": true
+                }
+              },
+              "modality": "may"
+            }
+          ]
+        },
+        {
+          "source": {
+            "kind": "argument",
+            "index": 0
+          },
+          "when": {
+            "flag_present": [
+              "--files"
+            ],
+            "flag_absent": [
+              "--no-config"
+            ],
+            "flag_value_present": [],
+            "flag_value_absent": [],
+            "environment_supplied": false,
+            "max_operands": 0,
+            "reads_stdin": false
+          },
+          "skip_literals": [],
+          "emit": [
+            {
+              "operation": "filesystem.read",
+              "resource": {
+                "kind": "filesystem",
+                "path": {
+                  "kind": "cwd"
+                }
+              },
+              "attributes": {
+                "follow_links": {
+                  "kind": "flag_present",
+                  "flags": [
+                    "--follow",
+                    "-L"
+                  ]
+                },
+                "metadata": {
+                  "kind": "constant_bool",
+                  "value": true
+                },
+                "output_mode": {
+                  "kind": "constant_string",
+                  "value": "filenames"
+                },
+                "recursive": {
+                  "kind": "constant_bool",
+                  "value": true
+                }
+              },
+              "modality": "may"
+            }
+          ]
+        },
+        {
+          "source": {
+            "kind": "argument",
+            "index": 0
+          },
+          "when": {
+            "flag_present": [
+              "--files"
+            ],
+            "flag_absent": [
+              "--no-config"
+            ],
+            "flag_value_present": [],
+            "flag_value_absent": [],
+            "environment_gates": [
+              {
+                "names": [
+                  "RIPGREP_CONFIG_PATH"
+                ],
+                "matches": false
+              }
+            ],
+            "max_operands": 0,
+            "reads_stdin": false
+          },
+          "skip_literals": [],
+          "emit": [
+            {
+              "operation": "filesystem.read",
+              "resource": {
+                "kind": "filesystem",
+                "path": {
+                  "kind": "cwd"
+                }
+              },
+              "attributes": {
+                "follow_links": {
+                  "kind": "flag_present",
+                  "flags": [
+                    "--follow",
+                    "-L"
+                  ]
+                },
+                "metadata": {
+                  "kind": "constant_bool",
+                  "value": true
+                },
+                "output_mode": {
+                  "kind": "constant_string",
+                  "value": "filenames"
+                },
+                "recursive": {
+                  "kind": "constant_bool",
+                  "value": true
+                }
+              },
+              "modality": "may"
+            }
+          ]
+        },
+        {
+          "source": {
+            "kind": "flag_values",
+            "flags": [
+              "-f",
+              "--file"
+            ]
+          },
+          "when": {
+            "flag_present": [],
+            "flag_absent": [],
+            "flag_value_present": [],
+            "flag_value_absent": [],
+            "reads_stdin": false
+          },
+          "skip_literals": [],
+          "emit": [
+            {
+              "operation": "filesystem.read",
+              "resource": {
+                "kind": "filesystem",
+                "path": {
+                  "kind": "current"
+                }
+              },
+              "attributes": {
+                "access_purpose": {
+                  "kind": "constant_string",
+                  "value": "program_input"
+                }
+              },
+              "modality": "may"
+            }
+          ]
+        },
+        {
+          "source": {
+            "kind": "flag_values",
+            "flags": [
+              "--ignore-file"
+            ]
+          },
+          "when": {
+            "flag_present": [],
+            "flag_absent": [],
+            "flag_value_present": [],
+            "flag_value_absent": [],
+            "reads_stdin": false
+          },
+          "skip_literals": [],
+          "emit": [
+            {
+              "operation": "filesystem.read",
+              "resource": {
+                "kind": "filesystem",
+                "path": {
+                  "kind": "current"
+                }
+              },
+              "attributes": {
+                "access_purpose": {
+                  "kind": "constant_string",
+                  "value": "program_input"
+                }
+              },
+              "modality": "may"
+            }
+          ]
+        },
+        {
+          "source": {
+            "kind": "argument",
+            "index": 0
+          },
+          "when": {
+            "flag_present": [],
+            "flag_absent": [
+              "--no-config"
+            ],
+            "flag_value_present": [],
+            "flag_value_absent": [],
+            "reads_stdin": false
+          },
+          "skip_literals": [],
+          "emit": [
+            {
+              "operation": "environment.read",
+              "resource": {
+                "kind": "environment_variable",
+                "name": {
+                  "kind": "literal",
+                  "value": "RIPGREP_CONFIG_PATH"
+                }
+              },
+              "attributes": {},
+              "modality": "may"
+            }
+          ]
+        },
+        {
+          "source": {
+            "kind": "argument",
+            "index": 0
+          },
+          "when": {
+            "flag_present": [],
+            "flag_absent": [
+              "--no-config"
+            ],
+            "flag_value_present": [],
+            "flag_value_absent": [],
+            "environment_gates": [
+              {
+                "names": [
+                  "RIPGREP_CONFIG_PATH"
+                ],
+                "matches": false
+              }
+            ],
+            "reads_stdin": false
+          },
+          "skip_literals": [],
+          "emit": [
+            {
+              "operation": "filesystem.read",
+              "resource": {
+                "kind": "filesystem",
+                "path": {
+                  "kind": "environment_or",
+                  "name": "RIPGREP_CONFIG_PATH",
+                  "default": {
+                    "kind": "environment",
+                    "name": "RIPGREP_CONFIG_PATH"
+                  }
+                }
+              },
+              "attributes": {
+                "access_purpose": {
+                  "kind": "constant_string",
+                  "value": "program_input"
+                }
+              },
+              "modality": "may"
+            }
+          ]
+        }
+      ],
+      "invocations": [
+        {
+          "when": {
+            "flag_present": [],
+            "flag_absent": [],
+            "flag_value_present": [
+              "--pre"
+            ],
+            "flag_value_absent": [],
+            "reads_stdin": false
+          },
+          "argv": [
+            {
+              "kind": "flag_value",
+              "flags": [
+                "--pre"
+              ]
+            }
+          ]
+        }
+      ],
+      "bindings": [
+        {
+          "assurance": "exact",
+          "when": {
+            "flag_present": [],
+            "flag_absent": [
+              "--files",
+              "--search-zip",
+              "--files-with-matches",
+              "-l",
+              "--files-without-match",
+              "--count",
+              "-c",
+              "--count-matches",
+              "--quiet",
+              "-q"
+            ],
+            "flag_value_present": [],
+            "flag_value_absent": [
+              "-f",
+              "--file",
+              "--ignore-file",
+              "--pre"
+            ],
+            "reads_stdin": false
+          },
+          "from": {
+            "kind": "effect",
+            "operation": "filesystem.read",
+            "selection": "all"
+          },
+          "to": {
+            "kind": "port",
+            "port": "stdout"
+          }
+        },
+        {
+          "when": {
+            "positional_may_be_stdio": [
+              "paths"
+            ],
+            "flag_present": [],
+            "flag_absent": [
+              "--files"
+            ],
+            "flag_value_present": [],
+            "flag_value_absent": [
+              "-e",
+              "--regexp",
+              "-f",
+              "--file"
+            ],
+            "reads_stdin": false
+          },
+          "from": {
+            "kind": "port",
+            "port": "stdin"
+          },
+          "to": {
+            "kind": "port",
+            "port": "stdout"
+          }
+        }
+      ],
+      "boundaries": [
+        {
+          "when": {
+            "flag_present": [],
+            "flag_absent": [],
+            "flag_value_present": [
+              "--pre"
+            ],
+            "flag_value_absent": [],
+            "reads_stdin": false
+          },
+          "reason": "input_determined_arguments",
+          "class": "unresolved",
+          "domains": [
+            "filesystem",
+            "process"
+          ],
+          "detail": "the preprocessor file argument is selected at runtime"
+        },
+        {
+          "when": {
+            "flag_present": [
+              "--search-zip",
+              "-z"
+            ],
+            "flag_absent": [],
+            "flag_value_present": [],
+            "flag_value_absent": [],
+            "reads_stdin": false
+          },
+          "reason": "unmodeled_subprocess",
+          "class": "unmodeled",
+          "domains": [
+            "process"
+          ],
+          "detail": "archive decompressor selection is runtime-dependent"
+        }
+      ],
+      "unsupported": {
+        "reason": "unrecognized_arguments",
+        "class": "unmodeled",
+        "domains": [
+          "filesystem",
+          "process"
+        ],
+        "unknown_flags": true,
+        "extra_operands": false
+      },
+      "subcommands": [],
+      "modes": [
+        {
+          "name": "pattern-flags",
+          "when": {
+            "flag_present": [],
+            "flag_absent": [],
+            "flag_value_present": [
+              "-e",
+              "--regexp",
+              "-f",
+              "--file"
+            ],
+            "flag_value_absent": [],
+            "reads_stdin": false
+          },
+          "flags": [],
+          "positionals": [
+            {
+              "name": "paths",
+              "index": 0,
+              "variadic": true,
+              "required": false,
+              "unless_value_flags": []
+            }
+          ],
+          "mutually_exclusive": [],
+          "effects": [
+            {
+              "source": {
+                "kind": "positional",
+                "name": "paths"
+              },
+              "when": {
+                "flag_all_present": [
+                  "--no-config"
+                ],
+                "flag_present": [],
+                "flag_absent": [],
+                "flag_value_present": [],
+                "flag_value_absent": [],
+                "reads_stdin": false
+              },
+              "skip_literals": [
+                "-"
+              ],
+              "emit": [
+                {
+                  "operation": "filesystem.read",
+                  "resource": {
+                    "kind": "filesystem",
+                    "path": {
+                      "kind": "current"
+                    }
+                  },
+                  "attributes": {
+                    "access_purpose": {
+                      "kind": "constant_string",
+                      "value": "program_input"
+                    },
+                    "content_filter": {
+                      "kind": "constant_bool",
+                      "value": true
+                    },
+                    "follow_links": {
+                      "kind": "flag_present",
+                      "flags": [
+                        "--follow",
+                        "-L"
+                      ]
+                    },
+                    "hidden_entries_skipped": {
+                      "kind": "flag_absent",
+                      "flags": [
+                        "--hidden",
+                        "-.",
+                        "--unrestricted",
+                        "-u"
+                      ]
+                    },
+                    "ignore_files_honoured": {
+                      "kind": "flag_absent",
+                      "flags": [
+                        "--no-ignore",
+                        "--no-ignore-vcs",
+                        "--no-ignore-parent",
+                        "--no-ignore-exclude",
+                        "--no-ignore-global",
+                        "--unrestricted",
+                        "-u",
+                        "--ignore-file-case-insensitive"
+                      ]
+                    },
+                    "recursive": {
+                      "kind": "constant_bool",
+                      "value": true
+                    },
+                    "search_filters_unmodeled": {
+                      "kind": "flag_present",
+                      "flags": [
+                        "--iglob",
+                        "--glob-case-insensitive",
+                        "--type-add",
+                        "--type-clear"
+                      ]
+                    },
+                    "search_globs": {
+                      "kind": "flag_values",
+                      "flags": [
+                        "--glob",
+                        "-g"
+                      ]
+                    },
+                    "search_types": {
+                      "kind": "flag_values",
+                      "flags": [
+                        "--type",
+                        "-t"
+                      ]
+                    }
+                  },
+                  "modality": "may"
+                }
+              ]
+            },
+            {
+              "source": {
+                "kind": "positional",
+                "name": "paths"
+              },
+              "when": {
+                "flag_present": [],
+                "flag_absent": [
+                  "--no-config"
+                ],
+                "flag_value_present": [],
+                "flag_value_absent": [],
+                "environment_gates": [
+                  {
+                    "names": [
+                      "RIPGREP_CONFIG_PATH"
+                    ],
+                    "matches": true
+                  }
+                ],
+                "reads_stdin": false
+              },
+              "skip_literals": [
+                "-"
+              ],
+              "emit": [
+                {
+                  "operation": "filesystem.read",
+                  "resource": {
+                    "kind": "filesystem",
+                    "path": {
+                      "kind": "current"
+                    }
+                  },
+                  "attributes": {
+                    "access_purpose": {
+                      "kind": "constant_string",
+                      "value": "program_input"
+                    },
+                    "content_filter": {
+                      "kind": "constant_bool",
+                      "value": true
+                    },
+                    "follow_links": {
+                      "kind": "flag_present",
+                      "flags": [
+                        "--follow",
+                        "-L"
+                      ]
+                    },
+                    "hidden_entries_skipped": {
+                      "kind": "flag_absent",
+                      "flags": [
+                        "--hidden",
+                        "-.",
+                        "--unrestricted",
+                        "-u"
+                      ]
+                    },
+                    "ignore_files_honoured": {
+                      "kind": "flag_absent",
+                      "flags": [
+                        "--no-ignore",
+                        "--no-ignore-vcs",
+                        "--no-ignore-parent",
+                        "--no-ignore-exclude",
+                        "--no-ignore-global",
+                        "--unrestricted",
+                        "-u",
+                        "--ignore-file-case-insensitive"
+                      ]
+                    },
+                    "recursive": {
+                      "kind": "constant_bool",
+                      "value": true
+                    },
+                    "search_filters_unmodeled": {
+                      "kind": "flag_present",
+                      "flags": [
+                        "--iglob",
+                        "--glob-case-insensitive",
+                        "--type-add",
+                        "--type-clear"
+                      ]
+                    },
+                    "search_globs": {
+                      "kind": "flag_values",
+                      "flags": [
+                        "--glob",
+                        "-g"
+                      ]
+                    },
+                    "search_types": {
+                      "kind": "flag_values",
+                      "flags": [
+                        "--type",
+                        "-t"
+                      ]
+                    }
+                  },
+                  "modality": "may"
+                }
+              ]
+            },
+            {
+              "source": {
+                "kind": "positional",
+                "name": "paths"
+              },
+              "when": {
+                "flag_present": [],
+                "flag_absent": [
+                  "--no-config"
+                ],
+                "flag_value_present": [],
+                "flag_value_absent": [],
+                "environment_supplied": false,
+                "reads_stdin": false
+              },
+              "skip_literals": [
+                "-"
+              ],
+              "emit": [
+                {
+                  "operation": "filesystem.read",
+                  "resource": {
+                    "kind": "filesystem",
+                    "path": {
+                      "kind": "current"
+                    }
+                  },
+                  "attributes": {
+                    "access_purpose": {
+                      "kind": "constant_string",
+                      "value": "program_input"
+                    },
+                    "content_filter": {
+                      "kind": "constant_bool",
+                      "value": true
+                    },
+                    "follow_links": {
+                      "kind": "flag_present",
+                      "flags": [
+                        "--follow",
+                        "-L"
+                      ]
+                    },
+                    "recursive": {
+                      "kind": "constant_bool",
+                      "value": true
+                    }
+                  },
+                  "modality": "may"
+                }
+              ]
+            },
+            {
+              "source": {
+                "kind": "positional",
+                "name": "paths"
+              },
+              "when": {
+                "flag_present": [],
+                "flag_absent": [
+                  "--no-config"
+                ],
+                "flag_value_present": [],
+                "flag_value_absent": [],
+                "environment_gates": [
+                  {
+                    "names": [
+                      "RIPGREP_CONFIG_PATH"
+                    ],
+                    "matches": false
+                  }
+                ],
+                "reads_stdin": false
+              },
+              "skip_literals": [
+                "-"
+              ],
+              "emit": [
+                {
+                  "operation": "filesystem.read",
+                  "resource": {
+                    "kind": "filesystem",
+                    "path": {
+                      "kind": "current"
+                    }
+                  },
+                  "attributes": {
+                    "access_purpose": {
+                      "kind": "constant_string",
+                      "value": "program_input"
+                    },
+                    "content_filter": {
+                      "kind": "constant_bool",
+                      "value": true
+                    },
+                    "follow_links": {
+                      "kind": "flag_present",
+                      "flags": [
+                        "--follow",
+                        "-L"
+                      ]
+                    },
+                    "recursive": {
+                      "kind": "constant_bool",
+                      "value": true
+                    }
+                  },
+                  "modality": "may"
+                }
+              ]
+            },
+            {
+              "source": {
+                "kind": "argument",
+                "index": 0
+              },
+              "when": {
+                "flag_all_present": [
+                  "--no-config"
+                ],
+                "flag_present": [],
+                "flag_absent": [],
+                "flag_value_present": [],
+                "flag_value_absent": [],
+                "max_operands": 0,
+                "reads_stdin": false
+              },
+              "skip_literals": [],
+              "emit": [
+                {
+                  "operation": "filesystem.read",
+                  "resource": {
+                    "kind": "filesystem",
+                    "path": {
+                      "kind": "cwd"
+                    }
+                  },
+                  "attributes": {
+                    "access_purpose": {
+                      "kind": "constant_string",
+                      "value": "program_input"
+                    },
+                    "content_filter": {
+                      "kind": "constant_bool",
+                      "value": true
+                    },
+                    "follow_links": {
+                      "kind": "flag_present",
+                      "flags": [
+                        "--follow",
+                        "-L"
+                      ]
+                    },
+                    "hidden_entries_skipped": {
+                      "kind": "flag_absent",
+                      "flags": [
+                        "--hidden",
+                        "-.",
+                        "--unrestricted",
+                        "-u"
+                      ]
+                    },
+                    "ignore_files_honoured": {
+                      "kind": "flag_absent",
+                      "flags": [
+                        "--no-ignore",
+                        "--no-ignore-vcs",
+                        "--no-ignore-parent",
+                        "--no-ignore-exclude",
+                        "--no-ignore-global",
+                        "--unrestricted",
+                        "-u",
+                        "--ignore-file-case-insensitive"
+                      ]
+                    },
+                    "recursive": {
+                      "kind": "constant_bool",
+                      "value": true
+                    },
+                    "search_filters_unmodeled": {
+                      "kind": "flag_present",
+                      "flags": [
+                        "--iglob",
+                        "--glob-case-insensitive",
+                        "--type-add",
+                        "--type-clear"
+                      ]
+                    },
+                    "search_globs": {
+                      "kind": "flag_values",
+                      "flags": [
+                        "--glob",
+                        "-g"
+                      ]
+                    },
+                    "search_types": {
+                      "kind": "flag_values",
+                      "flags": [
+                        "--type",
+                        "-t"
+                      ]
+                    }
+                  },
+                  "modality": "may"
+                }
+              ]
+            },
+            {
+              "source": {
+                "kind": "argument",
+                "index": 0
+              },
+              "when": {
+                "flag_present": [],
+                "flag_absent": [
+                  "--no-config"
+                ],
+                "flag_value_present": [],
+                "flag_value_absent": [],
+                "environment_gates": [
+                  {
+                    "names": [
+                      "RIPGREP_CONFIG_PATH"
+                    ],
+                    "matches": true
+                  }
+                ],
+                "max_operands": 0,
+                "reads_stdin": false
+              },
+              "skip_literals": [],
+              "emit": [
+                {
+                  "operation": "filesystem.read",
+                  "resource": {
+                    "kind": "filesystem",
+                    "path": {
+                      "kind": "cwd"
+                    }
+                  },
+                  "attributes": {
+                    "access_purpose": {
+                      "kind": "constant_string",
+                      "value": "program_input"
+                    },
+                    "content_filter": {
+                      "kind": "constant_bool",
+                      "value": true
+                    },
+                    "follow_links": {
+                      "kind": "flag_present",
+                      "flags": [
+                        "--follow",
+                        "-L"
+                      ]
+                    },
+                    "hidden_entries_skipped": {
+                      "kind": "flag_absent",
+                      "flags": [
+                        "--hidden",
+                        "-.",
+                        "--unrestricted",
+                        "-u"
+                      ]
+                    },
+                    "ignore_files_honoured": {
+                      "kind": "flag_absent",
+                      "flags": [
+                        "--no-ignore",
+                        "--no-ignore-vcs",
+                        "--no-ignore-parent",
+                        "--no-ignore-exclude",
+                        "--no-ignore-global",
+                        "--unrestricted",
+                        "-u",
+                        "--ignore-file-case-insensitive"
+                      ]
+                    },
+                    "recursive": {
+                      "kind": "constant_bool",
+                      "value": true
+                    },
+                    "search_filters_unmodeled": {
+                      "kind": "flag_present",
+                      "flags": [
+                        "--iglob",
+                        "--glob-case-insensitive",
+                        "--type-add",
+                        "--type-clear"
+                      ]
+                    },
+                    "search_globs": {
+                      "kind": "flag_values",
+                      "flags": [
+                        "--glob",
+                        "-g"
+                      ]
+                    },
+                    "search_types": {
+                      "kind": "flag_values",
+                      "flags": [
+                        "--type",
+                        "-t"
+                      ]
+                    }
+                  },
+                  "modality": "may"
+                }
+              ]
+            },
+            {
+              "source": {
+                "kind": "argument",
+                "index": 0
+              },
+              "when": {
+                "flag_present": [],
+                "flag_absent": [
+                  "--no-config"
+                ],
+                "flag_value_present": [],
+                "flag_value_absent": [],
+                "environment_supplied": false,
+                "max_operands": 0,
+                "reads_stdin": false
+              },
+              "skip_literals": [],
+              "emit": [
+                {
+                  "operation": "filesystem.read",
+                  "resource": {
+                    "kind": "filesystem",
+                    "path": {
+                      "kind": "cwd"
+                    }
+                  },
+                  "attributes": {
+                    "access_purpose": {
+                      "kind": "constant_string",
+                      "value": "program_input"
+                    },
+                    "content_filter": {
+                      "kind": "constant_bool",
+                      "value": true
+                    },
+                    "follow_links": {
+                      "kind": "flag_present",
+                      "flags": [
+                        "--follow",
+                        "-L"
+                      ]
+                    },
+                    "recursive": {
+                      "kind": "constant_bool",
+                      "value": true
+                    }
+                  },
+                  "modality": "may"
+                }
+              ]
+            },
+            {
+              "source": {
+                "kind": "argument",
+                "index": 0
+              },
+              "when": {
+                "flag_present": [],
+                "flag_absent": [
+                  "--no-config"
+                ],
+                "flag_value_present": [],
+                "flag_value_absent": [],
+                "environment_gates": [
+                  {
+                    "names": [
+                      "RIPGREP_CONFIG_PATH"
+                    ],
+                    "matches": false
+                  }
+                ],
+                "max_operands": 0,
+                "reads_stdin": false
+              },
+              "skip_literals": [],
+              "emit": [
+                {
+                  "operation": "filesystem.read",
+                  "resource": {
+                    "kind": "filesystem",
+                    "path": {
+                      "kind": "cwd"
+                    }
+                  },
+                  "attributes": {
+                    "access_purpose": {
+                      "kind": "constant_string",
+                      "value": "program_input"
+                    },
+                    "content_filter": {
+                      "kind": "constant_bool",
+                      "value": true
+                    },
+                    "follow_links": {
+                      "kind": "flag_present",
+                      "flags": [
+                        "--follow",
+                        "-L"
+                      ]
+                    },
+                    "recursive": {
+                      "kind": "constant_bool",
+                      "value": true
+                    }
+                  },
+                  "modality": "may"
+                }
+              ]
+            }
+          ],
+          "invocations": [],
+          "bindings": [
+            {
+              "when": {
+                "positional_may_be_stdio": [
+                  "paths"
+                ],
+                "flag_present": [],
+                "flag_absent": [
+                  "--files"
+                ],
+                "flag_value_present": [],
+                "flag_value_absent": [],
+                "reads_stdin": false
+              },
+              "from": {
+                "kind": "port",
+                "port": "stdin"
+              },
+              "to": {
+                "kind": "port",
+                "port": "stdout"
+              }
+            }
+          ]
+        },
+        {
+          "name": "files",
+          "when": {
+            "flag_present": [
+              "--files"
+            ],
+            "flag_absent": [],
+            "flag_value_present": [],
+            "flag_value_absent": [],
+            "reads_stdin": false
+          },
+          "flags": [],
+          "positionals": [
+            {
+              "name": "paths",
+              "index": 0,
+              "variadic": true,
+              "required": false,
+              "unless_value_flags": []
+            }
+          ],
+          "mutually_exclusive": [],
+          "effects": [
+            {
+              "source": {
+                "kind": "positional",
+                "name": "paths"
+              },
+              "when": {
+                "flag_present": [],
+                "flag_absent": [],
+                "flag_value_present": [],
+                "flag_value_absent": [],
+                "reads_stdin": false
+              },
+              "skip_literals": [
+                "-"
+              ],
+              "emit": [
+                {
+                  "operation": "filesystem.read",
+                  "resource": {
+                    "kind": "filesystem",
+                    "path": {
+                      "kind": "current"
+                    }
+                  },
+                  "attributes": {
+                    "content_filter": {
+                      "kind": "constant_bool",
+                      "value": true
+                    },
+                    "follow_symlinks": {
+                      "kind": "flag_present",
+                      "flags": [
+                        "--follow",
+                        "-L"
+                      ]
+                    },
+                    "recursive": {
+                      "kind": "constant_bool",
+                      "value": true
+                    }
+                  },
+                  "modality": "may"
+                }
+              ]
+            },
+            {
+              "source": {
+                "kind": "argument",
+                "index": 0
+              },
+              "when": {
+                "flag_occurrence": {
+                  "flags": [
+                    "--hidden",
+                    "--unrestricted",
+                    "-u",
+                    "--glob",
+                    "-g",
+                    "--type",
+                    "-t",
+                    "--follow",
+                    "-L"
+                  ],
+                  "present": true
+                },
+                "flag_present": [],
+                "flag_absent": [],
+                "flag_value_present": [],
+                "flag_value_absent": [],
+                "max_operands": 0,
+                "reads_stdin": false
+              },
+              "skip_literals": [],
+              "emit": [
+                {
+                  "operation": "filesystem.read",
+                  "resource": {
+                    "kind": "filesystem",
+                    "path": {
+                      "kind": "cwd"
+                    }
+                  },
+                  "attributes": {
+                    "content_filter": {
+                      "kind": "constant_bool",
+                      "value": true
+                    },
+                    "follow_symlinks": {
+                      "kind": "flag_present",
+                      "flags": [
+                        "--follow",
+                        "-L"
+                      ]
+                    },
+                    "recursive": {
+                      "kind": "constant_bool",
+                      "value": true
+                    }
+                  },
+                  "modality": "may"
+                }
+              ]
+            },
+            {
+              "source": {
+                "kind": "argument",
+                "index": 0
+              },
+              "when": {
+                "flag_occurrence": {
+                  "flags": [
+                    "--hidden",
+                    "--unrestricted",
+                    "-u",
+                    "--glob",
+                    "-g",
+                    "--type",
+                    "-t",
+                    "--follow",
+                    "-L"
+                  ],
+                  "present": false
+                },
+                "flag_present": [],
+                "flag_absent": [
+                  "--no-config"
+                ],
+                "flag_value_present": [],
+                "flag_value_absent": [],
+                "environment_supplied": false,
+                "max_operands": 0,
+                "reads_stdin": false
+              },
+              "skip_literals": [],
+              "emit": [
+                {
+                  "operation": "filesystem.read",
+                  "resource": {
+                    "kind": "filesystem",
+                    "path": {
+                      "kind": "cwd"
+                    }
+                  },
+                  "attributes": {
+                    "content_filter": {
+                      "kind": "constant_bool",
+                      "value": true
+                    },
+                    "follow_symlinks": {
+                      "kind": "flag_present",
+                      "flags": [
+                        "--follow",
+                        "-L"
+                      ]
+                    },
+                    "recursive": {
+                      "kind": "constant_bool",
+                      "value": true
+                    }
+                  },
+                  "modality": "may"
+                }
+              ]
+            },
+            {
+              "source": {
+                "kind": "argument",
+                "index": 0
+              },
+              "when": {
+                "flag_occurrence": {
+                  "flags": [
+                    "--hidden",
+                    "--unrestricted",
+                    "-u",
+                    "--glob",
+                    "-g",
+                    "--type",
+                    "-t",
+                    "--follow",
+                    "-L"
+                  ],
+                  "present": false
+                },
+                "flag_present": [],
+                "flag_absent": [
+                  "--no-config"
+                ],
+                "flag_value_present": [],
+                "flag_value_absent": [],
+                "environment_gates": [
+                  {
+                    "names": [
+                      "RIPGREP_CONFIG_PATH"
+                    ],
+                    "matches": false
+                  }
+                ],
+                "max_operands": 0,
+                "reads_stdin": false
+              },
+              "skip_literals": [],
+              "emit": [
+                {
+                  "operation": "filesystem.read",
+                  "resource": {
+                    "kind": "filesystem",
+                    "path": {
+                      "kind": "cwd"
+                    }
+                  },
+                  "attributes": {
+                    "content_filter": {
+                      "kind": "constant_bool",
+                      "value": true
+                    },
+                    "follow_symlinks": {
+                      "kind": "flag_present",
+                      "flags": [
+                        "--follow",
+                        "-L"
+                      ]
+                    },
+                    "recursive": {
+                      "kind": "constant_bool",
+                      "value": true
+                    }
+                  },
+                  "modality": "may"
+                }
+              ]
+            },
+            {
+              "source": {
+                "kind": "argument",
+                "index": 0
+              },
+              "when": {
+                "flag_all_present": [
+                  "--no-config"
+                ],
+                "flag_occurrence": {
+                  "flags": [
+                    "--hidden",
+                    "--unrestricted",
+                    "-u",
+                    "--glob",
+                    "-g",
+                    "--type",
+                    "-t",
+                    "--follow",
+                    "-L"
+                  ],
+                  "present": false
+                },
+                "flag_present": [],
+                "flag_absent": [],
+                "flag_value_present": [],
+                "flag_value_absent": [],
+                "max_operands": 0,
+                "reads_stdin": false
+              },
+              "skip_literals": [],
+              "emit": [
+                {
+                  "operation": "filesystem.read",
+                  "resource": {
+                    "kind": "pattern",
+                    "pattern": {
+                      "family": "fs_path",
+                      "glob": {
+                        "kind": "join",
+                        "parts": [
+                          {
+                            "kind": "cwd"
+                          },
+                          {
+                            "kind": "literal",
+                            "value": "**/*"
+                          }
+                        ],
+                        "separator": "/"
+                      }
+                    }
+                  },
+                  "attributes": {
+                    "content_filter": {
+                      "kind": "constant_bool",
+                      "value": true
+                    },
+                    "follow_symlinks": {
+                      "kind": "flag_present",
+                      "flags": [
+                        "--follow",
+                        "-L"
+                      ]
+                    },
+                    "recursive": {
+                      "kind": "constant_bool",
+                      "value": true
+                    }
+                  },
+                  "modality": "may"
+                }
+              ]
+            },
+            {
+              "source": {
+                "kind": "argument",
+                "index": 0
+              },
+              "when": {
+                "flag_occurrence": {
+                  "flags": [
+                    "--hidden",
+                    "--unrestricted",
+                    "-u",
+                    "--glob",
+                    "-g",
+                    "--type",
+                    "-t",
+                    "--follow",
+                    "-L"
+                  ],
+                  "present": false
+                },
+                "flag_present": [],
+                "flag_absent": [
+                  "--no-config"
+                ],
+                "flag_value_present": [],
+                "flag_value_absent": [],
+                "environment_gates": [
+                  {
+                    "names": [
+                      "RIPGREP_CONFIG_PATH"
+                    ],
+                    "matches": true
+                  }
+                ],
+                "max_operands": 0,
+                "reads_stdin": false
+              },
+              "skip_literals": [],
+              "emit": [
+                {
+                  "operation": "filesystem.read",
+                  "resource": {
+                    "kind": "pattern",
+                    "pattern": {
+                      "family": "fs_path",
+                      "glob": {
+                        "kind": "join",
+                        "parts": [
+                          {
+                            "kind": "cwd"
+                          },
+                          {
+                            "kind": "literal",
+                            "value": "**/*"
+                          }
+                        ],
+                        "separator": "/"
+                      }
+                    }
+                  },
+                  "attributes": {
+                    "content_filter": {
+                      "kind": "constant_bool",
+                      "value": true
+                    },
+                    "follow_symlinks": {
+                      "kind": "flag_present",
+                      "flags": [
+                        "--follow",
+                        "-L"
+                      ]
+                    },
+                    "recursive": {
+                      "kind": "constant_bool",
+                      "value": true
+                    }
+                  },
+                  "modality": "may"
+                }
+              ]
+            }
+          ],
+          "invocations": [],
+          "bindings": []
+        },
+        {
+          "name": "standard-input",
+          "when": {
+            "flag_present": [],
+            "flag_absent": [
+              "--files"
+            ],
+            "flag_value_present": [],
+            "flag_value_absent": [],
+            "reads_stdin": true
+          },
+          "inert": true,
+          "flags": [],
+          "positionals": [],
+          "mutually_exclusive": [],
+          "effects": [],
+          "invocations": [],
+          "bindings": []
+        }
+      ]
+    }
+  ]
+}

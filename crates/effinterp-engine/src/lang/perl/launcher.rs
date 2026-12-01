@@ -7,7 +7,7 @@ use super::{PerlFailure, PerlImports, analyze, perl_boundary};
 use crate::SourcePurpose;
 use crate::builder::{KNOWN_DOMAINS, PlanBuilder};
 use crate::models::common::{
-    RuntimeSourceLanguage, code_execution, operand_effect, program_input_attrs,
+    RuntimeSourceLanguage, boundary, code_execution, operand_effect, program_input_attrs,
     runtime_searched_source,
 };
 use crate::models::{CommandModel, InvocationCtx};
@@ -68,6 +68,30 @@ impl CommandModel for Perl {
                 return;
             }
         };
+        if launch.display {
+            return;
+        }
+        for (index, option) in &launch.unknown {
+            let detail = if !option.contains('=')
+                && ctx.argv.get(index + 1).is_some_and(|word| {
+                    word.as_literal() == Some("-") || !word.literal_prefix().starts_with('-')
+                }) {
+                format!(
+                    "Perl launcher option {option} may take argument {}",
+                    index + 1
+                )
+            } else {
+                format!("unrecognized Perl launcher option: {option}")
+            };
+            boundary(
+                builder,
+                node,
+                effinterp_proto::BoundaryReason::UNRECOGNIZED_ARGUMENTS,
+                effinterp_proto::BoundaryClass::Unmodeled,
+                &KNOWN_DOMAINS,
+                &detail,
+            );
+        }
         load_modules(builder, ctx, node, &launch);
         // Startup options and library paths can replace builtin/import ownership.
         if let Some(name) = ["PERL5OPT", "PERL5LIB", "PERLLIB"].into_iter().find(|name| {
@@ -78,12 +102,17 @@ impl CommandModel for Perl {
             perl_boundary(builder, node, &format!("Perl {name} startup selection is not modeled"));
             return;
         }
+        // The configuration preamble replaces the implicit script, while
+        // explicit -e/-E code still supplies a program.
+        if launch.configuration && launch.sources.is_empty() {
+            return;
+        }
         if launch.sources.is_empty() {
             let script = ctx.argv.get(launch.operands);
             let file = script.is_some_and(|word| word.as_literal() != Some("-"));
             // Without a script operand, or with `-`, the program is stdin.
             if !file
-                && launch.unsupported.is_none()
+                && launch.unmodeled_source().is_none()
                 && let Some(source) = ctx.stdin_literal()
             {
                 code_execution(
@@ -150,10 +179,10 @@ impl CommandModel for Perl {
             // A script file whose bytes the invocation supplies is read like
             // `-e` source; any other stays a program this launch never sees.
             if file
-                && launch.unsupported.is_none()
+                && launch.unmodeled_source().is_none()
                 && let Some(path) = ctx.script_operand_path(script.unwrap())
                 && let SourceResolution::Source { source, .. } =
-                    ctx.resolve_source_operand(builder, &path, SourcePurpose::InvocationInput)
+                    ctx.resolve_source_operand(builder, &path, SourcePurpose::LaunchedScript)
             {
                 let argument =
                     crate::models::common::arg_node(builder, ctx, launch.operands as u32);
@@ -177,14 +206,17 @@ impl CommandModel for Perl {
                 }
                 return;
             }
-            crate::models::common::dynamic_source(
-                builder,
-                node,
-                launch
-                    .unsupported
-                    .as_deref()
-                    .unwrap_or("Perl file or stdin source is not supplied as literal -e/-E source"),
-            );
+            if launch.compile_only {
+                perl_boundary(builder, node, "Perl -c compile-time code is not modeled");
+            } else {
+                crate::models::common::dynamic_source(
+                    builder,
+                    node,
+                    launch.unsupported.as_deref().unwrap_or(
+                        "Perl file or stdin source is not supplied as literal -e/-E source",
+                    ),
+                );
+            }
             return;
         }
         code_execution(
@@ -200,7 +232,7 @@ impl CommandModel for Perl {
             "argument",
             Default::default(),
         );
-        if let Some(detail) = launch.unsupported.as_deref() {
+        if let Some(detail) = launch.unmodeled_source() {
             input_operands(builder, ctx, node, &launch, launch.operands);
             perl_boundary(builder, node, detail);
             return;
@@ -305,7 +337,7 @@ fn input_operands(
     launch: &Launch<'_>,
     first: usize,
 ) {
-    if launch.in_place.is_some() || launch.loop_input {
+    if !launch.compile_only && (launch.in_place.is_some() || launch.loop_input) {
         // Stdin the command spells out or redirects from a file could be
         // replayed through the loop; only stdin from elsewhere is decided at
         // run time.
@@ -417,6 +449,10 @@ fn input_operands(
 #[derive(Default)]
 struct Launch<'a> {
     sources: Vec<(usize, Option<&'a str>)>,
+    unknown: Vec<(usize, &'a str)>,
+    display: bool,
+    configuration: bool,
+    compile_only: bool,
     unsupported: Option<String>,
     operands: usize,
     in_place: Option<&'a str>,
@@ -433,6 +469,14 @@ struct Launch<'a> {
 }
 
 impl<'a> Launch<'a> {
+    fn unmodeled_source(&self) -> Option<&str> {
+        if self.compile_only {
+            Some("Perl -c compile-time code is not modeled")
+        } else {
+            self.unsupported.as_deref()
+        }
+    }
+
     fn literal_substitution(
         &self,
     ) -> Option<crate::models::literal_substitution::LiteralSubstitution<'_>> {
@@ -482,6 +526,15 @@ impl<'a> Launch<'a> {
             if !word.starts_with('-') || word == "-" {
                 break;
             }
+            if matches!(word, "--help" | "--version") {
+                launch.display = true;
+                return Ok(launch);
+            }
+            if word.starts_with("--") {
+                launch.unknown.push((i, word));
+                i += 1;
+                continue;
+            }
             // Digits a -0 or -l switch consumes; clustered switches may follow them.
             let mut value_end = 0;
             for (offset, flag) in word[1..].char_indices() {
@@ -489,10 +542,32 @@ impl<'a> Launch<'a> {
                     continue;
                 }
                 match flag {
-                    'w' => {}
+                    'w' | 'X' => {}
+                    'h' | '?' | 'v' => {
+                        launch.display = true;
+                        return Ok(launch);
+                    }
+                    'V' => {
+                        launch.configuration = true;
+                        launch.modules.push(("Config", launch.libraries.len()));
+                        if word[offset + 2..].starts_with(':') {
+                            break;
+                        }
+                    }
+                    'c' => launch.compile_only = true,
                     'W' | 'T' | 't' | 'f' | 's' | 'U' | 'a' => {
                         launch.unsupported =
                             Some(format!("Perl -{flag} execution semantics are not modeled"));
+                    }
+                    'S' | 'u' | 'g' => {
+                        launch.unsupported =
+                            Some(format!("Perl -{flag} execution semantics are not modeled"));
+                    }
+                    'x' => return Err("Perl -x embedded script selection is not modeled".into()),
+                    'd' | 'D' | 'F' => {
+                        launch.unsupported =
+                            Some(format!("Perl -{flag} execution semantics are not modeled"));
+                        break;
                     }
                     'l' | '0' => {
                         launch.unsupported =
@@ -594,10 +669,10 @@ impl<'a> Launch<'a> {
                         break;
                     }
                     _ => {
-                        return Err(format!(
-                            "Perl launcher option -{flag} is outside the bounded grammar"
-                        )
-                        .into());
+                        // A suffix may be the option's attached value rather
+                        // than more short switches. Resume at the next word.
+                        launch.unknown.push((i, word));
+                        break;
                     }
                 }
             }

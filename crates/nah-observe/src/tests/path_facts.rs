@@ -7,6 +7,25 @@ use nah_proto::observation::{ObservationValue, Observed, PathKind};
 use std::fs;
 use std::path::Path;
 
+#[cfg(target_os = "macos")]
+#[test]
+fn directory_case_observation_agrees_with_name_lookup() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    fs::write(temp.path().join("note"), "example").expect("write note");
+    let observation = fulfill_observation_request(&request(temp.path(), &[("folder", ".")]))
+        .expect("observation");
+    let ObservationValue::Path {
+        observed: Observed::Ok { value: folder },
+    } = value(&observation, "folder")
+    else {
+        panic!("expected directory fact");
+    };
+    assert_eq!(
+        folder.folds_case() == Some(true),
+        temp.path().join("NOTE").try_exists().expect("look up note")
+    );
+}
+
 #[test]
 fn multiply_linked_files_keep_entry_identity_and_kind() {
     let temp = tempfile::tempdir().expect("tempdir");
@@ -73,6 +92,27 @@ fn an_unobservable_path_does_not_discard_other_path_facts() {
             },
         }
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn an_absent_leaf_under_a_dataless_directory_is_unavailable() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let tree = temp.path().canonicalize().expect("scratch path");
+    let cloud = tree.join("cloud");
+    fs::create_dir(&cloud).expect("create directory");
+    crate::io_paths::simulated::make_dataless(&cloud);
+
+    let observation = fulfill_observation_request(&request(&tree, &[("leaf", "cloud/leaf")]))
+        .expect("observation");
+    assert!(matches!(
+        value(&observation, "leaf"),
+        ObservationValue::Path {
+            observed: Observed::Error {
+                error: ObservationFailure::Unavailable
+            },
+        }
+    ));
 }
 
 #[cfg(unix)]
@@ -208,6 +248,39 @@ fn symlink_to_fifo_records_the_followed_target_kind() {
     };
     assert_eq!(link.kind(), PathKind::Symlink);
     assert_eq!(link.target_kind(), Some(PathKind::Fifo));
+}
+
+// A command search runs only a file this user may execute: an execute bit
+// granted to the group or to others alone does not make the owner's file
+// runnable, and a shell's search passes over it.
+#[cfg(unix)]
+#[test]
+fn only_a_file_this_user_may_execute_is_executable() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    for (mode, executable) in [
+        (0o755, true),
+        (0o744, true),
+        (0o654, false),
+        (0o645, false),
+        (0o644, false),
+    ] {
+        let path = temp.path().join(format!("program-{mode:o}"));
+        fs::write(&path, "#!/bin/sh\n").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+        // The superuser may execute any file with some execute bit.
+        let expected = executable || (unsafe { libc::geteuid() } == 0 && mode & 0o111 != 0);
+        assert_eq!(
+            crate::observe_executable(path.to_str().unwrap()),
+            Some(expected),
+            "{mode:o}"
+        );
+    }
+    assert_eq!(
+        crate::observe_executable(temp.path().to_str().unwrap()),
+        Some(false)
+    );
 }
 
 #[cfg(windows)]

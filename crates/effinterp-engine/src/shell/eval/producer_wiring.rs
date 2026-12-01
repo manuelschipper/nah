@@ -5,8 +5,11 @@
 use effinterp_proto::{ExecutionNodeRef, Port};
 
 use crate::builder::PlanBuilder;
-use crate::flow::{BindEnd, Flow, FlowReason, FlowRef, FlowStage, PortBinding};
-use crate::models::{curl_flow_info, wget_flow_info};
+use crate::flow::{
+    ARGUMENT_OBSERVATION, BindEnd, Flow, FlowReason, FlowRef, FlowStage, PortBinding,
+};
+use crate::models::{CurlTrace, curl_flow_info, wget_flow_info};
+use crate::nest::argument_word;
 use crate::shell::lex::ShellSpan;
 use crate::shell::{Converted, Shell};
 use crate::word::Word;
@@ -14,7 +17,8 @@ use crate::word::Word;
 impl Shell<'_> {
     /// Wire def-use edges for argv words carrying a produced value. Effects
     /// attributed to an argument consume it directly; other same-execution
-    /// effects consume it too, except process identities and code execution.
+    /// effects consume it too, except process identities, code execution and
+    /// reads of the program selected by a different argument.
     /// Curl and wget also bind request-body and header arguments onto their
     /// network effects (those are attributed to the URL) and keep TLS and
     /// cookie-file config arguments off that same-execution fallback.
@@ -27,7 +31,7 @@ impl Shell<'_> {
         eff_start: usize,
         eff_end: usize,
     ) {
-        if eff_end <= eff_start {
+        if eff_end <= eff_start && execution.is_none() {
             return;
         }
         let carrying: Vec<(u32, &Vec<FlowRef>)> = converted
@@ -45,7 +49,24 @@ impl Shell<'_> {
         // cases are the invocations wrappers launch, read from the modeled
         // argv and mapped back to the outer words through the forwarding the
         // wrapper recorded, so no wrapper needs its own peeling rule.
-        let requests = request_invocations(builder, converted, execution, eff_start, eff_end);
+        let words: Vec<_> = converted
+            .iter()
+            .map(|argument| argument.word.clone())
+            .collect();
+        let requests = request_invocations(builder, &words, execution, eff_start, eff_end);
+        let code_selectors = (eff_start..eff_end)
+            .filter(|&effect| {
+                execution
+                    .is_some_and(|execution| builder.effect_execution(effect) == Some(execution))
+                    && builder.effect_operation(effect) == Some("process.code_execution")
+                    && builder.effect_string_attribute(effect, "source") == Some("file")
+                    && (0..converted.len() as u32)
+                        .filter(|&argument| builder.effect_has_argument(effect, argument))
+                        .take(2)
+                        .count()
+                        == 1
+            })
+            .collect::<Vec<_>>();
         let consumes_argument = |effect: u32, argument: u32| {
             // Listings consume the selected environment values, not every wrapper argument.
             if crate::flow::environment_stdout_effect(builder, effect) {
@@ -94,6 +115,15 @@ impl Shell<'_> {
                     return true;
                 }
             }
+            // The program file has its own selector. Other argv values reach
+            // the running program without contributing bytes to that read.
+            if operation == Some("filesystem.read")
+                && code_selectors
+                    .iter()
+                    .any(|&code| builder.effects_share_argument(effect as usize, code))
+            {
+                return false;
+            }
             // Anything else a substitution reaches is bound only within this
             // command's own execution, never a nested invocation whose own
             // words this argument never became. Request config values
@@ -117,19 +147,20 @@ impl Shell<'_> {
                     .any(|(arg, _)| consumes_argument(*effect, *arg))
             })
             .collect();
-        if effects.is_empty() {
+        if effects.is_empty() && execution.is_none() {
             return;
         }
+        // A launched program receives its argv even when its model states no
+        // effect that consumes the argument.
         let carrying = carrying
             .into_iter()
-            .filter(|(arg, _)| {
-                effects
-                    .iter()
-                    .any(|effect| consumes_argument(*effect, *arg))
+            .filter_map(|(arg, producers)| {
+                let consumed = effects.iter().any(|effect| consumes_argument(*effect, arg));
+                (execution.is_some() || consumed).then_some((arg, producers, consumed))
             })
             .collect::<Vec<_>>();
         let mut bindings = Vec::new();
-        for (arg, _) in &carrying {
+        for (arg, _, _) in &carrying {
             for &e in &effects {
                 if consumes_argument(e, *arg) {
                     bindings.push(PortBinding {
@@ -147,7 +178,12 @@ impl Shell<'_> {
             bindings,
             provenance: vec![node],
         });
-        for (arg, producers) in carrying {
+        for (arg, producers, consumed) in carrying {
+            let reason = if consumed {
+                "data_flow"
+            } else {
+                ARGUMENT_OBSERVATION
+            };
             for producer in producers {
                 builder.pending_flow_edge(Flow {
                     assurance: effinterp_proto::CausalAssurance::Exact,
@@ -156,7 +192,7 @@ impl Shell<'_> {
                         stage: consumer as u32,
                         port: Port::Arg(arg),
                     },
-                    reason: FlowReason::new("data_flow"),
+                    reason: FlowReason::new(reason),
                     provenance: Vec::new(),
                 });
             }
@@ -251,8 +287,9 @@ impl Shell<'_> {
 
 /// One curl/wget invocation's request-flow argument indices, in the outer
 /// command's argv, keyed to the execution whose network effects they bind.
-struct RequestInvocation {
-    execution: Option<ExecutionNodeRef>,
+pub(in crate::shell) struct RequestInvocation {
+    pub(in crate::shell) execution: Option<ExecutionNodeRef>,
+    pub(in crate::shell) trace: Option<CurlTrace>,
     body: Vec<u32>,
     headers: Vec<u32>,
     config: Vec<u32>,
@@ -260,34 +297,42 @@ struct RequestInvocation {
 }
 
 fn request_flow_name(literal: &str) -> Option<&'static str> {
-    match literal.rsplit('/').next() {
-        Some("curl") => Some("curl"),
-        Some("wget") => Some("wget"),
-        _ => None,
-    }
+    literal
+        .rsplit('/')
+        .next()
+        .and_then(crate::flow::http_request_client)
 }
 
-fn request_flow_indices(name: &str, words: &[Word]) -> (Vec<u32>, Vec<u32>, Vec<u32>, Vec<u32>) {
-    match name {
+fn request_invocation(
+    builder: &PlanBuilder,
+    name: &str,
+    words: &[Word],
+    execution: Option<ExecutionNodeRef>,
+) -> Option<RequestInvocation> {
+    Some(match name {
         "wget" => {
-            let info = wget_flow_info(words);
-            (
-                info.body_value_arguments,
-                info.header_arguments,
-                info.config_arguments,
-                info.output_value_arguments,
-            )
+            let info = wget_flow_info(words, builder.wget_option_order(execution))?;
+            RequestInvocation {
+                execution,
+                body: info.body_value_arguments,
+                headers: info.header_arguments,
+                config: info.config_arguments,
+                output: info.output_value_arguments,
+                trace: None,
+            }
         }
         _ => {
             let info = curl_flow_info(words);
-            (
-                info.body_value_arguments,
-                info.header_arguments,
-                info.config_arguments,
-                info.output_value_arguments,
-            )
+            RequestInvocation {
+                execution,
+                body: info.body_value_arguments,
+                headers: info.header_arguments,
+                config: info.config_arguments,
+                output: info.output_value_arguments,
+                trace: info.trace,
+            }
         }
-    }
+    })
 }
 
 /// The curl/wget invocations this command runs: the command itself when it is
@@ -295,28 +340,21 @@ fn request_flow_indices(name: &str, words: &[Word]) -> (Vec<u32>, Vec<u32>, Vec<
 /// indices are read from its own modeled argv and mapped back to the outer
 /// words through the forwarding the wrapper recorded, so a body substitution
 /// that reaches any of them is bound to that invocation's upload alone.
-fn request_invocations(
+pub(in crate::shell) fn request_invocations(
     builder: &PlanBuilder,
-    converted: &[Converted],
+    words: &[Word],
     execution: Option<ExecutionNodeRef>,
     eff_start: usize,
     eff_end: usize,
 ) -> Vec<RequestInvocation> {
     let mut requests = Vec::new();
-    if let Some(name) = converted
+    if let Some(name) = words
         .first()
-        .and_then(|head| head.word.as_literal())
+        .and_then(Word::as_literal)
         .and_then(request_flow_name)
+        && let Some(request) = request_invocation(builder, name, words, execution)
     {
-        let words = converted.iter().map(|c| c.word.clone()).collect::<Vec<_>>();
-        let (body, headers, config, output) = request_flow_indices(name, &words);
-        requests.push(RequestInvocation {
-            execution,
-            body,
-            headers,
-            config,
-            output,
-        });
+        requests.push(request);
     }
     // A nested request's indices only map back to the outer words when the
     // outer command has an execution to attribute the forwarding to.
@@ -347,19 +385,32 @@ fn request_invocations(
             .iter()
             .map(|word| Word::literal(word.clone()))
             .collect::<Vec<_>>();
-        let (body, headers, config, output) = request_flow_indices(name, &words);
+        let Some(mut request) = request_invocation(builder, name, &words, Some(child)) else {
+            continue;
+        };
+        if request.trace.is_some()
+            && let Some(node) = builder.execution_at(child)
+        {
+            // Trace eligibility depends on the actual value shape. The
+            // displayed argv can spell a symbolic file selector as text.
+            let words: Vec<_> = node.argv.iter().map(argument_word).collect();
+            request.trace = curl_flow_info(&words).trace;
+        }
         let map = |indices: Vec<u32>| {
             indices
                 .into_iter()
                 .filter_map(|index| builder.forwarded_argument_root(effect, index, outer))
                 .collect::<Vec<_>>()
         };
+        if let Some(trace) = &mut request.trace {
+            trace.arguments = map(std::mem::take(&mut trace.arguments));
+        }
         requests.push(RequestInvocation {
-            execution: Some(child),
-            body: map(body),
-            headers: map(headers),
-            config: map(config),
-            output: map(output),
+            body: map(request.body),
+            headers: map(request.headers),
+            config: map(request.config),
+            output: map(request.output),
+            ..request
         });
     }
     requests

@@ -20,12 +20,17 @@ fn nah(home: &std::path::Path, runtime: &str, action: &str) -> std::process::Out
 
 #[test]
 fn unsupported_windows_lifecycle_fails_before_writing() {
-    for runtime in ["amp", "droid", "hermes", "opencode"] {
+    for runtime in ["hermes", "opencode"] {
         let home = tempfile::tempdir().unwrap();
         let before = std::fs::read_dir(home.path()).unwrap().count();
 
         let status = nah(home.path(), runtime, "status");
         assert!(status.status.success(), "{runtime}: {status:?}");
+        assert_eq!(
+            std::fs::read_dir(home.path()).unwrap().count(),
+            before,
+            "{runtime} status"
+        );
 
         for action in ["install", "uninstall"] {
             let output = nah(home.path(), runtime, action);

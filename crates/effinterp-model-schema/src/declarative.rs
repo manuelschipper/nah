@@ -7,6 +7,8 @@ use std::collections::BTreeMap;
 use effinterp_proto::{BoundaryClass, BoundaryScope, Modality, Port, SqlDialect, Subject};
 use serde::{Deserialize, Serialize};
 
+use crate::ProgramRoleDeclaration;
+
 /// Schema tag of a promoted model document.
 pub const MODEL_SCHEMA_V1: &str = "effinterp/model/v1";
 /// Schema tag of a candidate model document before promotion.
@@ -248,6 +250,8 @@ pub struct CommandDeclaration {
     pub protected_control: bool,
     pub id: String,
     pub commands: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub program_roles: Vec<ProgramRoleDeclaration>,
     /// Shared argv grammar for a language launcher whose source semantics stay
     /// in the named Rust frontend.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -419,6 +423,10 @@ pub struct FlagDeclaration {
     pub named_value: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     pub boolean: bool,
+    /// Match-kind name for a flag that enables locale-dependent case folding.
+    /// It records a fact, independently of effects and rule conditions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub case_insensitive_match_kind: Option<String>,
     /// A long value option whose value may be omitted, as Symfony Console's
     /// `VALUE_OPTIONAL`: it takes the next word only when that word does not
     /// start with `-`, and is otherwise given without a value.
@@ -890,6 +898,9 @@ pub struct TailOptionExceptDeclaration {
 pub struct EffectDeclaration {
     pub operation: String,
     pub resource: ResourceDeclaration,
+    /// A build input whose code is selectable from an earlier extraction.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archive_project_input: Option<ArchiveProjectInput>,
     #[serde(
         default = "default_request_assurance",
         skip_serializing_if = "is_conservative_request_assurance"
@@ -899,6 +910,14 @@ pub struct EffectDeclaration {
     pub attributes: BTreeMap<String, AttributeDeclaration>,
     #[serde(default = "default_modality")]
     pub modality: Modality,
+}
+
+/// How an extracted input supplies code to the selected project operation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ArchiveProjectInput {
+    File,
+    PythonProject,
 }
 
 fn is_conservative_request_assurance(value: &effinterp_proto::RequestAssurance) -> bool {
@@ -1262,9 +1281,9 @@ pub struct UnsupportedArgumentsDeclaration {
     pub domains: Vec<String>,
     pub unknown_flags: bool,
     /// The command exits with a usage error when it is handed an option it does
-    /// not define, so an unknown option leaves no effect and nothing
-    /// unresolved. Effects stay suppressed either way; this only says the
-    /// outcome is known rather than undisclosed.
+    /// not define. The model's option list may lag the command's, so the
+    /// effects the known words name stay; this records the refusal as
+    /// `argument_rejection` evidence on the process.
     #[serde(default, skip_serializing_if = "is_false")]
     pub refuses_unknown_flags: bool,
     pub extra_operands: bool,

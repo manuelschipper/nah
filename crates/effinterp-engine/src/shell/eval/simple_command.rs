@@ -13,24 +13,31 @@ use effinterp_proto::{
 use crate::builder::PlanBuilder;
 use crate::control_flow::{ControlFact, SiteFacts};
 use crate::flow::Descriptor;
-use crate::models::StdinValue;
+use crate::models::{StdinFile, StdinFileRead, StdinValue};
+use crate::shell::disclosed_environment_reads::observe_xtrace_values;
 use crate::shell::lex::{ExpansionBudget, RedirKind, Seg, ShellDupTarget, WordTok};
-use crate::shell::parse::Simple;
+use crate::shell::parse::ShellSimpleCommand;
 use crate::shell::shell_env::{ArrayValue, ShellEnv};
 use crate::shell::{
     Converted, MAX_ARGV_VARIANTS, MAX_SATURATED_FUNCTION_STEPS, Redirects, Shell, StageOutcome,
-    WordExpansion, lex, parse,
+    WordExpansion, converted_bytes, lex, parse,
 };
 use crate::word::{Word, WordPart};
 
-use super::command_substitution::one_word_quoted_expansion;
-use super::redirection::{
-    copied_file_source, descriptor_path, predict_copied_output, predict_descriptor_output,
-    predict_redirected_output, redirected_descriptors, redirected_file,
+use super::builtin_options::rejected_builtin_options;
+use super::command_substitution::{
+    direct_cache_stdout_program, one_word_quoted_expansion, spelled_text,
 };
-use super::variable_binding::bind_var;
-use super::word_expansion::{effective_ifs, ifs_joined_fields};
+use super::obfuscated_command::proved_head_paths;
+use super::redirection::{
+    copied_file_source, descriptor_path, mark_embedded_output, predict_copied_output,
+    predict_descriptor_output, predict_redirected_output, redirected_descriptors, redirected_file,
+    spelled_output,
+};
+use super::variable_binding::bind_scalar_variable;
+use super::word_expansion::field_splitting::{effective_ifs, ifs_joined_fields};
 use super::{assigns_default, command_wrapper_operand, exec_operands, literal_output};
+use crate::shell::captured_file::{captured_file_path, here_string_capture};
 
 /// `literal_output` for a stage whose `echo` or `printf` arguments may hold
 /// text the shell supplies, kept as unknown parts of the output.
@@ -78,13 +85,14 @@ impl Shell<'_> {
         &self,
         builder: &mut PlanBuilder,
         env: &mut ShellEnv,
-        cmd: &Simple,
+        cmd: &ShellSimpleCommand,
         persist: bool,
         conditional: bool,
         guarded: bool,
         piped_stdin: Option<StdinValue>,
-        stdout_consumed: bool,
+        piped_stdout: bool,
     ) -> StageOutcome {
+        let stdout_consumed = piped_stdout || env.stdout_consumed;
         let initial_effect_start = builder.effects_len();
         // A compound command's redirections stay open for its body, which
         // the walker runs next and then restores.
@@ -153,12 +161,24 @@ impl Shell<'_> {
             }
         }
 
+        if name.as_deref() == Some("[[") {
+            self.record_conditional_locale_matches(builder, env, &cmd.words);
+        } else if self.zsh_case_flag_after(builder, cmd.span.end) {
+            self.record_shell_locale_match(
+                builder,
+                env,
+                cmd.span,
+                "zsh_case_flag",
+                crate::locale_match::LocaleCategory::CharacterType,
+            );
+        }
         // Candidate argv lists: usually one; an ambiguous array splice in the
         // words yields one per possible value.
         let command_redirects = std::mem::replace(
             &mut env.command_redirects,
             redirected_descriptors(&cmd.redirs),
         );
+        env.failed_expansion = false;
         let WordExpansion {
             mut variants,
             overflowed,
@@ -171,6 +191,52 @@ impl Shell<'_> {
             true,
         );
         env.command_redirects = command_redirects;
+        // Bash expands every word before it runs the command, and an
+        // expansion that fails runs nothing of it.
+        if std::mem::take(&mut env.failed_expansion) {
+            return StageOutcome {
+                terminates: None,
+                execution: None,
+                words: Vec::new(),
+                argument_producers: Vec::new(),
+                stdin_producers: Vec::new(),
+                command_boundaries: 0..0,
+                unquoted_substitutions: Vec::new(),
+                name,
+                model_eligible: false,
+                stdin: None,
+                stdout: None,
+                redirs: Redirects::default(),
+            };
+        }
+        if let Some(head) = cmd.words.first()
+            && let Some(paths) = proved_head_paths(builder, env, head, &variants)
+            && paths.len() > 1
+            && paths.len() * variants.len() <= MAX_ARGV_VARIANTS
+            && self.charge(
+                builder,
+                (paths.len() * variants.len()) as u64,
+                variants.iter().flatten().map(converted_bytes).sum::<u64>() * paths.len() as u64
+                    + paths.iter().map(|path| 2 * path.len() as u64).sum::<u64>()
+                        * variants.len() as u64,
+                head.span,
+            )
+        {
+            // Keep the interpreter and filesystem effects of each possible
+            // launch, with the original argv and input stream for that path.
+            variants = variants
+                .iter()
+                .flat_map(|variant| {
+                    paths.iter().map(move |path| {
+                        let mut variant = variant.clone();
+                        variant[0].word = Word::literal(path.clone());
+                        variant[0].raw.clone_from(path);
+                        variant[0].alts.clear();
+                        variant
+                    })
+                })
+                .collect();
+        }
         if persist {
             for converted in variants.iter_mut().flatten() {
                 self.apply_pending_assigns(builder, env, converted, conditional, guarded);
@@ -199,10 +265,14 @@ impl Shell<'_> {
             let mut prefix = env.clone();
             let mut defaults = Vec::new();
             for assignment in &cmd.assignments {
-                let mut value = self.convert(builder, &mut prefix, &assignment.value, false, true);
+                let mut value =
+                    self.convert_word(builder, &mut prefix, &assignment.value, false, true);
                 defaults.push(value.clone());
                 self.apply_pending_assigns(builder, &mut prefix, &mut value, conditional, guarded);
-                bind_var(
+                if prefix.xtrace {
+                    observe_xtrace_values(builder, &prefix, value.producers.iter());
+                }
+                bind_scalar_variable(
                     builder,
                     &mut prefix,
                     assignment.name.clone(),
@@ -233,6 +303,7 @@ impl Shell<'_> {
         // command's here-bodies keep them.
         let assigns = persist
             && (cmd.compound_redirects || variants.iter().any(|variant| !variant.is_empty()));
+        let redirections_from = builder.source_write_count();
         for (redir_index, redir) in cmd.redirs.iter().enumerate() {
             let fd = redir.fd.unwrap_or(0);
             match redir.kind {
@@ -250,7 +321,7 @@ impl Shell<'_> {
                         let charged = self.nest.budget.try_charge_heredoc_expansion();
                         debug_assert!(charged);
                     }
-                    let mut converted = self.convert(builder, env, &token, false, true);
+                    let mut converted = self.convert_word(builder, env, &token, false, true);
                     if assigns {
                         self.apply_pending_assigns(
                             builder,
@@ -269,6 +340,10 @@ impl Shell<'_> {
                         let mut provenance = vec![self.span_node(builder, heredoc.body_span)];
                         provenance.extend(converted.assign_nodes);
                         stdin = Some(StdinValue {
+                            spelled: !truncated
+                                && self.spells_subject()
+                                && spelled_text(&token).is_some(),
+                            captured_file: None,
                             paths: None,
                             piped: false,
                             file: None,
@@ -281,7 +356,7 @@ impl Shell<'_> {
                 }
                 RedirKind::HereString => {
                     if let Some(target) = &redir.target {
-                        let mut converted = self.convert(builder, env, target, false, true);
+                        let mut converted = self.convert_word(builder, env, target, false, true);
                         if assigns {
                             self.apply_pending_assigns(
                                 builder,
@@ -303,6 +378,18 @@ impl Shell<'_> {
                             let mut provenance = vec![self.span_node(builder, target.span)];
                             provenance.extend(converted.assign_nodes);
                             stdin = Some(StdinValue {
+                                spelled: self.spells_subject() && spelled_text(target).is_some(),
+                                // `<<< "$(cat FILE)"` supplies FILE's text.
+                                captured_file: here_string_capture(
+                                    env,
+                                    &target.segs,
+                                    redir_index,
+                                    redirections_from,
+                                    converted.expanded_writes,
+                                    self.nest,
+                                    builder,
+                                )
+                                .map(Box::new),
                                 paths: None,
                                 piped: false,
                                 file: None,
@@ -323,18 +410,13 @@ impl Shell<'_> {
                         && let Some(target) = &redir.target
                         && matches!(target.segs.as_slice(), [Seg::ProcSub { .. }])
                     {
-                        let converted = self.convert(builder, env, target, true, true);
+                        let converted = self.convert_word(builder, env, target, true, true);
                         stdin_producers = converted.producers.clone();
                         env.dispatch_stdin
                             .converted_targets
                             .insert((target.span.start, target.span.end), converted);
                     }
-                    // `read` consumes the file as unknown bytes; any other
-                    // command gets the file, which a model that runs stdin
-                    // as a script reads.
-                    let read = name.as_deref() == Some("read");
-                    // `< <(printf ...)` of fixed words supplies known text.
-                    let written = redir
+                    let substituted = redir
                         .target
                         .as_ref()
                         .and_then(|target| match target.segs.as_slice() {
@@ -344,14 +426,76 @@ impl Shell<'_> {
                             _ => None,
                         })
                         .filter(|raw| raw.starts_with("<(") && raw.ends_with(')'))
-                        .and_then(|raw| self.literal_process_output(env, &raw[2..raw.len() - 1]));
+                        .map(|raw| &raw[2..raw.len() - 1]);
+                    // `< <(printf ...)` of fixed words supplies known text.
+                    let written =
+                        substituted.and_then(|source| self.literal_process_output(env, source));
+                    // `< <(cat FILE)` supplies the file's bytes, as `< FILE` does.
+                    let captured = substituted.and_then(|source| captured_file_path(env, source));
+                    let mut file = redirected_file(redir.target.as_ref(), env.cwd_resource.clone());
+                    // `read` and `mapfile` store bytes from the file they read, so a
+                    // target that expands to one path (`< "$list"`) names it
+                    // as a static one does; the redirection reuses this
+                    // expansion.
+                    if matches!(name.as_deref(), Some("read" | "mapfile" | "readarray"))
+                        && file.as_literal().is_none()
+                        && substituted.is_none()
+                        && let Some(target) = &redir.target
+                    {
+                        let converted = self.convert_word(builder, env, target, true, true);
+                        if let Some(text) = converted.word.as_literal()
+                            && !text.is_empty()
+                            && (name.as_deref() != Some("read")
+                                || target.segs.iter().all(|seg| {
+                                    matches!(seg, Seg::Literal { .. })
+                                        || one_word_quoted_expansion(seg)
+                                })
+                                || effective_ifs(env).is_some_and(|ifs| {
+                                    !text.contains(|character: char| {
+                                        character.is_whitespace() || ifs.contains(character)
+                                    })
+                                }))
+                            && let ResourceExpr::Concrete {
+                                identity: ResourceIdentity::FsPath { path },
+                            } = crate::paths::resolve_fs_word_with_cwd(
+                                &Word::literal(text),
+                                env.cwd_resource.clone(),
+                            )
+                        {
+                            file = Box::new(Word::literal(path));
+                        }
+                        env.dispatch_stdin
+                            .converted_targets
+                            .insert((target.span.start, target.span.end), converted);
+                    }
+                    let spelled = written.as_ref().is_some_and(|(_, spelled)| *spelled);
+                    let read = (redir.kind == RedirKind::In
+                        && substituted.is_none()
+                        && file.as_literal().is_some())
+                    .then(StdinFileRead::default);
+                    let relative_target = (substituted.is_none()
+                        && file.as_literal().is_none()
+                        && matches!(env.cwd_resource, Some(ResourceExpr::Union { .. })))
+                    .then(|| super::redirection::static_path_text(redir.target.as_ref()?))
+                    .flatten();
                     stdin = Some(StdinValue {
+                        spelled,
+                        captured_file: None,
                         paths: None,
                         piped: false,
-                        file: (!read).then(|| {
-                            redirected_file(redir.target.as_ref(), env.cwd_resource.clone())
-                        }),
-                        word: written.unwrap_or_else(|| Word::new(vec![WordPart::Unknown])),
+                        file: Some(
+                            StdinFile::new(
+                                match captured {
+                                    Some(path) => Box::new(Word::literal(path)),
+                                    None => file,
+                                },
+                                read,
+                            )
+                            .with_relative_target(relative_target),
+                        ),
+                        word: written
+                            .map(|(word, _)| word)
+                            .unwrap_or_else(|| Word::new(vec![WordPart::Unknown])),
                         provenance: vec![self.span_node(builder, redir.span)],
                     });
                 }
@@ -364,6 +508,8 @@ impl Shell<'_> {
                             .get(&Descriptor::Number(source))
                             .cloned()
                             .map(|word| StdinValue {
+                                spelled: false,
+                                captured_file: None,
                                 paths: None,
                                 piped: false,
                                 file: None,
@@ -376,6 +522,27 @@ impl Shell<'_> {
                 _ => {}
             }
         }
+        // A builtin that rejects an option word is read without it.
+        if let [variant] = variants.as_mut_slice()
+            && let Some(head) = name.as_deref()
+            && !env.functions.contains_key(head)
+        {
+            // `command` and `builtin` run the builtin their operand names. A
+            // program named by its path is not the builtin: GNU printf reads
+            // its first word as the format, whatever it starts with.
+            let (builtin, offset) =
+                match (head, variant.get(1).and_then(|word| word.word.as_literal())) {
+                    ("command" | "builtin", Some(builtin)) => (builtin, 1),
+                    (head, _) => (head, 0),
+                };
+            let builtin = builtin.to_owned();
+            let rejected = rejected_builtin_options(&builtin, &variant[offset..]);
+            // The walk models the builtin itself, so it is read without the
+            // words as the command without them is, with nothing left open.
+            for index in rejected.iter().rev() {
+                variant.remove(offset + *index);
+            }
+        }
         // Runtimes launched by expansions so far are not this command's own.
         builder.control_mark();
         let Some(converted) = variants.iter().find(|variant| !variant.is_empty()) else {
@@ -385,7 +552,6 @@ impl Shell<'_> {
                 env.compound_stdin = Some((stdin, stdin_producers));
             }
             // A command with no retained words may still contain assignments.
-            // A conditional assignment may not run, so it widens to unknown.
             return self.no_command(
                 builder,
                 env,
@@ -397,6 +563,13 @@ impl Shell<'_> {
                 &here_contents,
             );
         };
+        if env.xtrace {
+            observe_xtrace_values(
+                builder,
+                env,
+                converted.iter().flat_map(|word| &word.producers),
+            );
+        }
         env.dispatch_stdin.producers = stdin_producers.clone();
         let command_boundaries = builder.boundaries_len();
         // `exec` that replaces no program leaves its redirections on the shell,
@@ -409,9 +582,10 @@ impl Shell<'_> {
                 .and_then(parse::command_name_text)
                 .as_deref()
                 == Some("exec")
-            && converted
-                .get(exec_head..)
-                .is_some_and(|words| exec_operands(words).is_none());
+            && converted.get(exec_head..).is_some_and(|words| {
+                let operands = exec_operands(words);
+                operands.start.is_none() && !operands.rejected && !operands.help
+            });
         if matches!(
             cmd.words[0].segs.as_slice(),
             [Seg::Env { .. }]
@@ -432,7 +606,7 @@ impl Shell<'_> {
                 ) {
                     None
                 } else {
-                    parse::literal_text(tok).or_else(|| {
+                    parse::unquoted_literal_text(tok).or_else(|| {
                         converted
                             .first()
                             .and_then(|converted| head_program_name(&converted.word))
@@ -449,6 +623,7 @@ impl Shell<'_> {
             None
         };
         self.emit_obfuscated_command_effect(builder, env, cmd, &variants);
+        self.emit_data_command_effect(builder, env, cmd, &variants);
         let mut execution = None;
         let mut model_eligible = true;
         let mut dispatched_variants = 0usize;
@@ -456,6 +631,11 @@ impl Shell<'_> {
         let mut terminating_variants = 0;
         // What each argv proves about reaching later commands.
         let mut calls = Vec::with_capacity(variants.len());
+        let script_reads_from = builder.script_read_count();
+        // Bash starts a redirection target's process substitution before the
+        // command runs; the walk expands the target after it.
+        let code_reads_from = builder.code_read_count();
+        let deferred_from = env.deferred.len();
         // Only the top-level shell's unredirected final stdout is a proven
         // listing sink. Even an ordinary filename can feed a later consumer.
         let stdout_unconsumed = self.depth == 0
@@ -465,12 +645,17 @@ impl Shell<'_> {
             && cmd.redirs.is_empty()
             && name
                 .as_deref()
-                .is_some_and(|name| !env.functions.contains_key(name))
-            && !env.functions.contains_key("find")
-            && !env.aliases.contains_key("find");
+                .is_some_and(|name| !env.functions.contains_key(name));
+        let parent_stdout_redirected = builder.stdout_redirected;
+        builder.stdout_redirected = crate::flow::stdout_is_redirected(
+            &env.redirections,
+            &crate::shell::build_redirections(&cmd.redirs),
+            piped_stdout,
+            parent_stdout_redirected || env.stdout_channel.is_some(),
+        );
         for variant in variants.iter().filter(|variant| !variant.is_empty()) {
-            let literal_name =
-                first_retained_token.and_then(|index| parse::literal_text(&cmd.words[index]));
+            let literal_name = first_retained_token
+                .and_then(|index| parse::unquoted_literal_text(&cmd.words[index]));
             let variant_name = if matches!(
                 cmd.words[0].segs.as_slice(),
                 [Seg::Env { .. }]
@@ -496,12 +681,15 @@ impl Shell<'_> {
             // an action such as -exec. Tests and options only decide which
             // names are listed.
             builder.stdout_unconsumed = stdout_unconsumed
-                && crate::models::find_only_lists(
+                && crate::models::find_listing_program(
                     &variant
                         .iter()
                         .map(|arg| arg.word.clone())
                         .collect::<Vec<_>>(),
-                );
+                )
+                .is_some_and(|program| {
+                    !env.functions.contains_key(program) && !env.aliases.contains_key(program)
+                });
             env.stdout_consumed = !builder.stdout_unconsumed;
             let (variant_execution, termination, facts, variant_model_eligible) = self
                 .dispatch_argv(
@@ -525,6 +713,7 @@ impl Shell<'_> {
             terminates = termination;
             calls.push(facts);
         }
+        builder.stdout_redirected = parent_stdout_redirected;
         env.dispatch_stdin.producers.clear();
         let command_boundaries = command_boundaries..builder.boundaries_len();
         if terminating_variants != variants.len() {
@@ -549,7 +738,7 @@ impl Shell<'_> {
         } else if self.structural_saturated(builder, env) {
             Redirects::default()
         } else {
-            self.redirects(
+            let redirects = self.redirects(
                 builder,
                 env,
                 cmd,
@@ -560,8 +749,73 @@ impl Shell<'_> {
                 &here_contents,
                 execution,
                 initial_effect_start,
-            )
+            );
+            builder.note_script_reads_rewritten(
+                script_reads_from,
+                &redirects.target_writes,
+                |resource, path| self.nest.source_mutation_may_alias(resource, path),
+            );
+            for process in env.deferred.iter_mut().skip(deferred_from) {
+                process.code_reads_from = process.code_reads_from.min(code_reads_from);
+            }
+            redirects
         };
+        if let Some(file) = stdin.as_ref().and_then(|stdin| stdin.file.as_ref())
+            && let Some(read) = &file.read
+        {
+            let evidence = read.evidence.take();
+            if model_eligible && !evidence.is_empty()
+                && let Some(path) = file.as_literal()
+                && let Some(effect) = crate::flow::stdin_file_read(&redirs.flows, read.pipe_source)
+                && builder.effect_operation(effect as usize) == Some("filesystem.read")
+                && matches!(builder.effect_resource(effect as usize),
+                    Some(ResourceExpr::Concrete { identity: ResourceIdentity::FsPath { path: resource } })
+                    if resource == path)
+                // Shell redirects open their targets before awk reads stdin.
+                && redirs.target_writes.iter().all(|(_, writes)| writes.is_empty())
+                && redirs.flows.iter().all(|redir| {
+                    if redir.write_effect.is_some() {
+                        redir.writes(builder).all(|write| builder.effect_resource(write as usize)
+                            .is_some_and(|resource| !self.nest.source_mutation_may_alias(resource, path)))
+                    } else {
+                        !matches!(redir.role, crate::flow::RedirRole::Out
+                            | crate::flow::RedirRole::Append | crate::flow::RedirRole::ReadWrite)
+                    }
+                })
+            {
+                builder.extend_effect_evidence(effect as usize, evidence);
+            }
+        }
+        // A command read without an option its program rejects writes and
+        // passes on what the command without it does (`exec::rejected_words`),
+        // so what follows reads its words without that option.
+        let read_without = converted
+            .iter()
+            .skip(1)
+            .any(|word| {
+                word.word
+                    .as_literal()
+                    .is_some_and(|text| text.starts_with('-'))
+            })
+            .then(|| {
+                let words = converted
+                    .iter()
+                    .map(|word| word.word.clone())
+                    .collect::<Vec<_>>();
+                crate::exec::stage_reading_without(
+                    builder,
+                    &words,
+                    initial_effect_start as u32..builder.effects_len() as u32,
+                )
+            })
+            .flatten()
+            .map(|(_, positions)| {
+                positions
+                    .iter()
+                    .map(|position| converted[*position as usize].clone())
+                    .collect::<Vec<_>>()
+            });
+        let read_words = read_without.as_deref().unwrap_or(converted);
         let exact_output_builtin = name.as_ref().is_some_and(|name| {
             !env.functions.contains_key(name) && !env.disabled_builtins.contains(name)
         });
@@ -575,15 +829,34 @@ impl Shell<'_> {
             == 1
             && exact_output_builtin
         {
+            let spelled = spelled_output(
+                self.spells_subject(),
+                cmd,
+                name.as_deref(),
+                read_words,
+                stdin.as_ref(),
+            );
             predict_redirected_output(
                 builder,
                 self.nest,
                 env,
                 cmd,
                 name.as_deref(),
-                converted,
+                read_words,
                 stdin.as_ref(),
-                &redirs.binds,
+                &redirs.flows,
+                spelled,
+            );
+            let command = self.span_node(builder, cmd.span);
+            mark_embedded_output(
+                builder,
+                self.nest,
+                cmd,
+                name.as_deref(),
+                read_words,
+                stdin.as_ref(),
+                &redirs.flows,
+                builder.source_from_subject(Some(command)),
             );
         }
         if !persist_fds {
@@ -595,7 +868,7 @@ impl Shell<'_> {
             .then(|| {
                 literal_output(
                     name.as_deref(),
-                    converted,
+                    read_words,
                     stdin.as_ref(),
                     self.nest.limits.max_source_bytes,
                 )
@@ -607,21 +880,62 @@ impl Shell<'_> {
                 &env.redirections,
                 &redirs.flows,
                 output.as_deref(),
+                spelled_output(
+                    self.spells_subject(),
+                    cmd,
+                    name.as_deref(),
+                    read_words,
+                    stdin.as_ref(),
+                ),
             );
         }
+        let captured = env.pid_output.captures(&env.redirections);
         let stdout = if !overflowed
             && variants.len() == 1
-            && redirs
+            && (redirs
                 .flows
                 .iter()
-                .chain(&env.redirections)
                 .all(|redir| redir.fd != Descriptor::Number(1) && !redir.both)
+                || env.pid_output.active()
+                    && !stdout_consumed
+                    && name.as_deref().is_some_and(|name| {
+                        matches!(name, "echo" | "printf") && !env.may_redefine(name)
+                    })
+                    && super::super::job_values::fixed_output_redirections(cmd)
+                    && crate::flow::stdout_destination(&env.redirections, &redirs.flows)
+                        == crate::flow::StdoutDestination::Stdout)
+            && (captured
+                || env
+                    .redirections
+                    .iter()
+                    .all(|redir| redir.fd != Descriptor::Number(1) && !redir.both))
             && exact_output_builtin
         {
-            let (producer, words) = command_operand_producer(name.as_deref(), converted);
+            let (producer, words) = command_operand_producer(name.as_deref(), read_words);
+            let spelled = spelled_output(
+                self.spells_subject(),
+                cmd,
+                producer,
+                read_words,
+                stdin.as_ref(),
+            );
             producer
                 .filter(|producer| !env.disabled_builtins.contains(*producer))
                 .and_then(|producer| {
+                    if words[1..].iter().any(|arg| arg.word.parts.iter().any(|part| {
+                        matches!(part, WordPart::Value(value) if value.background_launch().is_some())
+                    })) && name.as_deref().is_some_and(|name| !env.may_redefine(name))
+                        && let Some(output) = literal_output::render_pid_words(
+                            Some(producer),
+                            &words[1..].iter().map(|arg| &arg.word).collect::<Vec<_>>(),
+                            self.nest.limits.max_source_bytes,
+                        )
+                    {
+                        return Some(output);
+                    }
+                    if captured {
+                        return None;
+                    }
                     // Supplied text stays an unknown part of the output only
                     // where quoting keeps it within one argument.
                     if cmd.words.iter().all(|word| {
@@ -647,7 +961,8 @@ impl Shell<'_> {
                         .or_else(|| {
                             // Every word before the last is one argument, so
                             // the leading converted words are those arguments
-                            // however many words the last one becomes.
+                            // however many words the last one becomes, unless
+                            // a word was left out before them.
                             let (_, before) = cmd.words.split_last()?;
                             let fixed = before
                                 .iter()
@@ -659,8 +974,13 @@ impl Shell<'_> {
                                     segment => one_word_quoted_expansion(segment),
                                 })
                                 .then(|| {
-                                    let wrapper = converted.len() - words.len();
-                                    converted.get(wrapper + 1..before.len())
+                                    let wrapper = read_words.len() - words.len();
+                                    read_words.get(wrapper + 1..before.len()).filter(|fixed| {
+                                        fixed
+                                            .iter()
+                                            .zip(&before[wrapper + 1..])
+                                            .all(|(word, token)| word.span == token.span)
+                                    })
                                 })??;
                             literal_output::render_printf_open_tail(
                                 Some(producer),
@@ -672,13 +992,15 @@ impl Shell<'_> {
                 })
                 .map(|word| {
                     let mut provenance = vec![self.span_node(builder, cmd.span)];
-                    for word in converted {
+                    for word in read_words {
                         provenance.extend(word.assign_nodes.iter().copied());
                     }
                     if let Some(stdin) = &stdin {
                         provenance.extend(stdin.provenance.iter().copied());
                     }
                     StdinValue {
+                        spelled: spelled && word.as_literal().is_some(),
+                        captured_file: None,
                         paths: None,
                         piped: true,
                         file: None,
@@ -691,7 +1013,6 @@ impl Shell<'_> {
         };
         let stdout = stdout.or_else(|| {
             if overflowed
-                || !model_eligible
                 || variants.len() != 1
                 || !redirs
                     .flows
@@ -701,19 +1022,29 @@ impl Shell<'_> {
             {
                 return None;
             }
-            if exact_output_builtin && output_ends_at_line_boundary(name.as_deref(), converted) {
+            if !model_eligible {
+                // A known PATH candidate can supply a conditional selection
+                // even when the command as a whole has unknown output.
+                let paths = builder.stdout_paths(execution?)?.clone();
+                paths.condition.as_ref()?;
+                return Some(StdinValue::piped_paths(paths, self.span_node(builder, cmd.span)));
+            }
+            if exact_output_builtin && output_ends_at_line_boundary(name.as_deref(), read_words) {
                 return Some(StdinValue {
+                    spelled: false,
+                    captured_file: None,
                     piped: true,
                     file: None,
                     word: Word::new(vec![WordPart::Unknown, WordPart::Literal("\n".into())]),
-                    paths: None,
+                    // The names a filtered listing still holds.
+                    paths: execution.and_then(|execution| builder.stdout_paths(execution).cloned()),
                     provenance: vec![self.span_node(builder, cmd.span)],
                 });
             }
             // `cat FILE` writes that file's bytes unchanged, so a client
             // that runs its stdin as a script reads the file, as with `< FILE`.
             if exact_output_builtin
-                && let [program, operand] = converted.as_slice()
+                && let [program, operand] = read_words
                 && program.word.as_literal() == Some("cat")
                 && let Some(operand) = operand.word.as_literal()
                 && !operand.starts_with('-')
@@ -724,22 +1055,96 @@ impl Shell<'_> {
                     env.cwd_resource.clone(),
                 )
             {
+                let read = cmd.redirs.is_empty().then(|| {
+                    (initial_effect_start..builder.effects_len()).find(|&effect| {
+                        builder.effect_execution(effect) == execution
+                            && builder.effect_operation(effect) == Some("filesystem.read")
+                            && matches!(builder.effect_resource(effect),
+                                Some(ResourceExpr::Concrete { identity: ResourceIdentity::FsPath { path: read } })
+                                if read == &path)
+                    })
+                }).flatten().map(|source| StdinFileRead {
+                    pipe_source: Some(source as u32),
+                    ..Default::default()
+                });
+                let word = if env.jobs.last.is_some()
+                    && builder.has_written_background_pid
+                    && builder.pid_file_mutations_are_known()
+                    && !env.may_redefine("cat")
+                    && let crate::builder::WrittenSource::BackgroundPid(launch, newlines) = builder
+                        .written_source(&path, |resource, path| {
+                            self.nest.source_mutation_may_alias(resource, path)
+                        }) {
+                    let mut parts = vec![WordPart::Value(ResourceExpr::background_pid(launch))];
+                    if newlines > 0 {
+                        parts.push(WordPart::Literal("\n".repeat(newlines)));
+                    }
+                    Word::new(parts)
+                } else {
+                    Word::new(vec![WordPart::Unknown])
+                };
                 return Some(StdinValue {
+                    spelled: false,
+                    captured_file: None,
                     piped: true,
-                    file: Some(Box::new(Word::literal(path))),
-                    word: Word::new(vec![WordPart::Unknown]),
+                    file: Some(StdinFile::new(Box::new(Word::literal(path)), read)),
+                    word,
+                    paths: None,
+                    provenance: vec![self.span_node(builder, cmd.span)],
+                });
+            }
+            let (producer, words) = command_operand_producer(name.as_deref(), read_words);
+            if stdout_consumed
+                && self.nest.path_platform == effinterp_proto::PathPlatform::Posix
+                && let Some(producer @ ("readlink" | "realpath")) = producer
+                && name.as_deref().is_some_and(|head| {
+                    !env.expand_aliases
+                        || !env.unread_alias_names
+                            && !env.unread_aliases.contains(head)
+                            && self.alias_expansion(env, head, cmd.span).is_none()
+                })
+            {
+                let args = words[1..]
+                    .iter()
+                    .map(|arg| arg.word.clone())
+                    .collect::<Vec<_>>();
+                let span = self.span_node(builder, cmd.span);
+                if let Some((text, observed)) = crate::models::coreutils::resolved_link_stdout(
+                    builder,
+                    producer,
+                    &args,
+                    env.cwd_resource.clone(),
+                    &[span],
+                ) {
+                    return Some(StdinValue {
+                        spelled: false,
+                        captured_file: None,
+                        piped: true,
+                        file: None,
+                        word: Word::literal(text),
+                        paths: None,
+                        provenance: vec![span, observed],
+                    });
+                }
+            }
+            // A program that proves the exact text it prints, such as a
+            // Python key read of a data file, writes those bytes.
+            if let Some(text) = builder.printed_text(
+                execution?,
+                direct_cache_stdout_program(env, cmd).as_deref(),
+            ) {
+                return Some(StdinValue {
+                    spelled: false,
+                    captured_file: None,
+                    piped: true,
+                    file: None,
+                    word: Word::literal(text),
                     paths: None,
                     provenance: vec![self.span_node(builder, cmd.span)],
                 });
             }
             let paths = builder.stdout_paths(execution?).cloned()?;
-            Some(StdinValue {
-                piped: true,
-                file: None,
-                word: Word::new(vec![WordPart::Unknown]),
-                paths: Some(paths),
-                provenance: vec![self.span_node(builder, cmd.span)],
-            })
+            Some(StdinValue::piped_paths(paths, self.span_node(builder, cmd.span)))
         });
         // The builtin `exit` and `return` write nothing to stdout, so the
         // bytes a pipe has already carried stay known; a function or alias
@@ -758,7 +1163,7 @@ impl Shell<'_> {
                 Descriptor::Number(1),
             )
         {
-            let (producer, words) = command_operand_producer(name.as_deref(), converted);
+            let (producer, words) = command_operand_producer(name.as_deref(), read_words);
             let output = (!conditional && variants.len() == 1 && exact_output_builtin)
                 .then(|| {
                     producer
@@ -774,14 +1179,23 @@ impl Shell<'_> {
                 })
                 .flatten()
                 .filter(|output| !output.contains('\0'));
+            let output_spelled = output.is_some()
+                && spelled_output(
+                    self.spells_subject(),
+                    cmd,
+                    producer,
+                    read_words,
+                    stdin.as_ref(),
+                );
             let mut channels = env.channel_bytes.borrow_mut();
             if let Some(bytes) = channels.get_mut(&channel)
-                && let Some(word) = bytes
+                && let Some((word, spelled)) = bytes
             {
+                *spelled &= output_spelled;
                 let line_boundary = output.is_none()
                     && model_eligible
                     && exact_output_builtin
-                    && output_ends_at_line_boundary(name.as_deref(), converted);
+                    && output_ends_at_line_boundary(name.as_deref(), read_words);
                 let part = output.map(WordPart::Literal).unwrap_or(WordPart::Unknown);
                 let size = match &part {
                     WordPart::Literal(text) => text.len(),
@@ -814,7 +1228,9 @@ impl Shell<'_> {
         // The stage belongs to the invoked program after a shell builtin
         // removes its own options, so model ports use that program's argv.
         let converted = match name.as_deref() {
-            Some("exec") => exec_operands(converted).map(|start| &converted[start..]),
+            Some("exec") => exec_operands(converted)
+                .start
+                .map(|start| &converted[start..]),
             Some("command") => command_wrapper_operand(converted),
             _ => None,
         }
@@ -1022,7 +1438,7 @@ impl Shell<'_> {
     pub(in crate::shell) fn register_control(
         &self,
         builder: &mut PlanBuilder,
-        cmd: &Simple,
+        cmd: &ShellSimpleCommand,
         redir_binds: &[(Option<u32>, Option<u32>)],
         mut facts: SiteFacts,
     ) {
@@ -1082,7 +1498,7 @@ fn command_operand_producer<'a>(
 
 /// The text of a word made only of literal parts and captured output with a
 /// literal value.
-fn captured_literal_text(word: &Word) -> Option<String> {
+pub(super) fn captured_literal_text(word: &Word) -> Option<String> {
     word.parts
         .iter()
         .map(|part| match part {
@@ -1116,9 +1532,14 @@ pub(super) fn substituted_head(tok: &WordTok) -> bool {
 /// options, which run the next word as a builtin in this shell.
 fn command_prefix_len(words: &[WordTok]) -> usize {
     let mut index = 0;
-    while words.get(index).and_then(parse::literal_text).as_deref() == Some("command") {
+    while words
+        .get(index)
+        .and_then(parse::unquoted_literal_text)
+        .as_deref()
+        == Some("command")
+    {
         index += 1;
-        while let Some(option) = words.get(index).and_then(parse::literal_text) {
+        while let Some(option) = words.get(index).and_then(parse::unquoted_literal_text) {
             match option.as_str() {
                 "-p" => index += 1,
                 "--" => {

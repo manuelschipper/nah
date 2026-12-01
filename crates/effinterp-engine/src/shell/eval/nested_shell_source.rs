@@ -6,7 +6,7 @@
 
 use effinterp_proto::{ExecutionNodeRef, Subject};
 
-use crate::builder::PlanBuilder;
+use crate::builder::{PlanBuilder, SourceAuthorship};
 use crate::nest::Transition;
 use crate::shell::lex::ShellSpan;
 use crate::shell::shell_env::ShellEnv;
@@ -22,7 +22,8 @@ impl Shell<'_> {
         env: &mut ShellEnv,
         source: &str,
         span: ShellSpan,
-        mode: NestedShellMode,
+        mode: NestedShellMode<'_>,
+        authorship: Option<SourceAuthorship>,
     ) -> Option<ExecutionNodeRef> {
         let span_node = self.span_node(builder, span);
         if self.structural_saturated(builder, env) {
@@ -70,8 +71,13 @@ impl Shell<'_> {
             };
             if let Some(scope) = scope {
                 let mut child = self.saturated_substitution_env(env, source)?;
-                if matches!(mode, NestedShellMode::Capture) {
+                if matches!(mode, NestedShellMode::Capture(_)) {
                     child.capture_stdout();
+                }
+                if matches!(mode, NestedShellMode::Deferred) {
+                    for entry in child.vars.values_mut() {
+                        entry.conditional_word = None;
+                    }
                 }
                 analyze_shell_at(
                     builder,
@@ -91,10 +97,13 @@ impl Shell<'_> {
                 cwd: env.cwd.clone(),
                 context: Default::default(),
             })
+            .source_authorship(
+                authorship.unwrap_or_else(|| builder.source_from_subject(Some(span_node)).into()),
+            )
             .cwd(env.cwd_resource.clone(), env.cwd_node)
             .streams({
                 let mut streams = builder.inherited_execution_streams();
-                if matches!(mode, NestedShellMode::Capture) {
+                if matches!(mode, NestedShellMode::Capture(_)) {
                     streams.stdout = None;
                 }
                 streams
@@ -117,8 +126,16 @@ impl Shell<'_> {
             env.anchor_new_aliases(&aliases, span.end);
         } else {
             let mut child = self.child_env(env);
-            if matches!(mode, NestedShellMode::Capture) {
+            if matches!(mode, NestedShellMode::Capture(_)) {
                 child.capture_stdout();
+                child.pid_output = Default::default();
+            }
+            if matches!(mode, NestedShellMode::Deferred) {
+                // A trap reads bindings at signal time, which may be later
+                // than the assignment that reaches the registration.
+                for entry in child.vars.values_mut() {
+                    entry.conditional_word = None;
+                }
             }
             analyze_shell_with_env(
                 builder,
@@ -128,6 +145,9 @@ impl Shell<'_> {
                 Some(nested_scope),
                 self.depth + 1,
             );
+            if let NestedShellMode::Capture(Some(value)) = mode {
+                *value = child.pid_output.finish_capture();
+            }
         }
         frame.end(builder);
         Some(nested_execution)
@@ -136,9 +156,11 @@ impl Shell<'_> {
 
 /// How a nested shell source relates to the shell reading it: `Persist` runs
 /// it in the caller's environment, `Child` in a child environment, and
-/// `Capture` in a child whose standard output is captured.
-pub(super) enum NestedShellMode {
+/// `Capture` in a child whose standard output is captured. `Deferred` models
+/// a trap action that reads the shell later.
+pub(super) enum NestedShellMode<'a> {
     Persist,
     Child,
-    Capture,
+    Deferred,
+    Capture(Option<&'a mut Option<ExecutionNodeRef>>),
 }

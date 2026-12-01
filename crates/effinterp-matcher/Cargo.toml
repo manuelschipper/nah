@@ -9,5 +9,5 @@ publish.workspace = true
 [dependencies]
 effinterp-proto = { path = "../effinterp-proto" }
 effinterp-trace = { path = "../effinterp-trace" }
-serde = { workspace = true }
+serde = { workspace = true, features = ["rc"] }
 serde_json = { workspace = true }

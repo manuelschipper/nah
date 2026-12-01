@@ -1,0 +1,9 @@
+protects = "Nah won't let the agent send your private data out."
+
+description = '''
+`exfiltration` covers data leaving the machine: an upload that carries a
+secret or a sensitive file, an archive or upload that follows a link out of
+the folder it names, and any request to a host whose name imitates another.
+'''
+
+response = "Block. The message says what would leave the machine, and tells the agent to stop and tell the operator where the request came from."

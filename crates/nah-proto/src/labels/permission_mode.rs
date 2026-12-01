@@ -24,6 +24,39 @@ pub fn chmod_keeps_owner_access(spec: &str, directories: bool) -> bool {
             .all(|clause| clause_keeps(clause, directories))
 }
 
+/// Whether a chmod can take search permission from the directory's owner.
+pub fn chmod_removes_directory_search(spec: &str) -> bool {
+    if let Some(mode) = octal_mode(spec) {
+        return mode & 0o100 == 0;
+    }
+    symbolic_permission(
+        spec,
+        [Some(true), None, None],
+        [0o100, 0o010, 0o001],
+        |permissions| permissions.contains(['x', 'X']),
+    )
+    .is_some_and(|search| search[0] != Some(true))
+}
+
+/// Directory install applies its mode to an existing directory too. Apple
+/// install sets the entire mode it computes from zero permissions. GNU
+/// install preserves the bits a symbolic mode does not name.
+pub fn install_removes_directory_search(spec: &str, macos: bool) -> bool {
+    if !macos {
+        return chmod_removes_directory_search(spec);
+    }
+    if let Some(mode) = octal_mode(spec) {
+        return mode & 0o100 == 0;
+    }
+    symbolic_permission(
+        spec,
+        [Some(false); 3],
+        [0o100, 0o010, 0o001],
+        |permissions| permissions.contains(['x', 'X']),
+    )
+    .is_some_and(|search| search[0] != Some(true))
+}
+
 /// The value of an octal mode, however many leading zeros it is written
 /// with. `None` for anything else, and for a value with bits no mode has.
 fn octal_mode(text: &str) -> Option<u32> {
@@ -31,6 +64,21 @@ fn octal_mode(text: &str) -> Option<u32> {
         .then(|| u32::from_str_radix(text, 8).ok())
         .flatten()
         .filter(|mode| *mode <= 0o7777)
+}
+
+/// An absolute numeric mode with no execute bits cannot make a file executable.
+pub fn chmod_clears_all_execute_bits(spec: &str) -> bool {
+    octal_mode(spec.strip_prefix('=').unwrap_or(spec))
+        .is_some_and(|mode| !mode_has_execute_bits(mode))
+}
+
+/// Whether an absolute file mode sets a special privilege bit and an execute bit.
+pub fn grants_executable_privilege(mode: u32) -> bool {
+    mode & 0o6000 != 0 && mode_has_execute_bits(mode)
+}
+
+fn mode_has_execute_bits(mode: u32) -> bool {
+    mode & 0o111 != 0
 }
 
 fn grants_owner_access(mode: u32, directories: bool) -> bool {
@@ -91,6 +139,92 @@ fn clause_keeps(clause: &str, directories: bool) -> bool {
     true
 }
 
+/// Whether applying the chmod mode `spec` provably leaves its group or other
+/// users able to read what it is applied to. A numeric mode is read by its
+/// value. Symbolic clauses are applied left to right to read bits the mode
+/// does not know, the owner's included: a clause that names a class sets or
+/// clears its read, and one that copies another class's permissions
+/// (`g=u`) copies the read an earlier clause fixed (`u=rw,g=u`). A clause with
+/// no class, which the umask may mask, or a copy of an unknown read leaves a
+/// bit unknown unless it cannot change it. A mode that cannot be read grants
+/// nothing.
+pub fn chmod_grants_read_to_others(spec: &str) -> bool {
+    if let Some(mode) = octal_mode(spec) {
+        return mode & 0o044 != 0;
+    }
+    symbolic_permission(spec, [None; 3], [0o400, 0o040, 0o004], |permissions| {
+        permissions.contains('r')
+    })
+    .is_some_and(|read| read[1] == Some(true) || read[2] == Some(true))
+}
+
+/// The tracked permission bit in owner, group and other order after each action.
+/// `None` for a bit whose resulting value depends on the initial mode or umask.
+fn symbolic_permission(
+    spec: &str,
+    mut bits: [Option<bool>; 3],
+    masks: [u32; 3],
+    spelled: impl Fn(&str) -> bool,
+) -> Option<[Option<bool>; 3]> {
+    for clause in spec.split(',') {
+        let classes = clause.len() - clause.trim_start_matches(['u', 'g', 'o', 'a']).len();
+        let (who, mut actions) = clause.split_at(classes);
+        let named = ['u', 'g', 'o'].map(|class| who.contains([class, 'a']));
+        if actions.is_empty() {
+            return None;
+        }
+        while !actions.is_empty() {
+            let operator = actions.as_bytes()[0];
+            if !matches!(operator, b'+' | b'-' | b'=') {
+                return None;
+            }
+            let rest = &actions[1..];
+            let end = rest.find(['+', '-', '=']).unwrap_or(rest.len());
+            let (permissions, next) = rest.split_at(end);
+            actions = next;
+            // GNU chmod's octal value after an operator, without a class.
+            if who.is_empty()
+                && let Some(mode) = octal_mode(permissions)
+            {
+                for (state, bit) in bits.iter_mut().zip(masks) {
+                    let set = mode & bit != 0;
+                    match operator {
+                        b'+' if set => *state = Some(true),
+                        b'-' if set => *state = Some(false),
+                        b'=' => *state = Some(set),
+                        _ => {}
+                    }
+                }
+                continue;
+            }
+            let given = match permissions {
+                "u" => bits[0],
+                "g" => bits[1],
+                "o" => bits[2],
+                _ if permissions.chars().all(|c| "rwxXst".contains(c)) => {
+                    Some(spelled(permissions))
+                }
+                _ => return None,
+            };
+            for (state, named) in bits.iter_mut().zip(named) {
+                *state = match (operator, given) {
+                    // A clause that names other classes leaves this one.
+                    _ if !who.is_empty() && !named => *state,
+                    (b'+', Some(false)) | (b'-', Some(false)) => *state,
+                    (b'+', _) if *state == Some(true) => *state,
+                    (b'-', _) if *state == Some(false) => *state,
+                    _ if who.is_empty() => None,
+                    (b'+', Some(true)) => Some(true),
+                    (b'-', Some(true)) => Some(false),
+                    (b'=', given) => given,
+                    _ => None,
+                };
+            }
+        }
+    }
+    Some(bits)
+}
+
 /// The user a `chown` owner operand names (`user`, `user:group`, `user:`),
 /// or `None` when it names only a group or nothing.
 pub fn chown_user(spec: &str) -> Option<&str> {
@@ -100,7 +234,78 @@ pub fn chown_user(spec: &str) -> Option<&str> {
 
 #[cfg(test)]
 mod tests {
-    use super::chmod_keeps_owner_access;
+    use super::{
+        chmod_grants_read_to_others, chmod_keeps_owner_access, chmod_removes_directory_search,
+    };
+
+    #[test]
+    fn a_directory_mode_is_judged_by_the_final_owner_search_bit() {
+        for (spec, removes) in [
+            ("077", true),
+            ("u-x", true),
+            ("u-rwx", true),
+            ("-x", true),
+            ("ugo-x", true),
+            ("a-rwx", true),
+            ("a=", true),
+            ("u=g", true),
+            ("700", false),
+            ("755", false),
+            ("711", false),
+            ("go-rwx", false),
+            ("u-x,u+x", false),
+            ("a=u,u-x+x", false),
+            ("go=,u=go", false), // Invalid copy operand.
+        ] {
+            assert_eq!(chmod_removes_directory_search(spec), removes, "{spec}");
+        }
+    }
+
+    #[test]
+    fn a_mode_grants_others_read_only_when_it_provably_sets_the_bit() {
+        for (spec, grants) in [
+            ("644", true),
+            ("0640", true),
+            ("604", true),
+            ("666", true),
+            ("755", true),
+            ("600", false),
+            ("700", false),
+            ("400", false),
+            ("go+r", true),
+            ("g+r", true),
+            ("a+r", true),
+            ("o=r", true),
+            ("u=rw,go=r", true),
+            ("go+rX", true),
+            ("=644", true),
+            ("+044", true),
+            ("go-r", false),
+            ("go=", false),
+            ("u+r", false),
+            ("go+w", false),
+            ("go+r,go-r", false),
+            ("go-r,u+x", false),
+            ("go+r,u+r", true),
+            // A copy of a read an earlier clause fixed is known.
+            ("u=rw,g=u,o=", true),
+            ("u=w,g=u,o=u", false),
+            ("go=,o+u", false),
+            ("u+x,o+r", true),
+            ("ux", false),
+            // The umask may mask a clause with no class.
+            ("+r", false),
+            ("=r", false),
+            // A copied class's permissions are unknown.
+            ("go=u", false),
+            ("g+u", false),
+            ("u=rw", false),
+            ("", false),
+            ("x755", false),
+        ] {
+            assert_eq!(chmod_grants_read_to_others(spec), grants, "{spec}");
+        }
+    }
 
     #[test]
     fn a_mode_keeps_owner_access_only_when_it_cannot_take_it_away() {

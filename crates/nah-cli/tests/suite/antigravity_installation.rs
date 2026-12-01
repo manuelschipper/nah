@@ -69,7 +69,7 @@ fn run_installed_hook_input(
         .strip_suffix(" hook antigravity run")
         .unwrap()
         .trim_matches(['\'', '"']);
-    let mut child = Command::new(executable)
+    let mut child = crate::support::isolated_command(executable)
         .args(["hook", "antigravity", "run"])
         .env("HOME", home)
         .env("USERPROFILE", home)
@@ -199,7 +199,7 @@ fn install_runs_real_hook_and_uninstall_preserves_other_hooks() {
         decision["reason"]
             .as_str()
             .unwrap()
-            .contains("secrets-credentials"),
+            .contains("secrets/key-files-access"),
         "{output:?}"
     );
 
@@ -241,7 +241,7 @@ fn install_runs_real_hook_and_uninstall_preserves_other_hooks() {
     assert!(
         decision["reason"]
             .as_str()
-            .is_some_and(|reason| reason.contains("secrets-env")),
+            .is_some_and(|reason| reason.contains("secrets/env-files-read")),
         "{recursive_grep:?}"
     );
 
@@ -256,7 +256,7 @@ fn install_runs_real_hook_and_uninstall_preserves_other_hooks() {
     let decision: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(decision["decision"], "deny", "{output:?}");
     assert!(
-        decision["reason"].as_str().unwrap().starts_with("nah - "),
+        decision["reason"].as_str().unwrap().starts_with("nah · "),
         "{output:?}"
     );
     let unsupported_task = run_installed_hook(
@@ -285,7 +285,7 @@ fn install_runs_real_hook_and_uninstall_preserves_other_hooks() {
         runtime_lifecycle["reason"]
             .as_str()
             .unwrap()
-            .contains("do not retry")
+            .contains("· self/")
     );
     let shared_config = run_installed_hook(
         home,

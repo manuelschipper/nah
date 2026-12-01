@@ -1,5 +1,8 @@
 use crate::value::unresolved_resource;
-use effinterp_proto::{HostContext, PathPlatform, ResourceExpr, ResourceIdentity};
+use crate::word::{Word, WordPart};
+use effinterp_proto::{
+    ContainerStorage, HostContext, PathPlatform, ResourceExpr, ResourceIdentity,
+};
 
 /// Whether a filesystem resource still carries the ambient cwd parameter.
 pub(crate) fn fs_resource_uses_cwd(resource: &ResourceExpr) -> bool {
@@ -82,7 +85,7 @@ fn path_anchoring(path: &str, platform: PathPlatform) -> PathAnchoring {
 
 /// Git Bash mounts each drive of a Windows host at its letter, so `/c/Users`
 /// there is `C:/Users`. Every other path is returned as written.
-fn drive_mount_path(path: &str, platform: PathPlatform) -> std::borrow::Cow<'_, str> {
+pub(crate) fn drive_mount_path(path: &str, platform: PathPlatform) -> std::borrow::Cow<'_, str> {
     let mount = path
         .strip_prefix('/')
         .filter(|_| platform == PathPlatform::Windows)
@@ -106,7 +109,17 @@ fn filesystem_path(path: &str, cwd: Option<ResourceExpr>, platform: PathPlatform
             },
         },
         PathAnchoring::DriveRelative => unresolved_resource("filesystem"),
-        PathAnchoring::Relative => effinterp_proto::filesystem_path(path, cwd, platform),
+        PathAnchoring::Relative => match cwd {
+            Some(ResourceExpr::Union { alternatives }) if directory_alternatives(&alternatives) => {
+                ResourceExpr::Union {
+                    alternatives: alternatives
+                        .into_iter()
+                        .map(|base| effinterp_proto::filesystem_path(path, Some(base), platform))
+                        .collect(),
+                }
+            }
+            cwd => effinterp_proto::filesystem_path(path, cwd, platform),
+        },
     }
 }
 
@@ -126,6 +139,26 @@ pub(crate) fn resolve_fs_path(operand: &str, cwd: Option<&str>) -> ResourceExpr 
 pub(crate) fn resolve_fs_path_with_cwd(operand: &str, cwd: Option<ResourceExpr>) -> ResourceExpr {
     let platform = resource_path_platform(cwd.as_ref());
     filesystem_path(operand, cwd, platform)
+}
+
+/// Recover a textual filesystem operand after its environment values were
+/// bound. A leading empty literal marks concatenation rather than path joining.
+pub(crate) fn bound_fs_text(resource: &ResourceExpr) -> Option<String> {
+    match resource {
+        ResourceExpr::Literal { value } => Some(value.clone()),
+        ResourceExpr::Join { parts } if matches!(parts.first(), Some(ResourceExpr::Literal { value }) if value.is_empty()) =>
+        {
+            let mut text = String::new();
+            for part in &parts[1..] {
+                let ResourceExpr::Literal { value } = part else {
+                    return None;
+                };
+                text.push_str(value);
+            }
+            Some(text)
+        }
+        _ => None,
+    }
 }
 
 /// Resolve a literal symlink target in the directory that owns the link.
@@ -255,20 +288,81 @@ pub(crate) fn resolve_fs_word_with_cwd(
     resolve_fs_word_with_cwd_on_platform(word, cwd, platform)
 }
 
+/// Identity of the file selected by the same shell expansion in the same
+/// directory. Byte reads and writes use it to connect content across calls.
+pub(crate) fn bound_shell_path(
+    word: &crate::word::Word,
+    cwd: Option<&ResourceExpr>,
+) -> Option<ResourceExpr> {
+    use crate::word::{ShellFile, WordPart};
+    let shell_expansion = |part: &WordPart| matches!(part, WordPart::Value(ResourceExpr::Property { name, .. }) if name == "shell.expansion");
+    let cwd @ ResourceExpr::Concrete {
+        identity: ResourceIdentity::FsPath { .. },
+    } = cwd?
+    else {
+        return None;
+    };
+    let parts = match word.shell_file.as_deref() {
+        Some(ShellFile::Expansion { parts, .. }) => parts,
+        _ => &word.parts,
+    };
+    if !parts.iter().any(shell_expansion)
+        || !parts
+            .iter()
+            .all(|part| shell_expansion(part) || matches!(part, WordPart::Literal(_)))
+    {
+        return None;
+    }
+    let parts = std::iter::once(cwd.clone())
+        .chain(parts.iter().map(|part| match part {
+            WordPart::Literal(value) => ResourceExpr::Literal {
+                value: value.clone(),
+            },
+            WordPart::Value(value) => value.clone(),
+            _ => unreachable!(),
+        }))
+        .collect();
+    Some(ResourceExpr::Property {
+        base: Box::new(ResourceExpr::Join { parts }),
+        name: "shell.path".into(),
+    })
+}
+
+/// The word `directory/name` a tool builds from a directory and a file name,
+/// with each word's unread shell expansions kept, so
+/// [`bound_shell_path`] of it names the file the shell spells the same way.
+pub(crate) fn joined_path_word(
+    directory: &crate::word::Word,
+    name: &crate::word::Word,
+) -> crate::word::Word {
+    use crate::word::{ShellFile, Word, WordPart};
+    let parts = |word: &Word| match word.shell_file.as_deref() {
+        Some(ShellFile::Expansion { parts, .. }) => parts.clone(),
+        _ => word.parts.clone(),
+    };
+    let directory = parts(directory);
+    let separator =
+        !matches!(directory.last(), Some(WordPart::Literal(text)) if text.ends_with('/'));
+    Word::new(
+        directory
+            .into_iter()
+            .chain(separator.then(|| WordPart::Literal("/".into())))
+            .chain(parts(name))
+            .collect(),
+    )
+}
+
 pub(crate) fn resolve_fs_word_with_cwd_on_platform(
     word: &crate::word::Word,
     cwd: Option<ResourceExpr>,
     platform: PathPlatform,
 ) -> ResourceExpr {
     use crate::word::WordPart;
-    // A cwd that may be an unresolved directory or a concrete one makes a
-    // relative path one path in each. Joining the whole union would hide the
-    // concrete directory, and a later relative delete would miss it. A union
-    // of known directories, such as `$XDG_CONFIG_HOME` or `$HOME/.config`,
-    // stays one join: callers match that shape.
+    // A relative operand names one path in each possible working directory.
+    // Preserve symbolic configuration roots as a single derivation.
     if fs_word_uses_cwd(word)
         && let Some(ResourceExpr::Union { alternatives }) = &cwd
-        && alternatives.iter().any(contains_unresolved)
+        && directory_alternatives(alternatives)
     {
         return ResourceExpr::Union {
             alternatives: alternatives
@@ -293,7 +387,22 @@ pub(crate) fn resolve_fs_word_with_cwd_on_platform(
                 .collect(),
         };
     }
+    if platform == PathPlatform::Posix
+        && let Some(pattern) = printed_segment_pattern(word)
+    {
+        return filesystem_glob(&pattern, cwd);
+    }
     let mut parts = Vec::new();
+    // `basename` prints one path segment, so a word it heads names an entry
+    // of the working directory.
+    if let Some(WordPart::Value(ResourceExpr::Property { name, .. })) = word.parts.first()
+        && name == "basename"
+    {
+        parts.push(
+            cwd.clone()
+                .unwrap_or_else(|| ResourceExpr::Parameter { name: "cwd".into() }),
+        );
+    }
     for (i, part) in word.parts.iter().enumerate() {
         parts.push(match part {
             WordPart::Literal(text) if i == 0 && text.is_empty() => cwd
@@ -360,18 +469,31 @@ pub(crate) fn resolve_fs_word_with_cwd_on_platform(
                 )
             }
             WordPart::Value(ResourceExpr::Union { alternatives }) if i == 0 => {
-                ResourceExpr::Union {
-                    alternatives: alternatives
-                        .iter()
-                        .map(|value| {
-                            resolve_fs_word_with_cwd_on_platform(
-                                &crate::word::Word::new(vec![WordPart::Value(value.clone())]),
-                                cwd.clone(),
-                                platform,
-                            )
-                        })
-                        .collect(),
+                // Empty stdout alone names no file. The word expander
+                // distributes it through any adjacent text before this.
+                let mut alternatives = alternatives
+                    .iter()
+                    .filter(|value| {
+                        !matches!(value, ResourceExpr::Literal { value } if value.is_empty())
+                    })
+                    .map(|value| {
+                        resolve_fs_word_with_cwd_on_platform(
+                            &crate::word::Word::new(vec![WordPart::Value(value.clone())]),
+                            cwd.clone(),
+                            platform,
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                if alternatives.len() == 1 {
+                    alternatives.pop().unwrap()
+                } else {
+                    ResourceExpr::Union { alternatives }
                 }
+            }
+            WordPart::Value(ResourceExpr::Property { name, .. })
+                if matches!(name.as_str(), "shell.scalar" | "shell.expansion") =>
+            {
+                unresolved_resource("filesystem")
             }
             WordPart::Value(value) => value.clone(),
             WordPart::Unknown => unresolved_resource("filesystem"),
@@ -381,6 +503,53 @@ pub(crate) fn resolve_fs_word_with_cwd_on_platform(
         return parts.pop().unwrap();
     }
     ResourceExpr::Join { parts }
+}
+
+/// A word holding a printed segment
+/// ([`ResourceExpr::printed_segment`]) read as a glob with `*` in its place:
+/// the segment has no `/` and no leading `.`, so the glob matches every path
+/// the word can name. The rest must be text or a glob, with no `..`
+/// component after the segment, which would climb out of the folder the
+/// segment names an entry of to where the glob cannot follow.
+fn printed_segment_pattern(word: &Word) -> Option<String> {
+    let first = word
+        .parts
+        .iter()
+        .position(|part| matches!(part, WordPart::Value(value) if value.is_printed_segment()))?;
+    let pieces = word
+        .parts
+        .iter()
+        .map(|part| match part {
+            WordPart::Value(value) if value.is_printed_segment() => Some("*".to_string()),
+            WordPart::Literal(text)
+            | WordPart::Value(
+                ResourceExpr::Literal { value: text }
+                | ResourceExpr::Concrete {
+                    identity: ResourceIdentity::FsPath { path: text },
+                },
+            ) => Some(escape_fs_glob_path(text)),
+            WordPart::Glob(pattern) => Some(pattern.clone()),
+            _ => None,
+        })
+        .collect::<Option<Vec<_>>>()?;
+    let climbs = pieces[first + 1..]
+        .concat()
+        .split('/')
+        .skip(1)
+        .any(|component| component == "..");
+    (!climbs).then(|| pieces.concat())
+}
+
+pub(crate) fn directory_alternatives(alternatives: &[ResourceExpr]) -> bool {
+    alternatives.iter().any(contains_unresolved)
+        || alternatives.iter().all(|alternative| {
+            matches!(
+                alternative,
+                ResourceExpr::Concrete {
+                    identity: ResourceIdentity::FsPath { .. }
+                }
+            )
+        })
 }
 
 fn fs_glob_is_absolute(pattern: &str) -> bool {
@@ -433,6 +602,15 @@ pub(crate) fn normalize_path(path: &str) -> String {
 /// a relative spec has no base to resolve against.
 pub(crate) fn join_file(base: Option<&str>, spec: &str) -> Option<String> {
     let platform = path_platform(base);
+    join_file_on_platform(base, spec, platform)
+}
+
+/// Join a file operand in the known path syntax, independently of the host running analysis.
+pub(crate) fn join_file_on_platform(
+    base: Option<&str>,
+    spec: &str,
+    platform: PathPlatform,
+) -> Option<String> {
     match path_anchoring(spec, platform) {
         PathAnchoring::Anchored => {
             return Some(effinterp_proto::normalize_path(spec, platform));
@@ -756,20 +934,28 @@ impl SourcePattern {
     }
 }
 
-/// Split a selected-path union that mixes an unresolved spelling with a path
-/// the bridge can label: a concrete path, or a filesystem pattern. Each
-/// alternative then stands as its own effect. Labelable alternatives come
-/// last, so a caller that keeps the last effect keeps the one a guard can
-/// see. A union of known alternatives, including a created file and its
-/// fallback, stays one fact, as does a directory together with its
-/// descendants.
+/// Split a selected-path union when an unresolved spelling would hide a
+/// labelable path. Labelable effects come last for callers that keep one slot.
 pub(crate) fn separate_unresolved_path_union(resource: ResourceExpr) -> Vec<ResourceExpr> {
+    separate_path_union(resource, false)
+}
+
+fn separate_path_union(resource: ResourceExpr, captured_delete: bool) -> Vec<ResourceExpr> {
     let ResourceExpr::Union { alternatives } = &resource else {
         return vec![resource];
     };
-    let unresolved = alternatives.iter().any(contains_unresolved);
+    let needs_individual_labels = alternatives.iter().any(|alternative| {
+        contains_unresolved(alternative)
+            || captured_delete
+                && !matches!(
+                    alternative,
+                    ResourceExpr::Concrete {
+                        identity: ResourceIdentity::FsPath { .. }
+                    }
+                )
+    });
     let labelable = alternatives.iter().any(labelable_fs_alternative);
-    if !unresolved || !labelable || directory_and_descendants(alternatives) {
+    if !needs_individual_labels || !labelable || directory_and_descendants(alternatives) {
         return vec![resource];
     }
     let mut alternatives = alternatives.clone();
@@ -797,6 +983,36 @@ fn labelable_fs_alternative(resource: &ResourceExpr) -> bool {
             matches!(pattern, effinterp_proto::ResourcePattern::FsPath { .. })
         }
         _ => false,
+    }
+}
+
+/// A union of resolved operand spellings can name distinct paths, each of
+/// which needs its own label. A subtree is still one selection.
+pub(crate) fn separate_word_path_union(
+    resource: ResourceExpr,
+    word: &Word,
+    is_delete: bool,
+) -> Vec<ResourceExpr> {
+    match resource {
+        ResourceExpr::Union { alternatives }
+            if matches!(word.parts.as_slice(), [WordPart::Union(words)]
+                if words.iter().all(|word| word.parts.iter().all(|part|
+                    !matches!(part, WordPart::Unknown | WordPart::Env(_)))))
+                && !directory_and_descendants(&alternatives) =>
+        {
+            alternatives
+        }
+        resource => {
+            // The bridge can observe a union of concrete paths together.
+            // Keep a concrete fallback visible beside a symbolic stdout
+            // alternative, such as the directory a mktemp call creates.
+            let captured_delete = is_delete
+                && matches!(
+                    word.parts.as_slice(),
+                    [WordPart::Value(ResourceExpr::Union { .. })]
+                );
+            separate_path_union(resource, captured_delete)
+        }
     }
 }
 
@@ -836,6 +1052,46 @@ fn directory_and_descendants(alternatives: &[ResourceExpr]) -> bool {
     }
     expected.push_str("/**");
     glob == expected
+}
+
+/// Resolve a container path through its most specific mount.
+pub(crate) fn mounted_path<'a>(
+    path: &'a str,
+    storage: &'a [ContainerStorage],
+    write: bool,
+) -> Option<(&'a ResourceExpr, &'a str)> {
+    // A nested mount hides its parent's backing path, including when the
+    // nested mount is a named volume or read-only.
+    let (mount, suffix, _) = storage
+        .iter()
+        .filter_map(|mount| {
+            let target = match mount {
+                ContainerStorage::BindMount { container_path, .. }
+                | ContainerStorage::Volume { container_path, .. } => container_path,
+            };
+            let ResourceExpr::Concrete {
+                identity: ResourceIdentity::FsPath { path: target },
+            } = target
+            else {
+                return None;
+            };
+            let suffix = if path == target {
+                ""
+            } else {
+                path.strip_prefix(target.trim_end_matches('/'))?
+                    .strip_prefix('/')?
+            };
+            Some((mount, suffix, target.len()))
+        })
+        .max_by_key(|(_, _, length)| *length)?;
+    match mount {
+        ContainerStorage::BindMount {
+            host_path,
+            read_only,
+            ..
+        } if !write || !read_only => Some((host_path, suffix)),
+        _ => None,
+    }
 }
 
 #[cfg(test)]

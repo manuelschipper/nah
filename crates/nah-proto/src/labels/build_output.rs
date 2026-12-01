@@ -40,6 +40,51 @@ pub fn build_output_directory(path: &str) -> bool {
     NAMES.contains(&name) || name.ends_with(".egg-info")
 }
 
+const REBUILDABLE_FOLDERS: &[&str] = &[
+    "node_modules",
+    ".venv",
+    "venv",
+    "target",
+    "build",
+    "dist",
+    ".next",
+    "__pycache__",
+    ".gradle",
+    ".tox",
+    "coverage",
+    ".cache",
+];
+
+/// Whether a Git work tree directory's last component names build output.
+pub fn git_build_output_directory(path: &str) -> bool {
+    let name = path
+        .trim_end_matches(['/', '\\'])
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or_default();
+    REBUILDABLE_FOLDERS.contains(&name) || matches!(name, "out" | "Pods" | "DerivedData")
+}
+
+/// Whether the resolved directory has a rebuildable name recognized by the
+/// outside-project delete rule.
+pub fn rebuildable_delete_directory(path: &str, platform: crate::ctx::Platform) -> bool {
+    let name = path
+        .rsplit(|c| c == '/' || c == '\\' && platform == crate::ctx::Platform::Windows)
+        .next()
+        .unwrap_or_default();
+    REBUILDABLE_FOLDERS.contains(&name) || name == ".nuxt"
+}
+
+/// Whether a path's last component is `__pycache__`, the folder in which
+/// Python keeps the bytecode it compiles from the sources beside it (PEP
+/// 3147). The interpreter writes it again on the next import and ignores a
+/// cached file whose source is gone, so deleting it loses nothing. A pattern
+/// qualifies only when its last component is that literal name, so it selects
+/// nothing else.
+pub fn bytecode_cache_directory(path: &str) -> bool {
+    path.rsplit(['/', '\\']).next() == Some("__pycache__")
+}
+
 /// Whether a file path's name is one a tool writes as a by-product and
 /// writes again when it next runs: compiled objects, logs, caches and desktop
 /// metadata. Any other ignored file may be local state nothing regenerates,

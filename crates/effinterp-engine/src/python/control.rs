@@ -9,7 +9,9 @@ use std::collections::HashSet;
 use rustpython_parser::ast::{self, Constant, Expr, Ranged, Stmt};
 use rustpython_parser::text_size::TextRange;
 
-use crate::control_flow::{Catch, ControlExit, Exn, Frontier, Graph, Jump, Span, Symbol};
+use crate::control_flow::{
+    Catch, ControlExit, ControlGraph, ControlJump, Exn, Frontier, Span, Symbol,
+};
 
 /// Which top-level entrypoint guard arm executes.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -37,7 +39,12 @@ pub(super) fn context_spans(item: &ast::WithItem) -> (Span, Span) {
     ((start, start), (end, end))
 }
 
-pub(super) fn build(graph: &mut Graph, body: &[Stmt], entry: Entry, extra_bound: &HashSet<String>) {
+pub(super) fn build(
+    graph: &mut ControlGraph,
+    body: &[Stmt],
+    entry: Entry,
+    extra_bound: &HashSet<String>,
+) {
     graph.enable_exceptions();
     let start = graph.entry();
     let mut bound = extra_bound.clone();
@@ -58,7 +65,7 @@ pub(super) fn build(graph: &mut Graph, body: &[Stmt], entry: Entry, extra_bound:
 }
 
 struct PythonControlFlowBuilder<'g> {
-    graph: &'g mut Graph,
+    graph: &'g mut ControlGraph,
     entry: Entry,
     local_annotations: bool,
     bound: HashSet<String>,
@@ -500,7 +507,7 @@ impl PythonControlFlowBuilder<'_> {
             }
             Stmt::Return(ret) => {
                 let at = self.exprs(at, ret.value.as_deref());
-                self.graph.jump(at, Jump::Return);
+                self.graph.jump(at, ControlJump::Return);
                 None
             }
             Stmt::Delete(delete) => {
@@ -582,9 +589,11 @@ impl PythonControlFlowBuilder<'_> {
             Stmt::While(stmt) => self.while_loop(at, &stmt.test, &stmt.body, &stmt.orelse),
             Stmt::If(stmt) => {
                 let arm = match self.entry {
-                    _ if super::is_type_checking_test(&stmt.test) => Some(false),
+                    _ if super::import_bindings::is_type_checking_test(&stmt.test) => Some(false),
                     _ if truthy(&stmt.test).is_some() => truthy(&stmt.test),
-                    Entry::Main if super::is_main_guard_test(&stmt.test) => Some(true),
+                    Entry::Main if super::import_bindings::is_main_guard_test(&stmt.test) => {
+                        Some(true)
+                    }
                     _ => None,
                 };
                 match arm {
@@ -655,11 +664,11 @@ impl PythonControlFlowBuilder<'_> {
             Stmt::ImportFrom(import) => self.graph.site(at, span(import.range), true),
             Stmt::Expr(expr) => self.expr(at, &expr.value),
             Stmt::Break(_) => {
-                self.graph.jump(at, Jump::Break(None));
+                self.graph.jump(at, ControlJump::Break(None));
                 None
             }
             Stmt::Continue(_) => {
-                self.graph.jump(at, Jump::Continue(None));
+                self.graph.jump(at, ControlJump::Continue(None));
                 None
             }
         }
@@ -802,7 +811,7 @@ impl PythonControlFlowBuilder<'_> {
             .graph
             .pop_cleanup()
             .into_iter()
-            .partition(|(_, jump)| *jump == Jump::Throw);
+            .partition(|(_, jump)| *jump == ControlJump::Throw);
         let entry = self.graph.join(
             &std::iter::once(normal)
                 .chain(pending.iter().map(|(from, _)| Some(*from)))

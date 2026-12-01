@@ -2809,39 +2809,6 @@
     {
       "domain": "filesystem",
       "group": "transfer-archive-process",
-      "id": "p18b/transfer-archive-process/gtar@v1",
-      "name": "gtar",
-      "operation": "filesystem.read+filesystem.write",
-      "p11_miss_class": "unmodeled_operation",
-      "p11_observations": [
-        "p11b_v1:nvm-sh/nvm:all-entrypoints:unmodeled_command:gtar"
-      ],
-      "selection": "p11-unmodeled-command-miss",
-      "slug": "gtar",
-      "source": "reviewed exact command surface: -cf ARCHIVE INPUT... or -x[z]f ARCHIVE [-C DIRECTORY] [--strip-components N]",
-      "surface": "-cf ARCHIVE INPUT... or -x[z]f ARCHIVE [-C DIRECTORY] [--strip-components N]",
-      "positive_argv": [
-        "gtar",
-        "-cf",
-        "/tmp/archive.tar",
-        "src"
-      ],
-      "negative_argv": [
-        "gtar",
-        "--concatenate",
-        "/tmp/archive.tar"
-      ],
-      "expected_facts": [
-        "filesystem.read",
-        "filesystem.write"
-      ],
-      "expected_boundaries": [
-        "unrecognized_arguments"
-      ]
-    },
-    {
-      "domain": "filesystem",
-      "group": "transfer-archive-process",
       "id": "p18b/transfer-archive-process/jq@v1",
       "name": "jq",
       "operation": "filesystem.read",
@@ -3243,15 +3210,6 @@
       "occurrences": 10,
       "repo": "cli/cli",
       "repo_sha": "0eeec0b92edbe70199f9768522f831d3534f41ad"
-    },
-    {
-      "id": "p11b_v1:nvm-sh/nvm:all-entrypoints:unmodeled_command:gtar",
-      "boundary_reason": "unmodeled_command",
-      "command": "gtar",
-      "entrypoint_scope": "all-entrypoints",
-      "occurrences": 30,
-      "repo": "nvm-sh/nvm",
-      "repo_sha": "65ded65d46c16481dbbe8e93f8ba9e6b35f20740"
     },
     {
       "id": "p11b_v1:nvm-sh/nvm:all-entrypoints:unmodeled_command:ps",

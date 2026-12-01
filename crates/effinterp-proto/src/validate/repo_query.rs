@@ -5,10 +5,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
-use super::{
-    canonical_path, payload, resource_has_invalid_identity_fields, valid_boundary_id, valid_digest,
-    valid_occurrence_id, validate_resource,
-};
+use super::blake3_digest::{valid_blake3_digest, valid_boundary_id, valid_occurrence_id};
+use super::payload;
+use super::resource_expr::validate_resource_expr_structure;
+use super::resource_identity::resource_has_invalid_identity_fields;
 use crate::analysis::{
     AffectedScope, AnalysisDependencyKind, AnalysisStatus, PartialReason, ProtocolProvenanceKind,
     REPO_QUERY_SCHEMA_V1, RepoQueryEnvelope, StaleReason,
@@ -60,6 +60,15 @@ impl fmt::Display for RepoQueryParseError {
 }
 
 impl std::error::Error for RepoQueryParseError {}
+
+/// Canonical repository paths use relative slash-separated components.
+pub(super) fn canonical_repo_path(path: &str) -> bool {
+    !path.is_empty()
+        && !path.contains('\\')
+        && !crate::is_absolute_path(path, crate::PathPlatform::Posix)
+        && !crate::is_absolute_path(path, crate::PathPlatform::Windows)
+        && !path.split('/').any(|part| matches!(part, "" | "." | ".."))
+}
 
 fn valid_scope(scope: &AffectedScope, subjects: &BTreeSet<&str>) -> bool {
     if scope.graphs.is_empty()
@@ -117,7 +126,7 @@ pub fn validate_repo_query(
             envelope.identity.model_set_digest.as_str(),
         ),
     ] {
-        if !valid_digest(value) {
+        if !valid_blake3_digest(value) {
             errors.push(RepoQueryValidationError::InvalidDigest {
                 field,
                 value: value.to_string(),
@@ -140,19 +149,19 @@ pub fn validate_repo_query(
             AnalysisDependencyKind::SourceModule => dependency
                 .key
                 .strip_prefix("source:")
-                .is_some_and(canonical_path),
+                .is_some_and(canonical_repo_path),
             AnalysisDependencyKind::SkippedSource => dependency
                 .key
                 .strip_prefix("skipped-source:")
-                .is_some_and(canonical_path),
+                .is_some_and(canonical_repo_path),
             AnalysisDependencyKind::EntrypointDiscovery => dependency
                 .key
                 .strip_prefix("discovery:")
-                .is_some_and(canonical_path),
+                .is_some_and(canonical_repo_path),
             AnalysisDependencyKind::ResolverConfig => dependency
                 .key
                 .strip_prefix("resolver:")
-                .is_some_and(canonical_path),
+                .is_some_and(canonical_repo_path),
             AnalysisDependencyKind::ParserFrontend => dependency
                 .key
                 .strip_prefix("frontend:")
@@ -164,7 +173,7 @@ pub fn validate_repo_query(
                 .strip_prefix("limit:")
                 .is_some_and(|limit| !limit.is_empty()),
         };
-        if !key_valid || !valid_digest(&dependency.digest) {
+        if !key_valid || !valid_blake3_digest(&dependency.digest) {
             errors.push(RepoQueryValidationError::InvalidPayload {
                 path: format!("identity.dependencies.{}", dependency.key),
             });
@@ -207,8 +216,8 @@ pub fn validate_repo_query(
     for subject in subjects {
         let source_key = format!("source:{}", subject.source_path);
         if subject.entrypoint.is_empty()
-            || !canonical_path(&subject.source_path)
-            || !valid_digest(&subject.subject_digest)
+            || !canonical_repo_path(&subject.source_path)
+            || !valid_blake3_digest(&subject.subject_digest)
             || subject.subject_digest
                 != crate::stable_hash("effinterp/analysis-subject/v1", &subject.subject)
             || !dependencies
@@ -247,7 +256,9 @@ pub fn validate_repo_query(
                     PartialReason::UnsupportedEvidence { boundary_id, scope } => {
                         (scope, valid_boundary_id(boundary_id))
                     }
-                    PartialReason::UnanalyzedInput { path, scope } => (scope, canonical_path(path)),
+                    PartialReason::UnanalyzedInput { path, scope } => {
+                        (scope, canonical_repo_path(path))
+                    }
                     PartialReason::AnalysisFailure { entrypoint, scope } => {
                         (scope, !entrypoint.is_empty())
                     }
@@ -277,7 +288,7 @@ pub fn validate_repo_query(
                     StaleReason::SnapshotSuperseded {
                         current_snapshot_id,
                         scope,
-                    } => (None, scope, valid_digest(current_snapshot_id)),
+                    } => (None, scope, valid_blake3_digest(current_snapshot_id)),
                     StaleReason::InputChanged {
                         dependency,
                         path,
@@ -290,7 +301,7 @@ pub fn validate_repo_query(
                     } => (
                         Some(dependency.as_str()),
                         scope,
-                        canonical_path(path) && dependency == &format!("source:{path}"),
+                        canonical_repo_path(path) && dependency == &format!("source:{path}"),
                     ),
                     StaleReason::AnalyzerChanged {
                         dependency,
@@ -308,7 +319,7 @@ pub fn validate_repo_query(
                     } => (
                         Some(dependency.as_str()),
                         scope,
-                        valid_digest(current_model_set_digest),
+                        valid_blake3_digest(current_model_set_digest),
                     ),
                     StaleReason::ParserChanged {
                         dependency,
@@ -319,7 +330,7 @@ pub fn validate_repo_query(
                         dependency,
                         path,
                         scope,
-                    } => (Some(dependency.as_str()), scope, canonical_path(path)),
+                    } => (Some(dependency.as_str()), scope, canonical_repo_path(path)),
                     StaleReason::LimitsChanged {
                         dependency,
                         limit,
@@ -383,7 +394,7 @@ pub fn validate_repo_query(
             });
         }
         if !valid_occurrence_id(&node.id)
-            || !valid_digest(&node.occurrence.input_digest)
+            || !valid_blake3_digest(&node.occurrence.input_digest)
             || node.occurrence.origin.is_empty()
             || node.occurrence.semantic_kind.is_empty()
             || node.id != OccurrenceId::derive(&node.occurrence)
@@ -392,7 +403,7 @@ pub fn validate_repo_query(
                 id: node.id.0.clone(),
             });
         }
-        if !canonical_path(&node.occurrence.origin) {
+        if !canonical_repo_path(&node.occurrence.origin) {
             errors.push(RepoQueryValidationError::AbsoluteOrigin {
                 origin: node.occurrence.origin.clone(),
             });
@@ -433,7 +444,7 @@ pub fn validate_repo_query(
                 crate::SourceEvidence::Argument { .. } => true,
                 crate::SourceEvidence::Function { name } => !name.is_empty(),
                 crate::SourceEvidence::Execution { origin, .. } => {
-                    origin.as_deref().is_none_or(canonical_path)
+                    origin.as_deref().is_none_or(canonical_repo_path)
                 }
             },
             ProtocolProvenanceKind::ModelApplication {
@@ -570,7 +581,7 @@ pub fn validate_repo_query(
         if let Some(resource) = &boundary.affected_resource {
             let domain = resource_domain(resource);
             let mut resource_errors = Vec::new();
-            validate_resource(0, resource, &mut resource_errors);
+            validate_resource_expr_structure(0, resource, &mut resource_errors);
             if domain.is_none()
                 || !boundary
                     .domains

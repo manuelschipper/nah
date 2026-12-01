@@ -145,6 +145,40 @@ fn wipefs_writes_the_device() {
                 .any(|effect| effect.operation.0 == "system.storage_destroy")
         );
     }
+    let abbreviated = exec(&["wipefs", "--outp", "TYPE", "disk.img"]);
+    assert!(has_effect_on(
+        &abbreviated,
+        "filesystem.read",
+        "/w/disk.img"
+    ));
+    assert!(!has_effect_on(&abbreviated, "filesystem.read", "TYPE"));
+    assert!(abbreviated.boundaries.is_empty());
+    let help = exec(&["wipefs", "--hel", "disk.img"]);
+    assert!(!has_effect_on(&help, "filesystem.read", "disk.img"));
+    assert!(help.boundaries.is_empty());
+}
+
+#[test]
+fn util_linux_prefixes_keep_the_selected_storage_mode() {
+    for argv in [
+        &["fdisk", "--list-det", "/dev/sdc"][..],
+        &["sfdisk", "--dum", "/dev/sdc"][..],
+        &["sfdisk", "--del", "--no-a", "/dev/sdc", "1"][..],
+    ] {
+        let plan = exec(argv);
+        assert!(
+            has_effect_on(&plan, "filesystem.read", "/dev/sdc"),
+            "{argv:?}"
+        );
+        assert!(
+            !has_effect_on(&plan, "filesystem.write", "/dev/sdc"),
+            "{argv:?}"
+        );
+    }
+    let ambiguous = exec(&["fdisk", "--lis", "/dev/sdc"]);
+    assert!(has_effect_on(&ambiguous, "filesystem.write", "/dev/sdc"));
+    let help = exec(&["mkfs", "--hel", "disk.img"]);
+    assert!(!has_effect_on(&help, "filesystem.write", "disk.img"));
 }
 
 #[test]
@@ -269,6 +303,9 @@ fn lvm_options_do_not_become_destroy_targets_or_execution_modes() {
         vec!["lvremove", "--reportform", "json", "vg/data"],
         vec!["lvremove", "-fyAn", "vg/data"],
         vec!["lvremove", "--", "--test"],
+        vec!["lvremove", "--unknown", "vg/data"],
+        vec!["lvremove", "--test=invalid", "vg/data"],
+        vec!["lvremove", "--help=invalid", "vg/data"],
     ] {
         let plan = exec(&argv);
         let effect = plan
@@ -286,7 +323,6 @@ fn lvm_options_do_not_become_destroy_targets_or_execution_modes() {
         vec!["lvremove", "--select", "lv_name=data"],
         vec!["lvremove", "-Slv_name=data"],
         vec!["lvremove", "@selected"],
-        vec!["lvremove", "--unknown", "json"],
         vec!["pvremove", "myvg"],
         vec!["lvm", "pvremove", "disk"],
     ] {
@@ -303,12 +339,125 @@ fn lvm_options_do_not_become_destroy_targets_or_execution_modes() {
 
 #[test]
 fn zpool_destroy_deletes_the_pool() {
-    let plan = exec(&["zpool", "destroy", "tank"]);
-    assert!(
-        plan.effects
+    for (argv, name, dry_run) in [
+        (&["zpool", "destroy", "tank"][..], "tank", false),
+        (
+            &["zpool", "--sample-option", "destroy", "tank"],
+            "tank",
+            false,
+        ),
+        (
+            &["zfs", "--sample-option", "destroy", "-Rn", "tank/data"],
+            "tank/data",
+            true,
+        ),
+        (
+            &["zfs", "--sample-option", "destroy", "-Rf", "tank/data"],
+            "tank/data",
+            false,
+        ),
+    ] {
+        let plan = exec(argv);
+        let effect = plan
+            .effects
             .iter()
-            .any(|e| e.operation.0 == "system.storage_destroy")
-    );
+            .find(|effect| effect.operation.0 == "system.storage_destroy")
+            .unwrap();
+        assert!(
+            matches!(&effect.resource, ResourceExpr::Concrete { identity: ResourceIdentity::StorageVolume { name: target, .. } } if target == name)
+        );
+        assert_eq!(
+            effect.attributes.get("dry_run") == Some(&AttrValue::Bool(true)),
+            dry_run,
+            "{argv:?}"
+        );
+    }
+    for argv in [
+        &["zpool", "destroy", "--help", "tank"][..],
+        &["zfs", "--version", "destroy", "tank/data"],
+        &["zfs", "--sample-option", "destroy", "tank/data", "extra"],
+    ] {
+        let plan = exec(argv);
+        assert!(
+            plan.effects
+                .iter()
+                .all(|effect| effect.operation.0 != "system.storage_destroy"),
+            "{argv:?}"
+        );
+    }
+}
+
+#[test]
+fn rclone_previews_keep_only_the_operations_the_command_requests() {
+    for flags in [&["-vn"][..], &["-nv"], &["-v", "-n"], &["-vvn"], &["-nv=2"]] {
+        let mut argv = vec!["rclone", "sync", "./source", "sample:dest"];
+        argv.extend_from_slice(flags);
+        let plan = exec(&argv);
+        assert!(
+            has_effect_on(&plan, "filesystem.read", "/w/source"),
+            "{argv:?}"
+        );
+        assert!(
+            plan.effects.iter().all(|effect| !matches!(
+                effect.operation.as_str(),
+                "cloud.object.delete" | "cloud.object.write"
+            )),
+            "{argv:?}"
+        );
+    }
+
+    let url = "https://fixture.invalid/report";
+    for (argv, writes) in [
+        (&["rclone", "copyurl", "--stdout", url][..], false),
+        (&["rclone", "copyurl", url, "-"], false),
+        (&["rclone", "copyurl", url, "./report", "--stdout"], false),
+        (
+            &["rclone", "copyurl", url, "./report", "--bwlimit", "1M"],
+            true,
+        ),
+        (
+            &["rclone", "copyurl", url, "./report", "--bwlimit=1M"],
+            true,
+        ),
+        (
+            &["rclone", "--transfers", "2", "copyurl", url, "./report"],
+            true,
+        ),
+        (
+            &[
+                "rclone",
+                "copyurl",
+                url,
+                "./report",
+                "--bwlimit",
+                "1M",
+                "-vn",
+            ],
+            false,
+        ),
+    ] {
+        let plan = exec(argv);
+        assert!(
+            plan.effects.iter().any(|effect| {
+                effect.operation.as_str() == "network.download"
+                    && matches!(&effect.resource, ResourceExpr::Concrete { identity: ResourceIdentity::NetworkEndpoint { host, path, .. } } if host == "fixture.invalid" && path.as_deref() == Some("/report"))
+            }),
+            "{argv:?}"
+        );
+        let targets = plan
+            .effects
+            .iter()
+            .filter(|effect| effect.operation.as_str() == "filesystem.write")
+            .map(|effect| &effect.resource)
+            .collect::<Vec<_>>();
+        assert_eq!(targets.len(), usize::from(writes), "{argv:?}");
+        if writes {
+            assert!(
+                matches!(targets[0], ResourceExpr::Concrete { identity: ResourceIdentity::FsPath { path } } if path == "/w/report"),
+                "{argv:?}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -319,10 +468,10 @@ fn unmodeled_storage_subcommands_keep_filesystem_coverage_partial() {
         vec!["zfs", "receive", "tank/data"],
         vec!["zfs", "rollback", "tank/data"],
         vec!["zpool", "rollback", "tank/data@snap"],
-        vec!["zpool", "destroy", "-n", "tank"],
         vec!["lvm", "lvcreate", "-n", "new", "vg"],
         vec!["btrfs", "device", "add", "/dev/sdb", "/mnt"],
         vec!["btrfs", "receive", "/mnt"],
+        vec!["btrfs", "s", "d", "/snapshots/one"],
     ] {
         let plan = exec(&argv);
         assert!(plan.effects.iter().all(|e| e.operation.0 == "process.exec"));
@@ -495,6 +644,24 @@ fn sfdisk_delete_writes_only_the_partition_table_unless_no_act() {
         assert!(plan.boundaries.is_empty());
     }
     for argv in [
+        &["sfdisk", "--unknown", "--delete", "/dev/sda"][..],
+        &["sfdisk", "--del", "--unknown=on", "/dev/sda"],
+        &["sfdisk", "--delete", "/dev/sda", "1", "--unknown"],
+    ] {
+        let plan = exec(argv);
+        assert!(
+            has_effect_on(&plan, "filesystem.write", "/dev/sda"),
+            "{argv:?}"
+        );
+        assert!(attr(&plan, "filesystem.write", "partition_table"));
+        assert!(
+            plan.effects
+                .iter()
+                .any(|effect| effect.operation.0 == "process.exec"
+                    && effect.attributes.contains_key("argument_rejection"))
+        );
+    }
+    for argv in [
         &["sfdisk", "--no-act", "--delete", "/dev/sda"][..],
         &["sfdisk", "--delete", "-n", "/dev/sda", "1"],
     ] {
@@ -512,7 +679,7 @@ fn sfdisk_delete_writes_only_the_partition_table_unless_no_act() {
         &["sfdisk", "--delete"][..],
         &["sfdisk", "--delete", "/dev/sda", "/dev/sdb"],
         &["sfdisk", "--delete", "/dev/sda", "0"],
-        &["sfdisk", "--delete", "--unknown", "/dev/sda"],
+        &["sfdisk", "--delete", "--label", "gpt", "/dev/sda"],
         &["sfdisk", "--delete=bad", "/dev/sda"],
     ] {
         let plan = exec(argv);
@@ -670,6 +837,11 @@ fn storage_destroy_keeps_volume_names_and_layers_device_writes() {
             "vol:btrfs//snapshots/one",
             serde_json::json!({}),
         ),
+        (
+            vec!["btrfs", "--sample-option", "su", "d", "/snapshots/one"],
+            "vol:btrfs//snapshots/one",
+            serde_json::json!({}),
+        ),
     ] {
         let plan = exec(&argv);
         let effect = plan
@@ -758,13 +930,20 @@ fn storage_destroy_keeps_volume_names_and_layers_device_writes() {
             .any(|e| e.operation.domain() == "system")
     );
     let invalid_deferred_dataset = exec(&["zfs", "destroy", "-r", "-d", "tank/data"]);
-    assert!(
-        invalid_deferred_dataset
-            .effects
-            .iter()
-            .all(|effect| effect.operation.0 == "process.exec")
-    );
-    assert!(invalid_deferred_dataset.boundaries.is_empty());
+    for plan in [
+        invalid_deferred_dataset,
+        exec(&["zpool", "destroy", "-n", "tank"]),
+    ] {
+        assert!(
+            plan.effects
+                .iter()
+                .any(|effect| effect.operation.0 == "system.storage_destroy")
+        );
+        assert!(plan.effects.iter().any(|effect| {
+            effect.operation.0 == "process.exec"
+                && effect.attributes.contains_key("argument_rejection")
+        }));
+    }
     let plan = Engine::new()
         .analyze(&Subject::Shell {
             source: "lvremove \"$VOLUME\"".into(),
@@ -811,12 +990,19 @@ fn badblocks_write_mode_destroys_the_device() {
         &["badblocks", "-w", "-n", "/dev/sda"][..],
         &["badblocks", "-w", "-Q", "/dev/sda"][..],
     ] {
+        let plan = exec(argv);
         assert!(
-            exec(argv)
-                .effects
-                .iter()
-                .all(|e| e.operation.0 == "process.exec"),
+            has_effect_on(&plan, "filesystem.write", "/dev/sda"),
             "{argv:?}"
+        );
+        assert!(
+            attr(&plan, "system.storage_destroy", "whole_device"),
+            "{argv:?}"
+        );
+        assert!(
+            plan.boundaries
+                .iter()
+                .any(|b| b.reason.as_str() == "unrecognized_arguments")
         );
     }
 }

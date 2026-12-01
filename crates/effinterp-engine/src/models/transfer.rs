@@ -12,11 +12,12 @@ use effinterp_proto::{
 use crate::builder::PlanBuilder;
 use crate::models::args::{FlagSpec, scan_with_value_indices};
 use crate::models::common::{
-    Attrs, arg_effect, arg_node, code_execution, fs_arg_effect, has_unknown,
+    Attrs, arg_effect, arg_node, boundary, code_execution, fs_arg_effect, has_unknown,
     leading_symbolic_without, nest_remote_shell, opaque_source_with_provenance, operand_effect,
     program_input_attrs, program_output_attrs, remote_endpoint, symbolic_expr,
     unrecognized_arguments_boundary,
 };
+use crate::models::subprocess::ssh::nest_ssh_client_commands;
 use crate::models::{CommandModel, InvocationCtx};
 use crate::nest::{Transition, word_resource};
 use crate::paths::resolve_fs_word_with_cwd;
@@ -276,6 +277,9 @@ struct Endpoint {
 #[derive(Clone, Copy)]
 struct EmitOptions<'a> {
     source: bool,
+    /// The transfer keeps this operand's own name where it writes a folder.
+    copies_source_entry: bool,
+    copies_source_contents: bool,
     delete: bool,
     recursive: bool,
     /// The copy reads what a local source's links lead to, below it as well
@@ -322,6 +326,12 @@ fn emit_transfer_target(
     }
     if options.source && local {
         attributes.extend(program_input_attrs());
+        if options.copies_source_entry {
+            attributes.insert("copies_source_entry".into(), AttrValue::Bool(true));
+        }
+        if options.copies_source_contents {
+            attributes.insert("copies_source_contents".into(), AttrValue::Bool(true));
+        }
         if options.recursive {
             attributes.insert("recursive".to_string(), AttrValue::Bool(true));
             if let Some(excluded) = options.excluded_names {
@@ -508,6 +518,8 @@ struct SourceSelection<'a> {
     /// Whether every argv word is literal, so no symbolic word can be a filter
     /// option.
     literal_argv: bool,
+    /// `--from0`: the file lists separate names with NUL bytes.
+    nul_lists: bool,
 }
 
 /// One rsync filter rule as far as an empty selection can be proved from it.
@@ -568,8 +580,9 @@ fn filter_rules<'a>(flags: &'a [crate::models::args::Flag<'a>]) -> Vec<FilterRul
 /// `--remove-source-files` makes the sender delete every non-directory it
 /// transferred; the source directories stay. A recursive transfer so empties a
 /// source tree, a flat one deletes the named files. A `--files-from` list
-/// selects unread names, so the deletion is unresolved rather than the source
-/// base. Nothing is transferred, so nothing deleted, only when an exclude of
+/// names what is transferred below each source: a served list is read, and
+/// each name it lists is deleted as a named source would be; an unread one
+/// leaves the deletion unresolved. Nothing is transferred, so nothing deleted, only when an exclude of
 /// every name (`*`, `/*`, `**`) comes before any include, over a literal
 /// command line with no rule that could rebuild the list; any other filter
 /// keeps the deletion and says it may be narrower.
@@ -585,11 +598,37 @@ fn remove_source_files(
         file_lists,
         filters,
         literal_argv,
+        nul_lists,
     } = selection;
     let Some((_, sources)) = operands.split_last() else {
         return;
     };
     if !file_lists.is_empty() {
+        let listed = (!nul_lists && filters.is_empty())
+            .then(|| listed_sources(builder, ctx, file_lists, sources))
+            .flatten();
+        if let Some(listed) = listed {
+            for (index, operand, resource) in listed {
+                let mut attributes = std::collections::BTreeMap::from([(
+                    "recursive".into(),
+                    AttrValue::Bool(recursive),
+                )]);
+                if recursive {
+                    attributes.insert("contents_only".into(), AttrValue::Bool(true));
+                }
+                fs_arg_effect(
+                    builder,
+                    ctx,
+                    model_node,
+                    index,
+                    operand,
+                    "filesystem.delete",
+                    resource,
+                    attributes,
+                );
+            }
+            return;
+        }
         // The list's own boundary states the unread selection.
         for (index, _) in file_lists {
             arg_effect(
@@ -682,6 +721,63 @@ fn remove_source_files(
             }
         }
     }
+}
+
+/// The local entries `--files-from` lists name below each source operand:
+/// every name of every list, one per line, relative to the source directory
+/// whatever its leading `/`. `None` when a list is not served as text, a
+/// source is not a local path, or a line is one rsync may read otherwise: a
+/// comment (`#` or `;`), a carriage return, or more names than a plan keeps.
+fn listed_sources<'a>(
+    builder: &mut PlanBuilder,
+    ctx: &InvocationCtx,
+    file_lists: &[(u32, &Word)],
+    sources: &'a [(u32, &'a Word)],
+) -> Option<Vec<(u32, &'a Word, ResourceExpr)>> {
+    let mut names = Vec::new();
+    for (_, list) in file_lists {
+        let ResourceExpr::Concrete {
+            identity: ResourceIdentity::FsPath { path },
+        } = crate::paths::resolve_fs_word_with_cwd(list, ctx.cwd_resource())
+        else {
+            return None;
+        };
+        // An unread list keeps the deletion's own unresolved boundary.
+        if !ctx
+            .nest
+            .host_source_readable(builder, &path, crate::SourcePurpose::InvocationInput)
+        {
+            return None;
+        }
+        let crate::nest::SourceResolution::Source { source, .. } =
+            ctx.resolve_source_file(builder, &path, crate::SourcePurpose::InvocationInput)
+        else {
+            return None;
+        };
+        for line in source.lines().filter(|line| !line.is_empty()) {
+            if line.starts_with(['#', ';']) || line.contains(['\r', '\0']) {
+                return None;
+            }
+            names.push(line.trim_start_matches('/').to_owned());
+        }
+    }
+    let mut listed = Vec::new();
+    for (index, source) in sources {
+        let TransferTarget::Local(ResourceExpr::Concrete {
+            identity: ResourceIdentity::FsPath { path: base },
+        }) = classify(source, ctx.cwd_resource())
+        else {
+            return None;
+        };
+        for name in &names {
+            listed.push((
+                *index,
+                *source,
+                crate::paths::resolve_fs_path(name, Some(&base)),
+            ));
+        }
+    }
+    (listed.len() <= ctx.nest.limits.value_limits().max_cardinality).then_some(listed)
 }
 
 /// `--chmod` sets the permissions of the entries rsync transfers into a local
@@ -839,7 +935,7 @@ impl CommandModel for Rsync {
             "--only-write-batch",
             "--read-batch",
         ];
-        let scanned = scan_with_value_indices(
+        let mut scanned = scan_with_value_indices(
             ctx.argv,
             &FlagSpec {
                 value_flags: &value_flags,
@@ -892,6 +988,8 @@ impl CommandModel for Rsync {
                     "--update",
                     // Skips existing destination files but still creates missing ones.
                     "--ignore-existing",
+                    // The rsync manual's --mkpath creates missing destination parents.
+                    "--mkpath",
                     "-b",
                     "--backup",
                     "--numeric-ids",
@@ -910,33 +1008,64 @@ impl CommandModel for Rsync {
                     "--list-only",
                     "--help",
                     "--version",
+                    "-V",
                 ],
                 allow_abbreviation: false,
             },
             true,
         );
-        let mut invalid = scanned.unknown_flags.clone();
-        for flag in &scanned.flags {
-            if value_flags.contains(&flag.name) && flag.value.is_none()
-                || !value_flags.contains(&flag.name)
-                    && ctx.argv[flag.index as usize].literal_prefix().contains('=')
-            {
-                invalid.push((flag.index, ctx.argv[flag.index as usize].render_raw()));
+        scanned.flags.retain(|flag| {
+            let word = &ctx.argv[flag.index as usize];
+            let valid = if value_flags.contains(&flag.name) {
+                flag.value.is_some()
+            } else {
+                !word.literal_prefix().contains('=')
+            };
+            if !valid {
+                scanned.unknown_flags.push((flag.index, word.render_raw()));
             }
-        }
-        if !invalid.is_empty() {
+            valid
+        });
+        if !scanned.unknown_flags.is_empty() {
             unrecognized_arguments_boundary(
                 builder,
                 model_node,
                 &["filesystem", "network", "process"],
-                &invalid,
+                &scanned.unknown_flags,
             );
-            return;
+            builder.argument_rejection(model_node, "rsync may reject these options");
         }
-        if scanned.has(&["--help", "--version"]) {
+        // Older rsync releases lack the short version option. Keep the
+        // transfer that the operands name when the implementation is unknown.
+        if scanned.has(&["--help", "--version"])
+            || ctx.argv.len() == 2 && scanned.has(&["-h"])
+            || scanned.operands.is_empty() && scanned.has(&["-V"])
+        {
             return;
         }
         let operands = &scanned.operands;
+        if let Some((index, destination)) = operands.last()
+            && let [WordPart::Union(alternatives)] = destination.parts.as_slice()
+        {
+            // Classify each destination before building its transfer. A word
+            // union can select a local path even when another spelling is remote.
+            let mut argv = ctx.argv.to_vec();
+            for alternative in alternatives {
+                if !builder.budget().try_charge_steps(1) {
+                    builder.note_saturated("max_analysis_steps");
+                    break;
+                }
+                argv[*index as usize] = alternative.clone();
+                let destination_ctx = InvocationCtx {
+                    argv: &argv,
+                    cwd_resource: ctx.cwd_resource.clone(),
+                    model_stack: ctx.model_stack.clone(),
+                    ..*ctx
+                };
+                self.apply(builder, &destination_ctx, model_node);
+            }
+            return;
+        }
         let remote_to_remote = operands.split_last().is_some_and(|((_, dest), sources)| {
             matches!(
                 classify(dest, None),
@@ -1004,6 +1133,8 @@ impl CommandModel for Rsync {
                     classify(source, ctx.cwd_resource()),
                     EmitOptions {
                         source: true,
+                        copies_source_entry: false,
+                        copies_source_contents: false,
                         delete: false,
                         recursive: false,
                         follow_links: false,
@@ -1027,6 +1158,16 @@ impl CommandModel for Rsync {
                 detail: Some("rsync listing or dry-run metadata exchange is unmodeled".into()),
             });
         } else {
+            if scanned.has(&["--mkpath"]) {
+                crate::models::common::boundary(
+                    builder,
+                    model_node,
+                    BoundaryReason::MODEL_COVERAGE,
+                    BoundaryClass::Unmodeled,
+                    &["filesystem"],
+                    "rsync may create missing destination parent directories",
+                );
+            }
             let file_lists = scanned.values_of(&["--files-from"]);
             let mut unresolved_sources = Vec::new();
             for (index, list) in &file_lists {
@@ -1121,6 +1262,7 @@ impl CommandModel for Rsync {
                     certified,
                     certified_download: certified && !recursive && !directories,
                     recursive_source: recursive || !file_lists.is_empty(),
+                    copies_source_entries: certified && literal_argv && (recursive || directories),
                     // `-L` sends what links lead to; otherwise rsync copies a
                     // link as a link (`-l`) or skips it.
                     follow_links: scanned.has(&["-L", "--copy-links"]),
@@ -1146,6 +1288,7 @@ impl CommandModel for Rsync {
                         file_lists: &file_lists,
                         filters: &filters,
                         literal_argv,
+                        nul_lists: scanned.has(&["--from0", "-0"]),
                     },
                 );
             }
@@ -1244,14 +1387,46 @@ impl CommandModel for Scp {
             },
             true,
         );
+        // `-f`, `-t` and `-d` run scp as the remote end of a copy, which
+        // talks the copy protocol on its standard streams: a mode scp knows
+        // and this model does not follow.
+        let (server, unknown_flags): (Vec<_>, Vec<_>) = scanned
+            .unknown_flags
+            .iter()
+            .cloned()
+            .partition(|(index, _)| {
+                matches!(
+                    ctx.argv[*index as usize].as_literal(),
+                    Some("-f" | "-t" | "-d")
+                )
+            });
         unrecognized_arguments_boundary(
             builder,
             model_node,
             &["filesystem", "network", "process"],
-            &scanned.unknown_flags,
+            &unknown_flags,
         );
-        if !scanned.unknown_flags.is_empty() {
-            // An unresolved option can change whether SCP reaches the operands.
+        if !server.is_empty() {
+            boundary(
+                builder,
+                model_node,
+                BoundaryReason::UNRECOGNIZED_ARGUMENTS,
+                BoundaryClass::Unmodeled,
+                &["filesystem", "network", "process"],
+                "scp server mode is unmodeled",
+            );
+            return;
+        }
+        if unknown_flags.iter().any(|(index, _)| {
+            // OpenSSH scp has no long options. Keep its usage spellings and
+            // unmodeled short options uncertain.
+            !ctx.argv[*index as usize].as_literal().is_some_and(|word| {
+                word.starts_with("--") && !matches!(word, "--help" | "--version")
+                    || matches!(word.as_bytes(), [b'-', option]
+                        if option.is_ascii_alphanumeric() && !b"1hMV".contains(option))
+            })
+        }) || (!unknown_flags.is_empty() && scanned.operands.len() < 2)
+        {
             return;
         }
         let operands = &scanned.operands;
@@ -1271,6 +1446,7 @@ impl CommandModel for Scp {
                 certified,
                 certified_download: false,
                 recursive_source: scanned.has(&["-r"]),
+                copies_source_entries: false,
                 // scp copies what a link leads to, including the links a
                 // recursive copy meets below its sources.
                 follow_links: true,
@@ -1394,7 +1570,7 @@ impl CommandModel for Scp {
                 let mut option_ctx = ctx.without_stdin();
                 option_ctx.argv = &words;
                 option_ctx.argv_provenance = Some(&provenance);
-                crate::models::subprocess::ssh_option_commands(builder, &option_ctx, model_node);
+                nest_ssh_client_commands(builder, &option_ctx, model_node);
             }
         }
     }
@@ -1448,6 +1624,7 @@ struct TransferOptions<'a> {
     certified: bool,
     certified_download: bool,
     recursive_source: bool,
+    copies_source_entries: bool,
     follow_links: bool,
     additional_sources: &'a [u32],
     /// The names every recursive local source skips below it.
@@ -1466,6 +1643,7 @@ fn transfer(
         certified,
         certified_download,
         recursive_source,
+        copies_source_entries,
         follow_links,
         additional_sources,
         excluded_names,
@@ -1486,6 +1664,8 @@ fn transfer(
     let mut unknown = false;
     if let Some(((dest_index, dest), sources)) = operands.split_last() {
         let destination = classify(dest, ctx.cwd_resource());
+        let copies_source_entries =
+            copies_source_entries && matches!(destination, TransferTarget::Local(_));
         let sources_classified = sources
             .iter()
             .map(|(_, source)| classify(source, ctx.cwd_resource()))
@@ -1507,7 +1687,7 @@ fn transfer(
             .map(Some)
             .collect::<Vec<_>>();
         source_slots.extend(sources.iter().zip(&sources_classified).flat_map(
-            |((index, _), source)| {
+            |((index, word), source)| {
                 let endpoint = emit_transfer_target(
                     builder,
                     ctx,
@@ -1516,6 +1696,14 @@ fn transfer(
                     source.clone(),
                     EmitOptions {
                         source: true,
+                        copies_source_entry: copies_source_entries
+                            && word.as_literal().is_some_and(|path| {
+                                !matches!(path.rsplit('/').next(), Some("" | "." | ".."))
+                            }),
+                        // A local rsync source ending in a slash contributes
+                        // the entries below it without its own directory name.
+                        copies_source_contents: copies_source_entries
+                            && word.as_literal().is_some_and(|path| path.ends_with('/')),
                         delete: false,
                         recursive: recursive_source,
                         follow_links,
@@ -1534,6 +1722,8 @@ fn transfer(
             destination,
             EmitOptions {
                 source: false,
+                copies_source_entry: false,
+                copies_source_contents: false,
                 delete,
                 recursive: recursive_source,
                 follow_links: false,

@@ -422,10 +422,7 @@ fn symbolic_permission_bits(value: &str) -> Option<[Option<bool>; 3]> {
 /// bit. A successful chmod is performed by the owner or root; group-only
 /// access can leave execution unresolved. Model an omitted who as `a` for
 /// execute bits, as with the usual umasks that preserve owner execution.
-pub(crate) fn executable_permission_mode(
-    value: &str,
-    execute_umask_uncertain: bool,
-) -> Option<bool> {
+pub fn executable_permission_mode(value: &str, execute_umask_uncertain: bool) -> Option<bool> {
     let bits = if let Some(mode) = octal_permission_mode(value) {
         [0o100, 0o010, 0o001].map(|mask| Some(mode & mask != 0))
     } else {

@@ -11,11 +11,13 @@ use std::rc::Rc;
 
 use crate::builder::PlanBuilder;
 use crate::flow::FlowRef;
+use crate::nest::RegionEntryFilesystem;
 
+use super::eval::variable_binding::branch_coverage::branch_arms_cover_paths;
 use super::lex::{Seg, ShellSpan};
-use super::parse::{self, GroupKind, ShellItem};
+use super::parse::{self, ShellGroupKind, ShellItem};
 use super::shell_env::{ArrayValue, ShellEnv, VarEntry};
-use super::{Shell, Termination, eval};
+use super::{Shell, Termination};
 
 /// Whether everything running under `current` also runs under `required`.
 pub(in crate::shell) fn condition_implies(
@@ -40,6 +42,16 @@ pub(in crate::shell) fn condition_implies(
             .any(|current| condition_implies(current, required));
     }
     false
+}
+
+/// Whether a use runs only on paths that satisfy `required`.
+pub(super) fn condition_holds(
+    builder: &PlanBuilder,
+    held: &[effinterp_proto::Condition],
+    required: &effinterp_proto::Condition,
+) -> bool {
+    effinterp_proto::Condition::compose(builder.current_condition().iter().chain(held))
+        .is_some_and(|current| condition_implies(&current, required))
 }
 
 impl VarEntry {
@@ -127,7 +139,7 @@ impl VarEntry {
                 );
             }
         }
-        if certain && observed.len() > 1 && eval::variable_binding::paths_cover(&terms) {
+        if certain && observed.len() > 1 && branch_arms_cover_paths(&terms) {
             observed.remove(0);
         }
         let mut producers = observed.concat();
@@ -163,6 +175,9 @@ impl VarEntry {
             }
         }
         let mut carried = self.clone();
+        if kept < writes.len() {
+            carried.conditional_word = None;
+        }
         if let Some((condition, producers)) = writes.pop() {
             carried.producers_condition = condition;
             carried.producers = producers;
@@ -309,7 +324,7 @@ pub(in crate::shell) fn record_loop_continue(builder: &PlanBuilder, env: &ShellE
 
 /// How a loop body's first iteration can be followed by another.
 #[derive(PartialEq, Eq)]
-enum NextIteration {
+pub(super) enum NextIteration {
     /// The body can reach its end, which starts the next iteration.
     AfterBody,
     /// Every path reaches an unconditional `break`, `exit` or `return`
@@ -319,11 +334,15 @@ enum NextIteration {
     Never,
 }
 
-fn next_iteration(items: &[ShellItem], env: &ShellEnv) -> NextIteration {
+pub(super) fn next_iteration(items: &[ShellItem], env: &ShellEnv) -> NextIteration {
     fn continues(items: &[ShellItem]) -> bool {
         items.iter().any(|item| match item {
             ShellItem::Pipeline { cmds, .. } => cmds.iter().any(|cmd| {
-                cmd.words.first().and_then(parse::literal_text).as_deref() == Some("continue")
+                cmd.words
+                    .first()
+                    .and_then(parse::unquoted_literal_text)
+                    .as_deref()
+                    == Some("continue")
             }),
             ShellItem::Group { items, .. } | ShellItem::For { items, .. } => continues(items),
             ShellItem::Alternatives { arms, .. } => arms.iter().any(|arm| continues(arm)),
@@ -337,11 +356,11 @@ fn next_iteration(items: &[ShellItem], env: &ShellEnv) -> NextIteration {
                 conditional: false,
                 ..
             } => matches!(cmds.as_slice(), [cmd]
-            if cmd.words.first().and_then(parse::literal_text).is_some_and(|name| {
+            if cmd.words.first().and_then(parse::unquoted_literal_text).is_some_and(|name| {
                 matches!(name.as_str(), "break" | "exit" | "return") && !env.may_redefine(&name)
             })),
             ShellItem::Group {
-                kind: GroupKind::Brace,
+                kind: ShellGroupKind::Brace | ShellGroupKind::Case { .. },
                 items,
             } => next_iteration(items, env) == NextIteration::Never,
             ShellItem::Alternatives { arms, .. } => arms
@@ -358,6 +377,42 @@ fn next_iteration(items: &[ShellItem], env: &ShellEnv) -> NextIteration {
 }
 
 impl Shell<'_> {
+    pub(super) fn chain_condition(
+        &self,
+        builder: &PlanBuilder,
+        (span, positive): (ShellSpan, bool),
+        runs: bool,
+    ) -> effinterp_proto::Condition {
+        self.source_condition(
+            builder,
+            effinterp_proto::ByteSpan {
+                start: span.start,
+                end: span.end,
+            },
+            effinterp_proto::ConditionKind::ShortCircuit,
+            u32::from(positive != runs),
+            2,
+            true,
+            true,
+        )
+    }
+
+    /// A successful test ending in `&&` also establishes its last operand.
+    pub(super) fn chain_success_conditions(
+        &self,
+        builder: &PlanBuilder,
+        chain: &ChainOperand,
+    ) -> Vec<effinterp_proto::Condition> {
+        if !chain.positive {
+            return Vec::new();
+        }
+        let mut held = chain.held.clone();
+        if let Some(step) = chain.step {
+            held.push(self.chain_condition(builder, step, true));
+        }
+        held
+    }
+
     /// Record what an `&&`/`||` chain has established when `item` runs, given
     /// the operand before it. `A && B && C` runs `C` only after `B` ran, so a
     /// write in `B` is certain there. After `A && B`, an `||` operand runs at
@@ -373,20 +428,7 @@ impl Shell<'_> {
         selection: Option<(ShellSpan, bool)>,
         selected: Option<bool>,
     ) {
-        let runs_when = |(span, positive): (ShellSpan, bool), runs: bool| {
-            self.source_condition(
-                builder,
-                effinterp_proto::ByteSpan {
-                    start: span.start,
-                    end: span.end,
-                },
-                effinterp_proto::ConditionKind::ShortCircuit,
-                u32::from(positive != runs),
-                2,
-                true,
-                true,
-            )
-        };
+        let runs_when = |step, runs| self.chain_condition(builder, step, runs);
         // An assignment of fixed text always succeeds.
         let infallible = matches!(item, ShellItem::Pipeline { cmds, .. }
         if matches!(cmds.as_slice(), [cmd]
@@ -460,7 +502,7 @@ impl Shell<'_> {
         items: &[ShellItem],
         iteration: u32,
     ) -> Option<Option<String>> {
-        let span = parse::items_span(items).filter(|_| iteration > 0)?;
+        let span = parse::shell_items_span(items).filter(|_| iteration > 0)?;
         Some(builder.enter_condition_call(&effinterp_proto::stable_hash(
             effinterp_proto::CONDITION_SITE_HASH_DOMAIN,
             &(self.source_digest.as_ref(), span.start, span.end, iteration),
@@ -475,19 +517,32 @@ impl Shell<'_> {
     /// nested in a further pass is walked once, so nesting adds passes
     /// instead of multiplying them; the enclosing loop's next pass shows what
     /// its own repetition would. A body that always leaves the loop has no
-    /// next iteration to walk. One that a `continue` alone repeats is walked
-    /// again only when what a name held at such a `continue` reaches an
-    /// earlier use; that pass still starts from the bindings the whole body
-    /// left, which is wider than the `continue` commands leave.
+    /// next iteration to walk: its one pass runs after nothing but what came
+    /// before the loop, so it is walked from `entry`, the filesystem the loop
+    /// found on entry, rather than the one its own probe left. One that a
+    /// `continue` alone repeats is walked again only when what a name held
+    /// at such a `continue` reaches an earlier use; that pass still starts
+    /// from the bindings the whole body left, which is wider than the
+    /// `continue` commands leave.
     pub(super) fn walk_loop(
         &self,
         builder: &mut PlanBuilder,
         env: &mut ShellEnv,
         items: &[ShellItem],
+        entry: Option<&RegionEntryFilesystem>,
         pass: impl Fn(&mut PlanBuilder, &mut ShellEnv, bool) -> Option<(Termination, u32)>,
     ) -> Option<(Termination, u32)> {
         let next = next_iteration(items, env);
-        if env.loop_carry_pass || next == NextIteration::Never {
+        if next == NextIteration::Never {
+            return match entry {
+                Some(entry) => self
+                    .nest
+                    .budget
+                    .walk_from_region_entry(entry, || pass(builder, env, false)),
+                None => pass(builder, env, false),
+            };
+        }
+        if env.loop_carry_pass {
             return pass(builder, env, false);
         }
         let before = env
@@ -507,6 +562,8 @@ impl Shell<'_> {
         let mut offered: BTreeMap<String, BTreeSet<ProducerSite>> = BTreeMap::new();
         // The first pass's `continue` commands, for a body they alone repeat.
         let mut continued: Option<BTreeMap<String, BTreeSet<FlowRef>>> = None;
+        let mut previous_directory = env.cwd_resource.clone();
+        let mut previous_stack = env.dir_stack.clone();
         for carry in 0..=MAX_LOOP_CARRY_PASSES {
             if carry > 0 {
                 // The first pass's producers are compared as they are. A
@@ -514,7 +571,8 @@ impl Shell<'_> {
                 // producers are new ones for the same commands and are
                 // compared by the command that produced them.
                 let by_site = carry > 1;
-                let mut reaches_earlier_use = false;
+                let mut reaches_earlier_use =
+                    env.cwd_resource != previous_directory || env.dir_stack != previous_stack;
                 for (name, seen) in &reads {
                     // Where only a `continue` starts the next iteration, what
                     // the name held there. Otherwise a scalar's binding as
@@ -556,6 +614,8 @@ impl Shell<'_> {
                 if !reaches_earlier_use {
                     break;
                 }
+                previous_directory.clone_from(&env.cwd_resource);
+                previous_stack.clone_from(&env.dir_stack);
                 let carried = env
                     .vars
                     .iter()

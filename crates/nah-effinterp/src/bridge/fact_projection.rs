@@ -3,6 +3,7 @@
 
 use nah_proto::effects;
 use nah_proto::effects::Knowledge::{Known, Unknown};
+use nah_proto::observation::GitReadRepository;
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::ShippedGuardPolicy;
@@ -40,8 +41,7 @@ pub(super) fn effect_attr_text(
 /// assurance. The artifact requests (`artifact.publish_request`,
 /// `artifact.remove_request`, `artifact.yank_request`) are deliberately
 /// absent: their certainty comes from the general rules for the resource they
-/// name, and custom exec/v2 guards read that certainty, so certifying them
-/// here would change which of those guards block.
+/// name.
 const MODEL_CERTIFIED_OPERATIONS: &[&str] = &[
     "git.push_request",
     "git.history_rewrite_request",
@@ -126,19 +126,35 @@ pub(super) fn project_effect_facts(
         ResourceKind, SearchKind, SearchOutput, Selection, TransferDirection,
     };
     let plan = view.plan();
-    let member_effects = view
-        .effects()
-        .flat_map(|(index, effect)| {
-            crate::observation_request::finite_members(&effect.resource)
-                .into_iter()
-                .flatten()
-                .map(move |member| {
+    let mut member_effects = Vec::new();
+    let mut unbounded_archives = BTreeSet::new();
+    for (index, effect) in view.effects() {
+        for member in crate::observation_request::finite_members(&effect.resource)
+            .into_iter()
+            .flatten()
+        {
+            let mut selected = effect.clone();
+            selected.resource = member.clone();
+            member_effects.push((index, selected));
+        }
+        if effect.realm.is_host() && crate::annotate::archive_paths_can_escape(effect) {
+            match crate::annotate::external_archive_landings(view, effect) {
+                Ok(paths) => member_effects.extend(paths.into_iter().map(|path| {
                     let mut selected = effect.clone();
-                    selected.resource = member.clone();
+                    selected.attributes.clear();
+                    selected.resource = effinterp_proto::ResourceExpr::Concrete {
+                        identity: effinterp_proto::ResourceIdentity::FsPath {
+                            path: path.as_str().into(),
+                        },
+                    };
                     (index, selected)
-                })
-        })
-        .collect::<Vec<_>>();
+                })),
+                Err(()) => {
+                    unbounded_archives.insert(index);
+                }
+            }
+        }
+    }
     let mut condition_atoms = BTreeMap::new();
     let mut effect_resources = Vec::<ResourceId>::new();
     // What each plan effect physically reaches on the host, for the path
@@ -196,6 +212,7 @@ pub(super) fn project_effect_facts(
                 target,
                 own: Some(reached),
                 selected: vec![],
+                move_landing: None,
                 destination: None,
             });
         } else {
@@ -204,7 +221,14 @@ pub(super) fn project_effect_facts(
                 .selected
                 .push(reached);
         }
-        label_effect_target_path(view, graph, effect, target, annotation);
+        label_effect_target_path(
+            view,
+            graph,
+            effect,
+            target,
+            annotation,
+            unbounded_archives.contains(&effect_index),
+        );
         let attr_bool = |key: &str| effect_attr_bool(effect, key);
         let attr_text = |key: &str| effect_attr_text(effect, key);
         let control_tier = if effect.realm.is_host() && effect.operation.as_str() == "process.exec"
@@ -595,7 +619,10 @@ fn effect_fact_payload(
     effect: &effinterp_proto::Effect,
     call: effects::CallId,
     target: effects::ResourceId,
-    control_tier: Option<nah_proto::labels::NahProtectionTier>,
+    control_tier: Option<(
+        nah_proto::labels::nah_protection_tier::NahProtectionTier,
+        nah_proto::labels::SelfRule,
+    )>,
     guards: &ShippedGuardPolicy<'_>,
 ) -> effects::FactPayload {
     use effects::{
@@ -685,30 +712,48 @@ fn effect_fact_payload(
             selection: Selection::Unknown,
             worktree_rewritten: Unknown,
         },
-        // Git's own working-tree write states no semantic fields because
-        // there are none to state: the tree is rewritten from what the
-        // invocation already named, and Git refuses to overwrite
-        // uncommitted work. A write that does lose work is stated as a
-        // `git.worktree_discard` beside this one. Nothing here is a
-        // translation the bridge is missing, so the effect is published
-        // without a gap.
-        "git.worktree_write" if effect.attributes.is_empty() => FactPayload::Other {
-            operation: effect.operation.as_str().into(),
-            domain: effect.operation.domain().into(),
-            resource_kind: "modeled".into(),
-            resources: vec![target],
-        },
+        // A Git worktree transition describes what a later discard meets.
+        // The write itself needs no guard fields. Git states a write that
+        // can discard work as a separate `git.worktree_discard` effect.
+        "git.worktree_write"
+            if effect.attributes.keys().all(|key| {
+                GitReadRepository::is_location_attribute(key)
+                    || matches!(
+                        key.as_str(),
+                        "worktree_transition" | "worktree_switch_target"
+                    )
+            }) =>
+        {
+            FactPayload::Other {
+                operation: effect.operation.as_str().into(),
+                domain: effect.operation.domain().into(),
+                resource_kind: "modeled".into(),
+                resources: vec![target],
+            }
+        }
         // Updating the index is ordinary staging work. The repository is
         // the whole identity the engine states, and there are no guard
-        // controls to translate from this bare effect.
-        "git.index_write" if effect.attributes.is_empty() => FactPayload::Other {
-            operation: effect.operation.as_str().into(),
-            domain: effect.operation.domain().into(),
-            resource_kind: "modeled".into(),
-            resources: vec![target],
-        },
+        // controls to translate from this effect. The paths a write is
+        // limited to only narrow what it may change for observed Git
+        // selections (`observed_labels`), as does the selection an intent
+        // to add marks as tracked without staging bytes. The executable bit
+        // selected by git add updates the index without changing disk mode.
+        "git.index_write"
+            if super::git_content_selection::intent_to_add(effect)
+                || effect.attributes.keys().all(|key| {
+                    GitReadRepository::is_location_attribute(key)
+                        || matches!(key.as_str(), "index_paths" | "index_executable")
+                }) =>
+        {
+            FactPayload::Other {
+                operation: effect.operation.as_str().into(),
+                domain: effect.operation.domain().into(),
+                resource_kind: "modeled".into(),
+                resources: vec![target],
+            }
+        }
         // Deletion requests reach the secret-store guards as queries;
-        // a read stays typed because custom guards receive it.
+        // a read stays a typed credential access.
         "credential.read_request" if matches!(attr_text("mode"), Known(ref mode) if mode == "value" || mode == "metadata") => {
             FactPayload::CredentialAccess {
                 target,
@@ -731,12 +776,16 @@ fn effect_fact_payload(
                 },
             }
         }
-        "process.exec" if control_tier.is_some() => FactPayload::ControlMutation {
-            target,
-            action: ControlAction::Other,
-            candidate_identity: Unknown,
-            tier: control_tier.map_or(Unknown, Known),
-        },
+        "process.exec" if control_tier.is_some() => {
+            let (tier, rule) = control_tier.expect("checked above");
+            FactPayload::ControlMutation {
+                target,
+                action: ControlAction::Other,
+                candidate_identity: Unknown,
+                tier: Known(tier),
+                rule,
+            }
+        }
         // A launch establishes the program started, the arguments it was
         // given and where its analysis continues. It does not establish
         // what the started program then does to anything it controls: a

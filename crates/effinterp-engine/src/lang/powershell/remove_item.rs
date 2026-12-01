@@ -27,7 +27,7 @@ pub(super) fn remove_item(
     location: Option<&str>,
     node: ProvenanceRef,
 ) -> bool {
-    let bound = match bind_cmdlet_parameters(arguments, &REMOVE_ITEM) {
+    let bound = match bind_cmdlet_parameters(builder, node, arguments, &REMOVE_ITEM) {
         Ok(bound) => bound,
         Err(detail) => {
             powershell_boundary(builder, node, detail);
@@ -36,6 +36,7 @@ pub(super) fn remove_item(
     };
     let (paths, wildcards) = match bound.paths("Path") {
         Ok(Some(paths)) => paths,
+        Ok(None) if bound.has_unknown() => return false,
         Ok(None) => {
             powershell_boundary(builder, node, "PowerShell Remove-Item has no literal path");
             return false;

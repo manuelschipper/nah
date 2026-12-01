@@ -7,11 +7,16 @@
 
 use tree_sitter::Node;
 
-use crate::control_flow::{Catch, ControlExit, Exn, Frontier, Graph, Jump, Symbol};
+use crate::control_flow::{Catch, ControlExit, ControlGraph, ControlJump, Exn, Frontier, Symbol};
 use crate::lang::tree_sitter_nodes::{named_children, node_span, node_text};
 
 /// Running a class: static initialization, then `main`.
-pub(super) fn build_program(graph: &mut Graph, root: Node, main: Option<Node>, source: &str) {
+pub(super) fn build_program(
+    graph: &mut ControlGraph,
+    root: Node,
+    main: Option<Node>,
+    source: &str,
+) {
     let mut builder = JavaControlFlowBuilder::new(graph, source);
     if runs_static_code(root, 0) {
         builder.graph.unknown(builder.at);
@@ -24,10 +29,10 @@ pub(super) fn build_program(graph: &mut Graph, root: Node, main: Option<Node>, s
     builder.graph.exit(builder.at, ControlExit::Success);
 }
 
-pub(super) fn build_body(graph: &mut Graph, body: Node, source: &str) {
+pub(super) fn build_body(graph: &mut ControlGraph, body: Node, source: &str) {
     let mut builder = JavaControlFlowBuilder::new(graph, source);
     builder.node(body);
-    builder.graph.jump(builder.at, Jump::Return);
+    builder.graph.jump(builder.at, ControlJump::Return);
 }
 
 /// Static initializers and field initializers run before `main`.
@@ -58,7 +63,7 @@ fn contains_call(node: Node, depth: u32) -> bool {
 }
 
 struct JavaControlFlowBuilder<'g, 's> {
-    graph: &'g mut Graph,
+    graph: &'g mut ControlGraph,
     at: Frontier,
     source: &'s str,
 }
@@ -75,7 +80,7 @@ fn literal_true(node: Node) -> bool {
 }
 
 impl<'g, 's> JavaControlFlowBuilder<'g, 's> {
-    fn new(graph: &'g mut Graph, source: &'s str) -> Self {
+    fn new(graph: &'g mut ControlGraph, source: &'s str) -> Self {
         graph.enable_exceptions();
         let at = graph.entry();
         Self { graph, at, source }
@@ -251,9 +256,9 @@ impl<'g, 's> JavaControlFlowBuilder<'g, 's> {
                     // A labeled jump.
                     self.graph.widen();
                 } else if node.kind() == "break_statement" {
-                    self.graph.jump(self.at, Jump::Break(None));
+                    self.graph.jump(self.at, ControlJump::Break(None));
                 } else {
-                    self.graph.jump(self.at, Jump::Continue(None));
+                    self.graph.jump(self.at, ControlJump::Continue(None));
                 }
                 self.at = None;
             }
@@ -303,7 +308,7 @@ impl<'g, 's> JavaControlFlowBuilder<'g, 's> {
             }
             "yield_statement" => {
                 self.children(node);
-                self.graph.jump(self.at, Jump::Break(None));
+                self.graph.jump(self.at, ControlJump::Break(None));
                 self.at = None;
             }
             "try_statement" | "try_with_resources_statement" => {
@@ -352,7 +357,7 @@ impl<'g, 's> JavaControlFlowBuilder<'g, 's> {
                     .graph
                     .pop_cleanup()
                     .into_iter()
-                    .partition(|(_, jump)| *jump == Jump::Throw);
+                    .partition(|(_, jump)| *jump == ControlJump::Throw);
                 self.at = normal;
                 self.join_with(pending.iter().map(|(from, _)| *from).collect());
                 self.children(finally);
@@ -370,7 +375,7 @@ impl<'g, 's> JavaControlFlowBuilder<'g, 's> {
             }
             "return_statement" => {
                 self.children(node);
-                self.graph.jump(self.at, Jump::Return);
+                self.graph.jump(self.at, ControlJump::Return);
                 self.at = None;
             }
             "throw_statement" => {
@@ -422,7 +427,7 @@ fn collect_type_names(node: Node, source: &str, out: &mut Vec<String>, depth: u3
     }
 }
 
-fn java_catch(clause: Node, source: &str, graph: &mut Graph) -> Catch {
+fn java_catch(clause: Node, source: &str, graph: &mut ControlGraph) -> Catch {
     if !builtin_exception_names(clause, source, graph) {
         return Catch::Unknown;
     }
@@ -450,7 +455,7 @@ fn java_catch(clause: Node, source: &str, graph: &mut Graph) -> Catch {
     Catch::names(symbols)
 }
 
-fn java_throw_exn(node: Node, source: &str, graph: &mut Graph) -> Exn {
+fn java_throw_exn(node: Node, source: &str, graph: &mut ControlGraph) -> Exn {
     let Some(expr) = named_children(node).into_iter().next() else {
         return Exn::Unknown;
     };
@@ -472,7 +477,7 @@ fn java_throw_exn(node: Node, source: &str, graph: &mut Graph) -> Exn {
     }
 }
 
-fn builtin_exception_names(mut node: Node, source: &str, graph: &mut Graph) -> bool {
+fn builtin_exception_names(mut node: Node, source: &str, graph: &mut ControlGraph) -> bool {
     while let Some(parent) = node.parent() {
         if !graph.scan_step() {
             return false;

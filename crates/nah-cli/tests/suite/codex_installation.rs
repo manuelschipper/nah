@@ -84,7 +84,7 @@ fn run_installed_hook(
 
 #[cfg(unix)]
 fn configured_command(command: &str) -> Command {
-    let mut configured = Command::new("sh");
+    let mut configured = crate::support::isolated_command("sh");
     configured.args(["-c", command]);
     configured
 }
@@ -93,7 +93,7 @@ fn configured_command(command: &str) -> Command {
 fn configured_command(command: &str) -> Command {
     use std::os::windows::process::CommandExt;
 
-    let mut configured = Command::new("cmd.exe");
+    let mut configured = crate::support::isolated_command("cmd.exe");
     configured.raw_arg(format!("/d /c {command}"));
     configured
 }
@@ -106,6 +106,8 @@ fn install_runs_the_codex_hook_and_uninstall_preserves_other_hooks() {
     let home = support::test_temp_path(home_temp.path());
     let home = home.as_path();
     let project = repo(home);
+    // The secret file the read below must not disclose.
+    std::fs::write(project.join(".env"), "FAKE_KEY=not-a-real-secret\n").unwrap();
     let hooks_path = home.join(".codex/hooks.json");
     std::fs::create_dir_all(hooks_path.parent().unwrap()).unwrap();
     let original = json!({
@@ -207,7 +209,7 @@ fn install_runs_the_codex_hook_and_uninstall_preserves_other_hooks() {
         blocked["hookSpecificOutput"]["permissionDecisionReason"]
             .as_str()
             .unwrap()
-            .starts_with("nah - ")
+            .starts_with("nah · ")
     );
 
     let allowed_bash = run_installed_hook(
@@ -417,4 +419,35 @@ fn custom_codex_home_is_rejected_until_it_can_be_self_protected() {
     assert_eq!(output.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&output.stderr).contains("custom-CODEX_HOME-unsupported"));
     assert!(!custom.join("hooks.json").exists());
+}
+
+/// `--managed` routes Codex to the managed installer, which runs only as
+/// root, and never falls through to the user install.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn managed_codex_install_never_reaches_the_user_install() {
+    let home_temp = tempfile::tempdir().unwrap();
+    let home = support::test_temp_path(home_temp.path());
+    let home = home.as_path();
+    for args in [
+        ["hook", "codex", "install", "--managed", "--user", "agent"].as_slice(),
+        &["hook", "codex", "uninstall", "--managed"],
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_nah"))
+            .args(args)
+            .env("HOME", home)
+            .env_remove("CODEX_HOME")
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        // The test runs as an ordinary account, so it is never root.
+        assert_eq!(output.status.code(), Some(2), "{args:?}: {stderr}");
+        assert!(
+            stderr.starts_with("nah: managed install refused: ")
+                && stderr.trim_end().ends_with(": managed-not-root"),
+            "{args:?}: {stderr}"
+        );
+    }
+    assert!(!home.join(".codex").exists());
 }

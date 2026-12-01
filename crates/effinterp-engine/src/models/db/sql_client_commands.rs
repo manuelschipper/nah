@@ -5,6 +5,7 @@
 //! command grammar, and each parser turns one command into the
 //! `ClientInputSegment` it contributes.
 
+use super::sql_client_output::{ClientOutput, OutputReach};
 use super::{PG_SCHEMES, parse_conn_url, parse_conninfo};
 
 /// The client-command grammar layered over a client's SQL input.
@@ -27,6 +28,16 @@ pub(super) enum ClientMetaGrammar {
     Cql,
 }
 
+impl ClientMetaGrammar {
+    /// Whether the grammar has a command that runs a shell command on this
+    /// host (psql `\!`, mysql `system`, sqlite `.shell`, sqlcmd `!!`,
+    /// SnowSQL `!system`), so any input the client reads is code that can
+    /// run any program, whatever SQL it also holds.
+    pub(super) fn runs_shell_commands(self) -> bool {
+        !matches!(self, ClientMetaGrammar::None | ClientMetaGrammar::Cql)
+    }
+}
+
 /// One piece of client input, in execution order.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum ClientInputSegment {
@@ -45,6 +56,16 @@ pub(super) enum ClientInputSegment {
     },
     /// A shell command the client runs (psql `\!`, `.shell`).
     Shell(String),
+    /// Where the client sends the output of later queries (sqlite3 `.once`
+    /// and `.output`, psql `\o` and `\g`): a command it starts and writes
+    /// that output to, a file, or its standard output again.
+    Output {
+        to: ClientOutput,
+        reach: OutputReach,
+    },
+    /// A client command that changes only what the client prints, or adds
+    /// to it (sqlite3 `.mode`, `.print`; psql `\pset`, `\qecho`).
+    Display,
     /// psql backquoted argument text: a shell command, once psql has
     /// interpolated its variables into it.
     Backquote(String),
@@ -222,6 +243,9 @@ fn psql_arguments(text: &str, start: usize, eol: usize) -> (usize, Vec<String>) 
 
 /// The segment a psql meta-command `name` with arguments `args` contributes.
 fn psql_command(name: &str, args: &str) -> Option<ClientInputSegment> {
+    if let Some(segment) = client_output_command(ClientMetaGrammar::Psql, name, args) {
+        return Some(segment);
+    }
     match name {
         "i" | "include" => Some(include_segment(args, false, "psql")),
         "ir" | "include_relative" => Some(include_segment(args, true, "psql")),
@@ -246,7 +270,9 @@ fn psql_command(name: &str, args: &str) -> Option<ClientInputSegment> {
         "gset" | "prompt" | "getenv" => Some(ClientInputSegment::BindUnknown),
         "if" => Some(ClientInputSegment::Conditional(true)),
         "endif" => Some(ClientInputSegment::Conditional(false)),
-        _ if PSQL_INERT.contains(&name) || name.starts_with('d') => None,
+        _ if PSQL_INERT.contains(&name) || name.starts_with('d') => {
+            Some(ClientInputSegment::Display)
+        }
         _ => Some(ClientInputSegment::Opaque(format!(
             "psql meta-command \\{name} is not modeled"
         ))),
@@ -323,6 +349,59 @@ fn connect_segment(database: ConnectionSwitch, server: ConnectionSwitch) -> Clie
         server,
         file: None,
     }
+}
+
+/// A client command that chooses where query output goes: sqlite3
+/// `.once` (the next query) and `.output` (every later query), psql `\o`
+/// (every later query) and `\g` (the query just sent), each to a command
+/// after `|`. psql `\gx` prints in another layout, so its command runs as
+/// one whose input is unknown; a `\g` file keeps the earlier destination.
+/// MySQL's built-in tee writes a file, not a command; its pager is one.
+fn client_output_command(
+    grammar: ClientMetaGrammar,
+    name: &str,
+    args: &str,
+) -> Option<ClientInputSegment> {
+    let reach = match (grammar, name) {
+        (ClientMetaGrammar::Psql, "o" | "out") => OutputReach::Session,
+        (ClientMetaGrammar::Psql, "g") => OutputReach::LastQuery,
+        (ClientMetaGrammar::Psql, "gx") => {
+            let command = args.strip_prefix('|')?.trim();
+            return (!command.is_empty()).then(|| ClientInputSegment::Shell(command.to_string()));
+        }
+        (ClientMetaGrammar::Sqlite, "once") => OutputReach::Query,
+        (ClientMetaGrammar::Sqlite, "output") => OutputReach::Session,
+        (ClientMetaGrammar::Mysql, "pager") => {
+            return (!args.is_empty()).then(|| ClientInputSegment::Shell(args.to_string()));
+        }
+        _ => return None,
+    };
+    let command = if let Some(command) = args.strip_prefix('|') {
+        Some(command)
+    } else if grammar != ClientMetaGrammar::Sqlite {
+        None
+    } else if let Some(command) = args.strip_prefix("'|") {
+        Some(command.strip_suffix('\'')?)
+    } else if let Some(command) = args.strip_prefix("\"|") {
+        let command = command.strip_suffix('"')?;
+        if command.contains('\\') {
+            return Some(ClientInputSegment::Opaque(format!(
+                "dot-command .{name} has an escaped output command"
+            )));
+        }
+        Some(command)
+    } else {
+        None
+    };
+    let to = match command.map(str::trim) {
+        Some("") => return None,
+        Some(command) => ClientOutput::Command(command.to_string()),
+        // A `\g FILE` sends only that query to the file.
+        None if reach == OutputReach::LastQuery => return None,
+        None if args.is_empty() => ClientOutput::Stdout,
+        None => ClientOutput::File,
+    };
+    Some(ClientInputSegment::Output { to, reach })
 }
 
 /// psql commands that change only client display or variables, or read the
@@ -462,26 +541,31 @@ pub(super) fn mysql_command(
         return (Some(segment), if backslash { delimited } else { eol });
     }
     let args = args.split(delimiter).next().unwrap_or_default().trim();
-    let segment = match name.as_str() {
-        "source" => Some(include_segment(args, false, "mysql")),
-        "use" | "connect" => {
-            // `use db`, `connect [db [host]]`.
-            let words = args.split_whitespace().collect::<Vec<_>>();
-            let host = if name == "connect" {
-                ConnectionSwitch::word(words.get(1))
-            } else {
-                ConnectionSwitch::Keep
-            };
-            Some(connect_segment(ConnectionSwitch::word(words.first()), host))
-        }
-        "delimiter" => Some(ClientInputSegment::Stop(
-            "mysql DELIMITER changes how later statements split".into(),
-        )),
-        "tee" | "pager" | "edit" => Some(ClientInputSegment::Opaque(format!(
-            "mysql {name} sends output to a file or command"
-        ))),
-        _ => None,
-    };
+    let segment =
+        if let Some(segment) = client_output_command(ClientMetaGrammar::Mysql, &name, args) {
+            Some(segment)
+        } else {
+            match name.as_str() {
+                "source" => Some(include_segment(args, false, "mysql")),
+                "use" | "connect" => {
+                    // `use db`, `connect [db [host]]`.
+                    let words = args.split_whitespace().collect::<Vec<_>>();
+                    let host = if name == "connect" {
+                        ConnectionSwitch::word(words.get(1))
+                    } else {
+                        ConnectionSwitch::Keep
+                    };
+                    Some(connect_segment(ConnectionSwitch::word(words.first()), host))
+                }
+                "delimiter" => Some(ClientInputSegment::Stop(
+                    "mysql DELIMITER changes how later statements split".into(),
+                )),
+                "tee" | "pager" | "edit" => Some(ClientInputSegment::Opaque(format!(
+                    "mysql {name} sends output to a file or command"
+                ))),
+                _ => None,
+            }
+        };
     (segment, delimited)
 }
 
@@ -492,6 +576,9 @@ pub(super) fn dot_command(line: &str) -> Option<ClientInputSegment> {
         .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
         .unwrap_or(rest.len());
     let (name, args) = (dot_name(&rest[..name_len]), rest[name_len..].trim());
+    if let Some(segment) = client_output_command(ClientMetaGrammar::Sqlite, name, args) {
+        return Some(segment);
+    }
     match name {
         "read" if args.starts_with('|') || args.starts_with("'|") => Some(
             ClientInputSegment::Opaque("dot-command .read runs a shell command".into()),
@@ -533,7 +620,7 @@ pub(super) fn dot_command(line: &str) -> Option<ClientInputSegment> {
                 )),
             }
         }
-        _ if DOT_INERT.contains(&name) => None,
+        _ if DOT_INERT.contains(&name) => Some(ClientInputSegment::Display),
         _ => Some(ClientInputSegment::Opaque(format!(
             "dot-command .{name} is not modeled"
         ))),

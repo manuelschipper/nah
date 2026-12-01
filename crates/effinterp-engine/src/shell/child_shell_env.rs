@@ -12,6 +12,13 @@ use super::shell_env::{ShellEnv, VarEntry};
 use super::{Converted, MAX_SATURATED_FUNCTION_STEPS, MAX_WALK_DEPTH, Shell, lex, parse};
 
 impl Shell<'_> {
+    /// Nested shell groups retain one environment per walk frame. Keep its
+    /// temporary construction out of those recursive frames too.
+    #[inline(never)]
+    pub(super) fn boxed_child_env(&self, env: &ShellEnv) -> Box<ShellEnv> {
+        Box::new(self.child_env(env))
+    }
+
     /// A child environment inheriting literal values and cwd; its own
     /// mutations do not escape (subshells, command substitutions).
     pub(super) fn child_env(&self, env: &ShellEnv) -> ShellEnv {
@@ -35,10 +42,12 @@ impl Shell<'_> {
             nameref: entry.nameref,
             branches: entry.branches.clone(),
             value: entry.value.clone(),
+            conditional_literal: entry.conditional_literal.clone(),
             may: entry.may.clone(),
             unresolved_default_override: entry.unresolved_default_override,
             word: entry.word.clone(),
             word_condition: entry.word_condition.clone(),
+            conditional_word: entry.conditional_word.clone(),
             saturation_key: entry.saturation_key,
             span: entry.span,
             node: entry.node,
@@ -48,7 +57,7 @@ impl Shell<'_> {
             earlier_producers: entry.earlier_producers.clone(),
             script_set: entry.script_set,
             script_may_set: entry.script_may_set,
-            captured_name_hidden: entry.captured_name_hidden,
+            captured_name: entry.captured_name,
             transparent_writes: entry.transparent_writes.clone(),
         };
         ShellEnv {
@@ -90,6 +99,7 @@ impl Shell<'_> {
                 None => env.arrays.clone(),
             },
             exported: env.exported.clone(),
+            export_conditions: env.export_conditions.clone(),
             unexported: env.unexported.clone(),
             readonly: env.readonly.clone(),
             attributed: env.attributed.clone(),
@@ -112,13 +122,27 @@ impl Shell<'_> {
             aliases: env.aliases.clone(),
             unread_aliases: env.unread_aliases.clone(),
             unread_alias_names: env.unread_alias_names,
+            unread_source: env.unread_source,
+            functions_unread_code_may_redefine: env.functions_unread_code_may_redefine.clone(),
+            failed_expansion: false,
             expand_aliases: env.expand_aliases,
             bash: env.bash,
             alias_alternatives: env.alias_alternatives.clone(),
             hash_alternatives: env.hash_alternatives.clone(),
             function_alternatives: env.function_alternatives.clone(),
             nocaseglob: env.nocaseglob,
+            glob_ascii_ranges: env.glob_ascii_ranges,
+            nocasematch: env.nocasematch,
+            dotglob: env.dotglob,
+            nullglob: env.nullglob,
+            failglob: env.failglob,
+            for_list_shell: env.for_list_shell,
+            zsh_word_split: env.zsh_word_split,
+            zsh_glob_subst: env.zsh_glob_subst,
+            source_search_changed: env.source_search_changed,
             lastpipe: env.lastpipe,
+            job_control: env.job_control,
+            noclobber: env.noclobber,
             unset: env.unset.clone(),
             startup_may_set: env.startup_may_set.clone(),
             unexported_nodes: env.unexported_nodes.clone(),
@@ -145,7 +169,14 @@ impl Shell<'_> {
             cwd_resource: env.cwd_resource.clone(),
             captured_cwd: env.captured_cwd,
             physical_cd: env.physical_cd,
+            directory_outcomes: None,
+            directory_choices: env.directory_choices.clone(),
+            returned_directory: None,
+            cd_failed: false,
+            posix_mode: env.posix_mode,
+            dir_stack: env.dir_stack.clone(),
             allexport: env.allexport,
+            xtrace: env.xtrace,
             observes_later_bindings: env.observes_later_bindings,
             pwd_is_cwd: env.pwd_is_cwd,
             physical_depth: env.physical_depth,
@@ -154,10 +185,12 @@ impl Shell<'_> {
             descriptors: env.descriptors.clone(),
             descriptor_values: env.descriptor_values.clone(),
             coprocess_fds: env.coprocess_fds.clone(),
+            if_condition: None,
             redirections: env.redirections.clone(),
             deferred: Vec::new(),
             channel_bytes: Rc::clone(&env.channel_bytes),
             channel_selections: Rc::clone(&env.channel_selections),
+            channel_item_loops: Rc::clone(&env.channel_item_loops),
             stdout_channel: env.stdout_channel,
             stdin: None,
             compound_stdin: None,
@@ -182,6 +215,8 @@ impl Shell<'_> {
             unexported_function_nodes: env.unexported_function_nodes.clone(),
             active: env.active.clone(),
             background_depth: env.background_depth,
+            jobs: Default::default(),
+            pid_output: super::job_values::PidOutput::disabled(),
             background_followup: Rc::clone(&env.background_followup),
             call_redirects: None,
             command_redirects: Vec::new(),

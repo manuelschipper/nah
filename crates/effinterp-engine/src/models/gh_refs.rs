@@ -19,45 +19,6 @@ use crate::models::common::{Attrs, arg_node};
 use crate::value::unresolved_resource;
 use crate::word::{Word, WordPart};
 
-/// The `gh` options that take a value, as the gh model declares them; any
-/// other option word stands alone.
-const VALUE_FLAGS: &[&str] = &[
-    "--repo",
-    "-R",
-    "--hostname",
-    "--method",
-    "-X",
-    "--raw-field",
-    "-f",
-    "--field",
-    "-F",
-    "--input",
-    "--json",
-    "--jq",
-    "-q",
-    "--template",
-    "-t",
-    "--limit",
-    "--state",
-    "--search",
-    "--pattern",
-    "--dir",
-    "--head",
-    "--base",
-    "--body",
-    "--title",
-    "--name",
-    "--branch",
-    "--status",
-    "--preview",
-    "-p",
-    "--cache",
-    "--header",
-    "-H",
-    "--visibility",
-    "--env-file",
-];
-
 enum Method {
     Update,
     Delete,
@@ -72,94 +33,34 @@ enum Force {
 
 /// State the ref write a `gh api` invocation requests, after the gh model
 /// accepted its syntax by emitting effects from `start` on.
-pub(super) fn api_ref_request(
+pub(super) fn api_ref_request<'a>(
     builder: &mut PlanBuilder,
     ctx: &InvocationCtx,
     node: ProvenanceRef,
-    start: usize,
+    route: usize,
+    options: impl Iterator<Item = (&'a str, &'a Word)>,
 ) {
-    if ctx.argv.get(1).and_then(Word::as_literal) != Some("api") || builder.effects_len() == start {
-        return;
-    }
     let mut method = None;
-    let mut route = None;
     let mut fields = Vec::new();
     let mut input = None;
     let mut hostname = None;
-    let mut index = 2;
-    while index < ctx.argv.len() {
-        let word = &ctx.argv[index];
-        let prefix = word.literal_prefix();
-        if prefix.len() > 1 && prefix.starts_with('-') {
-            let (name, attached) = if prefix.starts_with("--") {
-                word.split_assignment()
-                    .map_or((prefix.to_owned(), None), |(name, value)| {
-                        (name.to_owned(), Some(value))
-                    })
-            } else {
-                // A short cluster such as `-iXDELETE` sets Boolean letters up
-                // to the first option that takes a value, which takes the
-                // rest of the word after an optional `=` (`-X=DELETE`);
-                // `-i=false` gives its Boolean letter a value.
-                let letters = &prefix[1..];
-                let taking = letters
-                    .char_indices()
-                    .take_while(|(_, letter)| *letter != '=')
-                    .find(|(_, letter)| VALUE_FLAGS.contains(&format!("-{letter}").as_str()));
-                let Some((at, letter)) = taking else {
-                    index += 1;
-                    continue;
-                };
-                let rest = Word::new(
-                    std::iter::once(WordPart::Literal(
-                        letters[at + letter.len_utf8()..]
-                            .strip_prefix('=')
-                            .unwrap_or(&letters[at + letter.len_utf8()..])
-                            .into(),
-                    ))
-                    .chain(word.parts[1..].iter().cloned())
-                    .collect(),
-                );
-                (
-                    format!("-{letter}"),
-                    (rest.as_literal() != Some("")).then_some(rest),
-                )
-            };
-            if VALUE_FLAGS.contains(&name.as_str()) {
-                let value = match attached {
-                    Some(value) => value,
-                    None => {
-                        index += 1;
-                        ctx.argv
-                            .get(index)
-                            .cloned()
-                            .unwrap_or_else(|| Word::literal(""))
-                    }
-                };
-                match name.as_str() {
-                    "-X" | "--method" => method = Some(value),
-                    "-f" | "--raw-field" => fields.push((false, value)),
-                    "-F" | "--field" => fields.push((true, value)),
-                    "--input" => input = Some(value),
-                    "--hostname" => hostname = Some(value),
-                    _ => {}
-                }
-            }
-        } else if route.is_none() {
-            route = Some(index);
+    for (name, value) in options {
+        match name {
+            "--method" => method = Some(value),
+            "--raw-field" => fields.push((false, value)),
+            "--field" => fields.push((true, value)),
+            "--input" => input = Some(value),
+            "--hostname" => hostname = Some(value),
+            _ => {}
         }
-        index += 1;
     }
-    let method = match method.as_ref().map(Word::as_literal) {
+    let method = match method.map(Word::as_literal) {
         Some(Some(value)) if value.eq_ignore_ascii_case("PATCH") => Method::Update,
         Some(Some(value)) if value.eq_ignore_ascii_case("DELETE") => Method::Delete,
         Some(None) => Method::Symbolic,
         _ => return,
     };
-    let Some(route) = route else {
-        return;
-    };
-    let Some(destination) = ref_route(&ctx.argv[route], hostname.as_ref()) else {
+    let Some(destination) = ref_route(&ctx.argv[route], hostname) else {
         return;
     };
     // A nonempty `--input` names the body, and gh then sends the fields as
@@ -168,12 +69,8 @@ pub(super) fn api_ref_request(
     // standard input, whose bytes a pipe, here-document or here-string may
     // establish, and a `/dev/fd/N` operand names bytes the shell holds, such
     // as a `<(...)` operand's output; a file's are not read here.
-    let body_from_input = input
-        .as_ref()
-        .is_some_and(|input| input.as_literal() != Some(""));
-    let descriptor_body = input
-        .as_ref()
-        .and_then(|input| ctx.descriptor_content(input));
+    let body_from_input = input.is_some_and(|input| input.as_literal() != Some(""));
+    let descriptor_body = input.and_then(|input| ctx.descriptor_content(input));
     let (mut force, mut source) = match (&input, ctx.stdin, &descriptor_body) {
         (Some(input), Some(stdin), _) if input.as_literal() == Some("-") => {
             json_body_force(&stdin.word)

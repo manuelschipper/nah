@@ -7,20 +7,20 @@ use crate::SourcePurpose;
 use crate::builder::PlanBuilder;
 use crate::nest::SourceResolution;
 use crate::shell::lex::{RedirKind, Seg};
-use crate::shell::parse::{ShellItem, Simple};
+use crate::shell::parse::{ShellItem, ShellSimpleCommand};
 use crate::shell::shell_env::ShellEnv;
 use crate::shell::{Converted, Shell, lex, parse};
 use crate::word::Word;
 
 use super::source_and_eval::sourced_assignments;
-use super::word_expansion::uses_default_ifs;
+use super::word_expansion::field_splitting::uses_default_ifs;
 
 impl Shell<'_> {
     pub(super) fn captured_assignments(
         &self,
         builder: &mut PlanBuilder,
         env: &ShellEnv,
-        cmd: &Simple,
+        cmd: &ShellSimpleCommand,
         converted: &[Converted],
     ) -> Option<Vec<Converted>> {
         if env.observes_later_bindings
@@ -160,7 +160,7 @@ impl Shell<'_> {
 /// Only filters with known stdout and no other destination qualify. A final
 /// bare xargs runs its default echo; options or a command could send the input
 /// elsewhere. Input redirection is accepted only for bare xargs.
-fn capture_input(cmds: &[Simple]) -> Option<(String, Option<bool>, bool)> {
+fn capture_input(cmds: &[ShellSimpleCommand]) -> Option<(String, Option<bool>, bool)> {
     let (first, rest) = cmds.split_first()?;
     if cmds.iter().any(|cmd| !cmd.assignments.is_empty()) {
         return None;

@@ -3,6 +3,8 @@
 //! effect targets, so unknown dashed tokens are surfaced explicitly and the
 //! model decides whether they warrant a boundary.
 
+use std::borrow::Cow;
+
 use crate::word::{Word, WordPart};
 
 pub(super) struct FlagSpec<'a> {
@@ -16,6 +18,14 @@ pub(super) struct FlagSpec<'a> {
     pub known_flags: &'a [&'a str],
 }
 
+impl FlagSpec<'_> {
+    pub(super) fn with_gnu_prefixes(mut self, dialect: effinterp_proto::OsDialect) -> Self {
+        self.allow_abbreviation = dialect != effinterp_proto::OsDialect::Macos;
+        self
+    }
+}
+
+#[derive(PartialEq)]
 pub(super) struct Flag<'a> {
     /// Canonical spelling from the spec that matched.
     pub name: &'a str,
@@ -26,6 +36,7 @@ pub(super) struct Flag<'a> {
     pub value_index: Option<u32>,
 }
 
+#[derive(PartialEq)]
 pub(super) struct Scanned<'a> {
     /// Index of the literal separator that ends option scanning.
     pub dashdash: Option<u32>,
@@ -39,8 +50,128 @@ pub(super) struct Scanned<'a> {
 }
 
 impl Scanned<'_> {
+    pub(super) fn pflag_informational(&self) -> bool {
+        self.pflag_enabled(&["--help", "-h"]) || self.pflag_enabled(&["--version", "-v"])
+    }
+
+    pub(super) fn pflag_enabled(&self, names: &[&str]) -> bool {
+        self.flags
+            .iter()
+            .rfind(|flag| names.contains(&flag.name))
+            .is_some_and(|flag| pflag_bool(flag.value.as_ref()) == Some(true))
+    }
+
+    pub(super) fn pflag_rejections(&self, boolean_flags: &[&str]) -> Vec<(u32, String)> {
+        self.flags
+            .iter()
+            .filter(|flag| boolean_flags.contains(&flag.name))
+            .filter(|flag| {
+                flag.value
+                    .as_ref()
+                    .and_then(Word::as_literal)
+                    .is_some_and(|value| parse_go_cli_bool(value).is_none())
+            })
+            .map(|flag| (flag.index, flag.name.to_string()))
+            .collect()
+    }
+
+    /// Separate proved rejections from options whose grammar the model lacks,
+    /// each with its argv position. A scanned value or operand never
+    /// participates in this check.
+    pub(super) fn take_rejected_long_options(
+        &mut self,
+        argv: &[Word],
+        may_match: impl Fn(&str) -> bool,
+    ) -> Vec<(u32, String)> {
+        let mut rejected = Vec::new();
+        let mut possible_value = None;
+        self.unknown_flags.retain(|(index, name)| {
+            let word = argv[*index as usize].as_literal();
+            if possible_value != Some(*index)
+                && name.starts_with("--")
+                && let Some(word) = word
+                && !may_match(name)
+            {
+                rejected.push((*index, word.to_owned()));
+                false
+            } else {
+                // An unmodeled option may consume the next token.
+                possible_value = word
+                    .is_none_or(|word| !word.contains('='))
+                    .then_some(*index + 1);
+                true
+            }
+        });
+        rejected
+    }
+
     pub(super) fn has(&self, names: &[&str]) -> bool {
         self.flags.iter().any(|f| names.contains(&f.name))
+    }
+
+    pub(super) fn informational(&self, argv: &[Word]) -> bool {
+        self.flags.iter().any(|flag| {
+            matches!(flag.name, "--help" | "--version")
+                && argv[flag.index as usize]
+                    .as_literal()
+                    .is_some_and(|word| !word.contains('='))
+        })
+    }
+
+    fn pflag_setting(&self, argv: &[Word], names: &[&str]) -> Option<(u32, Option<bool>)> {
+        let flag = self
+            .flags
+            .iter()
+            .rev()
+            .find(|flag| names.contains(&flag.name))?;
+        let value = if argv[flag.index as usize].as_literal().is_some()
+            && !self
+                .unknown_flags
+                .iter()
+                .any(|(index, _)| *index == flag.index)
+        {
+            pflag_bool(flag.value.as_ref())
+        } else {
+            None
+        };
+        Some((flag.index, value))
+    }
+
+    /// Read a selected switch when modeling the effects it may request.
+    pub(super) fn pflag_value(&self, argv: &[Word], names: &[&str]) -> Option<bool> {
+        self.pflag_setting(argv, names).and_then(|(_, value)| value)
+    }
+
+    /// Prove a pflag boolean is enabled. A later symbolic option can
+    /// change it until `--` closes the option list.
+    pub(super) fn pflag_proven_enabled(
+        &self,
+        argv: &[Word],
+        names: &[&str],
+        initial: bool,
+    ) -> bool {
+        let (after, enabled) = self
+            .pflag_setting(argv, names)
+            .map_or((0, initial), |(index, value)| (index, value == Some(true)));
+        let could_set_flag = |word: &Word| {
+            word.as_literal().is_none()
+                && match literal_head(word).split_once('=') {
+                    Some((name, _)) => names.contains(&name),
+                    None => names
+                        .iter()
+                        .any(|name| name.starts_with(literal_head(word))),
+                }
+        };
+        enabled
+            && !self
+                .unknown_flags
+                .iter()
+                .any(|(index, _)| *index > after && could_set_flag(&argv[*index as usize]))
+            && !self.operands.iter().any(|(index, word)| {
+                *index > after
+                    && self.dashdash.is_none_or(|stop| *index < stop)
+                    && could_set_flag(word)
+            })
     }
 
     /// Last value among the given flag spellings, GNU last-wins style.
@@ -101,6 +232,81 @@ pub(super) fn scan_with_value_indices<'a>(
     scan_with_case(argv, spec, false, value_indices, ScanSyntax::Attached, true)
 }
 
+/// Scan getopt-style options without permuting options past the first operand.
+pub(super) fn scan_options_first<'a>(argv: &'a [Word], spec: &FlagSpec<'a>) -> Scanned<'a> {
+    scan_getopt(argv, spec, false, None, true)
+}
+
+/// Use the selected implementation's table for long options, including exact
+/// names. Unmodeled entries still participate in resolving prefixes.
+pub(super) fn scan_with_prefix_table<'a>(
+    argv: &'a [Word],
+    spec: &FlagSpec<'a>,
+    value_indices: bool,
+    names: &'a [&'a str],
+) -> Scanned<'a> {
+    scan_with_long_options(
+        argv,
+        spec,
+        value_indices,
+        LongOptions {
+            names,
+            synonyms: &[],
+        },
+    )
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct LongOptions<'a> {
+    pub names: &'a [&'a str],
+    /// Spellings whose entries have the same argument kind and action.
+    pub synonyms: &'a [(&'a str, &'a str)],
+}
+
+impl<'a> LongOptions<'a> {
+    pub(super) fn resolve(&self, name: &str) -> Option<&'a str> {
+        resolve_long_option_by(name, self.names.iter().copied(), |option| {
+            self.synonyms
+                .iter()
+                .find(|(alias, _)| *alias == option)
+                .map_or(option, |(_, canonical)| *canonical)
+        })
+    }
+}
+
+pub(super) fn scan_with_long_options<'a>(
+    argv: &'a [Word],
+    spec: &FlagSpec<'a>,
+    value_indices: bool,
+    options: LongOptions<'a>,
+) -> Scanned<'a> {
+    scan_getopt(argv, spec, value_indices, Some(options), false)
+}
+
+pub(super) fn scan_getopt<'a>(
+    argv: &'a [Word],
+    spec: &FlagSpec<'a>,
+    value_indices: bool,
+    options: Option<LongOptions<'a>>,
+    options_first: bool,
+) -> Scanned<'a> {
+    scan_with_options(
+        argv,
+        spec,
+        false,
+        value_indices,
+        if options_first {
+            ScanSyntax::OptionsFirst
+        } else {
+            ScanSyntax::Attached
+        },
+        true,
+        &[],
+        false,
+        options,
+    )
+}
+
 #[cfg(test)]
 pub fn scan_case_insensitive<'a>(argv: &'a [Word], spec: &FlagSpec<'a>) -> Scanned<'a> {
     scan_with_case(argv, spec, true, false, ScanSyntax::Attached, true)
@@ -111,9 +317,71 @@ pub fn scan_case_insensitive<'a>(argv: &'a [Word], spec: &FlagSpec<'a>) -> Scann
 #[derive(Clone, Copy, PartialEq)]
 enum ScanSyntax {
     Attached,
+    Clap,
+    OptionsFirst,
     Literal,
     Detached,
     OperandFlags,
+    Leading,
+    Pflag,
+    LeadingPflag,
+}
+
+/// Clap separates a missing option value from the next option.
+pub(super) fn scan_clap<'a>(argv: &'a [Word], spec: &FlagSpec<'a>) -> Scanned<'a> {
+    scan_with_case(argv, spec, false, true, ScanSyntax::Clap, true)
+}
+
+/// pflag's switches have an optional attached value, and a shorthand
+/// cluster assigns that value only to its last flag.
+pub(super) fn scan_pflag<'a>(argv: &'a [Word], spec: &FlagSpec<'a>) -> Scanned<'a> {
+    scan_with_options(
+        argv,
+        spec,
+        false,
+        true,
+        ScanSyntax::Pflag,
+        true,
+        &[],
+        true,
+        None,
+    )
+}
+
+pub(super) fn pflag_bool(value: Option<&Word>) -> Option<bool> {
+    value.map_or(Some(true), |value| {
+        value.as_literal().and_then(parse_go_cli_bool)
+    })
+}
+
+/// strconv.ParseBool, which pflag uses for an explicit boolean assignment.
+pub(in crate::models) fn parse_go_cli_bool(text: &str) -> Option<bool> {
+    match text {
+        "1" | "t" | "T" | "TRUE" | "true" | "True" => Some(true),
+        "0" | "f" | "F" | "FALSE" | "false" | "False" => Some(false),
+        _ => None,
+    }
+}
+
+/// Scan a wrapper's options up to its first operand. A symbolic word may
+/// begin the child argv unless a literal long option and `=` name its value.
+pub(super) fn scan_leading_options<'a>(argv: &'a [Word], spec: &FlagSpec<'a>) -> Scanned<'a> {
+    scan_with_case(argv, spec, false, false, ScanSyntax::Leading, true)
+}
+
+/// Stop at the first operand when scanning a pflag root command.
+pub(super) fn scan_leading_pflag<'a>(argv: &'a [Word], spec: &FlagSpec<'a>) -> Scanned<'a> {
+    scan_with_options(
+        argv,
+        spec,
+        false,
+        true,
+        ScanSyntax::LeadingPflag,
+        true,
+        &[],
+        true,
+        None,
+    )
 }
 
 pub(crate) fn scan_literal<'a>(argv: &'a [Word], spec: &FlagSpec<'a>) -> Scanned<'a> {
@@ -143,24 +411,53 @@ pub(crate) fn scan_detached<'a>(
     scan_with_case(argv, spec, false, true, ScanSyntax::Detached, separator)
 }
 
-fn matching_flag<'a>(
-    flags: &'a [&'a str],
-    name: &str,
-    case_insensitive: bool,
-    allow_abbreviation: bool,
-) -> Option<&'a str> {
+fn matching_flag<'a>(flags: &'a [&'a str], name: &str, case_insensitive: bool) -> Option<&'a str> {
     flags
         .iter()
         .copied()
         .find(|flag| *flag == name || case_insensitive && flag.eq_ignore_ascii_case(name))
-        .or_else(|| {
-            if !allow_abbreviation || !name.starts_with("--") || name.len() <= 2 {
-                return None;
-            }
-            let mut matches = flags.iter().copied().filter(|flag| flag.starts_with(name));
-            let first = matches.next()?;
-            matches.next().is_none().then_some(first)
-        })
+}
+
+/// Resolve a long name against the entire option table before reading its
+/// value. An exact spelling wins even if it is a prefix of another name.
+pub(super) fn resolve_long_option<'a>(
+    name: &str,
+    names: impl IntoIterator<Item = &'a str>,
+) -> Option<&'a str> {
+    resolve_long_option_by(name, names, |option| option)
+}
+
+fn resolve_long_option_by<'a>(
+    name: &str,
+    names: impl IntoIterator<Item = &'a str>,
+    identity: impl Fn(&'a str) -> &'a str,
+) -> Option<&'a str> {
+    if !name.starts_with("--") || name.len() <= 2 {
+        return None;
+    }
+    let mut prefix = None;
+    let mut ambiguous = false;
+    for option in names {
+        if option == name {
+            return Some(identity(option));
+        }
+        if option.starts_with(name) {
+            let action = identity(option);
+            ambiguous |= prefix.is_some_and(|other| other != action);
+            prefix = Some(action);
+        }
+    }
+    if ambiguous { None } else { prefix }
+}
+
+/// Canonicalize the option word at a parser's current argv position. The
+/// suffix is left verbatim, including an explicitly empty attached value.
+pub(super) fn canonical_long_option<'a>(word: &'a str, names: &[&str]) -> Cow<'a, str> {
+    let (name, suffix) = word.split_at(word.find('=').unwrap_or(word.len()));
+    match resolve_long_option(name, names.iter().copied()) {
+        Some(option) if option != name => Cow::Owned(format!("{option}{suffix}")),
+        _ => Cow::Borrowed(word),
+    }
 }
 
 fn scan_with_case<'a>(
@@ -180,6 +477,7 @@ fn scan_with_case<'a>(
         separator,
         &[],
         false,
+        None,
     )
 }
 
@@ -202,6 +500,7 @@ pub(super) fn scan_with_named_values<'a>(
         true,
         named_values,
         go_shorthand_value,
+        None,
     )
 }
 
@@ -215,6 +514,7 @@ fn scan_with_options<'a>(
     separator: bool,
     named_values: &[String],
     go_shorthand_value: bool,
+    prefix_table: Option<LongOptions<'a>>,
 ) -> Scanned<'a> {
     let mut result = Scanned {
         dashdash: None,
@@ -224,15 +524,23 @@ fn scan_with_options<'a>(
         value_indices,
     };
     let mut flags_done = false;
+    let leading = matches!(syntax, ScanSyntax::Leading | ScanSyntax::LeadingPflag);
+    let pflag = matches!(syntax, ScanSyntax::Pflag | ScanSyntax::LeadingPflag);
     let mut i = 1;
     while i < argv.len() {
         let word = &argv[i];
         let index = i as u32;
         let head = literal_head(word);
         let fully_literal = word.as_literal().is_some();
+        let option_spelling_known = fully_literal
+            || matches!(
+                syntax,
+                ScanSyntax::Attached | ScanSyntax::OptionsFirst | ScanSyntax::Pflag
+            )
+            || leading && head.starts_with("--") && head.contains('=');
 
         if flags_done
-            || (syntax != ScanSyntax::Attached && !fully_literal)
+            || !option_spelling_known
             || !head.starts_with('-')
             || head == "-"
             || (separator && head == "--" && fully_literal)
@@ -242,6 +550,12 @@ fn scan_with_options<'a>(
                 result.dashdash = Some(index);
             } else {
                 result.operands.push((index, word));
+                if leading {
+                    break;
+                }
+                if syntax == ScanSyntax::OptionsFirst {
+                    flags_done = true;
+                }
             }
             i += 1;
             continue;
@@ -290,21 +604,30 @@ fn scan_with_options<'a>(
             continue;
         }
 
+        let next_value = |index: usize| {
+            argv.get(index + 1).filter(|word| {
+                syntax != ScanSyntax::Clap
+                    || word.as_literal().is_none_or(|value| {
+                        !value.starts_with('-') || value == "-" || value.parse::<i64>().is_ok()
+                    })
+            })
+        };
         if head.starts_with("--") {
             let name_end = head.find('=').unwrap_or(head.len());
             let name = &head[..name_end];
-            let allow_abbreviation = spec.allow_abbreviation
-                && !spec.value_flags.contains(&name)
-                && !spec.known_flags.contains(&name)
-                && spec
-                    .value_flags
-                    .iter()
-                    .chain(spec.known_flags)
-                    .filter(|flag| flag.starts_with(name))
-                    .count()
-                    == 1;
+            let canonical = match &prefix_table {
+                Some(table) if fully_literal || name_end < head.len() => table.resolve(name),
+                Some(table) => table.names.iter().copied().find(|option| *option == name),
+                None if spec.allow_abbreviation && (fully_literal || name_end < head.len()) => {
+                    resolve_long_option(
+                        name,
+                        spec.value_flags.iter().chain(spec.known_flags).copied(),
+                    )
+                }
+                None => Some(name),
+            };
             if let Some(canonical) =
-                matching_flag(spec.value_flags, name, case_insensitive, allow_abbreviation)
+                canonical.and_then(|name| matching_flag(spec.value_flags, name, case_insensitive))
             {
                 let (mut value, mut value_index) = if name_end < head.len() || !fully_literal {
                     (
@@ -314,9 +637,9 @@ fn scan_with_options<'a>(
                         )),
                         Some(index),
                     )
-                } else if i + 1 < argv.len() {
+                } else if let Some(next) = next_value(i) {
                     i += 1;
-                    (Some(argv[i].clone()), Some(i as u32))
+                    (Some(next.clone()), Some(i as u32))
                 } else {
                     (None, None)
                 };
@@ -331,15 +654,16 @@ fn scan_with_options<'a>(
                     index,
                     value_index,
                 });
-            } else if fully_literal
-                && let Some(canonical) =
-                    matching_flag(spec.known_flags, name, case_insensitive, allow_abbreviation)
+            } else if (fully_literal || pflag && name_end < head.len())
+                && let Some(canonical) = canonical
+                    .and_then(|name| matching_flag(spec.known_flags, name, case_insensitive))
             {
+                let attached = pflag && name_end < head.len();
                 result.flags.push(Flag {
                     name: canonical,
-                    value: None,
+                    value: attached.then(|| strip_literal_prefix(word, name_end + 1)),
                     index,
-                    value_index: None,
+                    value_index: attached.then_some(index),
                 });
             } else {
                 result.unknown_flags.push((index, name.to_string()));
@@ -351,12 +675,7 @@ fn scan_with_options<'a>(
         // Exact multi-char single-dash flags (PowerShell's
         // -ExecutionPolicy, wget's -np) beat cluster interpretation.
         if fully_literal && head.len() > 2 {
-            if let Some(canonical) = matching_flag(
-                spec.value_flags,
-                head,
-                case_insensitive,
-                spec.allow_abbreviation,
-            ) {
+            if let Some(canonical) = matching_flag(spec.value_flags, head, case_insensitive) {
                 let (value, value_index) = match argv.get(i + 1) {
                     Some(value) => (Some(value.clone()), Some((i + 1) as u32)),
                     None => (None, None),
@@ -370,12 +689,7 @@ fn scan_with_options<'a>(
                 i += 1 + usize::from(i + 1 < argv.len());
                 continue;
             }
-            if let Some(canonical) = matching_flag(
-                spec.known_flags,
-                head,
-                case_insensitive,
-                spec.allow_abbreviation,
-            ) {
+            if let Some(canonical) = matching_flag(spec.known_flags, head, case_insensitive) {
                 result.flags.push(Flag {
                     name: canonical,
                     value: None,
@@ -390,7 +704,7 @@ fn scan_with_options<'a>(
         // Go-style single-dash value flags also accept an equals value.
         if let Some((name, _)) = head.split_once('=')
             && name.len() > 2
-            && let Some(canonical) = matching_flag(spec.value_flags, name, case_insensitive, false)
+            && let Some(canonical) = matching_flag(spec.value_flags, name, case_insensitive)
         {
             result.flags.push(Flag {
                 name: canonical,
@@ -423,27 +737,22 @@ fn scan_with_options<'a>(
         let chars: Vec<char> = head.chars().collect();
         while pos < chars.len() {
             let short = format!("-{}", chars[pos]);
-            if let Some(canonical) = matching_flag(
-                spec.value_flags,
-                &short,
-                case_insensitive,
-                spec.allow_abbreviation,
-            ) {
+            if let Some(canonical) = matching_flag(spec.value_flags, &short, case_insensitive) {
                 let rest_is_empty = pos + 1 >= chars.len();
                 // pflag drops one `=` before a nonempty shorthand value.
                 let equals = usize::from(
-                    go_shorthand_value
-                        && chars.get(pos + 1) == Some(&'=')
-                        && (pos + 2 < chars.len() || !fully_literal),
+                    chars.get(pos + 1) == Some(&'=')
+                        && (syntax == ScanSyntax::Clap
+                            || go_shorthand_value && (pos + 2 < chars.len() || !fully_literal)),
                 );
                 let (value, value_index) = if !rest_is_empty || !fully_literal {
                     (
                         Some(strip_literal_prefix(word, pos + 1 + equals)),
                         Some(index),
                     )
-                } else if i + 1 < argv.len() {
+                } else if let Some(next) = next_value(i) {
                     consumed_next = true;
-                    (Some(argv[i + 1].clone()), Some((i + 1) as u32))
+                    (Some(next.clone()), Some((i + 1) as u32))
                 } else {
                     (None, None)
                 };
@@ -454,19 +763,17 @@ fn scan_with_options<'a>(
                     value_index,
                 });
                 pos = chars.len();
-            } else if let Some(canonical) = matching_flag(
-                spec.known_flags,
-                &short,
-                case_insensitive,
-                spec.allow_abbreviation,
-            ) {
+            } else if let Some(canonical) =
+                matching_flag(spec.known_flags, &short, case_insensitive)
+            {
+                let attached = pflag && chars.get(pos + 1) == Some(&'=');
                 result.flags.push(Flag {
                     name: canonical,
-                    value: None,
+                    value: attached.then(|| strip_literal_prefix(word, pos + 2)),
                     index,
-                    value_index: None,
+                    value_index: attached.then_some(index),
                 });
-                pos += 1;
+                pos = if attached { chars.len() } else { pos + 1 };
             } else {
                 ok = false;
                 break;
@@ -928,6 +1235,61 @@ mod tests {
 
     fn words(argv: &[&str]) -> Vec<Word> {
         argv.iter().map(|s| Word::literal(*s)).collect()
+    }
+
+    #[test]
+    fn pflag_root_switches_read_values_and_keep_argument_roles() {
+        let switches = &["--help", "-h", "--version", "-v", "-D"];
+        let spec = FlagSpec {
+            allow_abbreviation: false,
+            value_flags: &["--config"],
+            known_flags: switches,
+        };
+        for flag in ["--help", "-h", "--version", "-v"] {
+            for (value, expected) in [
+                ("false", false),
+                ("False", false),
+                ("FALSE", false),
+                ("0", false),
+                ("f", false),
+                ("F", false),
+                ("true", true),
+                ("True", true),
+                ("TRUE", true),
+                ("1", true),
+                ("t", true),
+                ("T", true),
+            ] {
+                let assigned = format!("{flag}={value}");
+                let argv = words(&["client", &assigned, "action"]);
+                let parsed = scan_pflag(&argv, &spec);
+                assert_eq!(parsed.pflag_informational(), expected, "{assigned}");
+                assert!(parsed.pflag_rejections(switches).is_empty());
+                assert!(parsed.unknown_flags.is_empty());
+                assert_eq!(parsed.operands[0], (2, &argv[2]));
+            }
+        }
+        for (argv, informational, invalid) in [
+            (&["client", "--help", "action"][..], true, false),
+            (&["client", "--help", "-h=0", "action"], false, false),
+            (&["client", "-h=0", "--help", "action"], true, false),
+            (&["client", "-Dh=F", "action"], false, false),
+            (&["client", "-hD=false", "action"], true, false),
+            (&["client", "-v=bad", "action"], false, true),
+            (&["client", "--help=", "action"], false, true),
+            (&["client", "--config", "--help", "action"], false, false),
+            (&["client", "--", "--help"], false, false),
+        ] {
+            let argv = words(argv);
+            let parsed = scan_pflag(&argv, &spec);
+            assert_eq!(parsed.pflag_informational(), informational, "{argv:?}");
+            assert_eq!(
+                !parsed.pflag_rejections(switches).is_empty(),
+                invalid,
+                "{argv:?}"
+            );
+            assert!(parsed.unknown_flags.is_empty(), "{argv:?}");
+        }
     }
 
     #[test]

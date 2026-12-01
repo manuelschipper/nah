@@ -1,3 +1,4 @@
+mod config_view;
 mod go_template_failure;
 mod secret_output;
 
@@ -51,18 +52,12 @@ impl CommandModel for KubernetesResourceApi {
     fn causal_bindings(&self, argv: &[Word]) -> Vec<ModelCausalBinding> {
         let mut bindings = self.owner.causal_bindings(argv);
         if !self.owner.matches_subcommand(argv, "exec") {
-            bindings.extend(super::credential::read_output(false));
+            bindings.extend(super::credential::credential_read_output_bindings(false));
         }
         bindings
     }
 
     fn apply(&self, builder: &mut PlanBuilder, ctx: &InvocationCtx, model: ProvenanceRef) {
-        if matches!(
-            ctx.argv.get(1).and_then(Word::as_literal),
-            Some("--help" | "-h")
-        ) {
-            return;
-        }
         if self.owner.matches_subcommand(ctx.argv, "exec") {
             self.owner.apply(builder, ctx, model);
         } else {
@@ -72,7 +67,9 @@ impl CommandModel for KubernetesResourceApi {
                     effinterp_proto::CoverageLevel::Full,
                 );
             }
-            apply(builder, ctx, model);
+            if !config_view::apply(builder, ctx, model) {
+                apply(builder, ctx, model);
+            }
         }
     }
 }
@@ -176,6 +173,7 @@ pub(super) fn apply(builder: &mut PlanBuilder, ctx: &InvocationCtx, model: Prove
     };
     let mut copy_options_known = true;
     let mut cluster_override = false;
+    let mut help_enabled = false;
     // Options only `get` takes; any other verb rejects them.
     let mut get_options = Vec::new();
     let words = expand_short_clusters(ctx.argv);
@@ -183,6 +181,11 @@ pub(super) fn apply(builder: &mut PlanBuilder, ctx: &InvocationCtx, model: Prove
     while position < words.len() {
         let (mut i, word) = (words[position].0, &words[position].1);
         let raw = word.render_raw();
+        // pflag reads every word after `--` as an argument.
+        if word.as_literal() == Some("--") {
+            opts.operands.extend(words[position + 1..].iter().cloned());
+            break;
+        }
         if !raw.starts_with('-') || raw == "-" {
             if word.as_literal().is_none()
                 && (opts.operands.is_empty() || word.literal_prefix().starts_with('-'))
@@ -197,16 +200,15 @@ pub(super) fn apply(builder: &mut PlanBuilder, ctx: &InvocationCtx, model: Prove
         let (flag, assigned) = word
             .split_assignment()
             .map_or((raw.as_str(), None), |(flag, value)| (flag, Some(value)));
-        copy_options_known &= matches!(
-            flag,
-            "-n" | "--namespace"
-                | "--context"
-                | "--server"
-                | "-s"
-                | "--request-timeout"
-                | "--kubeconfig"
-                | "--insecure-skip-tls-verify"
-        );
+        // Cobra checks the final pflag value after scanning the options.
+        if matches!(flag, "-h" | "--help") {
+            let setting = crate::models::args::pflag_bool(assigned.as_ref());
+            help_enabled = setting == Some(true);
+            if setting.is_some() {
+                position += 1;
+                continue;
+            }
+        }
         let value_flag = matches!(
             flag,
             "-n" | "--namespace"
@@ -341,16 +343,34 @@ pub(super) fn apply(builder: &mut PlanBuilder, ctx: &InvocationCtx, model: Prove
         } else if bool_flag || flag == "--dry-run" {
             assigned
         } else {
+            // An option the model does not list keeps the request the other
+            // words state. Read conservatively it takes no value, so the word
+            // after it stays a verb, type or name; where it does take one,
+            // that word may name an object the command does not reach.
             unrecognized_arguments_boundary(
                 builder,
                 model,
                 &["container", "filesystem", "network", "process"],
                 &[(i as u32, raw)],
             );
-            opts.uncertain = true;
-            opts.grammar_known = false;
-            break;
+            builder.argument_rejection(model, "kubectl may reject this option");
+            if word.as_literal().is_none() {
+                opts.grammar_known = false;
+                opts.uncertain = true;
+            }
+            position += 1;
+            continue;
         };
+        copy_options_known &= matches!(
+            flag,
+            "-n" | "--namespace"
+                | "--context"
+                | "--server"
+                | "-s"
+                | "--request-timeout"
+                | "--kubeconfig"
+                | "--insecure-skip-tls-verify"
+        );
         let expr = value.as_ref().map(|v| symbolic_expr(v, "value"));
         match flag {
             "-n" | "--namespace" => {
@@ -442,6 +462,9 @@ pub(super) fn apply(builder: &mut PlanBuilder, ctx: &InvocationCtx, model: Prove
         }
         position += 1;
     }
+    if help_enabled {
+        return;
+    }
     if cluster_override {
         opts.context = None;
     }
@@ -499,7 +522,7 @@ pub(super) fn apply(builder: &mut PlanBuilder, ctx: &InvocationCtx, model: Prove
         let mut scope =
             effinterp_proto::ResourceScope::new(effinterp_proto::NamespaceKind::Unsupported);
         if let Some(server) = &opts.server {
-            super::scope::endpoint_evidence(
+            super::resource_scope_options::endpoint_evidence(
                 &mut scope,
                 effinterp_proto::ScopeEvidenceKind::Endpoint,
                 effinterp_proto::ScopeValue::value(server.clone()),
@@ -509,7 +532,7 @@ pub(super) fn apply(builder: &mut PlanBuilder, ctx: &InvocationCtx, model: Prove
             builder,
             &provenance,
             "network.request",
-            super::scope::network_resource(&scope),
+            super::resource_scope_options::network_resource(&scope),
         );
     }
     if verb == Some("cp") {
@@ -834,11 +857,12 @@ fn names_one_object(opts: &KubectlOptions, names: &[Word]) -> bool {
 /// with an unknown shorthand stays whole for the option loop to reject.
 fn expand_short_clusters(argv: &[Word]) -> Vec<(usize, Word)> {
     let mut words = Vec::new();
+    let mut options = true;
     for (index, word) in argv.iter().enumerate().skip(1) {
-        let Some(text) = word
-            .as_literal()
-            .filter(|text| text.len() > 2 && text.starts_with('-') && !text.starts_with("--"))
-        else {
+        options &= word.as_literal() != Some("--");
+        let Some(text) = word.as_literal().filter(|text| {
+            options && text.len() > 2 && text.starts_with('-') && !text.starts_with("--")
+        }) else {
             words.push((index, word.clone()));
             continue;
         };
@@ -846,8 +870,14 @@ fn expand_short_clusters(argv: &[Word]) -> Vec<(usize, Word)> {
         for (offset, short) in text.char_indices().skip(1) {
             let rest = &text[offset + short.len_utf8()..];
             match short {
-                'A' | 'i' | 'w' if !rest.starts_with('=') => expanded.push(format!("-{short}")),
-                'A' | 'i' | 'w' | 'n' | 'f' | 'o' | 'l' | 'L' | 'k' | 's' | 'v' => {
+                'A' | 'h' | 'i' | 'w' if !rest.starts_with('=') => {
+                    expanded.push(format!("-{short}"))
+                }
+                'A' | 'h' | 'i' | 'w' if rest.starts_with('=') => {
+                    expanded.push(format!("-{short}{rest}"));
+                    break;
+                }
+                'n' | 'f' | 'o' | 'l' | 'L' | 'k' | 's' | 'v' => {
                     let rest = rest.strip_prefix('=').unwrap_or(rest);
                     expanded.push(if rest.is_empty() {
                         format!("-{short}")

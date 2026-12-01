@@ -5,25 +5,31 @@
 //! the same arguments behind its own version selector. `ipython -c` source
 //! is one IPython cell.
 
-use std::collections::BTreeMap;
+mod options;
+
+pub use options::{PythonLaunchSource, python_launch_source};
+
+use std::collections::{BTreeMap, BTreeSet};
 
 use effinterp_proto::{
-    Boundary, BoundaryClass, BoundaryReason, BoundaryScope, CoverageLevel, Domain,
-    ExecutionInputReason, ExecutionInputRole, ExecutionPhase, ExecutionSelector, ProvenanceRef,
-    ResourceExpr, ResourceIdentity, Subject,
+    AttrValue, Boundary, BoundaryClass, BoundaryReason, BoundaryScope, CoverageLevel, Domain,
+    ExecutionAssurance, ExecutionContent, ExecutionInput, ExecutionInputReason, ExecutionInputRole,
+    ExecutionPhase, ExecutionSelector, ProvenanceRef, ResourceExpr, ResourceIdentity, Subject,
 };
 
-use crate::SourcePurpose;
 use crate::builder::PlanBuilder;
 use crate::models::common::{
-    RuntimeSourceLanguage, RuntimeSourceOutcome, arg_node, code_execution, opaque_source,
+    RuntimeSourceLanguage, RuntimeSourceOutcome, arg_node, boundary, code_execution, opaque_source,
     operand_effect, runtime_searched_source, runtime_selected_source, runtime_unobserved_input,
 };
-use crate::models::registry::launcher::LauncherInvocation;
+use crate::models::registry::launcher::{LauncherBoundary, LauncherInvocation, ipython_option};
 use crate::models::{InvocationCtx, source_refusal_detail};
-use crate::nest::{Nest, SourceResolution};
-use crate::python::PythonImportSearch;
+use crate::nest::{Nest, SourceResolution, SourceSearchObservation};
+use crate::python::{PackageDirs, PythonImportSearch, package_dirs};
 use crate::word::Word;
+use crate::{SourcePurpose, SourceRefusal};
+
+use self::options::{PythonProgram, is_cpython_3, python_minor, python_options};
 
 pub(crate) fn apply(
     builder: &mut PlanBuilder,
@@ -31,16 +37,48 @@ pub(crate) fn apply(
     model_node: ProvenanceRef,
     invocation: &LauncherInvocation,
 ) {
-    if is_ipython(ctx) {
+    if is_ipython(ctx.argv) {
         ipython(builder, ctx, model_node, invocation);
         return;
     }
-    let controls = python_controls(ctx);
+    let cpython = is_cpython_3(ctx.argv);
+    let (program, controls) = if cpython {
+        python_options(builder, ctx, model_node)
+    } else {
+        legacy_python_options(builder, ctx, model_node, invocation)
+    };
+    if matches!(program, PythonProgram::Exit) {
+        return;
+    }
     let (reviewed_runtime, runtime_issue) = python_reviewed_runtime(ctx);
     if let Some(reason) = runtime_issue {
         python_runtime_boundary(builder, ctx, reason);
     }
-    if let Some(option) = controls.unknown_code_selector.as_deref() {
+    if reviewed_runtime && (cpython || controls.unknown_code_selector.is_none()) {
+        python_startup_inputs(builder, ctx, model_node, &controls);
+    }
+    let inspect_after_program = controls.inspect && !matches!(program, PythonProgram::Stdin(_));
+    run_python_program(
+        builder,
+        ctx,
+        model_node,
+        program,
+        &controls,
+        reviewed_runtime,
+        cpython,
+    );
+    if inspect_after_program {
+        python_inspect_after_program(builder, ctx, model_node, &controls, reviewed_runtime);
+    }
+    for option in [
+        controls.unknown_code_selector.as_deref(),
+        controls
+            .frozen_modules_off
+            .then_some("-X frozen_modules=off"),
+    ]
+    .into_iter()
+    .flatten()
+    {
         runtime_unobserved_input(
             builder,
             ctx,
@@ -58,162 +96,129 @@ pub(crate) fn apply(
             },
             ExecutionInputReason::Ambiguous,
         );
-    } else if reviewed_runtime {
-        python_startup_inputs(builder, ctx, model_node, &controls);
     }
+    for option in &controls.boundaries {
+        boundary(
+            builder,
+            model_node,
+            BoundaryReason::MODEL_COVERAGE,
+            BoundaryClass::Unmodeled,
+            &["filesystem", "process"],
+            option,
+        );
+    }
+    if controls.optimize != 0 {
+        boundary(
+            builder,
+            model_node,
+            BoundaryReason::MODEL_COVERAGE,
+            BoundaryClass::Unmodeled,
+            &["process"],
+            "Python -O changes assertions and __debug__ branches",
+        );
+    }
+}
 
-    let source_option = invocation.options.iter().find(|option| {
-        matches!(
-            option.class,
-            effinterp_model_schema::LauncherOptionClassDeclaration::InlineSource
-                | effinterp_model_schema::LauncherOptionClassDeclaration::ModuleSelector
-        )
-    });
-    let source_index = source_option
-        .map(|option| option.index)
-        .or_else(|| invocation.script.as_ref().map(|script| script.index))
-        .unwrap_or(u32::MAX);
-    let preceding = invocation
-        .options
-        .iter()
-        .filter(|option| option.index < source_index)
-        .collect::<Vec<_>>();
-    if preceding.iter().any(|option| {
-        matches!(
-            option.name.as_str(),
-            "-h" | "-?"
-                | "--help"
-                | "--help-env"
-                | "--help-xoptions"
-                | "--help-all"
-                | "-V"
-                | "-VV"
-                | "--version"
-        )
-    }) {
-        return;
-    }
-    if preceding.iter().any(|option| {
-        matches!(
-            option.name.as_str(),
-            "-W" | "-X" | "--check-hash-based-pycs"
-        ) && option.value.is_none()
-    }) {
-        return;
-    }
-
-    let python2 = ctx
-        .argv
-        .first()
-        .and_then(Word::as_literal)
-        .is_some_and(|command| {
-            command
-                .rsplit('/')
-                .next()
-                .is_some_and(|name| name == "python2" || name.starts_with("python2."))
-        });
-    let q_option = preceding.iter().find(|option| option.name == "-Q").copied();
-    if python2 && q_option.is_some_and(|option| option.value.is_none()) {
-        return;
-    }
-
-    if let Some(option) = source_option {
-        let Some(source) = option.value.as_ref() else {
-            return;
-        };
-        if option.class == effinterp_model_schema::LauncherOptionClassDeclaration::ModuleSelector {
+fn run_python_program(
+    builder: &mut PlanBuilder,
+    ctx: &InvocationCtx,
+    model_node: ProvenanceRef,
+    program: PythonProgram,
+    controls: &PythonControls,
+    reviewed_runtime: bool,
+    cpython: bool,
+) {
+    match program {
+        PythonProgram::Exit => unreachable!(),
+        PythonProgram::Module(source) => {
             delegate_module(
                 builder,
                 ctx,
                 model_node,
                 source.index as usize,
                 Some(&source.word),
-                &controls,
+                controls,
                 reviewed_runtime,
             );
-            return;
         }
-        code_execution(
-            effinterp_proto::RequestAssurance::Conservative,
-            builder,
-            ctx,
-            model_node,
-            Some(source.index),
-            "argument",
-            BTreeMap::new(),
-        );
-        let Some(code) = source.word.as_literal() else {
-            opaque_source(builder, model_node, "python -c with non-literal source");
-            return;
-        };
-        if controls.unknown_code_selector.is_none() && reviewed_runtime {
-            python_base64_struct_import_inputs(
+        PythonProgram::Inline(source) => {
+            code_execution(
+                effinterp_proto::RequestAssurance::Conservative,
                 builder,
                 ctx,
                 model_node,
-                code,
-                &controls,
-                ctx.runtime_cwd,
+                Some(source.index),
+                "argument",
+                controls.program_attributes(),
             );
+            let Some(code) = source.word.as_literal() else {
+                opaque_source(builder, model_node, "python -c with non-literal source");
+                return;
+            };
+            if controls.unknown_code_selector.is_none() && reviewed_runtime {
+                python_path_input(builder, ctx, model_node, controls);
+                python_base64_struct_import_inputs(
+                    builder,
+                    ctx,
+                    model_node,
+                    code,
+                    controls,
+                    ctx.runtime_cwd,
+                );
+            }
+            let arg = arg_node(builder, ctx, source.index);
+            nest_python_program(ctx, controls, reviewed_runtime, ctx.runtime_cwd, || {
+                ctx.nest_subject(
+                    builder,
+                    Subject::Source {
+                        dialect: None,
+                        language: "python".into(),
+                        source: code.to_string(),
+                        cwd: ctx.cwd.map(str::to_string),
+                        context: Default::default(),
+                    },
+                    &[model_node, arg],
+                )
+            });
         }
-        let arg = arg_node(builder, ctx, source.index);
-        nest_python_program(ctx, &controls, reviewed_runtime, ctx.runtime_cwd, || {
-            ctx.nest_subject(
-                builder,
-                Subject::Source {
-                    dialect: None,
-                    language: "python".into(),
-                    source: code.to_string(),
-                    cwd: ctx.cwd.map(str::to_string),
-                    context: Default::default(),
-                },
-                &[model_node, arg],
-            )
-        });
-        return;
-    }
-
-    let script = if !python2 && q_option.is_some() {
-        q_option.and_then(|option| option.value.as_ref())
-    } else {
-        invocation.script.as_ref()
-    };
-    if let Some(script) = script {
-        if script.word.as_literal() == Some("-") {
-            stdin_program(
-                builder,
-                ctx,
-                model_node,
-                Some(script.index),
-                "python reads program from stdin",
-                &controls,
-                reviewed_runtime,
-            );
-        } else {
+        PythonProgram::File(script) => {
             nest_script(
                 builder,
                 ctx,
                 model_node,
                 script.index as usize,
                 Some(&script.word),
-                &controls,
+                controls,
                 reviewed_runtime,
             );
         }
-        return;
+        PythonProgram::Stdin(argument) => {
+            if reviewed_runtime
+                && (controls.inspect
+                    || argument.is_none()
+                        && if cpython {
+                            ctx.stdin.is_none()
+                        } else {
+                            controls.unknown_code_selector.is_none()
+                        })
+            {
+                python_interactive_startup(builder, ctx, model_node, controls);
+            }
+            stdin_program(
+                builder,
+                ctx,
+                model_node,
+                argument,
+                if argument.is_some() {
+                    "python reads program from stdin"
+                } else {
+                    "python interactive interpreter"
+                },
+                controls,
+                reviewed_runtime,
+            );
+        }
     }
-    if controls.unknown_code_selector.is_none() && reviewed_runtime {
-        python_interactive_startup(builder, ctx, model_node, &controls);
-    }
-    stdin_program(
-        builder,
-        ctx,
-        model_node,
-        None,
-        "python interactive interpreter",
-        &controls,
-        reviewed_runtime,
-    );
 }
 
 /// `ipython -c CELL` runs the cell, with IPython's shell escapes and magics,
@@ -226,16 +231,53 @@ fn ipython(
     model_node: ProvenanceRef,
     invocation: &LauncherInvocation,
 ) {
-    let source = invocation.inline_source.as_ref();
-    let source_index = source.map_or(u32::MAX, |source| source.index);
     if invocation.options.iter().any(|option| {
-        option.index < source_index
-            && matches!(
-                option.name.as_str(),
-                "-h" | "--help" | "--help-all" | "-V" | "--version"
-            )
+        matches!(
+            option.name.as_str(),
+            "-h" | "--help" | "--help-all" | "-V" | "--version"
+        )
     }) {
         return;
+    }
+    for boundary in &invocation.boundaries {
+        if let LauncherBoundary::UnreviewedOption(option) = boundary {
+            let name = option.word.render_raw();
+            let detail = if !name.contains('=')
+                && ctx
+                    .argv
+                    .get(option.index as usize + 1)
+                    .is_some_and(|word| !ipython_option(word))
+            {
+                format!(
+                    "IPython launcher option {name} may take argument {}",
+                    option.index + 1
+                )
+            } else {
+                format!("unrecognized IPython launcher option: {name}")
+            };
+            crate::models::common::boundary(
+                builder,
+                model_node,
+                BoundaryReason::UNRECOGNIZED_ARGUMENTS,
+                BoundaryClass::Unmodeled,
+                &["filesystem", "process"],
+                &detail,
+            );
+        }
+    }
+    if invocation.options.iter().any(|option| {
+        option.value.is_none()
+            && matches!(
+                option.class,
+                effinterp_model_schema::LauncherOptionClassDeclaration::InlineSource
+                    | effinterp_model_schema::LauncherOptionClassDeclaration::ModuleSelector
+                    | effinterp_model_schema::LauncherOptionClassDeclaration::Value
+            )
+    }) {
+        builder.argument_rejection(model_node, "IPython option requires a value");
+        if invocation.inline_source.is_none() && invocation.module.is_none() {
+            return;
+        }
     }
     let controls = PythonControls::default();
     python_startup_inputs(builder, ctx, model_node, &controls);
@@ -256,7 +298,22 @@ fn ipython(
         },
         CoverageLevel::Partial,
     );
-    let Some(source) = source else {
+    if let Some(module) = &invocation.module {
+        code_execution(
+            effinterp_proto::RequestAssurance::Conservative,
+            builder,
+            ctx,
+            model_node,
+            Some(module.index),
+            "module",
+            BTreeMap::new(),
+        );
+        opaque_source(builder, model_node, "IPython module launch is not modeled");
+    }
+    let Some(source) = &invocation.inline_source else {
+        if invocation.module.is_some() {
+            return;
+        }
         let (argument, kind, detail) = match &invocation.script {
             Some(script) => (
                 Some(script.index),
@@ -306,10 +363,10 @@ fn ipython(
     });
 }
 
-fn is_ipython(ctx: &InvocationCtx<'_>) -> bool {
+pub(crate) fn is_ipython(argv: &[Word]) -> bool {
     matches!(
-        ctx.argv[0]
-            .as_literal()
+        argv.first()
+            .and_then(Word::as_literal)
             .and_then(|command| command.rsplit('/').next()),
         Some("ipython" | "ipython3")
     )
@@ -376,7 +433,116 @@ struct PythonControls {
     no_user_site: bool,
     no_site: bool,
     safe_path: bool,
+    optimize: i64,
+    inspect: bool,
+    skip_first_line: bool,
+    no_bytecode: bool,
+    warnings: bool,
+    frozen_modules_off: bool,
+    boundaries: Vec<String>,
+    rejected_option: bool,
     unknown_code_selector: Option<String>,
+}
+
+impl PythonControls {
+    fn program_attributes(&self) -> BTreeMap<String, AttrValue> {
+        let mut attrs = BTreeMap::new();
+        if self.optimize != 0 {
+            attrs.insert("python_optimization".into(), AttrValue::Int(self.optimize));
+        }
+        if self.inspect {
+            attrs.insert("python_inspect".into(), AttrValue::Bool(true));
+        }
+        if self.warnings {
+            attrs.insert("python_warning_filters".into(), AttrValue::Bool(true));
+        }
+        if self.no_bytecode {
+            attrs.insert("python_write_bytecode".into(), AttrValue::Bool(false));
+        }
+        attrs
+    }
+}
+
+fn legacy_python_options(
+    builder: &mut PlanBuilder,
+    ctx: &InvocationCtx,
+    model_node: ProvenanceRef,
+    invocation: &LauncherInvocation,
+) -> (PythonProgram, PythonControls) {
+    use effinterp_model_schema::LauncherOptionClassDeclaration::{InlineSource, ModuleSelector};
+    let controls = python_controls(ctx);
+    let source = invocation
+        .options
+        .iter()
+        .find(|option| matches!(option.class, InlineSource | ModuleSelector));
+    let end = source
+        .map(|option| option.index)
+        .or_else(|| invocation.script.as_ref().map(|script| script.index))
+        .unwrap_or(u32::MAX);
+    let preceding = || {
+        invocation
+            .options
+            .iter()
+            .filter(|option| option.index < end)
+    };
+    if preceding().any(|option| {
+        matches!(
+            option.name.as_str(),
+            "-h" | "-?"
+                | "--help"
+                | "--help-env"
+                | "--help-xoptions"
+                | "--help-all"
+                | "-V"
+                | "-VV"
+                | "--version"
+        )
+    }) {
+        return (PythonProgram::Exit, controls);
+    }
+    if preceding().any(|option| {
+        matches!(
+            option.name.as_str(),
+            "-W" | "-X" | "--check-hash-based-pycs"
+        ) && option.value.is_none()
+    }) || source.is_some_and(|option| option.value.is_none())
+    {
+        builder.argument_rejection(model_node, "Python option requires an argument");
+        return (PythonProgram::Exit, controls);
+    }
+    if controls.rejected_option
+        || preceding().any(|option| {
+            option.name == "--check-hash-based-pycs"
+                && option
+                    .value
+                    .as_ref()
+                    .and_then(|arg| arg.word.as_literal())
+                    .is_some_and(|value| !matches!(value, "default" | "always" | "never"))
+        })
+    {
+        builder.argument_rejection(model_node, "Python may reject an interpreter option");
+    }
+    let python2 = ctx.argv[0]
+        .as_literal()
+        .and_then(|name| name.rsplit('/').next())
+        .is_some_and(|name| name == "python2" || name.starts_with("python2."));
+    let q = preceding().find(|option| option.name == "-Q");
+    let program = match source {
+        _ if python2 && q.is_some_and(|option| option.value.is_none()) => PythonProgram::Exit,
+        Some(option) if option.class == ModuleSelector => {
+            PythonProgram::Module(option.value.clone().unwrap())
+        }
+        Some(option) => PythonProgram::Inline(option.value.clone().unwrap()),
+        None => {
+            let script = if !python2 && q.is_some() {
+                q.and_then(|option| option.value.as_ref())
+            } else {
+                invocation.script.as_ref()
+            };
+            PythonProgram::operand(script.cloned())
+        }
+    };
+    (program, controls)
 }
 
 fn python_controls(ctx: &InvocationCtx<'_>) -> PythonControls {
@@ -401,6 +567,10 @@ fn python_controls(ctx: &InvocationCtx<'_>) -> PythonControls {
             index += 2;
             continue;
         }
+        if argument.starts_with("-W") {
+            index += 1;
+            continue;
+        }
         if argument == "-X" {
             let Some(value) = ctx.argv.get(index + 1).and_then(Word::as_literal) else {
                 controls.unknown_code_selector = Some(argument.to_string());
@@ -410,16 +580,22 @@ fn python_controls(ctx: &InvocationCtx<'_>) -> PythonControls {
                 index += 2;
                 continue;
             }
-            controls.unknown_code_selector = Some(format!("-X {value}"));
-            break;
+            controls
+                .unknown_code_selector
+                .get_or_insert_with(|| format!("-X {value}"));
+            index += 2;
+            continue;
         }
         if let Some(value) = argument.strip_prefix("-X") {
             if python_inert_xoption(value) {
                 index += 1;
                 continue;
             }
-            controls.unknown_code_selector = Some(argument.to_string());
-            break;
+            controls
+                .unknown_code_selector
+                .get_or_insert_with(|| argument.to_string());
+            index += 1;
+            continue;
         }
         if argument.starts_with("--")
             && !matches!(
@@ -427,8 +603,9 @@ fn python_controls(ctx: &InvocationCtx<'_>) -> PythonControls {
                 "--help" | "--help-env" | "--help-xoptions" | "--help-all" | "--version"
             )
         {
-            controls.unknown_code_selector = Some(argument.to_string());
-            break;
+            controls.rejected_option = true;
+            index += 1;
+            continue;
         }
         let mut source_selected = false;
         for option in argument.trim_start_matches('-').chars() {
@@ -453,16 +630,21 @@ fn python_controls(ctx: &InvocationCtx<'_>) -> PythonControls {
                 's' => controls.no_user_site = true,
                 'b' | 'B' | 'd' | 'i' | 'O' | 'q' | 'u' | 'v' | 'x' | 'V' | 'h' | '?' => {}
                 _ => {
-                    controls.unknown_code_selector = Some(argument.to_string());
+                    controls.rejected_option = true;
                     break;
                 }
             }
         }
-        if source_selected || controls.unknown_code_selector.is_some() {
+        if source_selected {
             break;
         }
         index += 1;
     }
+    apply_python_environment(ctx, &mut controls);
+    controls
+}
+
+fn apply_python_environment(ctx: &InvocationCtx<'_>, controls: &mut PythonControls) {
     if !controls.ignore_environment {
         if matches!(
             ctx.environment_value("PYTHONNOUSERSITE"),
@@ -483,11 +665,14 @@ fn python_controls(ctx: &InvocationCtx<'_>) -> PythonControls {
             {
                 controls.safe_path = true
             }
-            Some(_) => controls.unknown_code_selector = Some("PYTHONSAFEPATH".to_string()),
+            Some(_) => {
+                controls
+                    .unknown_code_selector
+                    .get_or_insert_with(|| "PYTHONSAFEPATH".to_string());
+            }
             None => {}
         }
     }
-    controls
 }
 
 fn python_inert_xoption(value: &str) -> bool {
@@ -595,6 +780,30 @@ fn python_environment_boundary(
     );
 }
 
+fn python_path_input(
+    builder: &mut PlanBuilder,
+    ctx: &InvocationCtx<'_>,
+    model_node: ProvenanceRef,
+    controls: &PythonControls,
+) {
+    // -S suppresses site startup, which would normally request PYTHONPATH.
+    // The module finder still uses it for both -c imports and -m selection.
+    if !controls.no_site || controls.ignore_environment || controls.isolated {
+        return;
+    }
+    match ctx.environment_value("PYTHONPATH") {
+        Some(ResourceExpr::Literal { .. }) => {}
+        None if ctx.nest.environment_is_closed()
+            || ctx.nest.current_environment_unsets().contains("PYTHONPATH") => {}
+        _ => python_environment_boundary(
+            builder,
+            model_node,
+            "PYTHONPATH",
+            "Python module search depends on an unobserved PYTHONPATH",
+        ),
+    }
+}
+
 /// CPython's `site` import may run `.pth` files, `sitecustomize`, and
 /// `usercustomize` from the installation's site directories. Which directories
 /// those are depends on the PYTHON* variables below: each one this launch has
@@ -698,6 +907,59 @@ fn python_interactive_startup(
     }
 }
 
+/// CPython's post-main REPL runs supplied stdin with the standard reader.
+/// On a usable terminal, PyREPL can read PYTHONSTARTUP itself, even in -E or
+/// -I mode. This differs from the C startup reader for an initial stdin run.
+fn python_inspect_after_program(
+    builder: &mut PlanBuilder,
+    ctx: &InvocationCtx<'_>,
+    model_node: ProvenanceRef,
+    controls: &PythonControls,
+    reviewed_runtime: bool,
+) {
+    let detail = "Python -i selects stdin after the program";
+    let recovered = if ctx.stdin.is_some() {
+        stdin_program(
+            builder,
+            ctx,
+            model_node,
+            None,
+            detail,
+            controls,
+            reviewed_runtime,
+        )
+    } else {
+        opaque_source(builder, model_node, detail);
+        false
+    };
+    let nonterminal = recovered
+        || ctx
+            .stdin
+            .is_some_and(|stdin| stdin.piped || stdin.file.is_none());
+    let basic = !controls.ignore_environment
+        && matches!(ctx.environment_value("PYTHON_BASIC_REPL"),
+                    Some(ResourceExpr::Literal { value }) if !value.is_empty());
+    if !nonterminal
+        && !basic
+        && python_minor(ctx.argv).is_none_or(|minor| minor >= 13)
+        && ctx.environment_value("PYTHONSTARTUP").is_some_and(
+            |value| !matches!(value, ResourceExpr::Literal { value } if value.is_empty()),
+        )
+    {
+        runtime_unobserved_input(
+            builder,
+            ctx,
+            "Python -i PyREPL $PYTHONSTARTUP",
+            ExecutionInputRole::UnexpectedSelected,
+            ExecutionPhase::Startup,
+            ExecutionSelector::Environment {
+                variable: "PYTHONSTARTUP".into(),
+            },
+            ExecutionInputReason::Ambiguous,
+        );
+    }
+}
+
 /// The reviewed CPython convention that importing the standard `base64` module
 /// also imports `struct`, so a `struct.py` on the search path runs. Other
 /// imports are not handled here; the Python walk resolves them. A `base64`
@@ -713,6 +975,11 @@ fn python_base64_struct_import_inputs(
     controls: &PythonControls,
     launch_root: Option<&str>,
 ) {
+    // This convention was reviewed with the normal frozen import set. The
+    // ordinary import search still uses the same filesystem roots with -X off.
+    if controls.frozen_modules_off {
+        return;
+    }
     let imports = match crate::python::runtime_imports(source, ctx.nest.limits.max_python_nodes) {
         Ok(imports) => imports,
         Err(reason) => {
@@ -849,11 +1116,7 @@ fn python_import_search(
     {
         roots.extend(python_path_entries(&value, ctx.runtime_cwd));
     }
-    PythonImportSearch {
-        roots,
-        executable: ctx.argv[0].as_literal().map(str::to_string),
-        package: None,
-    }
+    PythonImportSearch::new(roots, ctx.argv[0].as_literal().map(str::to_string), None)
 }
 
 /// Nest a Python main program with its import search handed to its walk.
@@ -875,6 +1138,10 @@ fn nest_python_program(
 }
 
 pub(crate) fn python_path_entries(value: &str, cwd: Option<&str>) -> Vec<String> {
+    // CPython ignores an empty variable but treats empty list entries as cwd.
+    if value.is_empty() {
+        return Vec::new();
+    }
     value
         .split(':')
         .filter_map(|entry| {
@@ -930,6 +1197,22 @@ pub(crate) fn python_module_candidates(
     search_roots: &[String],
     module: &str,
 ) -> Option<Vec<String>> {
+    python_module_candidate_roles(builder, nest, executable, runtime_cwd, search_roots, module)
+        .map(|candidates| candidates.into_iter().map(|(path, _)| path).collect())
+}
+
+/// The same candidates as [`python_module_candidates`], each marked with the
+/// role FileFinder gave it. True means the package-initializer stem
+/// (`{module}/__init__`); false means the module-file stem (`{module}`).
+/// The search root's basename is not part of that role.
+pub(crate) fn python_module_candidate_roles(
+    builder: &PlanBuilder,
+    nest: &Nest<'_>,
+    executable: Option<&str>,
+    runtime_cwd: Option<&str>,
+    search_roots: &[String],
+    module: &str,
+) -> Option<Vec<(String, bool)>> {
     let module = module.replace('.', "/");
     let suffixes = match python_extension_suffixes(nest, executable, runtime_cwd, search_roots) {
         Some(suffixes) => suffixes,
@@ -981,23 +1264,29 @@ pub(crate) fn python_search_path(root: &str, relative: &str) -> String {
     }
 }
 
-fn python_candidates_with_suffixes(
+pub(crate) fn python_candidates_with_suffixes(
     search_roots: &[String],
     module: &str,
     suffixes: &[String],
-) -> Vec<String> {
+) -> Vec<(String, bool)> {
     let mut candidates = Vec::new();
     for root in search_roots {
         // FileFinder checks regular packages before files, and extension loaders
-        // before source and sourceless bytecode within each group.
-        for stem in [
-            python_search_path(root, &format!("{module}/__init__")),
-            python_search_path(root, module),
+        // before source and sourceless bytecode within each group. The role is
+        // which stem this is, not whether the absolute path looks like a
+        // package: a search root named `__init__` makes the module-file
+        // candidate `{root}/__init__.py` end in `/__init__/__init__.py`.
+        for (stem, package) in [
+            (
+                python_search_path(root, &format!("{module}/__init__")),
+                true,
+            ),
+            (python_search_path(root, module), false),
         ] {
             for suffix in suffixes.iter().map(String::as_str).chain([".py", ".pyc"]) {
                 let candidate = format!("{stem}{suffix}");
-                if !candidates.contains(&candidate) {
-                    candidates.push(candidate);
+                if candidates.iter().all(|(path, _)| path != &candidate) {
+                    candidates.push((candidate, package));
                 }
             }
         }
@@ -1013,7 +1302,14 @@ fn stdin_program(
     unavailable_detail: &str,
     controls: &PythonControls,
     reviewed_runtime: bool,
-) {
+) -> bool {
+    let mut attributes = controls.program_attributes();
+    if ctx.stdin.is_some_and(|stdin| stdin.spelled) {
+        attributes.insert(
+            "source_from_subject".to_string(),
+            effinterp_proto::AttrValue::Bool(true),
+        );
+    }
     code_execution(
         effinterp_proto::RequestAssurance::Conservative,
         builder,
@@ -1021,7 +1317,7 @@ fn stdin_program(
         model_node,
         argument,
         "stdin",
-        BTreeMap::new(),
+        attributes,
     );
     if let Some(code) = ctx.stdin_source(builder) {
         if controls.unknown_code_selector.is_none() && reviewed_runtime {
@@ -1049,14 +1345,18 @@ fn stdin_program(
                 &provenance,
             )
         });
-    } else if ctx.stdin.is_some() {
+        true
+    } else {
         opaque_source(
             builder,
             model_node,
-            "stdin program is not statically recoverable",
+            if ctx.stdin.is_some() && !controls.inspect {
+                "stdin program is not statically recoverable"
+            } else {
+                unavailable_detail
+            },
         );
-    } else {
-        opaque_source(builder, model_node, unavailable_detail);
+        false
     }
 }
 
@@ -1079,74 +1379,177 @@ fn delegate_module(
         model_node,
         Some(module_index as u32),
         "file",
-        BTreeMap::new(),
+        controls.program_attributes(),
     );
     let command = module.as_literal().and_then(module_command);
-    if let Some(module) = module.as_literal()
+    let mut shadow_refusal = None;
+    let local = if let Some(module) = module.as_literal()
         && controls.unknown_code_selector.is_none()
         && reviewed_runtime
-        && !controls.safe_path
+        && ctx.nest.resolver.is_some()
     {
+        python_path_input(builder, ctx, model_node, controls);
+        let search = python_import_search(ctx, controls, ctx.runtime_cwd);
         // A local package or module shadows even a reviewed installed entrypoint.
-        let local = command.is_none()
-            || ctx.runtime_cwd.is_some_and(|cwd| {
-                let candidates = python_candidates_with_suffixes(
-                    &[cwd.to_string()],
-                    module.split('.').next().unwrap(),
-                    &[],
-                )
-                .into_iter()
-                .filter_map(|path| crate::paths::join_source_path(ctx.runtime_cwd, &path))
-                .collect::<Vec<_>>();
-                matches!(
-                    ctx.nest.observe_source_search(
-                        builder,
-                        &candidates,
-                        SourcePurpose::InvocationInput
-                    ),
-                    crate::nest::SourceSearchObservation::Found { .. }
-                )
-            });
-        if local {
-            if !nest_local_module(builder, ctx, model_node, module_index, module, controls) {
-                opaque_source(builder, model_node, "python module source unavailable");
+        let mut local = command.is_none();
+        if !local {
+            let first = module.split('.').next().unwrap();
+            for root in &search.roots {
+                let candidates =
+                    python_candidates_with_suffixes(std::slice::from_ref(root), first, &[])
+                        .into_iter()
+                        .filter_map(|(path, _)| {
+                            crate::paths::join_source_path(ctx.runtime_cwd, &path)
+                        })
+                        .collect::<Vec<_>>();
+                match ctx.nest.observe_source_search(
+                    builder,
+                    &candidates,
+                    SourcePurpose::InvocationInput,
+                ) {
+                    SourceSearchObservation::Found { .. } => {
+                        local = true;
+                        break;
+                    }
+                    SourceSearchObservation::Refused(refusal) => {
+                        if source_search_limit(refusal) {
+                            shadow_refusal = Some((module, refusal));
+                            break;
+                        }
+                        shadow_refusal.get_or_insert((module, refusal));
+                    }
+                    SourceSearchObservation::ResolverUnavailable => break,
+                    SourceSearchObservation::Missing => {}
+                }
             }
-            return;
         }
-    }
-    let Some(command) = command else {
-        opaque_source(builder, model_node, "python module source unavailable");
-        return;
+        local.then_some((module, search))
+    } else {
+        None
     };
 
-    let module_arg = arg_node(builder, ctx, module_index as u32);
-    let tail_start = module_index + 1;
-    let mut argv = Vec::with_capacity(1 + ctx.argv.len().saturating_sub(tail_start));
-    argv.push(Word::literal(command));
-    argv.extend_from_slice(&ctx.argv[tail_start..]);
+    let mut gaps = Vec::new();
+    if let Some((module, search)) = local {
+        if !nest_local_module(
+            builder,
+            ctx,
+            model_node,
+            module_index,
+            module,
+            &search,
+            controls,
+            &mut gaps,
+        ) {
+            opaque_source(builder, model_node, "python module source unavailable");
+        }
+    } else if command == Some("zipfile") {
+        let tail = &ctx.argv[module_index + 1..];
+        if let [mode, archive, target] = tail
+            && matches!(mode.as_literal(), Some("-e" | "--extract"))
+        {
+            super::archive::emit_whole_archive_extraction(
+                builder,
+                ctx,
+                model_node,
+                (module_index as u32 + 2, archive),
+                (module_index as u32 + 3, target),
+                true,
+                Default::default(),
+            );
+        } else {
+            opaque_source(builder, model_node, "unmodeled zipfile module arguments");
+        }
+    } else if let Some(command) = command {
+        let module_arg = arg_node(builder, ctx, module_index as u32);
+        let tail_start = module_index + 1;
+        let mut argv = Vec::with_capacity(1 + ctx.argv.len().saturating_sub(tail_start));
+        argv.push(Word::literal(command));
+        argv.extend_from_slice(&ctx.argv[tail_start..]);
 
-    let mut argv_provenance = Vec::with_capacity(argv.len());
-    argv_provenance.push(vec![model_node, module_arg]);
-    argv_provenance.extend(
-        (tail_start..ctx.argv.len()).map(|index| vec![arg_node(builder, ctx, index as u32)]),
-    );
-    ctx.delegate_command_model(
-        builder,
-        &argv,
-        Some(&argv_provenance),
-        &[model_node, module_arg],
-    );
+        let mut argv_provenance = Vec::with_capacity(argv.len());
+        argv_provenance.push(vec![model_node, module_arg]);
+        argv_provenance.extend(
+            (tail_start..ctx.argv.len()).map(|index| vec![arg_node(builder, ctx, index as u32)]),
+        );
+        let startup_environment = &ctx.nest.python_ignores_startup_environment;
+        let previous = startup_environment.replace(controls.ignore_environment);
+        ctx.delegate_command_model(
+            builder,
+            &argv,
+            Some(&argv_provenance),
+            &[model_node, module_arg],
+        );
+        startup_environment.set(previous);
+    } else {
+        let name = module.as_literal().unwrap_or("-m");
+        let reason = if module.as_literal().is_some() {
+            ExecutionInputReason::ResolverUnavailable
+        } else {
+            ExecutionInputReason::Ambiguous
+        };
+        gaps.push((name.into(), python_module_gap(builder, ctx, name, reason)));
+    }
+    // A possible shadow or search gap must not stale the observations of a
+    // readable candidate or of the installed model.
+    if let Some((module, refusal)) = shadow_refusal {
+        let gap = python_module_gap(
+            builder,
+            ctx,
+            module,
+            crate::nest::source_refusal_reason(refusal),
+        );
+        if !gaps.iter().any(|(_, input)| input.content == gap.content) {
+            gaps.push((module.to_string(), gap));
+        }
+    }
+    for (path, input) in gaps {
+        ctx.nest.record_input_boundary(builder, &path, input);
+    }
 }
 
-/// Resolve only the cwd entry of `-m`'s search path. Each parent package is
-/// imported before its child, and a selected package runs its `__main__`.
+fn source_search_limit(refusal: SourceRefusal) -> bool {
+    matches!(
+        refusal,
+        SourceRefusal::Limit { limit } if limit != "max_source_bytes"
+    )
+}
+
+fn python_module_gap(
+    builder: &PlanBuilder,
+    ctx: &InvocationCtx<'_>,
+    module: &str,
+    reason: ExecutionInputReason,
+) -> ExecutionInput {
+    let mut input = ctx.nest.source_input(
+        builder,
+        module,
+        SourcePurpose::InvocationInput,
+        ExecutionContent::Unobserved { reason },
+        ctx.argv[0]
+            .as_literal()
+            .and_then(|path| path.rsplit('/').next())
+            .unwrap_or("python"),
+    );
+    input.selected = None;
+    input.assurance = ExecutionAssurance::Widened;
+    input.selector = ExecutionSelector::RuntimeOption {
+        option: "-m".into(),
+    };
+    input
+}
+
+/// Resolve `-m` in search order. Each parent package is imported before its
+/// child, and a regular or namespace package runs its `__main__`.
+#[allow(clippy::too_many_arguments)]
 fn nest_local_module(
     builder: &mut PlanBuilder,
     ctx: &InvocationCtx<'_>,
     model_node: ProvenanceRef,
     module_index: usize,
     module: &str,
+    search: &PythonImportSearch,
     controls: &PythonControls,
+    gaps: &mut Vec<(String, ExecutionInput)>,
 ) -> bool {
     let Some(cwd) = ctx.runtime_cwd else {
         return false;
@@ -1158,32 +1561,25 @@ fn nest_local_module(
     {
         return false;
     }
-    let mut root = cwd.to_string();
+    if search.roots.is_empty() {
+        return false;
+    }
+    let mut directories = PackageDirs {
+        roots: search.roots.clone(),
+        unordered: false,
+    };
     let mut index = 0;
+    let mut analyzed_main = false;
     while index < components.len() {
-        let Some(candidates) = python_module_candidates(
-            builder,
-            ctx.nest,
-            ctx.argv[0].as_literal(),
-            ctx.runtime_cwd,
-            std::slice::from_ref(&root),
-            components[index],
-        ) else {
-            return false;
-        };
-        let candidates = candidates
-            .into_iter()
-            .filter_map(|path| crate::paths::join_source_path(ctx.runtime_cwd, &path))
-            .collect::<Vec<_>>();
-        let imported = index + 1 < components.len()
-            || matches!(ctx.nest.observe_source_search(builder, &candidates, SourcePurpose::InvocationInput),
-                crate::nest::SourceSearchObservation::Found { index, .. }
-                    if candidates[index].1.ends_with("/__init__.py"));
+        let component = components[index];
+        let specifier = components[..=index].join(".");
+        let final_component = index + 1 == components.len();
+        let main_component = component == "__main__";
         let mut input = ctx.nest.source_input(
             builder,
             module,
             SourcePurpose::InvocationInput,
-            effinterp_proto::ExecutionContent::Unobserved {
+            ExecutionContent::Unobserved {
                 reason: ExecutionInputReason::ResolverUnavailable,
             },
             "python",
@@ -1191,98 +1587,281 @@ fn nest_local_module(
         input.selector = ExecutionSelector::RuntimeOption {
             option: "-m".into(),
         };
-        if imported {
+        if !final_component {
             input.role = ExecutionInputRole::DependencyRequest;
             input.phase = ExecutionPhase::Import;
             input.selector = ExecutionSelector::Dependency {
                 specifier: module.into(),
             };
         }
-        let (resolved, _) = ctx.nest.resolve_execution_search(
-            builder,
-            candidates,
-            SourcePurpose::InvocationInput,
-            input,
-            true,
-        );
-        let SourceResolution::Source { origin, source } = resolved else {
-            return matches!(resolved, SourceResolution::AlreadySelected);
-        };
-        if !origin.ends_with(".py") {
-            ctx.nest.record_unsupported_source(builder, &origin);
-            return true;
-        }
-        operand_effect(
-            builder,
-            ctx,
-            model_node,
-            module_index as u32,
-            &Word::literal(&origin),
-            "filesystem.read",
-            BTreeMap::new(),
-        );
-        let package = origin.ends_with("/__init__.py");
-        if package && components[index] == "__main__" {
-            return false;
-        }
-        let main = !package && index + 1 == components.len();
-        let source_cwd = crate::paths::parent_dir(&origin);
-        let mut search = python_import_search(ctx, controls, Some(cwd));
-        search.package = (package || root != cwd).then(|| {
-            if package {
-                source_cwd.clone()
-            } else {
-                root.clone()
+
+        // Read the possible winners before analyzing any of them. An effect
+        // of one candidate cannot change the file another candidate will run.
+        let mut resolved = Vec::new();
+        let mut probed_roots = BTreeSet::new();
+        let mut namespaces = PackageDirs::default();
+        let gaps_at_entry = gaps.len();
+        let mut exhausted = false;
+        for root in &directories.roots {
+            let Some((_, root)) = crate::paths::join_source_path(ctx.runtime_cwd, root) else {
+                gaps.push((
+                    module.to_string(),
+                    python_module_gap(
+                        builder,
+                        ctx,
+                        module,
+                        ExecutionInputReason::ResolverUnavailable,
+                    ),
+                ));
+                continue;
+            };
+            if !probed_roots.insert(root.clone()) {
+                continue;
             }
-        });
-        python_base64_struct_import_inputs(builder, ctx, model_node, &source, controls, Some(cwd));
-        *ctx.nest.python_import_search.borrow_mut() = Some(search);
-        let arg = arg_node(builder, ctx, module_index as u32);
-        let mut argv = vec![
-            crate::nest::word_resource(&ctx.argv[0]),
-            crate::value::fs_path_resource(&origin),
-        ];
-        argv.extend(
-            ctx.argv[module_index + 1..]
-                .iter()
-                .map(crate::nest::word_resource),
-        );
-        ctx.nest.nest(
-            builder,
-            crate::nest::Transition::file(Subject::Source {
-                dialect: None,
-                language: "python".into(),
-                source,
-                cwd: ctx.cwd.map(str::to_string),
-                context: Default::default(),
-            })
-            .kind(if main {
-                effinterp_proto::ExecutionEdgeKind::Launch
-            } else {
-                effinterp_proto::ExecutionEdgeKind::Import
-            })
-            .argv(argv)
-            .origin(origin)
-            .source_cwd(Some(&source_cwd))
-            .runtime_cwd(ctx.runtime_cwd)
-            .cwd(ctx.cwd_resource(), ctx.cwd_node),
-            &[model_node, arg],
-            ctx.depth,
-        );
-        ctx.nest.python_import_search.borrow_mut().take();
-        if main {
-            return true;
+            if ctx.nest.budget.timed_out() {
+                gaps.push((
+                    module.to_string(),
+                    python_module_gap(
+                        builder,
+                        ctx,
+                        module,
+                        ExecutionInputReason::BudgetRefused {
+                            limit: "invocation_deadline".into(),
+                        },
+                    ),
+                ));
+                exhausted = true;
+                break;
+            }
+            let Some(candidates) = python_module_candidate_roles(
+                builder,
+                ctx.nest,
+                search.executable.as_deref(),
+                ctx.runtime_cwd,
+                std::slice::from_ref(&root),
+                component,
+            ) else {
+                if gaps.len() == gaps_at_entry {
+                    gaps.push((
+                        module.to_string(),
+                        python_module_gap(builder, ctx, module, ExecutionInputReason::Ambiguous),
+                    ));
+                }
+                namespaces.roots.push(python_search_path(&root, component));
+                continue;
+            };
+            let (candidates, roles): (Vec<_>, Vec<_>) = candidates
+                .into_iter()
+                .filter_map(|(path, package)| {
+                    crate::paths::join_source_path(ctx.runtime_cwd, &path)
+                        .map(|request| (request, package))
+                })
+                .unzip();
+            let mut package = false;
+            let (candidate, _) = ctx.nest.resolve_execution_search_with(
+                builder,
+                candidates,
+                SourcePurpose::InvocationInput,
+                input.clone(),
+                false,
+                |winner, input| {
+                    package = roles[winner];
+                    if final_component && package {
+                        input.role = ExecutionInputRole::DependencyRequest;
+                        input.phase = ExecutionPhase::Import;
+                        input.selector = ExecutionSelector::Dependency {
+                            specifier: module.into(),
+                        };
+                    }
+                },
+                |_, path, input| gaps.push((path.to_string(), input)),
+            );
+            match candidate {
+                SourceResolution::Unavailable => {
+                    namespaces.roots.push(python_search_path(&root, component));
+                }
+                SourceResolution::Refused(refusal) => {
+                    if source_search_limit(refusal) {
+                        exhausted = true;
+                        break;
+                    }
+                    namespaces.roots.push(python_search_path(&root, component));
+                }
+                _ => {
+                    resolved.push((candidate, package));
+                    if !directories.unordered {
+                        break;
+                    }
+                }
+            }
         }
-        if !package {
-            return false;
+
+        let unobserved = gaps.len() != gaps_at_entry;
+        let mut children = PackageDirs {
+            roots: Vec::new(),
+            unordered: directories.unordered || unobserved,
+        };
+        if resolved.is_empty() {
+            if exhausted {
+                return true;
+            }
+            if final_component && main_component {
+                if !unobserved {
+                    gaps.push((
+                        module.to_string(),
+                        python_module_gap(builder, ctx, module, ExecutionInputReason::Missing),
+                    ));
+                }
+                return analyzed_main;
+            }
+            // With no regular winner, directories of this name can be
+            // namespace portions. A package entry point is its __main__.
+            children.include_portions(&directories, component);
+        } else {
+            if directories.unordered && !main_component {
+                // An unknown path can exclude the roots with regular winners,
+                // leaving only the namespace portions to supply children.
+                children.merge(namespaces);
+            }
+            let arms = resolved.len() as u32 + 1;
+            let mut found_package = false;
+            for (arm, (candidate, package)) in resolved.into_iter().enumerate() {
+                let (origin, source) = match candidate {
+                    SourceResolution::Source { origin, source } => (origin, source),
+                    SourceResolution::AlreadySelected | SourceResolution::UnsupportedEncoding => {
+                        analyzed_main |= final_component;
+                        continue;
+                    }
+                    _ => unreachable!(),
+                };
+                if !origin.ends_with(".py") {
+                    ctx.nest.record_unsupported_source(builder, &origin);
+                    analyzed_main |= final_component;
+                    continue;
+                }
+                if package && main_component {
+                    continue;
+                }
+
+                let main = !package && final_component;
+                let source_cwd = crate::paths::parent_dir(&origin);
+                let mut search = search.clone();
+                search.package = (package || index > 0).then(|| source_cwd.clone());
+                if package {
+                    found_package = true;
+                    let mut package_children = package_dirs(
+                        builder,
+                        ctx.nest,
+                        &directories,
+                        search.executable.as_deref(),
+                        &specifier,
+                        Some(&source_cwd),
+                        &source,
+                    );
+                    if package_children.unordered {
+                        package_children.include_portions(&directories, component);
+                        if !directories.unordered && !unobserved {
+                            gaps.push((
+                                module.to_string(),
+                                python_module_gap(
+                                    builder,
+                                    ctx,
+                                    module,
+                                    ExecutionInputReason::Ambiguous,
+                                ),
+                            ));
+                        }
+                    }
+                    children.merge(package_children);
+                    search.package_name = Some(specifier.clone());
+                } else if index > 0 {
+                    search.package_name = Some(components[..index].join("."));
+                }
+
+                let uncertain = directories.unordered || unobserved;
+                if uncertain {
+                    builder.push_condition(builder.source_condition_path(
+                        effinterp_proto::Condition::from_source(
+                            &specifier,
+                            effinterp_proto::ByteSpan {
+                                start: 0,
+                                end: specifier.len() as u32,
+                            },
+                            effinterp_proto::ConditionKind::UnresolvedExecution,
+                            arm as u32,
+                            arms,
+                            false,
+                            false,
+                        ),
+                    ));
+                }
+                operand_effect(
+                    builder,
+                    ctx,
+                    model_node,
+                    module_index as u32,
+                    &Word::literal(&origin),
+                    "filesystem.read",
+                    BTreeMap::new(),
+                );
+                python_base64_struct_import_inputs(
+                    builder,
+                    ctx,
+                    model_node,
+                    &source,
+                    controls,
+                    Some(cwd),
+                );
+                *ctx.nest.python_import_search.borrow_mut() = Some(search);
+                let arg = arg_node(builder, ctx, module_index as u32);
+                let mut argv = vec![
+                    crate::nest::word_resource(&ctx.argv[0]),
+                    crate::value::fs_path_resource(&origin),
+                ];
+                argv.extend(
+                    ctx.argv[module_index + 1..]
+                        .iter()
+                        .map(crate::nest::word_resource),
+                );
+                ctx.nest.nest(
+                    builder,
+                    crate::nest::Transition::file(Subject::Source {
+                        dialect: None,
+                        language: "python".into(),
+                        source,
+                        cwd: ctx.cwd.map(str::to_string),
+                        context: Default::default(),
+                    })
+                    .kind(if main {
+                        effinterp_proto::ExecutionEdgeKind::Launch
+                    } else {
+                        effinterp_proto::ExecutionEdgeKind::Import
+                    })
+                    .argv(argv)
+                    .origin(origin)
+                    .source_cwd(Some(&source_cwd))
+                    .runtime_cwd(ctx.runtime_cwd)
+                    .cwd(ctx.cwd_resource(), ctx.cwd_node),
+                    &[model_node, arg],
+                    ctx.depth,
+                );
+                ctx.nest.python_import_search.borrow_mut().take();
+                if uncertain {
+                    builder.pop_condition();
+                }
+                analyzed_main |= main;
+            }
+            if exhausted || !found_package && children.roots.is_empty() {
+                return exhausted || analyzed_main;
+            }
         }
-        root = source_cwd;
+        directories = children;
         index += 1;
-        if index == components.len() {
+        if final_component {
             components.push("__main__");
         }
     }
-    false
+    analyzed_main
 }
 
 fn module_command(module: &str) -> Option<&'static str> {
@@ -1291,12 +1870,16 @@ fn module_command(module: &str) -> Option<&'static str> {
         "django" => Some("django-admin"),
         "pip" => Some("pip"),
         "twine" => Some("twine"),
+        "uv" => Some("uv"),
+        "poetry" => Some("poetry"),
+        "flit" => Some("flit"),
+        "hatch" => Some("hatch"),
         "pytest" => Some("pytest"),
         "venv" => Some("venv"),
         "build" => Some("build"),
         "playwright" => Some("playwright"),
         "http.server" => Some("http.server"),
-        "json.tool" => Some("json.tool"),
+        "zipfile" => Some("zipfile"),
         _ => None,
     }
 }
@@ -1363,7 +1946,7 @@ fn nest_script(
         model_node,
         Some(index as u32),
         "file",
-        BTreeMap::new(),
+        controls.program_attributes(),
     );
     operand_effect(
         builder,
@@ -1377,13 +1960,18 @@ fn nest_script(
     let resolved = ctx
         .script_operand_path(script)
         .map_or(SourceResolution::Unavailable, |path| {
-            ctx.resolve_source_operand(builder, &path, SourcePurpose::InvocationInput)
+            ctx.resolve_source_operand(builder, &path, SourcePurpose::LaunchedScript)
         });
     match resolved {
         SourceResolution::Source {
             origin: path,
-            source,
+            mut source,
         } => {
+            if controls.skip_first_line {
+                // CPython keeps the newline to preserve source line numbers.
+                let start = source.find('\n').unwrap_or(source.len());
+                source.drain(..start);
+            }
             if controls.unknown_code_selector.is_none() && reviewed_runtime {
                 python_base64_struct_import_inputs(
                     builder,

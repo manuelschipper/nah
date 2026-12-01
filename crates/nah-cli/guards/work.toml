@@ -1,0 +1,11 @@
+protects = "Protects uncommitted changes, untracked files, stashes, local branches, and Git recovery history."
+
+description = '''
+`work` covers the project the agent works in. Its rules stop Git commands
+and deletes that would discard what exists only on this machine. Recursive
+deletes outside the project belong to `machine`, and remote history to
+`remote-code`.
+
+'''
+
+response = "Block. The message says what would be lost, whether Git can bring it back, and names a safer step the agent can take, or the operator's command."

@@ -31,7 +31,7 @@ pub(super) fn split_list_items(tokens: &[PerlToken]) -> Vec<&[PerlToken]> {
 /// punctuation of nested hash and array literals, with nothing evaluated.
 pub(super) fn is_literal_data(tokens: &[PerlToken]) -> bool {
     tokens.iter().enumerate().all(|(index, token)| match token {
-        PerlToken::Text(_) | PerlToken::Number(_) => true,
+        PerlToken::Text(_, _) | PerlToken::Number(_) => true,
         PerlToken::Punct(c) => matches!(c, '{' | '}' | '[' | ']' | ',' | '=' | '>'),
         // A bareword is data only as a hash key.
         PerlToken::Name(_) => {
@@ -42,14 +42,79 @@ pub(super) fn is_literal_data(tokens: &[PerlToken]) -> bool {
     })
 }
 
-/// `decode_base64(...)` as imported from MIME::Base64, with one argument.
-pub(super) fn decodes_base64(tokens: &[PerlToken], imports: &PerlImports) -> bool {
-    matches!(
-        tokens,
-        [PerlToken::Name(name), PerlToken::Punct('('), argument @ .., PerlToken::Punct(')')]
-            if name == "decode_base64" && imports.owns(name) && brackets_balance(argument)
-                && !argument.contains(&PerlToken::Punct(','))
-    )
+/// A call that returns the decoded or decompressed bytes of its argument:
+/// `decode_base64(...)` as imported from MIME::Base64 or `memGunzip(...)`
+/// and `uncompress(...)` as imported from Compress::Zlib, with one argument,
+/// or `pack("H*", ...)` and `unpack("m", ...)`, whose literal template
+/// decodes hex, base64 or uuencoded text.
+pub(super) fn decodes(tokens: &[PerlToken], imports: &PerlImports) -> bool {
+    decoder_call(tokens, imports).is_some()
+}
+
+fn decoder_call<'a>(
+    tokens: &'a [PerlToken],
+    imports: &PerlImports,
+) -> Option<(&'a str, Vec<&'a [PerlToken]>)> {
+    let [PerlToken::Name(name), argument @ ..] = tokens else {
+        return None;
+    };
+    let argument = if argument.first() == Some(&PerlToken::Punct('(')) {
+        if call_end(tokens) != Some(tokens.len()) {
+            return None;
+        }
+        &argument[1..argument.len() - 1]
+    } else {
+        argument
+    };
+    if !brackets_balance(argument) {
+        return None;
+    }
+    let arguments = split_list_items(argument);
+    let template = match arguments.first().copied() {
+        Some([PerlToken::Text(template, _)]) => Some(template.as_str()),
+        _ => None,
+    };
+    let recognized = match name.as_str() {
+        "decode_base64"
+        | "MIME::Base64::decode_base64"
+        | "memGunzip"
+        | "uncompress"
+        | "Compress::Zlib::memGunzip"
+        | "Compress::Zlib::uncompress" => arguments.len() == 1 && imports.owns(name),
+        "pack" => arguments.len() >= 2 && matches!(template, Some("H*" | "h*")),
+        "unpack" => arguments.len() == 2 && matches!(template, Some("m" | "m0" | "u")),
+        _ => false,
+    };
+    recognized.then_some((name, arguments))
+}
+
+pub(super) fn decoded_literal_text(tokens: &[PerlToken], imports: &PerlImports) -> Option<String> {
+    use crate::embedded_archive::{decode_base64, decode_hex};
+
+    let (name, args) = decoder_call(tokens, imports)?;
+    let [PerlToken::Text(text, environment)] = *args.last()? else {
+        return None;
+    };
+    if !environment.is_empty() {
+        return None;
+    }
+    let bytes = match (name, args.as_slice()) {
+        ("decode_base64" | "MIME::Base64::decode_base64", [_]) => {
+            decode_base64(text.as_bytes(), false)?
+        }
+        ("unpack", [[PerlToken::Text(template, _)], _])
+            if matches!(template.as_str(), "m" | "m0") =>
+        {
+            decode_base64(text.as_bytes(), false)?
+        }
+        ("pack", [[PerlToken::Text(template, _)], _])
+            if template == "H*" && text.bytes().all(|byte| byte.is_ascii_hexdigit()) =>
+        {
+            decode_hex(text.as_bytes())?
+        }
+        _ => return None,
+    };
+    String::from_utf8(bytes).ok()
 }
 
 /// The literal text of an expression: strings and literally bound variables
@@ -64,7 +129,7 @@ pub(super) fn perl_literal_text(
     let mut value = String::new();
     for operand in tokens.split(|token| *token == PerlToken::Punct('.')) {
         value.push_str(match operand {
-            [PerlToken::Text(value)] => value,
+            [PerlToken::Text(value, _)] => value,
             [PerlToken::Variable(name)] => variables
                 .get(name)
                 .ok_or_else(|| format!("Perl variable ${name} has no literal binding"))?,
@@ -128,7 +193,7 @@ pub(super) fn refused_statement_is_inert(statement: &[PerlToken], conditional: b
         && args.iter().all(|token| {
             matches!(
                 token,
-                PerlToken::Text(_)
+                PerlToken::Text(_, _)
                     | PerlToken::Number(_)
                     | PerlToken::Variable(_)
                     | PerlToken::Punct(',' | '(' | ')' | '.')
@@ -166,7 +231,7 @@ const MAX_CONSTANT_TOKENS: usize = 256;
 pub(super) fn constant_operand(tokens: &[PerlToken]) -> Option<(bool, bool)> {
     match tokens {
         [PerlToken::Number(value)] => Some((true, value.bytes().any(|byte| byte != b'0'))),
-        [PerlToken::Text(value)] => Some((true, !value.is_empty() && value != "0")),
+        [PerlToken::Text(value, _)] => Some((true, !value.is_empty() && value != "0")),
         [PerlToken::Name(undef)] if undef == "undef" => Some((false, false)),
         _ if tokens.len() > MAX_CONSTANT_TOKENS => None,
         _ => {
@@ -249,4 +314,34 @@ pub(super) fn split_at_lowest_operator(
         return None;
     }
     Some((left, operator, right))
+}
+
+/// `<FH>`, `<STDIN>` or `<>`: one line of input.
+pub(super) fn is_perl_readline(tokens: &[PerlToken]) -> bool {
+    matches!(
+        tokens,
+        [
+            PerlToken::Punct('<'),
+            PerlToken::Name(_),
+            PerlToken::Punct('>')
+        ] | [PerlToken::Punct('<'), PerlToken::Punct('>')]
+    )
+}
+
+/// Index of the brace closing the one that opens `tokens`.
+pub(super) fn perl_closing_brace(tokens: &[PerlToken]) -> Result<usize, String> {
+    let mut depth = 0u32;
+    for (index, token) in tokens.iter().enumerate() {
+        match token {
+            PerlToken::Punct('{') => depth += 1,
+            PerlToken::Punct('}') => {
+                depth -= 1;
+                if depth == 0 {
+                    return Ok(index);
+                }
+            }
+            _ => {}
+        }
+    }
+    Err("Perl sub body is unterminated".into())
 }

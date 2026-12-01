@@ -80,6 +80,11 @@ pub struct ExecutionNode {
     /// The launcher writes the source program's completion value to stdout.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub prints_completion: bool,
+    /// What this execution writes to stdout includes the output of a shell
+    /// function the analysis could not establish, such as a body that
+    /// returns from a loop: it is as unknown as an unmodeled program's.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub function_output_unestablished: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mounts: Vec<ContainerStorage>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -138,6 +143,29 @@ pub struct ExecutionGraph {
     pub nodes: Vec<ExecutionNode>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub edges: Vec<ExecutionEdge>,
+    /// Literal and PID fragments of the entry shell's reported stdout.
+    /// An initial unknown line from a known line-oriented producer is explicit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub background_pid_output: Option<BackgroundPidOutput>,
+    /// Background targets selected by waits in this execution graph.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub background_waits: Vec<BackgroundWait>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackgroundWait {
+    pub execution: ExecutionNodeRef,
+    pub source_span: ByteSpan,
+    pub target: ResourceExpr,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackgroundPidOutput {
+    pub leading_line: bool,
+    /// Separate stdout is required when stderr could join it in a tool result.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub requires_stdout: bool,
+    pub parts: Vec<ResourceExpr>,
 }
 
 impl ExecutionGraph {
@@ -220,6 +248,7 @@ pub enum ExecutionSelector {
     Dependency { specifier: String },
     SearchPath,
     Convention { name: String },
+    DecodedFile { steps: Vec<String> },
 }
 
 /// Search candidates are ordered by runtime precedence, with the selected index
@@ -242,6 +271,7 @@ pub enum ExecutionInputReason {
     Missing,
     Escapes,
     NotAFile,
+    PermissionDenied,
     NamespaceDenied,
     Stale,
     Mismatched,
@@ -259,9 +289,18 @@ pub enum ExecutionInputReason {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ExecutionContent {
-    Observed { digest: String },
-    Predicted { digest: String },
-    Unobserved { reason: ExecutionInputReason },
+    Observed {
+        digest: String,
+    },
+    Predicted {
+        digest: String,
+        /// All bytes came from literal text in the invocation's subject.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        written_from_subject: bool,
+    },
+    Unobserved {
+        reason: ExecutionInputReason,
+    },
 }
 
 /// The requester is a prior execution node, distinct from the selected resource.

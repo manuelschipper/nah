@@ -18,16 +18,30 @@ pub(crate) struct ParamDefault {
     /// command instead of expanding. The message is never a value, so `word`
     /// stays empty.
     pub error: bool,
+    /// A wholly quoted alternate word whose literal bytes have been recovered.
+    pub quoted_literal: Option<String>,
     pub word: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ParamTransform {
+    /// `${#NAME}`: the number of characters in the value.
+    Length,
+    /// `#PATTERN` or `##PATTERN`. PATTERN is literal text, or with `star`
+    /// the text after a leading `*`: the value loses everything through the
+    /// first occurrence of the text (`#`), or the last (`##`, `longest`).
     RemovePrefix {
         pattern: String,
+        star: bool,
+        longest: bool,
     },
+    /// `%PATTERN` or `%%PATTERN`, with `star` the text before a trailing
+    /// `*`: the value loses everything from the last occurrence of the text
+    /// (`%`), or the first (`%%`, `longest`).
     RemoveSuffix {
         pattern: String,
+        star: bool,
+        longest: bool,
     },
     Replace {
         pattern: String,
@@ -43,10 +57,7 @@ pub(crate) enum ParamTransform {
     },
     /// `:offset` or `:offset:length` with plain decimal or octal operands.
     /// A negative length counts back from the end of the value.
-    Substring {
-        offset: usize,
-        length: Option<i64>,
-    },
+    Substring { offset: usize, length: Option<i64> },
     /// `${!NAME}`: the value of the variable NAME names.
     Indirect,
 }
@@ -78,9 +89,11 @@ pub(crate) enum Seg {
         unwalked_substitution: bool,
         quoted: bool,
     },
-    /// $@, $*, ${@}, ${*}: the positional parameters.
+    /// $@, $*, ${@}, ${*}: the positional parameters. `joined` is `$*`,
+    /// which a quoted use joins into one word on the first IFS character.
     AllArgs {
         quoted: bool,
+        joined: bool,
     },
     /// $N or ${N}: one positional parameter.
     Positional {
@@ -92,10 +105,11 @@ pub(crate) enum Seg {
         name: String,
         quoted: bool,
     },
-    /// ${NAME[N]}: one element of array NAME by literal index.
+    /// ${NAME[SUBSCRIPT]}: one element of array NAME. The subscript is
+    /// arithmetic, evaluated when the word expands.
     ArrayIndex {
         name: String,
-        index: u32,
+        subscript: String,
         quoted: bool,
     },
     /// The `(...)` of a NAME=(...) array assignment. `source` is the text
@@ -110,6 +124,9 @@ pub(crate) enum Seg {
     /// `$$` or `${$}`: the shell's process ID. Its value is unknown, but a
     /// `/proc/$$/...` path names the shell's own process entry.
     ShellPid,
+    BackgroundPid {
+        quoted: bool,
+    },
     /// An opaque parameter or array expansion containing a possible command substitution.
     UnwalkedParamSub,
     /// $(...) or `...`.
@@ -128,12 +145,19 @@ pub(crate) enum Seg {
     },
 }
 
-/// The literal subscript of `[N]`, when it is a plain decimal index.
-fn literal_index(modifier: &str) -> Option<u32> {
-    modifier
-        .strip_prefix('[')
-        .and_then(|modifier| modifier.strip_suffix(']'))
-        .and_then(|index| index.parse().ok())
+/// The subscript of `[SUBSCRIPT]` when it can only be arithmetic over
+/// constants and variables: no nested subscript, quote, substitution or
+/// assignment.
+fn arithmetic_subscript(modifier: &str) -> Option<&str> {
+    let subscript = modifier.strip_prefix('[')?.strip_suffix(']')?;
+    (!subscript.trim().is_empty()
+        && !subscript.contains("$(")
+        && !subscript.contains("++")
+        && !subscript.contains("--")
+        && subscript
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || " _$#{}+-*/%()".contains(ch)))
+    .then_some(subscript)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -216,6 +240,7 @@ pub(crate) enum Tok {
         fd: Option<u32>,
         dup: Option<ShellDupTarget>,
         both: bool,
+        force: bool,
         heredoc: Option<HereDoc>,
         span: ShellSpan,
     },
@@ -331,6 +356,7 @@ pub(crate) fn lex(src: &str) -> LexOutput {
                         fd: None,
                         dup: None,
                         both: true,
+                        force: false,
                         heredoc: None,
                         span: c.span_from(start),
                     });
@@ -340,6 +366,7 @@ pub(crate) fn lex(src: &str) -> LexOutput {
                         fd: None,
                         dup: None,
                         both: true,
+                        force: false,
                         heredoc: None,
                         span: c.span_from(start),
                     });
@@ -428,6 +455,7 @@ fn lex_redirect(c: &mut Cursor, start: usize, fd: Option<u32>) -> Result<Tok, (S
     if c.starts("<(") || c.starts(">(") {
         return lex_procsub(c, start);
     }
+    let force = c.starts(">|");
     // (kind, dup target, default source fd for dups, both stdout+stderr, heredoc).
     let (kind, dup, dup_fd, both, heredoc) = if c.eat("<<<") {
         (RedirKind::HereString, None, None, false, None)
@@ -482,6 +510,7 @@ fn lex_redirect(c: &mut Cursor, start: usize, fd: Option<u32>) -> Result<Tok, (S
         fd,
         dup,
         both,
+        force,
         heredoc,
         span: c.span_from(start),
     })
@@ -1039,7 +1068,7 @@ fn lex_word(c: &mut Cursor) -> Result<WordTok, (String, u32)> {
                 let before = (w.segs.len(), w.lit.len());
                 let qstart = c.pos;
                 c.bump();
-                lex_double_quoted(c, &mut w, qstart)?;
+                lex_double_quoted(c, &mut w, qstart, false)?;
                 w.close_quote(before);
             }
             '\\' => {
@@ -1160,6 +1189,7 @@ fn lex_double_quoted(
     c: &mut Cursor,
     w: &mut WordBuilder,
     qstart: usize,
+    literal_only: bool,
 ) -> Result<(), (String, u32)> {
     loop {
         match c.peek() {
@@ -1186,6 +1216,9 @@ fn lex_double_quoted(
                     }
                 }
             }
+            Some('$' | '`') if literal_only => {
+                return Err(("expansion in quoted alternate word".into(), c.pos as u32));
+            }
             Some('$') => lex_dollar_quoted(c, w)?,
             Some('`') => lex_backtick(c, w, true)?,
             Some(ch) => {
@@ -1202,6 +1235,49 @@ fn lex_dollar(c: &mut Cursor, w: &mut WordBuilder) -> Result<(), (String, u32)> 
 
 fn lex_dollar_quoted(c: &mut Cursor, w: &mut WordBuilder) -> Result<(), (String, u32)> {
     lex_dollar_inner(c, w, true)
+}
+
+/// The lexer admits only unescaped parameter words without command or
+/// arithmetic substitutions. Shell delimiters inside them are word bytes.
+pub(super) fn lex_parameter_word(source: &str, quoted: bool, span: ShellSpan) -> Option<WordTok> {
+    let mut cursor = Cursor {
+        src: source,
+        pos: 0,
+    };
+    let mut word = WordBuilder {
+        segs: Vec::new(),
+        lit: String::new(),
+        lit_quoted: quoted,
+        saw_quote: false,
+        empty_quote: false,
+    };
+    while let Some(character) = cursor.peek() {
+        if character == '$' {
+            lex_dollar_inner(&mut cursor, &mut word, quoted).ok()?;
+        } else {
+            word.push(character, quoted);
+            cursor.bump();
+        }
+    }
+    word.flush();
+    // A default can splice several words through an array or "$@". This
+    // caller expands one word and cannot represent that splice.
+    if word.segs.iter().any(|segment| {
+        !matches!(
+            segment,
+            Seg::Literal { .. }
+                | Seg::Env { .. }
+                | Seg::Positional { .. }
+                | Seg::Param { .. }
+                | Seg::ScriptSource { .. }
+        )
+    }) {
+        return None;
+    }
+    Some(WordTok {
+        segs: word.segs,
+        span,
+    })
 }
 
 // ANSI-C quoting produces one quoted literal, never another expansion pass.
@@ -1380,15 +1456,22 @@ fn lex_dollar_inner(
                 quoted,
             });
         }
-        Some('@' | '*') => {
+        Some(ch @ ('@' | '*')) => {
             c.bump();
-            w.seg(Seg::AllArgs { quoted });
+            w.seg(Seg::AllArgs {
+                quoted,
+                joined: ch == '*',
+            });
         }
         Some('$') => {
             c.bump();
             w.seg(Seg::ShellPid);
         }
-        Some(ch) if "#?!-".contains(ch) => {
+        Some('!') => {
+            c.bump();
+            w.seg(Seg::BackgroundPid { quoted });
+        }
+        Some(ch) if "#?-".contains(ch) => {
             c.bump();
             w.seg(Seg::Special);
         }
@@ -1433,10 +1516,16 @@ fn braced_seg(inner: &str, quoted: bool) -> Seg {
         };
     }
     if inner == "@" || inner == "*" {
-        return Seg::AllArgs { quoted };
+        return Seg::AllArgs {
+            quoted,
+            joined: inner == "*",
+        };
     }
     if inner == "$" {
         return Seg::ShellPid;
+    }
+    if inner == "!" {
+        return Seg::BackgroundPid { quoted };
     }
     // `${#NAME}` (length) and `${!NAME}` (indirection) still read NAME.
     let (rest, prefixed) = match inner.strip_prefix(['#', '!']) {
@@ -1475,17 +1564,17 @@ fn braced_seg(inner: &str, quoted: bool) -> Seg {
             name: name.to_string(),
             quoted,
         },
-        m if !prefixed && literal_index(m).is_some() => Seg::ArrayIndex {
+        m if !prefixed && arithmetic_subscript(m).is_some() => Seg::ArrayIndex {
             name: name.to_string(),
-            index: literal_index(m).unwrap(),
+            subscript: arithmetic_subscript(m).unwrap().to_string(),
             quoted,
         },
         // Element 0 is the scalar, so `${NAME[0]:=WORD}` reads and assigns
-        // the same value as `${NAME:=WORD}`, and `${NAME[0]:?}` rejects what
-        // `${NAME:?}` does.
+        // the same value as `${NAME:=WORD}`, `${NAME[0]:?}` rejects what
+        // `${NAME:?}` does, and `${NAME[0]%/*}` trims what `${NAME%/*}` does.
         m if !prefixed
             && m.strip_prefix("[0]").is_some_and(|rest| {
-                ["-", "=", ":-", ":=", "?", ":?"]
+                ["-", "=", ":-", ":=", "?", ":?", "%", "#"]
                     .iter()
                     .any(|operator| rest.starts_with(operator))
             }) =>
@@ -1526,16 +1615,24 @@ fn braced_seg(inner: &str, quoted: bool) -> Seg {
                         })
                 })
                 .flatten()
-                .filter(|(_, _, _, word)| {
-                    !word.contains("$(")
-                        && !word.chars().any(|ch| matches!(ch, '`' | '\\' | '\'' | '"'))
-                })
-                .map(|(colon, assign, alternate, word)| ParamDefault {
-                    colon,
-                    assign,
-                    alternate,
-                    error: false,
-                    word: word.to_string(),
+                .and_then(|(colon, assign, alternate, word)| {
+                    let quoted_literal = alternate
+                        .then(|| quoted_alternate_literal(word, quoted))
+                        .flatten();
+                    if quoted_literal.is_none()
+                        && (word.contains("$(")
+                            || word.chars().any(|ch| matches!(ch, '`' | '\\' | '\'' | '"')))
+                    {
+                        return None;
+                    }
+                    Some(ParamDefault {
+                        colon,
+                        assign,
+                        alternate,
+                        error: false,
+                        quoted_literal,
+                        word: word.to_string(),
+                    })
                 })
                 .or_else(|| {
                     let colon = modifier.starts_with(':');
@@ -1545,10 +1642,13 @@ fn braced_seg(inner: &str, quoted: bool) -> Seg {
                             assign: false,
                             alternate: false,
                             error: true,
+                            quoted_literal: None,
                             word: String::new(),
                         })
                 });
-            let transform = if indirect
+            let transform = if inner.starts_with('#') && modifier.is_empty() {
+                Some(ParamTransform::Length)
+            } else if indirect
                 && (modifier.is_empty() || default.as_ref().is_some_and(|default| default.error))
             {
                 Some(ParamTransform::Indirect)
@@ -1557,6 +1657,10 @@ fn braced_seg(inner: &str, quoted: bool) -> Seg {
                     .then(|| literal_param_transform(modifier))
                     .flatten()
             };
+            let unwalked_substitution = unwalked_substitution
+                && default
+                    .as_ref()
+                    .is_none_or(|word| word.quoted_literal.is_none());
             Seg::Param {
                 name: name.to_string(),
                 default,
@@ -1567,6 +1671,30 @@ fn braced_seg(inner: &str, quoted: bool) -> Seg {
             }
         }
     }
+}
+
+fn quoted_alternate_literal(word: &str, enclosing_quotes: bool) -> Option<String> {
+    if !enclosing_quotes
+        && let Some(text) = word
+            .strip_prefix('\'')
+            .and_then(|text| text.strip_suffix('\''))
+        && !text.contains('\'')
+    {
+        return Some(text.to_string());
+    }
+    if !word.starts_with('"') {
+        return None;
+    }
+    let mut cursor = Cursor { src: word, pos: 1 };
+    let mut literal = WordBuilder {
+        segs: Vec::new(),
+        lit: String::new(),
+        lit_quoted: true,
+        saw_quote: true,
+        empty_quote: false,
+    };
+    lex_double_quoted(&mut cursor, &mut literal, 0, true).ok()?;
+    (cursor.pos == word.len()).then_some(literal.lit)
 }
 
 fn literal_param_transform(modifier: &str) -> Option<ParamTransform> {
@@ -1603,20 +1731,34 @@ fn literal_param_transform(modifier: &str) -> Option<ParamTransform> {
             });
         }
     }
-    if let Some(pattern) = modifier
+    if let Some((pattern, longest)) = modifier
         .strip_prefix("%%")
-        .or_else(|| modifier.strip_prefix('%'))
+        .map(|pattern| (pattern, true))
+        .or_else(|| modifier.strip_prefix('%').map(|pattern| (pattern, false)))
     {
+        let (pattern, star) = match pattern.strip_suffix('*') {
+            Some(text) => (text, true),
+            None => (pattern, false),
+        };
         return Some(ParamTransform::RemoveSuffix {
             pattern: literal_param_piece(pattern)?.to_string(),
+            star,
+            longest,
         });
     }
-    if let Some(pattern) = modifier
+    if let Some((pattern, longest)) = modifier
         .strip_prefix("##")
-        .or_else(|| modifier.strip_prefix('#'))
+        .map(|pattern| (pattern, true))
+        .or_else(|| modifier.strip_prefix('#').map(|pattern| (pattern, false)))
     {
+        let (pattern, star) = match pattern.strip_prefix('*') {
+            Some(text) => (text, true),
+            None => (pattern, false),
+        };
         return Some(ParamTransform::RemovePrefix {
             pattern: literal_param_piece(pattern)?.to_string(),
+            star,
+            longest,
         });
     }
     let (all, replacement) = if let Some(rest) = modifier.strip_prefix("//") {
@@ -1778,7 +1920,7 @@ mod tests {
             &w.segs[2],
             Seg::Param {
                 name,
-                default: Some(ParamDefault { colon: true, assign: false, alternate: false, error: false, word }),
+                default: Some(ParamDefault { colon: true, assign: false, alternate: false, error: false, word, .. }),
                 quoted: false,
                 ..
             } if name == "B" && word == "x"
@@ -1788,7 +1930,7 @@ mod tests {
         assert!(matches!(
             &defaults[0].segs[0],
             Seg::Param {
-                default: Some(ParamDefault { colon: false, assign: false, alternate: false, error: false, word }),
+                default: Some(ParamDefault { colon: false, assign: false, alternate: false, error: false, word, .. }),
                 quoted: false,
                 ..
             } if word == "x"
@@ -1796,7 +1938,7 @@ mod tests {
         assert!(matches!(
             &defaults[1].segs[0],
             Seg::Param {
-                default: Some(ParamDefault { colon: true, assign: false, alternate: false, error: false, word }),
+                default: Some(ParamDefault { colon: true, assign: false, alternate: false, error: false, word, .. }),
                 quoted: true,
                 ..
             } if word == "y"
@@ -1834,25 +1976,36 @@ mod tests {
         assert_eq!(
             w.segs,
             vec![
-                Seg::AllArgs { quoted: true },
-                Seg::AllArgs { quoted: false }
+                Seg::AllArgs {
+                    quoted: true,
+                    joined: false
+                },
+                Seg::AllArgs {
+                    quoted: false,
+                    joined: true
+                }
             ]
         );
         let w = &words(r#""${args[@]}""#)[0];
         assert!(matches!(&w.segs[0], Seg::ArrayAll { name, quoted: true } if name == "args"));
-        // Length and symbolic subscripts stay opaque; a literal index selects
-        // one element, and `${#VAR}` still reads VAR.
+        // Array length and assigning subscripts stay opaque. An arithmetic
+        // subscript selects one element.
         assert!(matches!(&words("${#arr[@]}")[0].segs[0], Seg::Special));
-        assert!(matches!(&words("${arr[i]}")[0].segs[0], Seg::Special));
+        assert!(matches!(&words("${arr[i++]}")[0].segs[0], Seg::Special));
         assert!(matches!(
             &words("${arr[0]}")[0].segs[0],
-            Seg::ArrayIndex { name, index: 0, quoted: false } if name == "arr"
+            Seg::ArrayIndex { name, subscript, quoted: false } if name == "arr" && subscript == "0"
+        ));
+        assert!(matches!(
+            &words("${arr[$i+1]}")[0].segs[0],
+            Seg::ArrayIndex { subscript, .. } if subscript == "$i+1"
         ));
         assert!(matches!(
             &words("${#VAR}")[0].segs[0],
             Seg::Param {
                 name,
                 default: None,
+                transform: Some(ParamTransform::Length),
                 ..
             } if name == "VAR"
         ));

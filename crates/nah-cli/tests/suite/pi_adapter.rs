@@ -4,7 +4,7 @@
 use crate::support;
 
 use std::io::Write;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 use serde_json::{Value, json};
 use support::repo;
@@ -15,7 +15,7 @@ fn run_adapter(
     tool_name: &str,
     tool_input: Value,
 ) -> std::process::Output {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_nah"))
+    let mut child = support::nah_command()
         .args(["hook", "pi", "run"])
         .env("HOME", home)
         .env("USERPROFILE", home)
@@ -84,7 +84,7 @@ fn pi_adapter_maps_builtins_and_preserves_verdicts() {
     let secret = run_adapter(home, &project, "read", json!({"path":".env"}));
     let secret = decision(&secret);
     assert_eq!(secret["block"], true);
-    assert!(secret["reason"].as_str().unwrap().starts_with("nah - "));
+    assert!(secret["reason"].as_str().unwrap().starts_with("nah · "));
 
     let wiring_edit = run_adapter(
         home,
@@ -97,12 +97,7 @@ fn pi_adapter_maps_builtins_and_preserves_verdicts() {
     );
     let wiring_edit = decision(&wiring_edit);
     assert_eq!(wiring_edit["block"], true);
-    assert!(
-        wiring_edit["reason"]
-            .as_str()
-            .unwrap()
-            .contains("do not retry")
-    );
+    assert!(wiring_edit["reason"].as_str().unwrap().contains("· self/"));
 }
 
 #[test]

@@ -3,21 +3,22 @@
 
 use crate::resource_transfer::TransferBinding;
 
-use super::{PerlCompiler, PerlObject, PerlPendingEffect, PerlPendingStep, matching_brace};
+use super::tracked_values::PerlTrackedValue;
+use super::{PerlCompiler, PerlPendingEffect, PerlPendingStep};
 use crate::lang::perl::PerlFailure;
 use crate::lang::perl::token_shapes::{
-    brackets_balance, is_literal_data, perl_literal_text, split_list_items,
+    brackets_balance, is_literal_data, perl_closing_brace, perl_literal_text, split_list_items,
 };
 use crate::lang::perl::tokenize::PerlToken;
 
 impl PerlCompiler<'_, '_> {
-    /// One HTTP::Tiny method call on `receiver`.
+    /// Request payload slots refer to the earlier steps that supplied the bytes.
     pub(super) fn http_tiny_method_call(
         &mut self,
-        receiver: &PerlObject,
+        receiver: &PerlTrackedValue,
         name: &str,
         arguments: &[PerlToken],
-    ) -> Result<PerlObject, PerlFailure> {
+    ) -> Result<PerlTrackedValue, PerlFailure> {
         let arguments = split_list_items(arguments);
         let refused = || -> PerlFailure {
             format!(
@@ -25,14 +26,14 @@ impl PerlCompiler<'_, '_> {
             )
             .into()
         };
-        if *receiver == PerlObject::Class && name == "new" {
+        if *receiver == PerlTrackedValue::Class && name == "new" {
             return if arguments.iter().all(|argument| is_literal_data(argument)) {
-                Ok(PerlObject::Client)
+                Ok(PerlTrackedValue::Client)
             } else {
                 Err(refused())
             };
         }
-        if *receiver != PerlObject::Client {
+        if *receiver != PerlTrackedValue::Client {
             return Err(refused());
         }
         // `request` names its method first; the others are the method.
@@ -63,7 +64,7 @@ impl PerlCompiler<'_, '_> {
             self.pending.push(PerlPendingStep::Effect(write));
             self.transfers
                 .push(TransferBinding::exact(download, download + 1));
-            return Ok(PerlObject::Opaque);
+            return Ok(PerlTrackedValue::Opaque);
         }
         // What the request sends: `None` when it has no body.
         let sent = match verb.as_str() {
@@ -97,7 +98,7 @@ impl PerlCompiler<'_, '_> {
                 url,
             });
         }
-        Ok(PerlObject::Response(request))
+        Ok(PerlTrackedValue::Response(request))
     }
 
     /// A request's trailing options hash. With `body`, the slots whose bytes
@@ -110,7 +111,7 @@ impl PerlCompiler<'_, '_> {
         let entries = match options {
             [] => return Ok(None),
             [[PerlToken::Punct('{'), entries @ .., PerlToken::Punct('}')]]
-                if matching_brace(options[0]) == Ok(options[0].len() - 1) =>
+                if perl_closing_brace(options[0]) == Ok(options[0].len() - 1) =>
             {
                 split_list_items(entries)
             }
@@ -125,7 +126,7 @@ impl PerlCompiler<'_, '_> {
         for entry in entries {
             match entry {
                 [
-                    PerlToken::Name(key) | PerlToken::Text(key),
+                    PerlToken::Name(key) | PerlToken::Text(key, _),
                     PerlToken::Punct('='),
                     PerlToken::Punct('>'),
                     value @ ..,
@@ -150,9 +151,9 @@ impl PerlCompiler<'_, '_> {
             Err(PerlFailure::Refused(_)) => {}
             Err(failure) => return Err(failure),
         }
-        if self.is_tracked_value(tokens) {
-            return Ok(match self.tracked_value(tokens)? {
-                PerlObject::FileData(slot) | PerlObject::Content(slot) => vec![slot],
+        if self.is_perl_tracked_value(tokens) {
+            return Ok(match self.compile_perl_tracked_value(tokens)? {
+                PerlTrackedValue::FileData(slot) | PerlTrackedValue::Content(slot) => vec![slot],
                 _ => Vec::new(),
             });
         }

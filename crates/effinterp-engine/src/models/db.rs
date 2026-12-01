@@ -12,21 +12,21 @@ use effinterp_proto::{
 };
 
 use crate::builder::PlanBuilder;
-use crate::models::args::Scanned;
-use crate::models::common::{Attrs, arg_node, boundary};
+use crate::models::args::{FlagSpec, Scanned, basename, scan_leading_options, scan_leading_pflag};
+use crate::models::common::{Attrs, arg_node, boundary, unrecognized_arguments_boundary};
 use crate::models::{CommandModel, InvocationCtx};
 use crate::value::unresolved_resource;
 use crate::word::Word;
 
-mod bigquery;
+pub(super) mod bigquery;
 mod db_admin;
 mod db_dump_restore;
 mod sql_client_commands;
 mod sql_client_input;
+mod sql_client_output;
 mod sql_client_run;
 mod sql_client_spec;
 
-pub(crate) use bigquery::bq_query;
 use db_admin::{Dropdb, Mysqladmin};
 use db_dump_restore::{MysqlDump, PgDump, PgRestore};
 use sql_client_run::sql_client;
@@ -324,28 +324,28 @@ macro_rules! client_model {
 }
 
 client_model!(Psql, "postgres/psql@v0", ["psql"], |builder, ctx, node| {
-    sql_client(builder, ctx, node, &PSQL, 0)
+    sql_client(builder, ctx, node, &PSQL, 0, false)
 });
 
 client_model!(
     Mysql,
     "mysql/mysql@v0",
     ["mysql", "mariadb"],
-    |builder, ctx, node| sql_client(builder, ctx, node, &MYSQL, 0)
+    |builder, ctx, node| sql_client(builder, ctx, node, &MYSQL, 0, false)
 );
 
 client_model!(
     Sqlite,
     "sqlite/sqlite3@v0",
     ["sqlite3"],
-    |builder, ctx, node| { sql_client(builder, ctx, node, &SQLITE, 0) }
+    |builder, ctx, node| { sql_client(builder, ctx, node, &SQLITE, 0, false) }
 );
 
 client_model!(
     Duckdb,
     "duckdb/duckdb@v0",
     ["duckdb"],
-    |builder, ctx, node| { sql_client(builder, ctx, node, &DUCKDB, 0) }
+    |builder, ctx, node| { sql_client(builder, ctx, node, &DUCKDB, 0, false) }
 );
 
 client_model!(
@@ -359,7 +359,7 @@ client_model!(
     Cqlsh,
     "cassandra/cqlsh@v0",
     ["cqlsh"],
-    |builder, ctx, node| { sql_client(builder, ctx, node, &CQLSH, 0) }
+    |builder, ctx, node| { sql_client(builder, ctx, node, &CQLSH, 0, false) }
 );
 
 client_model!(
@@ -367,8 +367,8 @@ client_model!(
     "clickhouse/client@v0",
     ["clickhouse-client", "clickhouse"],
     |builder, ctx, node| {
-        if ctx.argv[0].as_literal() == Some("clickhouse-client") {
-            sql_client(builder, ctx, node, &CLICKHOUSE, 0)
+        if ctx.argv[0].as_literal().map(basename) == Some("clickhouse-client") {
+            sql_client(builder, ctx, node, &CLICKHOUSE, 0, false)
         } else {
             subcommand_client(builder, ctx, node, "client", &CLICKHOUSE)
         }
@@ -379,14 +379,14 @@ client_model!(
     Sqlcmd,
     "mssql/sqlcmd@v0",
     ["sqlcmd"],
-    |builder, ctx, node| { sql_client(builder, ctx, node, &SQLCMD, 0) }
+    |builder, ctx, node| { sql_client(builder, ctx, node, &SQLCMD, 0, false) }
 );
 
 client_model!(
     Snowsql,
     "snowflake/snowsql@v0",
     ["snowsql"],
-    |builder, ctx, node| { sql_client(builder, ctx, node, &SNOWSQL, 0) }
+    |builder, ctx, node| { sql_client(builder, ctx, node, &SNOWSQL, 0, false) }
 );
 
 client_model!(Snow, "snowflake/snow@v0", ["snow"], |builder, ctx, node| {
@@ -402,10 +402,70 @@ fn subcommand_client(
     spec: &ClientSpec,
 ) {
     builder.declare_coverage(Domain::new("process"), CoverageLevel::Full);
-    match ctx.argv.get(1).map(Word::as_literal) {
-        Some(Some(name)) if name == subcommand => sql_client(builder, ctx, model_node, spec, 1),
-        None | Some(Some("help" | "--help" | "-h" | "--version")) => {}
-        Some(name) => db_client_unmodeled_subcommand(
+    let (values, switches, exits): (&[&str], &[&str], &[&str]) = match spec.dialect {
+        effinterp_proto::SqlDialect::Snowflake => (
+            &["--config-file"],
+            &[],
+            &[
+                "-h",
+                "--help",
+                "--version",
+                "--info",
+                "--install-completion",
+                "--show-completion",
+            ],
+        ),
+        effinterp_proto::SqlDialect::ClickHouse => (&[], &["--client"], &["--help", "-h", "-?"]),
+        _ => (spec.persistent_values, spec.persistent_switches, spec.help),
+    };
+    let known_flags = [switches, exits].concat();
+    let root_flags = FlagSpec {
+        allow_abbreviation: false,
+        value_flags: values,
+        known_flags: &known_flags,
+    };
+    let scanned = if spec.pflag {
+        scan_leading_pflag(ctx.argv, &root_flags)
+    } else {
+        scan_leading_options(ctx.argv, &root_flags)
+    };
+    let root_help = spec.pflag && scanned.pflag_proven_enabled(ctx.argv, exits, false);
+    let client_alias = scanned.flags.iter().find(|flag| {
+        flag.name == "--client" && ctx.argv[flag.index as usize].as_literal() == Some("--client")
+    });
+    let command = client_alias
+        .map(|flag| (flag.index, Some("client")))
+        .or_else(|| {
+            scanned
+                .operands
+                .first()
+                .map(|(index, word)| (*index, word.as_literal()))
+        });
+    if !spec.pflag
+        && scanned.flags.iter().any(|flag| {
+            command.is_none_or(|(command, _)| flag.index < command)
+                && exits.contains(&flag.name)
+                && (flag.name != "-h"
+                    || spec.dialect != effinterp_proto::SqlDialect::ClickHouse
+                    || ctx.argv.len() == 2)
+                && ctx.argv[flag.index as usize].as_literal() == Some(flag.name)
+        })
+    {
+        return;
+    }
+    match command {
+        Some((index, Some(name))) if name == subcommand => {
+            unrecognized_arguments_boundary(
+                builder,
+                model_node,
+                CLIENT_DOMAINS,
+                &scanned.unknown_flags
+                    [..scanned.unknown_flags.partition_point(|(at, _)| *at < index)],
+            );
+            sql_client(builder, ctx, model_node, spec, index as usize, root_help);
+        }
+        None | Some((_, Some("help" | "version"))) => {}
+        Some((_, name)) => db_client_unmodeled_subcommand(
             builder,
             model_node,
             &format!("subcommand {} is not modeled", name.unwrap_or("(dynamic)")),

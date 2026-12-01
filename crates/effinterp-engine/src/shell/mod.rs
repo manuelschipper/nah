@@ -1,43 +1,151 @@
 //! Shell frontend: interprets a bounded POSIX-ish subset. Each simple
 //! command becomes a nested exec invocation analyzed by the shared exec
 //! frontend; everything the subset excludes becomes a typed boundary.
-//! Analysis assumes commands succeed (a failed `cd` would leave later
-//! relative paths resolving against the old directory; the success path is
-//! the one modeled). Effects are `may` unless the script's control flow
-//! proves them reached on every successful completion.
+//! A straight-line `cd` models its destination when it can enter it. A
+//! status test also sees the original directory where the change fails.
+//! A host fact reporting a directory alone leaves that failure possible. Effects
+//! are `may` unless the script's control flow proves them reached on every
+//! successful completion.
 //!
 //! This file owns the entry points (`analyze_shell`), the interpreter's
 //! limits and the word values shared by every walk. The statement walker is
 //! `item_walk`, with one module per construct it dispatches to
 //! (`pipeline_walk`, `redirected_group_walk`, `conditional_walk`,
-//! `for_list_iterations`) and `eval` for one simple command. The state a
+//! `loop_values`) and `eval` for one simple command. The state a
 //! shell carries is `shell_env`, with `child_shell_env`, `name_tables` and
 //! `function_definition`; `referenced_inputs` and `saturation_memos` serve a
 //! saturated walk, `disclosed_environment_reads` marks printed environment
 //! values, and `launching_shell_options` reads how the shell was started.
 
 mod brace;
+mod capture_use;
+pub(crate) mod captured_file;
 mod child_shell_env;
+mod command_definitions;
+mod command_order;
 mod conditional_walk;
 mod control;
 mod disclosed_environment_reads;
 mod eval;
-mod for_list_iterations;
 mod function_definition;
 mod item_walk;
+mod job_values;
 mod jobs;
 mod launching_shell_options;
 pub(crate) mod lex;
+mod locale_matches;
+mod loop_values;
 mod name_tables;
 mod observed_producers;
 mod parse;
 mod pipeline_walk;
+mod race_probe;
 mod redirected_group_walk;
 mod referenced_inputs;
 mod saturation_memos;
 mod shell_env;
+mod working_directory;
 
-pub(crate) use item_walk::LaterWrites;
+pub use capture_use::{ShellCaptureUse, shell_capture_use};
+pub use command_definitions::{ShellLeftState, shell_command_rebindings, shell_left_state};
+pub use command_order::ShellCommandOrder;
+pub use jobs::{shell_disowned_commands, shell_reported_background_pid};
+pub use loop_values::literal_for_body_precedes;
+pub use parse::bash_initial_syntax_error;
+pub(crate) use race_probe::LaterWrites;
+
+/// Prove the decoded ranges are whole data words of visible commands in a
+/// pipeline. Each range must belong to an argument of its own stage.
+/// A shell launcher or a utility with code-bearing operands needs its own
+/// argument model before a decoded value can be treated as data.
+pub(crate) fn decoded_shell_arguments(source: &str, decoded: &[std::ops::Range<usize>]) -> bool {
+    if decoded.is_empty()
+        || !decoded.iter().all(|span| {
+            let word = &source[span.clone()];
+            !word.is_empty()
+                && word
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || b"._/+-,:@=".contains(&byte))
+        })
+    {
+        return false;
+    }
+    let lexed = lex::lex(source);
+    if lexed.error.is_some() {
+        return false;
+    }
+    let Ok(source_end) = source.len().try_into() else {
+        return false;
+    };
+    let items = parse::parse_shell_items(&lexed.toks, source_end);
+    let [parse::ShellItem::Pipeline { cmds, .. }] = items.as_slice() else {
+        return false;
+    };
+    let mut remaining = decoded;
+    for command in cmds {
+        let end = remaining.partition_point(|span| span.start < command.span.end as usize);
+        let (ranges, rest) = remaining.split_at(end);
+        if !ranges.is_empty() && !decoded_arguments_in_command(command, source, ranges) {
+            return false;
+        }
+        remaining = rest;
+    }
+    remaining.is_empty()
+}
+
+fn decoded_arguments_in_command(
+    command: &ShellSimpleCommand,
+    source: &str,
+    decoded: &[std::ops::Range<usize>],
+) -> bool {
+    let [head, args @ ..] = command.words.as_slice() else {
+        return false;
+    };
+    if !command.assignments.is_empty() {
+        return false;
+    }
+    let sort_operands = match parse::command_name_text(head).as_deref() {
+        Some("sort") => {
+            let argv = command.words.iter().map(|word| {
+                // The literal-text reader excludes other shell expansions.
+                if word.segs.iter().any(|segment| {
+                    matches!(segment, Seg::Literal { text, quoted: false } if text.contains(['{', '}']))
+                }) {
+                    return None;
+                }
+                eval::command_substitution::spelled_text(word).map(Word::literal)
+            }).collect::<Option<Vec<_>>>();
+            let Some(operands) = argv
+                .as_deref()
+                .and_then(crate::models::coreutils::sort_file_operands)
+            else {
+                return false;
+            };
+            Some(operands)
+        }
+        Some(
+            "basename" | "cat" | "cksum" | "cmp" | "dirname" | "du" | "echo" | "head" | "ls"
+            | "printf" | "tail" | "wc",
+        ) => None,
+        _ => return false,
+    };
+    decoded.iter().all(|decoded| {
+        let index = args.partition_point(|arg| arg.span.end as usize <= decoded.start);
+        sort_operands
+            .as_ref()
+            .is_none_or(|operands| operands.binary_search(&((index + 1) as u32)).is_ok())
+            && args.get(index).is_some_and(|arg| {
+                let start = arg.span.start as usize;
+                let end = arg.span.end as usize;
+                (start..end) == *decoded
+                    || (start + 1..end.saturating_sub(1)) == *decoded
+                        && matches!(
+                            (source.as_bytes()[start], source.as_bytes()[end - 1]),
+                            (b'\'', b'\'') | (b'"', b'"')
+                        )
+            })
+    })
+}
 
 /// Split a fully literal command line into argv words using the shell lexer.
 /// Returns `None` when any word still contains an expansion or operator.
@@ -64,6 +172,122 @@ pub(crate) fn split_literal_words(src: &str) -> Option<Vec<crate::word::Word>> {
         }
     }
     Some(words)
+}
+
+/// The full span of the earlier command when two spans belong to separate
+/// commands in a top-level sequential list of simple commands.
+pub fn sequential_shell_command(
+    source: &str,
+    earlier: effinterp_proto::ByteSpan,
+    later: effinterp_proto::ByteSpan,
+) -> Option<effinterp_proto::ByteSpan> {
+    if earlier.end > later.start {
+        return None;
+    }
+    let lexed = lex::lex(source);
+    if lexed.error.is_some() {
+        return None;
+    }
+    let mut first = None;
+    let mut second = None;
+    for item in parse::parse_shell_items(&lexed.toks, source.len().try_into().ok()?) {
+        let parse::ShellItem::Pipeline { cmds, .. } = item else {
+            return None;
+        };
+        let [cmd] = cmds.as_slice() else {
+            return None;
+        };
+        let span = effinterp_proto::ByteSpan {
+            start: cmd.span.start,
+            end: cmd.span.end,
+        };
+        let contains =
+            |inner: effinterp_proto::ByteSpan| span.start <= inner.start && inner.end <= span.end;
+        if contains(earlier) {
+            first = Some(span);
+        }
+        if contains(later) {
+            second = Some(span);
+        }
+    }
+    let first = first?;
+    (first.end <= second?.start).then_some(first)
+}
+
+/// Plain simple commands in the part of a request the effect walker did not
+/// enter. Use the shell parser so quoted data, comments, and here-documents
+/// are not mistaken for commands. Pipeline stages need their normal flow
+/// analysis, not a plain-command screen.
+pub fn shell_commands_in_walk_cuts<'a>(
+    source: &'a str,
+    cuts: &[effinterp_proto::ByteSpan],
+) -> Vec<&'a str> {
+    fn inside_cut(cuts: &[effinterp_proto::ByteSpan], start: u32, end: u32) -> bool {
+        cuts.partition_point(|cut| cut.start <= start)
+            .checked_sub(1)
+            .is_some_and(|index| end <= cuts[index].end)
+    }
+
+    fn collect<'a>(
+        source: &'a str,
+        cuts: &[effinterp_proto::ByteSpan],
+        items: &[parse::ShellItem],
+        out: &mut Vec<&'a str>,
+    ) {
+        use parse::ShellItem;
+        for item in items {
+            match item {
+                ShellItem::Pipeline { cmds, .. } => {
+                    if let [cmd] = cmds.as_slice()
+                        && inside_cut(cuts, cmd.span.start, cmd.span.end)
+                        && cmd.assignments.is_empty()
+                        && cmd.redirs.is_empty()
+                        && let Some(text) =
+                            source.get(cmd.span.start as usize..cmd.span.end as usize)
+                    {
+                        out.push(text);
+                    }
+                }
+                ShellItem::Group {
+                    kind: parse::ShellGroupKind::Unreachable { .. },
+                    ..
+                } => {}
+                ShellItem::Group { items, .. } | ShellItem::For { items, .. } => {
+                    collect(source, cuts, items, out);
+                }
+                ShellItem::Alternatives { arms, .. } => {
+                    for arm in arms {
+                        collect(source, cuts, arm, out);
+                    }
+                }
+                ShellItem::Function { body, span, .. }
+                    if cuts
+                        .get(cuts.partition_point(|cut| cut.start <= span.start))
+                        .is_some_and(|cut| cut.start < span.end) =>
+                {
+                    collect(source, cuts, body, out);
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut sorted = cuts.to_vec();
+    sorted.sort_unstable();
+    let mut merged: Vec<effinterp_proto::ByteSpan> = Vec::new();
+    for cut in sorted {
+        if let Some(last) = merged.last_mut()
+            && cut.start <= last.end
+        {
+            last.end = last.end.max(cut.end);
+        } else {
+            merged.push(cut);
+        }
+    }
+    let lexed = lex::lex(source);
+    let items = parse::parse_shell_items(&lexed.toks, source.len() as u32);
+    let mut commands = Vec::new();
+    collect(source, &merged, &items, &mut commands);
+    commands
 }
 
 /// Literal RUBYLIB values attached to top-level Ruby launches; expansion remains unknown.
@@ -93,7 +317,7 @@ pub fn shell_rubylib_paths(source: &str) -> Vec<String> {
                 .find(|assignment| assignment.name == "RUBYLIB");
             let override_value = assigned.and_then(|assignment| {
                 (!assignment.append)
-                    .then(|| parse::literal_text(&assignment.value))
+                    .then(|| parse::unquoted_literal_text(&assignment.value))
                     .flatten()
             });
             if cmd.words.is_empty() {
@@ -105,7 +329,7 @@ pub fn shell_rubylib_paths(source: &str) -> Vec<String> {
             let head = parse::command_name_text(&cmd.words[0]);
             if head.as_deref() == Some("export") {
                 for word in cmd.words.iter().skip(1) {
-                    if let Some(literal) = parse::literal_text(word) {
+                    if let Some(literal) = parse::unquoted_literal_text(word) {
                         if let Some(value) = literal.strip_prefix("RUBYLIB=") {
                             rubylib = Some(value.into());
                             exported = true;
@@ -130,7 +354,7 @@ pub fn shell_rubylib_paths(source: &str) -> Vec<String> {
                 continue;
             }
             let command = if head.as_deref() == Some("exec") {
-                cmd.words.get(1).and_then(parse::literal_text)
+                cmd.words.get(1).and_then(parse::unquoted_literal_text)
             } else {
                 head
             };
@@ -157,25 +381,29 @@ pub fn shell_rubylib_paths(source: &str) -> Vec<String> {
     paths
 }
 
+use crate::program_roles::{ProgramCapability, shell_has_capability};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::rc::Rc;
 
 use effinterp_proto::{
-    Boundary, BoundaryClass, BoundaryReason, BoundaryScope, CoverageLevel, Domain, Effect,
-    ExecutionNodeRef, Modality, Operation, ProvenanceKind, ProvenanceRef, ResourceExpr,
-    ResourceIdentity,
+    Boundary, BoundaryClass, BoundaryReason, BoundaryScope, ByteSpan, CommandWalkCut,
+    CoverageLevel, Domain, Effect, ExecutionNodeRef, Modality, Operation, ProvenanceKind,
+    ProvenanceRef, ResourceExpr, ResourceIdentity,
 };
 
-use crate::builder::PlanBuilder;
+use crate::builder::{PlanBuilder, ScriptInterpreter};
 use crate::flow::{Descriptor, FlowRef};
 use crate::models::StdinValue;
 use crate::nest::Nest;
 use crate::word::{Word, WordPart};
 use function_definition::{bash_function_name, defined_functions, imported_function};
-use launching_shell_options::{inherited_alias_mode, inherited_nocaseglob, inherited_set_option};
+use launching_shell_options::{
+    inherited_alias_mode, inherited_set_option, inherited_shopt, inherited_source_search_changed,
+    launching_bash_options,
+};
 use lex::{RedirKind, Seg, ShellDupTarget, ShellSpan, WordTok};
-use parse::{ShellItem, Simple};
+use parse::{ShellItem, ShellSimpleCommand};
 use saturation_memos::{SaturationMemos, variable_saturation_key};
 use shell_env::{ShellEnv, VarEntry};
 
@@ -223,6 +451,7 @@ fn shell_builtin(name: &str) -> bool {
                 | "return"
                 | "exit"
                 | "let"
+                | "(("
                 | "getopts"
                 | "umask"
                 | "ulimit"
@@ -250,18 +479,22 @@ const MAX_WALK_DEPTH: u32 = 256;
 
 /// The environment variables that select where an agent runtime reads its
 /// configuration, and with it its hooks, from. `HOME` is one: Cursor,
-/// OpenCode, and Pi place a hook file under the account home. The walk models
+/// OpenCode, and Pi place a hook file under the account home. `BASH_ENV` and
+/// `ENV` name a file the shell running a hook's command string (Codex) runs
+/// first. The walk models
 /// exactly only how an assignment, `export` and `unset` leave one in a
 /// launched process's environment; after any other builtin that may change
 /// one (`ShellEnv::runtime_homes_unknown`), a launch states every selector
 /// except `HOME` unresolved. `HOME` stays as the child received it, so `~`
 /// and `$HOME` still name the account home. An unresolved `HOME` value of
 /// its own still reaches the relocated-home check.
-pub const RUNTIME_HOME_SELECTORS: [&str; 16] = [
+pub const RUNTIME_HOME_SELECTORS: [&str; 19] = [
+    "BASH_ENV",
     "CLAUDE_CONFIG_DIR",
     "CLINE_DIR",
     "CODEX_HOME",
     "COPILOT_HOME",
+    "ENV",
     "HERMES_HOME",
     "HOME",
     "KIRO_HOME",
@@ -269,6 +502,7 @@ pub const RUNTIME_HOME_SELECTORS: [&str; 16] = [
     "OPENCLAW_HOME",
     "OPENCLAW_PROFILE",
     "OPENCLAW_STATE_DIR",
+    "OPENCODE_CONFIG",
     "OPENCODE_CONFIG_CONTENT",
     "OPENCODE_CONFIG_DIR",
     "PI_CODING_AGENT_DIR",
@@ -329,21 +563,47 @@ struct Shell<'a> {
     nest: &'a Nest<'a>,
     source: &'a str,
     source_digest: Rc<str>,
+    /// `source` is the root subject's own text (`Shell::spells_subject`),
+    /// settled once per buffer rather than per command.
+    spells_subject: bool,
+    /// Execution owning this request-authored buffer, including literal nested sources.
+    command_walk_source: Option<ExecutionNodeRef>,
     scope: Option<ProvenanceRef>,
     depth: u64,
 }
 
 /// A literal parameter default whose assignment is applied by its consumer.
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 struct PendingAssign {
     name: String,
-    value: String,
+    /// `None` where the walk cannot tell the value stored.
+    value: Option<String>,
     span: ShellSpan,
+}
+
+/// Whether captured stdout spells a program name the source supplied.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CapturedName {
+    Visible,
+    Hidden,
+    /// A single-file capture supplied exact text or proved empty output.
+    ObservedFile,
+    ObservedPathLookup,
+}
+
+impl CapturedName {
+    fn after_assignment(self, prior: Self, conditional: bool) -> Self {
+        if conditional && (self != Self::Visible || prior != Self::Visible) {
+            Self::Hidden
+        } else {
+            self
+        }
+    }
 }
 
 /// A word converted to engine form, with the provenance of any assignments
 /// whose values flowed into it.
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 struct Converted {
     pending_assigns: Vec<PendingAssign>,
     word: Word,
@@ -361,13 +621,17 @@ struct Converted {
     /// fields. Its exact modeled resource selection is carried by the flow,
     /// not by pretending the fields are one literal word.
     unquoted_substitution: bool,
-    /// The word, or the value of a `NAME=` assignment word, is a lone command
-    /// substitution that hides the program name it prints. A variable bound to
-    /// it stays marked so its later use as a command head is obfuscated.
-    captured_name_hidden: bool,
+    /// The origin of a program name captured by the word or its assignment value.
+    captured_name: CapturedName,
     /// A lone double-quoted command substitution is one argv field holding
     /// the whole output.
     quoted_substitution: bool,
+    /// How many host writes the plan held when this word finished expanding.
+    /// A file the word captured (`"$(cat FILE)"`, `<(cat FILE)`) holds the
+    /// bytes those writes left; a write recorded later, as by a later word
+    /// of the same command, may have replaced them. `None` for a word not
+    /// expanded from its token.
+    expanded_writes: Option<usize>,
 }
 
 /// Accounted bytes retained by one converted word, on the engine's fixed
@@ -380,6 +644,7 @@ fn converted_bytes(converted: &Converted) -> u64 {
 
 struct VariableExpansion {
     parts: Vec<WordPart>,
+    shell_file_binding: Option<(String, bool)>,
     assign_nodes: Vec<ProvenanceRef>,
     alts: Vec<String>,
     unresolved_default_override: bool,
@@ -422,11 +687,16 @@ struct StageOutcome {
 struct Redirects {
     binds: Vec<(Option<u32>, Option<u32>)>,
     flows: Vec<crate::flow::Redirection>,
+    /// The host writes recorded while each target word expanded, such as a
+    /// command substitution's, keyed by the redirection's index. A
+    /// redirection's own open of its target is not among them: it never puts
+    /// code into a file.
+    target_writes: Vec<(usize, std::ops::Range<usize>)>,
 }
 
 /// Initialize descriptor routing; evaluation fills allocated identities,
 /// expanded duplication targets, and emitted resource effects.
-fn build_redirections(redirs: &[parse::Redir]) -> Vec<crate::flow::Redirection> {
+fn build_redirections(redirs: &[parse::ShellRedirection]) -> Vec<crate::flow::Redirection> {
     redirs
         .iter()
         .map(|r| {
@@ -455,6 +725,8 @@ fn build_redirections(redirs: &[parse::Redir]) -> Vec<crate::flow::Redirection> 
                 both: r.both,
                 read_effect: None,
                 write_effect: None,
+                alternative_reads: (0, 0),
+                alternative_writes: (0, 0),
             }
         })
         .collect()
@@ -478,12 +750,58 @@ pub(crate) fn analyze_shell(
         source
     };
     let runtime_cwd = nest.current_runtime_cwd();
+    let inherited_sockets = nest.budget.inherited_socket_descriptors();
+    let mut socket_fds = HashMap::new();
+    let mut inherited_socket_redirections = Vec::new();
+    for socket in inherited_sockets {
+        let descriptor = Descriptor::Number(socket.descriptor);
+        let mut effects = [None, None];
+        for (slot, operation) in ["network.download", "network.upload"]
+            .into_iter()
+            .enumerate()
+        {
+            effects[slot] = builder.effect(Effect {
+                id: Default::default(),
+                operation: Operation::new(operation),
+                resource: socket.resource.clone(),
+                attributes: socket.attributes.clone(),
+                modality: Modality::May,
+                request_assurance: effinterp_proto::RequestAssurance::Conservative,
+                realm: effinterp_proto::ExecutionRealm::Host,
+                condition: None,
+                execution: Default::default(),
+                provenance: socket.provenance.clone(),
+            });
+        }
+        socket_fds.insert(
+            descriptor,
+            (socket.resource, socket.attributes, socket.provenance),
+        );
+        inherited_socket_redirections.push(crate::flow::Redirection {
+            role: crate::flow::RedirRole::ReadWrite,
+            fd: descriptor,
+            dup: None,
+            both: false,
+            read_effect: effects[0],
+            write_effect: effects[1],
+            alternative_reads: (0, 0),
+            alternative_writes: (0, 0),
+        });
+    }
+    let os = nest
+        .context
+        .filter(|_| builder.is_host_realm())
+        .map_or(effinterp_proto::OsDialect::Unknown, |context| {
+            context.os_dialect
+        });
+    let launch_options = launching_bash_options(builder, source, os);
+    let launch_options = launch_options.as_ref();
+    let import_functions = launch_options.is_none_or(crate::models::BashOptions::imports_functions);
     let mut vars = HashMap::new();
     let mut functions = HashMap::new();
     let mut exported_functions = BTreeSet::new();
     let mut exported_function_nodes = BTreeMap::new();
     let mut exported = BTreeSet::new();
-    let nocaseglob = inherited_nocaseglob(builder);
     let mut unexported = nest.current_environment_unsets();
     let concealed = nest.current_environment_concealed();
     let unexported_nodes = unexported
@@ -496,17 +814,22 @@ pub(crate) fn analyze_shell(
     let mut unset = unexported.clone();
     unset.remove("PWD");
     if builder.is_host_realm()
-        && let Some(context) = nest.context
+        && let Some(context) = nest.host_environment_context()
     {
         for (name, value) in &context.env {
             let node = builder.node(ProvenanceKind::HostContext { name: name.clone() }, &[]);
-            if let Some(function) = bash_function_name(name)
+            if import_functions
+                && let Some(function) = bash_function_name(name)
                 && value.len() as u64 <= nest.limits.max_source_bytes
                 && let Some(entry) = imported_function(function, value, Some(node))
             {
                 functions.insert(function.to_string(), entry);
                 exported_functions.insert(function.to_string());
                 exported_function_nodes.insert(function.to_string(), node);
+                continue;
+            }
+            // The shell's own OLDPWD is unknown; see below.
+            if name == "OLDPWD" {
                 continue;
             }
             if !unexported.contains(name) {
@@ -528,6 +851,8 @@ pub(crate) fn analyze_shell(
                     unresolved_default_override: false,
                     word: None,
                     word_condition: None,
+                    conditional_word: None,
+                    conditional_literal: None,
                     saturation_key: variable_saturation_key(Some(value), &may, None, false, false),
                     span: ShellSpan { start: 0, end: 0 },
                     node: Some(node),
@@ -537,7 +862,48 @@ pub(crate) fn analyze_shell(
                     earlier_producers: Vec::new(),
                     script_set: false,
                     script_may_set: false,
-                    captured_name_hidden: false,
+                    captured_name: CapturedName::Visible,
+                    transparent_writes: Vec::new(),
+                },
+            );
+        }
+        // OLDPWD is the directory the shell's last `cd` left, which the shell
+        // keeps from the runtime that started it: a terminal the runtime keeps
+        // open between calls, or a startup file's `cd`. The host context is
+        // observed beside that shell, not in it, so set or unset there, the
+        // shell starts with OLDPWD unknown. A launching shell's own value
+        // still reaches it through the execution environment below, and an
+        // unset the call made (`env -u OLDPWD`) keeps it unset.
+        if !nest.environment_is_closed() && !unset.contains("OLDPWD") {
+            vars.insert(
+                "OLDPWD".into(),
+                VarEntry {
+                    nameref: false,
+                    branches: Vec::new(),
+                    value: None,
+                    may: BTreeSet::new(),
+                    unresolved_default_override: false,
+                    word: None,
+                    word_condition: None,
+                    conditional_word: None,
+                    conditional_literal: None,
+                    saturation_key: variable_saturation_key(
+                        None,
+                        &BTreeSet::new(),
+                        None,
+                        false,
+                        false,
+                    ),
+                    span: ShellSpan { start: 0, end: 0 },
+                    // A read gives it its node (`Shell::expand_variable`).
+                    node: None,
+                    antecedents: Vec::new(),
+                    producers: Vec::new(),
+                    producers_condition: None,
+                    earlier_producers: Vec::new(),
+                    script_set: false,
+                    script_may_set: false,
+                    captured_name: CapturedName::Visible,
                     transparent_writes: Vec::new(),
                 },
             );
@@ -549,7 +915,9 @@ pub(crate) fn analyze_shell(
         let value = String::new();
         let may = BTreeSet::from([value.clone()]);
         let node = nest.current_environment_node(name).unwrap_or_else(|| {
-            builder.node(ProvenanceKind::HostContext { name: name.clone() }, &[])
+            let node = builder.node(ProvenanceKind::HostContext { name: name.clone() }, &[]);
+            builder.mark_value_from_absence(node);
+            node
         });
         vars.insert(
             name.clone(),
@@ -561,6 +929,8 @@ pub(crate) fn analyze_shell(
                 unresolved_default_override: false,
                 word: None,
                 word_condition: None,
+                conditional_word: None,
+                conditional_literal: None,
                 saturation_key: variable_saturation_key(Some(&value), &may, None, false, false),
                 span: ShellSpan { start: 0, end: 0 },
                 node: Some(node),
@@ -570,7 +940,7 @@ pub(crate) fn analyze_shell(
                 earlier_producers: Vec::new(),
                 script_set: false,
                 script_may_set: false,
-                captured_name_hidden: false,
+                captured_name: CapturedName::Visible,
                 transparent_writes: Vec::new(),
             },
         );
@@ -580,7 +950,8 @@ pub(crate) fn analyze_shell(
             continue;
         }
         let node = nest.current_environment_node(&name);
-        if let Some(function) = bash_function_name(&name)
+        if import_functions
+            && let Some(function) = bash_function_name(&name)
             && let Some(ResourceExpr::Literal { value }) = &resource
             && value.len() as u64 <= nest.limits.max_source_bytes
             && let Some(entry) = imported_function(function, value, node)
@@ -597,6 +968,12 @@ pub(crate) fn analyze_shell(
         } else {
             exported.insert(name.clone());
         }
+        // A PATH the host configures is unobserved, not a value: the shell's
+        // commands search it as they would an ambient PATH never observed.
+        if name == "PATH" && resource == Some(crate::exec::host_configured_search_path()) {
+            vars.remove(&name);
+            continue;
+        }
         let shell_local_unknown = resource.is_none();
         let value = match resource {
             Some(ResourceExpr::Literal { value }) => Some(value),
@@ -604,7 +981,11 @@ pub(crate) fn analyze_shell(
         };
         let may = value.iter().cloned().collect();
         let saturation_key = variable_saturation_key(value.as_deref(), &may, None, false, false);
-        let captured_name_hidden = concealed.contains(&name);
+        let captured_name = if concealed.contains(&name) {
+            CapturedName::Hidden
+        } else {
+            CapturedName::Visible
+        };
         vars.insert(
             name,
             VarEntry {
@@ -615,6 +996,8 @@ pub(crate) fn analyze_shell(
                 unresolved_default_override: false,
                 word: None,
                 word_condition: None,
+                conditional_word: None,
+                conditional_literal: None,
                 saturation_key,
                 span: ShellSpan { start: 0, end: 0 },
                 node,
@@ -628,7 +1011,7 @@ pub(crate) fn analyze_shell(
                 // symbolic host pass-through values from container launches.
                 script_set: shell_local_unknown,
                 script_may_set: shell_local_unknown,
-                captured_name_hidden,
+                captured_name,
                 transparent_writes: Vec::new(),
             },
         );
@@ -716,6 +1099,8 @@ pub(crate) fn analyze_shell(
                     unresolved_default_override: false,
                     word: None,
                     word_condition: None,
+                    conditional_word: None,
+                    conditional_literal: None,
                     span: ShellSpan { start: 0, end: 0 },
                     node: Some(node),
                     antecedents: Vec::new(),
@@ -724,7 +1109,7 @@ pub(crate) fn analyze_shell(
                     earlier_producers: Vec::new(),
                     script_set: false,
                     script_may_set: false,
-                    captured_name_hidden: false,
+                    captured_name: CapturedName::Visible,
                     transparent_writes: Vec::new(),
                 },
             );
@@ -742,8 +1127,9 @@ pub(crate) fn analyze_shell(
             unresolved_default_override: false,
             producers: Vec::new(),
             unquoted_substitution: false,
-            captured_name_hidden: false,
+            captured_name: CapturedName::Visible,
             quoted_substitution: false,
+            expanded_writes: None,
         })
     });
     let source_origin = builder.current_source_origin().or_else(|| {
@@ -761,16 +1147,43 @@ pub(crate) fn analyze_shell(
             unresolved_default_override: false,
             producers: Vec::new(),
             unquoted_substitution: false,
-            captured_name_hidden: false,
+            captured_name: CapturedName::Visible,
             quoted_substitution: false,
+            expanded_writes: None,
             pending_assigns: Vec::new(),
         })
     });
     let positional = arguments.map(Iterator::collect);
-    let (expand_aliases, bash) = inherited_alias_mode(builder, source, &vars, &unset);
-    let allexport = inherited_set_option(builder, &vars, 'a', "allexport");
-    let observes_later_bindings = inherited_set_option(builder, &vars, 'x', "xtrace")
-        || inherited_set_option(builder, &vars, 'v', "verbose");
+    let (expand_aliases, bash) =
+        inherited_alias_mode(builder, launch_options, source, &vars, &unset, os);
+    let allexport = inherited_set_option(builder, launch_options, &vars, Some('a'), "allexport");
+    let nocaseglob = inherited_shopt(launch_options, &vars, "nocaseglob");
+    let dotglob = inherited_shopt(launch_options, &vars, "dotglob");
+    let glob_ascii_ranges = (bash || builder.script_interpreter() == ScriptInterpreter::Root)
+        && match launch_options {
+            Some(options) if options.uncertain => false,
+            options => options
+                .and_then(|options| options.shopt("globasciiranges"))
+                .unwrap_or_else(|| {
+                    options.is_none_or(crate::models::BashOptions::imports_bashopts)
+                        && vars
+                            .get("BASHOPTS")
+                            .and_then(|entry| entry.value.as_deref())
+                            .is_some_and(|value| {
+                                value.split(':').any(|option| option == "globasciiranges")
+                            })
+                }),
+        };
+    let nocasematch = inherited_shopt(launch_options, &vars, "nocasematch");
+    let nullglob = inherited_shopt(launch_options, &vars, "nullglob");
+    let failglob = inherited_shopt(launch_options, &vars, "failglob");
+    let source_search_changed = inherited_source_search_changed(launch_options, &vars);
+    let xtrace = inherited_set_option(builder, launch_options, &vars, Some('x'), "xtrace");
+    let observes_later_bindings =
+        xtrace || inherited_set_option(builder, launch_options, &vars, Some('v'), "verbose");
+    let posix_mode = inherited_set_option(builder, launch_options, &vars, None, "posix");
+    let job_control = inherited_set_option(builder, launch_options, &vars, Some('m'), "monitor");
+    let noclobber = inherited_set_option(builder, launch_options, &vars, Some('C'), "noclobber");
     let env = ShellEnv {
         execute_umask_uncertain: nest.execute_umask_uncertain.get(),
         stdout_consumed: depth != 0,
@@ -786,6 +1199,7 @@ pub(crate) fn analyze_shell(
         filed_values: Rc::default(),
         captured_operands: Rc::default(),
         exported,
+        export_conditions: HashMap::new(),
         unexported,
         readonly: BTreeSet::new(),
         attributed: BTreeMap::new(),
@@ -798,13 +1212,27 @@ pub(crate) fn analyze_shell(
         aliases: HashMap::new(),
         unread_aliases: BTreeSet::new(),
         unread_alias_names: false,
+        unread_source: false,
+        functions_unread_code_may_redefine: BTreeSet::new(),
+        failed_expansion: false,
         expand_aliases,
         bash,
         alias_alternatives: HashMap::new(),
         hash_alternatives: HashMap::new(),
         function_alternatives: HashMap::new(),
         nocaseglob,
+        glob_ascii_ranges,
+        dotglob,
+        nocasematch,
+        nullglob,
+        failglob,
+        for_list_shell: effinterp_proto::CommandShell::Unknown,
+        zsh_word_split: Some(false),
+        zsh_glob_subst: Some(false),
+        source_search_changed,
         lastpipe: false,
+        job_control,
+        noclobber,
         unset,
         startup_may_set,
         unexported_nodes,
@@ -812,7 +1240,7 @@ pub(crate) fn analyze_shell(
         positional,
         positional_set_changed: Some(false),
         positional_discard_revision: 0,
-        argv0,
+        argv0: argv0.map(Rc::new),
         script_source: source_origin,
         source_condition: None,
         reads: BTreeMap::new(),
@@ -820,27 +1248,36 @@ pub(crate) fn analyze_shell(
         cwd_resource: builder.current_execution_cwd(),
         captured_cwd: false,
         physical_cd: false,
+        directory_outcomes: None,
+        directory_choices: None,
+        returned_directory: None,
+        cd_failed: false,
+        posix_mode,
+        dir_stack: Default::default(),
         allexport,
+        xtrace,
         observes_later_bindings,
         pwd_is_cwd: false,
         // A shell started in a physically entered directory inherits a PWD
         // naming that directory, not the lexical path to it.
         physical_depth: nest.physical_cwd.get().then_some(0),
         cwd_node,
-        socket_fds: HashMap::new(),
+        socket_fds,
         descriptors: HashMap::new(),
         descriptor_values: Vec::new(),
         coprocess_fds: Vec::new(),
-        redirections: Vec::new(),
+        if_condition: None,
+        redirections: inherited_socket_redirections,
         deferred: Vec::new(),
         channel_bytes: Rc::new(RefCell::new(BTreeMap::new())),
         channel_selections: Rc::new(RefCell::new(BTreeMap::new())),
+        channel_item_loops: Rc::new(RefCell::new(BTreeMap::new())),
         stdout_channel: None,
         stdin: None,
         compound_stdin: None,
         dispatch_stdin: Box::default(),
         source_cwd: nest.current_source_cwd(),
-        source_uses_runtime_cwd: builder.current_execution_is_selected_input(),
+        source_uses_runtime_cwd: builder.current_execution_is_launched_source(),
         runtime_cwd: runtime_cwd.clone(),
         cwd_known: true,
         functions,
@@ -849,6 +1286,8 @@ pub(crate) fn analyze_shell(
         unexported_function_nodes: BTreeMap::new(),
         active: Vec::new(),
         background_depth: 0,
+        jobs: Default::default(),
+        pid_output: Default::default(),
         background_followup: Rc::clone(&nest.shell_background_followup.borrow()),
         call_redirects: None,
         command_redirects: Vec::new(),
@@ -879,6 +1318,9 @@ fn analyze_shell_at(
     depth: u64,
 ) {
     analyze_shell_with_env(builder, nest, source, &mut env, scope, depth);
+    if depth == 0 {
+        builder.background_pid_output = env.pid_output.finish();
+    }
 }
 
 /// The offset of an alias defined before the buffer being read began: it
@@ -896,15 +1338,15 @@ fn analyze_shell_with_env(
     // Alias offsets belong to the buffer that defined them, not this one.
     let inherited = env.aliases.clone();
     for definition in env.aliases.values_mut() {
-        definition.1 = ALIAS_IN_EFFECT;
+        definition.end = ALIAS_IN_EFFECT;
     }
     let termination = analyze_buffer(builder, nest, source, env, scope, depth);
     for (name, definition) in &mut env.aliases {
-        if definition.1 == ALIAS_IN_EFFECT
+        if definition.end == ALIAS_IN_EFFECT
             && let Some(before) = inherited.get(name)
-            && before.0 == definition.0
+            && before.text == definition.text
         {
-            definition.1 = before.1;
+            definition.end = before.end;
         }
     }
     termination
@@ -918,7 +1360,22 @@ fn analyze_buffer(
     scope: Option<ProvenanceRef>,
     depth: u64,
 ) -> Option<(Termination, u32)> {
+    let command_walk_source = if nest.budget.walking_startup_files() {
+        None
+    } else {
+        builder.request_shell_source_execution(scope, source)
+    };
+    let whole_buffer_cut = command_walk_source.map(|execution| CommandWalkCut {
+        execution,
+        span: ByteSpan {
+            start: 0,
+            end: source.len() as u32,
+        },
+    });
     if nest.budget.timed_out() {
+        if let Some(cut) = whole_buffer_cut {
+            builder.note_command_walk_cut(cut);
+        }
         builder.note_deadline();
         return None;
     }
@@ -947,11 +1404,16 @@ fn analyze_buffer(
             effinterp_proto::CONDITION_SOURCE_HASH_DOMAIN,
             &source,
         )),
+        spells_subject: nest.subject_source == Some(source),
+        command_walk_source,
         scope,
         depth,
     };
 
     if source.len() as u64 > nest.limits.max_source_bytes {
+        if let Some(cut) = whole_buffer_cut {
+            builder.note_command_walk_cut(cut);
+        }
         for domain in OPAQUE_DOMAINS {
             builder.declare_coverage(Domain::new(domain), CoverageLevel::None);
         }
@@ -969,6 +1431,9 @@ fn analyze_buffer(
     } else {
         let lexed = lex::lex(source);
         if nest.budget.timed_out() {
+            if let Some(cut) = whole_buffer_cut {
+                builder.note_command_walk_cut(cut);
+            }
             builder.note_deadline();
             env.script = prior_script;
             nest.current_script.replace(prior_source);
@@ -983,6 +1448,16 @@ fn analyze_buffer(
             })
         });
         termination = shell.walk(builder, env, &items, false, 0);
+        if depth == 0
+            && nest.shell_prompt_hooks
+            && lexed.error.is_none()
+            && !matches!(
+                termination,
+                Some((Termination::Exit | Termination::Exec, _))
+            )
+        {
+            shell.finish_startup_prompt(builder, env);
+        }
         builder.control_leave();
         shell.finish_deferred(builder, env);
 
@@ -1033,6 +1508,15 @@ impl Shell<'_> {
         ))
     }
 
+    /// Whether this is the root subject's own text, so that a word it spells
+    /// out is the subject's bytes, not a value, a file or another program's
+    /// output. Text the shell reads any other way, such as an `eval`
+    /// operand, a sourced file or a `sh -c` script, counts only when it is
+    /// that same text.
+    fn spells_subject(&self) -> bool {
+        self.spells_subject
+    }
+
     fn span_node(&self, builder: &mut PlanBuilder, span: ShellSpan) -> ProvenanceRef {
         builder.node(
             ProvenanceKind::SourceSpan {
@@ -1069,7 +1553,7 @@ impl Shell<'_> {
         &self,
         builder: &mut PlanBuilder,
         env: &mut ShellEnv,
-        cmd: &Simple,
+        cmd: &ShellSimpleCommand,
         persist: bool,
         persist_fds: bool,
         conditional: bool,
@@ -1077,8 +1561,21 @@ impl Shell<'_> {
         here_contents: &HashMap<usize, Word>,
     ) -> StageOutcome {
         if persist {
+            let retain_conditional_word = cmd.words.is_empty()
+                && cmd.redirs.is_empty()
+                && builder.pipeline_stage_depth() == 0
+                && !self.source[cmd.span.start as usize..]
+                    .trim_start()
+                    .starts_with('!');
             for assign in &cmd.assignments {
-                self.assign(builder, env, assign, conditional, guarded);
+                self.bind_shell_assignment(
+                    builder,
+                    env,
+                    assign,
+                    conditional,
+                    guarded,
+                    retain_conditional_word,
+                );
             }
         }
         let redirs = if self.structural_saturated(builder, env) {
@@ -1209,12 +1706,15 @@ pub(crate) fn literal_child_shell_self_launch(
     let words = cmd
         .words
         .iter()
-        .map(parse::literal_text)
+        .map(parse::unquoted_literal_text)
         .collect::<Option<Vec<_>>>();
     let Some([shell, script]) = words.as_deref() else {
         return false;
     };
-    if !matches!(shell.rsplit('/').next(), Some("bash" | "sh")) {
+    if !shell_has_capability(
+        shell.rsplit('/').next().unwrap(),
+        ProgramCapability::BourneSource,
+    ) {
         return false;
     }
     matches!(

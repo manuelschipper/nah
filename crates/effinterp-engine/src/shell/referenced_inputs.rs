@@ -8,7 +8,7 @@ use std::rc::Rc;
 
 use super::function_definition::FnEntry;
 use super::lex::{Seg, WordTok};
-use super::parse::{ShellItem, Simple};
+use super::parse::{ShellItem, ShellSimpleCommand};
 use super::shell_env::ShellEnv;
 use super::{
     MAX_ARGV_VARIANTS, MAX_SATURATED_FUNCTION_STEPS, MAX_WALK_DEPTH, lex, literal_word_text, parse,
@@ -194,14 +194,16 @@ fn collect_referenced_inputs(
                     max_substitution_depth,
                 );
                 match kind {
-                    parse::GroupKind::Brace | parse::GroupKind::Redirected => {}
-                    parse::GroupKind::Subshell
-                    | parse::GroupKind::Background
-                    | parse::GroupKind::CompoundPipeline
-                    | parse::GroupKind::Coprocess { .. } => inputs.current_ifs = entry_ifs,
-                    parse::GroupKind::Conditional { .. }
-                    | parse::GroupKind::ShortCircuit(_)
-                    | parse::GroupKind::Unreachable { .. } => {
+                    parse::ShellGroupKind::Brace
+                    | parse::ShellGroupKind::Case { .. }
+                    | parse::ShellGroupKind::Redirected => {}
+                    parse::ShellGroupKind::Subshell
+                    | parse::ShellGroupKind::Background
+                    | parse::ShellGroupKind::CompoundPipeline
+                    | parse::ShellGroupKind::Coprocess { .. } => inputs.current_ifs = entry_ifs,
+                    parse::ShellGroupKind::Conditional { .. }
+                    | parse::ShellGroupKind::ShortCircuit(_)
+                    | parse::ShellGroupKind::Unreachable { .. } => {
                         inputs.current_ifs.merge(&entry_ifs);
                     }
                 }
@@ -248,6 +250,14 @@ fn collect_referenced_inputs(
                 );
                 inputs.current_ifs = entry_ifs;
             }
+            // The arm reads its subject and leaves it holding the pattern.
+            ShellItem::CaseMatch { name, value, .. } => {
+                inputs.vars.insert(name.clone());
+                let values = inputs.assigned_values.entry(name.clone()).or_default();
+                if values.len() < MAX_SATURATED_FUNCTION_STEPS {
+                    values.insert(value.clone());
+                }
+            }
             ShellItem::Unsupported { .. }
             | ShellItem::UnboundedSpawn { .. }
             | ShellItem::UnwalkedExpansion { .. }
@@ -256,7 +266,7 @@ fn collect_referenced_inputs(
     }
 }
 
-fn collect_command_inputs(cmd: &Simple, inputs: &mut ReferencedInputCollector) {
+fn collect_command_inputs(cmd: &ShellSimpleCommand, inputs: &mut ReferencedInputCollector) {
     let mut follows_elidable_head = false;
     for word in &cmd.words {
         match word.segs.as_slice() {
@@ -277,7 +287,7 @@ fn collect_command_inputs(cmd: &Simple, inputs: &mut ReferencedInputCollector) {
                 let call = if follows_elidable_head {
                     literal_word_text(word)
                 } else {
-                    parse::literal_text(word)
+                    parse::unquoted_literal_text(word)
                 };
                 if let Some(call) = call {
                     inputs.calls.insert(call);
@@ -374,14 +384,14 @@ fn collect_command_inputs(cmd: &Simple, inputs: &mut ReferencedInputCollector) {
                 }],
                 span: cmd.span,
             };
-            if let Some(assign) = parse::split_assignment(&tok) {
+            if let Some(assign) = parse::split_shell_assignment(&tok) {
                 collect_assigned_value(&assign, inputs);
             }
         }
     }
 }
 
-fn collect_assigned_value(assign: &parse::Assign, inputs: &mut ReferencedInputCollector) {
+fn collect_assigned_value(assign: &parse::ShellAssignment, inputs: &mut ReferencedInputCollector) {
     let value = literal_word_text(&assign.value);
     if assign.name == "IFS" {
         inputs.current_ifs.assign(value.as_deref(), assign.append);

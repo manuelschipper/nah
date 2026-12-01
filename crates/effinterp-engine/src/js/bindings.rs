@@ -14,15 +14,18 @@ use oxc_ast::ast::{
 use oxc_ast_visit::{Visit, walk};
 use oxc_span::GetSpan;
 
-use crate::lang::frontend::MAX_WALK_DEPTH;
-
-use super::collect::FnTable;
-use super::{
-    CallableBinding, CallableEnv, aggregate_mutation_target_bindings,
-    assignment_target_write_binding_name, clear_bound_pattern, collect, console,
-    expression_write_binding_name, literal_property_name, member_producer, model, resolve,
-    resolve_callable, simple_assignment_target_write_binding_name, unparen,
+use super::aggregate_mutations::aggregate_mutation_target_bindings;
+use super::binding_paths::{
+    assignment_target_write_binding_name, expression_write_binding_name,
+    simple_assignment_target_write_binding_name,
 };
+use super::callable_bindings::{CallableBinding, CallableEnv, resolve_callable};
+use super::collect::{self, FnTable};
+use super::expression_values::{cooked_template_string, unparen};
+use super::literal_members::literal_property_name;
+use super::model::object_literals::{JsObjectLiteralBindings, js_object_literal};
+use super::{console, resolve};
+use crate::lang::frontend::MAX_WALK_DEPTH;
 
 /// What a bare callee name binds to at its call site.
 #[derive(Clone, Copy)]
@@ -41,7 +44,7 @@ pub(super) enum CalleeBinding {
 #[derive(Default)]
 pub(super) struct Bindings {
     pub(super) readonly_writes: Option<HashSet<u32>>,
-    pub(super) guards: crate::guards::GuardRegions,
+    pub(super) guards: crate::guard_regions::GuardRegions,
     pub(super) source_digest: String,
     /// local name -> module it aliases (namespace/default import, or
     /// `const x = require('m')`).
@@ -75,8 +78,11 @@ pub(super) struct Bindings {
     /// Whether `require` is not the runtime's module loader: Deno evaluates
     /// inline code without one, and a module-scope binding replaces it.
     pub(super) require_shadowed: bool,
+    /// Call span → canonical module, for a loader call whose specifier is a
+    /// literal (`require.call(null, 'fs')`, `createRequire(...)('fs')`).
+    pub(super) loaded_literals: HashMap<(u32, u32), String>,
     /// Stable module-scope object literals available to function summaries.
-    pub(super) object_literal_vars: model::ObjectLiteralBindings,
+    pub(super) object_literal_vars: JsObjectLiteralBindings,
     /// Stable module-scope string literals available to function summaries.
     pub(super) source_literals: HashMap<String, String>,
     /// Spans of `process.env.X` that are assignment targets, so the read
@@ -138,7 +144,7 @@ pub(super) struct Bindings {
     pub(super) type_scope_depth: u32,
     pub(super) statement_depth: u32,
     pub(super) walk_depth: u32,
-    pub(super) dynamic_imports: resolve::DynamicImportFacts,
+    pub(super) dynamic_imports: resolve::JsDynamicImportFacts,
 }
 
 /// The runtime globals whose calls return text of their argument.
@@ -158,17 +164,33 @@ impl Bindings {
             if self.runtime_text_spans.contains(&id.span.start))
     }
 
-    /// [`resolve::bound_module`], except that a `require` call names no module
-    /// when `require` is not the runtime's loader.
-    fn bound_module(&self, expr: &Expression) -> Option<String> {
+    /// [`resolve::js_initializer_module`], except that a `require` call names no module
+    /// when `require` is not the runtime's loader. A loader call the module
+    /// owner already named still binds, including `createRequire` assigned
+    /// to a local called `require`.
+    fn js_initializer_module(&self, expr: &Expression) -> Option<String> {
+        if let Some(module) = self.loaded_call_module(expr) {
+            return Some(module);
+        }
         if self.require_shadowed && resolve::require_module(expr).is_some() {
             return None;
         }
-        resolve::bound_module(expr).or_else(|| match expr {
+        resolve::js_initializer_module(expr).or_else(|| match expr {
             // `require('fs').promises`, or `.promises` of a bound `fs`.
-            Expression::StaticMemberExpression(_) => resolve::module_of(expr, self),
+            Expression::StaticMemberExpression(_) => resolve::resolve_js_api_module(expr, self),
             _ => None,
         })
+    }
+
+    fn loaded_call_module(&self, expr: &Expression) -> Option<String> {
+        match unparen(expr) {
+            Expression::CallExpression(call) => self
+                .loaded_literals
+                .get(&(call.span.start, call.span.end))
+                .cloned(),
+            Expression::AwaitExpression(awaited) => self.loaded_call_module(&awaited.argument),
+            _ => None,
+        }
     }
 
     pub(super) fn process_runtime(&self) -> bool {
@@ -235,7 +257,7 @@ impl Bindings {
         let value = match unparen(&assignment.right) {
             Expression::StringLiteral(value) => value.value.as_str().to_string(),
             Expression::TemplateLiteral(value) if value.expressions.is_empty() => {
-                resolve::cooked_template_string(value)?
+                cooked_template_string(value)?
             }
             _ => return None,
         };
@@ -401,7 +423,7 @@ impl<'a> Visit<'a> for Bindings {
         if self.type_scope_depth > 0 {
             return;
         }
-        let module = resolve::canonical_module(it.source.value.as_str());
+        let module = resolve::canonical_js_module(super::module_load::static_import(it));
         if let Some(specifiers) = &it.specifiers {
             for spec in specifiers {
                 match spec {
@@ -442,6 +464,27 @@ impl<'a> Visit<'a> for Bindings {
                     }
                 }
             }
+        }
+    }
+
+    fn visit_ts_import_equals_declaration(
+        &mut self,
+        it: &oxc_ast::ast::TSImportEqualsDeclaration<'a>,
+    ) {
+        if self.type_scope_depth > 0 || it.import_kind.is_type() {
+            return;
+        }
+        self.declared.insert(it.id.name.as_str().to_string());
+        if it.id.name.as_str() == "process" {
+            self.process_bindings += 1;
+        }
+        if let Some(module) = super::module_load::import_equals_specifier(it) {
+            let module = resolve::canonical_js_module(module);
+            if module == "process" {
+                self.runtime_process_bindings += 1;
+            }
+            self.namespaces
+                .insert(it.id.name.as_str().to_string(), module);
         }
     }
 
@@ -493,14 +536,14 @@ impl<'a> Visit<'a> for Bindings {
                     self.source_literals.remove(name);
                 }
                 if let (BindingPattern::BindingIdentifier(id), Some(init)) = (&it.id, &it.init) {
-                    if let Some(object) = model::object_literal(init, &self.object_literal_vars) {
+                    if let Some(object) = js_object_literal(init, &self.object_literal_vars) {
                         self.object_literal_vars
                             .insert(id.name.as_str().to_string(), object);
                     }
                     let source = match unparen(init) {
                         Expression::StringLiteral(value) => Some(value.value.as_str().to_string()),
                         Expression::TemplateLiteral(value) if value.expressions.is_empty() => {
-                            resolve::cooked_template_string(value)
+                            cooked_template_string(value)
                         }
                         _ => None,
                     };
@@ -520,7 +563,7 @@ impl<'a> Visit<'a> for Bindings {
                     && it
                         .init
                         .as_ref()
-                        .and_then(|init| self.bound_module(init))
+                        .and_then(|init| self.js_initializer_module(init))
                         .is_some_and(|module| module == "process")
                 {
                     self.runtime_process_bindings += 1;
@@ -528,7 +571,7 @@ impl<'a> Visit<'a> for Bindings {
             }
         }
         if let Some(init) = &it.init
-            && let Some(module) = self.bound_module(init)
+            && let Some(module) = self.js_initializer_module(init)
         {
             use oxc_ast::ast::BindingPattern;
             match &it.id {
@@ -551,7 +594,7 @@ impl<'a> Visit<'a> for Bindings {
             }
         } else if let (Some(init), BindingPattern::BindingIdentifier(local)) = (&it.init, &it.id)
             && let Expression::StaticMemberExpression(member) = unparen(init)
-            && let Some(module) = resolve::module_of(&member.object, self)
+            && let Some(module) = resolve::resolve_js_api_module(&member.object, self)
         {
             // `const rm = fs.rmSync` names the module's function as
             // `const { rmSync: rm } = fs` does.
@@ -1247,4 +1290,84 @@ pub(super) fn function_local_binding_names(body: &FunctionBody<'_>) -> HashSet<S
     }
     names.extend(var_bindings.names);
     names
+}
+
+fn member_producer(expression: &Expression<'_>) -> Option<String> {
+    match unparen(expression) {
+        Expression::NewExpression(new) => match unparen(&new.callee) {
+            Expression::Identifier(callee) => Some(callee.name.as_str().to_string()),
+            _ => None,
+        },
+        Expression::CallExpression(call) => match unparen(&call.callee) {
+            Expression::Identifier(callee) => Some(callee.name.as_str().to_string()),
+            _ => None,
+        },
+        Expression::AwaitExpression(awaited) => member_producer(&awaited.argument),
+        _ => None,
+    }
+}
+
+fn clear_bound_pattern(
+    pattern: &oxc_ast::ast::BindingPattern<'_>,
+    namespaces: &mut HashMap<String, String>,
+    named: &mut HashMap<String, (String, String)>,
+    default_imports: &mut HashSet<String>,
+    member_producers: &mut HashMap<String, String>,
+) {
+    use oxc_ast::ast::BindingPattern;
+    match pattern {
+        BindingPattern::BindingIdentifier(id) => {
+            namespaces.remove(id.name.as_str());
+            named.remove(id.name.as_str());
+            default_imports.remove(id.name.as_str());
+            member_producers.remove(id.name.as_str());
+        }
+        BindingPattern::ObjectPattern(object) => {
+            for property in &object.properties {
+                clear_bound_pattern(
+                    &property.value,
+                    namespaces,
+                    named,
+                    default_imports,
+                    member_producers,
+                );
+            }
+            if let Some(rest) = &object.rest {
+                clear_bound_pattern(
+                    &rest.argument,
+                    namespaces,
+                    named,
+                    default_imports,
+                    member_producers,
+                );
+            }
+        }
+        BindingPattern::ArrayPattern(array) => {
+            for element in array.elements.iter().flatten() {
+                clear_bound_pattern(
+                    element,
+                    namespaces,
+                    named,
+                    default_imports,
+                    member_producers,
+                );
+            }
+            if let Some(rest) = &array.rest {
+                clear_bound_pattern(
+                    &rest.argument,
+                    namespaces,
+                    named,
+                    default_imports,
+                    member_producers,
+                );
+            }
+        }
+        BindingPattern::AssignmentPattern(assignment) => clear_bound_pattern(
+            &assignment.left,
+            namespaces,
+            named,
+            default_imports,
+            member_producers,
+        ),
+    }
 }

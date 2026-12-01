@@ -59,7 +59,7 @@ pub(super) fn copy_or_move_item(
     } else {
         (&MOVE_ITEM, "powershell/move-item@v1")
     };
-    let bound = match bind_cmdlet_parameters(arguments, cmdlet) {
+    let bound = match bind_cmdlet_parameters(builder, node, arguments, cmdlet) {
         Ok(bound) => bound,
         Err(detail) => {
             powershell_boundary(builder, node, detail);
@@ -365,6 +365,33 @@ pub(super) fn copy_or_move_item(
             Some(outcome)
         })
         .collect::<Vec<_>>();
+    // After a step Nah could not model the listing is stale, and what lands
+    // stays unestablished. The entries the directory held before that step
+    // still land, though, and are judged beside the gap.
+    let listed_before_unread_steps = (0..resolved.len())
+        .map(|index| {
+            let refused_stale = matches!(
+                listings[index],
+                Some(ObservationOutcome::Refused(ObservationRefusal::Stale))
+            );
+            let root = roots[index]
+                .as_ref()
+                .filter(|_| refused_stale && unmodeled_before > 0)?;
+            let depth = match &resolved[index] {
+                Some(ResourceExpr::Pattern {
+                    pattern: ResourcePattern::FsPath { glob, .. },
+                }) if !recursive => Some(glob_components_below(glob, root)),
+                _ => None,
+            };
+            match builder
+                .budget()
+                .observe_listing_before_unread_steps(root, depth)
+            {
+                outcome @ ObservationOutcome::Listing(_) => Some(outcome),
+                _ => None,
+            }
+        })
+        .collect::<Vec<_>>();
     if !rename && (0..resolved.len()).any(|index| resolved[index].is_some() && !current(index)) {
         complete = false;
         powershell_boundary(
@@ -564,35 +591,43 @@ pub(super) fn copy_or_move_item(
         admits: &admits,
         excludes: &excludes,
     };
-    let landed = (0..items.len())
-        .map(|index| {
-            if rename || !builder.is_host_realm() {
-                return None;
-            }
-            match &resolved[index] {
-                Some(ResourceExpr::Pattern {
-                    pattern: ResourcePattern::FsPath { glob, .. },
-                }) if mirrors_wildcard(index) => Some(landed_entries(
-                    Some((glob, wildcard_root(glob))),
+    let landed_from = |index: usize, listing: Option<&ObservationOutcome>| {
+        if rename || !builder.is_host_realm() {
+            return None;
+        }
+        match &resolved[index] {
+            Some(ResourceExpr::Pattern {
+                pattern: ResourcePattern::FsPath { glob, .. },
+            }) if mirrors_wildcard(index) => Some(landed_entries(
+                Some((glob, wildcard_root(glob))),
+                source_kind(index),
+                listing,
+                &landing_path(&resource)?,
+                &shape,
+            )),
+            Some(ResourceExpr::Concrete { .. }) if tree && current(index) && !flattens => {
+                let (landing, true) = landings[index].as_ref()? else {
+                    return None;
+                };
+                Some(landed_entries(
+                    None,
                     source_kind(index),
-                    listings[index].as_ref(),
-                    &landing_path(&resource)?,
+                    listing,
+                    &landing_path(landing)?,
                     &shape,
-                )),
-                Some(ResourceExpr::Concrete { .. }) if tree && current(index) && !flattens => {
-                    let (landing, true) = landings[index].as_ref()? else {
-                        return None;
-                    };
-                    Some(landed_entries(
-                        None,
-                        source_kind(index),
-                        listings[index].as_ref(),
-                        &landing_path(landing)?,
-                        &shape,
-                    ))
-                }
-                _ => None,
+                ))
             }
+            _ => None,
+        }
+    };
+    let landed = (0..items.len())
+        .map(|index| landed_from(index, listings[index].as_ref()))
+        .collect::<Vec<_>>();
+    let landed_before_unread_steps = (0..items.len())
+        .map(|index| {
+            listed_before_unread_steps[index]
+                .as_ref()
+                .and_then(|listing| landed_from(index, Some(listing)))
         })
         .collect::<Vec<_>>();
     let withdrawn = |index: usize| {
@@ -669,6 +704,27 @@ pub(super) fn copy_or_move_item(
             // endpoint.
             if copy && let (Some(departed), Some(landed)) = (departed, landed) {
                 builder.transfer_binding(TransferBinding::new(*departed, landed));
+            }
+        }
+        // The entries that land as the directory stood before a step Nah
+        // could not model, written beside the gap below.
+        if let Some(before) = &landed_before_unread_steps[index]
+            && before.paths.len() <= MAX_LANDED_ENTRIES
+        {
+            for path in &before.paths {
+                let entry = filesystem_effect(
+                    builder,
+                    "filesystem.write",
+                    ResourceExpr::Concrete {
+                        identity: ResourceIdentity::FsPath { path: path.clone() },
+                    },
+                    Default::default(),
+                    node,
+                    model,
+                );
+                if copy && let (Some(departed), Some(entry)) = (departed, entry) {
+                    builder.transfer_binding(TransferBinding::new(*departed, entry));
+                }
             }
         }
         let Some(landed) = &landed[index] else {

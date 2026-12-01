@@ -95,6 +95,7 @@ fn ipython_shell_cell_and_call_forms_reach_their_nested_frontends() {
         "%%bash -e\nrm -rf /",
         "%%sh\nrm -rf /",
         "%%script bash --noprofile\nrm -rf /",
+        "%%script dash\nrm -rf /",
         "get_ipython().system('rm -rf /')",
         "get_ipython().getoutput('rm -rf /')",
         "get_ipython().run_line_magic('system', 'rm -rf /')",
@@ -245,6 +246,11 @@ fn ipython_output_magics_are_transparent_and_unknown_magics_are_explicit() {
         );
     }
 
+    let unregistered = ipython_plan("%%dash\nrm -rf ./stand-in");
+    assert!(!has_path(&unregistered, "filesystem.delete", "stand-in"));
+    assert!(unregistered.boundaries.iter().any(|boundary| {
+        boundary.reason == effinterp_proto::BoundaryReason::new("unknown_ipython_magic")
+    }));
     let unknown = ipython_plan("%mystery value");
     assert!(unknown.boundaries.iter().any(|boundary| {
         boundary.reason == effinterp_proto::BoundaryReason::new("unknown_ipython_magic")
@@ -1005,6 +1011,8 @@ fn ipython_launcher_runs_its_c_cell_as_ipython() {
     for source in [
         "ipython -c '!rm -rf /srv'",
         "ipython3 --no-banner -c '%%bash\nrm -rf /srv'",
+        "ipython --unreviewed=setting --profile demo -c='!rm -rf /srv' -- --help",
+        "ipython --unreviewed -c '!rm -rf /srv'",
         r#"ipython -c 'import shutil; shutil.rmtree("/srv")'"#,
     ] {
         let plan = plan(source);
@@ -1015,13 +1023,17 @@ fn ipython_launcher_runs_its_c_cell_as_ipython() {
         );
     }
     // Help exits before the cell runs, and a script stays opaque.
-    assert!(
-        paths(
-            &plan("ipython --help -c '!rm -rf /srv'"),
-            "filesystem.delete"
-        )
-        .is_empty()
-    );
+    for source in [
+        "ipython --help -c '!rm -rf /srv'",
+        "ipython --unreviewed -c '!rm -rf /srv' child --version",
+        "ipython --unreviewed -m example -- -c '!rm -rf /srv'",
+        "ipython profile list -c '!rm -rf /srv'",
+    ] {
+        assert!(
+            paths(&plan(source), "filesystem.delete").is_empty(),
+            "{source}"
+        );
+    }
     let script = plan("ipython cell.ipy");
     assert!(
         script
@@ -1029,6 +1041,227 @@ fn ipython_launcher_runs_its_c_cell_as_ipython() {
             .iter()
             .any(|boundary| { boundary.reason == effinterp_proto::BoundaryReason::DYNAMIC_SOURCE })
     );
+}
+
+#[test]
+fn ipython_launcher_binds_backends_and_negative_cells_as_values() {
+    for (source, argument, kind) in [
+        ("ipython --matplotlib inline ./cell.ipy", 3, "file"),
+        ("ipython --unreviewed --pylab inline ./cell.ipy", 4, "file"),
+        ("ipython --matplotlib=inline ./cell.ipy", 2, "file"),
+        ("ipython --pylab -- ./cell.ipy", 3, "file"),
+        ("ipython -c -42", 2, "argument"),
+        ("ipython --matplotlib -c -.5", 3, "argument"),
+    ] {
+        let plan = plan(source);
+        let execution = plan
+            .effects
+            .iter()
+            .find(|effect| effect.operation.0 == "process.code_execution")
+            .unwrap_or_else(|| panic!("{source} has no program selection"));
+        assert_eq!(
+            execution.attributes["source"],
+            effinterp_proto::AttrValue::String(kind.into()),
+            "{source}"
+        );
+        let source_arguments = execution
+            .provenance
+            .iter()
+            .filter_map(|node| match plan.provenance[node.0 as usize].kind {
+                ProvenanceKind::Argument { index } => Some(index),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(source_arguments, [argument], "{source}");
+        assert_eq!(
+            plan.boundaries.iter().any(|boundary| {
+                boundary.reason == effinterp_proto::BoundaryReason::UNRECOGNIZED_ARGUMENTS
+            }),
+            source.contains("--unreviewed"),
+            "{source}"
+        );
+    }
+}
+
+#[test]
+fn perl_unknown_options_keep_the_program_and_its_operands() {
+    for source in [
+        "perl --unreviewed -e 'unlink q(victim)'",
+        "perl -e 'unlink q(victim)' -Z",
+        "perl --unreviewed - <<'PL'\nunlink q(victim);\nPL",
+        "perl --unreviewed -wV -e 'unlink q(victim)'",
+        "perl -wV:version --unreviewed -e 'unlink q(victim)'",
+    ] {
+        let plan = plan(source);
+        assert!(has_path(
+            &plan,
+            "filesystem.delete",
+            "/workspace/project/victim"
+        ));
+        assert!(
+            plan.boundaries.iter().any(|boundary| {
+                boundary.reason == effinterp_proto::BoundaryReason::UNRECOGNIZED_ARGUMENTS
+            }),
+            "{source}"
+        );
+    }
+    for source in [
+        "perl --unreviewed -wv -e 'unlink q(victim)'",
+        "perl --unreviewed program.pl -e 'unlink q(victim)'",
+    ] {
+        assert!(
+            paths(&plan(source), "filesystem.delete").is_empty(),
+            "{source}"
+        );
+    }
+}
+
+#[test]
+fn perl_syntax_check_reads_only_the_selected_source() {
+    for (source, script_path) in [
+        ("perl -c -pi -e 's/off/on/' ./input", None),
+        (
+            "perl --unreviewed -cpi ./program.pl ./input",
+            Some("/workspace/project/program.pl"),
+        ),
+        ("perl -pc -e 'unlink q(victim)' ./input", None),
+    ] {
+        let plan = plan(source);
+        assert_eq!(
+            paths(&plan, "filesystem.read"),
+            script_path.into_iter().collect::<Vec<_>>(),
+            "{source}"
+        );
+        assert!(paths(&plan, "filesystem.write").is_empty(), "{source}");
+        assert!(paths(&plan, "filesystem.delete").is_empty(), "{source}");
+        assert!(
+            plan.boundaries.iter().any(|boundary| {
+                boundary.reason == effinterp_proto::BoundaryReason::FRONTEND_PARTIAL
+            }),
+            "{source}"
+        );
+    }
+    let config = plan("perl -V:version ./program.pl");
+    assert!(paths(&config, "filesystem.read").is_empty());
+    assert!(
+        config
+            .effects
+            .iter()
+            .all(|effect| effect.operation.0 != "process.code_execution")
+    );
+}
+
+#[test]
+fn powershell_command_tail_keeps_named_effects_and_previews() {
+    for source in [
+        "pwsh --unreviewed -Command 'Remove-Item -LiteralPath ./victim' --other",
+        "powershell -Version 3.0 -Command 'Remove-Item -LiteralPath ./victim' -Other",
+        "pwsh -Command 'Start-Process -FilePath rm -ArgumentList ./victim' -Other",
+        "pwsh -Command 'Remove-Item -Other -- ./victim'",
+    ] {
+        let plan = plan(source);
+        assert!(
+            has_path(&plan, "filesystem.delete", "/workspace/project/victim"),
+            "{source}"
+        );
+        assert!(
+            plan.boundaries.iter().any(|boundary| {
+                boundary.reason == effinterp_proto::BoundaryReason::UNRECOGNIZED_ARGUMENTS
+            }),
+            "{source}"
+        );
+    }
+    for source in [
+        "pwsh -Version -Command 'Remove-Item -LiteralPath ./victim'",
+        "powershell '-?' -Command 'Remove-Item -LiteralPath ./victim'",
+        "pwsh -File program.ps1 -Command 'Remove-Item -LiteralPath ./victim'",
+        "pwsh -Command 'Remove-Item ./victim' -Unknown -wi",
+        "pwsh -Command 'Remove-Item ./victim' '-?'",
+        "pwsh -Command 'Remove-Item -Unknown ./victim'",
+    ] {
+        assert!(
+            paths(&plan(source), "filesystem.delete").is_empty(),
+            "{source}"
+        );
+    }
+    for source in [
+        "pwsh --unreviewed -File ./program.ps1 -Help",
+        "pwsh ./program.ps1 -Version",
+        "pwsh --unreviewed -File ./program.ps1 -cwa",
+        "pwsh -NoProfile ./program.ps1 -Command 'Write-Output hello'",
+    ] {
+        assert!(
+            has_path(
+                &plan(source),
+                "filesystem.read",
+                "/workspace/project/program.ps1"
+            ),
+            "{source}"
+        );
+    }
+    for source in [
+        "pwsh -NoProfile '-?' -Command 'Get-Content ./report.txt'",
+        "pwsh -NoProfile '/?' -Command 'Get-Content ./report.txt'",
+    ] {
+        assert!(
+            paths(&plan(source), "filesystem.read").is_empty(),
+            "{source}"
+        );
+    }
+    for directory in ["./reports", "/workspace/project/reports"] {
+        let source = format!(
+            "pwsh -Command 'Start-Process -WorkingDirectory {directory} -FilePath cat -ArgumentList ./summary.txt' -Other"
+        );
+        assert_eq!(
+            paths(&plan(&source), "filesystem.read"),
+            ["/workspace/project/reports/summary.txt"],
+            "{source}"
+        );
+    }
+}
+
+#[test]
+fn pwsh_command_with_args_keeps_the_first_source() {
+    for (source, kind, script_path) in [
+        (
+            "pwsh -cwa 'Write-Output $args' -File ./.env",
+            "argument",
+            None,
+        ),
+        (
+            "pwsh --unreviewed -NoProfile -CommandWithArgs 'Write-Output $args' -Command Ignore -File ./.env",
+            "argument",
+            None,
+        ),
+        (
+            "pwsh -File ./program.ps1 -cwa 'Write-Output $args'",
+            "file",
+            Some("/workspace/project/program.ps1"),
+        ),
+        (
+            "pwsh ./program.ps1 -CommandWithArgs 'Write-Output $args'",
+            "file",
+            Some("/workspace/project/program.ps1"),
+        ),
+    ] {
+        let plan = plan(source);
+        assert_eq!(
+            paths(&plan, "filesystem.read"),
+            script_path.into_iter().collect::<Vec<_>>(),
+            "{source}"
+        );
+        let sources = plan
+            .effects
+            .iter()
+            .filter(|effect| effect.operation.0 == "process.code_execution")
+            .map(|effect| &effect.attributes["source"])
+            .collect::<Vec<_>>();
+        assert_eq!(
+            sources,
+            [&effinterp_proto::AttrValue::String(kind.into())],
+            "{source}"
+        );
+    }
 }
 
 #[test]

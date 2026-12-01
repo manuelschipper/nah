@@ -121,32 +121,6 @@
               "boundary": {
                 "class": "unmodeled",
                 "detail": {
-                  "equals": "missing positionals: input"
-                },
-                "domains": {
-                  "all_of": [
-                    "filesystem",
-                    "process"
-                  ]
-                },
-                "provenance": "nonempty",
-                "reason": "missing_required_arguments"
-              }
-            },
-            "schema_version": 2
-          },
-          "class": "unmodeled",
-          "domains": [
-            "filesystem",
-            "process"
-          ]
-        },
-        {
-          "query": {
-            "assertion": {
-              "boundary": {
-                "class": "unmodeled",
-                "detail": {
                   "equals": "unrecognized flags: --bad-option"
                 },
                 "domains": {
@@ -172,15 +146,13 @@
         "filesystem": {
           "level": "partial",
           "gaps": [
-            0,
-            1
+            0
           ]
         },
         "process": {
           "level": "partial",
           "gaps": [
-            0,
-            1
+            0
           ]
         }
       }

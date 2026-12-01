@@ -7,9 +7,10 @@ use crate::support;
 
 use nah_cli::decide_with;
 use nah_proto::action::Coverage;
+use nah_proto::ctx::Platform;
 use nah_proto::decision::Verdict;
 use serde_json::json;
-use support::{bash_path, call, ctx, repo};
+use support::{bash_path, call, ctx, factory_ctx, repo};
 
 #[test]
 fn core_decision_bytes_are_stable_for_delegate_and_block() {
@@ -34,7 +35,7 @@ fn core_decision_bytes_are_stable_for_delegate_and_block() {
     );
     assert_eq!(
         serde_json::to_string(blocked.core()).unwrap(),
-        r#"{"verdict":"block","reason":"fs-auth-identity blocked modification or deletion affecting host authentication, identity, or privilege-policy files; this includes recursive deletion of their parent directories; do not retry through another tool; ask the operator to perform any intended change\nfs-home blocked a destructive operation on the home root or a personal folder in it; name the exact files; ask the operator to perform any home-wide change\nfs-outside-workspace-delete blocked recursive deletion outside the active project; narrow the target to the project or a reviewed temporary root; ask the operator to perform any broader cleanup\nfs-system-tree blocked a destructive operation on the filesystem root or a system tree; narrow the target to the intended project path; ask the operator to perform any system-wide change","policy_attributions":[{"kind":"shipped","name":"fs-auth-identity"},{"kind":"shipped","name":"fs-home"},{"kind":"shipped","name":"fs-outside-workspace-delete"},{"kind":"shipped","name":"fs-system-tree"}],"coverage":"full"}"#
+        r#"{"verdict":"block","reason":"machine/home-folder-modify: this would delete a folder that holds your home folder. The files could be lost permanently. Also blocked by machine/outside-home-delete, machine/system-files-modify and persistence/auth-files-modify.","policy_attributions":[{"kind":"shipped","name":"machine/home-folder-modify"},{"kind":"shipped","name":"machine/outside-home-delete"},{"kind":"shipped","name":"machine/system-files-modify"},{"kind":"shipped","name":"persistence/auth-files-modify"}],"coverage":"full"}"#
     );
 }
 
@@ -73,6 +74,13 @@ fn exact_language_child_cwd_and_portable_sh_reach_root_guards() {
             r#"python3 -c "import os; os.system(\"builtin eval 'rm -rf /'\")""#,
             Coverage::Partial,
         ),
+        // `os.system` runs `/bin/sh`: where that is bash, `~+` after `cd /`
+        // is `/`; where it is dash, `~+` names a user's home, which stays
+        // unknown.
+        (
+            r#"python3 -c 'import os; os.system("cd /; rm -rf ~+")'"#,
+            Coverage::Partial,
+        ),
     ] {
         let result = decide_with(
             &call("Bash", json!({"command":command}), &repo),
@@ -86,23 +94,19 @@ fn exact_language_child_cwd_and_portable_sh_reach_root_guards() {
                 .core()
                 .policy_attributions()
                 .iter()
-                .any(|guard| guard.name() == "fs-system-tree"),
+                .any(|guard| guard.name() == "machine/system-files-modify"),
             "{command}"
         );
     }
 
-    for unsupported in [
-        r#"python3 -c 'import os; os.system("TOOL=rm; \"${TOOL[0]}\" -rf /")'"#,
-        r#"python3 -c 'import os; os.system("cd /; rm -rf ~+")'"#,
-    ] {
-        let result = decide_with(
-            &call("Bash", json!({"command":unsupported}), &repo),
-            &context,
-            support::fulfill_observation,
-        );
-        assert_eq!(result.core().verdict(), Verdict::Delegate, "{unsupported}");
-        assert_eq!(result.core().coverage(), Coverage::Partial, "{unsupported}");
-    }
+    let unsupported = r#"python3 -c 'import os; os.system("TOOL=rm; \"${TOOL[0]}\" -rf /")'"#;
+    let result = decide_with(
+        &call("Bash", json!({"command":unsupported}), &repo),
+        &context,
+        support::fulfill_observation,
+    );
+    assert_eq!(result.core().verdict(), Verdict::Delegate, "{unsupported}");
+    assert_eq!(result.core().coverage(), Coverage::Partial, "{unsupported}");
 
     // A command name read from a file at run time conceals the program, the
     // same exec-obfuscated block Nah gives it outside the interpreter.
@@ -118,7 +122,7 @@ fn exact_language_child_cwd_and_portable_sh_reach_root_guards() {
             .core()
             .policy_attributions()
             .iter()
-            .any(|guard| guard.name() == "exec-obfuscated"),
+            .any(|guard| guard.name() == "untrusted-code/hidden-payload-run"),
         "{concealed}"
     );
 }
@@ -163,7 +167,7 @@ fn arbitrary_program_paths_are_not_recognized_as_their_bare_name() {
             .core()
             .policy_attributions()
             .iter()
-            .any(|guard| guard.name() == "fs-system-tree")
+            .any(|guard| guard.name() == "machine/system-files-modify")
     );
 }
 
@@ -184,8 +188,8 @@ fn read_only_nah_commands_are_fully_lowered() {
         ("nah docs guards", Coverage::Partial),
         ("nah log --json -n 10", Coverage::Partial),
         ("nah why decision-id", Coverage::Full),
-        ("nah hook amp status", Coverage::Full),
-        ("nah trust . --help", Coverage::Full),
+        ("nah hook pi status", Coverage::Full),
+        ("nah rule off work/project-delete --help", Coverage::Full),
         ("nah hook codex install --help", Coverage::Full),
     ] {
         let result = decide_with(
@@ -215,7 +219,6 @@ fn local_utility_coverage_is_flag_sensitive_end_to_end() {
         ("(echo hello && date)", Coverage::Full),
         ("cat src/lib.rs", Coverage::Full),
         ("sort -o sorted.txt", Coverage::Full),
-        ("cat --help .env", Coverage::Partial),
         ("tee --help .env", Coverage::Partial),
         ("sort --help -o .env", Coverage::Full),
         ("date --help --file .env", Coverage::Full),
@@ -236,11 +239,25 @@ fn local_utility_coverage_is_flag_sensitive_end_to_end() {
         assert_eq!(result.core().coverage(), coverage, "{command}");
     }
 
-    // An unrecognized flag or an unresolved process-substitution operand
-    // stays partial; a fully modeled command substitution or glob delegates
-    // with full coverage.
+    std::fs::write(repo.join(".env"), "SAMPLE_VALUE=fixture\n").unwrap();
+    let cat_help = decide_with(
+        &call("Bash", json!({"command":"cat --help .env"}), &repo),
+        &context,
+        support::fulfill_observation,
+    );
+    let cat_verdict = if context.platform() == Platform::Linux {
+        Verdict::Delegate
+    } else {
+        Verdict::Block
+    };
+    assert_eq!(cat_help.core().verdict(), cat_verdict);
+    // GNU exits for help. The Apple reading retains the known file read.
+    assert_eq!(cat_help.core().coverage(), Coverage::Full);
+
+    // Sort records the proved rejection with full coverage. Unresolved
+    // options and process-substitution operands stay partial.
     for (command, coverage) in [
-        ("sort --definitely-unknown", Coverage::Partial),
+        ("sort --definitely-unknown", Coverage::Full),
         ("date --definitely-unknown", Coverage::Partial),
         ("echo $(date)", Coverage::Full),
         ("cat <(echo hello)", Coverage::Partial),
@@ -273,11 +290,20 @@ fn local_utilities_compose_with_chained_project_reads() {
     assert_eq!(result.core().verdict(), Verdict::Delegate);
     assert_eq!(result.core().coverage(), Coverage::Full);
 
-    // A `cd -` to an unobserved previous directory leaves the read target
-    // partial; a `cd "$TARGET"` to an unknown directory is modeled fully as a
+    // The call's shell starts with an OLDPWD its runtime left, which the
+    // hook's own environment does not show, so `cd -`, `~-` and `$OLDPWD`
+    // name an unknown directory and the read target stays partial. A
+    // `cd -` where the call's launcher unset OLDPWD fails, so its read never
+    // runs. A `cd "$TARGET"` to an unknown directory is modeled fully as a
     // project read because the trailing path stays inside the project.
     for (command, coverage) in [
         ("cd - && cat src/lib.rs", Coverage::Partial),
+        ("cat ~-/src/lib.rs", Coverage::Partial),
+        ("cat \"$OLDPWD/src/lib.rs\"", Coverage::Partial),
+        (
+            "env -u OLDPWD bash -c 'cd - && cat src/lib.rs'",
+            Coverage::Full,
+        ),
         ("cd \"$TARGET\" && cat src/lib.rs", Coverage::Full),
     ] {
         let result = decide_with(
@@ -287,6 +313,55 @@ fn local_utilities_compose_with_chained_project_reads() {
         );
         assert_eq!(result.core().verdict(), Verdict::Delegate, "{command}");
         assert_eq!(result.core().coverage(), coverage, "{command}");
+    }
+
+    // That directory may lie anywhere, so a delete through it blocks at
+    // core, never as a delete of nothing or of the project. A test or `case`
+    // that leaves the delete to run only where OLDPWD is a literal names it;
+    // a negated or skippable test, a pattern arm, a match `nocasematch`
+    // leaves open to other spellings, and a delete after the `case` name
+    // nothing.
+    let core = factory_ctx(temp.path());
+    for command in [
+        "test \"$OLDPWD\" = /tmp/build && rm -rf \"$OLDPWD\"",
+        "[[ $OLDPWD == /tmp/build ]] && rm -rf \"$OLDPWD\"",
+        "if [ \"$OLDPWD\" = /tmp/build ]; then rm -rf \"$OLDPWD\"; fi",
+        "case $OLDPWD in /tmp/build|/tmp/out) rm -rf \"$OLDPWD\";; esac",
+    ] {
+        let result = decide_with(
+            &call("Bash", json!({"command":command}), &repo),
+            &core,
+            support::fulfill_observation,
+        );
+        assert_eq!(result.core().verdict(), Verdict::Delegate, "{command}");
+        assert_eq!(result.core().coverage(), Coverage::Full, "{command}");
+    }
+    for command in [
+        "cd - && rm -rf ./*",
+        "rm -rf ~-",
+        "rm -rf \"$OLDPWD\"",
+        "! test \"$OLDPWD\" = /tmp/build && rm -rf \"$OLDPWD\"",
+        "test \"$OLDPWD\" = /tmp/build || rm -rf \"$OLDPWD\"",
+        "case $OLDPWD in /tmp/*) rm -rf \"$OLDPWD\";; esac",
+        "case $OLDPWD in /tmp/build) :;; esac; rm -rf \"$OLDPWD\"",
+        "shopt -s nocasematch; case $OLDPWD in /tmp/build) rm -rf \"$OLDPWD\";; esac",
+        "shopt -s nocasematch; [[ $OLDPWD == /tmp/build ]] && rm -rf \"$OLDPWD\"",
+    ] {
+        let result = decide_with(
+            &call("Bash", json!({"command":command}), &repo),
+            &core,
+            support::fulfill_observation,
+        );
+        assert_eq!(result.core().verdict(), Verdict::Block, "{command}");
+        assert_eq!(result.core().coverage(), Coverage::Partial, "{command}");
+        assert!(
+            result
+                .core()
+                .policy_attributions()
+                .iter()
+                .any(|guard| guard.name() == "machine/outside-workspace-delete"),
+            "{command}"
+        );
     }
 }
 
@@ -326,7 +401,7 @@ fn bash_project_filesystem_effects_are_lowered_compositionally() {
             .core()
             .policy_attributions()
             .iter()
-            .any(|guard| guard.name() == "fs-project-root")
+            .any(|guard| guard.name() == "work/project-delete")
     );
 
     for command in [

@@ -4,22 +4,27 @@
 use effinterp_proto::AttrValue;
 
 use crate::builder::PlanBuilder;
-use crate::models::args::FlagSpec;
 use crate::models::common::{Attrs, attrs};
 use crate::resource_transfer::TransferBinding;
-use crate::word::Word;
 
-use super::git_options::{git_operands_known, git_options, git_options_known};
+use super::git_options::{git_operands_known, git_options_known, parsed_effective_flag};
 use super::git_repository::selects_by_discovery;
 use super::{SubCtx, request_attrs};
 
 pub(super) fn remote(builder: &mut PlanBuilder, s: &SubCtx) {
+    let parsed = s.parsed().expect("remote has option tables").args;
+    let operands = s.operands(false);
+    let action = operands.first().and_then(|(_, action)| action.as_literal());
+    if action == Some("prune")
+        && parsed_effective_flag(&parsed, &["-n", "--dry-run"], &["--no-dry-run"])
+    {
+        s.repo_effect(builder, "git.read", Attrs::new());
+        return;
+    }
     s.repo_effect(builder, "git.config_write", Attrs::new());
     record_remote_settings(builder, s);
-    let operands = s.operands(false);
     // `git remote add -f` fetches the new remote as soon as it is added.
-    if operands.first().and_then(|(_, action)| action.as_literal()) == Some("add")
-        && s.scanned(&["-f", "--fetch"]).has(&["-f", "--fetch"])
+    if action == Some("add") && parsed_effective_flag(&parsed, &["-f", "--fetch"], &["--no-fetch"])
     {
         let synced = s.repo_effect_slot(builder, "git.remote_sync", attrs(&[("fetch", true)]));
         let source = s.remote_network(builder, "network.download");
@@ -61,26 +66,10 @@ pub(super) fn remote(builder: &mut PlanBuilder, s: &SubCtx) {
 /// section, so a literal rename adds each earlier recorded setting of the
 /// old remote under the new name.
 fn record_remote_settings(builder: &mut PlanBuilder, s: &SubCtx) {
-    let parsed = git_options(
-        s,
-        &FlagSpec {
-            value_flags: &["-t", "--track", "-m", "--master"],
-            known_flags: &[
-                "-f",
-                "--fetch",
-                "--no-fetch",
-                "--tags",
-                "--no-tags",
-                "--mirror",
-                "--no-mirror",
-                "-v",
-                "--verbose",
-                "--progress",
-                "--no-progress",
-            ],
-            allow_abbreviation: true,
-        },
-    );
+    let parsed = s
+        .parsed()
+        .expect("remote has an option table")
+        .effect_arguments();
     let [(_, action), (_, name), ..] = parsed.operands.as_slice() else {
         return;
     };
@@ -167,52 +156,29 @@ fn record_remote_settings(builder: &mut PlanBuilder, s: &SubCtx) {
 /// remote reaches the URL. Only a literal name and URL are recorded: the
 /// unresolved endpoint a named remote always keeps covers every other form.
 fn record_remote_url(builder: &mut PlanBuilder, s: &SubCtx) {
-    let Some(words) = s
-        .rest
-        .iter()
-        .map(Word::as_literal)
-        .collect::<Option<Vec<_>>>()
-    else {
+    let parsed = s.parsed().expect("remote has option tables").args;
+    let [(_, action), (_, name), (_, url), ..] = parsed.operands.as_slice() else {
         return;
     };
-    let mut operands = Vec::new();
-    let mut variable = "url";
-    let mut words = words.into_iter();
-    match words.next() {
-        Some("add") => {
-            // git-remote(1): `-t <branch>` and `-m <master>` take the next
-            // word; every other `add` option stands alone.
-            while let Some(word) = words.next() {
-                match word {
-                    "-t" | "--track" | "-m" | "--master" => {
-                        words.next();
-                    }
-                    option if option.starts_with('-') => {}
-                    operand => operands.push(operand),
-                }
-            }
-        }
-        Some("set-url") => {
-            for word in words {
-                match word {
-                    "--push" => variable = "pushurl",
-                    "--add" => {}
-                    // `--delete` removes URLs matching a pattern.
-                    option if option.starts_with('-') => return,
-                    operand => operands.push(operand),
-                }
+    let (Some(name), Some(url)) = (name.as_literal(), url.as_literal()) else {
+        return;
+    };
+    let variable = match action.as_literal() {
+        Some("add") => "url",
+        Some("set-url") if !parsed_effective_flag(&parsed, &["--delete"], &["--no-delete"]) => {
+            if parsed_effective_flag(&parsed, &["--push"], &["--no-push"]) {
+                "pushurl"
+            } else {
+                "url"
             }
         }
         _ => return,
-    }
-    let [name, url, ..] = operands.as_slice() else {
-        return;
     };
     let repository = selects_by_discovery(builder, s.ctx, s.globals).then(|| s.repo.clone());
     builder.record_git_config_write(
         crate::builder::GitConfigScope::Local,
         repository,
         Some(format!("remote.{name}.{variable}")),
-        Some((*url).to_string()),
+        Some(url.to_string()),
     );
 }

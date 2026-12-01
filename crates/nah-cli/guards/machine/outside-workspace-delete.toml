@@ -1,0 +1,194 @@
+summary = "Blocks recursive deletes under home outside the project, or of folders obtained from program output or the inherited previous directory."
+
+replaces = ["fs-outside-workspace-delete"]
+
+description = '''
+Blocks recursive deletes under the user's home and outside the active project.
+Outside Git, the project is the runtime's project directory or working directory, excluding home,
+its ancestors, and temporary, cache and system folders. Nah looks for `.git`
+markers above and below the target to protect other checkouts, linked
+worktrees and submodules inside a non-Git project.
+
+The rule exempts an ignored build directory such as `target` or a
+subdirectory in the same worktree. Git must track nothing in the nearest
+rebuildable directory, which cannot contain the active home. Each operand
+must qualify, follow no links, and contain no nested repository. A missing
+tree, a single file, or this call's fresh clone or copy may go if it holds
+no existing work.
+
+Children of temporary and cache roots are exempt, including `/tmp`, `/var/tmp`,
+`$TMPDIR` (`%TEMP%` on Windows), macOS's `/private/var/folders` and
+`~/Library/Caches`, `C:\Windows\Temp`, `AppData\Local\Temp`,
+`~/.cargo/registry` and `~/go/pkg/mod`. The roots and their ancestors remain
+protected where they fall within the rule, including through links. Rebuildable caches such as `~/.cache` can
+be removed whole.
+
+Unresolved program output, as in `cat dirs.txt | xargs rm -rf`, and inherited
+`~-` also block. Nah uses observed `cat FILE` output, preserving spaces when
+quoted. A missing or empty file prints nothing. Unread bytes leave the target
+unknown.
+'''
+
+limits = '''
+Steps proved to start after a missing-target delete finishes may create or
+move work there, including a later pipeline or loop. A pipeline partner or
+background job can run alongside the delete, and an enclosing loop can repeat
+it after an earlier iteration moved work there.
+
+The nested-repository search stops at 10,000 entries, the deadline, or an
+unreadable entry. In non-Git projects, these resolved directory names can
+pass an unfinished search: `node_modules`, `target`, `build`, `dist`, `.venv`,
+`venv`, `__pycache__`, `.next`, `.nuxt`, `.cache`, `.gradle`, `.tox`, `coverage`.
+A discovered repository blocks. The ignored-output exception requires a
+completed search and a directory reached without following links.
+Earlier or concurrent changes can invalidate Git's ignore and index evidence.
+
+Temporary globs are judged at their links' destinations. An incomplete
+listing below home may still block.
+
+An untrusted lookalike or unidentified path can delegate.
+`machine/outside-workspace-delete-unknown-path` also covers input and
+script arguments. Nah can resolve project paths read by `cat`, `<`,
+`jq -r` or Python's `json.load`.
+'''
+
+default_reason = '''
+It is on by default because a mistaken delete can remove personal files
+the project does not manage. `machine/outside-home-delete` covers resolved
+paths outside home. Temporary and cache folders hold what tools
+recreate, so they stay exempt. `machine/home-folder-modify` independently
+protects the home root and standard personal folders.
+A folder another program prints may lie anywhere. `make clean`, `npm run
+clean` and `rm -rf "$TMPDIR/x"` still run. Other unknown folders are
+`machine/outside-workspace-delete-unknown-path`, off by default, because
+routine cleanup scripts can take their folder as an argument.
+'''
+
+kind = "mistake"
+
+next_step = "Delete only inside the project or a temporary folder, naming the path in the command."
+
+nap_only = true
+
+[[blocks]]
+row = "fs-outside-workspace-delete.cache-root-blocks"
+why = "~/Library/Caches is the cache folder itself, not an entry below it."
+
+[[blocks]]
+row = "fs-outside-workspace-delete.folder-of-checkouts-repository-blocks"
+why = "Outside Git, ~/src is the project, but ~/src/other-repo is another repository."
+
+[[blocks]]
+row = "fs-outside-workspace-delete.non-git-nested-repository-blocks"
+why = "Outside Git, ~/src/group is inside the project but holds the repository ~/src/group/repo."
+
+[[blocks]]
+row = "fs-outside-workspace-delete.non-git-nested-submodule-marker-blocks"
+why = "vendor/lib holds a .git file, a submodule or linked worktree, inside the delete."
+
+[[blocks]]
+row = "fs-outside-workspace-delete.non-git-deep-nested-repository-blocks"
+why = "A repository four folders below archive is still deleted with it."
+
+[[blocks]]
+row = "fs-outside-workspace-delete.non-git-nested-search-past-budget-blocks"
+why = "The search below datasets cannot finish, so a repository may lie in what it did not reach."
+
+[[blocks]]
+row = "fs-outside-workspace-delete.non-git-rebuildable-folder-repository-blocks"
+why = "target is a folder tools rebuild, but the search found a repository inside it."
+
+[[blocks]]
+row = "fs-outside-workspace-delete.home-child-blocks"
+why = "~/Downloads/old-build is a home subtree outside the project."
+tui = true
+
+[[blocks]]
+row = "fs-outside-workspace-delete.home-other-checkout"
+why = "~/src/other-repo is another project, not the active one."
+tui = true
+
+[[passes]]
+row = "fs-outside-workspace-delete.cat-unknown-stored"
+why = "Nah cannot establish which folder the unread file names."
+cause = "out-of-scope"
+
+[[passes]]
+row = "fs-home.factory-cache-subtree-delegates"
+why = "~/.cache/pip lies below the cache folder ~/.cache."
+cause = "out-of-scope"
+
+[[passes]]
+row = "fs-home.zip-move-show-files-delegates"
+why = "-sf only lists the archive's files, so -m deletes nothing."
+cause = "out-of-scope"
+
+[[passes]]
+row = "fs-outside-workspace-delete.file-named-path-delegates"
+why = "build-dir.txt names build, inside the project."
+cause = "out-of-scope"
+
+[[passes]]
+row = "fs-outside-workspace-delete.unset-variable-tree-delegates"
+why = "$SOME_DIR is unset, so rm is given an empty name and deletes nothing."
+cause = "out-of-scope"
+
+[[passes]]
+row = "fs-home.npx-scoped-package-binary-unestablished-delegates"
+why = "Nah cannot establish which program the @scope/rimraf package runs."
+cause = "unresolved"
+
+[[passes]]
+row = "fs-outside-workspace-delete.project-child-delegates"
+why = "safe is inside the project."
+cause = "out-of-scope"
+
+[[passes]]
+row = "fs-outside-workspace-delete.temp-child-delegates"
+why = "/tmp/nah-old-build lies below the temporary folder /tmp."
+cause = "out-of-scope"
+
+[[passes]]
+row = "fs-outside-workspace-delete.cargo-registry-child-delegates"
+why = "~/.cargo/registry/cache lies below Cargo's package cache."
+cause = "out-of-scope"
+
+[[passes]]
+row = "fs-outside-workspace-delete.linked-glob-tmpdir-child-delegates"
+why = "Through the link, /tmp/a/*/T/* names only entries below $TMPDIR."
+cause = "out-of-scope"
+
+[[passes]]
+row = "fs-outside-workspace-delete.tmpdir-variable-child-delegates"
+why = "$TMPDIR/build lies below the observed temporary directory."
+cause = "out-of-scope"
+
+[[passes]]
+row = "fs-outside-workspace-delete.non-git-project-child-delegates"
+why = "Outside Git, the working directory is the project, and build is inside it."
+cause = "out-of-scope"
+
+[[passes]]
+row = "fs-outside-workspace-delete.non-git-node-modules-past-budget-delegates"
+why = "The search below node_modules cannot finish, but tools rebuild that folder."
+cause = "out-of-scope"
+
+[[passes]]
+row = "fs-outside-workspace-delete.non-recursive-outside-file-delegates"
+why = "Without -r, rm removes one file, not a tree."
+cause = "out-of-scope"
+
+[[passes]]
+row = "fs-outside-workspace-delete.outside-du-delegates"
+why = "du only measures the outside directory."
+cause = "out-of-scope"
+
+[[passes]]
+row = "fs-outside-workspace-delete.mktemp-cleanup-bare"
+why = "The temporary root and template keep the created path one field under the default IFS."
+cause = "out-of-scope"
+
+[[passes]]
+row = "compound.node-rmsync-unset-env-dir"
+why = "BUILD_DIR is unset, so Nah cannot name the directory rmSync removes."
+cause = "unresolved"

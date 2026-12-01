@@ -478,10 +478,12 @@ fn collect_flags(behavior: &BehaviorDeclaration) -> Result<BTreeMap<String, bool
 
 fn validate_flag(id: &str, name: &str, single_dash_long_flags: bool) -> Result<(), RegistryError> {
     let valid = if let Some(long) = name.strip_prefix("--") {
-        !long.is_empty()
-            && long
-                .chars()
-                .all(|character| character.is_ascii_alphanumeric() || character == '-')
+        long.split('.').all(|segment| {
+            !segment.is_empty()
+                && segment
+                    .chars()
+                    .all(|character| character.is_ascii_alphanumeric() || character == '-')
+        })
     } else if let Some(long) = name.strip_prefix('-') {
         (long.len() == 1
             || single_dash_long_flags
@@ -824,6 +826,12 @@ fn validate_rule(
     }
     for effect in &rule.emit {
         let operation = Operation::new(effect.operation.clone());
+        if effect.archive_project_input.is_some() && effect.operation != "filesystem.read" {
+            return Err(invalid(
+                id,
+                "archive_project_input requires a filesystem read",
+            ));
+        }
         if operation.spec().is_none() {
             return Err(invalid(
                 id,

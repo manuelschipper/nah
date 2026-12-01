@@ -358,7 +358,7 @@ fn collapse_parents(pattern: &str, across_wildcards: bool) -> String {
                 Segment::Descendants => false,
                 Segment::Tokens(tokens) => [".", ".."]
                     .iter()
-                    .all(|name| segment_match(tokens, name, true, &mut 0) == Ok(false)),
+                    .all(|name| segment_match(tokens, name, true, false, &mut 0) == Ok(false)),
             };
             starts.push((result.len(), trailing_separator_len, collapsible));
             result.push_str(segment);
@@ -388,6 +388,7 @@ fn segment_match(
     tokens: &[Token],
     text: &str,
     hidden: bool,
+    fold_case: bool,
     work: &mut usize,
 ) -> Result<bool, GlobError> {
     if tokens.is_empty() {
@@ -397,31 +398,124 @@ fn segment_match(
         return Ok(false);
     }
     let chars: Vec<_> = text.chars().collect();
+    if tokens
+        .iter()
+        .all(|token| !matches!(token, Token::Class { .. }))
+    {
+        return wildcard_match(tokens, &chars, fold_case, work);
+    }
+    segment_program(tokens, &chars, hidden, fold_case, work)
+}
+
+/// [`segment_match`] for a segment without a bracket expression, which a
+/// recursive glob such as `**/*.js` matches against every path a walk
+/// lists. The dynamic program takes one step per token and one per token
+/// and character whatever it finds, so those steps are charged at once, and
+/// a leading dot the program would keep from a wildcard is already settled
+/// by the caller: the text is matched by backtracking to the last star.
+fn wildcard_match(
+    tokens: &[Token],
+    chars: &[char],
+    fold_case: bool,
+    work: &mut usize,
+) -> Result<bool, GlobError> {
+    *work = work.saturating_add(tokens.len().saturating_mul(1 + chars.len()));
+    if *work > crate::RELATION_WORK_LIMIT {
+        return Err(GlobError::Limit);
+    }
+    let (mut token, mut at) = (0, 0);
+    // The last star and the text position it has consumed up to.
+    let mut star = None;
+    while at < chars.len() {
+        match tokens.get(token) {
+            Some(Token::Star) => {
+                star = Some((token, at));
+                token += 1;
+            }
+            Some(Token::Any) => {
+                token += 1;
+                at += 1;
+            }
+            Some(Token::Literal(expected))
+                if if fold_case {
+                    expected.eq_ignore_ascii_case(&chars[at])
+                } else {
+                    *expected == chars[at]
+                } =>
+            {
+                token += 1;
+                at += 1;
+            }
+            _ => match star {
+                Some((star_token, star_at)) => {
+                    star = Some((star_token, star_at + 1));
+                    token = star_token + 1;
+                    at = star_at + 1;
+                }
+                None => return Ok(false),
+            },
+        }
+    }
+    Ok(tokens[token..]
+        .iter()
+        .all(|token| matches!(token, Token::Star)))
+}
+
+/// The dynamic program [`segment_match`] runs over a segment's tokens and
+/// the characters of one path component.
+fn segment_program(
+    tokens: &[Token],
+    chars: &[char],
+    hidden: bool,
+    fold_case: bool,
+    work: &mut usize,
+) -> Result<bool, GlobError> {
     let mut row = vec![false; chars.len() + 1];
     row[0] = true;
     for token in tokens {
-        let mut next = vec![false; row.len()];
         step(work)?;
-        next[0] = matches!(token, Token::Star) && row[0];
+        let mut diagonal = row[0];
+        row[0] = matches!(token, Token::Star) && diagonal;
         for (i, c) in chars.iter().enumerate() {
             step(work)?;
             let wildcard_allowed = !hidden || i != 0 || *c != '.';
-            next[i + 1] = match token {
-                Token::Literal(expected) => row[i] && expected == c,
-                Token::Star => row[i + 1] || wildcard_allowed && next[i],
-                Token::Any => wildcard_allowed && row[i],
+            // The old row at i is the diagonal, and the new row at i is
+            // already available to a star that consumes one more character.
+            let matched = match token {
+                Token::Literal(expected) => {
+                    diagonal
+                        && if fold_case {
+                            expected.eq_ignore_ascii_case(c)
+                        } else {
+                            expected == c
+                        }
+                }
+                Token::Star => row[i + 1] || wildcard_allowed && row[i],
+                Token::Any => wildcard_allowed && diagonal,
                 Token::Class {
                     negated,
                     ranges,
                     classes,
                 } => {
-                    wildcard_allowed
-                        && row[i]
-                        && class_contains(ranges, classes, *c, work)? != *negated
+                    if !wildcard_allowed || !diagonal {
+                        false
+                    } else {
+                        let contained = class_contains(ranges, classes, *c, work)?;
+                        let alternate = if c.is_ascii_uppercase() {
+                            c.to_ascii_lowercase()
+                        } else {
+                            c.to_ascii_uppercase()
+                        };
+                        let contained = contained
+                            || fold_case
+                                && alternate != *c
+                                && class_contains(ranges, classes, alternate, work)?;
+                        contained != *negated
+                    }
                 }
             };
+            diagonal = std::mem::replace(&mut row[i + 1], matched);
         }
-        row = next;
     }
     Ok(row[chars.len()])
 }
@@ -430,10 +524,72 @@ fn segment_match(
 /// exclude leading dots; whole-segment `**` includes hidden descendants.
 /// One call permits 65,536 combined input bytes and 1,048,576 state transitions.
 pub(crate) fn glob_match(pattern: &str, text: &str) -> Result<bool, GlobError> {
-    if pattern.len().saturating_add(text.len()) > 65_536 {
+    if pattern.len().saturating_add(text.len()) > MATCH_BYTE_LIMIT {
         return Err(GlobError::Limit);
     }
     match_namespace(pattern, text, Some('/'), true, true, &mut 0)
+}
+
+/// The most combined pattern and text bytes one glob match reads.
+const MATCH_BYTE_LIMIT: usize = 65_536;
+
+/// Which parts of a filesystem glob may compare ASCII case insensitively.
+/// This is independent of the wildcard grammar and the hidden-entry rule.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FsGlobCase {
+    /// All components use their original case.
+    Sensitive,
+    /// Only whole literal components use case-insensitive filesystem lookup.
+    LiteralComponents,
+    /// The wildcard comparisons themselves are case-insensitive.
+    Insensitive,
+}
+
+/// A filesystem glob parsed once, to match many whole paths as
+/// [`crate::glob_match`] matches each: every answer, limit included, is the
+/// one it gives that path.
+pub struct FsGlob {
+    pattern_len: usize,
+    /// None for a pattern too long to match any path, which is never parsed.
+    parsed: Option<ParsedNamespace>,
+}
+
+impl FsGlob {
+    pub fn new(pattern: &str) -> Self {
+        Self {
+            pattern_len: pattern.len(),
+            parsed: (pattern.len() <= MATCH_BYTE_LIMIT)
+                .then(|| ParsedNamespace::new(pattern, Some('/'), true)),
+        }
+    }
+
+    /// Whether `text` matches; exceeding the match budget is
+    /// [`crate::MatchReason::Limit`], never a silent `false`.
+    pub fn matches(&self, text: &str) -> Result<bool, crate::MatchReason> {
+        self.matches_with_case(text, FsGlobCase::Sensitive, false)
+    }
+
+    /// Match with the requested case comparison policy, without rewriting
+    /// the glob grammar. `include_hidden` admits a leading dot.
+    pub fn matches_with_case(
+        &self,
+        text: &str,
+        case: FsGlobCase,
+        include_hidden: bool,
+    ) -> Result<bool, crate::MatchReason> {
+        let parsed = match &self.parsed {
+            Some(parsed) if self.pattern_len.saturating_add(text.len()) <= MATCH_BYTE_LIMIT => {
+                parsed
+            }
+            _ => return Err(crate::MatchReason::Limit),
+        };
+        parsed
+            .matches_with_case(text, !include_hidden, case, &mut 0)
+            .map_err(|error| match error {
+                GlobError::InvalidPattern => crate::MatchReason::InvalidInput,
+                GlobError::Limit => crate::MatchReason::Limit,
+            })
+    }
 }
 
 pub(crate) fn glob_match_hidden(pattern: &str, text: &str) -> Result<bool, GlobError> {
@@ -441,6 +597,22 @@ pub(crate) fn glob_match_hidden(pattern: &str, text: &str) -> Result<bool, GlobE
         return Err(GlobError::Limit);
     }
     match_namespace(pattern, text, Some('/'), false, true, &mut 0)
+}
+
+pub(crate) fn archive_glob_match(pattern: &str, name: &str) -> Result<bool, GlobError> {
+    if pattern.len().saturating_add(name.len()) > MATCH_BYTE_LIMIT {
+        return Err(GlobError::Limit);
+    }
+    // Archive readers do not share a locale or POSIX bracket extensions.
+    if !pattern.is_ascii()
+        || pattern.contains(['\\', '\0'])
+        || ["[:", "[.", "[="]
+            .iter()
+            .any(|syntax| pattern.contains(syntax))
+    {
+        return Err(GlobError::InvalidPattern);
+    }
+    match_namespace(pattern, name, None, false, false, &mut 0)
 }
 
 pub(crate) fn validate_namespace(
@@ -459,33 +631,146 @@ pub(crate) fn match_namespace(
     recursive: bool,
     work: &mut usize,
 ) -> Result<bool, GlobError> {
-    let segments = parse_namespace(pattern, false, separator, recursive)?;
-    let text: Vec<_> = text.split(|c| Some(c) == separator).collect();
-    let mut row = vec![false; text.len() + 1];
-    row[0] = true;
-    for segment in segments {
-        let mut next = vec![false; row.len()];
-        step(work)?;
-        match segment {
-            Segment::Descendants => {
-                next[0] = row[0];
-                for i in 0..text.len() {
-                    step(work)?;
-                    next[i + 1] = row[i + 1] || next[i];
-                }
+    ParsedNamespace::new(pattern, separator, recursive).matches(text, hidden, work)
+}
+
+/// A namespace glob as [`match_namespace`] parses it, or the parse failure
+/// every match of it reports. Parsing spends no match budget, so parsing
+/// once and matching many texts gives each text the answer and the work
+/// count [`match_namespace`] gives it.
+pub(crate) struct ParsedNamespace {
+    segments: Result<Vec<Segment>, GlobError>,
+    /// The text of each segment that holds only literal characters.
+    literals: Vec<Option<String>>,
+    separator: Option<char>,
+}
+
+impl ParsedNamespace {
+    pub(crate) fn new(pattern: &str, separator: Option<char>, recursive: bool) -> Self {
+        let segments = parse_namespace(pattern, false, separator, recursive);
+        let literals = segments
+            .iter()
+            .flatten()
+            .map(|segment| match segment {
+                Segment::Tokens(tokens) => tokens
+                    .iter()
+                    .map(|token| match token {
+                        Token::Literal(c) => Some(*c),
+                        _ => None,
+                    })
+                    .collect(),
+                Segment::Descendants => None,
+            })
+            .collect();
+        Self {
+            segments,
+            literals,
+            separator,
+        }
+    }
+
+    pub(crate) fn matches(
+        &self,
+        text: &str,
+        hidden: bool,
+        work: &mut usize,
+    ) -> Result<bool, GlobError> {
+        self.matches_with_case(text, hidden, FsGlobCase::Sensitive, work)
+    }
+
+    fn matches_with_case(
+        &self,
+        text: &str,
+        hidden: bool,
+        case: FsGlobCase,
+        work: &mut usize,
+    ) -> Result<bool, GlobError> {
+        let segments = self.segments.as_ref().map_err(|error| *error)?;
+        let text: Vec<_> = match self.separator {
+            Some(separator) => text.split(separator).collect(),
+            None => vec![text],
+        };
+        // The text components the segments so far match a prefix up to,
+        // in order, starting from the empty prefix. Each segment takes one
+        // step, and one per text component, whatever the row holds; those
+        // are charged at once, which passes the limit exactly when one of
+        // them would. Only a component the segment can continue from is
+        // matched.
+        let mut live = vec![0];
+        let per_row = text.len().saturating_add(1);
+        for (segment, literal) in segments.iter().zip(&self.literals) {
+            *work = work.saturating_add(per_row);
+            if *work > crate::RELATION_WORK_LIMIT {
+                return Err(GlobError::Limit);
             }
-            Segment::Tokens(tokens) => {
-                for i in 0..text.len() {
-                    step(work)?;
-                    if row[i] {
-                        next[i + 1] = segment_match(&tokens, text[i], hidden, work)?;
+            match segment {
+                Segment::Descendants => {
+                    if let Some(&first) = live.first() {
+                        live.clear();
+                        live.extend(first..=text.len());
                     }
+                }
+                Segment::Tokens(tokens) => {
+                    let mut kept = 0;
+                    for index in 0..live.len() {
+                        let at = live[index];
+                        if at < text.len()
+                            && match literal {
+                                Some(literal) => literal_match(
+                                    literal,
+                                    tokens.len(),
+                                    text[at],
+                                    hidden,
+                                    case != FsGlobCase::Sensitive,
+                                    work,
+                                )?,
+                                None => segment_match(
+                                    tokens,
+                                    text[at],
+                                    hidden,
+                                    case == FsGlobCase::Insensitive,
+                                    work,
+                                )?,
+                            }
+                        {
+                            live[kept] = at + 1;
+                            kept += 1;
+                        }
+                    }
+                    live.truncate(kept);
                 }
             }
         }
-        row = next;
+        Ok(live.last() == Some(&text.len()))
     }
-    Ok(row[text.len()])
+}
+
+/// [`segment_match`] for a segment of `tokens` literal characters spelling
+/// `literal`, which matches only that text. The dynamic program would take
+/// one step per token and one per token and character of `text` before
+/// answering, so those steps are charged at once: the total, and whether it
+/// passes the limit, are the same.
+fn literal_match(
+    literal: &str,
+    tokens: usize,
+    text: &str,
+    hidden: bool,
+    fold_case: bool,
+    work: &mut usize,
+) -> Result<bool, GlobError> {
+    let answered_unread =
+        tokens == 0 || hidden && text.starts_with('.') && !literal.starts_with('.');
+    if !answered_unread {
+        *work = work.saturating_add(tokens.saturating_mul(1 + text.chars().count()));
+        if *work > crate::RELATION_WORK_LIMIT {
+            return Err(GlobError::Limit);
+        }
+    }
+    Ok(if fold_case {
+        literal.eq_ignore_ascii_case(text)
+    } else {
+        literal == text
+    })
 }
 
 pub(crate) fn glob_witness(pattern: &str, work: &mut usize) -> Result<Option<String>, GlobError> {
@@ -559,4 +844,226 @@ pub(crate) fn validate_contextual_glob(pattern: &str) -> Result<(), GlobError> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The namespace program as a grid of every segment and text component,
+    /// stepping once per cell: what `ParsedNamespace::matches_with_case`
+    /// must answer and charge.
+    fn grid_program(
+        parsed: &ParsedNamespace,
+        text: &str,
+        hidden: bool,
+        work: &mut usize,
+    ) -> Result<bool, GlobError> {
+        let segments = parsed.segments.as_ref().map_err(|error| *error)?;
+        let text: Vec<_> = text.split('/').collect();
+        let mut row = vec![false; text.len() + 1];
+        row[0] = true;
+        for segment in segments {
+            step(work)?;
+            let mut diagonal = std::mem::take(&mut row[0]);
+            if let Segment::Descendants = segment {
+                row[0] = diagonal;
+            }
+            for i in 0..text.len() {
+                step(work)?;
+                let matched = match segment {
+                    Segment::Descendants => row[i + 1] || row[i],
+                    Segment::Tokens(tokens) => {
+                        diagonal && segment_match(tokens, text[i], hidden, false, work)?
+                    }
+                };
+                diagonal = std::mem::replace(&mut row[i + 1], matched);
+            }
+        }
+        Ok(row[text.len()])
+    }
+
+    /// Matching follows only the components a segment can continue from,
+    /// with the grid program's answer and work, including at the limit.
+    #[test]
+    fn namespace_matches_answer_and_charge_as_the_grid_program() {
+        let patterns = [
+            "/repo/**/*.js",
+            "/repo/**",
+            "/repo/*/x",
+            "**/a/**/b",
+            "/a/**/**/c?",
+            "*/*",
+            "/[a-c]*/**/.env",
+            "/repo/src",
+            "",
+        ];
+        let texts = [
+            "/repo/a.js",
+            "/repo/src/lib/a.js",
+            "/repo/.hidden/a.js",
+            "/repo",
+            "/repo/x",
+            "/repo/y/x",
+            "a/b",
+            "a/x/b/y/b",
+            "/a/b/c1",
+            "/b/c/.env",
+            "",
+            "/repo/src",
+        ];
+        for pattern in patterns {
+            let parsed = ParsedNamespace::new(pattern, Some('/'), true);
+            for text in texts {
+                for hidden in [true, false] {
+                    let mut cost = 0;
+                    let answer = grid_program(&parsed, text, hidden, &mut cost);
+                    assert_eq!(
+                        parsed.matches(text, hidden, &mut 0),
+                        answer,
+                        "{pattern} {text} {hidden}"
+                    );
+                    for start in [
+                        crate::RELATION_WORK_LIMIT - cost,
+                        crate::RELATION_WORK_LIMIT - cost + 1,
+                    ] {
+                        let (mut expected, mut charged) = (start, start);
+                        assert_eq!(
+                            parsed.matches(text, hidden, &mut charged),
+                            grid_program(&parsed, text, hidden, &mut expected),
+                            "{pattern} {text} {hidden} {start}"
+                        );
+                        if expected <= crate::RELATION_WORK_LIMIT {
+                            assert_eq!(charged, expected, "{pattern} {text} {hidden}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// A segment without a bracket expression gets the dynamic program's
+    /// answer and work charge, including where that charge passes the limit.
+    #[test]
+    fn wildcard_segments_match_and_charge_as_the_dynamic_program() {
+        let patterns = [
+            "*", "*.js", "?", "a*", "*a*", "*a*b", "a?c", "*?x", ".*", ".?*", "*.*", "x*y*z",
+            "?*?", "é*", "A*.JS",
+        ];
+        let texts = [
+            "", "a", "ab", "abc", "a.js", "x.JS", ".js", ".hidden", "aaab", "axbyz", "xyz",
+            "xayaz", "é", "éa", "acb", "a*c",
+        ];
+        for pattern in patterns {
+            let Ok(segments) = parse_namespace(pattern, false, Some('/'), true) else {
+                panic!("{pattern}");
+            };
+            let [Segment::Tokens(tokens)] = segments.as_slice() else {
+                panic!("{pattern}");
+            };
+            for text in texts {
+                let chars: Vec<_> = text.chars().collect();
+                for (hidden, fold_case) in
+                    [(true, false), (false, false), (true, true), (false, true)]
+                {
+                    // `segment_match` as it was: the program after the
+                    // leading-dot rule.
+                    let program = |work: &mut usize| {
+                        if hidden
+                            && text.starts_with('.')
+                            && !matches!(tokens.first(), Some(Token::Literal('.')))
+                        {
+                            Ok(false)
+                        } else {
+                            segment_program(tokens, &chars, hidden, fold_case, work)
+                        }
+                    };
+                    let mut cost = 0;
+                    let answer = program(&mut cost);
+                    for start in [
+                        0,
+                        crate::RELATION_WORK_LIMIT - cost,
+                        crate::RELATION_WORK_LIMIT - cost + 1,
+                    ] {
+                        let (mut expected, mut charged) = (start, start);
+                        assert_eq!(
+                            segment_match(tokens, text, hidden, fold_case, &mut charged),
+                            program(&mut expected),
+                            "{pattern} {text} {hidden} {fold_case} {start}"
+                        );
+                        if expected <= crate::RELATION_WORK_LIMIT {
+                            assert_eq!(charged, expected, "{pattern} {text} {hidden} {start}");
+                        }
+                    }
+                    assert!(answer.is_ok());
+                }
+            }
+        }
+    }
+
+    /// A literal segment's answer and work charge are the dynamic program's,
+    /// including where that charge first passes the limit.
+    #[test]
+    fn literal_segments_match_and_charge_as_the_dynamic_program() {
+        let long = "x".repeat(700);
+        let literals = ["", "a", ".git", "proj", "é", r"\*", long.as_str()];
+        let texts = [
+            "",
+            "a",
+            "A",
+            ".git",
+            ".a",
+            "proj",
+            "projx",
+            "é",
+            "*",
+            long.as_str(),
+        ];
+        for literal in literals {
+            let Ok(segments) = parse_namespace(literal, false, Some('/'), true) else {
+                panic!("{literal}");
+            };
+            let [Segment::Tokens(tokens)] = segments.as_slice() else {
+                panic!("{literal}");
+            };
+            let spelled: String = tokens
+                .iter()
+                .map(|token| match token {
+                    Token::Literal(c) => *c,
+                    _ => panic!("{literal}"),
+                })
+                .collect();
+            for text in texts {
+                for (hidden, fold_case) in
+                    [(true, false), (false, false), (true, true), (false, true)]
+                {
+                    let mut cost = 0;
+                    let answer = segment_match(tokens, text, hidden, fold_case, &mut cost);
+                    for start in [
+                        0,
+                        crate::RELATION_WORK_LIMIT - cost,
+                        crate::RELATION_WORK_LIMIT - cost + 1,
+                    ] {
+                        let (mut expected, mut charged) = (start, start);
+                        assert_eq!(
+                            literal_match(
+                                &spelled,
+                                tokens.len(),
+                                text,
+                                hidden,
+                                fold_case,
+                                &mut charged
+                            ),
+                            segment_match(tokens, text, hidden, fold_case, &mut expected),
+                            "{literal} {text} {hidden} {start}"
+                        );
+                        if expected <= crate::RELATION_WORK_LIMIT {
+                            assert_eq!(charged, expected, "{literal} {text} {hidden} {start}");
+                        }
+                    }
+                    assert!(answer.is_ok());
+                }
+            }
+        }
+    }
 }

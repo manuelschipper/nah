@@ -14,13 +14,17 @@ use crate::flow::{Descriptor, FlowRef};
 use crate::models::StdinValue;
 use crate::word::Word;
 
+use super::eval::variable_binding::variable_declaration::DeclaredValueAttributes;
 use super::function_definition::FnEntry;
 use super::lex::ShellSpan;
-use super::name_tables::{FunctionBinding, PathBindings};
-use super::observed_producers::{LoopReads, condition_implies};
+use super::name_tables::{AliasDefinition, FunctionBinding, PathBindings};
+use super::observed_producers::{LoopReads, condition_holds, condition_implies};
 use super::parse::ShellItem;
 use super::saturation_memos::SaturationMemos;
-use super::{Converted, MAX_WALK_DEPTH, Redirects, eval};
+use super::working_directory::{
+    DirectoryChoice, DirectoryOutcomes, DirectoryStack, WorkingDirectory,
+};
+use super::{CapturedName, Converted, MAX_WALK_DEPTH, Redirects};
 
 #[derive(Clone)]
 pub(super) struct BranchValue {
@@ -42,6 +46,10 @@ pub(super) struct VarEntry {
     /// Definite literal value; None for symbolic values or assignments that
     /// only run on some paths.
     pub(super) value: Option<String>,
+    /// The literal the latest write stored when that write ran only on some
+    /// paths, under `producers_condition`. A use where that write certainly
+    /// ran reads it (`literal_in_condition`).
+    pub(super) conditional_literal: Option<String>,
     /// Literal values this name may hold, including from conditional writes.
     /// Empty when no literal has been seen. An unknown write (env, command
     /// substitution) does not clear this set: the name may still be one of
@@ -54,6 +62,9 @@ pub(super) struct VarEntry {
     pub(super) word: Option<Word>,
     /// A captured value assigned inside a branch is definite only within it.
     pub(super) word_condition: Option<effinterp_proto::Condition>,
+    /// The latest symbolic assignment's condition, word, and capture origin.
+    /// The joined word above still serves paths that skip the assignment.
+    pub(super) conditional_word: Option<Box<(effinterp_proto::Condition, Word, CapturedName)>>,
     /// Fixed-size identity for the value state used by saturated function
     /// memo keys. Compute it on writes so repeated calls do not copy values.
     pub(super) saturation_key: blake3::Hash,
@@ -79,14 +90,12 @@ pub(super) struct VarEntry {
     pub(super) script_set: bool,
     /// The script may have assigned this name on at least one path.
     pub(super) script_may_set: bool,
-    /// The value was captured from a command substitution whose producer hides
-    /// the program name (`X=$(rev <<< mr)`), so using it as a command head is
-    /// obfuscated. A transparent capture (`X=$(echo rm)`) leaves this false.
-    pub(super) captured_name_hidden: bool,
+    /// How a command substitution established the value it printed.
+    pub(super) captured_name: CapturedName,
     /// Conditional writes of a source-visible literal since the last concealed
     /// value on this path, each with the branch condition it ran under. When
-    /// these conditions cover every path and agree on one literal, a prior
-    /// concealed value is unreachable and its `captured_name_hidden` clears,
+    /// these conditions cover every path and expansion recovers their values,
+    /// a prior concealed value is unreachable and its concealment no longer applies,
     /// including across nested/`elif` branches and `export` assignments that
     /// `branches` cannot represent. A conditional concealing write empties this,
     /// since the concealed value is reachable again on that path.
@@ -94,11 +103,104 @@ pub(super) struct VarEntry {
 }
 
 impl VarEntry {
+    /// A name the script certainly set to `value` at `span`, with nothing
+    /// else known about the write: what an assignment a captured command
+    /// makes holds while the capture's value is read.
+    pub(super) fn assigned_literal(value: String, span: ShellSpan) -> VarEntry {
+        let may = BTreeSet::from([value.clone()]);
+        VarEntry {
+            nameref: false,
+            branches: Vec::new(),
+            saturation_key: super::saturation_memos::variable_saturation_key(
+                Some(&value),
+                &may,
+                None,
+                false,
+                false,
+            ),
+            value: Some(value),
+            may,
+            unresolved_default_override: false,
+            word: None,
+            word_condition: None,
+            conditional_word: None,
+            conditional_literal: None,
+            span,
+            node: None,
+            antecedents: Vec::new(),
+            producers: Vec::new(),
+            producers_condition: None,
+            earlier_producers: Vec::new(),
+            script_set: true,
+            script_may_set: true,
+            captured_name: CapturedName::Visible,
+            transparent_writes: Vec::new(),
+        }
+    }
+
+    /// The literal this name holds where a use runs: its definite value, or
+    /// the latest write's literal where that write certainly ran before the
+    /// use. `held` names what an `&&` chain established beyond the builder's
+    /// condition (`ShellEnv::chain_held`), so `cd DIR && X=1 && use "$X"`
+    /// reads `1`.
+    pub(super) fn literal_in_condition(
+        &self,
+        builder: &PlanBuilder,
+        held: &[effinterp_proto::Condition],
+    ) -> Option<&str> {
+        if let Some(value) = &self.value {
+            return Some(value);
+        }
+        let literal = self.conditional_literal.as_deref()?;
+        let required = self.producers_condition.as_ref()?;
+        condition_holds(builder, held, required).then_some(literal)
+    }
+
+    /// What a use of this binding can read: `saturation_key`, and the
+    /// value its latest write leaves under its condition.
+    pub(super) fn binding_key(&self) -> blake3::Hash {
+        if self.conditional_literal.is_none() && self.conditional_word.is_none() {
+            return self.saturation_key;
+        }
+        let mut hash = blake3::Hasher::new();
+        hash.update(self.saturation_key.as_bytes());
+        if let Some(literal) = &self.conditional_literal {
+            hash.update(&(literal.len() as u64).to_le_bytes());
+            hash.update(literal.as_bytes());
+            if let Some(condition) = &self.producers_condition {
+                hash.update(condition.identity_key().as_bytes());
+            }
+        }
+        if let Some((condition, word, capture)) = self.conditional_word.as_deref() {
+            hash.update(condition.identity_key().as_bytes());
+            super::saturation_memos::hash_word(&mut hash, word);
+            hash.update(&[*capture as u8]);
+        }
+        hash.finalize()
+    }
+
+    pub(super) fn observed_word(
+        &self,
+        builder: &PlanBuilder,
+        held: &[effinterp_proto::Condition],
+    ) -> Option<&Word> {
+        self.assigned_word(builder, held)
+            .map(|(word, _)| word)
+            .or_else(|| self.word_in_condition(builder))
+    }
+
+    pub(super) fn assigned_word(
+        &self,
+        builder: &PlanBuilder,
+        held: &[effinterp_proto::Condition],
+    ) -> Option<(&Word, CapturedName)> {
+        let (required, word, capture) = self.conditional_word.as_deref()?;
+        condition_holds(builder, held, required).then_some((word, *capture))
+    }
+
     pub(super) fn word_in_condition(&self, builder: &PlanBuilder) -> Option<&Word> {
         if let Some(required) = &self.word_condition
-            && !builder
-                .current_condition()
-                .is_some_and(|current| condition_implies(&current, required))
+            && !condition_holds(builder, &[], required)
         {
             return None;
         }
@@ -113,15 +215,30 @@ pub(super) struct DeferredProcess {
     pub(super) stage: u32,
     pub(super) child: Box<ShellEnv>,
     pub(super) condition: Option<effinterp_proto::Condition>,
+    /// The code reads recorded when the body started: every later read runs
+    /// beside it (`PlanBuilder::code_reads_rewritten`).
+    pub(super) code_reads_from: usize,
+    /// The position of the pipeline stage the body is, when it is the
+    /// producer of a compound pipeline: it is walked as that stage, so it
+    /// meets its own changes in order and only its peers' as racing.
+    pub(super) pipeline_stage: Option<usize>,
 }
 
 /// A shell array variable's statically-tracked element lists.
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub(super) enum ArrayValue {
     /// The elements are unknown. Their bytes come from these pending flow
-    /// values when the array was read from one, as `mapfile -u` reads a
-    /// process substitution.
-    Unknown(Vec<FlowRef>),
+    /// values (`read`) when the array was read from one, as `mapfile -u`
+    /// reads a process substitution. `file_lines` marks the lines of a file
+    /// the command names, as `mapfile < FILE` stores them, which the walk
+    /// could not take one by one: a loop over them that runs one as code
+    /// fails closed, as one over `$(cat FILE)` does.
+    Unknown {
+        read: Vec<FlowRef>,
+        file_lines: bool,
+        /// The zsh prompt registrations appended to an unknown list.
+        precmd_tail: Vec<Converted>,
+    },
     Definite(Vec<Converted>),
     Alternatives(Vec<Vec<Converted>>),
 }
@@ -129,7 +246,7 @@ pub(super) enum ArrayValue {
 impl ArrayValue {
     pub(super) fn candidates(&self) -> &[Vec<Converted>] {
         match self {
-            Self::Unknown(_) => &[],
+            Self::Unknown { .. } => &[],
             Self::Definite(value) => std::slice::from_ref(value),
             Self::Alternatives(values) => values,
         }
@@ -138,13 +255,13 @@ impl ArrayValue {
     pub(super) fn definite(&self) -> Option<&Vec<Converted>> {
         match self {
             Self::Definite(value) => Some(value),
-            Self::Unknown(_) | Self::Alternatives(_) => None,
+            Self::Unknown { .. } | Self::Alternatives(_) => None,
         }
     }
 
     pub(super) fn into_candidates(self) -> Vec<Vec<Converted>> {
         match self {
-            Self::Unknown(_) => Vec::new(),
+            Self::Unknown { .. } => Vec::new(),
             Self::Definite(value) => vec![value],
             Self::Alternatives(values) => values,
         }
@@ -153,7 +270,7 @@ impl ArrayValue {
     /// The pending flow values any element's bytes may come from.
     pub(super) fn producers(&self) -> Vec<FlowRef> {
         match self {
-            Self::Unknown(read) => read.clone(),
+            Self::Unknown { read, .. } => read.clone(),
             Self::Definite(_) | Self::Alternatives(_) => self
                 .candidates()
                 .iter()
@@ -171,12 +288,21 @@ type SocketFd = (
     Vec<ProvenanceRef>,
 );
 
-/// Pending flow values written into files, each list with the effect that
-/// writes its file.
-type FiledValues = Rc<RefCell<Vec<(u32, Vec<FlowRef>)>>>;
+/// Values written into a file, and the conditions under which those bytes
+/// were replaced. Modeled outputs require a modeled reader to expose them.
+pub(super) struct FiledValue {
+    pub(super) write: u32,
+    pub(super) values: Vec<FlowRef>,
+    pub(super) replaced_when: Vec<Vec<effinterp_proto::Condition>>,
+    pub(super) modeled: bool,
+}
 
 /// Caller bindings of the names one function call declared local.
 type LocalFrame = HashMap<String, (Option<VarEntry>, Option<ArrayValue>)>;
+
+/// The bytes written to each channel so far, and whether the subject spells
+/// out every one of them (`StdinValue::spelled`); `None` once they are unknown.
+type ChannelBytes = Rc<RefCell<BTreeMap<u32, Option<(Word, bool)>>>>;
 
 #[derive(Clone)]
 pub(super) struct ShellEnv {
@@ -205,14 +331,11 @@ pub(super) struct ShellEnv {
     /// its writes are stated under: after `A && B`, an `||` operand runs at
     /// least whenever `A` failed.
     pub(super) chain_alias: Option<Box<(effinterp_proto::Condition, effinterp_proto::Condition)>>,
-    /// The here-string values and `echo` operands the stages of a command
-    /// substitution pass into its capture, collected for the word the
-    /// substitution expands to.
+    /// The output values the stages of a command substitution pass into its
+    /// capture, collected for the word the substitution expands to.
     pub(super) captured_values: Option<Rc<RefCell<Vec<FlowRef>>>>,
-    /// The operand values `echo` and `printf` wrote into a file, by the
-    /// file's write effect, shared with the child shells. A later read of
-    /// that file is not followed, so it is taken to print them.
-    pub(super) filed_values: FiledValues,
+    /// Values staged commands wrote to files, shared with child shells.
+    pub(super) filed_values: Rc<RefCell<Vec<FiledValue>>>,
     /// The operand values a builtin wrote into a command substitution, which
     /// the captured word now carries (`t=$(echo "$TOKEN")`).
     pub(super) captured_operands: Rc<RefCell<BTreeSet<FlowRef>>>,
@@ -222,6 +345,11 @@ pub(super) struct ShellEnv {
     /// Host-context and transition entries begin exported; shell assignments
     /// preserve the current flag.
     pub(super) exported: BTreeSet<String>,
+    /// Exported names whose export attribute holds only under a condition:
+    /// an `export` that may not have run. A launch where the condition holds
+    /// inherits the value; elsewhere the name may be absent. A name exported
+    /// on every path has no entry.
+    pub(super) export_conditions: HashMap<String, effinterp_proto::Condition>,
     /// Names removed from the inherited environment. They must shadow the
     /// root host context when another host shell is launched.
     pub(super) unexported: BTreeSet<String>,
@@ -236,11 +364,10 @@ pub(super) struct ShellEnv {
     /// environment has none.
     pub(super) attributed: BTreeMap<String, BTreeSet<char>>,
     /// Attributes `declare` gave a variable, which later assignments apply.
-    pub(super) value_attributes: HashMap<String, eval::variable_binding::ValueAttributes>,
+    pub(super) value_attributes: HashMap<String, DeclaredValueAttributes>,
     /// Per active function call, the caller's attributes of each name the
     /// call declared function-scoped, restored when the call returns.
-    pub(super) attribute_frames:
-        Vec<HashMap<String, Option<eval::variable_binding::ValueAttributes>>>,
+    pub(super) attribute_frames: Vec<HashMap<String, Option<DeclaredValueAttributes>>>,
     /// Functions `readonly -f` or `declare -fr` fixed: a later definition of
     /// the name fails and leaves the fixed body in place.
     pub(super) readonly_functions: BTreeSet<String>,
@@ -255,11 +382,21 @@ pub(super) struct ShellEnv {
     pub(super) disabled_builtins: BTreeSet<String>,
     /// `alias NAME=TEXT` definitions, with the offset each definition ends
     /// at: bash expands an alias only in source it reads afterwards.
-    pub(super) aliases: HashMap<String, (String, u32)>,
+    pub(super) aliases: HashMap<String, AliasDefinition>,
     /// Names `alias` bound to text Nah could not read, and whether a
     /// definition's name was itself unreadable, so it may bind any name.
     pub(super) unread_aliases: BTreeSet<String>,
     pub(super) unread_alias_names: bool,
+    /// The shell evaluated unread code, which may have changed its bindings.
+    /// Names the call never assigned can no longer use their initial values.
+    pub(super) unread_source: bool,
+    /// Functions defined when unread code ran, which that code may have
+    /// redefined; a later definition of the name takes it out again.
+    pub(super) functions_unread_code_may_redefine: BTreeSet<String>,
+    /// A word the current command expands holds `${NAME:?}` or `${NAME?}`
+    /// of a name established unset (`Shell::expansion_established_to_fail`),
+    /// so bash reports the error and runs nothing of the command.
+    pub(super) failed_expansion: bool,
     /// Whether this shell expands aliases: POSIX shells always do, bash only
     /// in POSIX mode or after `shopt -s expand_aliases`.
     pub(super) expand_aliases: bool,
@@ -269,15 +406,44 @@ pub(super) struct ShellEnv {
     /// Names whose alias, `hash -p` or function binding differs between the
     /// paths of an earlier branch. A command of such a name runs once per
     /// path; the plain tables hold the last path's binding.
-    pub(super) alias_alternatives: HashMap<String, PathBindings<Option<(String, u32)>>>,
+    pub(super) alias_alternatives: HashMap<String, PathBindings<Option<AliasDefinition>>>,
     pub(super) hash_alternatives: HashMap<String, PathBindings<Option<String>>>,
     pub(super) function_alternatives: HashMap<String, PathBindings<FunctionBinding>>,
-    /// `shopt -s nocaseglob`, whose directory lookup cannot be certified from
-    /// the case-sensitive observation manifest.
+    /// `nocaseglob` and `dotglob` may be on: set by `shopt -s`, by the
+    /// launching shell, or by an option Nah cannot read. Pathname expansion
+    /// then also matches other-case and hidden names
+    /// (`Shell::glob_under_options`).
     pub(super) nocaseglob: bool,
+    /// Established ASCII-only glob ranges; an unknown Bash build or option
+    /// state leaves locale-dependent ranges possible.
+    pub(super) glob_ascii_ranges: bool,
+    pub(super) dotglob: bool,
+    /// `nocasematch` may be on: `case` and `[[` then match a pattern or
+    /// string without case, so a literal one no longer pins what its subject
+    /// holds (`narrow_variable_on_match`).
+    pub(super) nocasematch: bool,
+    /// `nullglob` and `failglob` may be on. A pattern that matches nothing
+    /// then does not stay the word as written: it is removed, or the
+    /// command fails.
+    pub(super) nullglob: bool,
+    pub(super) failglob: bool,
+    /// The shell reading shared by nested lists inside one dialect arm.
+    pub(super) for_list_shell: effinterp_proto::CommandShell,
+    /// Options that change how zsh expands parameters in a loop list.
+    /// `None` means a conditional or computed setting left both readings possible.
+    pub(super) zsh_word_split: Option<bool>,
+    pub(super) zsh_glob_subst: Option<bool>,
+    /// Something may have changed where bash's `source NAME` looks: the
+    /// launching bash's options or `SHELLOPTS`, or a `shopt` naming
+    /// `sourcepath`, `set -o posix` or an option word Nah cannot read in the
+    /// script. A bare name's search is then left unresolved.
+    pub(super) source_search_changed: bool,
     /// `shopt -s lastpipe`, which runs a pipeline's final stage in the
     /// current shell instead of a subshell, so what it binds persists.
     pub(super) lastpipe: bool,
+    /// Job control keeps the last pipeline stage in a subshell.
+    pub(super) job_control: bool,
+    pub(super) noclobber: bool,
     /// Names unset in this shell. Unlike unexported names, these cannot
     /// provide the current shell's tilde expansion.
     pub(super) unset: BTreeSet<String>,
@@ -292,9 +458,8 @@ pub(super) struct ShellEnv {
     /// (`eval::may_change_runtime_home`, or an array assignment to one).
     /// Every later launch states every selector unresolved.
     pub(super) runtime_homes_unknown: bool,
-    /// Arguments of the function call being walked ($1...), or of a
-    /// `sh -c CODE ARG0 ARG1...` shell; None when the positional parameters
-    /// are unknown (top level, or after a `set` with symbolic operands).
+    /// Positional arguments of the shell or function being walked. None when
+    /// the launch supplied no argument facts or a symbolic `set` lost them.
     pub(super) positional: Option<Vec<Converted>>,
     /// `set` changes this shell-wide flag; function and source calls reset it.
     /// None means a conditional call may have reset it.
@@ -302,7 +467,7 @@ pub(super) struct ShellEnv {
     /// Nested source discards restore different argument stacks across Bash versions.
     pub(super) positional_discard_revision: usize,
     /// `$0` of a `sh -c CODE ARG0 ...` shell; None when unknown.
-    pub(super) argv0: Option<Converted>,
+    pub(super) argv0: Option<Rc<Converted>>,
     pub(super) script_source: Option<String>,
     pub(super) source_condition: Option<effinterp_proto::Condition>,
     /// Environment variables already reported read and the value producer for
@@ -314,10 +479,28 @@ pub(super) struct ShellEnv {
     pub(super) captured_cwd: bool,
     /// `set -P` (`set -o physical`) makes every `cd` resolve symlinks.
     pub(super) physical_cd: bool,
+    /// Where the last walked list left the current shell on each exit status.
+    pub(super) directory_outcomes: Option<Box<DirectoryOutcomes>>,
+    /// The control paths that selected each directory in a joined cwd.
+    pub(super) directory_choices: Option<Rc<[DirectoryChoice]>>,
+    /// Directories carried out by conditional returns to this function's caller.
+    pub(super) returned_directory: Option<Box<WorkingDirectory>>,
+    /// The `cd` just walked fails: the host shows its target is no
+    /// directory, so the command's status is failure.
+    pub(super) cd_failed: bool,
+    /// Bash may be in POSIX mode: started with `--posix` or `-o posix`, or
+    /// `posix` in the inherited `SHELLOPTS`, or `set -o posix` (or an option
+    /// word Nah cannot read) since. `POSIXLY_CORRECT` in the environment
+    /// turns it on as well; readers check that variable themselves.
+    pub(super) posix_mode: bool,
+    /// Saved working directories below the current directory, with `~1` first.
+    pub(super) dir_stack: DirectoryStack,
     /// `set -a` (`set -o allexport`) exports every variable bound from then
     /// on, as `set -a; . ./.env; set +a` loads a file for the programs that
     /// follow.
     pub(super) allexport: bool,
+    /// `set -x` traces expanded commands and assignments to standard error.
+    pub(super) xtrace: bool,
     /// Something set earlier may read back a variable bound later: `set -x`
     /// or `set -v` reports each command the shell runs, or each line it
     /// reads, on standard error; a trap's action runs after later commands,
@@ -339,12 +522,19 @@ pub(super) struct ShellEnv {
     pub(super) descriptor_values: Vec<(Word, Descriptor)>,
     /// Original coprocess endpoints close in explicit subshells; saved copies survive.
     pub(super) coprocess_fds: Vec<Descriptor>,
+    /// The `if` (its group and end) whose condition the command being walked
+    /// is, alone: the `then` arm runs only where that command succeeded.
+    pub(super) if_condition: Option<(u32, u32)>,
     pub(super) redirections: Vec<crate::flow::Redirection>,
     pub(super) deferred: Vec<DeferredProcess>,
-    pub(super) channel_bytes: Rc<RefCell<BTreeMap<u32, Option<Word>>>>,
+    pub(super) channel_bytes: ChannelBytes,
     /// The exact resource selection written to each channel so far: `None`
     /// once a second writer, or a writer printing no exact selection, used it.
     pub(super) channel_selections: Rc<RefCell<BTreeMap<u32, Option<u32>>>>,
+    /// The `while read` loop that reads each channel's printed paths one by
+    /// one, judged by what its body deletes of them once the deferred
+    /// process writing the channel is walked (`Shell::finish_deferred`).
+    pub(super) channel_item_loops: Rc<RefCell<BTreeMap<u32, super::loop_values::PrintedItemLoop>>>,
     /// The channel this shell's stdout is, when it runs as a deferred process.
     pub(super) stdout_channel: Option<u32>,
     pub(super) stdin: Option<StdinValue>,
@@ -380,9 +570,11 @@ pub(super) struct ShellEnv {
     pub(super) active: Vec<(String, u32, Rc<Vec<ShellItem>>)>,
     /// Background launches crossed since entering the current shell.
     pub(super) background_depth: u32,
+    pub(super) jobs: super::job_values::JobValues,
+    pub(super) pid_output: super::job_values::PidOutput,
     /// Writes after the current enclosing construct, seen only by jobs that
     /// can outlive it. Foreground commands still read their ordered inputs.
-    pub(super) background_followup: Rc<super::item_walk::LaterWrites>,
+    pub(super) background_followup: Rc<super::race_probe::LaterWrites>,
     /// A function call's own redirections, opened around its body before it
     /// runs, keyed by the calling command's source and span; the command
     /// takes them back instead of opening them again.
@@ -433,6 +625,88 @@ pub(super) struct DispatchStdin {
 }
 
 impl ShellEnv {
+    /// An unmodeled array mutation loses the element order but can retain
+    /// producers of values it may have left in the array.
+    pub(super) fn forget_array_elements(&mut self, name: Option<&str>) {
+        let forget = |array: &mut ArrayValue| {
+            *array = ArrayValue::Unknown {
+                read: array.producers(),
+                file_lines: matches!(
+                    array,
+                    ArrayValue::Unknown {
+                        file_lines: true,
+                        ..
+                    }
+                ),
+                precmd_tail: Vec::new(),
+            };
+        };
+        if let Some(name) = name {
+            if let Some(array) = self.arrays.get_mut(name) {
+                forget(array);
+            }
+        } else {
+            self.arrays.values_mut().for_each(forget);
+        }
+    }
+
+    pub(super) fn keeps_last_pipeline_stage(&self) -> bool {
+        self.lastpipe && !self.job_control
+    }
+
+    /// Record that `name` is exported: on every path when `condition` is
+    /// `None`, otherwise only where it holds. A name already exported on
+    /// every path stays so, and a second condition widens the first.
+    pub(super) fn mark_exported(
+        &mut self,
+        name: &str,
+        condition: Option<effinterp_proto::Condition>,
+    ) {
+        let everywhere = self.exported.contains(name) && !self.export_conditions.contains_key(name);
+        self.exported.insert(name.to_string());
+        match condition {
+            None => {
+                self.export_conditions.remove(name);
+            }
+            Some(_) if everywhere => {}
+            Some(condition) => {
+                let held = self
+                    .export_conditions
+                    .entry(name.to_string())
+                    .or_insert_with(|| condition.clone());
+                if *held != condition {
+                    *held = effinterp_proto::Condition::Widened;
+                }
+            }
+        }
+    }
+
+    /// Whether `name`, which the shell exports, is certainly in the
+    /// environment of a launch here.
+    pub(super) fn export_holds(&self, builder: &PlanBuilder, name: &str) -> bool {
+        let Some(required) = self.export_conditions.get(name) else {
+            return true;
+        };
+        effinterp_proto::Condition::compose(
+            builder.current_condition().iter().chain(&self.chain_held),
+        )
+        .is_some_and(|current| condition_implies(&current, required))
+    }
+
+    /// A directory change went where the walk cannot name.
+    pub(super) fn forget_cwd(&mut self) {
+        self.dir_stack = DirectoryStack::unknown();
+        self.directory_choices = None;
+        self.captured_cwd = false;
+        self.cwd_known = false;
+        self.cwd = None;
+        self.cwd_resource = Some(crate::value::unresolved_resource("filesystem"));
+        self.cwd_node = None;
+        self.source_cwd = None;
+        self.runtime_cwd = None;
+        self.physical_depth = None;
+    }
+
     /// Whether `name` may run something other than its builtin on some path:
     /// a function or alias defines it here or on one branch already walked,
     /// or the builtin may be disabled.
@@ -447,10 +721,14 @@ impl ShellEnv {
     /// Aliases a nested read (`source`, `eval`, an alias's own text) defined
     /// ended in that read's buffer. The caller's source continues after the
     /// command that started the read, so they take effect from its end.
-    pub(super) fn anchor_new_aliases(&mut self, before: &HashMap<String, (String, u32)>, end: u32) {
+    pub(super) fn anchor_new_aliases(
+        &mut self,
+        before: &HashMap<String, AliasDefinition>,
+        end: u32,
+    ) {
         for (name, definition) in &mut self.aliases {
             if before.get(name) != Some(definition) {
-                definition.1 = end;
+                definition.end = end;
             }
         }
     }
@@ -479,6 +757,8 @@ impl ShellEnv {
             both: false,
             read_effect: None,
             write_effect: None,
+            alternative_reads: (0, 0),
+            alternative_writes: (0, 0),
         });
     }
 
@@ -493,6 +773,8 @@ impl ShellEnv {
                     both: false,
                     read_effect: None,
                     write_effect: None,
+                    alternative_reads: (0, 0),
+                    alternative_writes: (0, 0),
                 }),
         );
     }
@@ -502,6 +784,8 @@ impl ShellEnv {
         self.channel_bytes = Rc::new(RefCell::new(channels));
         let selections = self.channel_selections.borrow().clone();
         self.channel_selections = Rc::new(RefCell::new(selections));
+        let item_loops = self.channel_item_loops.borrow().clone();
+        self.channel_item_loops = Rc::new(RefCell::new(item_loops));
         let memos = self.saturation_memos.borrow().clone();
         self.saturation_memos = Rc::new(RefCell::new(memos));
     }

@@ -5,6 +5,17 @@
 // worktree's target/ small. Add new integration tests as modules below and run
 // one module with `cargo test -p nah-corpus --test suite <module>::`.
 
+// These tests use Unix shell and Git fixtures with Nah's real hook.
+#[cfg(unix)]
+mod false_block_rate;
 mod guard_floor;
 mod guard_knowledge;
 mod harness;
+#[cfg(unix)]
+mod hook_rows;
+mod legacy_import;
+mod machine_wide_folders;
+mod pytest_collection;
+#[cfg(unix)]
+mod session_replay;
+mod unread_step_invariant;

@@ -1,14 +1,13 @@
 use super::accumulation::push_composed_boundary;
 use super::budget::all_domains;
+use super::call_edge::edge_has_constructor_fact;
+use super::call_resolution_evidence::push_linker_boundary;
 use super::function::enter_function_with_assurance;
 use super::instance::{
     MAX_INSTANCE_DEPTH, callback_target, class_entry, imports_function, imports_type, instance_at,
     instance_attrs, receiver_matches_type, resolve_exact_class, type_ref_name, value_from_ref,
 };
-use super::{
-    BoundaryOccurrence, Composition, CompositionWalk, InstanceEnv, ReceiverContext,
-    is_constructor_fact, push_linker_boundary,
-};
+use super::{BoundaryOccurrence, Composition, CompositionWalk, InstanceEnv, ReceiverContext};
 use crate::dispatch::DispatchVia;
 use crate::linker::Resolution;
 use crate::module::{ModuleFile, ModuleRegistry};
@@ -148,7 +147,7 @@ pub(super) fn lifecycle_match(
     receiver: Option<&ResolvedObject>,
     state: &LifecycleState,
 ) -> Option<LifecycleMatch> {
-    let method = (!is_constructor_fact(edge))
+    let method = (!edge_has_constructor_fact(edge))
         .then(|| edge.callee.rsplit('.').next().unwrap_or(&edge.callee));
     let ty = if method.is_none() {
         edge.result_type()
@@ -475,7 +474,7 @@ pub(super) fn apply_lifecycle(
     env: &mut InstanceEnv,
 ) -> bool {
     bind_edge_result(importer, edge, env);
-    if is_constructor_fact(edge)
+    if edge_has_constructor_fact(edge)
         && let Some(ty) = edge.result_type().cloned()
         && let Some(origin) =
             module_binding_origin(importer, edge, 0).or_else(|| edge.origin_for_result(0))

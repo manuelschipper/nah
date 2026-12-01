@@ -9,10 +9,11 @@
 
 use tree_sitter::Node;
 
-use crate::control_flow::{Catch, Exn, Frontier, Graph, Jump, Symbol};
+use crate::control_flow::{Catch, ControlGraph, ControlJump, Exn, Frontier, Symbol};
 use crate::lang::tree_sitter_nodes::{named_children, node_span, node_text};
 
-pub(super) fn build(graph: &mut Graph, statements: &[Node], source: &str) {
+/// Give each potentially throwing operation an exception edge before body effects are attached.
+pub(super) fn build_php_control_flow(graph: &mut ControlGraph, statements: &[Node], source: &str) {
     graph.enable_exceptions();
     let mut builder = PhpControlFlowBuilder {
         at: graph.entry(),
@@ -22,11 +23,11 @@ pub(super) fn build(graph: &mut Graph, statements: &[Node], source: &str) {
     for statement in statements {
         builder.node(*statement);
     }
-    builder.graph.jump(builder.at, Jump::Return);
+    builder.graph.jump(builder.at, ControlJump::Return);
 }
 
 struct PhpControlFlowBuilder<'g, 's> {
-    graph: &'g mut Graph,
+    graph: &'g mut ControlGraph,
     at: Frontier,
     source: &'s str,
 }
@@ -81,7 +82,7 @@ impl PhpControlFlowBuilder<'_, '_> {
 
     /// A jump that names how many enclosing loops it leaves; only one level
     /// is modeled.
-    fn level_jump(&mut self, node: Node, jump: Jump) {
+    fn level_jump(&mut self, node: Node, jump: ControlJump) {
         if named_children(node).is_empty() {
             self.graph.jump(self.at, jump);
         } else {
@@ -353,7 +354,7 @@ impl PhpControlFlowBuilder<'_, '_> {
                     .graph
                     .pop_cleanup()
                     .into_iter()
-                    .partition(|(_, jump)| *jump == Jump::Throw);
+                    .partition(|(_, jump)| *jump == ControlJump::Throw);
                 self.at = normal;
                 self.join_with(pending.iter().map(|(from, _)| *from).collect());
                 self.field(finally, "body");
@@ -371,11 +372,11 @@ impl PhpControlFlowBuilder<'_, '_> {
             }
             "return_statement" => {
                 self.children(node);
-                self.graph.jump(self.at, Jump::Return);
+                self.graph.jump(self.at, ControlJump::Return);
                 self.at = None;
             }
-            "break_statement" => self.level_jump(node, Jump::Break(None)),
-            "continue_statement" => self.level_jump(node, Jump::Continue(None)),
+            "break_statement" => self.level_jump(node, ControlJump::Break(None)),
+            "continue_statement" => self.level_jump(node, ControlJump::Continue(None)),
             "throw_expression" => {
                 self.children(node);
                 let thrown = php_throw_exn(node, self.source, self.graph);
@@ -421,7 +422,7 @@ fn collect_php_types(node: Node, source: &str, out: &mut Vec<String>, depth: u32
     }
 }
 
-fn php_catch(clause: Node, source: &str, graph: &mut Graph) -> Catch {
+fn php_catch(clause: Node, source: &str, graph: &mut ControlGraph) -> Catch {
     if !global_exception_names(clause, graph) {
         return Catch::Unknown;
     }
@@ -440,7 +441,7 @@ fn php_catch(clause: Node, source: &str, graph: &mut Graph) -> Catch {
     Catch::names(symbols)
 }
 
-fn php_throw_exn(node: Node, source: &str, graph: &mut Graph) -> Exn {
+fn php_throw_exn(node: Node, source: &str, graph: &mut ControlGraph) -> Exn {
     let Some(expr) = named_children(node).into_iter().next() else {
         return Exn::Unknown;
     };
@@ -461,7 +462,7 @@ fn php_throw_exn(node: Node, source: &str, graph: &mut Graph) -> Exn {
     }
 }
 
-fn global_exception_names(mut node: Node, graph: &mut Graph) -> bool {
+fn global_exception_names(mut node: Node, graph: &mut ControlGraph) -> bool {
     while let Some(parent) = node.parent() {
         if !graph.scan_step() {
             return false;

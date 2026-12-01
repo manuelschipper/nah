@@ -5,18 +5,45 @@
 //! inspect the host, or dispatch on guard names.
 
 use std::cell::OnceCell;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, HashMap};
 
-use nah_proto::ctx::{AbsolutePath, Ctx, Platform, PolicyCtx};
+use nah_proto::ctx::{AbsolutePath, Ctx, Platform};
 use nah_proto::effect_annotation::EffectAnnotation;
 use nah_proto::observation::{
-    Observation, ObservationQuery, ObservationValue, Observed, PathObservation, Root, RootKind,
+    ArchiveMember, Observation, ObservationQuery, ObservationValue, Observed, PathObservation,
+    Root, RootKind,
 };
 use nah_proto::runtime_protection::SelfProtectionProjection;
 
+/// Returns the archive member listing for the exact requested archive and ZIP-only mode.
+pub(crate) fn observed_archive_members<'a>(
+    observation: &'a Observation,
+    archive: &str,
+    zip_only: bool,
+) -> Option<&'a [ArchiveMember]> {
+    observation
+        .facts()
+        .iter()
+        .find_map(|fact| match (fact.query(), fact.value()) {
+            (
+                ObservationQuery::ArchiveMembers {
+                    archive: asked,
+                    zip_only: asked_zip_only,
+                    ..
+                },
+                ObservationValue::ArchiveMembers {
+                    observed: Observed::Ok { value },
+                },
+            ) if asked.as_str() == archive && *asked_zip_only == zip_only => Some(value.as_slice()),
+            _ => None,
+        })
+}
+
+/// Index of a resource expression and realm within this plan view.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub(crate) struct ResourceId(u32);
 
+/// Whether path evidence concerns the directory entry or the target reached through a link.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub(crate) enum PathSelection {
     Entry,
@@ -44,78 +71,100 @@ impl From<effinterp_proto::BoundaryClass> for BoundaryClass {
     }
 }
 
+/// Borrowed resource expression and execution realm, without rendering or deduplication.
 pub(crate) struct IndexedResource<'a> {
+    /// The typed resource expression from the engine plan.
     pub(crate) expression: &'a effinterp_proto::ResourceExpr,
+    /// Execution realm of the resource expression.
     pub(crate) realm: &'a effinterp_proto::ExecutionRealm,
 }
 
+/// Host authority for path classification, derived from context and the decision observation.
 pub(crate) struct AuthorityContext {
     platform: Platform,
     home: AbsolutePath,
     workspace_roots: Vec<AbsolutePath>,
     observed_roots: Vec<Root>,
-    trusted_roots: Vec<AbsolutePath>,
     critical_paths: Vec<AbsolutePath>,
     installed_executables: Vec<AbsolutePath>,
-    policy: PolicyCtx,
+    managed_runtimes: Vec<String>,
 }
 
 impl AuthorityContext {
-    fn new(
+    /// Derives host authority from the decision context, observed roots and self-protection projection.
+    pub(crate) fn new(
         ctx: &Ctx,
         observation: &Observation,
         self_protection: &SelfProtectionProjection,
-    ) -> Result<Self, nah_proto::ctx::CtxError> {
+    ) -> Self {
         let observed_roots = crate::annotate::observed_roots(observation);
         let workspace_roots = observed_roots
             .iter()
             .filter(|root| root.kind() == RootKind::Project)
             .map(|root| root.path().clone())
             .collect();
-        let trusted_roots = ctx
-            .trust()
-            .trusted_roots()
-            .iter()
-            .map(|root| root.path().clone())
-            .collect();
-        let policy = nah_proto::ctx::derive_policy_ctx(ctx, observation)?
-            .policy_ctx()
-            .clone();
-        Ok(Self {
-            platform: ctx.platform(),
+        let platform = ctx.platform();
+        let standard_programs =
+            nah_proto::labels::lexical_path::installed_binary_paths(ctx.home().as_str(), platform);
+        let mut installed_executables = self_protection.installed_executables().to_vec();
+        installed_executables.extend(observation.facts().iter().filter_map(|fact| {
+            let (
+                ObservationQuery::Path { requested, .. },
+                ObservationValue::Path {
+                    observed: Observed::Ok { value },
+                },
+            ) = (fact.query(), fact.value())
+            else {
+                return None;
+            };
+            let realpath = value.realpath()?;
+            (realpath.as_str() != requested
+                && value.target_kind().unwrap_or(value.kind())
+                    == nah_proto::observation::PathKind::File
+                && standard_programs.contains(requested))
+            .then(|| realpath.clone())
+        }));
+        installed_executables.sort();
+        installed_executables.dedup();
+        Self {
+            platform,
             home: ctx.home().clone(),
             workspace_roots,
             observed_roots,
-            trusted_roots,
             critical_paths: self_protection.protected_paths().to_vec(),
-            installed_executables: self_protection.installed_executables().to_vec(),
-            policy,
-        })
+            installed_executables,
+            managed_runtimes: self_protection.managed_runtimes().to_vec(),
+        }
     }
 
+    /// The host path platform used for classification and resource binding.
     pub(crate) const fn platform(&self) -> Platform {
         self.platform
     }
 
+    /// The home directory of the deciding host.
     pub(crate) fn home(&self) -> &AbsolutePath {
         &self.home
     }
 
+    /// Project and other roots established by the decision observation.
     pub(crate) fn observed_roots(&self) -> &[Root] {
         &self.observed_roots
     }
 
-    pub(crate) fn trusted_roots(&self) -> &[AbsolutePath] {
-        &self.trusted_roots
-    }
-
+    /// Paths protected by the runtime self-protection projection.
     pub(crate) fn critical_paths(&self) -> &[AbsolutePath] {
         &self.critical_paths
     }
 
-    /// The deciding nah executable's own paths; see `SelfProtectionProjection`.
+    /// The deciding binary's paths and targets of observed standard installs.
     pub(crate) fn installed_executables(&self) -> &[AbsolutePath] {
         &self.installed_executables
+    }
+
+    /// The runtimes this machine's managed install runs Nah for.
+    pub(crate) fn managed_runtimes(&self) -> &[String] {
+        &self.managed_runtimes
     }
 
     fn validate_indexes(&self) {
@@ -124,31 +173,24 @@ impl AuthorityContext {
                 .iter()
                 .any(|root| root.kind() == RootKind::Project && root.path() == workspace)
         }));
-        debug_assert_eq!(
-            self.trusted_roots.iter().collect::<BTreeSet<_>>().len(),
-            self.trusted_roots.len()
-        );
-        debug_assert!(
-            self.policy
-                .enabled_shipped_guards()
-                .windows(2)
-                .all(|guards| guards[0] < guards[1])
-        );
     }
 }
 
-struct EffectIndex {
+struct EffectIndex<'a> {
     exact: BTreeMap<String, Vec<usize>>,
     family: BTreeMap<String, Vec<usize>>,
     executions: BTreeMap<effinterp_proto::ExecutionNodeRef, Vec<usize>>,
+    ids: HashMap<&'a effinterp_proto::EffectId, usize>,
 }
 
-impl EffectIndex {
-    fn new(plan: &effinterp_proto::Plan) -> Self {
+impl<'a> EffectIndex<'a> {
+    fn new(plan: &'a effinterp_proto::Plan) -> Self {
         let mut exact = BTreeMap::<String, Vec<usize>>::new();
         let mut family = BTreeMap::<String, Vec<usize>>::new();
         let mut executions = BTreeMap::<effinterp_proto::ExecutionNodeRef, Vec<usize>>::new();
+        let mut ids = HashMap::with_capacity(plan.effects.len());
         for (index, effect) in plan.effects.iter().enumerate() {
+            ids.entry(&effect.id).or_insert(index);
             let operation = effect.operation.as_str();
             exact.entry(operation.to_owned()).or_default().push(index);
             executions.entry(effect.execution).or_default().push(index);
@@ -168,6 +210,7 @@ impl EffectIndex {
             exact,
             family,
             executions,
+            ids,
         }
     }
 }
@@ -231,10 +274,14 @@ impl<'a> ResourceIndex<'a> {
     }
 }
 
+/// Execution node with borrowed context for resolving resource expressions in its own realm.
 pub(crate) struct ExecutionBinding<'a> {
     node: &'a effinterp_proto::ExecutionNode,
+    /// Working directory expression for this execution, if supplied.
     pub(crate) cwd: Option<&'a effinterp_proto::ResourceExpr>,
+    /// Environment bindings for this execution; a missing value denotes an unset binding.
     pub(crate) environment: &'a BTreeMap<String, Option<effinterp_proto::ResourceExpr>>,
+    /// Execution realm of the bound node.
     pub(crate) realm: &'a effinterp_proto::ExecutionRealm,
 }
 
@@ -341,11 +388,15 @@ impl CausalIndex {
     }
 }
 
+/// Indexes one validated plan and its immutable decision observation for the bridge.
 pub(crate) struct PlanView<'a> {
     plan: &'a effinterp_proto::Plan,
+    entry_shell_order: OnceCell<Option<effinterp_engine::ShellCommandOrder>>,
+    entry_shell_positions: OnceCell<crate::bridge::EntryShellPositions>,
+    execution_owners: OnceCell<crate::bridge::ExecutionOwners>,
     observation: &'a Observation,
     authority: AuthorityContext,
-    effects: EffectIndex,
+    effects: EffectIndex<'a>,
     resources: ResourceIndex<'a>,
     executions: ExecutionIndex<'a>,
     boundaries: BoundaryIndex,
@@ -353,18 +404,19 @@ pub(crate) struct PlanView<'a> {
     annotations: Vec<OnceCell<EffectAnnotation>>,
     observed_paths: BTreeMap<&'a str, &'a Observed<PathObservation>>,
     /// The link-following listing of a path whose own observation follows no
-    /// link because a move names it.
+    /// link because a move or a delete names it.
     followed_paths: BTreeMap<&'a str, &'a Observed<PathObservation>>,
 }
 
 impl<'a> PlanView<'a> {
+    /// Builds indexes over the validated plan and its bound host observation once per conversion.
     pub(crate) fn new(
         plan: &'a effinterp_proto::Plan,
         observation: &'a Observation,
         context: &'a Ctx,
         self_protection: &SelfProtectionProjection,
-    ) -> Result<Self, nah_proto::ctx::CtxError> {
-        let authority = AuthorityContext::new(context, observation, self_protection)?;
+    ) -> Self {
+        let authority = AuthorityContext::new(context, observation, self_protection);
         let mut observed_paths = BTreeMap::new();
         let mut followed_paths = BTreeMap::new();
         for fact in observation.facts() {
@@ -383,6 +435,9 @@ impl<'a> PlanView<'a> {
         authority.validate_indexes();
         let view = Self {
             plan,
+            entry_shell_order: OnceCell::new(),
+            entry_shell_positions: OnceCell::new(),
+            execution_owners: OnceCell::new(),
             observation,
             authority,
             effects: EffectIndex::new(plan),
@@ -395,7 +450,7 @@ impl<'a> PlanView<'a> {
             followed_paths,
         };
         view.validate_indexes();
-        Ok(view)
+        view
     }
 
     fn validate_indexes(&self) {
@@ -453,14 +508,45 @@ impl<'a> PlanView<'a> {
         }
     }
 
+    /// The original validated engine plan, borrowed without projection.
     pub(crate) fn plan(&self) -> &'a effinterp_proto::Plan {
         self.plan
     }
 
+    /// The parsed ordering of the entry execution if it is a supported shell subject.
+    pub(crate) fn entry_shell_order(&self) -> Option<&effinterp_engine::ShellCommandOrder> {
+        self.entry_shell_order
+            .get_or_init(|| {
+                crate::bridge::parsed_shell_order(self.plan, self.plan.execution_graph.entry)
+            })
+            .as_ref()
+    }
+
+    /// Lazily computed entry-shell command positions derived from the plan.
+    pub(crate) fn entry_shell_positions(&self) -> &crate::bridge::EntryShellPositions {
+        self.entry_shell_positions
+            .get_or_init(|| crate::bridge::EntryShellPositions::new(self))
+    }
+
+    /// The branch conditions each record of the plan runs under.
+    pub(crate) fn execution_owners(&self) -> &crate::bridge::ExecutionOwners {
+        self.execution_owners
+            .get_or_init(|| crate::bridge::ExecutionOwners::new(self))
+    }
+
+    /// Host authority used by the view for resource and effect annotations.
     pub(crate) fn authority(&self) -> &AuthorityContext {
         &self.authority
     }
 
+    /// Drop the observed project roots, for startup code: it runs from a
+    /// directory, and so a project, unknown when it is written.
+    pub(crate) fn forget_roots_for_startup_code(&mut self) {
+        self.authority.observed_roots.clear();
+        self.authority.workspace_roots.clear();
+    }
+
+    /// Effects matching exactly the supplied operation name, in plan order.
     pub(crate) fn effects_exact(
         &self,
         operation: &str,
@@ -473,10 +559,24 @@ impl<'a> PlanView<'a> {
             .map(|index| &self.plan.effects[*index])
     }
 
+    /// The effect `id` names. Label queries ask it once per path an effect
+    /// selects, so it is looked up rather than searched for.
+    pub(crate) fn effect_with_id(
+        &self,
+        id: &effinterp_proto::EffectId,
+    ) -> Option<&'a effinterp_proto::Effect> {
+        self.effects
+            .ids
+            .get(id)
+            .map(|index| &self.plan.effects[*index])
+    }
+
+    /// Every effect paired with its position in the plan.
     pub(crate) fn effects(&self) -> impl Iterator<Item = (usize, &'a effinterp_proto::Effect)> {
         self.plan.effects.iter().enumerate()
     }
 
+    /// Plan effect indices matching exactly the supplied operation name.
     pub(crate) fn effect_indices_exact(&self, operation: &str) -> impl Iterator<Item = usize> + '_ {
         self.effects
             .exact
@@ -486,6 +586,7 @@ impl<'a> PlanView<'a> {
             .copied()
     }
 
+    /// Plan effect indices in the operation family, including its dotted descendants.
     pub(crate) fn effect_indices_family(&self, family: &str) -> impl Iterator<Item = usize> + '_ {
         self.effects
             .family
@@ -495,6 +596,7 @@ impl<'a> PlanView<'a> {
             .copied()
     }
 
+    /// Effects attributed to the specified execution node, in plan order.
     pub(crate) fn effects_for_execution(
         &self,
         execution: effinterp_proto::ExecutionNodeRef,
@@ -507,14 +609,17 @@ impl<'a> PlanView<'a> {
             .map(|index| &self.plan.effects[*index])
     }
 
+    /// Plan-view resource ID for the effect at the supplied plan index.
     pub(crate) fn effect_resource_id(&self, index: usize) -> ResourceId {
         self.resources.effects[index]
     }
 
+    /// The resource expression and realm for a plan-view-local resource ID.
     pub(crate) fn resource(&self, id: ResourceId) -> &IndexedResource<'a> {
         &self.resources.resources[id.0 as usize]
     }
 
+    /// Plan-view resource ID for a causal occurrence that carries a resource expression.
     pub(crate) fn occurrence_resource_id(
         &self,
         id: &effinterp_proto::OccurrenceId,
@@ -522,14 +627,17 @@ impl<'a> PlanView<'a> {
         self.resources.occurrences.get(id).copied()
     }
 
+    /// Execution binding indexed by the engine execution-node reference.
     pub(crate) fn execution(&self, id: effinterp_proto::ExecutionNodeRef) -> &ExecutionBinding<'a> {
         &self.executions.bindings[id.0 as usize]
     }
 
+    /// Every execution binding paired with its position in the execution graph.
     pub(crate) fn executions(&self) -> impl Iterator<Item = (usize, &ExecutionBinding<'a>)> {
         self.executions.bindings.iter().enumerate()
     }
 
+    /// Subject-derived matcher bindings for each execution, using the deciding host platform.
     pub(crate) fn matcher_bindings(
         &self,
     ) -> BTreeMap<effinterp_proto::ExecutionNodeRef, effinterp_proto::Bindings> {
@@ -546,6 +654,7 @@ impl<'a> PlanView<'a> {
             .collect()
     }
 
+    /// First incoming non-cycle execution edge in plan order, if one exists.
     pub(crate) fn parent_edge(
         &self,
         id: effinterp_proto::ExecutionNodeRef,
@@ -554,12 +663,14 @@ impl<'a> PlanView<'a> {
             .map(|index| &self.plan.execution_graph.edges[index])
     }
 
+    /// Every boundary paired with its position in the engine plan.
     pub(crate) fn boundaries(
         &self,
     ) -> impl Iterator<Item = (usize, &'a effinterp_proto::Boundary)> {
         self.plan.boundaries.iter().enumerate()
     }
 
+    /// Boundaries whose stated affected domains include the supplied name.
     pub(crate) fn boundaries_in_domain(
         &self,
         domain: &str,
@@ -572,6 +683,7 @@ impl<'a> PlanView<'a> {
             .map(|index| &self.plan.boundaries[*index])
     }
 
+    /// Causal occurrence identified by the engine occurrence ID, if the graph carries it.
     pub(crate) fn causal_node(
         &self,
         id: &effinterp_proto::OccurrenceId,
@@ -583,6 +695,7 @@ impl<'a> PlanView<'a> {
             .map(|index| &graph.nodes[*index])
     }
 
+    /// Causal occurrences attributed to the specified execution node.
     pub(crate) fn occurrences_for_execution(
         &self,
         execution: effinterp_proto::ExecutionNodeRef,
@@ -597,6 +710,7 @@ impl<'a> PlanView<'a> {
         })
     }
 
+    /// Causal edges whose source is the specified occurrence.
     pub(crate) fn outgoing_edges(
         &self,
         id: &effinterp_proto::OccurrenceId,
@@ -611,6 +725,7 @@ impl<'a> PlanView<'a> {
         })
     }
 
+    /// Causal edges whose destination is the specified occurrence.
     pub(crate) fn incoming_edges(
         &self,
         id: &effinterp_proto::OccurrenceId,
@@ -625,6 +740,17 @@ impl<'a> PlanView<'a> {
         })
     }
 
+    /// The members the host listed of the archive file at `archive`, when it
+    /// could read them, and with `zip_only` when it is a ZIP file.
+    pub(crate) fn archive_members(
+        &self,
+        archive: &str,
+        zip_only: bool,
+    ) -> Option<&'a [nah_proto::observation::ArchiveMember]> {
+        observed_archive_members(self.observation, archive, zip_only)
+    }
+
+    /// Successful path observation for the exact spelling requested by the plan.
     pub(crate) fn observed_path(&self, requested: &str) -> Option<&'a PathObservation> {
         match self.observed_paths.get(requested) {
             Some(Observed::Ok { value }) => Some(value),
@@ -661,6 +787,16 @@ impl<'a> PlanView<'a> {
         self.observed_path(requested)
     }
 
+    /// The listing of `requested` that follows links: the second listing the
+    /// plan asked for beside a no-follow one, or else its own observation,
+    /// which names a link it went through only if it followed links.
+    pub(crate) fn followed_listing(&self, requested: &str) -> Option<&'a PathObservation> {
+        match self.followed_paths.get(requested) {
+            Some(Observed::Ok { value }) => Some(value),
+            _ => self.observed_path(requested),
+        }
+    }
+
     /// The observation of the entry at `path`, whether the plan asked for
     /// it by that spelling or by one that resolves to it through a directory
     /// link (`/tmp/x` for `/private/tmp/x`).
@@ -673,6 +809,39 @@ impl<'a> PlanView<'a> {
                     _ => None,
                 })
         })
+    }
+
+    /// The case rule observed for a path's entry or its canonical spelling.
+    pub(crate) fn path_identity(
+        &self,
+        path: &str,
+    ) -> nah_proto::labels::lexical_path::PathIdentity {
+        let observed = self
+            .observed_entry(path)
+            .or_else(|| {
+                self.observed_paths
+                    .values()
+                    .find_map(|observed| match observed {
+                        Observed::Ok { value }
+                            if value.realpath().is_some_and(|real| real.as_str() == path) =>
+                        {
+                            Some(value)
+                        }
+                        _ => None,
+                    })
+            })
+            .or_else(|| {
+                let bound = nah_proto::action::pattern_bound(path);
+                if bound.len() == path.len() {
+                    return None;
+                }
+                let parent = crate::observation_request::parent_directory(bound)?;
+                self.observed_entry(parent)
+            });
+        nah_proto::labels::lexical_path::PathIdentity::new(
+            self.authority.platform(),
+            observed.and_then(PathObservation::folds_case),
+        )
     }
 
     /// Whether some observation shows a directory at `path`, by the
@@ -688,6 +857,7 @@ impl<'a> PlanView<'a> {
         })
     }
 
+    /// Whether the exact requested path has an observation error, not merely an absent observation.
     pub(crate) fn path_unavailable(&self, requested: &str) -> bool {
         matches!(
             self.observed_paths.get(requested),
@@ -695,6 +865,7 @@ impl<'a> PlanView<'a> {
         )
     }
 
+    /// Lazily computed annotation for an effect at its original plan index.
     pub(crate) fn annotation(&self, index: usize) -> &EffectAnnotation {
         self.annotations[index].get_or_init(|| self.compute_annotation(&self.plan.effects[index]))
     }
@@ -706,6 +877,7 @@ impl<'a> PlanView<'a> {
             .collect()
     }
 
+    /// Computes an annotation for a synthetic effect outside the plan effect index.
     pub(crate) fn annotate_synthetic(&self, effect: &effinterp_proto::Effect) -> EffectAnnotation {
         self.compute_annotation(effect)
     }
@@ -725,8 +897,8 @@ impl<'a> PlanView<'a> {
                     crate::annotate::PathLabelContext {
                         platform: self.authority.platform(),
                         home: self.authority.home(),
-                        trusted_roots: self.authority.trusted_roots(),
                         critical_paths: self.authority.critical_paths(),
+                        view: self,
                     },
                     None,
                 );
@@ -740,8 +912,7 @@ impl<'a> PlanView<'a> {
                 runtime_cli: crate::annotate::process_protection::annotate_process_with_authority(
                     self.plan,
                     effect,
-                    self.authority.home(),
-                    self.authority.platform(),
+                    self.authority.managed_runtimes(),
                 ),
             },
             _ => EffectAnnotation::default(),

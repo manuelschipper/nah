@@ -2,6 +2,7 @@
 //! destinations.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use effinterp_proto::{
     AttrValue, CausalAssurance, CausalReason, Condition, ConditionKind, CoverageLevel, EffectId,
@@ -14,9 +15,9 @@ use super::{
 };
 use crate::{
     Assertion, ByteFlowAssurance, ByteFlowEdgeKind, Closure, EffectRelationship, Endpoint,
-    Evaluator, NO_LABELS, ObservationBinding, ObservedPathKind, Outcome, PortKind, PortScope,
-    Projection, Query, QueryLimits, Refusal, ResourcePredicate, RouteProvenance, TextPredicate,
-    Traversal, Unknown, Witness,
+    Evaluator, FlowAbsence, NO_LABELS, ObservationBinding, ObservedPathKind, Outcome, PortKind,
+    PortScope, Projection, Query, QueryLimits, Refusal, ResourcePredicate, RouteProvenance,
+    TextPredicate, Traversal, Unknown, Witness,
 };
 
 #[test]
@@ -39,6 +40,7 @@ fn flows_return_routes_and_prove_absence_only_when_complete() {
         destination: upload(),
         traversal,
         provenance,
+        absence: FlowAbsence::CausalCoverage,
     };
     let host = || Endpoint::Value(TextPredicate::Equals("evil.example".into()));
 
@@ -101,6 +103,7 @@ fn byte_flow_enforces_edge_assurance_realm_and_success_path() {
         destination: upload.clone(),
         traversal,
         provenance: RouteProvenance::Any,
+        absence: FlowAbsence::CausalCoverage,
     };
     let graph = plan.causality.graph.as_mut().unwrap();
     let read_id = graph.nodes[10].id.clone();
@@ -326,6 +329,7 @@ fn byte_flow_qualifies_state_transitions_and_exact_aliases() {
             edges: all_byte_edges(),
         },
         provenance: RouteProvenance::Any,
+        absence: FlowAbsence::CausalCoverage,
     };
     assert!(matches!(
         evaluate(&plan, flow("filesystem.write", "filesystem.read")),
@@ -429,7 +433,7 @@ fn effect_bindings_join_flow_endpoints_and_related_effects() {
         closure: Some(Closure::DomainFullOrBoundaryFree {
             domain: "filesystem".into(),
         }),
-        assertion: Box::new(Assertion::All {
+        assertion: Arc::new(Assertion::All {
             assertions: vec![
                 Assertion::Flow {
                     source: Endpoint::EffectBinding {
@@ -444,6 +448,7 @@ fn effect_bindings_join_flow_endpoints_and_related_effects() {
                         edges: all_byte_edges(),
                     },
                     provenance: RouteProvenance::Any,
+                    absence: FlowAbsence::CausalCoverage,
                 },
                 Assertion::Not {
                     assertion: Box::new(Assertion::RelatedEffect {
@@ -502,6 +507,7 @@ fn effect_bindings_join_flow_endpoints_and_related_effects() {
         destination: Endpoint::Value(TextPredicate::Any),
         traversal: Traversal::OccurrencePath,
         provenance: RouteProvenance::Any,
+        absence: FlowAbsence::CausalCoverage,
     });
     assert!(matches!(invalid.validate(), Err(Refusal::InvalidInput(_))));
 }
@@ -525,7 +531,7 @@ fn port_endpoints_select_typed_ports_of_the_bound_call() {
         closure: Some(Closure::DomainFullOrBoundaryFree {
             domain: "filesystem".into(),
         }),
-        assertion: Box::new(Assertion::Flow {
+        assertion: Arc::new(Assertion::Flow {
             source: Endpoint::EffectBinding {
                 name: "read".into(),
             },
@@ -535,6 +541,7 @@ fn port_endpoints_select_typed_ports_of_the_bound_call() {
                 edges: all_byte_edges(),
             },
             provenance: RouteProvenance::Any,
+            absence: FlowAbsence::CausalCoverage,
         }),
     };
     let same = || PortScope::SameExecution {
@@ -621,6 +628,7 @@ fn port_endpoints_select_typed_ports_of_the_bound_call() {
         destination: Endpoint::Value(TextPredicate::Any),
         traversal: Traversal::OccurrencePath,
         provenance: RouteProvenance::Any,
+        absence: FlowAbsence::CausalCoverage,
     });
     assert!(matches!(
         outside_byte_flow.validate(),
@@ -687,7 +695,7 @@ fn transfer_destinations_count_where_a_bound_move_sends_its_content() {
         closure: Some(Closure::DomainFullOrBoundaryFree {
             domain: "filesystem".into(),
         }),
-        assertion: Box::new(Assertion::TransferDestinations {
+        assertion: Arc::new(Assertion::TransferDestinations {
             binding: "moved".into(),
             count,
             destination,

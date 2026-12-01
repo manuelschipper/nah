@@ -1,0 +1,133 @@
+{
+  "schema": "effinterp/model/v1",
+  "identity": "blake3:f4dbdd8d5c67edab71b512ffe3d507c1de138016c2494c3c95c200f054a47fe9",
+  "provenance": {
+    "author": "human",
+    "sources": [
+      {
+        "uri": "fixture:tests/fixtures/model_tranche/tranche_sources.json#p18b/messaging/redis-benchmark@v1",
+        "digest": "blake3:e9b900ce7e8df254457a5c0080aea761ee60aeeae10ef4d29d65a51c38139b98"
+      }
+    ]
+  },
+  "applicability": {
+    "platforms": [
+      {
+        "kind": "any"
+      }
+    ],
+    "versions": [
+      {
+        "target": "redis-benchmark",
+        "requirement": "reviewed-exact-surface@2026-08-26"
+      }
+    ]
+  },
+  "assurance": "fixture_verified",
+  "evidence": {
+    "fixtures": [
+      {
+        "kind": "fact_assertions",
+        "name": "p18b/messaging/redis-benchmark@v1",
+        "path": "../../tests/fixtures/model_tranche/redis-benchmark.json",
+        "digest": "blake3:cc38920dec970788c044f259d78fc3f51fcd65a43f1324b8b0cfd872147eea35"
+      }
+    ],
+    "negative_tests": [
+      {
+        "name": "redis-benchmark-near-name-does-not-activate",
+        "subject": {
+          "kind": "exec",
+          "argv": [
+            "redis-benchmark-not-the-command",
+            "-q"
+          ],
+          "cwd": "/work"
+        },
+        "absent_operations": [
+          "network.request"
+        ],
+        "absent_boundaries": [
+          "unrecognized_arguments"
+        ]
+      }
+    ],
+    "mutation_tests": [
+      {
+        "name": "p18b/messaging/redis-benchmark@v1-drop-effect",
+        "mutation": "drop_first_effect"
+      }
+    ],
+    "expected_facts": [
+      "network.request"
+    ],
+    "expected_boundaries": [
+      "unrecognized_arguments"
+    ]
+  },
+  "entries": [
+    {
+      "kind": "command",
+      "id": "p18b/messaging/redis-benchmark@v1",
+      "commands": [
+        "redis-benchmark"
+      ],
+      "fragments": [],
+      "flags": [
+        {
+          "names": [
+            "-q"
+          ],
+          "takes_value": false
+        }
+      ],
+      "positionals": [],
+      "mutually_exclusive": [],
+      "effects": [
+        {
+          "source": {
+            "kind": "argument",
+            "index": 0
+          },
+          "when": {
+            "flag_present": [],
+            "flag_absent": [],
+            "flag_value_present": [],
+            "flag_value_absent": [],
+            "max_operands": 0,
+            "reads_stdin": false
+          },
+          "skip_literals": [],
+          "emit": [
+            {
+              "operation": "network.request",
+              "resource": {
+                "kind": "network",
+                "host": {
+                  "kind": "literal",
+                  "value": "localhost"
+                }
+              },
+              "attributes": {},
+              "modality": "may"
+            }
+          ]
+        }
+      ],
+      "invocations": [],
+      "bindings": [],
+      "unsupported": {
+        "reason": "unrecognized_arguments",
+        "class": "unmodeled",
+        "domains": [
+          "network",
+          "process"
+        ],
+        "unknown_flags": true,
+        "extra_operands": true
+      },
+      "subcommands": [],
+      "modes": []
+    }
+  ]
+}

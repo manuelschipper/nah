@@ -35,11 +35,8 @@ DARK_INK = (0xEF, 0xE8, 0xDA)
 DARK_SOFT = (0xAD, 0xA3, 0x94)
 
 DESCRIPTION = (
-    "nah is a guard that sits in your coding agent's hook path and reads "
-    "tool calls before they run. It blocks the calls it can prove are "
-    "disasters — deterministically, in milliseconds, with no LLM — and "
-    "leaves everything else to your normal approval flow. One Rust binary. "
-    "When a guard you need is missing, your agent can write it."
+    "nah checks calls that reach a coding-agent hook for work loss and other "
+    "dangers. Session memory can follow effects across calls. No LLM."
 )
 
 os.makedirs(OUT_DIR, exist_ok=True)
@@ -54,7 +51,6 @@ INLINE_ASSETS = {
     "{{ASSET_HAM_BED}}": ("ham-bed.data-url", 2),
     "{{ASSET_HAM_NAH}}": ("ham-nah.data-url", 2),
     "{{ASSET_LG_HERMES}}": ("lg-hermes.data-url", 2),
-    "{{ASSET_LG_FACTORY}}": ("lg-factory.data-url", 2),
     "{{ASCIINEMA_PLAYER_JS}}": ("asciinema-player.min.js", 1),
 }
 for marker, (filename, expected) in INLINE_ASSETS.items():
@@ -181,7 +177,7 @@ head = f"""<!doctype html>
 <meta property="og:url" content="https://nahguard.ai/">
 <meta property="og:title" content="{title}">
 <meta property="og:description" content="{DESCRIPTION}">
-<meta property="og:image" content="https://nahguard.ai/og.png?v=2">
+<meta property="og:image" content="https://nahguard.ai/og.png?v=3">
 <meta property="og:image:width" content="1200">
 <meta property="og:image:height" content="630">
 <meta name="twitter:card" content="summary_large_image">
@@ -266,7 +262,7 @@ def generated_guard_docs():
         )
 
     # Public docs must reflect shipped defaults, not the deploy user's local
-    # disabled or custom guards. A temporary HOME gives the CLI fresh state.
+    # disabled guards. A temporary HOME gives the CLI fresh state.
     with tempfile.TemporaryDirectory(prefix="nah-homepage-guards-") as home:
         env = os.environ.copy()
         env["HOME"] = home
@@ -284,21 +280,23 @@ def generated_guard_docs():
         )
 
     prefix = "Built-in:\n\n"
-    custom_marker = "\nCustom:\n"
-    if not result.stdout.startswith(prefix) or custom_marker not in result.stdout:
+    if not result.stdout.startswith(prefix):
         raise RuntimeError("nah docs guards returned an unexpected document shape")
-    built_in = result.stdout[len(prefix):].split(custom_marker, 1)[0].strip()
-    guard_count = len(re.findall(r"(?m)^# [a-z0-9-]+$", built_in))
-    default_on_count = len(re.findall(r"(?m)^Default: enabled$", built_in))
-    if guard_count == 0:
-        raise RuntimeError("nah docs guards returned no built-in guards")
-    if default_on_count == 0 or default_on_count > guard_count:
+    built_in = result.stdout[len(prefix):].strip()
+    groups = re.findall(r"(?m)^# [a-z0-9-]+: (\d+) of (\d+) rules on$", built_in)
+    guard_count = len(groups)
+    defaults = re.findall(r"(?m)^Default: (on|off)$", built_in)
+    rule_count = len(defaults)
+    default_on_count = defaults.count("on")
+    if not groups or rule_count != sum(int(total) for _, total in groups) or (
+        default_on_count != sum(int(on) for on, _ in groups)
+    ):
         raise RuntimeError("nah docs guards returned invalid default metadata")
 
     # The CLI renders each guard as a standalone document heading. Demote
     # those headings beneath the website page title.
     built_in = re.sub(r"(?m)^# ", "## ", built_in)
-    return f"# Guards\n\n{built_in}\n", guard_count, default_on_count
+    return f"# Guards\n\n{built_in}\n", guard_count, rule_count, default_on_count
 
 
 def word_mark(color, height=40):
@@ -442,7 +440,7 @@ def page_shell(page_title, eyebrow, body_html, description, path, current):
 <meta property="og:url" content="https://nahguard.ai{path}">
 <meta property="og:title" content="{page_title} · nah">
 <meta property="og:description" content="{description}">
-<meta property="og:image" content="https://nahguard.ai/og.png?v=2">
+<meta property="og:image" content="https://nahguard.ai/og.png?v=3">
 <meta name="twitter:card" content="summary_large_image">
 <meta name="theme-color" media="(prefers-color-scheme: light)" content="#FAF6EC">
 <meta name="theme-color" media="(prefers-color-scheme: dark)" content="#1A1714">
@@ -523,17 +521,15 @@ PAGES.append(render_doc(
 ))
 
 # /docs/guards/ from the exact compiled catalog, under fresh default state
-guard_docs, guard_count, default_on_count = generated_guard_docs()
+guard_docs, guard_count, rule_count, default_on_count = generated_guard_docs()
 PAGES.append(render_doc(
     guard_docs, "docs/guards/index.html", "NAH(1) · GUARDS", "docs",
 ))
 
 for marker, value in [
     ("{{GUARD_COUNT}}", guard_count),
+    ("{{RULE_COUNT}}", rule_count),
     ("{{DEFAULT_ON_COUNT}}", default_on_count),
-    # The hero names four runtimes on wide screens and two on narrow ones.
-    ("{{MORE_RUNTIMES_LONG}}", len(RUNTIME_LABELS) - 4),
-    ("{{MORE_RUNTIMES_SHORT}}", len(RUNTIME_LABELS) - 2),
 ]:
     if doc.count(marker) != 1:
         raise RuntimeError(f"expected one homepage marker {marker}")
@@ -588,6 +584,6 @@ open(f"{OUT_DIR}/sitemap.xml", "w").write(
 
 print(
     f"index.html {len(doc)} bytes · og.png · title {title!r} · 2 favicons · "
-    f"{wasm_note} · {default_on_count}/{guard_count} guards default on · "
+    f"{wasm_note} · {default_on_count}/{rule_count} rules default on · "
     f"{len(PAGES)} docs/news pages"
 )

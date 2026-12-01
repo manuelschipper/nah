@@ -320,7 +320,9 @@ fn imported_class_name(file: &ModuleFile, name: &str) -> Option<String> {
     }
 }
 
-fn find_import<'a>(file: &'a ModuleFile, local: &str) -> Option<&'a ImportBinding> {
+/// A binding for `local` in a module: eager (import-time) bindings first, then
+/// scoped ones (function-local imports) — a name bound at module scope wins.
+pub(crate) fn find_import<'a>(file: &'a ModuleFile, local: &str) -> Option<&'a ImportBinding> {
     file.summary
         .imports
         .iter()

@@ -1,8 +1,9 @@
-use super::accumulation::push_bound_composed_effect;
+use super::accumulation::{push_bound_composed_effect, remove_composed_occurrence};
 use super::*;
+use crate::linker::Resolution;
 use effinterp_engine::{
-    CallResult, FunctionEntry, Lang, ModuleSummary, RUST_DEFERRED_COMMAND, ScopeKey, Summary,
-    ValueArgument, ValueOrigin, merge_arguments, module_summaries, positional_arguments,
+    CallResult, FunctionEntry, ImportBinding, Lang, ModuleSummary, RUST_DEFERRED_COMMAND, ScopeKey,
+    Summary, ValueArgument, ValueOrigin, merge_arguments, module_summaries, positional_arguments,
 };
 use effinterp_proto::{
     Boundary, BoundaryClass, BoundaryScope, Domain, ExecutionRealm, Modality, Operation,

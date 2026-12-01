@@ -1,4 +1,5 @@
-//! Installs and removes nah's shared Antigravity PreToolUse hook.
+//! Installs and removes nah's shared Antigravity hook: its PreToolUse
+//! handler decides and its PostToolUse handler settles session memory.
 
 use std::path::{Path, PathBuf};
 
@@ -24,7 +25,7 @@ pub(crate) fn mutate_antigravity_hook(
     policy: FailurePolicy,
 ) -> Result<RuntimeMutation, String> {
     let platform = live_state::host_platform();
-    let path = live_state::home(platform).and_then(|home| {
+    let path = live_state::session_home(platform).and_then(|home| {
         if install {
             let executable = std::env::current_exe()
                 .map_err(|_| "nah-executable-path-unavailable".to_owned())?;
@@ -41,10 +42,8 @@ pub(crate) fn mutate_antigravity_hook(
     ))
 }
 
-pub(crate) fn antigravity_hook_status() -> Result<RuntimeHookStatus, String> {
-    let platform = live_state::host_platform();
-    let home = live_state::home(platform)?;
-    let paths = AntigravityHookPaths::new(&home);
+pub(crate) fn antigravity_hook_status(home: &AbsolutePath) -> Result<RuntimeHookStatus, String> {
+    let paths = AntigravityHookPaths::new(home);
     reject_hook_symlinks(&paths)?;
     let config = load_antigravity_hooks(&paths.hooks)?;
     let Some(configured) = config.get(HOOK_NAME) else {
@@ -67,10 +66,10 @@ pub(crate) fn antigravity_hook_status() -> Result<RuntimeHookStatus, String> {
     }
 }
 
-pub(crate) fn antigravity_self_protection_paths() -> Result<Vec<PathBuf>, String> {
-    let platform = live_state::host_platform();
-    let home = live_state::home(platform)?;
-    Ok(vec![AntigravityHookPaths::new(&home).hooks])
+pub(crate) fn antigravity_self_protection_paths(
+    home: &AbsolutePath,
+) -> Result<Vec<PathBuf>, String> {
+    Ok(vec![AntigravityHookPaths::new(home).hooks])
 }
 
 fn install_antigravity_hook(
@@ -164,33 +163,45 @@ fn load_antigravity_hooks(path: &Path) -> Result<Value, String> {
     read_hook_json_object(path, &ANTIGRAVITY_HOOKS_READ_ERRORS)
 }
 
+/// Antigravity has no setting for what a failed hook does. The post-call
+/// hook runs with `--settle`, since only Antigravity 1.5.4 and later name
+/// the event in its input.
 fn desired_antigravity_hook(executable: &Path, policy: FailurePolicy) -> Result<Value, String> {
-    let executable = executable
-        .to_str()
-        .ok_or_else(|| "invalid-nah-executable-path".to_owned())?;
-    let command = if cfg!(windows) {
-        format!(
-            "\"{executable}\" hook antigravity run{}",
-            policy.command_suffix()
-        )
-    } else {
-        format!(
-            "{} hook antigravity run{}",
-            quote_posix_shell_word(executable),
-            policy.command_suffix()
-        )
-    };
     Ok(json!({
         "enabled": true,
         "PreToolUse": [{
             "matcher": HOOK_MATCHER,
             "hooks": [{
                 "type": "command",
-                "command": command,
+                "command": antigravity_command(executable, policy.command_suffix())?,
                 "timeout": 5
+            }]
+        }],
+        "PostToolUse": [{
+            "matcher": HOOK_MATCHER,
+            "hooks": [{
+                "type": "command",
+                "command": antigravity_command(executable, " --settle")?,
+                "timeout": 10
             }]
         }]
     }))
+}
+
+/// The shell command Antigravity runs for a Nah hook: `nah hook antigravity
+/// run` and `suffix`.
+fn antigravity_command(executable: &Path, suffix: &str) -> Result<String, String> {
+    let executable = executable
+        .to_str()
+        .ok_or_else(|| "invalid-nah-executable-path".to_owned())?;
+    Ok(if cfg!(windows) {
+        format!("\"{executable}\" hook antigravity run{suffix}")
+    } else {
+        format!(
+            "{} hook antigravity run{suffix}",
+            quote_posix_shell_word(executable)
+        )
+    })
 }
 
 fn is_owned_antigravity_hook(definition: &Value) -> bool {
@@ -218,7 +229,10 @@ fn is_fail_closed(definition: &Value) -> bool {
 }
 
 fn is_owned_antigravity_command(command: &str) -> bool {
-    let command = command.strip_suffix(" --fail-closed").unwrap_or(command);
+    let command = command
+        .strip_suffix(" --fail-closed")
+        .or_else(|| command.strip_suffix(" --settle"))
+        .unwrap_or(command);
     let Some(executable) = command.strip_suffix(" hook antigravity run") else {
         return false;
     };

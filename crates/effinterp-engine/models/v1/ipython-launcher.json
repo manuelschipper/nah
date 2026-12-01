@@ -1,6 +1,6 @@
 {
   "schema": "effinterp/model/v1",
-  "identity": "blake3:4bab06d46d62735082b457c742be88d9bc9b80233eeee687749d327d3c592a1b",
+  "identity": "blake3:cef6e880addc5315617f2e337fb19b3991bd4303afb89ac57751a4f458b840b4",
   "provenance": {
     "author": "llm_drafted",
     "sources": [
@@ -70,9 +70,41 @@
         "options": [
           {
             "names": [
-              "-c"
+              "-c",
+              "--c",
+              "--InteractiveShellApp.code_to_run",
+              "--TerminalIPythonApp.code_to_run"
             ],
             "class": "inline_source",
+            "attachment": "separate"
+          },
+          {
+            "names": [
+              "-m",
+              "--m",
+              "--InteractiveShellApp.module_to_run",
+              "--TerminalIPythonApp.module_to_run"
+            ],
+            "class": "module_selector",
+            "attachment": "separate"
+          },
+          {
+            "names": [
+              "--autocall",
+              "--cache-size",
+              "--colors",
+              "--config",
+              "--ext",
+              "--gui",
+              "--ipython-dir",
+              "--log-level",
+              "--logappend",
+              "--logfile",
+              "--profile",
+              "--profile-dir",
+              "--theme"
+            ],
+            "class": "value",
             "attachment": "separate"
           },
           {
@@ -99,10 +131,22 @@
               "--quick",
               "--simple-prompt",
               "--no-autoindent",
-              "--no-confirm-exit"
+              "--no-confirm-exit",
+              "--show-config",
+              "--show-config-json",
+              "-i",
+              "--i"
             ],
             "class": "inert",
             "attachment": "separate"
+          },
+          {
+            "names": [
+              "--pylab",
+              "--matplotlib"
+            ],
+            "class": "inert",
+            "attachment": "either"
           }
         ],
         "operands": [

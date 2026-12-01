@@ -1,17 +1,20 @@
-//! Disclosed environment reads: which environment values a pipeline stage's
-//! standard output carries to the transcript. A builtin that copies its
-//! operands to stdout (`echo`, `printf`) and a program that prints its standard
-//! input disclose the variables those values expanded from, where the stage's
-//! stdout sink is the invocation's own; the `environment.read` effect is then
-//! marked `output: stdout`.
+//! Mark environment reads whose values reach the transcript or a trace file.
+//! Ordinary output follows the stage's stream through redirections, local
+//! files, and captures. Tracing also has an explicit file destination.
 
-use effinterp_proto::{Port, ResourceExpr, ResourceIdentity};
+use std::collections::HashMap;
+
+use effinterp_proto::{
+    BoundaryReason, CausalAssurance, ExecutionStream, Port, ResourceExpr, ResourceIdentity,
+};
 
 use crate::builder::PlanBuilder;
-use crate::flow::{Descriptor, FlowRef, RedirRole};
+use crate::flow::{BindEnd, Descriptor, DupTarget, FlowRef, FlowStage, PortBinding, RedirRole};
+use crate::models::{CurlTraceOutput, ModelBindingEnd};
 use crate::word::Word;
 
-use super::shell_env::ShellEnv;
+use super::eval::producer_wiring::{RequestInvocation, request_invocations};
+use super::shell_env::{FiledValue, ShellEnv};
 
 /// Where the operands begin that a builtin copies to standard output, as
 /// its own grammar proves it. `echo` writes every operand. `printf` writes
@@ -71,6 +74,8 @@ enum StdoutSink {
     Pipe,
     /// A file a redirection names, with the effect that writes it.
     File(u32),
+    /// A device that discards the bytes.
+    Discard,
     /// A channel, or a descriptor or path this walk does not follow.
     Other,
 }
@@ -85,39 +90,45 @@ fn is_terminal_device(path: &str) -> bool {
         .any(|prefix| matches!(path.strip_prefix(prefix), Some("1" | "2")))
 }
 
-/// Where the last redirection of descriptor 1 leaves a stage's stdout, read
-/// over the redirections it inherits, the pipe to the next stage when it is
-/// `piped`, and then its own.
-fn stage_stdout_sink(
+/// Output destinations after inherited redirections, the next stage's pipe,
+/// and the command's own redirections, applied in shell order.
+fn output_sinks(
     builder: &PlanBuilder,
     env: &ShellEnv,
-    spec: &crate::flow::StageSpec,
+    inherited: &[crate::flow::Redirection],
     piped: bool,
-) -> StdoutSink {
+    local: &[crate::flow::Redirection],
+) -> HashMap<Descriptor, StdoutSink> {
     let own = if env.stdout_channel.is_some() {
         StdoutSink::Other
     } else {
         StdoutSink::Terminal
     };
-    let (mut stdout, mut stderr) = (own, StdoutSink::Terminal);
+    let mut sinks = HashMap::from([
+        (Descriptor::Number(1), own),
+        (Descriptor::Number(2), StdoutSink::Terminal),
+    ]);
     let pipe = piped.then_some(None);
-    let redirs = spec
-        .inherited_redirs
+    let redirs = inherited
         .iter()
         .map(Some)
         .chain(pipe)
-        .chain(spec.redirs.iter().map(Some));
+        .chain(local.iter().map(Some));
     for redir in redirs {
         let Some(redir) = redir else {
-            stdout = StdoutSink::Pipe;
+            sinks.insert(Descriptor::Number(1), StdoutSink::Pipe);
             continue;
         };
         let sink = match (&redir.role, &redir.dup) {
             // A capture replaces stdout and leaves the other streams alone.
             (RedirRole::Inherited(Descriptor::Number(1)), _) => StdoutSink::Capture,
             (RedirRole::Inherited(_), _) => continue,
-            (RedirRole::Dup, Some(crate::flow::DupTarget::Fd(Descriptor::Number(1)))) => stdout,
-            (RedirRole::Dup, Some(crate::flow::DupTarget::Fd(Descriptor::Number(2)))) => stderr,
+            (RedirRole::Dup, Some(DupTarget::Fd(fd))) => {
+                sinks.get(fd).copied().unwrap_or(StdoutSink::Other)
+            }
+            (RedirRole::Dup, Some(DupTarget::Move(fd))) => sinks
+                .insert(*fd, StdoutSink::Other)
+                .unwrap_or(StdoutSink::Other),
             // A path that is one of the shell's own streams, or the terminal.
             (RedirRole::Out | RedirRole::Append | RedirRole::ReadWrite, _) => {
                 let written = redir
@@ -129,25 +140,71 @@ fn stage_stdout_sink(
                         ResourceExpr::Concrete {
                             identity: ResourceIdentity::FsPath { path },
                         },
-                    )) => match path.as_str() {
-                        "/dev/stdout" | "/dev/fd/1" | "/proc/self/fd/1" => stdout,
-                        "/dev/stderr" | "/dev/fd/2" | "/proc/self/fd/2" => stderr,
-                        path if is_terminal_device(path) => StdoutSink::Terminal,
-                        _ => StdoutSink::File(effect),
-                    },
+                    )) => output_device(path, &sinks).unwrap_or(StdoutSink::File(effect)),
                     _ => StdoutSink::Other,
                 }
             }
             _ => StdoutSink::Other,
         };
-        if redir.both || redir.fd == Descriptor::Number(1) {
-            stdout = sink;
-        }
-        if redir.both || redir.fd == Descriptor::Number(2) {
-            stderr = sink;
+        sinks.insert(redir.fd, sink);
+        if redir.both {
+            sinks.insert(Descriptor::Number(1), sink);
+            sinks.insert(Descriptor::Number(2), sink);
         }
     }
-    stdout
+    sinks
+}
+
+fn output_device(path: &str, sinks: &HashMap<Descriptor, StdoutSink>) -> Option<StdoutSink> {
+    match path {
+        "/dev/stdout" => Some(sinks[&Descriptor::Number(1)]),
+        "/dev/stderr" => Some(sinks[&Descriptor::Number(2)]),
+        "/dev/tty" | "/dev/console" => Some(StdoutSink::Terminal),
+        "/dev/null" => Some(StdoutSink::Discard),
+        _ => {
+            let fd = path
+                .strip_prefix("/dev/fd/")
+                .or_else(|| path.strip_prefix("/proc/self/fd/"))?;
+            let fd = fd.parse().ok()?;
+            Some(
+                sinks
+                    .get(&Descriptor::Number(fd))
+                    .copied()
+                    .unwrap_or(StdoutSink::Other),
+            )
+        }
+    }
+}
+
+pub(super) fn observe_xtrace_values<'a>(
+    builder: &mut PlanBuilder,
+    env: &ShellEnv,
+    values: impl Iterator<Item = &'a FlowRef>,
+) {
+    let values: Vec<_> = values.cloned().collect();
+    crate::flow::observe_shell_values(builder, Port::Stderr, values.iter());
+    if values.is_empty() || env.vars.contains_key("BASH_XTRACEFD") {
+        return;
+    }
+    // Bash traces expanded words before applying the simple command's own redirects.
+    let sinks = output_sinks(builder, env, &env.redirections, false, &[]);
+    route_trace(
+        builder,
+        sinks[&Descriptor::Number(2)],
+        &values,
+        "stderr",
+        |values| {
+            if let Some(captured) = &env.captured_values {
+                captured.borrow_mut().extend_from_slice(values);
+            }
+        },
+    );
+}
+
+#[derive(Default)]
+pub(super) struct PipedValues {
+    operands: Vec<FlowRef>,
+    modeled: Vec<FlowRef>,
 }
 
 /// A builtin that copies its operands to standard output discloses whatever
@@ -171,13 +228,9 @@ fn stage_stdout_sink(
 /// or an unresolved path is not followed either, and the value is taken to
 /// be printed.
 ///
-/// A program that prints its standard input does the same to a here-string
-/// or here-document value (`cat <<< "$TOKEN"`), but only where its stdout is
-/// the invocation's own or a capture: into a pipe or a file nothing is
-/// printed. A program prints its standard input when its model reads it as
-/// program input in place of a file operand, the way `cat` and `head` do; a
-/// digest such as `sha256sum` does not, and `xargs` hands the input to the
-/// command it runs as arguments.
+/// Values from inline stdin and language output follow modeled destinations.
+/// A program such as `cat` or `tee` prints its stdin; a digest does not.
+/// A later stage must likewise preserve the bytes for a pipe to disclose them.
 pub(super) fn mark_disclosed_environment_reads(
     builder: &mut PlanBuilder,
     env: &ShellEnv,
@@ -185,14 +238,19 @@ pub(super) fn mark_disclosed_environment_reads(
     stdin_producers: &[FlowRef],
     command_boundaries: std::ops::Range<usize>,
     piped: bool,
-    mut piped_values: Vec<FlowRef>,
-) -> Vec<FlowRef> {
+    pipeline_input: PipedValues,
+) -> PipedValues {
     // A credential login consumes the pipe without returning its bytes.
     // Keep the model's network bindings: a sensitive file handed to the
     // login may still be an upload, even though it is never printed. An
     // environment-selected helper stays a gap without changing the login's
     // stdout contract; an unrecognized invocation never gets this exemption.
     let unestablished = !command_boundaries.is_empty();
+    let unknown_options = command_boundaries.clone().any(|index| {
+        builder
+            .boundary_at(index)
+            .is_some_and(|boundary| boundary.reason == BoundaryReason::UNRECOGNIZED_ARGUMENTS)
+    });
     let credential_input = command_boundaries.clone().all(|index| {
         builder
             .boundary_at(index)
@@ -203,6 +261,10 @@ pub(super) fn mark_disclosed_environment_reads(
             && builder.effect_string_attribute(effect as usize, "input") == Some("stdin")
             && builder.effect_string_attribute(effect as usize, "output") == Some("none")
     });
+    let PipedValues {
+        operands: mut piped_values,
+        modeled,
+    } = pipeline_input;
     if credential_input {
         piped_values.clear();
     }
@@ -214,9 +276,19 @@ pub(super) fn mark_disclosed_environment_reads(
             .flatten()
             .cloned(),
     );
-    let sink = stage_stdout_sink(builder, env, spec, piped);
+    let sinks = output_sinks(builder, env, &spec.inherited_redirs, piped, &spec.redirs);
+    let sink = sinks[&Descriptor::Number(1)];
     let mut printed = Vec::new();
     let mut captured = Vec::new();
+    let mut output = program_environment_output(builder, spec);
+    let prints_stdin = spec.name.as_deref() != Some("xargs")
+        && builder.stdin_consumed_within(spec.effect_start, spec.effect_end);
+    let stdout_binding = !unknown_options
+        && spec.model_bindings.iter().any(|binding| {
+            binding.from == ModelBindingEnd::Port(Port::Stdin)
+                && binding.to == ModelBindingEnd::Port(Port::Stdout)
+                && binding.assurance == CausalAssurance::Exact
+        });
     // A stage that does more than run a program over files, or whose effects
     // are `unestablished` because it stated a boundary, may send what it is
     // given somewhere this walk does not follow (`… | curl -d @- URL`),
@@ -245,6 +317,28 @@ pub(super) fn mark_disclosed_environment_reads(
                 .cloned(),
         );
     }
+    forget_replaced_files(builder, env, spec, piped);
+    let filed = env.filed_values.borrow();
+    let file_bindings = if !unknown_options && filed.iter().any(|entry| entry.modeled) {
+        crate::flow::stdout_producer_bindings(
+            builder,
+            spec.name.as_deref().unwrap_or_default(),
+            &spec.words,
+            spec.effect_start,
+            spec.effect_end,
+            &spec.model_bindings,
+        )
+    } else {
+        Vec::new()
+    };
+    let redirected_input = (!unknown_options && (prints_stdin || stdout_binding))
+        .then(|| {
+            spec.redirs
+                .iter()
+                .rfind(|redir| redir.fd == Descriptor::Number(0))
+                .and_then(|redir| redir.read_effect)
+        })
+        .flatten();
     for effect in spec.effect_start..spec.effect_end {
         let path = match builder.effect_resource(effect as usize) {
             Some(ResourceExpr::Concrete {
@@ -257,11 +351,7 @@ pub(super) fn mark_disclosed_environment_reads(
         // `export t; printenv t`, and a named array's elements with it
         // (`a=("$TOKEN"); declare -a`). A listing of every variable names
         // none; the arrays it prints are stated by name beside it.
-        if builder.effect_operation(effect as usize) == Some("environment.read")
-            && builder
-                .effect_string_attribute(effect as usize, "output")
-                .is_some()
-        {
+        if crate::flow::environment_stdout_effect(builder, effect) {
             let name = match builder.effect_resource(effect as usize) {
                 Some(ResourceExpr::Concrete {
                     identity: ResourceIdentity::EnvironmentVariable { name },
@@ -285,10 +375,18 @@ pub(super) fn mark_disclosed_environment_reads(
             // The file itself, a directory above it, or a selection that
             // names no single path and may hold it.
             (Some("filesystem.read"), read) => {
-                for (written, values) in env.filed_values.borrow().iter() {
+                for entry in filed.iter() {
+                    // A replacement that surely ran before this read.
+                    if entry
+                        .replaced_when
+                        .iter()
+                        .any(|conditions| builder.conditions_held(conditions))
+                    {
+                        continue;
+                    }
                     let Some(ResourceExpr::Concrete {
                         identity: ResourceIdentity::FsPath { path: written },
-                    }) = builder.effect_resource(*written as usize)
+                    }) = builder.effect_resource(entry.write as usize)
                     else {
                         continue;
                     };
@@ -297,7 +395,17 @@ pub(super) fn mark_disclosed_environment_reads(
                             .strip_prefix(read)
                             .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
                     }) {
-                        printed.extend(values.iter().cloned());
+                        if !entry.modeled {
+                            printed.extend_from_slice(&entry.values);
+                        } else if read == Some(written.as_str())
+                            && (redirected_input == Some(effect)
+                                || file_bindings.iter().any(|binding| {
+                                    binding.from == BindEnd::Effect(effect)
+                                        && binding.assurance == CausalAssurance::Exact
+                                }))
+                        {
+                            output.extend_from_slice(&entry.values);
+                        }
                     }
                 }
             }
@@ -307,6 +415,7 @@ pub(super) fn mark_disclosed_environment_reads(
             _ => {}
         }
     }
+    drop(filed);
     // A consumer handed a descriptor (`tee >(cat)`) may pass its input on
     // through it.
     if !spec.descriptor_operands.is_empty() {
@@ -314,11 +423,15 @@ pub(super) fn mark_disclosed_environment_reads(
     }
     match (sink, &env.captured_values) {
         (StdoutSink::Pipe, _) => {}
+        (StdoutSink::Discard, _) => piped_values.clear(),
         (StdoutSink::File(written), _) => {
             if !piped_values.is_empty() {
-                env.filed_values
-                    .borrow_mut()
-                    .push((written, std::mem::take(&mut piped_values)));
+                env.filed_values.borrow_mut().push(FiledValue {
+                    write: written,
+                    values: std::mem::take(&mut piped_values),
+                    replaced_when: Vec::new(),
+                    modeled: false,
+                });
             }
         }
         (StdoutSink::Capture, Some(_)) => {
@@ -331,32 +444,316 @@ pub(super) fn mark_disclosed_environment_reads(
             printed.append(&mut piped_values)
         }
     }
-    if !credential_input
-        && spec.name.as_deref() != Some("xargs")
-        && builder.stdin_consumed_within(spec.effect_start, spec.effect_end)
+    let mut stdin = stdin_producers.to_vec();
+    if !spec
+        .redirs
+        .iter()
+        .any(|redir| redir.fd == Descriptor::Number(0))
     {
-        match sink {
-            StdoutSink::Terminal => printed.extend(stdin_producers.iter().cloned()),
-            StdoutSink::Capture => captured.extend(stdin_producers.iter().cloned()),
-            StdoutSink::Pipe | StdoutSink::File(_) | StdoutSink::Other => {}
+        stdin.extend(modeled);
+    }
+    if !credential_input && (stdout_binding || prints_stdin) {
+        output.extend_from_slice(&stdin);
+    }
+    let mut next = Vec::new();
+    if !stdin.is_empty() && stdout_binding && spec.name.as_deref() == Some("tee") {
+        for write in spec.effect_start..spec.effect_end {
+            if builder.effect_execution(write as usize) != spec.execution
+                || builder.effect_operation(write as usize) != Some("filesystem.write")
+                || builder.effect_string_attribute(write as usize, "disclosure") != Some("contents")
+            {
+                continue;
+            }
+            if let Some(path) = written_path(builder, write) {
+                route_output(
+                    env,
+                    output_device(path, &sinks).unwrap_or(StdoutSink::File(write)),
+                    &stdin,
+                    &mut next,
+                    &mut printed,
+                    &mut captured,
+                );
+            }
+        }
+    }
+    route_output(env, sink, &output, &mut next, &mut printed, &mut captured);
+    if !stdin.is_empty()
+        || spec
+            .argument_producers
+            .iter()
+            .any(|values| !values.is_empty())
+    {
+        for request in request_invocations(
+            builder,
+            &spec.words,
+            spec.execution,
+            spec.effect_start as usize,
+            spec.effect_end as usize,
+        ) {
+            if let Some((sink, terminal, values)) =
+                curl_trace(builder, spec, request, &sinks, &stdin)
+            {
+                route_trace(builder, sink, &values, terminal, |values| match sink {
+                    StdoutSink::Capture => captured.extend_from_slice(values),
+                    StdoutSink::Pipe => next.extend_from_slice(values),
+                    _ => {}
+                });
+            }
         }
     }
     if let Some(values) = &env.captured_values {
         values.borrow_mut().extend(captured);
     }
     mark_printed_environment_reads(builder, &printed);
-    piped_values
+    PipedValues {
+        operands: piped_values,
+        modeled: next,
+    }
+}
+
+fn written_path(builder: &PlanBuilder, effect: u32) -> Option<&str> {
+    match builder.effect_resource(effect as usize)? {
+        ResourceExpr::Concrete {
+            identity: ResourceIdentity::FsPath { path },
+        } => Some(path),
+        _ => None,
+    }
+}
+
+fn route_output(
+    env: &ShellEnv,
+    sink: StdoutSink,
+    values: &[FlowRef],
+    piped: &mut Vec<FlowRef>,
+    printed: &mut Vec<FlowRef>,
+    captured: &mut Vec<FlowRef>,
+) {
+    if values.is_empty() {
+        return;
+    }
+    match sink {
+        StdoutSink::Terminal => printed.extend_from_slice(values),
+        StdoutSink::File(write) => {
+            env.filed_values.borrow_mut().push(FiledValue {
+                write,
+                values: values.to_vec(),
+                replaced_when: Vec::new(),
+                modeled: true,
+            });
+        }
+        StdoutSink::Capture => captured.extend_from_slice(values),
+        StdoutSink::Pipe => piped.extend_from_slice(values),
+        StdoutSink::Discard | StdoutSink::Other => {}
+    }
+}
+
+fn program_environment_output(
+    builder: &mut PlanBuilder,
+    spec: &crate::flow::StageSpec,
+) -> Vec<FlowRef> {
+    let Some(execution) = spec.execution else {
+        return Vec::new();
+    };
+    (spec.effect_start..spec.effect_end)
+        .filter_map(|read| {
+            if builder.effect_string_attribute(read as usize, "output") != Some("program_stdout")
+                || !builder
+                    .effect_execution(read as usize)
+                    .is_some_and(|read_execution| {
+                        builder.execution_inherits_output(
+                            execution,
+                            read_execution,
+                            ExecutionStream::Stdout,
+                        )
+                    })
+            {
+                return None;
+            }
+            let stage = builder.pending_flow_stage(FlowStage {
+                execution: builder.effect_execution(read as usize),
+                effects: vec![read],
+                bindings: vec![PortBinding {
+                    assurance: CausalAssurance::Exact,
+                    from: BindEnd::Effect(read),
+                    to: BindEnd::Port(Port::Value),
+                }],
+                provenance: builder
+                    .effect_provenance(read as usize)
+                    .unwrap_or_default()
+                    .to_vec(),
+            });
+            Some(FlowRef {
+                stage: stage as u32,
+                port: Port::Value,
+            })
+        })
+        .collect()
+}
+
+fn route_trace(
+    builder: &mut PlanBuilder,
+    sink: StdoutSink,
+    values: &[FlowRef],
+    terminal: &str,
+    relay: impl FnOnce(&[FlowRef]),
+) {
+    match sink {
+        StdoutSink::Terminal => mark_environment_output(builder, values, terminal),
+        StdoutSink::File(_) => mark_environment_output(builder, values, "trace_file"),
+        StdoutSink::Capture | StdoutSink::Pipe => relay(values),
+        _ => {}
+    }
+}
+
+fn curl_trace(
+    builder: &PlanBuilder,
+    spec: &crate::flow::StageSpec,
+    request: RequestInvocation,
+    sinks: &HashMap<Descriptor, StdoutSink>,
+    stdin: &[FlowRef],
+) -> Option<(StdoutSink, &'static str, Vec<FlowRef>)> {
+    let trace = request.trace?;
+    let root = spec.execution?;
+    let execution = request.execution?;
+    if !(spec.effect_start..spec.effect_end).any(|effect| {
+        builder.effect_execution(effect as usize) == Some(execution)
+            && matches!(
+                builder.effect_operation(effect as usize),
+                Some("network.request" | "network.upload" | "network.download")
+            )
+    }) {
+        return None;
+    }
+    let (sink, terminal) = match trace.output {
+        CurlTraceOutput::Stdout
+            if builder.execution_inherits_output(root, execution, ExecutionStream::Stdout) =>
+        {
+            (sinks[&Descriptor::Number(1)], "trace_stdout")
+        }
+        CurlTraceOutput::Stderr
+            if builder.execution_inherits_output(root, execution, ExecutionStream::Stderr) =>
+        {
+            (sinks[&Descriptor::Number(2)], "stderr")
+        }
+        CurlTraceOutput::File(path) => {
+            let write = (spec.effect_start..spec.effect_end).find(|effect| {
+                builder.effect_execution(*effect as usize) == Some(execution)
+                    && builder.effect_at(*effect as usize).is_some_and(|effect| {
+                        effect.attributes.get("trace")
+                            == Some(&effinterp_proto::AttrValue::Bool(true))
+                    })
+            })?;
+            (
+                match output_device(&path, sinks) {
+                    Some(sink) if root == execution => sink,
+                    Some(_) => return None,
+                    None => StdoutSink::File(write),
+                },
+                "trace_stdout",
+            )
+        }
+        _ => return None,
+    };
+    let stdin_upload = trace.stdin_upload && builder.reads_launch_stdin(root, execution);
+    let values = trace
+        .arguments
+        .into_iter()
+        .filter_map(|argument| spec.argument_producers.get(argument as usize))
+        .flatten()
+        .chain(stdin.iter().filter(|_| stdin_upload))
+        .cloned()
+        .collect();
+    Some((sink, terminal, values))
+}
+
+/// Forget the values filed into a file the stage surely replaces or removes,
+/// which no later read of it finds: `printf 'x\n' > f.txt`, `rm f.txt`,
+/// `rm -r dir` for the files below `dir`. A write that appends, or that
+/// comes from the stage reading the file itself (`sed -i`), keeps them; so
+/// does a move, whose bytes go on to its destination. A stage that runs
+/// beside a later one (a pipeline stage before the last, a background job)
+/// may not have replaced the file when it is read, and keeps them too. One
+/// that runs only on a condition records it: the values stay for a read
+/// that may run where the replacement did not.
+fn forget_replaced_files(
+    builder: &PlanBuilder,
+    env: &ShellEnv,
+    spec: &crate::flow::StageSpec,
+    piped: bool,
+) {
+    let stage = spec.effect_start..spec.effect_end;
+    let concrete = |effect: u32| match builder.effect_resource(effect as usize) {
+        Some(ResourceExpr::Concrete {
+            identity: ResourceIdentity::FsPath { path },
+        }) => Some(path.as_str()),
+        _ => None,
+    };
+    let operation = |effect: u32| builder.effect_operation(effect as usize);
+    if piped
+        || env.background_depth > 0
+        || stage
+            .clone()
+            .any(|effect| operation(effect) == Some("filesystem.move"))
+    {
+        return;
+    }
+    for effect in stage.clone() {
+        let (Some(path), Some(effect_at)) = (concrete(effect), builder.effect_at(effect as usize))
+        else {
+            continue;
+        };
+        let flag =
+            |name| effect_at.attributes.get(name) == Some(&effinterp_proto::AttrValue::Bool(true));
+        let recursive = match operation(effect) {
+            Some("filesystem.write")
+                if !flag("append")
+                    && !stage.clone().any(|other| {
+                        operation(other) == Some("filesystem.read") && concrete(other) == Some(path)
+                    }) =>
+            {
+                false
+            }
+            Some("filesystem.delete") => flag("recursive"),
+            _ => continue,
+        };
+        let Some(conditions) = builder.held_conditions() else {
+            continue;
+        };
+        let replaced = |entry: &FiledValue| {
+            concrete(entry.write).is_some_and(|written| {
+                written == path
+                    || recursive
+                        && written
+                            .strip_prefix(path)
+                            .is_some_and(|rest| rest.starts_with('/'))
+            })
+        };
+        let mut filed = env.filed_values.borrow_mut();
+        if conditions.is_empty() {
+            filed.retain(|entry| !replaced(entry));
+        } else {
+            for entry in filed.iter_mut().filter(|entry| replaced(entry)) {
+                entry.replaced_when.push(conditions.clone());
+            }
+        }
+    }
 }
 
 /// State that the environment values `printed` expanded from reached stdout.
 pub(super) fn mark_printed_environment_reads(builder: &mut PlanBuilder, printed: &[FlowRef]) {
+    mark_environment_output(builder, printed, "stdout");
+}
+
+fn mark_environment_output(builder: &mut PlanBuilder, printed: &[FlowRef], output: &str) {
     for producer in printed
         .iter()
         .filter(|producer| producer.port == Port::Value)
     {
         for effect in builder.pending_flow_stage_effects(producer.stage).to_vec() {
-            if builder.effect_operation(effect as usize) == Some("environment.read") {
-                builder.set_effect_string_attribute(effect as usize, "output", "stdout");
+            if builder.effect_operation(effect as usize) == Some("environment.read")
+                && (output == "stdout" || !crate::flow::environment_stdout_effect(builder, effect))
+            {
+                builder.set_effect_string_attribute(effect as usize, "output", output);
             }
         }
     }

@@ -453,6 +453,9 @@
         }
       ],
       "boundaries": [
+        "environment_configuration",
+        "observation_unavailable",
+        "unresolved_source"
       ],
       "plan_operations": [
         "process.code_execution"
@@ -523,8 +526,9 @@
         }
       ],
       "boundaries": [
-        "dynamic_source",
-        "environment_configuration",
+        "environment_configuration"
+      ],
+      "plan_boundaries": [
         "unrecoverable_source"
       ]
     },
@@ -963,6 +967,42 @@
         "p18b/devtools/js-toolchain/vite@v2"
       ],
       "effects": [
+        {
+          "operation": "filesystem.read",
+          "resource": {
+            "expr": "concrete",
+            "identity": {
+              "family": "fs_path",
+              "path": "{root}/web/tsconfig.json"
+            }
+          }
+        },
+        {
+          "operation": "filesystem.write",
+          "resource": {
+            "expr": "join",
+            "parts": [
+              {
+                "base": {
+                  "expr": "concrete",
+                  "identity": {
+                    "family": "fs_path",
+                    "path": "{root}/web/tsconfig.json"
+                  }
+                },
+                "expr": "property",
+                "name": "compilerOptions.outDir"
+              },
+              {
+                "expr": "pattern",
+                "pattern": {
+                  "family": "fs_path",
+                  "glob": "{root}/web/**"
+                }
+              }
+            ]
+          }
+        },
         {
           "operation": "filesystem.write",
           "resource": {
