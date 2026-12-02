@@ -5526,6 +5526,54 @@ fn loop_fields_preserve_shell_readings_across_body_assignments() {
     }
 }
 
+/// Bash sets BASH to its own path when it starts, so in bash a stored
+/// `${BASH:-sh}` runs bash and `${BASH:=rm}` assigns nothing. A runtime shell
+/// Nah cannot name may be another, where an unset BASH takes the default.
+/// A named `sh` may be bash, which sets BASH as `sh` too; `dash` inherits
+/// BASH only if exported.
+#[test]
+fn bash_variable_reads_the_running_bash_where_the_shell_may_be_bash() {
+    let deletes = |source: &str, shell: CommandShell| {
+        let plan = Engine::new()
+            .analyze(&Subject::Shell {
+                source: source.into(),
+                cwd: Some("/w".into()),
+                context: HostContext {
+                    shell,
+                    env_unset: ["BASH".to_string()].into(),
+                    ..Default::default()
+                },
+            })
+            .unwrap();
+        validate_plan(&plan).unwrap();
+        plan.effects
+            .iter()
+            .any(|effect| effect.operation.as_str() == "filesystem.delete")
+    };
+    for (source, in_bash, in_unknown) in [
+        (r#"shell="${BASH:-sh}"; "$shell" -c 'rm /w/f'"#, true, true),
+        (
+            r#"BASH="${BASH:-/bin/sh}"; "$BASH" -c 'rm /w/f'"#,
+            true,
+            true,
+        ),
+        (r#": "${BASH:=rm}"; "$BASH" -f /w/f"#, false, true),
+        (r#"sh -c '"$BASH" -c "rm /w/f"'"#, true, true),
+        (r#"dash -c '"$BASH" -c "rm /w/f"'"#, false, false),
+    ] {
+        assert_eq!(
+            deletes(source, CommandShell::Bash),
+            in_bash,
+            "bash: {source}"
+        );
+        assert_eq!(
+            deletes(source, CommandShell::Unknown),
+            in_unknown,
+            "unknown: {source}"
+        );
+    }
+}
+
 #[test]
 fn unknown_shell_loop_arms_do_not_mix_iterations_or_positional_arguments() {
     for (source, expected) in [

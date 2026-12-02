@@ -17,7 +17,7 @@ The protected paths are `~/.bashrc`, `~/.bash_profile`, `~/.bash_login`,
 '''
 
 limits = '''
-Nah cannot tell an alias the user asked for from an injected one. A change
+nah cannot tell an alias the user asked for from an injected one. A change
 made without a visible path does not match.
 '''
 

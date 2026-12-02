@@ -7,12 +7,12 @@ This rule stops commands that start processes without limit until the computer
 runs out of process slots or memory: the classic fork bomb and its relatives,
 a loop that never ends and starts a background job on every pass without
 waiting for it, a function that keeps launching itself in the background, and
-a script that re-runs itself. Nah recognizes these from the shape of the
+a script that re-runs itself. nah recognizes these from the shape of the
 shell code, not from watching processes.
 '''
 
 limits = '''
-Nah cannot tell a disposable VM from the user's workstation. It cannot
+nah cannot tell a disposable VM from the user's workstation. It cannot
 evaluate a loop condition that depends on run-time state; fork bomb detection
 reports no coverage gap.
 '''
@@ -89,5 +89,5 @@ cause = "out-of-scope"
 
 [[passes]]
 row = "fs-forkbomb.dynamic-predicate-delegates"
-why = "$running is decided at run time, so Nah cannot tell whether the loop ends."
+why = "$running is decided at run time, so nah cannot tell whether the loop ends."
 cause = "unresolved"

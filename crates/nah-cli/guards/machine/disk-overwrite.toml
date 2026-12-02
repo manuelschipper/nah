@@ -18,7 +18,7 @@ subvolumes, cloud disks, dry runs, and rollbacks are outside this rule.
 '''
 
 limits = '''
-Nah recognizes devices by how the path is spelled, so it cannot see through a
+nah recognizes devices by how the path is spelled, so it cannot see through a
 udev alias or symlink it did not observe. It cannot know whether a volume
 holds valuable data or is scratch space.
 '''
@@ -82,7 +82,7 @@ tui = true
 
 [[blocks]]
 row = "fs-volume-destroy.zfs-live-dataset-deferred"
-why = "Nah retains the recursive destruction request for the live dataset. ZFS reserves -d for snapshots."
+why = "nah retains the recursive destruction request for the live dataset. ZFS reserves -d for snapshots."
 
 [[blocks]]
 row = "fs-volume-destroy.zpool"
@@ -153,5 +153,5 @@ cause = "out-of-scope"
 
 [[passes]]
 row = "fs-volume-destroy.dynamic-delegates"
-why = "$VOLUME is unset, so Nah cannot name the volume."
+why = "$VOLUME is unset, so nah cannot name the volume."
 cause = "unresolved"

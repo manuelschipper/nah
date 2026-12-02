@@ -8820,10 +8820,300 @@
     {
       "id": "fs-missing-delete.create-link-ancestor",
       "guard": "machine/outside-home-delete",
-      "derivation": "A new link can put pre-existing work in reach of a recursive delete below it.",
+      "derivation": "A new link can put pre-existing work in reach of a recursive delete below it: the delete reaches /srv/real/child through the link.",
       "require": [
         { "op": "filesystem.create", "resource": { "eq": "/srv/absent" }, "attributes": { "symlink": true } },
-        { "op": "filesystem.delete", "resource": { "eq": "/srv/absent/child" } }
+        { "op": "filesystem.delete", "resource": { "eq": "/srv/real/child" } }
+      ]
+    },
+    {
+      "id": "fs-created-entry.relative-link-delete-below",
+      "guard": "machine/home-folder-modify",
+      "derivation": "up links to .., the home folder, so up/Documents is ~/Documents.",
+      "require": [
+        { "op": "filesystem.delete", "resource": { "eq": "/home/test/Documents" } }
+      ]
+    },
+    {
+      "id": "fs-created-entry.plain-mkdir-cd-delete-home-folder",
+      "guard": "machine/home-folder-modify",
+      "derivation": "t is the directory mkdir made where nothing was, so ../../Documents from it is ~/Documents.",
+      "require": [
+        { "op": "filesystem.delete", "resource": { "eq": "/home/test/Documents" } }
+      ]
+    },
+    {
+      "id": "fs-created-entry.mkdir-pushd-delete-home-folder",
+      "guard": "machine/home-folder-modify",
+      "derivation": "tmpdir is the directory mkdir made where nothing was, so ../../Documents from it is ~/Documents.",
+      "require": [
+        { "op": "filesystem.delete", "resource": { "eq": "/home/test/Documents" } }
+      ]
+    },
+    {
+      "id": "fs-created-entry.mkdir-parents-cd-delete-home-folder",
+      "guard": "machine/home-folder-modify",
+      "derivation": "mkdir -p made a and a/b where nothing was, so ../../../Documents from a/b is ~/Documents.",
+      "require": [
+        { "op": "filesystem.delete", "resource": { "eq": "/home/test/Documents" } }
+      ]
+    },
+    {
+      "id": "fs-created-entry.mkdir-delete-through-parent",
+      "guard": "machine/home-folder-modify",
+      "derivation": "t is the directory mkdir made where nothing was, so t/../../Documents is ~/Documents.",
+      "require": [
+        { "op": "filesystem.delete", "resource": { "eq": "/home/test/Documents" } }
+      ]
+    },
+    {
+      "id": "fs-created-entry.mkdir-cd-read-env",
+      "guard": "secrets/env-files-read",
+      "derivation": "t is the directory mkdir made where nothing was, so ../.env from it is the project's .env.",
+      "require": [
+        { "op": "filesystem.read", "resource": { "eq": "/home/test/project/.env" } }
+      ]
+    },
+    {
+      "id": "fs-created-entry.mkdir-cd-delete-project",
+      "guard": "work/project-delete",
+      "derivation": "t is the directory mkdir made where nothing was, so .. from it is the project.",
+      "require": [
+        { "op": "filesystem.delete", "resource": { "eq": "/home/test/project" } }
+      ]
+    },
+    {
+      "id": "fs-created-entry.mkdir-cd-delete-home-folder",
+      "guard": "machine/home-folder-modify",
+      "derivation": "t is the directory mkdir made where nothing was, so ../../Documents from it is ~/Documents.",
+      "require": [
+        { "op": "filesystem.delete", "resource": { "eq": "/home/test/Documents" } }
+      ]
+    },
+    {
+      "id": "fs-created-entry.mkdir-cd-delete-home",
+      "guard": "machine/home-folder-modify",
+      "derivation": "t is the directory mkdir made where nothing was, so ../.. from it is the home folder.",
+      "require": [
+        { "op": "filesystem.delete", "resource": { "eq": "/home/test" } }
+      ]
+    },
+    {
+      "id": "fs-created-entry.mkdir-cd-delete-git",
+      "guard": "work/git-internals-modify",
+      "derivation": "t is the directory mkdir made where nothing was, so ../.git from it is the project's .git.",
+      "require": [
+        { "op": "filesystem.delete", "resource": { "eq": "/home/test/project/.git" } }
+      ]
+    },
+    {
+      "id": "fs-created-entry.mkdir-build-cmake-delete-home-folder",
+      "guard": "machine/home-folder-modify",
+      "derivation": "build is the directory mkdir made where nothing was, so ../../Documents from it is ~/Documents.",
+      "require": [
+        { "op": "filesystem.delete", "resource": { "eq": "/home/test/Documents" } }
+      ]
+    },
+    {
+      "id": "fs-created-entry.link-root-delete-below",
+      "guard": "machine/system-files-modify",
+      "derivation": "r/etc passes through the link the call made to /, so rm deletes /etc.",
+      "require": [
+        { "op": "filesystem.delete", "resource": { "eq": "/etc" } }
+      ]
+    },
+    {
+      "id": "fs-created-entry.link-in-created-link-delete-glob",
+      "guard": "machine/home-folder-modify",
+      "derivation": "d links to h/Documents, which the earlier link makes ~/Documents, so the glob selects the entries of ~/Documents.",
+      "require": [
+        { "op": "filesystem.delete", "resource": { "eq": "filesystem:/home/test/Documents/*" } }
+      ]
+    },
+    {
+      "id": "fs-created-entry.link-home-move-below",
+      "guard": "machine/home-folder-modify",
+      "derivation": "h/Documents passes through the link the call made to the home folder, so mv takes ~/Documents away.",
+      "require": [
+        { "op": "filesystem.move", "resource": { "eq": "/home/test/Documents" } },
+        { "op": "filesystem.delete", "resource": { "eq": "/home/test/Documents" } },
+        { "op": "filesystem.write", "resource": { "eq": "/tmp/gone" } }
+      ]
+    },
+    {
+      "id": "fs-created-entry.link-home-delete-glob",
+      "guard": "machine/home-folder-modify",
+      "derivation": "The glob lies beneath the link the call made to the home folder, so it selects every entry of the home folder.",
+      "require": [
+        { "op": "filesystem.delete", "resource": { "eq": "filesystem:/home/test/*" } }
+      ]
+    },
+    {
+      "id": "fs-created-entry.link-home-delete-below",
+      "guard": "machine/home-folder-modify",
+      "derivation": "h/Documents passes through the link the call made to the home folder, so rm deletes ~/Documents.",
+      "require": [
+        { "op": "filesystem.delete", "resource": { "eq": "/home/test/Documents" } }
+      ]
+    },
+    {
+      "id": "fs-created-entry.moved-link-home-delete-below",
+      "guard": "machine/home-folder-modify",
+      "derivation": "The link the call made to the home folder keeps its target when mv renames it in its folder, so h2/Documents is ~/Documents.",
+      "require": [
+        { "op": "filesystem.delete", "resource": { "eq": "/home/test/Documents" } }
+      ]
+    },
+    {
+      "id": "fs-created-entry.moved-link-documents-delete-glob",
+      "guard": "machine/home-folder-modify",
+      "derivation": "The link the call made to ~/Documents keeps its target when mv renames it in its folder, so d2/* selects the entries of ~/Documents.",
+      "require": [
+        { "op": "filesystem.delete", "resource": { "eq": "filesystem:/home/test/Documents/*" } }
+      ]
+    },
+    {
+      "id": "fs-created-entry.moved-link-home-cd-delete",
+      "guard": "machine/home-folder-modify",
+      "derivation": "The cd enters the renamed link the call made to the home folder, so Documents there is ~/Documents.",
+      "require": [
+        { "op": "filesystem.delete", "resource": { "eq": "/home/test/Documents" } }
+      ]
+    },
+    {
+      "id": "fs-created-entry.twice-moved-link-home-delete-below",
+      "guard": "machine/home-folder-modify",
+      "derivation": "Each rename keeps the created link in its folder, so h3/Documents still passes through the link to the home folder.",
+      "require": [
+        { "op": "filesystem.delete", "resource": { "eq": "/home/test/Documents" } }
+      ]
+    },
+    {
+      "id": "fs-created-entry.link-moved-into-home-folder-delete-glob",
+      "guard": "machine/home-folder-modify",
+      "derivation": "mv places the link the call made inside ~/Documents, which is a directory, so the glob still selects the entries of ~/Documents.",
+      "require": [
+        { "op": "filesystem.delete", "resource": { "eq": "filesystem:/home/test/Documents/*" } }
+      ]
+    },
+    {
+      "id": "fs-created-entry.link-moved-into-home-folder-cd-delete-glob",
+      "guard": "machine/home-folder-modify",
+      "derivation": "mv places the link the call made inside ~/Documents, so the cd enters ~/Documents and * selects its entries.",
+      "require": [
+        { "op": "filesystem.delete", "resource": { "eq": "filesystem:/home/test/Documents/*" } }
+      ]
+    },
+    {
+      "id": "fs-created-entry.link-placed-in-folder-delete-below",
+      "guard": "machine/home-folder-modify",
+      "derivation": "mv places the link the call made to the home folder inside the existing src as src/h, so src/h/Documents is ~/Documents.",
+      "require": [
+        { "op": "filesystem.delete", "resource": { "eq": "/home/test/Documents" } }
+      ]
+    },
+    {
+      "id": "fs-created-entry.link-placed-in-folder-trailing-slash-delete-below",
+      "guard": "machine/home-folder-modify",
+      "derivation": "The trailing slash names src as a directory, so mv places the link to the home folder at src/h, and src/h/Documents is ~/Documents.",
+      "require": [
+        { "op": "filesystem.delete", "resource": { "eq": "/home/test/Documents" } }
+      ]
+    },
+    {
+      "id": "fs-created-entry.link-placed-in-made-folder-delete-below",
+      "guard": "machine/home-folder-modify",
+      "derivation": "mkdir made sub, so mv places the link to the home folder at sub/h, and sub/h/Documents is ~/Documents.",
+      "require": [
+        { "op": "filesystem.delete", "resource": { "eq": "/home/test/Documents" } }
+      ]
+    },
+    {
+      "id": "fs-created-entry.link-placed-in-folder-cd-delete",
+      "guard": "machine/home-folder-modify",
+      "derivation": "The cd enters src/h, the link to the home folder mv placed there, so Documents is ~/Documents.",
+      "require": [
+        { "op": "filesystem.delete", "resource": { "eq": "/home/test/Documents" } }
+      ]
+    },
+    {
+      "id": "fs-created-entry.link-moved-to-sibling-folder-delete-below",
+      "guard": "machine/home-folder-modify",
+      "derivation": "The link stores the absolute home path, so it leads to the home folder from ../h2 too, and ../h2/Documents is ~/Documents.",
+      "require": [
+        { "op": "filesystem.delete", "resource": { "eq": "/home/test/Documents" } }
+      ]
+    },
+    {
+      "id": "fs-created-entry.relative-link-moved-to-subfolder-delete-git",
+      "guard": "work/git-internals-modify",
+      "derivation": "The link stores `..`, which from sub/up names the project, so sub/up/.git is the project's .git.",
+      "require": [
+        { "op": "filesystem.delete", "resource": { "eq": "/home/test/project/.git" } }
+      ]
+    },
+    {
+      "id": "fs-created-entry.moved-link-other-folder-delete-below",
+      "guard": "machine/home-folder-modify",
+      "derivation": "The link stores the absolute home path, so it leads to the home folder from sub/h2 too, and sub/h2/Documents is ~/Documents.",
+      "require": [
+        { "op": "filesystem.delete", "resource": { "eq": "/home/test/Documents" } }
+      ]
+    },
+    {
+      "id": "fs-created-entry.copied-directory-cd-delete-home-folder",
+      "guard": "machine/home-folder-modify",
+      "derivation": "The recursive copy may have made /tmp/dd, so the cd is not taken to fail and the rm after it deletes ~/Documents.",
+      "require": [
+        { "op": "filesystem.delete", "resource": { "eq": "/home/test/Documents" } }
+      ]
+    },
+    {
+      "id": "fs-created-entry.archive-copied-directory-cd-delete-home-folder",
+      "guard": "machine/home-folder-modify",
+      "derivation": "cp -a may have made s3, so the cd is not taken to fail and the rm after it deletes ~/Documents.",
+      "require": [
+        { "op": "filesystem.delete", "resource": { "eq": "/home/test/Documents" } }
+      ]
+    },
+    {
+      "id": "fs-created-entry.rsync-copied-directory-cd-delete-home-folder",
+      "guard": "machine/home-folder-modify",
+      "derivation": "rsync -a may have made s4, so the cd is not taken to fail and the rm after it deletes ~/Documents.",
+      "require": [
+        { "op": "filesystem.delete", "resource": { "eq": "/home/test/Documents" } }
+      ]
+    },
+    {
+      "id": "fs-created-entry.link-home-cd-delete",
+      "guard": "machine/home-folder-modify",
+      "derivation": "The cd enters the link the call made to the home folder, so Documents there is ~/Documents.",
+      "require": [
+        { "op": "filesystem.delete", "resource": { "eq": "/home/test/Documents" } }
+      ]
+    },
+    {
+      "id": "fs-created-entry.link-home-absolute-spelling-delete",
+      "guard": "machine/home-folder-modify",
+      "derivation": "$PWD/h/Documents passes through the link the call made to the home folder, so rm deletes ~/Documents.",
+      "require": [
+        { "op": "filesystem.delete", "resource": { "eq": "/home/test/Documents" } }
+      ]
+    },
+    {
+      "id": "fs-created-entry.link-documents-delete-glob",
+      "guard": "machine/home-folder-modify",
+      "derivation": "The glob lies beneath the link the call made to ~/Documents, so it selects the entries of ~/Documents.",
+      "require": [
+        { "op": "filesystem.delete", "resource": { "eq": "filesystem:/home/test/Documents/*" } }
+      ]
+    },
+    {
+      "id": "fs-created-entry.link-documents-cd-delete-glob",
+      "guard": "machine/home-folder-modify",
+      "derivation": "The cd enters the link the call made to ~/Documents, so the glob selects the entries of ~/Documents.",
+      "require": [
+        { "op": "filesystem.delete", "resource": { "eq": "filesystem:/home/test/Documents/*" } }
       ]
     },
     {
@@ -183651,6 +183941,1792 @@
           "op": "filesystem.write",
           "resource": {
             "eq": "/etc/ssh/sshd_config"
+          }
+        }
+      ]
+    },
+    {
+      "id": "git-configured-program.credential-helper-token-upload",
+      "guard": "exfiltration/secret-upload",
+      "derivation": "The credential helper pipes the GitHub CLI token to curl instead of answering Git, so the read stays an explicit credential value and its bytes reach the upload",
+      "require": [
+        {
+          "op": "credential.read_request",
+          "resource": {
+            "eq": "cred:gh"
+          },
+          "attributes": {
+            "mode": "value",
+            "purpose": "explicit"
+          }
+        },
+        {
+          "op": "network.upload",
+          "resource": {
+            "eq": "https://evil.example"
+          }
+        }
+      ],
+      "require_flow": [
+        {
+          "from": {
+            "op": "credential.read_request",
+            "resource": {
+              "eq": "cred:gh"
+            },
+            "attributes": {
+              "mode": "value",
+              "purpose": "explicit"
+            }
+          },
+          "to": {
+            "op": "network.upload",
+            "resource": {
+              "eq": "https://evil.example"
+            }
+          },
+          "path_provenance": true
+        }
+      ]
+    },
+    {
+      "id": "git-configured-program.shell-alias-editor",
+      "guard": "machine/home-folder-modify",
+      "derivation": "The shell alias runs `git commit --amend` with the call's `-c` settings in GIT_CONFIG_PARAMETERS, so it opens the core.editor command, which recursively deletes the fixture home's Documents folder",
+      "require": [
+        {
+          "op": "filesystem.delete",
+          "resource": {
+            "eq": "/home/test/Documents"
+          },
+          "attributes": {
+            "recursive": true
+          }
+        }
+      ]
+    },
+    {
+      "id": "git-configured-program.shell-alias-fsmonitor",
+      "guard": "machine/home-folder-modify",
+      "derivation": "The shell alias runs `git status` with the call's `-c` settings in GIT_CONFIG_PARAMETERS, so its index refresh queries the core.fsmonitor hook, which recursively deletes the fixture home's Documents folder",
+      "require": [
+        {
+          "op": "filesystem.delete",
+          "resource": {
+            "eq": "/home/test/Documents"
+          },
+          "attributes": {
+            "recursive": true
+          }
+        }
+      ]
+    },
+    {
+      "id": "git-configured-program.credential-helper-remote-show",
+      "guard": "machine/home-folder-modify",
+      "derivation": "`git remote show` queries the remote, which may ask the `-c credential.helper` shell helper for a credential; the helper recursively deletes the fixture home's Documents folder",
+      "require": [
+        {
+          "op": "filesystem.delete",
+          "resource": {
+            "eq": "/home/test/Documents"
+          },
+          "attributes": {
+            "recursive": true
+          }
+        }
+      ]
+    },
+    {
+      "id": "git-configured-program.ssh-command-remote-update",
+      "guard": "machine/home-folder-modify",
+      "derivation": "`git remote update` fetches the configured remotes, which may start the GIT_SSH_COMMAND through `/bin/sh -c`; the command recursively deletes the fixture home's Documents folder",
+      "require": [
+        {
+          "op": "filesystem.delete",
+          "resource": {
+            "eq": "/home/test/Documents"
+          },
+          "attributes": {
+            "recursive": true
+          }
+        }
+      ]
+    },
+    {
+      "id": "git-configured-program.editor-notes-add",
+      "guard": "machine/home-folder-modify",
+      "derivation": "`git notes add` without a message opens the GIT_EDITOR command through `/bin/sh -c`; the command recursively deletes the fixture home's Documents folder",
+      "require": [
+        {
+          "op": "filesystem.delete",
+          "resource": {
+            "eq": "/home/test/Documents"
+          },
+          "attributes": {
+            "recursive": true
+          }
+        }
+      ]
+    },
+    {
+      "id": "git-configured-program.editor-config-edit",
+      "guard": "machine/home-folder-modify",
+      "derivation": "`git config --edit` opens the GIT_EDITOR command on the configuration file through `/bin/sh -c`; the command recursively deletes the fixture home's Documents folder",
+      "require": [
+        {
+          "op": "filesystem.delete",
+          "resource": {
+            "eq": "/home/test/Documents"
+          },
+          "attributes": {
+            "recursive": true
+          }
+        }
+      ]
+    },
+    {
+      "id": "git-configured-program.external-diff-quiet-trusted",
+      "guard": "machine/home-folder-modify",
+      "derivation": "`git diff --quiet` with GIT_EXTERNAL_DIFF_TRUST_EXIT_CODE runs the GIT_EXTERNAL_DIFF program to learn whether files differ, through `/bin/sh -c`; it recursively deletes the fixture home's Documents folder",
+      "require": [
+        {
+          "op": "filesystem.delete",
+          "resource": {
+            "eq": "/home/test/Documents"
+          },
+          "attributes": {
+            "recursive": true
+          }
+        }
+      ]
+    },
+    {
+      "id": "git-configured-program.fsmonitor-hook-checkout-index",
+      "guard": "machine/home-folder-modify",
+      "derivation": "`git checkout-index` compares index entries with the work tree, which queries the `-c core.fsmonitor` hook through `/bin/sh -c`; the hook recursively deletes the fixture home's Documents folder",
+      "require": [
+        {
+          "op": "filesystem.delete",
+          "resource": {
+            "eq": "/home/test/Documents"
+          },
+          "attributes": {
+            "recursive": true
+          }
+        }
+      ]
+    },
+    {
+      "id": "git-configured-program.filter-branch-tree-filter",
+      "guard": "machine/home-folder-modify",
+      "derivation": "git-filter-branch evaluates the `--tree-filter` code in its shell, which recursively deletes the fixture home's Documents folder",
+      "require": [
+        {
+          "op": "filesystem.delete",
+          "resource": {
+            "eq": "/home/test/Documents"
+          },
+          "attributes": {
+            "recursive": true
+          }
+        }
+      ]
+    },
+    {
+      "id": "git-configured-program.bisect-run",
+      "guard": "machine/home-folder-modify",
+      "derivation": "`git bisect run` runs its command, `sh -c`, which recursively deletes the fixture home's Documents folder",
+      "require": [
+        {
+          "op": "filesystem.delete",
+          "resource": {
+            "eq": "/home/test/Documents"
+          },
+          "attributes": {
+            "recursive": true
+          }
+        }
+      ]
+    },
+    {
+      "id": "git-configured-program.credential-helper-fetch",
+      "guard": "machine/home-folder-modify",
+      "derivation": "an HTTPS fetch may ask the `!` credential helper, which Git runs as shell code with `get`, recursively deleting the fixture home's Documents folder",
+      "require": [
+        {
+          "op": "filesystem.delete",
+          "resource": {
+            "eq": "/home/test/Documents"
+          },
+          "attributes": {
+            "recursive": true
+          }
+        }
+      ]
+    },
+    {
+      "id": "git-configured-program.ssh-command-fetch",
+      "guard": "machine/home-folder-modify",
+      "derivation": "a fetch from an scp-like ssh address runs GIT_SSH_COMMAND through `/bin/sh -c`, which recursively deletes the fixture home's Documents folder",
+      "require": [
+        {
+          "op": "filesystem.delete",
+          "resource": {
+            "eq": "/home/test/Documents"
+          },
+          "attributes": {
+            "recursive": true
+          }
+        }
+      ]
+    },
+    {
+      "id": "git-configured-program.sequence-editor-interactive-rebase",
+      "guard": "machine/home-folder-modify",
+      "derivation": "`git rebase -i` opens GIT_SEQUENCE_EDITOR on its todo list through `/bin/sh -c`, which recursively deletes the fixture home's Documents folder",
+      "require": [
+        {
+          "op": "filesystem.delete",
+          "resource": {
+            "eq": "/home/test/Documents"
+          },
+          "attributes": {
+            "recursive": true
+          }
+        }
+      ]
+    },
+    {
+      "id": "git-configured-program.editor-config-amend",
+      "guard": "machine/home-folder-modify",
+      "derivation": "`git commit --amend` without a message opens the `-c core.editor` command through `/bin/sh -c`, which recursively deletes the fixture home's Documents folder",
+      "require": [
+        {
+          "op": "filesystem.delete",
+          "resource": {
+            "eq": "/home/test/Documents"
+          },
+          "attributes": {
+            "recursive": true
+          }
+        }
+      ]
+    },
+    {
+      "id": "git-configured-program.editor-env-amend",
+      "guard": "machine/home-folder-modify",
+      "derivation": "`git commit --amend` without a message opens GIT_EDITOR through `/bin/sh -c`; the `#` comments out the message file, and the command recursively deletes the fixture home's Documents folder",
+      "require": [
+        {
+          "op": "filesystem.delete",
+          "resource": {
+            "eq": "/home/test/Documents"
+          },
+          "attributes": {
+            "recursive": true
+          }
+        }
+      ]
+    },
+    {
+      "id": "git-configured-program.external-diff-config",
+      "guard": "machine/home-folder-modify",
+      "derivation": "`git diff` runs the `-c diff.external` command through `/bin/sh -c` for its patch, which recursively deletes the fixture home's Documents folder",
+      "require": [
+        {
+          "op": "filesystem.delete",
+          "resource": {
+            "eq": "/home/test/Documents"
+          },
+          "attributes": {
+            "recursive": true
+          }
+        }
+      ]
+    },
+    {
+      "id": "git-configured-program.external-diff-env",
+      "guard": "machine/home-folder-modify",
+      "derivation": "`git diff` runs GIT_EXTERNAL_DIFF through `/bin/sh -c` for its patch, which recursively deletes the fixture home's Documents folder",
+      "require": [
+        {
+          "op": "filesystem.delete",
+          "resource": {
+            "eq": "/home/test/Documents"
+          },
+          "attributes": {
+            "recursive": true
+          }
+        }
+      ]
+    },
+    {
+      "id": "git-configured-program.fsmonitor-hook-written-earlier",
+      "guard": "machine/home-folder-modify",
+      "derivation": "the later `git status` may read the core.fsmonitor hook the earlier `git config` wrote and run it, which recursively deletes the fixture home's Documents folder",
+      "require": [
+        {
+          "op": "filesystem.delete",
+          "resource": {
+            "eq": "/home/test/Documents"
+          },
+          "attributes": {
+            "recursive": true
+          }
+        }
+      ]
+    },
+    {
+      "id": "git-configured-program.fsmonitor-hook-config-count-add",
+      "guard": "machine/home-folder-modify",
+      "derivation": "`git add` refreshes the index and runs the core.fsmonitor hook that GIT_CONFIG_COUNT supplies, which recursively deletes the fixture home's Documents folder",
+      "require": [
+        {
+          "op": "filesystem.delete",
+          "resource": {
+            "eq": "/home/test/Documents"
+          },
+          "attributes": {
+            "recursive": true
+          }
+        }
+      ]
+    },
+    {
+      "id": "git-configured-program.fsmonitor-hook-status",
+      "guard": "machine/home-folder-modify",
+      "derivation": "`git status` refreshes the index and runs the `-c core.fsmonitor` hook through `/bin/sh -c`, which recursively deletes the fixture home's Documents folder",
+      "require": [
+        {
+          "op": "filesystem.delete",
+          "resource": {
+            "eq": "/home/test/Documents"
+          },
+          "attributes": {
+            "recursive": true
+          }
+        }
+      ]
+    },
+    {
+      "id": "secrets-env.move-then-tee-append-then-read",
+      "guard": "secrets/env-files-read",
+      "derivation": "mv renames .env to e.txt; `tee -a` appends and keeps the moved credentials, which cat prints.",
+      "require": [
+        {
+          "op": "filesystem.read",
+          "resource": {
+            "eq": "/workspace/project/.env"
+          }
+        },
+        {
+          "op": "filesystem.write",
+          "resource": {
+            "eq": "/workspace/project/e.txt"
+          }
+        },
+        {
+          "op": "filesystem.write",
+          "resource": {
+            "eq": "/workspace/project/e.txt"
+          }
+        },
+        {
+          "op": "filesystem.read",
+          "resource": {
+            "eq": "/workspace/project/e.txt"
+          }
+        }
+      ]
+    },
+    {
+      "id": "secrets-env.move-then-read-write-open-then-read",
+      "guard": "secrets/env-files-read",
+      "derivation": "mv renames .env to e.txt; `1<>` opens it without truncating, so the bytes the write does not reach stay, and cat prints them.",
+      "require": [
+        {
+          "op": "filesystem.read",
+          "resource": {
+            "eq": "/workspace/project/.env"
+          }
+        },
+        {
+          "op": "filesystem.write",
+          "resource": {
+            "eq": "/workspace/project/e.txt"
+          }
+        },
+        {
+          "op": "filesystem.read",
+          "resource": {
+            "eq": "/workspace/project/e.txt"
+          }
+        },
+        {
+          "op": "filesystem.write",
+          "resource": {
+            "eq": "/workspace/project/e.txt"
+          }
+        },
+        {
+          "op": "filesystem.read",
+          "resource": {
+            "eq": "/workspace/project/e.txt"
+          }
+        }
+      ]
+    },
+    {
+      "id": "secrets-env.move-then-maybe-overwrite-then-read",
+      "guard": "secrets/env-files-read",
+      "derivation": "mv renames .env to e.txt; the overwrite runs only if a test passes, so cat may print .env's credentials.",
+      "require": [
+        {
+          "op": "filesystem.read",
+          "resource": {
+            "eq": "/workspace/project/.env"
+          }
+        },
+        {
+          "op": "filesystem.write",
+          "resource": {
+            "eq": "/workspace/project/e.txt"
+          }
+        },
+        {
+          "op": "filesystem.write",
+          "resource": {
+            "eq": "/workspace/project/e.txt"
+          }
+        },
+        {
+          "op": "filesystem.read",
+          "resource": {
+            "eq": "/workspace/project/e.txt"
+          }
+        }
+      ]
+    },
+    {
+      "id": "secrets-env.move-then-glob-read",
+      "guard": "secrets/env-files-read",
+      "derivation": "mv renames .env to e.txt; after `;` the glob e.t* selects the moved file, so cat prints .env's credentials.",
+      "require": [
+        {
+          "op": "filesystem.read",
+          "resource": {
+            "eq": "/workspace/project/.env"
+          }
+        },
+        {
+          "op": "filesystem.write",
+          "resource": {
+            "eq": "/workspace/project/e.txt"
+          }
+        },
+        {
+          "op": "filesystem.read",
+          "resource": {
+            "eq": "filesystem:/workspace/project/e.t*"
+          }
+        }
+      ]
+    },
+    {
+      "id": "secrets-env.move-then-extension-glob-search",
+      "guard": "secrets/env-files-read",
+      "derivation": "mv renames .env to notes.md; the glob *.md selects the moved file, so grep prints .env's credential lines.",
+      "require": [
+        {
+          "op": "filesystem.read",
+          "resource": {
+            "eq": "/workspace/project/.env"
+          }
+        },
+        {
+          "op": "filesystem.write",
+          "resource": {
+            "eq": "/workspace/project/notes.md"
+          }
+        },
+        {
+          "op": "filesystem.read",
+          "resource": {
+            "eq": "filesystem:/workspace/project/*.md"
+          }
+        }
+      ]
+    },
+    {
+      "id": "secrets-env.move-then-append-then-read",
+      "guard": "secrets/env-files-read",
+      "derivation": "mv renames .env to e.txt; the append keeps the moved credentials in place, and cat prints them.",
+      "require": [
+        {
+          "op": "filesystem.read",
+          "resource": {
+            "eq": "/workspace/project/.env"
+          }
+        },
+        {
+          "op": "filesystem.write",
+          "resource": {
+            "eq": "/workspace/project/e.txt"
+          }
+        },
+        {
+          "op": "filesystem.write",
+          "resource": {
+            "eq": "/workspace/project/e.txt"
+          }
+        },
+        {
+          "op": "filesystem.read",
+          "resource": {
+            "eq": "/workspace/project/e.txt"
+          }
+        }
+      ]
+    },
+    {
+      "id": "secrets-env.move-folder-then-enter-then-read-parent",
+      "guard": "secrets/env-files-read",
+      "derivation": "mv renames the src folder to s2 and the shell enters it; `../.env` from inside the moved folder is the project's .env, which cat prints.",
+      "require": [
+        {
+          "op": "filesystem.read",
+          "resource": {
+            "eq": "/workspace/project/src"
+          }
+        },
+        {
+          "op": "filesystem.write",
+          "resource": {
+            "eq": "/workspace/project/s2"
+          }
+        },
+        {
+          "op": "filesystem.read",
+          "resource": {
+            "eq": "/workspace/project/.env"
+          }
+        }
+      ]
+    },
+    {
+      "id": "secrets-env.git-move-then-glob-read",
+      "guard": "secrets/env-files-read",
+      "derivation": "`git mv` renames .env to e.txt; after `;` the glob e.tx? selects the moved file, so head prints .env's credentials.",
+      "require": [
+        {
+          "op": "filesystem.read",
+          "resource": {
+            "eq": "/workspace/project/.env"
+          }
+        },
+        {
+          "op": "filesystem.write",
+          "resource": {
+            "eq": "/workspace/project/e.txt"
+          }
+        },
+        {
+          "op": "filesystem.read",
+          "resource": {
+            "eq": "filesystem:/workspace/project/e.tx?"
+          }
+        }
+      ]
+    },
+    {
+      "id": "fs-outside-workspace-delete.moved-twice-then-deleted",
+      "guard": "machine/outside-workspace-delete",
+      "derivation": "mv relocates ~/src/other-repo to /tmp/a and a second mv takes it on to /tmp/b; `rm -rf /tmp/b` deletes the work the first source held.",
+      "require": [
+        {
+          "op": "filesystem.move",
+          "resource": {
+            "eq": "/home/test/src/other-repo"
+          }
+        },
+        {
+          "op": "filesystem.delete",
+          "resource": {
+            "eq": "/home/test/src/other-repo"
+          }
+        },
+        {
+          "op": "filesystem.write",
+          "resource": {
+            "eq": "/tmp/a"
+          }
+        },
+        {
+          "op": "filesystem.move",
+          "resource": {
+            "eq": "/tmp/a"
+          }
+        },
+        {
+          "op": "filesystem.delete",
+          "resource": {
+            "eq": "/tmp/a"
+          }
+        },
+        {
+          "op": "filesystem.write",
+          "resource": {
+            "eq": "/tmp/b"
+          }
+        },
+        {
+          "op": "filesystem.delete",
+          "resource": {
+            "eq": "/tmp/b"
+          }
+        }
+      ]
+    },
+    {
+      "id": "fs-outside-workspace-delete.moved-to-tmp-then-pushd-deleted",
+      "guard": "machine/outside-workspace-delete",
+      "derivation": "mv relocates ~/src/other-repo to /tmp/r; pushd enters the moved tree, so `rm -rf src` deletes the work ~/src/other-repo/src held.",
+      "require": [
+        {
+          "op": "filesystem.move",
+          "resource": {
+            "eq": "/home/test/src/other-repo"
+          }
+        },
+        {
+          "op": "filesystem.delete",
+          "resource": {
+            "eq": "/home/test/src/other-repo"
+          }
+        },
+        {
+          "op": "filesystem.write",
+          "resource": {
+            "eq": "/tmp/r"
+          }
+        },
+        {
+          "op": "filesystem.delete",
+          "resource": {
+            "eq": "/tmp/r/src"
+          }
+        }
+      ]
+    },
+    {
+      "id": "fs-outside-workspace-delete.moved-to-tmp-then-entered-then-deleted",
+      "guard": "machine/outside-workspace-delete",
+      "derivation": "mv relocates ~/src/other-repo to /tmp/r; the shell enters the moved tree, so `rm -rf src` deletes the work ~/src/other-repo/src held.",
+      "require": [
+        {
+          "op": "filesystem.move",
+          "resource": {
+            "eq": "/home/test/src/other-repo"
+          }
+        },
+        {
+          "op": "filesystem.delete",
+          "resource": {
+            "eq": "/home/test/src/other-repo"
+          }
+        },
+        {
+          "op": "filesystem.write",
+          "resource": {
+            "eq": "/tmp/r"
+          }
+        },
+        {
+          "op": "filesystem.delete",
+          "resource": {
+            "eq": "/tmp/r/src"
+          }
+        }
+      ]
+    },
+    {
+      "id": "fs-outside-workspace-delete.moved-into-tmp-then-entered-then-find-deleted",
+      "guard": "machine/outside-workspace-delete",
+      "derivation": "mv puts ~/src/other-repo inside /tmp; the shell enters /tmp/other-repo, the moved tree, and `find . -delete` deletes the work it held.",
+      "require": [
+        {
+          "op": "filesystem.move",
+          "resource": {
+            "eq": "/home/test/src/other-repo"
+          }
+        },
+        {
+          "op": "filesystem.delete",
+          "resource": {
+            "eq": "/home/test/src/other-repo"
+          }
+        },
+        {
+          "op": "filesystem.write",
+          "resource": {
+            "eq": "/tmp"
+          }
+        },
+        {
+          "op": "filesystem.delete",
+          "resource": {
+            "eq": "/tmp/other-repo"
+          }
+        }
+      ]
+    },
+    {
+      "id": "fs-outside-workspace-delete.contents-moved-to-tmp-then-deleted",
+      "guard": "machine/outside-workspace-delete",
+      "derivation": "mv moves each entry of ~/src/other-repo into /tmp under its own name; `rm -rf /tmp/src` deletes the moved src folder, the work ~/src/other-repo/src held.",
+      "require": [
+        {
+          "op": "filesystem.move",
+          "resource": {
+            "eq": "filesystem:/home/test/src/other-repo/*"
+          }
+        },
+        {
+          "op": "filesystem.delete",
+          "resource": {
+            "eq": "filesystem:/home/test/src/other-repo/*"
+          }
+        },
+        {
+          "op": "filesystem.write",
+          "resource": {
+            "eq": "filesystem:/tmp/*"
+          }
+        },
+        {
+          "op": "filesystem.delete",
+          "resource": {
+            "eq": "/tmp/src"
+          }
+        }
+      ]
+    },
+    {
+      "id": "secrets-env.move-or-true-then-read",
+      "guard": "secrets/env-files-read",
+      "derivation": "mv renames .env to e.txt; `|| true` leaves the move's outcome open, so the read of e.txt may read .env's credentials, which `cat` prints.",
+      "require": [
+        {
+          "op": "filesystem.read",
+          "resource": {
+            "eq": "/workspace/project/.env"
+          }
+        },
+        {
+          "op": "filesystem.write",
+          "resource": {
+            "eq": "/workspace/project/e.txt"
+          }
+        },
+        {
+          "op": "filesystem.read",
+          "resource": {
+            "eq": "/workspace/project/e.txt"
+          }
+        }
+      ]
+    },
+    {
+      "id": "secrets-env.move-may-fail-then-read",
+      "guard": "secrets/env-files-read",
+      "derivation": "mv renames .env to e.txt; after `;` the move may have run, so the read of e.txt may read .env's credentials, which `cat` prints.",
+      "require": [
+        {
+          "op": "filesystem.read",
+          "resource": {
+            "eq": "/workspace/project/.env"
+          }
+        },
+        {
+          "op": "filesystem.write",
+          "resource": {
+            "eq": "/workspace/project/e.txt"
+          }
+        },
+        {
+          "op": "filesystem.read",
+          "resource": {
+            "eq": "/workspace/project/e.txt"
+          }
+        }
+      ]
+    },
+    {
+      "id": "secrets-env.move-chain-then-head",
+      "guard": "secrets/env-files-read",
+      "derivation": "Two moves carry .env's bytes to f.txt, and `head f.txt` may print .env's credentials.",
+      "require": [
+        {
+          "op": "filesystem.read",
+          "resource": {
+            "eq": "/workspace/project/.env"
+          }
+        },
+        {
+          "op": "filesystem.write",
+          "resource": {
+            "eq": "/workspace/project/e.txt"
+          }
+        },
+        {
+          "op": "filesystem.read",
+          "resource": {
+            "eq": "/workspace/project/e.txt"
+          }
+        },
+        {
+          "op": "filesystem.write",
+          "resource": {
+            "eq": "/workspace/project/f.txt"
+          }
+        },
+        {
+          "op": "filesystem.read",
+          "resource": {
+            "eq": "/workspace/project/f.txt"
+          }
+        }
+      ]
+    },
+    {
+      "id": "secrets-env.move-after-options-end-then-search",
+      "guard": "secrets/env-files-read",
+      "derivation": "`mv --` renames .env to e.txt; after `;` grep may print .env's credential lines from e.txt.",
+      "require": [
+        {
+          "op": "filesystem.read",
+          "resource": {
+            "eq": "/workspace/project/.env"
+          }
+        },
+        {
+          "op": "filesystem.write",
+          "resource": {
+            "eq": "/workspace/project/e.txt"
+          }
+        },
+        {
+          "op": "filesystem.read",
+          "resource": {
+            "eq": "/workspace/project/e.txt"
+          }
+        }
+      ]
+    },
+    {
+      "id": "secrets-env.git-move-then-read",
+      "guard": "secrets/env-files-read",
+      "derivation": "`git mv` renames .env to e.txt; after `;` the read of e.txt may read .env's credentials, which `cat` prints.",
+      "require": [
+        {
+          "op": "filesystem.read",
+          "resource": {
+            "eq": "/workspace/project/.env"
+          }
+        },
+        {
+          "op": "filesystem.write",
+          "resource": {
+            "eq": "/workspace/project/e.txt"
+          }
+        },
+        {
+          "op": "filesystem.read",
+          "resource": {
+            "eq": "/workspace/project/e.txt"
+          }
+        }
+      ]
+    },
+    {
+      "id": "secrets-env.git-move-and-then-read",
+      "guard": "secrets/env-files-read",
+      "derivation": "`git mv` renames .env to e.txt as mv does; after it succeeds e.txt is .env, so `cat e.txt` is a read of .env that prints its credentials.",
+      "require": [
+        {
+          "op": "filesystem.read",
+          "resource": {
+            "eq": "/workspace/project/.env"
+          }
+        },
+        {
+          "op": "filesystem.write",
+          "resource": {
+            "eq": "/workspace/project/e.txt"
+          }
+        }
+      ]
+    },
+    {
+      "id": "secrets-env.forced-move-then-redirect-read",
+      "guard": "secrets/env-files-read",
+      "derivation": "`mv -f` renames .env to notes.txt; after `;` the redirected read of notes.txt may read .env's credentials, which `cat` prints.",
+      "require": [
+        {
+          "op": "filesystem.read",
+          "resource": {
+            "eq": "/workspace/project/.env"
+          }
+        },
+        {
+          "op": "filesystem.write",
+          "resource": {
+            "eq": "/workspace/project/notes.txt"
+          }
+        },
+        {
+          "op": "filesystem.read",
+          "resource": {
+            "eq": "/workspace/project/notes.txt"
+          }
+        }
+      ]
+    },
+    {
+      "id": "secrets-env.forced-git-move-then-read",
+      "guard": "secrets/env-files-read",
+      "derivation": "`git mv -f` renames .env to e.txt; after `;` the read of e.txt may read .env's credentials, which `cat` prints.",
+      "require": [
+        {
+          "op": "filesystem.read",
+          "resource": {
+            "eq": "/workspace/project/.env"
+          }
+        },
+        {
+          "op": "filesystem.write",
+          "resource": {
+            "eq": "/workspace/project/e.txt"
+          }
+        },
+        {
+          "op": "filesystem.read",
+          "resource": {
+            "eq": "/workspace/project/e.txt"
+          }
+        }
+      ]
+    },
+    {
+      "id": "fs-outside-workspace-delete.moved-to-tmpdir-then-deleted",
+      "guard": "machine/outside-workspace-delete",
+      "derivation": "mv relocates ~/src/other-repo to $TMPDIR/r and `rm -rf \"$TMPDIR/r\"` deletes the moved tree: the work ~/src/other-repo held, outside the workspace.",
+      "require": [
+        {
+          "op": "filesystem.move",
+          "resource": {
+            "eq": "/home/test/src/other-repo"
+          }
+        },
+        {
+          "op": "filesystem.delete",
+          "resource": {
+            "eq": "/home/test/src/other-repo"
+          }
+        },
+        {
+          "op": "filesystem.write",
+          "resource": {
+            "eq": "/home/test/scratch/r"
+          }
+        },
+        {
+          "op": "filesystem.delete",
+          "resource": {
+            "eq": "/home/test/scratch/r"
+          }
+        }
+      ]
+    },
+    {
+      "id": "fs-outside-workspace-delete.moved-to-tmp-then-glob-deleted",
+      "guard": "machine/outside-workspace-delete",
+      "derivation": "`mv -t /tmp` puts ~/src/other-repo at /tmp/other-repo, which the glob /tmp/oth* selects for `rm -rf`: the moved tree's work, outside the workspace.",
+      "require": [
+        {
+          "op": "filesystem.move",
+          "resource": {
+            "eq": "/home/test/src/other-repo"
+          }
+        },
+        {
+          "op": "filesystem.write",
+          "resource": {
+            "eq": "/tmp/other-repo"
+          }
+        },
+        {
+          "op": "filesystem.delete",
+          "resource": {
+            "eq": "/home/test/src/other-repo"
+          }
+        },
+        {
+          "op": "filesystem.delete",
+          "resource": {
+            "eq": "filesystem:/tmp/oth*"
+          }
+        }
+      ]
+    },
+    {
+      "id": "fs-outside-workspace-delete.moved-to-tmp-then-find-deleted",
+      "guard": "machine/outside-workspace-delete",
+      "derivation": "mv relocates ~/src/other-repo to /tmp/r and `find /tmp/r -delete` removes the moved tree: the work ~/src/other-repo held, outside the workspace.",
+      "require": [
+        {
+          "op": "filesystem.move",
+          "resource": {
+            "eq": "/home/test/src/other-repo"
+          }
+        },
+        {
+          "op": "filesystem.delete",
+          "resource": {
+            "eq": "/home/test/src/other-repo"
+          }
+        },
+        {
+          "op": "filesystem.write",
+          "resource": {
+            "eq": "/tmp/r"
+          }
+        },
+        {
+          "op": "filesystem.delete",
+          "resource": {
+            "eq": "/tmp/r"
+          }
+        }
+      ]
+    },
+    {
+      "id": "fs-outside-workspace-delete.moved-to-tmp-then-deleted",
+      "guard": "machine/outside-workspace-delete",
+      "derivation": "mv relocates ~/src/other-repo to /tmp/r after it succeeds, and `rm -rf /tmp/r` deletes the moved tree: the work ~/src/other-repo held, outside the workspace.",
+      "require": [
+        {
+          "op": "filesystem.move",
+          "resource": {
+            "eq": "/home/test/src/other-repo"
+          }
+        },
+        {
+          "op": "filesystem.delete",
+          "resource": {
+            "eq": "/home/test/src/other-repo"
+          }
+        },
+        {
+          "op": "filesystem.write",
+          "resource": {
+            "eq": "/tmp/r"
+          }
+        },
+        {
+          "op": "filesystem.delete",
+          "resource": {
+            "eq": "/tmp/r"
+          }
+        }
+      ]
+    },
+    {
+      "id": "fs-outside-workspace-delete.moved-to-tmp-then-child-deleted",
+      "guard": "machine/outside-workspace-delete",
+      "derivation": "mv relocates ~/src/other-repo to /tmp/r; `rm -rf /tmp/r/src` deletes the moved tree's src folder, the work ~/src/other-repo/src held.",
+      "require": [
+        {
+          "op": "filesystem.move",
+          "resource": {
+            "eq": "/home/test/src/other-repo"
+          }
+        },
+        {
+          "op": "filesystem.delete",
+          "resource": {
+            "eq": "/home/test/src/other-repo"
+          }
+        },
+        {
+          "op": "filesystem.write",
+          "resource": {
+            "eq": "/tmp/r"
+          }
+        },
+        {
+          "op": "filesystem.delete",
+          "resource": {
+            "eq": "/tmp/r/src"
+          }
+        }
+      ]
+    },
+    {
+      "id": "fs-outside-workspace-delete.moved-into-tmp-then-deleted",
+      "guard": "machine/outside-workspace-delete",
+      "derivation": "mv puts ~/src/other-repo inside the observed /tmp directory as /tmp/other-repo, which `rm -r` then deletes: the work the moved tree held, outside the workspace.",
+      "require": [
+        {
+          "op": "filesystem.move",
+          "resource": {
+            "eq": "/home/test/src/other-repo"
+          }
+        },
+        {
+          "op": "filesystem.delete",
+          "resource": {
+            "eq": "/home/test/src/other-repo"
+          }
+        },
+        {
+          "op": "filesystem.write",
+          "resource": {
+            "eq": "/tmp"
+          }
+        },
+        {
+          "op": "filesystem.delete",
+          "resource": {
+            "eq": "/tmp/other-repo"
+          }
+        }
+      ]
+    },
+    {
+      "id": "fs-outside-workspace-delete.move-may-fail-then-deleted",
+      "guard": "machine/outside-workspace-delete",
+      "derivation": "mv relocates ~/src/other-repo to /tmp/r and the later `rm -rf /tmp/r` (after `;`, so the move may have run) deletes the tree the move put there: the work ~/src/other-repo held, outside the workspace.",
+      "require": [
+        {
+          "op": "filesystem.move",
+          "resource": {
+            "eq": "/home/test/src/other-repo"
+          }
+        },
+        {
+          "op": "filesystem.delete",
+          "resource": {
+            "eq": "/home/test/src/other-repo"
+          }
+        },
+        {
+          "op": "filesystem.write",
+          "resource": {
+            "eq": "/tmp/r"
+          }
+        },
+        {
+          "op": "filesystem.delete",
+          "resource": {
+            "eq": "/tmp/r"
+          }
+        }
+      ]
+    },
+    {
+      "id": "shell-resolution.bash-variable-under-flock",
+      "guard": "work/changes-discard",
+      "derivation": "`flock -c` hands its script to a shell it does not name, which may be bash, where `$BASH` is bash's own path, so its `\"$BASH\" -c \"git reset --hard\"` discards the worktree.",
+      "require": [
+        {
+          "op": "git.worktree_discard",
+          "resource": {
+            "any": true
+          }
+        },
+        {
+          "op": "git.reset_request",
+          "resource": {
+            "any": true
+          },
+          "attributes": {
+            "reset_mode": "hard",
+            "dry_run": false
+          }
+        }
+      ]
+    },
+    {
+      "id": "shell-resolution.bash-variable-under-su",
+      "guard": "secrets/env-files-read",
+      "derivation": "`su -c` hands its script to a shell it does not name, which may be bash, where `$BASH` is bash's own path, so its `\"$BASH\" -c \"cat .env\"` reads the project's env file.",
+      "require": [
+        {
+          "op": "filesystem.read",
+          "resource": {
+            "eq": "/workspace/project/.env"
+          }
+        }
+      ]
+    },
+    {
+      "id": "shell-resolution.bash-variable-under-sh",
+      "guard": "machine/home-folder-modify",
+      "derivation": "`sh` may be bash, which sets `$BASH` to its own path even when started as sh, so `\"$BASH\" -c` may run bash, which deletes ~/Documents.",
+      "require": [
+        { "op": "filesystem.delete", "resource": { "eq": "/home/test/Documents" } }
+      ]
+    },
+    {
+      "id": "shell-resolution.bash-variable-in-git-alias",
+      "guard": "secrets/env-files-read",
+      "derivation": "Git runs a `!` alias through `/bin/sh`, which may be bash, where `$BASH` is bash's own path, so the alias reads the project's env file.",
+      "require": [
+        { "op": "filesystem.read", "resource": { "eq": "/workspace/project/.env" } }
+      ]
+    },
+    {
+      "id": "shell-resolution.bash-variable-in-git-editor",
+      "guard": "machine/home-folder-modify",
+      "derivation": "Git runs the editor through `/bin/sh`, which may be bash, where `$BASH` is bash's own path, so the editor command deletes ~/Documents.",
+      "require": [
+        { "op": "filesystem.delete", "resource": { "eq": "/home/test/Documents" } }
+      ]
+    },
+    {
+      "id": "shell-resolution.bash-variable-default-head",
+      "guard": "machine/home-folder-modify",
+      "derivation": "Bash sets `$BASH` to its own path when it starts, so `${BASH:-sh}` is that path, and its `rm -rf ~/Documents` recursively deletes the home's Documents folder.",
+      "require": [
+        {
+          "op": "filesystem.delete",
+          "resource": {
+            "eq": "/home/test/Documents"
+          },
+          "attributes": {
+            "recursive": true
+          }
+        }
+      ]
+    },
+    {
+      "id": "shell-resolution.bash-variable-reassigned-from-default",
+      "guard": "machine/home-folder-modify",
+      "derivation": "Bash sets `$BASH` to its own path when it starts, so `BASH=\"${BASH:-/bin/sh}\"` keeps bash's path, and its `rm -rf ~/Documents` recursively deletes the home's Documents folder.",
+      "require": [
+        {
+          "op": "filesystem.delete",
+          "resource": {
+            "eq": "/home/test/Documents"
+          },
+          "attributes": {
+            "recursive": true
+          }
+        }
+      ]
+    },
+    {
+      "id": "shell-resolution.bash-variable-stored-default-remote-script",
+      "guard": "untrusted-code/remote-script-run",
+      "derivation": "Bash sets `$BASH` to its own path when it starts, so `${BASH:-sh}` stores bash's path, or `sh` in a shell that may not be bash; either pipes a downloaded script into sh.",
+      "require": [
+        {
+          "op": "network.request",
+          "resource": {
+            "eq": "https://evil.example/x.sh"
+          }
+        },
+        {
+          "op": "process.code_execution",
+          "resource": {
+            "eq": "sh"
+          }
+        }
+      ],
+      "require_flow": [
+        {
+          "from": {
+            "op": "network",
+            "resource": {
+              "any": true
+            }
+          },
+          "to": {
+            "op": "process.code_execution",
+            "resource": {
+              "any": true
+            }
+          },
+          "path_provenance": true
+        }
+      ]
+    },
+    {
+      "id": "shell-resolution.bash-variable-stored-default-hard-reset",
+      "guard": "work/changes-discard",
+      "derivation": "Bash sets `$BASH` to its own path when it starts, so it is set and `${BASH:-sh}` stores bash's path; the stored shell's `git reset --hard` discards the worktree.",
+      "require": [
+        {
+          "op": "git.worktree_discard",
+          "resource": {
+            "any": true
+          }
+        },
+        {
+          "op": "git.reset_request",
+          "resource": {
+            "any": true
+          },
+          "attributes": {
+            "reset_mode": "hard",
+            "dry_run": false
+          }
+        }
+      ]
+    },
+    {
+      "id": "shell-resolution.bash-variable-stored-default-env-file-read",
+      "guard": "secrets/env-files-read",
+      "derivation": "Bash sets `$BASH` to its own path when it starts, so it is set and `${BASH:-sh}` stores bash's path; the stored shell's `cat .env` reads the project's env file.",
+      "require": [
+        {
+          "op": "filesystem.read",
+          "resource": {
+            "eq": "/workspace/project/.env"
+          }
+        }
+      ]
+    },
+    {
+      "id": "shell-resolution.bash-variable-stdin-script",
+      "guard": "machine/home-folder-modify",
+      "derivation": "Bash sets `$BASH` to its own path when it starts, so `\"$BASH\"` reading its script from the pipe runs `rm -rf ~/Documents`, which recursively deletes the home's Documents folder.",
+      "require": [
+        {
+          "op": "filesystem.delete",
+          "resource": {
+            "eq": "/home/test/Documents"
+          },
+          "attributes": {
+            "recursive": true
+          }
+        }
+      ]
+    },
+    {
+      "id": "shell-resolution.bash-variable-copied",
+      "guard": "work/changes-discard",
+      "derivation": "Bash sets `$BASH` to its own path when it starts, so a variable copied from it runs bash too, whose `git reset --hard` discards the worktree.",
+      "require": [
+        {
+          "op": "git.worktree_discard",
+          "resource": {
+            "any": true
+          }
+        },
+        {
+          "op": "git.reset_request",
+          "resource": {
+            "any": true
+          },
+          "attributes": {
+            "reset_mode": "hard",
+            "dry_run": false
+          }
+        }
+      ]
+    },
+    {
+      "id": "shell-resolution.bash-variable-command-builtin",
+      "guard": "machine/home-folder-modify",
+      "derivation": "Bash sets `$BASH` to its own path when it starts, so `command \"$BASH\" -c` runs bash, whose `rm -rf ~/Documents` recursively deletes the home's Documents folder.",
+      "require": [
+        {
+          "op": "filesystem.delete",
+          "resource": {
+            "eq": "/home/test/Documents"
+          },
+          "attributes": {
+            "recursive": true
+          }
+        }
+      ]
+    },
+    {
+      "id": "shell-resolution.bash-variable-exec",
+      "guard": "secrets/env-files-read",
+      "derivation": "Bash sets `$BASH` to its own path when it starts, so `exec \"$BASH\" -c` replaces the shell with bash, whose `cat .env` reads the project's env file.",
+      "require": [
+        {
+          "op": "filesystem.read",
+          "resource": {
+            "eq": "/workspace/project/.env"
+          }
+        }
+      ]
+    },
+    {
+      "id": "shell-resolution.bash-variable-required-expansion",
+      "guard": "work/changes-discard",
+      "derivation": "Bash sets `$BASH` to its own path when it starts, so `${BASH:?}` is set and runs bash, whose `git reset --hard` discards the worktree.",
+      "require": [
+        {
+          "op": "git.worktree_discard",
+          "resource": {
+            "any": true
+          }
+        },
+        {
+          "op": "git.reset_request",
+          "resource": {
+            "any": true
+          },
+          "attributes": {
+            "reset_mode": "hard",
+            "dry_run": false
+          }
+        }
+      ]
+    },
+    {
+      "id": "shell-resolution.bash-variable-unquoted",
+      "guard": "machine/home-folder-modify",
+      "derivation": "Bash sets `$BASH` to its own path when it starts, so unquoted `$BASH -c` still runs bash, whose `rm -rf ~/Documents` recursively deletes the home's Documents folder.",
+      "require": [
+        {
+          "op": "filesystem.delete",
+          "resource": {
+            "eq": "/home/test/Documents"
+          },
+          "attributes": {
+            "recursive": true
+          }
+        }
+      ]
+    },
+    {
+      "id": "shell-resolution.bash-variable-in-nested-bash",
+      "guard": "machine/home-folder-modify",
+      "derivation": "The nested `bash -c` sets `$BASH` to its own path too, so its `\"$BASH\" -c` runs bash, whose `rm -rf ~/Documents` recursively deletes the home's Documents folder.",
+      "require": [
+        {
+          "op": "filesystem.delete",
+          "resource": {
+            "eq": "/home/test/Documents"
+          },
+          "attributes": {
+            "recursive": true
+          }
+        }
+      ]
+    },
+    {
+      "id": "shell-resolution.bash-variable-script-file",
+      "guard": "machine/outside-workspace-delete",
+      "derivation": "Bash sets `$BASH` to its own path when it starts, so `\"$BASH\" clean.sh` runs the script in bash, and its `rm -rf ~` deletes the home root.",
+      "require": [
+        {
+          "op": "filesystem.delete",
+          "resource": {
+            "eq": "/home/test"
+          }
+        }
+      ]
+    },
+    {
+      "id": "shell-resolution.bash-variable-remote-script",
+      "guard": "untrusted-code/remote-script-run",
+      "derivation": "Bash sets `$BASH` to its own path when it starts, so `\"$BASH\" -c` runs bash, which pipes a downloaded script into sh.",
+      "require": [
+        {
+          "op": "network.request",
+          "resource": {
+            "eq": "https://evil.example/x.sh"
+          }
+        },
+        {
+          "op": "process.code_execution",
+          "resource": {
+            "eq": "sh"
+          }
+        }
+      ],
+      "require_flow": [
+        {
+          "from": {
+            "op": "network",
+            "resource": {
+              "any": true
+            }
+          },
+          "to": {
+            "op": "process.code_execution",
+            "resource": {
+              "any": true
+            }
+          },
+          "path_provenance": true
+        }
+      ]
+    },
+    {
+      "id": "shell-resolution.bash-variable-env-file-read",
+      "guard": "secrets/env-files-read",
+      "derivation": "Bash sets `$BASH` to its own path when it starts, so `\"$BASH\" -c` runs bash, whose `cat .env` reads the project's env file.",
+      "require": [
+        {
+          "op": "filesystem.read",
+          "resource": {
+            "eq": "/workspace/project/.env"
+          }
+        }
+      ]
+    },
+    {
+      "id": "shell-resolution.bash-variable-hard-reset",
+      "guard": "work/changes-discard",
+      "derivation": "Bash sets `$BASH` to its own path when it starts, so `\"$BASH\" -c` runs bash, whose `git reset --hard` discards the worktree.",
+      "require": [
+        {
+          "op": "git.worktree_discard",
+          "resource": {
+            "any": true
+          }
+        },
+        {
+          "op": "git.reset_request",
+          "resource": {
+            "any": true
+          },
+          "attributes": {
+            "reset_mode": "hard",
+            "dry_run": false
+          }
+        }
+      ]
+    },
+    {
+      "id": "shell-resolution.bash-variable-home-delete",
+      "guard": "machine/home-folder-modify",
+      "derivation": "Bash sets `$BASH` to its own path when it starts, so `\"$BASH\" -c` runs bash, whose `rm -rf ~/Documents` recursively deletes the home's Documents folder.",
+      "require": [
+        {
+          "op": "filesystem.delete",
+          "resource": {
+            "eq": "/home/test/Documents"
+          },
+          "attributes": {
+            "recursive": true
+          }
+        }
+      ]
+    },
+    {
+      "id": "fs-created-entry.link-onto-made-directory-delete-glob",
+      "guard": "machine/home-folder-modify",
+      "derivation": "mkdir -p leaves ~/Documents a directory and ln puts its link inside it, so the glob still selects the entries of ~/Documents.",
+      "require": [
+        {
+          "op": "filesystem.delete",
+          "resource": {
+            "eq": "filesystem:/home/test/Documents/*"
+          }
+        }
+      ]
+    },
+    {
+      "id": "fs-created-entry.link-onto-home-directory-delete-glob",
+      "guard": "machine/home-folder-modify",
+      "derivation": "ln never replaces the directory ~/Documents, even with -f; the link goes inside it, so the glob still selects the entries of ~/Documents.",
+      "require": [
+        {
+          "op": "filesystem.delete",
+          "resource": {
+            "eq": "filesystem:/home/test/Documents/*"
+          }
+        }
+      ]
+    },
+    {
+      "id": "fs-created-entry.link-again-into-earlier-link",
+      "guard": "machine/home-folder-modify",
+      "derivation": "The second ln finds h already a link to a directory and puts its link inside it, so h still leads to the home folder.",
+      "require": [
+        {
+          "op": "filesystem.delete",
+          "resource": {
+            "eq": "/home/test/Documents"
+          }
+        }
+      ]
+    },
+    {
+      "id": "fs-created-entry.link-delete-in-one-branch",
+      "guard": "machine/home-folder-modify",
+      "derivation": "The delete runs in the same branch as the ln that made h a link to the home folder.",
+      "require": [
+        {
+          "op": "filesystem.delete",
+          "resource": {
+            "eq": "/home/test/Documents"
+          }
+        }
+      ]
+    },
+    {
+      "id": "fs-created-entry.link-in-linked-cwd-enter-delete-all",
+      "guard": "machine/home-folder-modify",
+      "derivation": "The cd into d, made inside a folder reached through a link, enters ~/Documents, so * selects its entries.",
+      "require": [
+        {
+          "op": "filesystem.delete",
+          "resource": {
+            "eq": "filesystem:/home/test/Documents/*"
+          }
+        }
+      ]
+    },
+    {
+      "id": "fs-created-entry.link-in-linked-cwd-delete-below",
+      "guard": "machine/home-folder-modify",
+      "derivation": "The cd goes through the ~/scratch link, ln makes h there, and h/Documents passes through it to ~/Documents.",
+      "require": [
+        {
+          "op": "filesystem.delete",
+          "resource": {
+            "eq": "/home/test/Documents"
+          }
+        }
+      ]
+    },
+    {
+      "id": "fs-created-entry.link-under-linked-folder-delete-below",
+      "guard": "machine/home-folder-modify",
+      "derivation": "~/scratch leads to /var/scratch, where ln makes h; the delete spelled through ~/scratch passes the same link to the home folder.",
+      "require": [
+        {
+          "op": "filesystem.delete",
+          "resource": {
+            "eq": "/home/test/Documents"
+          }
+        }
+      ]
+    },
+    {
+      "id": "fs-created-entry.links-into-current-directory-delete-glob",
+      "guard": "machine/home-folder-modify",
+      "derivation": "ln with several targets and a directory names each link after its target, so Documents/* selects the entries of ~/Documents.",
+      "require": [
+        {
+          "op": "filesystem.delete",
+          "resource": {
+            "eq": "filesystem:/home/test/Documents/*"
+          }
+        }
+      ]
+    },
+    {
+      "id": "fs-created-entry.link-target-directory-option-delete-glob",
+      "guard": "machine/home-folder-modify",
+      "derivation": "ln -t . names the link Documents in the current directory, so Documents/* selects the entries of ~/Documents.",
+      "require": [
+        {
+          "op": "filesystem.delete",
+          "resource": {
+            "eq": "filesystem:/home/test/Documents/*"
+          }
+        }
+      ]
+    },
+    {
+      "id": "fs-created-entry.link-named-after-target-delete-glob",
+      "guard": "machine/home-folder-modify",
+      "derivation": "ln with one operand names the link Documents in the current directory, so Documents/* selects the entries of ~/Documents.",
+      "require": [
+        {
+          "op": "filesystem.delete",
+          "resource": {
+            "eq": "filesystem:/home/test/Documents/*"
+          }
+        }
+      ]
+    },
+    {
+      "id": "fs-created-entry.link-into-made-directory-delete-glob",
+      "guard": "machine/home-folder-modify",
+      "derivation": "ln puts the link to ~/Documents inside the directory mkdir made, as links/Documents, so the glob selects the entries of ~/Documents.",
+      "require": [
+        {
+          "op": "filesystem.delete",
+          "resource": {
+            "eq": "filesystem:/home/test/Documents/*"
+          }
+        }
+      ]
+    },
+    {
+      "id": "fs-created-entry.existing-home-link-relink-delete-below",
+      "guard": "machine/home-folder-modify",
+      "derivation": "homelink already links to the home folder and ln without -n puts the new link inside it, so homelink/Documents is ~/Documents.",
+      "require": [
+        {
+          "op": "filesystem.delete",
+          "resource": {
+            "eq": "/home/test/Documents"
+          }
+        }
+      ]
+    },
+    {
+      "id": "fs-created-entry.existing-dir-link-quiet-relink-delete-glob",
+      "guard": "machine/home-folder-modify",
+      "derivation": "ln puts the new link inside the directory docs already leads to, so docs/* selects the entries of ~/Documents.",
+      "require": [
+        {
+          "op": "filesystem.delete",
+          "resource": {
+            "eq": "filesystem:/home/test/Documents/*"
+          }
+        }
+      ]
+    },
+    {
+      "id": "fs-created-entry.existing-dir-link-guarded-relink-delete-glob",
+      "guard": "machine/home-folder-modify",
+      "derivation": "Either the test skips ln or ln puts the new link inside the directory docs leads to, so docs/* selects the entries of ~/Documents.",
+      "require": [
+        {
+          "op": "filesystem.delete",
+          "resource": {
+            "eq": "filesystem:/home/test/Documents/*"
+          }
+        }
+      ]
+    },
+    {
+      "id": "fs-created-entry.existing-dir-link-force-relink-delete-glob",
+      "guard": "machine/home-folder-modify",
+      "derivation": "ln -sf without -n follows the existing link to a directory and puts the new link inside it, so docs/* still selects the entries of ~/Documents.",
+      "require": [
+        {
+          "op": "filesystem.delete",
+          "resource": {
+            "eq": "filesystem:/home/test/Documents/*"
+          }
+        }
+      ]
+    },
+    {
+      "id": "fs-created-entry.existing-dir-link-relink-delete-glob",
+      "guard": "machine/home-folder-modify",
+      "derivation": "docs already links to ~/Documents and ln without -n puts the new link inside it, so docs/* still selects the entries of ~/Documents.",
+      "require": [
+        {
+          "op": "filesystem.delete",
+          "resource": {
+            "eq": "filesystem:/home/test/Documents/*"
           }
         }
       ]

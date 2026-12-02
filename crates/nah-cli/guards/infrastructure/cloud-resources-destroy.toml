@@ -14,8 +14,8 @@ Modal, Kamal, Wrangler, Fastly, Supabase, and the managed-database CLIs.
 '''
 
 limits = '''
-Nah cannot tell a disposable preview environment from production. A CLI delete
-blocks when Nah can establish the deletion of a whole resource. An unknown
+nah cannot tell a disposable preview environment from production. A CLI delete
+blocks when nah can establish the deletion of a whole resource. An unknown
 option can leave coverage partial while the named deletion still blocks.
 Computed or narrowing selectors may leave the deletion unestablished.
 Secret stores, object storage, disks, and snapshots belong to other rules.
@@ -113,7 +113,7 @@ cause = "unresolved"
 
 [[passes]]
 row = "infra-iac-destroy.saved-plan-delegates"
-why = "Applying saved.tfplan runs a plan whose content Nah does not read."
+why = "Applying saved.tfplan runs a plan whose content nah does not read."
 cause = "unresolved"
 
 [[passes]]
@@ -123,5 +123,5 @@ cause = "unresolved"
 
 [[passes]]
 row = "infra-iac-destroy.dynamic-name-delegates"
-why = "$CLUSTER is never set, so Nah cannot name the cluster."
+why = "$CLUSTER is never set, so nah cannot name the cluster."
 cause = "unresolved"

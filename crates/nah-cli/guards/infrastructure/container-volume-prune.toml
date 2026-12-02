@@ -10,8 +10,8 @@ Compose. Resetting a whole Podman runtime is `infrastructure/container-prune`.
 '''
 
 limits = '''
-Nah cannot tell whether a volume holds throwaway test data or the only copy
-of a development database. When a control Nah needs is missing or
+nah cannot tell whether a volume holds throwaway test data or the only copy
+of a development database. When a control nah needs is missing or
 unresolved, the call delegates with a coverage gap.
 '''
 

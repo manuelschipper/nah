@@ -76,7 +76,7 @@ fn uninstall_cline_hook(
     drop(lock);
     if !changed.is_empty() {
         return Err(format!(
-            "cline-hook-file-conflict: {} changed since Nah wrote it; remove it by hand",
+            "cline-hook-file-conflict: {} changed since nah wrote it; remove it by hand",
             changed.join(", ")
         ));
     }

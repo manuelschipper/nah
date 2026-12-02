@@ -10,7 +10,7 @@ scenario_managed_decision() {
   check_result "2-record-marked-managed" $? "the new record's wiring"
 
   local pin=()
-  [ "$RUNTIME" = codex ] && pin=('managed hooks pin: \[features\] hooks = true, set by Nah')
+  [ "$RUNTIME" = codex ] && pin=('managed hooks pin: \[features\] hooks = true, set by nah')
   expect_status_lines "2-status-shows-managed-wiring" \
     '[A-Za-z ]* managed wiring: current' 'managed exclusive: off' 'managed failure policy: fail-open' \
     "${pin[@]}" 'last managed decision: [0-9]'

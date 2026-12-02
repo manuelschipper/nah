@@ -151,7 +151,7 @@ impl CommandModel for AzCommandModel {
                 BoundaryReason::INPUT_DETERMINED_ARGUMENTS,
                 BoundaryClass::Unresolved,
                 &["cloud", "network"],
-                "the CLI reads an argument from a file Nah does not read",
+                "the CLI reads an argument from a file nah does not read",
             );
         }
         match (group, verb) {

@@ -13,7 +13,7 @@ Other leased pushes are `remote-code/force-push-leased`.
 '''
 
 limits = '''
-Nah cannot tell a private feature branch from shared history, or see the
+nah cannot tell a private feature branch from shared history, or see the
 remote's branch protection or whether anyone else pushed. A bare push,
 `--all`, a wildcard refspec, or an unresolved destination does not establish
 `main` or `master`. An unknown lease or destination delegates with a coverage
@@ -107,7 +107,7 @@ cause = "out-of-scope"
 
 [[passes]]
 row = "git-force-push.config-include-unobserved-delegates"
-why = "The included config is not observed, so Nah cannot tell whether it forces the push."
+why = "The included config is not observed, so nah cannot tell whether it forces the push."
 cause = "unresolved"
 
 [[passes]]

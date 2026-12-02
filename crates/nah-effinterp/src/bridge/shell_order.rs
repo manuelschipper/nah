@@ -18,7 +18,12 @@ fn edge_source_span(plan: &Plan, edge: &ExecutionEdge) -> Option<ByteSpan> {
     }
 }
 
-fn entry_launch_span(view: &PlanView<'_>, execution: ExecutionNodeRef) -> Option<ByteSpan> {
+/// The span of the request's own script that launches `execution`, when the
+/// script launches it directly.
+pub(super) fn entry_launch_span(
+    view: &PlanView<'_>,
+    execution: ExecutionNodeRef,
+) -> Option<ByteSpan> {
     let plan = view.plan();
     let edge = view.parent_edge(execution)?;
     (edge.from == plan.execution_graph.entry && edge.kind == ExecutionEdgeKind::Launch)

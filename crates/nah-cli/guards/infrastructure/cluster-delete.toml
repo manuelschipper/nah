@@ -13,7 +13,7 @@ input, and unknown resource kinds stay outside.
 '''
 
 limits = '''
-Nah cannot see which cluster or context is active, so it cannot tell a local
+nah cannot see which cluster or context is active, so it cannot tell a local
 kind cluster from production. It also cannot read what a manifest file would
 delete. An unknown scope or selection delegates with a coverage gap.
 '''
@@ -73,10 +73,10 @@ cause = "out-of-scope"
 
 [[passes]]
 row = "infra-k8s-boundary.filename-delegates"
-why = "Nah cannot read which objects namespace.yaml names."
+why = "nah cannot read which objects namespace.yaml names."
 cause = "unresolved"
 
 [[passes]]
 row = "infra-k8s-boundary.dynamic-name-delegates"
-why = "$TARGET is never set, so Nah cannot name the namespace."
+why = "$TARGET is never set, so nah cannot name the namespace."
 cause = "unresolved"

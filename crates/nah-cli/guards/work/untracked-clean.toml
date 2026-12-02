@@ -7,7 +7,7 @@ This rule stops `git clean` from deleting the project's untracked files.
 Untracked files are exactly what Git cannot restore: new source files not yet
 added, local configuration, and build inputs. It blocks a forced clean that
 is not a dry run and selects the whole project root, however the force is
-expressed, unless Nah observes that the clean has nothing to lose: Git lists no
+expressed, unless nah observes that the clean has nothing to lose: Git lists no
 untracked entry of the kind it removes there. Any entry it lists blocks,
 regenerable build output such as `target` or a log file included.
 
@@ -17,11 +17,11 @@ Narrower or unestablished selections are `work/untracked-paths-clean`.
 '''
 
 limits = '''
-Nah cannot tell whether an untracked file matters, so any untracked or
+nah cannot tell whether an untracked file matters, so any untracked or
 ignored entry the clean may take blocks; it reads an `-e` pattern as taking
 anything. It cannot show a clean loses nothing when it cannot read the
 repository or when anything else in the same command may create a file. It asks
-Git what the clean reaches; one Nah cannot hand Git, such as a glob the shell
+Git what the clean reaches; one nah cannot hand Git, such as a glob the shell
 expands or a tree whose repository selectors or configuration leave its reach
 uncertain, counts as a loss.
 Unresolved flags delegate with a coverage gap.
@@ -76,7 +76,7 @@ why = "The earlier git config turns off requireForce for the clean that follows.
 
 [[blocks]]
 row = "git-clean-force.inherited-git-work-tree-unobserved-blocks"
-why = "An inherited GIT_WORK_TREE points the clean at a tree Nah cannot observe."
+why = "An inherited GIT_WORK_TREE points the clean at a tree nah cannot observe."
 
 [[passes]]
 row = "git-clean-force.clean-tree-delegates"

@@ -1,10 +1,10 @@
 # Guard reference
 
-Nah has nine guards, each named for what it protects, and each guard is made
-of rules. Nah analyzes shell commands, scripts, and native tool calls that
-reach a loaded hook before execution. When Nah blocks, the message gives a
+nah has nine guards, each named for what it protects, and each guard is made
+of rules. nah analyzes shell commands, scripts, and native tool calls that
+reach a loaded hook before execution. When nah blocks, the message gives a
 reason and the next step. A **delegate** returns control to the runtime.
-Nah's only verdicts are block and delegate.
+nah's only verdicts are block and delegate.
 
 Ordinary uncertainty leaves partial coverage. Understood effects can still
 match a rule. Self-protection, some analysis refusals such as excessive nesting,

@@ -11,7 +11,7 @@ content reaches execution while the same call opens a listener.
 '''
 
 limits = '''
-Nah attributes a shell only when it sees network bytes reach the shell's
+nah attributes a shell only when it sees network bytes reach the shell's
 input. A handler it cannot resolve delegates without a coverage gap.
 '''
 

@@ -365,7 +365,7 @@ pub(crate) fn detect_machine_mode(directory: &Path, owner: u32) -> MachineMode {
         }),
         None => MachineMode::Broken(ManagedMarkerError {
             code: "managed-marker-invalid",
-            detail: format!("{}: not a managed marker this Nah reads", marker.display()),
+            detail: format!("{}: not a managed marker this nah reads", marker.display()),
         }),
     }
 }

@@ -278,7 +278,7 @@ pub(crate) fn managed_runtime_unsupported(runtime: HookRuntime) -> ManagedFailur
             runtime.display_name()
         ),
         HookRuntime::Retired(runtime) => {
-            format!("Nah 2.0 no longer supports {}", runtime.display_name())
+            format!("nah 2.0 no longer supports {}", runtime.display_name())
         }
     };
     ManagedFailure::refused("managed-unsupported-runtime", reason)
@@ -357,13 +357,13 @@ pub(crate) fn check_managed_install(
         let detail = match user_install_present(account) {
             Ok(false) => continue,
             Ok(true) => format!(
-                "account `{}` has a user-level {} install of Nah, which would run Nah a second time per call; remove it first, as that account: nah hook {} uninstall",
+                "account `{}` has a user-level {} install of nah, which would run nah a second time per call; remove it first, as that account: nah hook {} uninstall",
                 account.name,
                 runtime.display_name(),
                 runtime.cli_name()
             ),
             Err(error) => format!(
-                "account `{}`'s {} configuration could not be checked for a user-level install of Nah ({error})",
+                "account `{}`'s {} configuration could not be checked for a user-level install of nah ({error})",
                 account.name,
                 runtime.display_name()
             ),
@@ -391,7 +391,7 @@ pub(crate) fn check_managed_install(
     if host.unprivileged_user_namespaces {
         warnings.push(ManagedWarning::new(
             "managed-user-namespaces-enabled",
-            "unprivileged user namespaces are enabled, so an agent can bind-mount its own directory over the runtime's managed one inside a namespace and run the runtime there without Nah's hook; set user.max_user_namespaces=0 (sysctl) unless something on this machine needs them",
+            "unprivileged user namespaces are enabled, so an agent can bind-mount its own directory over the runtime's managed one inside a namespace and run the runtime there without nah's hook; set user.max_user_namespaces=0 (sysctl) unless something on this machine needs them",
         ));
     }
     #[cfg(target_os = "macos")]
@@ -399,12 +399,12 @@ pub(crate) fn check_managed_install(
         SystemIntegrityProtection::Enabled => {}
         SystemIntegrityProtection::Disabled => warnings.push(ManagedWarning::new(
             "managed-system-integrity-protection-disabled",
-            "System Integrity Protection is disabled, so macOS does not enforce the hardened runtime and whatever sets an agent's environment can load its own code into Nah with DYLD_INSERT_LIBRARIES and decide every call; turn it on with `csrutil enable` in macOS Recovery",
+            "System Integrity Protection is disabled, so macOS does not enforce the hardened runtime and whatever sets an agent's environment can load its own code into nah with DYLD_INSERT_LIBRARIES and decide every call; turn it on with `csrutil enable` in macOS Recovery",
         )),
         SystemIntegrityProtection::Unconfirmed(status) => warnings.push(ManagedWarning::new(
             "managed-system-integrity-protection-unconfirmed",
             format!(
-                "System Integrity Protection is not confirmed enabled in full ({}), so Nah cannot rely on macOS enforcing the hardened runtime against DYLD_INSERT_LIBRARIES; enable it in full with `csrutil enable` in macOS Recovery",
+                "System Integrity Protection is not confirmed enabled in full ({}), so nah cannot rely on macOS enforcing the hardened runtime against DYLD_INSERT_LIBRARIES; enable it in full with `csrutil enable` in macOS Recovery",
                 status.lines().next().unwrap_or_default()
             ),
         )),
@@ -597,7 +597,7 @@ pub(crate) fn named_account_user_install_lines(
         match user_install_present(&account) {
             Ok(false) => {}
             Ok(true) => lines.push(format!(
-                "warning: managed account `{}` also has a user-level {} install of Nah; remove it as that account: nah hook {} uninstall",
+                "warning: managed account `{}` also has a user-level {} install of nah; remove it as that account: nah hook {} uninstall",
                 account.name,
                 runtime.display_name(),
                 runtime.cli_name()
@@ -800,7 +800,7 @@ fn read_account_rule_switches(path: &Path, uid: u32) -> Result<Option<ShippedSta
         .read_to_string(&mut contents)
         .map_err(|_| "it is not UTF-8 text".to_owned())?;
     if contents.len() as u64 > MAX_ACCOUNT_RULE_SWITCHES_BYTES {
-        return Err("it is larger than Nah reads".to_owned());
+        return Err("it is larger than nah reads".to_owned());
     }
     ShippedState::parse_deferring_import(&contents, rule_ids())
         .map(|(state, _)| Some(state))

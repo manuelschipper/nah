@@ -13,7 +13,7 @@ outside. Unpublishing is `remote-code/package-unpublish`.
 '''
 
 limits = '''
-Nah cannot tell whether the version, package, and registry are the intended
+nah cannot tell whether the version, package, and registry are the intended
 release. A release tool's packages and registry come from project
 configuration it does not read. Maven and Gradle publishing do not show the
 target repository, and Hex, Dart, Deno, container, and chart publishing are

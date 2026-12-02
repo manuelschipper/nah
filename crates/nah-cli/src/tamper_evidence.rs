@@ -87,7 +87,7 @@ pub(crate) fn read_tamper_evidence_setting(path: &std::path::Path) -> Result<boo
     match serde_json::from_slice::<StoredTamperEvidenceV1>(&bytes) {
         Ok(stored) if stored.v == 1 => Ok(stored.on),
         _ => Err(format!(
-            "{} is not a setting this Nah reads: tamper-evidence-setting-invalid",
+            "{} is not a setting this nah reads: tamper-evidence-setting-invalid",
             path.display()
         )),
     }
@@ -172,7 +172,8 @@ fn from_setting(setting: Result<bool, String>) -> LiveTamperEvidence {
             problems: vec![format!(
                 "{TAMPER_EVIDENCE_DIAGNOSTIC_PREFIX}the setting cannot be read, so it counts as on: {error}"
             )],
-            ..LiveTamperEvidence::default()
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            account_records: None,
         },
     }
 }

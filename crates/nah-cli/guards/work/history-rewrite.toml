@@ -12,7 +12,7 @@ pruning, reflog expiry across all refs, and forced rewrites that bypass Git's ch
 '''
 
 limits = '''
-Nah cannot tell a private feature branch from shared history. When it
+nah cannot tell a private feature branch from shared history. When it
 cannot resolve an operation's mode, the call delegates with a coverage gap.
 '''
 

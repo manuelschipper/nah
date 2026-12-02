@@ -1,4 +1,4 @@
-protects = "Nah won't let the agent run code from strangers: downloaded scripts, hidden payloads, and reverse shells."
+protects = "nah won't let the agent run code from strangers: downloaded scripts, hidden payloads, and reverse shells."
 
 description = '''
 `untrusted-code` covers code that nobody has read before it runs: content

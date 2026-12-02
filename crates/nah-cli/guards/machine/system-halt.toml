@@ -13,7 +13,7 @@ Stopping services and containers is `machine/system-services-stop`.
 '''
 
 limits = '''
-Nah cannot tell a disposable VM from the user's workstation. When a power
+nah cannot tell a disposable VM from the user's workstation. When a power
 control it needs is unstated or unresolved, the call delegates with a coverage gap.
 '''
 
@@ -106,5 +106,5 @@ cause = "out-of-scope"
 
 [[passes]]
 row = "sys-service-stop.xargs-replace-derived-name-delegates"
-why = "Each id becomes prefix-{id}, so Nah cannot tell which containers are named."
+why = "Each id becomes prefix-{id}, so nah cannot tell which containers are named."
 cause = "unresolved"

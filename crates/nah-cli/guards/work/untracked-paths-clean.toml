@@ -4,13 +4,13 @@ replaces = []
 
 description = '''
 This rule stops a forced `git clean` of a narrower selection, such as named
-paths, or one Nah cannot establish, unless Git finds nothing there that the
+paths, or one nah cannot establish, unless Git finds nothing there that the
 clean would delete. `work/untracked-clean` covers a clean of the whole
 project, including a whole-project clean of ignored files only.
 '''
 
 limits = '''
-Nah cannot tell whether an untracked file matters, so any untracked or
+nah cannot tell whether an untracked file matters, so any untracked or
 ignored entry the clean may take blocks. It cannot show a clean loses
 nothing when it cannot read the repository or when anything else in the
 same command may create a file.

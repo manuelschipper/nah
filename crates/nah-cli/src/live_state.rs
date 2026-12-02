@@ -65,7 +65,7 @@ fn load_user(platform: Platform, home: AbsolutePath) -> Result<LiveState, String
         // which no reader needs the lock for.
         Some(ShippedStateError::Contended) => {
             diagnostics.push(
-                "~/.nah/built-ins.json: another Nah process holds it, so the nah 1.x import finishes on a later call".to_owned(),
+                "~/.nah/built-ins.json: another nah process holds it, so the nah 1.x import finishes on a later call".to_owned(),
             );
             ShippedState::load_deferring_import(&settings_path, rule_ids())
         }

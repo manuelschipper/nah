@@ -97,7 +97,7 @@ impl NahLabel {
     pub fn label_id(self) -> String {
         match serde_json::to_value(self) {
             Ok(serde_json::Value::String(id)) => id,
-            _ => unreachable!("a Nah label serializes as its name"),
+            _ => unreachable!("a nah label serializes as its name"),
         }
     }
 }

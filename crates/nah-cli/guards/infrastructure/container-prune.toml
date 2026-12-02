@@ -12,9 +12,9 @@ Deleting data volumes is `infrastructure/container-volume-prune`.
 '''
 
 limits = '''
-Nah cannot tell a disposable CI machine from a workstation with valuable
+nah cannot tell a disposable CI machine from a workstation with valuable
 volumes. Podman's default prune scope depends on its version.
-When a control Nah needs is missing or unresolved, the call delegates with a
+When a control nah needs is missing or unresolved, the call delegates with a
 coverage gap.
 '''
 
@@ -81,7 +81,7 @@ cause = "out-of-scope"
 
 [[passes]]
 row = "infra-container-reset.path-override-delegates"
-why = "PATH=/tmp resolves podman from /tmp, so Nah cannot establish which program runs."
+why = "PATH=/tmp resolves podman from /tmp, so nah cannot establish which program runs."
 cause = "unresolved"
 
 [[passes]]

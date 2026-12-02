@@ -60,7 +60,7 @@ Non-dev dependencies (`allowed_nah_deps`, `tools/gates/src/lib.rs`): proto
 → effinterp-proto; observe → proto; policy → proto and
 effinterp-matcher/proto; bridge → proto/observe and the engine, never
 policy; CLI → proto/observe/policy/bridge;
-corpus → CLI/proto/policy/corpus-schema. Engine packages never depend on Nah except
+corpus → CLI/proto/policy/corpus-schema. Engine packages never depend on nah except
 `effinterp-bench` reading `nah-corpus-schema`. Ambient I/O stays out of
 `nah-proto` and `nah-policy`. `tools/gates` is workspace/CI validation tooling,
 not a runtime crate.

@@ -47,7 +47,7 @@ pub(crate) fn dispatch<R: Read, W: Write, E: Write>(
         HookAction::Install(_) => {
             let _ = writeln!(
                 stderr,
-                "nah: Nah 2.0 no longer supports {display}; Nah 1.x still does"
+                "nah: nah 2.0 no longer supports {display}; nah 1.x still does"
             );
             ExitCode::COMMAND_FAILURE.value()
         }
@@ -91,7 +91,7 @@ fn run<R: Read, W: Write, E: Write>(
     let event = serde_json::from_slice::<Value>(&payload).unwrap_or(Value::Null);
     let notice = (pre_call(&event) && notice_due(runtime, session(&event))).then(|| {
         format!(
-            "nah · Nah 2.0 no longer supports {display}, so this hook checks no calls. Remove it with `nah hook {name} uninstall`, or keep Nah 1.x for {display}.",
+            "nah · nah 2.0 no longer supports {display}, so this hook checks no calls. Remove it with `nah hook {name} uninstall`, or keep nah 1.x for {display}.",
             display = runtime.display_name(),
             name = runtime.cli_name(),
         )

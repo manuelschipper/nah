@@ -11,7 +11,7 @@ outside this rule.
 '''
 
 limits = '''
-Nah cannot see the current branch's upstream, so a bare `git push` from `main`
+nah cannot see the current branch's upstream, so a bare `git push` from `main`
 delegates. It also cannot see server-side branch protection. An unresolved
 destination delegates with a coverage gap.
 '''
@@ -81,7 +81,7 @@ cause = "out-of-scope"
 
 [[passes]]
 row = "git-protected-push.bare-delegates"
-why = "With no refspec, the destination is the upstream branch, which Nah cannot see."
+why = "With no refspec, the destination is the upstream branch, which nah cannot see."
 cause = "unresolved"
 
 [[passes]]

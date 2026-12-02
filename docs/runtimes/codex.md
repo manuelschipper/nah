@@ -33,7 +33,7 @@ without shell effects in either failure mode.
 
 ## Managed install
 
-On macOS and Linux (not WSL) an administrator can install Nah in Codex's
+On macOS and Linux (not WSL) an administrator can install nah in Codex's
 system requirements, whose hooks Codex trusts by policy with no `/hooks`
 review. `nah docs security` has the operator workflow and the recommended
 options:
@@ -42,24 +42,24 @@ options:
 sudo /opt/nah/bin/nah hook codex install --managed --user NAME --exclusive --fail-closed
 ```
 
-Nah adds its `PreToolUse` and `PostToolUse` entries to
+nah adds its `PreToolUse` and `PostToolUse` entries to
 `/etc/codex/requirements.toml` (root, 0644) and pins `[features] hooks =
 true` unless the file already does. It edits the file in place and keeps
-every byte of the administrator's; uninstall removes only what Nah added.
+every byte of the administrator's; uninstall removes only what nah added.
 With the pin, a user's `features.hooks = false`, `--disable hooks`,
 `-c features.hooks=false` and `CODEX_HOME` leave the managed hook deciding;
 without it the first three turn it off (observed, Codex 0.172.0).
 `BASH_ENV` can still skip it, `--fail-closed` too: Codex runs the hook
-command through bash, which runs that file first (observed). Nah blocks a
+command through bash, which runs that file first (observed). nah blocks a
 launch that sets it.
 
 - `--exclusive` (recommended) sets `allow_managed_hooks_only = true`, so
   Codex skips user, project, session and plugin hooks: without it, a user
   hook's `updatedInput` rewrite runs while nah judged the original call
-  (observed). Nah will not overwrite an administrator's own `false`.
+  (observed). nah will not overwrite an administrator's own `false`.
 - `--fail-closed` blocks only failures nah itself reports (see Behavior).
 
-`nah hook codex status` shows Nah's entries, the file's owner and mode, the
+`nah hook codex status` shows nah's entries, the file's owner and mode, the
 pin, exclusive mode, a system `hooks.json` that also runs nah, and the
 calling account's last managed decision. Codex's cloud requirements, a
 legacy `managed_config.toml` and macOS MDM requirements rank above the file

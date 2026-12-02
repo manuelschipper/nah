@@ -106,7 +106,7 @@ const CODEX_SYSTEM_HOOKS_READ_ERRORS: HookJsonReadErrorCodes = HookJsonReadError
 
 /// What local Codex does when Nah's hook fails: observed in Codex 0.172.0
 /// (`tools/managed-harness` step 5), which no vendor page documents.
-const CODEX_HOOK_FAILURE: &str = "when Nah's hook crashes or times out, Codex runs the call (observed in Codex 0.172.0), so --fail-closed covers only failures Nah itself reports";
+const CODEX_HOOK_FAILURE: &str = "when nah's hook crashes or times out, Codex runs the call (observed in Codex 0.172.0), so --fail-closed covers only failures nah itself reports";
 
 /// Installs Nah's managed Codex hooks on this machine.
 pub(crate) fn install_codex_managed_hook(
@@ -332,7 +332,7 @@ impl CodexRequirements {
                 Ok(Some(span(features.span())))
             }
             Some(_) => Err(
-                "[features] is written inline, with dotted keys or only through subtables, where Nah cannot add its pin".to_owned(),
+                "[features] is written inline, with dotted keys or only through subtables, where nah cannot add its pin".to_owned(),
             ),
         }
     }
@@ -346,7 +346,7 @@ impl CodexRequirements {
             Some(Item::Table(hooks)) if !hooks.is_dotted() => hooks,
             Some(_) => {
                 return Some(
-                    "hooks is written inline or with dotted keys, where Nah cannot add [[hooks.<event>]] groups".to_owned(),
+                    "hooks is written inline or with dotted keys, where nah cannot add [[hooks.<event>]] groups".to_owned(),
                 );
             }
         };
@@ -359,7 +359,7 @@ impl CodexRequirements {
             })
             .map(|handler| {
                 format!(
-                    "hooks.{} is not written as [[hooks.{}]] groups, so Nah cannot add its own",
+                    "hooks.{} is not written as [[hooks.{}]] groups, so nah cannot add its own",
                     handler.event, handler.event
                 )
             })
@@ -408,7 +408,7 @@ impl CodexRequirements {
         if found == added_codex_entries(&self.parsed, added).len() {
             Ok(removals)
         } else {
-            Err("it holds a hook Nah added written inline, which Nah cannot remove".to_owned())
+            Err("it holds a hook nah added written inline, which nah cannot remove".to_owned())
         }
     }
 
@@ -683,7 +683,7 @@ fn symlink_refusal(path: &Path) -> ManagedFailure {
     ManagedFailure::refused(
         "managed-vendor-file-symlink",
         format!(
-            "{} is a link; Nah edits only a regular file there and does not follow a link it did not make",
+            "{} is a link; nah edits only a regular file there and does not follow a link it did not make",
             path.display()
         ),
     )
@@ -692,7 +692,7 @@ fn symlink_refusal(path: &Path) -> ManagedFailure {
 fn invalid_refusal(detail: String) -> ManagedFailure {
     ManagedFailure::refused(
         "managed-vendor-file-invalid",
-        format!("{detail}; Nah never rewrites a file it cannot parse or edit in place"),
+        format!("{detail}; nah never rewrites a file it cannot parse or edit in place"),
     )
 }
 
@@ -700,7 +700,7 @@ fn invalid_refusal(detail: String) -> ManagedFailure {
 /// additions: Nah writes nothing.
 fn edit_mismatch(path: &Path) -> ManagedFailure {
     ManagedFailure::Failed(format!(
-        "{}: editing it in place would change more than Nah's own entries: codex-requirements-edit-mismatch",
+        "{}: editing it in place would change more than nah's own entries: codex-requirements-edit-mismatch",
         path.display()
     ))
 }
@@ -744,7 +744,7 @@ fn plan_codex_install(
         return Err(ManagedFailure::refused(
             "managed-vendor-hooks-disabled",
             format!(
-                "{} sets [features] hooks = false, so Codex would run no hook, Nah's included",
+                "{} sets [features] hooks = false, so Codex would run no hook, nah's included",
                 path.display()
             ),
         ));
@@ -766,7 +766,7 @@ fn plan_codex_install(
                 return Err(ManagedFailure::refused(
                     "managed-exclusive-conflict",
                     format!(
-                        "{} sets allow_managed_hooks_only = false, and Nah does not overwrite the administrator's own setting; change it there, or install without --exclusive",
+                        "{} sets allow_managed_hooks_only = false, and nah does not overwrite the administrator's own setting; change it there, or install without --exclusive",
                         path.display()
                     ),
                 ));
@@ -797,7 +797,7 @@ fn plan_codex_install(
         return Err(ManagedFailure::refused(
             "managed-vendor-entry-conflict",
             format!(
-                "{} already runs {} for {event}, an entry Nah did not add and would not tell from its own; remove it, then install again",
+                "{} already runs {} for {event}, an entry nah did not add and would not tell from its own; remove it, then install again",
                 path.display(),
                 handler["command"]
             ),
@@ -1040,7 +1040,7 @@ fn codex_managed_status_lines_at(
             path.display()
         )),
         Err(RequirementsError::Symlink) => lines.push(format!(
-            "Codex managed wiring: not checked; {} is a link, which Nah does not follow: managed-vendor-file-symlink",
+            "Codex managed wiring: not checked; {} is a link, which nah does not follow: managed-vendor-file-symlink",
             path.display()
         )),
         Err(RequirementsError::Invalid(detail)) => lines.push(format!(
@@ -1088,14 +1088,14 @@ fn codex_managed_status_lines_at(
                     .iter()
                     .any(|added| keys.contains(&added.as_str()))
                 {
-                    "Nah"
+                    "nah"
                 } else {
                     "the administrator"
                 }
             };
             lines.push(if requirements.hooks_disabled() {
                 format!(
-                    "warning: {} sets [features] hooks = false, so Codex runs no hook, Nah's included: managed-vendor-hooks-disabled",
+                    "warning: {} sets [features] hooks = false, so Codex runs no hook, nah's included: managed-vendor-hooks-disabled",
                     path.display()
                 )
             } else if requirements.hooks_pinned() {
@@ -1104,7 +1104,7 @@ fn codex_managed_status_lines_at(
                     set_by(&[HOOKS_PIN_LINE, HOOKS_PIN_TABLE])
                 )
             } else {
-                "warning: managed hooks pin: none; a user's own [features] hooks = false turns Nah's managed hooks off".to_owned()
+                "warning: managed hooks pin: none; a user's own [features] hooks = false turns nah's managed hooks off".to_owned()
             });
             lines.push(if requirements.managed_hooks_only() {
                 format!(
@@ -1112,7 +1112,7 @@ fn codex_managed_status_lines_at(
                     set_by(&[ALLOW_MANAGED_HOOKS_ONLY])
                 )
             } else if install.exclusive {
-                "warning: managed exclusive: off, though Nah was installed exclusive; user, project, session and plugin hooks still run".to_owned()
+                "warning: managed exclusive: off, though nah was installed exclusive; user, project, session and plugin hooks still run".to_owned()
             } else {
                 "managed exclusive: off".to_owned()
             });
@@ -1124,7 +1124,7 @@ fn codex_managed_status_lines_at(
     ));
     lines.extend(system_hooks_lines(&paths));
     lines.push(format!(
-        "note: Codex's cloud requirements, a legacy managed_config.toml and macOS MDM requirements rank above {} and can override it; Nah reads none of them",
+        "note: Codex's cloud requirements, a legacy managed_config.toml and macOS MDM requirements rank above {} and can override it; nah reads none of them",
         path.display()
     ));
     lines.extend(named_account_user_install_lines(
@@ -1146,7 +1146,7 @@ fn system_hooks_lines(paths: &CodexManagedPaths) -> Vec<String> {
         Ok(metadata) if metadata.is_file() => {}
         _ => {
             return vec![format!(
-                "note: {} is not a regular file, so Nah did not check it for its own hook",
+                "note: {} is not a regular file, so nah did not check it for its own hook",
                 path.display()
             )];
         }
@@ -1158,11 +1158,11 @@ fn system_hooks_lines(paths: &CodexManagedPaths) -> Vec<String> {
             Vec::new()
         }
         Ok(_) => vec![format!(
-            "warning: {} also runs Nah's hook, so Codex runs Nah twice per call; Nah's managed hooks belong only in requirements.toml",
+            "warning: {} also runs nah's hook, so Codex runs nah twice per call; nah's managed hooks belong only in requirements.toml",
             path.display()
         )],
         Err(code) => vec![format!(
-            "note: {} could not be checked for Nah's hook: {code}",
+            "note: {} could not be checked for nah's hook: {code}",
             path.display()
         )],
     }
@@ -1341,8 +1341,8 @@ identity = { command = "docs-mcp" }   # trailing comment
             "{lines:?}"
         );
         for expected in [
-            "managed hooks pin: [features] hooks = true, set by Nah",
-            "managed exclusive: on, set by Nah",
+            "managed hooks pin: [features] hooks = true, set by nah",
+            "managed exclusive: on, set by nah",
             CODEX_HOOK_FAILURE,
         ] {
             assert!(
@@ -1602,7 +1602,7 @@ identity = { command = "docs-mcp" }   # trailing comment
             .replace("hooks = true", "web_search = false");
         std::fs::write(&path, text).unwrap();
         let lines = status(&fixture);
-        for expected in ["runs Nah twice per call", "managed hooks pin: none"] {
+        for expected in ["runs nah twice per call", "managed hooks pin: none"] {
             assert!(
                 lines.iter().any(|line| line.contains(expected)),
                 "{expected}: {lines:?}"

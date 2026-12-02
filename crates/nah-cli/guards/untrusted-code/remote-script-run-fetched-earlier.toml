@@ -1,9 +1,9 @@
-summary = "Blocks running code fetched earlier in the session, and downloads written where content runs automatically later, where Nah keeps session memory."
+summary = "Blocks running code fetched earlier in the session, and downloads written where content runs automatically later, where nah keeps session memory."
 
 replaces = []
 
 description = '''
-Where Nah keeps session memory (`nah docs runtimes`), this rule follows
+Where nah keeps session memory (`nah docs runtimes`), this rule follows
 downloaded files, cloned repositories, extracted downloads, and copies of
 that content across calls in the same session, and blocks when a later call
 runs them. It also blocks downloads written to paths whose content runs
@@ -12,7 +12,7 @@ automatically later. Running fetched code in the same call is
 '''
 
 limits = '''
-It runs only where Nah keeps session memory. Nah cannot follow a file name
+It runs only where nah keeps session memory. nah cannot follow a file name
 the server chooses or a URL in a variable it cannot resolve.
 '''
 

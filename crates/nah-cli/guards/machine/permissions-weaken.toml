@@ -9,7 +9,7 @@ programs.
 '''
 
 limits = '''
-Nah cannot tell whether a world-writable file is a deliberate shared scratch
+nah cannot tell whether a world-writable file is a deliberate shared scratch
 area. It also cannot resolve a mode computed at run time, and those calls
 delegate.
 '''
@@ -66,7 +66,7 @@ cause = "out-of-scope"
 
 [[passes]]
 row = "fs-permission-weaken.chmod-unknown-mode-delegates"
-why = "$MODE is unset, so Nah cannot know the mode."
+why = "$MODE is unset, so nah cannot know the mode."
 cause = "unresolved"
 
 [[passes]]

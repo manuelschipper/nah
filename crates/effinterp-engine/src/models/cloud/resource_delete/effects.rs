@@ -200,7 +200,7 @@ pub(in crate::models::cloud) fn cloud_resource_delete_effect(
             domains: vec![Domain::new("cloud"), Domain::new("network")],
             provenance: vec![model_node],
             limit: None,
-            detail: Some("the CLI reads the resource name from a file Nah does not read".into()),
+            detail: Some("the CLI reads the resource name from a file nah does not read".into()),
         });
     }
     if names().any(|name| *name == UNSTATED) {
@@ -218,7 +218,7 @@ pub(in crate::models::cloud) fn cloud_resource_delete_effect(
             provenance: vec![model_node],
             limit: None,
             detail: Some(if read_from_file {
-                "the CLI reads the resource name from a file Nah does not read".into()
+                "the CLI reads the resource name from a file nah does not read".into()
             } else {
                 "the cloud resource name is an expansion".into()
             }),

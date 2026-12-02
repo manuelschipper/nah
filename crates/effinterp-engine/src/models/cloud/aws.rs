@@ -118,7 +118,7 @@ impl CommandModel for AwsCommandModel {
                     provenance: vec![model_node],
                     limit: None,
                     detail: Some(
-                        "AWS CLI request input supplies parameters Nah does not read".into(),
+                        "AWS CLI request input supplies parameters nah does not read".into(),
                     ),
                 });
                 ctx

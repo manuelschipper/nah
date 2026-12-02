@@ -17,19 +17,19 @@ place, and turning this one off leaves deletes outside home in place.
 '''
 
 limits = '''
-Nah decides from the paths it observes and the command's spelling. A target it
-cannot identify delegates, and so does a program whose filesystem behavior Nah
+nah decides from the paths it observes and the command's spelling. A target it
+cannot identify delegates, and so does a program whose filesystem behavior nah
 does not trust, such as a lookalike binary outside a system bin directory.
 Only the default personal folder names count, not localized or redirected ones.
 A pattern naming only entries inside a personal folder, such as
 `~/Documents/*/Documents` for fixing permissions on projects kept there, does
-not select the folder unless Nah's listing of it is incomplete or shows a link
+not select the folder unless nah's listing of it is incomplete or shows a link
 leading back to it or above it.
 Deleting or emptying every entry of a personal folder without recursing, as
-`rm -f ~/Documents/*` does, counts as emptying it only where Nah's listing
+`rm -f ~/Documents/*` does, counts as emptying it only where nah's listing
 shows the folder holds files and none of those entries is a folder holding
 files; an empty folder, or `rmdir`, loses no file.
-Nah cannot know whether a personal folder is disposable.
+nah cannot know whether a personal folder is disposable.
 '''
 
 default_reason = '''

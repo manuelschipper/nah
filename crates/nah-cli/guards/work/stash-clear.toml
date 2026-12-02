@@ -4,7 +4,7 @@ replaces = ["git-recovery-destroy"]
 
 description = '''
 This rule blocks clearing the whole stash with `git stash clear` or by
-deleting `refs/stash`. The call runs if Nah observes that the stash is empty
+deleting `refs/stash`. The call runs if nah observes that the stash is empty
 or another branch, tag or `HEAD` reaches every entry, as after
 `git branch keep stash@{0}` for a stash with one entry.
 
@@ -12,7 +12,7 @@ Dropping one entry is `work/stash-drop`.
 '''
 
 limits = '''
-Nah cannot tell whether stashed work still matters. Only another ref or
+nah cannot tell whether stashed work still matters. Only another ref or
 `HEAD` counts as keeping an entry. Git may expire reflogs and eventually
 prune their commits.
 '''
@@ -44,11 +44,11 @@ why = "Deleting refs/stash drops the whole stash collection."
 
 [[blocks]]
 row = "git-recovery-destroy.stash-clear-invalid"
-why = "Git rejects the extra operand. Nah checks which stash entries the clear would remove."
+why = "Git rejects the extra operand. nah checks which stash entries the clear would remove."
 
 [[passes]]
 row = "git-recovery-destroy.stash-clear-empty-delegates"
-why = "Nah sees the stash holds no entry, so clearing it deletes nothing."
+why = "nah sees the stash holds no entry, so clearing it deletes nothing."
 cause = "out-of-scope"
 
 [[passes]]

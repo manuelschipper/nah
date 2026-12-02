@@ -1130,6 +1130,38 @@ fn parent_traversal_follows_an_observed_link() {
         ),
         (vec!["/var/db".to_string()], false)
     );
+    // A directory `mkdir` made where the host showed nothing is a real
+    // directory, the parents `mkdir -p` made on the way too, so `..`
+    // climbs lexically. Where the name already held a link to a directory,
+    // `mkdir -p` left it, and `..` climbs from the link's target.
+    let missing = ObservedPaths::new([
+        (
+            "/var/tmp/x/entry",
+            observed_entry("/var/tmp/x/entry", effinterp_proto::PathKind::Missing),
+        ),
+        (
+            "/var/tmp/x/entry/sub",
+            observed_entry("/var/tmp/x/entry/sub", effinterp_proto::PathKind::Missing),
+        ),
+    ]);
+    for command in [
+        "mkdir -p /var/tmp/x/entry && rm -rf /var/tmp/x/entry/../db",
+        "mkdir /var/tmp/x/entry; cd /var/tmp/x/entry && rm -rf ../db",
+        "mkdir -p /var/tmp/x/entry/sub && cd /var/tmp/x/entry/sub && rm -rf ../../db",
+    ] {
+        assert_eq!(
+            deleted(command, &missing),
+            (vec!["/var/tmp/x/db".to_string()], false),
+            "{command}"
+        );
+    }
+    assert_eq!(
+        deleted(
+            "mkdir -p /var/tmp/x/entry && rm -rf /var/tmp/x/entry/../db",
+            &link_to(effinterp_proto::PathKind::Directory)
+        ),
+        (vec!["/var/db".to_string()], false)
+    );
 }
 
 /// The race probe's lanes (`shell/race_probe.rs`, `Budget::begin_lane_probe`).

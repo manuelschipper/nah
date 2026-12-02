@@ -7,14 +7,13 @@ use effinterp_proto::{AttrValue, ProvenanceRef, ResourceExpr};
 use crate::builder::PlanBuilder;
 use crate::models::args::matches_long_option;
 use crate::models::common::{Attrs, arg_node, attrs};
-use crate::word::Word;
 
 use super::git_fetch::clone_destination;
 use super::git_options::{git_controls_known, git_operands_known};
 use super::git_pathspec::git_request_path;
 use super::git_repository::{discovers_from_worktree, root_uses_invocation_cwd};
 use super::{
-    SubCtx, git_argument_boundary, git_argument_rejection, git_runs_through_shell, request_attrs,
+    SubCtx, git_argument_boundary, git_argument_rejection, git_run_command_argv, request_attrs,
     string_list,
 };
 
@@ -215,29 +214,20 @@ pub(super) fn submodule_foreach(builder: &mut PlanBuilder, s: &SubCtx) -> bool {
     };
     let base = s.rest_offset as usize + start;
     let command_node = arg_node(builder, s.ctx, base as u32);
-    let mut provenance: Vec<Vec<ProvenanceRef>> = Vec::new();
-    let mut argv = match first.as_literal() {
-        Some(source) if git_runs_through_shell(source) => {
-            let words = vec![
-                Word::literal("/bin/sh"),
-                Word::literal("-c"),
-                Word::literal(if command.len() > 1 {
-                    format!("{source} \"$@\"")
-                } else {
-                    source.to_string()
-                }),
-                Word::literal(source),
-            ];
-            provenance.extend(words.iter().map(|_| vec![s.model_node, command_node]));
-            words
-        }
-        _ => {
-            provenance.push(vec![command_node]);
-            vec![first.clone()]
-        }
+    let forwarded = command[1..].to_vec();
+    let argv = match first.as_literal() {
+        Some(source) => git_run_command_argv(source, forwarded),
+        None => [first.clone()].into_iter().chain(forwarded).collect(),
     };
-    for (offset, word) in command.iter().enumerate().skip(1) {
-        argv.push(word.clone());
+    // The words run-command puts before the forwarded arguments: the
+    // command itself, or the shell that runs it.
+    let head = argv.len() + 1 - command.len();
+    let mut provenance: Vec<Vec<ProvenanceRef>> = if head == 1 {
+        vec![vec![command_node]]
+    } else {
+        vec![vec![s.model_node, command_node]; head]
+    };
+    for offset in 1..command.len() {
         provenance.push(vec![arg_node(builder, s.ctx, (base + offset) as u32)]);
     }
     let mut environment: std::collections::BTreeMap<String, Option<ResourceExpr>> =

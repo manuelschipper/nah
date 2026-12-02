@@ -31,17 +31,17 @@ changes only group ownership.
 '''
 
 limits = '''
-Nah cannot tell which project applies when it has not observed a project
+nah cannot tell which project applies when it has not observed a project
 root, and a delete it does not observe inside the project delegates. It asks
 Git what a delete reaches, so a path Git refuses, such as one beyond a link,
 counts as a loss. It recognizes rebuildable folders by name, and a pattern by
 the folder its literal start names, so `find . -name target -exec rm -rf {} +`
 is judged as a delete of the whole project. A folder in temporary space is no
 project outside Git. Deleting one file or link is not a recursive delete.
-`find -delete` without an explicit start path has no target Nah can see and
+`find -delete` without an explicit start path has no target nah can see and
 delegates. A
 commit's hooks run after a delete only behind `&&`, in a script with no loop
-or `&`. Nah compares the resolved `chown` owner by name or UID with the
+or `&`. nah compares the resolved `chown` owner by name or UID with the
 observed effective account, not with `USER` or `LOGNAME` as identity.
 It can resolve owner operands using `$(whoami)`, `$(id -un)`, or `$(id -u)`.
 An unresolved ownership specification, including an unresolved group, or
@@ -149,5 +149,5 @@ cause = "out-of-scope"
 
 [[passes]]
 row = "fs-project-root.unset-target-variable-delegates"
-why = "$UNKNOWN is unset, so Nah cannot tell which tree chmod changes."
+why = "$UNKNOWN is unset, so nah cannot tell which tree chmod changes."
 cause = "unresolved"

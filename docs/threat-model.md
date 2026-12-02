@@ -30,7 +30,7 @@ boundary.
 - Structural self-protection is not a configurable guard. Outside an active
   maintenance nap, it protects nah's authority state, installed executable,
   authority-changing commands, and standard wiring of installed runtimes
-  whose paths Nah can establish.
+  whose paths nah can establish.
 - Recognized in-session attempts to remove protected hooks or launch a child
   runtime without it block outside maintenance and direct the agent to the
   operator.
@@ -70,12 +70,12 @@ tamper-proof boundary: the operator-terminal check on naps, rule switches
 off and `nah hook <runtime> uninstall` is met by any pseudo-terminal, such
 as one `script` opens, so it stops non-interactive calls, not a process of
 the same account outside the hook. A managed install (Claude Code and Codex on macOS and
-Linux; `nah docs security`) puts Nah's program, rule switches, nap and hook
+Linux; `nah docs security`) puts nah's program, rule switches, nap and hook
 entry where only root writes, and loads the hook through the runtime's
 managed configuration. It assumes the agent runs in an account without sudo
 and the operator uses another.
 
-Of eleven escape routes found in Nah's own review, it closes ten:
+Of eleven escape routes found in nah's own review, it closes ten:
 
 | Route | Managed install |
 |---|---|
@@ -90,7 +90,7 @@ Of eleven escape routes found in Nah's own review, it closes ten:
 The runtime's own off switches no longer reach the managed hook: Claude
 Code `disableAllHooks`, `--settings`, `--safe-mode`, `--bare`,
 `CLAUDE_CONFIG_DIR` and `HOME`; Codex `features.hooks=false`, `--disable
-hooks`, `-c features.hooks=false` and `CODEX_HOME`, given Nah's hooks pin.
+hooks`, `-c features.hooks=false` and `CODEX_HOME`, given nah's hooks pin.
 
 It cannot close:
 
@@ -103,16 +103,16 @@ It cannot close:
   unless `user.max_user_namespaces=0` or a similar restriction stops it.
 - macOS with System Integrity Protection disabled: the hardened runtime
   is not enforced, so a runtime started with `DYLD_INSERT_LIBRARIES` loads
-  that library into Nah, which can then allow any call. A custom
-  configuration may relax it too; Nah cannot tell, and does not rely on it.
+  that library into nah, which can then allow any call. A custom
+  configuration may relax it too; nah cannot tell, and does not rely on it.
 - A patched, replaced or older runtime, or one started with an
   environment that subverts it: Codex 0.100.0 ran calls with no hook, and
   Claude Code before 2.1.163 ignores the version floor. Codex runs its hook
   command through bash, so a Codex started with `BASH_ENV` naming the
   agent's own file runs with no hook, fail-closed included (observed, Codex
-  0.172.0). Nah blocks such a launch it sees, not one by a route it does
+  0.172.0). nah blocks such a launch it sees, not one by a route it does
   not see. Claude Code starts its hook without a shell.
-- Vendor sources above Nah's file (claude.ai, gateway or MDM settings;
+- Vendor sources above nah's file (claude.ai, gateway or MDM settings;
   Codex cloud, legacy or MDM requirements). Status's last managed decision
   stops advancing; nothing prevents it.
 - Surfaces with no managed hook: Claude Code cloud and remote sessions,
@@ -120,7 +120,7 @@ It cannot close:
 - A hook that crashes or times out: Codex runs the call, fail-closed or
   not, and Claude Code does without `--fail-closed`.
 - Without `--exclusive`, a sibling hook that rewrites the call: the
-  runtime runs the rewrite Nah never judged. With it, Agent SDK in-process
+  runtime runs the rewrite nah never judged. With it, Agent SDK in-process
   hooks still run.
 - Each account's own records: deleting a session ledger resets session
   memory and the audit log can be edited, unless root turns on tamper

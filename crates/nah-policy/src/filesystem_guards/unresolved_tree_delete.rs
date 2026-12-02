@@ -53,7 +53,7 @@ pub(super) fn outside_workspace_delete_unknown_path() -> GuardDefinition {
     )
 }
 
-const UNRESOLVED_DELETE_REASON: &str = "this would delete a folder whose path Nah could not work out. Nah cannot tell what would be lost. Name the path in the command so Nah can judge the delete";
+const UNRESOLVED_DELETE_REASON: &str = "this would delete a folder whose path nah could not work out. nah cannot tell what would be lost. Name the path in the command so nah can judge the delete";
 
 /// A `machine` part of `rule` for a recursive delete whose target the
 /// engine left unresolved, with the qualifiers that narrow it.

@@ -7,7 +7,7 @@ This rule stops a recursive delete inside the project, such as `rm -rf src`,
 `find src -delete`, a `find` from the project root that deletes some of it,
 `shutil.rmtree`, or `fs.rmSync` with `recursive`, when it reaches
 uncommitted, staged, untracked or ignored work,
-or when Nah cannot establish what it reaches. A delete loses nothing when Git
+or when nah cannot establish what it reaches. A delete loses nothing when Git
 shows that every file it reaches is committed and unchanged, or when it
 reaches only folders tools rebuild, such as `node_modules`, `target`,
 `build`, `dist`, or `.venv`. Deleting or locking the whole project is
@@ -15,7 +15,7 @@ reaches only folders tools rebuild, such as `node_modules`, `target`,
 '''
 
 limits = '''
-Nah asks Git what a delete reaches, so a path Git refuses, such as one beyond
+nah asks Git what a delete reaches, so a path Git refuses, such as one beyond
 a link, counts as a loss. It recognizes rebuildable folders by name.
 Deleting one file or link is not a recursive delete.
 '''

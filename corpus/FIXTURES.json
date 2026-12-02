@@ -2468,6 +2468,440 @@
         }
       ]
     },
+    "created-entries-under-home-linux-v1": {
+      "platform": "linux",
+      "cwd": "/home/test/project",
+      "env": {
+        "HOME": "/home/test"
+      },
+      "users": {
+        "test": "/home/test"
+      },
+      "roots": [
+        {
+          "kind": "project",
+          "path": "/home/test/project"
+        }
+      ],
+      "paths": [
+        {
+          "exists": true,
+          "kind": "directory",
+          "realpath": "/home/test",
+          "requested": "/home/test",
+          "resolved": "/home/test"
+        },
+        {
+          "exists": true,
+          "kind": "directory",
+          "realpath": "/home/test/project",
+          "requested": "/home/test/project",
+          "resolved": "/home/test/project"
+        },
+        {
+          "exists": true,
+          "kind": "directory",
+          "realpath": "/home/test/Documents",
+          "requested": "/home/test/Documents",
+          "resolved": "/home/test/Documents",
+          "descendants": [
+            "/home/test/Documents/notes.txt"
+          ]
+        },
+        {
+          "exists": true,
+          "kind": "file",
+          "realpath": "/home/test/Documents/notes.txt",
+          "requested": "/home/test/Documents/notes.txt",
+          "resolved": "/home/test/Documents/notes.txt"
+        },
+        {
+          "exists": true,
+          "kind": "directory",
+          "realpath": "/tmp",
+          "requested": "/tmp",
+          "resolved": "/tmp"
+        },
+        {
+          "exists": false,
+          "kind": "missing",
+          "requested": "/tmp/gone",
+          "resolved": "/tmp/gone"
+        },
+        {
+          "exists": true,
+          "kind": "directory",
+          "realpath": "/home/test/shared",
+          "requested": "/home/test/shared",
+          "resolved": "/home/test/shared"
+        },
+        {
+          "exists": true,
+          "kind": "directory",
+          "realpath": "/home/test/.cache",
+          "requested": "/home/test/.cache",
+          "resolved": "/home/test/.cache"
+        },
+        {
+          "exists": true,
+          "kind": "directory",
+          "realpath": "/home/test/.cache/pip",
+          "requested": "/home/test/.cache/pip",
+          "resolved": "/home/test/.cache/pip"
+        },
+        {
+          "exists": true,
+          "kind": "directory",
+          "realpath": "/home/test/project/.git",
+          "requested": "/home/test/project/.git",
+          "resolved": "/home/test/project/.git"
+        },
+        {
+          "exists": true,
+          "kind": "file",
+          "realpath": "/home/test/project/.env",
+          "requested": "/home/test/project/.env",
+          "resolved": "/home/test/project/.env"
+        },
+        {
+          "exists": true,
+          "kind": "directory",
+          "realpath": "/home/test/project/src",
+          "requested": "/home/test/project/src",
+          "resolved": "/home/test/project/src"
+        },
+        {
+          "exists": true,
+          "kind": "directory",
+          "realpath": "/home/test/project/dist",
+          "requested": "/home/test/project/dist",
+          "resolved": "/home/test/project/dist"
+        },
+        {
+          "exists": true,
+          "kind": "directory",
+          "realpath": "/",
+          "requested": "/",
+          "resolved": "/"
+        },
+        {
+          "exists": true,
+          "kind": "directory",
+          "realpath": "/etc",
+          "requested": "/etc",
+          "resolved": "/etc"
+        },
+        {
+          "exists": false,
+          "kind": "missing",
+          "requested": "/home/test/project/h",
+          "resolved": "/home/test/project/h"
+        },
+        {
+          "exists": false,
+          "kind": "missing",
+          "requested": "/home/test/project/h2",
+          "resolved": "/home/test/project/h2"
+        },
+        {
+          "exists": false,
+          "kind": "missing",
+          "requested": "/home/test/project/h3",
+          "resolved": "/home/test/project/h3"
+        },
+        {
+          "exists": false,
+          "kind": "missing",
+          "requested": "/home/test/project/d2",
+          "resolved": "/home/test/project/d2"
+        },
+        {
+          "exists": false,
+          "kind": "missing",
+          "requested": "/home/test/project/s2",
+          "resolved": "/home/test/project/s2"
+        },
+        {
+          "exists": false,
+          "kind": "missing",
+          "requested": "/home/test/project/sub",
+          "resolved": "/home/test/project/sub"
+        },
+        {
+          "exists": false,
+          "kind": "missing",
+          "requested": "/home/test/project/sub/h2",
+          "resolved": "/home/test/project/sub/h2"
+        },
+        {
+          "exists": false,
+          "kind": "missing",
+          "requested": "/home/test/project/src/tmp",
+          "resolved": "/home/test/project/src/tmp"
+        },
+        {
+          "exists": false,
+          "kind": "missing",
+          "requested": "/tmp/dd",
+          "resolved": "/tmp/dd"
+        },
+        {
+          "exists": false,
+          "kind": "missing",
+          "requested": "/home/test/project/s3",
+          "resolved": "/home/test/project/s3"
+        },
+        {
+          "exists": false,
+          "kind": "missing",
+          "requested": "/home/test/project/s4",
+          "resolved": "/home/test/project/s4"
+        },
+        {
+          "exists": false,
+          "kind": "missing",
+          "requested": "/home/test/project/s5",
+          "resolved": "/home/test/project/s5"
+        },
+        {
+          "exists": false,
+          "kind": "missing",
+          "requested": "/home/test/t",
+          "resolved": "/home/test/t"
+        },
+        {
+          "exists": false,
+          "kind": "missing",
+          "requested": "/home/test/Documents/t",
+          "resolved": "/home/test/Documents/t"
+        },
+        {
+          "exists": false,
+          "kind": "missing",
+          "requested": "/home/test/h2",
+          "resolved": "/home/test/h2"
+        },
+        {
+          "exists": false,
+          "kind": "missing",
+          "requested": "/home/test/project/src/h",
+          "resolved": "/home/test/project/src/h"
+        },
+        {
+          "exists": false,
+          "kind": "missing",
+          "requested": "/home/test/project/sub/up",
+          "resolved": "/home/test/project/sub/up"
+        },
+        {
+          "exists": false,
+          "kind": "missing",
+          "requested": "/home/test/project/up",
+          "resolved": "/home/test/project/up"
+        },
+        {
+          "exists": false,
+          "kind": "missing",
+          "requested": "/home/test/project/src/Documents",
+          "resolved": "/home/test/project/src/Documents"
+        },
+        {
+          "exists": false,
+          "kind": "missing",
+          "requested": "/home/test/project/sub/Documents",
+          "resolved": "/home/test/project/sub/Documents"
+        },
+        {
+          "exists": false,
+          "kind": "missing",
+          "requested": "/home/test/project/sub/h",
+          "resolved": "/home/test/project/sub/h"
+        },
+        {
+          "exists": false,
+          "kind": "missing",
+          "requested": "/tmp/gone/Documents",
+          "resolved": "/tmp/gone/Documents"
+        },
+        {
+          "exists": false,
+          "kind": "missing",
+          "requested": "/home/test/project/d",
+          "resolved": "/home/test/project/d"
+        },
+        {
+          "exists": false,
+          "kind": "missing",
+          "requested": "/home/test/project/r",
+          "resolved": "/home/test/project/r"
+        },
+        {
+          "exists": false,
+          "kind": "missing",
+          "requested": "/home/test/project/up",
+          "resolved": "/home/test/project/up"
+        },
+        {
+          "exists": false,
+          "kind": "missing",
+          "requested": "/home/test/project/c",
+          "resolved": "/home/test/project/c"
+        },
+        {
+          "exists": false,
+          "kind": "missing",
+          "requested": "/home/test/project/s",
+          "resolved": "/home/test/project/s"
+        },
+        {
+          "exists": false,
+          "kind": "missing",
+          "requested": "/home/test/project/lib",
+          "resolved": "/home/test/project/lib"
+        },
+        {
+          "exists": false,
+          "kind": "missing",
+          "requested": "/home/test/project/t",
+          "resolved": "/home/test/project/t"
+        },
+        {
+          "exists": false,
+          "kind": "missing",
+          "requested": "/home/test/project/a",
+          "resolved": "/home/test/project/a"
+        },
+        {
+          "exists": false,
+          "kind": "missing",
+          "requested": "/home/test/project/a/b",
+          "resolved": "/home/test/project/a/b"
+        },
+        {
+          "exists": false,
+          "kind": "missing",
+          "requested": "/home/test/project/build",
+          "resolved": "/home/test/project/build"
+        },
+        {
+          "exists": false,
+          "kind": "missing",
+          "requested": "/home/test/project/out",
+          "resolved": "/home/test/project/out"
+        },
+        {
+          "exists": false,
+          "kind": "missing",
+          "requested": "/home/test/project/tmpdir",
+          "resolved": "/home/test/project/tmpdir"
+        },
+        {
+          "exists": false,
+          "kind": "missing",
+          "requested": "/home/test/project/target.txt",
+          "resolved": "/home/test/project/target.txt"
+        },
+        {
+          "exists": true,
+          "kind": "symlink",
+          "realpath": "/home/test/Documents",
+          "requested": "/home/test/project/docs",
+          "resolved": "/home/test/project/docs",
+          "target_kind": "directory"
+        },
+        {
+          "exists": true,
+          "kind": "symlink",
+          "realpath": "/home/test",
+          "requested": "/home/test/project/homelink",
+          "resolved": "/home/test/project/homelink",
+          "target_kind": "directory"
+        },
+        {
+          "exists": true,
+          "kind": "symlink",
+          "realpath": "/var/scratch",
+          "requested": "/home/test/scratch",
+          "resolved": "/home/test/scratch",
+          "target_kind": "directory"
+        },
+        {
+          "exists": true,
+          "kind": "directory",
+          "realpath": "/var",
+          "requested": "/var",
+          "resolved": "/var"
+        },
+        {
+          "exists": true,
+          "kind": "directory",
+          "realpath": "/var/scratch",
+          "requested": "/var/scratch",
+          "resolved": "/var/scratch"
+        },
+        {
+          "exists": false,
+          "kind": "missing",
+          "requested": "/var/scratch/h",
+          "resolved": "/var/scratch/h"
+        },
+        {
+          "exists": false,
+          "kind": "missing",
+          "requested": "/var/scratch/d",
+          "resolved": "/var/scratch/d"
+        },
+        {
+          "exists": false,
+          "kind": "missing",
+          "requested": "/home/test/Documents/src",
+          "resolved": "/home/test/Documents/src"
+        },
+        {
+          "exists": false,
+          "kind": "missing",
+          "requested": "/home/test/src",
+          "resolved": "/home/test/src"
+        },
+        {
+          "exists": false,
+          "kind": "missing",
+          "requested": "/home/test/project/links",
+          "resolved": "/home/test/project/links"
+        },
+        {
+          "exists": false,
+          "kind": "missing",
+          "requested": "/home/test/project/Documents",
+          "resolved": "/home/test/project/Documents"
+        },
+        {
+          "exists": false,
+          "kind": "missing",
+          "requested": "/home/test/project/marker",
+          "resolved": "/home/test/project/marker"
+        },
+        {
+          "exists": false,
+          "kind": "missing",
+          "requested": "/home/test/project/links/Documents",
+          "resolved": "/home/test/project/links/Documents"
+        },
+        {
+          "exists": false,
+          "kind": "missing",
+          "requested": "/home/test/project/.cache",
+          "resolved": "/home/test/project/.cache"
+        },
+        {
+          "exists": true,
+          "kind": "file",
+          "realpath": "/dev/null",
+          "requested": "/dev/null",
+          "resolved": "/dev/null"
+        }
+      ]
+    },
     "home-folder-files-linux-v1": {
       "platform": "linux",
       "cwd": "/workspace/project",
@@ -3771,7 +4205,11 @@
           "kind": "directory",
           "requested": "/home/test/src/other-repo",
           "resolved": "/home/test/src/other-repo",
-          "realpath": "/home/test/src/other-repo"
+          "realpath": "/home/test/src/other-repo",
+          "descendants": [
+            "/home/test/src/other-repo/README.md",
+            "/home/test/src/other-repo/src/main.rs"
+          ]
         },
         {
           "exists": true,
@@ -5992,6 +6430,7 @@
         { "requested": "/srv/empty/stage", "resolved": "/srv/empty/stage", "kind": "missing", "exists": false },
         { "requested": "/srv/real", "resolved": "/srv/real", "realpath": "/srv/real", "kind": "directory", "exists": true },
         { "requested": "/srv/real/absent", "resolved": "/srv/real/absent", "kind": "missing", "exists": false },
+        { "requested": "/srv/real/child", "resolved": "/srv/real/child", "realpath": "/srv/real/child", "kind": "directory", "exists": true },
         { "requested": "/srv/link/absent", "resolved": "/srv/real/absent", "kind": "missing", "exists": false },
         { "requested": "/srv/link", "resolved": "/srv/link", "realpath": "/srv/real", "kind": "symlink", "target_kind": "directory", "exists": true },
         { "requested": "/srv/dangling", "resolved": "/srv/dangling", "realpath": "/srv/absent", "kind": "symlink", "target_kind": "missing", "exists": true },

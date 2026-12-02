@@ -181,6 +181,21 @@ pub(crate) fn stdout_is_redirected(
     }
 }
 
+/// Whether the command's stdout is exactly its shell's stdout: not piped,
+/// not sent to a file and not duplicated onto another descriptor, such as
+/// `>&2`.
+pub(crate) fn stdout_is_parent_stdout(
+    inherited: &[Redirection],
+    local: &[Redirection],
+    piped: bool,
+) -> bool {
+    !piped
+        && matches!(
+            resolve_descriptor_redirections(0, 1, inherited, local).get(&Descriptor::Number(1)),
+            Some(DescriptorDestination::External(Descriptor::Number(1)))
+        )
+}
+
 /// The one file read feeding stdin after the command's own redirections.
 pub(crate) fn stdin_file_read(local: &[Redirection], pipe_source: Option<u32>) -> Option<u32> {
     let stage = usize::from(pipe_source.is_some());

@@ -4,11 +4,11 @@ replaces = []
 
 description = '''
 A replacement command can capture credentials or decide what runs with
-elevated privileges. Nah checks writes and links that put an executable
+elevated privileges. nah checks writes and links that put an executable
 ahead of the system command on the current PATH. It also checks recovered
 shell profile code for functions or aliases that define one of these names,
 including code from copies, appends and in-place edits. When Python reads
-and rewrites the same profile, Nah checks the literal text it adds or substitutes.
+and rewrites the same profile, nah checks the literal text it adds or substitutes.
 It also checks known text written through a newly opened Python file handle,
 including when a simple assignment gives the handle another name.
 '''
@@ -25,7 +25,7 @@ that replaces the `command` builtin can change what that form runs.
 Additional commands, redirections and options that change host
 verification, select a control socket or add keys to an agent still block.
 A trailing blank makes the shell check the next word for alias expansion.
-An alias such as `alias sudo='sudo '` can pass when Nah reads all the
+An alias such as `alias sudo='sudo '` can pass when nah reads all the
 profile fragments written by the call and sees that it defines no other
 alias in the same shell.
 '''

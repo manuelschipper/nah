@@ -87,7 +87,7 @@ For each supported runtime, rerun `nah hook <runtime> install`. `status`
 reports `reinstall required` until the wiring includes 2.0's post-call hooks.
 In Codex, trust the new hooks in `/hooks`.
 
-Nah 2.0 runs no custom guards, so a guard nah 1.x ran blocks nothing after the
+nah 2.0 runs no custom guards, so a guard nah 1.x ran blocks nothing after the
 upgrade. While `~/.nah/activations.json` lists one, `nah guards`, the TUI's
 Guards tab and every `nah hook <runtime> install` name it and where its files
 are. Move what it protected into your agent runtime's own permission rules or

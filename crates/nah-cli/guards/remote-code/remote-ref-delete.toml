@@ -11,7 +11,7 @@ whole repository `remote-code/repo-delete`.
 '''
 
 limits = '''
-Nah cannot see whether a remote branch is still in use, or whether a clone
+nah cannot see whether a remote branch is still in use, or whether a clone
 elsewhere keeps its commits.
 '''
 

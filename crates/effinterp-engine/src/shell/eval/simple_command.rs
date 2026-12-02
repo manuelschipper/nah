@@ -647,12 +647,21 @@ impl Shell<'_> {
                 .as_deref()
                 .is_some_and(|name| !env.functions.contains_key(name));
         let parent_stdout_redirected = builder.stdout_redirected;
+        let local_redirections = crate::shell::build_redirections(&cmd.redirs);
         builder.stdout_redirected = crate::flow::stdout_is_redirected(
             &env.redirections,
-            &crate::shell::build_redirections(&cmd.redirs),
+            &local_redirections,
             piped_stdout,
             parent_stdout_redirected || env.stdout_channel.is_some(),
         );
+        let parent_stdout_reaches_launch = builder.stdout_reaches_launch_stdout;
+        builder.stdout_reaches_launch_stdout = parent_stdout_reaches_launch
+            && env.stdout_channel.is_none()
+            && crate::flow::stdout_is_parent_stdout(
+                &env.redirections,
+                &local_redirections,
+                piped_stdout,
+            );
         for variant in variants.iter().filter(|variant| !variant.is_empty()) {
             let literal_name = first_retained_token
                 .and_then(|index| parse::unquoted_literal_text(&cmd.words[index]));
@@ -714,6 +723,7 @@ impl Shell<'_> {
             calls.push(facts);
         }
         builder.stdout_redirected = parent_stdout_redirected;
+        builder.stdout_reaches_launch_stdout = parent_stdout_reaches_launch;
         env.dispatch_stdin.producers.clear();
         let command_boundaries = command_boundaries..builder.boundaries_len();
         if terminating_variants != variants.len() {

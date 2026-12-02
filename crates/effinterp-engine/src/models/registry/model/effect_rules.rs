@@ -463,7 +463,16 @@ pub(super) fn apply_effect_rules(
                     && operand.as_literal().is_some()
                     && matches!(&resource, ResourceExpr::Concrete {
                         identity: ResourceIdentity::FsPath { path },
-                    } if trailing_slash || observed_directory(builder, ctx, path, &[arg, model_node]));
+                    } if trailing_slash || observed_directory(
+                        builder,
+                        ctx,
+                        path,
+                        // `ln -n` treats a link to a directory as the file
+                        // to replace, not as the directory to link into.
+                        !(declaration.operation == "filesystem.create"
+                            && parsed.has(&["-n".into(), "--no-dereference".into()])),
+                        &[arg, model_node],
+                    ));
                 let placed_entries = if directory_placement
                     && let Some((_, sources)) = parsed.operands.split_last()
                     && !sources.is_empty()
@@ -653,33 +662,62 @@ pub(super) fn apply_effect_rules(
     (names_nothing, emitted)
 }
 
+/// Whether the destination `path` is a directory the operation puts its
+/// entry into, as the host shows it or as this call left it. A link to a
+/// directory counts when `follows_link`: `cp`, `mv` and `ln` resolve the
+/// destination before they test it (GNU and BSD alike), unless `ln -n` asks
+/// them not to. A name this call changed is answered from the change: a
+/// directory `mkdir` made (`Budget::observe_created_directory`), or a link
+/// it surely made before this step to a directory the host shows
+/// (`PlanBuilder::surely_created_link_target`).
 fn observed_directory(
     builder: &mut PlanBuilder,
     ctx: &InvocationCtx,
     path: &str,
+    follows_link: bool,
     use_site: &[ProvenanceRef],
 ) -> bool {
-    if !path.starts_with('/')
-        || !builder.is_host_realm()
-        || builder.budget().observations.is_none()
-        || !matches!(
-            builder.written_executable_source(path, |entry, path| {
-                ctx.nest.source_mutation_may_alias(entry, path)
-            }),
-            crate::builder::WrittenSource::Host
-        )
+    if !path.starts_with('/') || !builder.is_host_realm() || builder.budget().observations.is_none()
     {
         return false;
     }
-    let outcome = builder.budget().observe_path(path);
-    if !matches!(&outcome, ObservationOutcome::Path(fact) if fact.kind == PathKind::Directory) {
+    let mut query = path.to_string();
+    let mut made_directory = false;
+    let outcome = if let Some(initial) = builder.budget().observe_created_directory(path) {
+        made_directory = true;
+        initial
+    } else {
+        if follows_link && let Some(target) = builder.surely_created_link_target(path) {
+            query = target;
+        }
+        // A file the plan wrote is not what the host shows there.
+        if !matches!(
+            builder.written_executable_source(&query, |entry, path| {
+                ctx.nest.source_mutation_may_alias(entry, path)
+            }),
+            crate::builder::WrittenSource::Host
+        ) {
+            return false;
+        }
+        builder.budget().observe_path(&query)
+    };
+    let directory = match &outcome {
+        ObservationOutcome::Path(fact) => match (fact.kind, &fact.followed) {
+            (PathKind::Directory, _) => true,
+            (PathKind::Missing, _) => made_directory,
+            (PathKind::Symlink, effinterp_proto::Fact::Known(target)) => {
+                follows_link && target.kind == effinterp_proto::Fact::Known(PathKind::Directory)
+            }
+            _ => false,
+        },
+        _ => false,
+    };
+    if !directory {
         return false;
     }
     builder.node(
         ProvenanceKind::HostObservation {
-            query: ObservationQuery::Path {
-                path: path.to_string(),
-            },
+            query: ObservationQuery::Path { path: query },
             outcome,
         },
         use_site,

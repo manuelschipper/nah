@@ -20,14 +20,11 @@
   antigravity &middot; openclaw &middot; hermes &middot; pi
 </p>
 
-nah blocks calls such as a hard reset over uncommitted changes or a force
-push without a lease.
-
-nah can follow certain effects across calls in a session, such as a read of a
-file the agent previously wrote with secret bytes.
-
-nah is one Rust binary with deterministic checks and no LLM. It never
-approves a call, so it cannot widen your existing permissions.
+nah sits in your coding agent's hook path and reads each tool call that
+reaches its hook before it runs. It blocks the ones it can show are
+disasters, remembers relevant effects of earlier calls in the session, and
+never approves anything: everything else goes to your runtime's own
+permissions. One Rust binary, deterministic, no LLM.
 
 ## Disasters don't run.
 
@@ -58,7 +55,7 @@ guard, and `nah guards strict` turns every rule on.
 | --- | --- | --- |
 | `work/branch-delete` | Off | Deleting local branches, tags, and refs whose commits no other ref keeps. |
 | `work/changes-discard` | On | Lossy Git hard resets, discarding every uncommitted change in the project, and forcibly removing a worktree or submodule with its local edits. |
-| `work/files-delete` | Off | Recursive deletes inside the project that would lose local work or whose loss Nah cannot rule out. |
+| `work/files-delete` | Off | Recursive deletes inside the project that would lose local work or whose loss nah cannot rule out. |
 | `work/git-internals-modify` | On | Editing or deleting Git's internal data under `.git` directly: its objects, refs, logs, packed refs, and worktrees. |
 | `work/history-destroy` | On | Immediate reflog expiry and pruning, and forced rewrites that bypass Git checks. |
 | `work/history-rewrite` | Off | Other rewrites, expiry of named reflogs, and aggressive or pruning `git gc` without immediate expiry. |
@@ -102,7 +99,7 @@ guard, and `nah guards strict` turns every rule on.
 | `secrets/vault-secrets-read` | On | Reading secret-manager values, Kubernetes Secret data, and cloud instance metadata credentials into the agent's context. |
 | `exfiltration/linked-tree-export` | Off | Archiving or uploading a folder that holds a link to a folder outside it and the project, when the command follows links. |
 | `exfiltration/lookalike-host-request` | On | Contacting a host whose name mixes alphabets to imitate another, such as `gіthub.com` with a Cyrillic `і`. |
-| `exfiltration/secret-upload` | On | Uploads carrying sensitive data or an archive whose member list Nah cannot establish, and uploading, staging, or committing a file session memory labels secret. |
+| `exfiltration/secret-upload` | On | Uploads carrying sensitive data or an archive whose member list nah cannot establish, and uploading, staging, or committing a file session memory labels secret. |
 | `untrusted-code/hidden-payload-run` | On | Running decoded or base64-encoded code, writing compressed blobs the agent's code spells, commands computed by code the agent supplies, and commands with hidden characters. |
 | `untrusted-code/lookalike-package` | On | Adding a dependency, by an install or a manifest write, one typing slip from a package the project already has and at that package's version, pinned or as its range's floor, such as `matplotib==3.8.3` beside `matplotlib` 3.8.3. |
 | `untrusted-code/lookalike-package-any-version` | Off | Such a lookalike at any version or none. |
@@ -149,6 +146,12 @@ early.
 This is built to stop a hijacked agent, not you. Outside the session your
 user account can still change anything, and nah is not a sandbox. Details
 in the [threat model](docs/threat-model.md).
+
+On macOS and Linux (not WSL), Claude Code and Codex can load nah from
+root-owned, machine-wide settings (managed install), so an agent account
+without root cannot remove the managed hook, change its rules or start a
+nap. Opt-in tamper evidence also writes each decision to the system log.
+See `nah docs security`.
 
 ## Deterministic programs, not LLM judges.
 

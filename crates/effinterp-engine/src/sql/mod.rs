@@ -142,7 +142,7 @@ pub(crate) fn analyze_sql(
             builder,
             span,
             &format!(
-                "{LEXING_AMBIGUOUS}: server settings Nah cannot observe change how this SQL \
+                "{LEXING_AMBIGUOUS}: server settings nah cannot observe change how this SQL \
                  splits into statements; every reading was analyzed"
             ),
         );

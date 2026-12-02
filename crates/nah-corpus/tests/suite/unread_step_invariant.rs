@@ -272,7 +272,10 @@ const EXCEPTIONS: &[Exception] = &[
     Exception {
         step: UNREAD_SOURCE_THEN_PATH,
         rule: "machine/outside-workspace-delete",
-        rows: &["fs-outside-workspace-delete.tmpdir-root-blocks"],
+        rows: &[
+            "fs-outside-workspace-delete.moved-to-tmpdir-then-deleted",
+            "fs-outside-workspace-delete.tmpdir-root-blocks",
+        ],
         reason: "a value the host supplied is unknown after the unread file: it is not kept as \
                  an alternative, since models that read it through the environment (Python's \
                  TMPDIR) fail closed on a union: `resource-components-unavailable`",

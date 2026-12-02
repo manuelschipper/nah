@@ -103,6 +103,9 @@ impl PlanBuilder {
         self.accounted_effect_bytes = cp.accounted_effect_bytes;
         self.effects.truncate(cp.effects);
         self.stdin_consumers.retain(|at| *at <= cp.effects);
+        if let Some(slots) = &mut self.effects_printing_to_launch_stdout {
+            slots.retain(|slot| (*slot as usize) < cp.effects);
+        }
         self.execution_nodes.truncate(cp.execution_nodes);
         self.analysis
             .command_walk_cuts

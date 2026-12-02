@@ -25,6 +25,26 @@ impl Shell<'_> {
         mode: NestedShellMode<'_>,
         authorship: Option<SourceAuthorship>,
     ) -> Option<ExecutionNodeRef> {
+        if !matches!(mode, NestedShellMode::Capture(_)) {
+            return self.walk_nested_shell_source(builder, env, source, span, mode, authorship);
+        }
+        // A capture's commands print into the captured word, never to the
+        // stdout of a launch that records what reaches its stdout.
+        let reaches = std::mem::replace(&mut builder.stdout_reaches_launch_stdout, false);
+        let execution = self.walk_nested_shell_source(builder, env, source, span, mode, authorship);
+        builder.stdout_reaches_launch_stdout = reaches;
+        execution
+    }
+
+    fn walk_nested_shell_source(
+        &self,
+        builder: &mut PlanBuilder,
+        env: &mut ShellEnv,
+        source: &str,
+        span: ShellSpan,
+        mode: NestedShellMode<'_>,
+        authorship: Option<SourceAuthorship>,
+    ) -> Option<ExecutionNodeRef> {
         let span_node = self.span_node(builder, span);
         if self.structural_saturated(builder, env) {
             // Retaining heads after saturation still recurses into the

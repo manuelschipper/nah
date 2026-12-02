@@ -60,6 +60,69 @@ impl PlanBuilder {
             return;
         }
         self.transfer_bindings.push(binding);
+        self.note_move_destination(binding);
+    }
+
+    /// A rename puts its source's entry where it lands, whatever the host
+    /// showed there, so a later `cd` into a moved directory enters what the
+    /// source was ([`crate::models::common::directory_entry`]).
+    /// The transfer of a rename runs from the source's delete, which the
+    /// same execution states beside a `filesystem.move` of that source. It
+    /// lands at the write's path, or at each entry a placement into a
+    /// directory names.
+    fn note_move_destination(&mut self, binding: TransferBinding) {
+        let source = &self.effects[binding.source as usize];
+        let write = &self.effects[binding.destination as usize];
+        let renames = source.operation.as_str() == "filesystem.delete"
+            && self.effects.iter().any(|moved| {
+                moved.operation.as_str() == "filesystem.move"
+                    && moved.execution == source.execution
+                    && moved.resource == source.resource
+            });
+        let (
+            ResourceExpr::Concrete {
+                identity: ResourceIdentity::FsPath { path: source },
+            },
+            ResourceExpr::Concrete {
+                identity: ResourceIdentity::FsPath { path: written },
+            },
+        ) = (&source.resource, &write.resource)
+        else {
+            return;
+        };
+        if !renames || !write.realm.is_host() {
+            return;
+        }
+        let mut spellings = vec![written.clone()];
+        if let Some(AttrValue::String(spelled)) = write.attributes.get("spelled_path") {
+            spellings.push(spelled.clone());
+        }
+        let landed: Vec<String> = if let Some(entries) = self.placed_entries(binding.destination) {
+            // A placed entry is named as the directory's entry resolves; a
+            // use spelled through the written directory names it too.
+            entries
+                .iter()
+                .filter_map(|entry| match entry {
+                    ResourceExpr::Concrete {
+                        identity: ResourceIdentity::FsPath { path },
+                    } => Some(path),
+                    _ => None,
+                })
+                .flat_map(|entry| {
+                    let name = entry.rsplit('/').next().unwrap_or(entry);
+                    std::iter::once(entry.clone()).chain(
+                        spellings
+                            .iter()
+                            .map(move |path| format!("{}/{name}", path.trim_end_matches('/'))),
+                    )
+                })
+                .collect()
+        } else {
+            spellings
+        };
+        for path in landed {
+            self.budget.note_moved_entry(&path, source);
+        }
     }
 
     /// Record every pairing of one operation's source and destination slots.
@@ -224,6 +287,43 @@ impl PlanBuilder {
             });
         }
         effect.resource = effinterp_proto::normalize_resource(effect.resource, self.path_platform);
+        // A path beneath a link this invocation created reaches the entry
+        // through the link's target, whatever the operation, before any later
+        // step keys the effect by its resource.
+        if effect.operation.domain() == "filesystem" {
+            let lexical = effect.resource.clone();
+            match self.follow_created_parent_links(&mut effect.resource) {
+                None => {}
+                Some(super::path_identity::CreatedParentLinks::Followed(nodes)) => {
+                    let model = self.node(
+                        ProvenanceKind::ModelApplication {
+                            model: crate::FOLLOWED_CREATED_LINK_MODEL.into(),
+                        },
+                        &nodes,
+                    );
+                    effect.provenance.extend(nodes);
+                    effect.provenance.push(model);
+                }
+                Some(super::path_identity::CreatedParentLinks::TargetUnknown(nodes)) => {
+                    self.boundary_with_coverage(
+                        Boundary {
+                            reason: BoundaryReason::OBSERVATION_UNAVAILABLE,
+                            class: BoundaryClass::Unresolved,
+                            scope: BoundaryScope::Invocation,
+                            domains: vec![Domain::new("filesystem")],
+                            affected_resource: Some(lexical),
+                            callee: None,
+                            provenance: nodes.clone(),
+                            limit: None,
+                            detail: Some("created link target unresolved".to_string()),
+                        },
+                        CoverageLevel::Partial,
+                    );
+                    effect.provenance.extend(nodes);
+                    effect.resource = unresolved_resource("filesystem");
+                }
+            }
+        }
         let mut alias_resource = None;
         if effect.operation.as_str() == "filesystem.write"
             && let Some((target, provenance)) = self.created_alias_identity(&effect.resource)
@@ -354,6 +454,24 @@ impl PlanBuilder {
                     pattern: effinterp_proto::ResourcePattern::FsPath { glob, .. },
                 } => self.budget.note_pattern_mutation(glob, change),
                 _ => self.budget.note_topology_mutation(None, change),
+            }
+        }
+        // A recursive write onto a name the host showed missing, as
+        // `cp -r src dest` makes, may put a directory there.
+        if effect.operation.as_str() == "filesystem.write"
+            && effect.realm.is_host()
+            && effect.attributes.get("recursive") == Some(&AttrValue::Bool(true))
+            && let ResourceExpr::Concrete {
+                identity: ResourceIdentity::FsPath { path },
+            } = &effect.resource
+            && matches!(
+                self.budget.observe_initial_path(path),
+                effinterp_proto::ObservationOutcome::Path(fact)
+                    if fact.kind == effinterp_proto::PathKind::Missing
+            )
+        {
+            for path in spelled.iter().chain([path]) {
+                self.budget.note_copied_tree(path);
             }
         }
         if effect.operation.as_str() == "filesystem.write" && effect.realm.is_host() {
@@ -491,10 +609,38 @@ impl PlanBuilder {
         let slot = self.effects.len() as u32;
         self.record_host_source_write(&effect, slot, alias_resource, preset_condition);
         self.effects.push(effect);
+        if self.stdout_reaches_launch_stdout
+            && let Some(slots) = &mut self.effects_printing_to_launch_stdout
+        {
+            slots.push(slot);
+        }
         if let Some(trigger) = trigger {
             self.effect_in_domain(trigger, "system");
         }
         Some(slot)
+    }
+
+    /// Starts recording the effects of commands whose stdout is the stdout
+    /// of the launch about to be walked. Returns the enclosing recording,
+    /// which `finish_stdout_effect_record` restores.
+    pub(crate) fn begin_stdout_effect_record(&mut self) -> (Option<Vec<u32>>, bool) {
+        let outer = (
+            self.effects_printing_to_launch_stdout.replace(Vec::new()),
+            self.stdout_reaches_launch_stdout,
+        );
+        self.stdout_reaches_launch_stdout = true;
+        outer
+    }
+
+    /// Ends the recording `begin_stdout_effect_record` started and returns
+    /// the slots of the effects that printed to the launch's stdout.
+    pub(crate) fn finish_stdout_effect_record(
+        &mut self,
+        outer: (Option<Vec<u32>>, bool),
+    ) -> Vec<u32> {
+        let (slots, reaches) = outer;
+        self.stdout_reaches_launch_stdout = reaches;
+        std::mem::replace(&mut self.effects_printing_to_launch_stdout, slots).unwrap_or_default()
     }
 
     /// The number of effects emitted so far. The flow builder snapshots this

@@ -13,7 +13,7 @@ is `infrastructure/cloud-storage-delete`.
 '''
 
 limits = '''
-Nah cannot tell a deploy mirror, where deleting stale files is the point,
+nah cannot tell a deploy mirror, where deleting stale files is the point,
 from a data bucket. It cannot read delete manifests or lifecycle JSON.
 `rsync --delete --backup-dir`, `zfs receive -F`, and `az storage blob sync`
 delegate because their arguments do not prove data loss at the destination,

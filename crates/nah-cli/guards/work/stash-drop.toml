@@ -4,12 +4,12 @@ replaces = ["git-ref-delete"]
 
 description = '''
 This rule stops `git stash drop` of the newest or a named entry, unless
-Nah observes that another branch, tag or `HEAD` reaches the entry, as after
+nah observes that another branch, tag or `HEAD` reaches the entry, as after
 `git branch keep stash@{0}`. Clearing the whole stash is `work/stash-clear`.
 '''
 
 limits = '''
-Nah cannot tell whether stashed work still matters. Only another ref or
+nah cannot tell whether stashed work still matters. Only another ref or
 `HEAD` counts as keeping an entry.
 '''
 

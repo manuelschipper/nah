@@ -135,10 +135,10 @@ fn git_option_readers(scope: &str) -> &'static str {
         "global" => {
             "global_query Git::apply invocation_globals SubCtx::worktree_transition SubCtx::discard_attributes"
         }
-        "add" => "git_add add_stages_contents content_selection",
+        "add" => "git_add add_stages_contents content_selection editor_request",
         "apply" => "apply application_root",
-        "branch" => "is_read_form branch_or_tag",
-        "tag" => "is_read_form branch_or_tag tag_message",
+        "branch" => "is_read_form branch_or_tag editor_request",
+        "tag" => "is_read_form branch_or_tag tag_message tag_opens_editor",
         "checkout" => {
             "checkout checkout_stage checkout_targets branch_creation_flags branch_change pathspec_file_operands checkout_in_patch_mode"
         }
@@ -148,17 +148,20 @@ fn git_option_readers(scope: &str) -> &'static str {
         "switch" => "checkout checkout_targets branch_creation_flags branch_change",
         "clean" => "clean",
         "clone" => "clone_request clone_destination clone_worktree",
-        "commit" => "SubCtx::pre_commit_hook commit_is_dry_run commit_message content_selection",
+        "commit" => {
+            "SubCtx::pre_commit_hook commit_is_dry_run commit_message content_selection commit_opens_editor"
+        }
         s if s == "config" || s.starts_with("config ") => {
             "config_file CONFIG_LOCATIONS record_config_write config_read_form printed_configuration"
         }
         "fetch" => "fetch_or_pull fetch_worktree_option",
-        "pull" => "pull_mode",
+        "pull" => "pull_mode editor_request",
         "filter-branch" => "history_rewrite FILTER_BRANCH_CODE_FLAGS",
         "filter-repo" => "history_rewrite filter_repo_file_inputs filter_repo_preview",
-        "rebase" => "history_rewrite rebase_exec_commands",
+        "rebase" => "history_rewrite rebase_exec_commands rebase_edits_todo editor_request",
         "gc" => "gc",
-        "merge" => "merge_message",
+        "merge" => "merge_message editor_request",
+        "cherry-pick" | "revert" => "editor_request",
         "mv" => "git_mv",
         "prune" => "prune",
         "push" => "push PushArgs::scan",

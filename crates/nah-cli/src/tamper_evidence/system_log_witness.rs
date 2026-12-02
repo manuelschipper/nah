@@ -30,6 +30,7 @@ pub(crate) struct DecisionWitness {
     pub(crate) record_sha256: String,
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
 impl DecisionWitness {
     /// The entry's one-line message: `nah decision` and `key=value` pairs.
     pub(crate) fn message(&self) -> String {

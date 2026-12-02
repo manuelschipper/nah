@@ -6,12 +6,12 @@ description = '''
 This rule stops the agent from deleting the local names that keep commits
 reachable. It blocks `git branch -d` and `-D`, `git tag --delete`,
 `git update-ref -d`, and the remote-tracking refs that `git branch -dr` and
-`git remote remove` delete, unless Nah observes that the call loses
+`git remote remove` delete, unless nah observes that the call loses
 nothing: another branch, tag, remote-tracking ref or a detached `HEAD`
 reaches every commit the deleted refs reach, as for a branch already
 merged into `main` or a lightweight tag on a commit a branch holds. An
 annotated tag's own tag object counts as lost unless another ref names it.
-In a repository Nah reads, an unforced `git branch -d` loses nothing: Git
+In a repository nah reads, an unforced `git branch -d` loses nothing: Git
 deletes the branch only where its upstream or `HEAD` reaches its commits,
 and refuses otherwise; a later step of the call that may move that ref,
 such as a fetch that prunes, makes it a ref delete like any other.
@@ -20,12 +20,12 @@ Removing worktrees and submodule working trees is `work/worktree-remove`.
 '''
 
 limits = '''
-Nah cannot tell whether a branch is still needed, only whether another ref
+nah cannot tell whether a branch is still needed, only whether another ref
 keeps its commits. No reflog counts as keeping them: Git expires reflog
 entries, and a deleted ref's own reflog goes with it. `git update-ref -d`
 of a symbolic ref deletes the ref it names. `git branch -dr origin/HEAD`
 deletes only the alias, with its
-own reflog. A ref Nah cannot read, or a selection it cannot resolve, such
+own reflog. A ref nah cannot read, or a selection it cannot resolve, such
 as a branch name from a command substitution, delegates with a coverage
 gap.
 '''
@@ -50,7 +50,7 @@ tui = true
 
 [[blocks]]
 row = "git-ref-delete.git-git-branch-d-topic"
-why = "-d still deletes a ref, and Nah could not read the repository to trust Git's merged check."
+why = "-d still deletes a ref, and nah could not read the repository to trust Git's merged check."
 
 [[blocks]]
 row = "git-ref-delete.tag-delete"

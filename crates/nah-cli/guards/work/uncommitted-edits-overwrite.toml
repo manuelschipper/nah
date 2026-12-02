@@ -12,7 +12,7 @@ discards and hard resets are `work/changes-discard`.
 '''
 
 limits = '''
-Nah reads the repository before the command runs, so it counts a loss when it
+nah reads the repository before the command runs, so it counts a loss when it
 cannot read it or when anything else in the same command may change the
 tree. A file Git converts (a `text`, `eol` or `filter` attribute,
 `core.autocrlf`) counts as changed. A discard of a shell glob, whose reach

@@ -396,6 +396,7 @@ fn decision_observation_reuses_roots_and_git_state() {
             deadline: Some(Instant::now() + UNHURRIED_GIT_TIMEOUT),
         },
         facts: Default::default(),
+        labeled_search_stop: None,
     };
     let project = canonical(&worktree);
     let worktree_main = canonical(&main);

@@ -10,7 +10,7 @@ Nesting-limit refusals block by default. To deny other explicit evaluation
 failures and bounded analysis refusals, install with `--fail-closed`. Ordinary
 unknown or opaque calls still delegate.
 `--fail-open` restores the default; flagless reinstall preserves a recognized
-mode. This governs decisions Nah returns. On Claude Code 2.1.295 or later,
+mode. This governs decisions nah returns. On Claude Code 2.1.295 or later,
 fail-closed installation also sets `onFailure: block` for hook crashes and
 timeouts.
 
@@ -32,7 +32,7 @@ intercepted `Bash` payloads continue through nah's Bash analysis.
 ## Managed install
 
 On macOS and Linux (not WSL, where the managed directory is
-user-writable) an administrator can install Nah as Claude Code managed
+user-writable) an administrator can install nah as Claude Code managed
 settings, which no user, project, local or `--settings` value overrides.
 `nah docs security` has the operator workflow and the recommended options:
 
@@ -40,7 +40,7 @@ settings, which no user, project, local or `--settings` value overrides.
 sudo /opt/nah/bin/nah hook claude install --managed --user NAME --exclusive --fail-closed
 ```
 
-Nah writes one drop-in, `managed-settings.d/50-nah.json` (root, 0644), under
+nah writes one drop-in, `managed-settings.d/50-nah.json` (root, 0644), under
 `/Library/Application Support/ClaudeCode/` or `/etc/claude-code/`. It never
 writes `managed-settings.json` or another drop-in, and refuses while a
 managed file does not parse or sets `disableAllHooks`. Claude Code reloads

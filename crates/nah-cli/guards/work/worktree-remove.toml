@@ -11,7 +11,7 @@ does not track, such as ignored local configuration, go with it.
 '''
 
 limits = '''
-Nah does not read a linked worktree's or a submodule's working tree, so it
+nah does not read a linked worktree's or a submodule's working tree, so it
 cannot tell an empty or committed one from one that holds work. Forced forms
 that would drop uncommitted changes are `work/changes-discard`. A selection
 it cannot resolve delegates with a coverage gap.

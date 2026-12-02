@@ -1,4 +1,4 @@
-protects = "Nah won't let the agent send your private data out."
+protects = "nah won't let the agent send your private data out."
 
 description = '''
 `exfiltration` covers data leaving the machine: an upload that carries a

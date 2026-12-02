@@ -7,6 +7,7 @@ use crate::nap::{NapMode, OTHER_VERSION_NOTICE};
 use crate::tui::app::{App, Confirmation, MessageKind, NapStatus, Outcome, Screen};
 
 use super::contextual_help::{help_lines, help_title};
+use super::footer::{KEY_BAR_LABEL_STYLE, KEY_CAP_STYLE, footer_lines};
 use super::tab_bar::render_tab_bar;
 use super::{MIN_WIDTH, render_tui};
 
@@ -51,7 +52,7 @@ fn runtime_screen_offers_one_dynamic_failure_mode_action() {
         "Failure mode: fail-open",
         "[f] Switch to fail-closed",
         "[i] Reinstall wiring",
-        "f mode",
+        "[f] mode",
         "Restart or reload",
     ] {
         assert!(output.contains(expected), "missing {expected:?}:\n{output}");
@@ -161,18 +162,39 @@ fn failure_summary_appears_only_on_the_log_screen() {
     );
     assert!(output.contains("multiple"), "{output}");
     assert!(output.contains("components"), "{output}");
-    // A message joins it rather than hiding it.
+    // A message joins it rather than hiding it, and where the terminal has
+    // rows to spare the key rows never cut the warning short, even while
+    // a long search query wraps above them.
+    let words = |text: &str| {
+        text.replace('"', " ")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    let warning = words(
+        app.failure_summary
+            .as_ref()
+            .unwrap()
+            .display()
+            .trim_start_matches("nah: "),
+    );
     app.message = Some(crate::tui::app::Message {
         text: "refreshed".into(),
         kind: MessageKind::Info,
     });
-    let output = rendered(&app, 120, 24);
-    assert!(output.contains("refreshed"), "{output}");
-    assert!(
-        output.contains("evaluation failures affected 3 calls"),
-        "{output}"
-    );
+    for width in [120, 60] {
+        let output = rendered(&app, width, 24);
+        assert!(output.contains("refreshed"), "{output}");
+        assert!(words(&output).contains(&warning), "{output}");
+    }
     app.message = None;
+    app.begin_log_search();
+    for character in "x".repeat(90).chars() {
+        app.push_log_search(character);
+    }
+    let output = rendered(&app, 60, 24);
+    assert!(words(&output).contains(&warning), "{output}");
+    app.cancel_log_search();
 
     for screen in [Screen::Guards, Screen::Runtimes] {
         app.screen = screen;
@@ -320,13 +342,13 @@ fn the_log_counts_outcomes_and_names_its_filters() {
 
     let wide = rendered(&app, 100, 24);
     assert!(wide.contains("1 block, 1 delegate"), "{wide}");
-    assert!(wide.contains("v outcome: all"), "{wide}");
-    assert!(wide.contains("r runtime: all"), "{wide}");
+    assert!(wide.contains("[v] outcome: all"), "{wide}");
+    assert!(wide.contains("[r] runtime: all"), "{wide}");
 
     // The narrowest terminal has no room for the counts; the filters stay.
     let narrow = rendered(&app, 50, 14);
     assert!(narrow.contains("Decisions (all: 2 of 2)"), "{narrow}");
-    assert!(narrow.contains("v outcome: all"), "{narrow}");
+    assert!(narrow.contains("[v] outcome: all"), "{narrow}");
     assert!(narrow.contains("runtime: all"), "{narrow}");
     assert!(narrow.contains("? help"), "{narrow}");
 }
@@ -339,7 +361,7 @@ fn the_active_runtime_filter_titles_the_list_and_shows_in_the_footer() {
 
     // Wide enough that the runtime column still leaves the command whole.
     let output = rendered(&app, 100, 24);
-    assert!(output.contains("r runtime: claude"), "{output}");
+    assert!(output.contains("[r] runtime: claude"), "{output}");
     assert!(
         output.contains("Decisions (all, claude: 1 of 2)"),
         "{output}"
@@ -363,7 +385,7 @@ fn log_search_titles_the_list_and_takes_over_the_footer() {
     let output = rendered(&app, 100, 24);
     assert!(output.contains("/git\u{2588}"), "{output}");
     assert!(!output.contains("v filter"), "{output}");
-    assert!(output.contains("Esc cancel"), "{output}");
+    assert!(output.contains("[Esc] cancel"), "{output}");
     assert!(output.contains("Decisions (all, /git: 1 of 2)"), "{output}");
     assert!(output.contains("git status"), "{output}");
     assert!(!output.contains("curl"), "{output}");
@@ -372,7 +394,7 @@ fn log_search_titles_the_list_and_takes_over_the_footer() {
     app.confirm_log_search();
     let output = rendered(&app, 100, 24);
     assert!(output.contains("Decisions (all, /git: 1 of 2)"), "{output}");
-    assert!(output.contains("/ search"), "{output}");
+    assert!(output.contains("[/] search"), "{output}");
     assert!(!output.contains("\u{2588}"), "{output}");
 
     // The search narrows what the verdict filter already narrowed.
@@ -498,7 +520,7 @@ fn the_nap_banner_fits_the_narrowest_supported_terminal() {
     // The row it takes comes out of the body, which still works.
     assert!(narrow.contains("1 Guards"), "{narrow}");
     assert!(narrow.contains("UNTRUSTED-CODE"), "{narrow}");
-    assert!(narrow.contains("Enter apply"), "{narrow}");
+    assert!(narrow.contains("[Enter] apply"), "{narrow}");
 }
 
 #[test]
@@ -568,7 +590,7 @@ fn the_guards_tab_names_the_custom_guards_that_no_longer_run() {
     let mut app = App::fixture();
     let names = ["custom/company-deploy-policy", "custom/production-database"];
     app.stopped_custom_guards = Some(format!(
-        "Nah 2.0 no longer runs custom guards; the blocks of these nah 1.x guards no longer apply: {}. See `nah guards`.",
+        "nah 2.0 no longer runs custom guards; the blocks of these nah 1.x guards no longer apply: {}. See `nah guards`.",
         names.join(", ")
     ));
     let unhooked = app.runtimes[0].status.clone();
@@ -849,4 +871,95 @@ fn room_is_never_taken_from_what_fits_without_it() {
             "at 100x{height}: {top}..={bottom}"
         );
     }
+}
+
+/// The key bar opens with its label and shows keys as caps, and Space on a
+/// guard names what it would do to that guard's rules, whose count titles
+/// the guard's panel.
+#[test]
+fn the_key_bar_reads_as_keys_and_space_names_its_effect() {
+    let mut app = App::fixture();
+    let keys = |app: &App| footer_lines(app, 100, true).remove(0);
+    let space_action = |app: &App| {
+        let line = keys(app);
+        let cap = line
+            .spans
+            .iter()
+            .position(|span| span.content == "[Space]")
+            .unwrap();
+        line.spans[cap + 1].content.clone().into_owned()
+    };
+
+    let line = keys(&app);
+    assert_eq!(line.spans[0].style, KEY_BAR_LABEL_STYLE, "{line:?}");
+    let caps = line
+        .spans
+        .iter()
+        .filter(|span| span.style == KEY_CAP_STYLE)
+        .collect::<Vec<_>>();
+    assert!(caps.len() > 1, "{line:?}");
+    assert!(
+        caps.iter()
+            .all(|cap| cap.content.starts_with('[') && cap.content.ends_with(']')),
+        "{line:?}"
+    );
+
+    let all_on = space_action(&app);
+    let title = |app: &App, count: &str| {
+        let output = rendered(app, 100, 24);
+        assert!(
+            output
+                .lines()
+                .any(|line| line.contains("\u{250c} untrusted-code") && line.contains(count)),
+            "{output}"
+        );
+    };
+    title(&app, "1 of 1");
+    app.toggle_guard();
+    assert_ne!(space_action(&app), all_on);
+    title(&app, "0 of 1");
+    app.toggle_guard();
+    assert_eq!(space_action(&app), all_on);
+
+    // A nap pauses the rule: the title counts it napping, not on, while
+    // Space still offers to switch the staged rules off.
+    app.nap = napping(NapMode::All, 599);
+    title(&app, "0 of 1 rules on, 1 napping");
+    assert_eq!(space_action(&app), all_on);
+}
+
+/// A short terminal still shows the rule line and the keys every screen
+/// shares when they fit beside the body's minimum, and drops them only
+/// where notices need the rows.
+#[test]
+fn a_short_terminal_keeps_the_whole_key_bar_where_it_fits() {
+    let mut app = App::fixture();
+    let shows_whole_bar = |app: &App, width: u16| {
+        let output = rendered(app, width, 14);
+        let rule = output.lines().any(|line| {
+            line.trim_matches(|c: char| c == '"' || c == ' ')
+                .chars()
+                .all(|c| c == '\u{2500}')
+                && line.contains('\u{2500}')
+        });
+        rule && output.contains("[q] quit")
+    };
+    for screen in [Screen::Guards, Screen::Runtimes, Screen::Log] {
+        app.screen = screen;
+        for width in [120, 50] {
+            assert!(
+                shows_whole_bar(&app, width),
+                "{screen:?} at {width}x14:\n{}",
+                rendered(&app, width, 14)
+            );
+        }
+    }
+    // With a notice and the unhooked row the body's minimum leaves no rows
+    // to spare, so the bar keeps only the screen's keys.
+    app.screen = Screen::Guards;
+    app.other_version_nap = true;
+    app.runtimes[0].status = Ok(RuntimeHookStatus::NotConfigured);
+    let output = rendered(&app, 50, 14);
+    assert!(!shows_whole_bar(&app, 50), "{output}");
+    assert!(output.contains("[Enter] apply"), "{output}");
 }

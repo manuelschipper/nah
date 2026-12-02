@@ -122,7 +122,7 @@ requires operator action. Whole-home/root operations retain their existing tiers
 A user install's nap is user-global; a managed nap pauses only the
 accounts it names (below). Its changes persist.
 
-Recognizable executable Nah protected commands delivered through supported Herdr
+Recognizable executable nah protected commands delivered through supported Herdr
 pane input or tmux key input are restricted even without Enter. This also interrupts
 sending executable examples into an editor: delivery does not prove receiver execution.
 Self-protection and `all` naps lift this restriction for critical maintenance
@@ -132,7 +132,7 @@ printing, help, and `nah wake` add no self-protection block.
 This restriction does not reconstruct split input, Enter-only calls, hidden buffers,
 or earlier terminal state. Receiver shell, home, environment, cwd, and host are
 unknown; sending filesystem command text does not identify local protected files.
-Payload commands outside the bounded Nah/wrapper decoder retain incomplete coverage.
+Payload commands outside the bounded nah/wrapper decoder retain incomplete coverage.
 Unsupported carrier options, key encodings, remote execution, Screen raw input,
 generic PTY and GUI automation remain outside this coverage. OpenClaw process input
 carries unknown content; it does not yet receive command-content matching.
@@ -157,7 +157,7 @@ user's responsibility.
 ### Managed install
 
 On macOS and Linux, not WSL or Windows, Claude Code and Codex can load
-Nah from root-owned, machine-wide configuration. The program, the rule switches, the nap and the
+nah from root-owned, machine-wide configuration. The program, the rule switches, the nap and the
 runtime's hook entry then sit where no agent account can write, and root,
 not a terminal, guards every change. Each account's records stay in its own
 `~/.nah`, found through the account database, not `HOME`.
@@ -169,9 +169,9 @@ It needs two kinds of account:
   install, and the installer warns about such an account
   (`managed-agent-account-can-sudo`).
 - **The operator account** has sudo and makes every change, from a login,
-  terminal or `su` no agent started. Name Nah by absolute path under sudo,
+  terminal or `su` no agent started. Name nah by absolute path under sudo,
   `sudo /opt/nah/bin/nah ...`, since a bare `sudo nah` may find another
-  `nah`; Nah's root commands refuse a program an agent account can write.
+  `nah`; nah's root commands refuse a program an agent account can write.
   An agent sharing this account can capture the next `sudo` (`nah docs
   threat-model`).
 
@@ -185,13 +185,13 @@ Install:
    account's `~/.local/bin/nah`, which an agent may have changed. On macOS
    the install signs a local build with the hardened runtime and refuses a
    universal binary or one an identity signed without it.
-2. Before the first managed install, remove each agent account's own Nah
+2. Before the first managed install, remove each agent account's own nah
    hooks of the runtimes you will manage, from the operator account:
    `sudo /opt/nah/bin/nah hook claude uninstall --user NAME`, likewise for
    `codex`, and take that account's own `nah` off its `PATH`. Reinstall its
    hooks of unmanaged runtimes so they run the root-owned program:
    `sudo /opt/nah/bin/nah hook <runtime> install --user NAME`. With
-   `--user`, Nah becomes that account before it touches the account's
+   `--user`, nah becomes that account before it touches the account's
    files, and uses the runtime's default locations in its home. Once the
    machine is managed, an account's own `uninstall` and `install
    --fail-open` need root; these commands make those changes too.
@@ -200,7 +200,7 @@ Install:
    account, then the same for `codex`. Recommended, with their costs
    (reasons in `nah docs threat-model`; details in `nah docs
    runtime-claude` and `runtime-codex`):
-   - `--exclusive`: without it another hook can rewrite a call after Nah
+   - `--exclusive`: without it another hook can rewrite a call after nah
      judged it. It also turns off the agent accounts' own and plugin hooks.
    - `--fail-closed`: Claude Code then blocks a call whose hook crashed or
      timed out, and releases before 2.1.295 refuse to start. Codex runs such
@@ -215,7 +215,7 @@ Install:
      enabled (`managed-user-namespaces-enabled`).
    - On macOS, keep System Integrity Protection fully on. Off, it leaves
      the hardened runtime unenforced and `DYLD_INSERT_LIBRARIES` can load
-     code into Nah. The installer warns when it is off
+     code into nah. The installer warns when it is off
      (`managed-system-integrity-protection-disabled`) or not confirmed on
      (`managed-system-integrity-protection-unconfirmed`).
 
@@ -233,7 +233,7 @@ Install:
 
 The runtime behaviour these docs report was observed on Linux. On a Mac,
 check what has not been exercised there yet: the first managed install
-under sudo; Claude Code's `/status` listing Nah's drop-in with no skipped
+under sudo; Claude Code's `/status` listing nah's drop-in with no skipped
 source, and no claude.ai, gateway or MDM managed settings outranking it;
 and your sudoers `secure_path` and `timestamp_type`, since a cached
 credential an agent's process can reuse is root for the agent.
@@ -273,6 +273,6 @@ files without limit, so keep `/var/log` on a volume it cannot fill.
 clears the flags; the files stay.
 
 `sudo /opt/nah/bin/nah hook <runtime> uninstall --managed` removes only
-what Nah added. The managed directory stays, and the machine stays managed
+what nah added. The managed directory stays, and the machine stays managed
 until the operator deletes it after the last runtime; deleting it while a
-vendor file still names Nah makes every call through that file block.
+vendor file still names nah makes every call through that file block.

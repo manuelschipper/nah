@@ -46,7 +46,7 @@ const MAC_DOMAIN: &[u8] = b"nah nap state v2\0";
 /// reads nor converts: another Nah build, older or newer, wrote it, and it
 /// pauses nothing here. It fits two rows of the narrowest TUI.
 pub(crate) const OTHER_VERSION_NOTICE: &str =
-    "A nap from another Nah version is ignored; run `nah nap` again with this Nah.";
+    "A nap from another nah version is ignored; run `nah nap` again with this nah.";
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]

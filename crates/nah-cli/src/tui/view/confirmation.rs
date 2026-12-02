@@ -155,7 +155,7 @@ fn confirmation_lines(confirmation: &Confirmation) -> Vec<Line<'static>> {
         Confirmation::OperatorCommands { commands } => {
             let mut lines = vec![
                 Line::from(
-                    "This machine's Nah is managed: only root changes its rules, naps and hooks, and this screen never runs sudo.",
+                    "This machine's nah is managed: only root changes its rules, naps and hooks, and this screen never runs sudo.",
                 ),
                 Line::from(""),
             ];

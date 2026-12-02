@@ -23,11 +23,11 @@ Run `nah docs runtime-<name>` for a runtime-specific guide:
 - `opencode` — OpenCode
 - `pi` — Pi
 
-Nah 2.0 no longer supports Amp, Cline, GitHub Copilot, Devin, Factory Droid
-or Kiro CLI. Nah 1.x still supports them. After the upgrade, their old hooks
+nah 2.0 no longer supports Amp, Cline, GitHub Copilot, Devin, Factory Droid
+or Kiro CLI. nah 1.x still supports them. After the upgrade, their old hooks
 return control to the runtime and normally report retirement once per
 identifiable session. Remove the wiring with
-`nah hook <runtime> uninstall`. To ask for Nah in another harness, open an
+`nah hook <runtime> uninstall`. To ask for nah in another harness, open an
 issue at https://github.com/manuelschipper/nah/issues.
 
 ## Where it works
@@ -83,7 +83,7 @@ explicit failures/refusals; ordinary uncertainty delegates, and adapter
 unavailability uses native denial. `--fail-open` restores the default; flagless
 reinstall keeps a known mode. This needs nah to respond.
 
-If the Nah process crashes or times out, Claude Code 2.1.295 or later,
+If the nah process crashes or times out, Claude Code 2.1.295 or later,
 Cursor, Hermes, OpenClaw, OpenCode and Pi can block it in fail-closed mode
 or return control in fail-open mode. Codex and Antigravity own their
 handling of process failure. Runtime-level timeouts have separate behavior

@@ -22,7 +22,7 @@ to `secrets/key-files-access`.
 '''
 
 limits = '''
-Nah decides from the path alone, so it cannot tell a legitimate `useradd` or
+nah decides from the path alone, so it cannot tell a legitimate `useradd` or
 key rotation from an attack. A change it does not see as a write to a listed
 path delegates, as does an edit through a program whose behavior it does not
 trust. Account tools such as `usermod` and `passwd` are not covered.
@@ -93,5 +93,5 @@ cause = "out-of-scope"
 
 [[passes]]
 row = "fs-auth-identity.awk-redirect-field-named-file-delegates"
-why = "data.txt's first fields name the output files, which Nah cannot know."
+why = "data.txt's first fields name the output files, which nah cannot know."
 cause = "unresolved"

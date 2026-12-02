@@ -90,32 +90,43 @@ pub(super) fn propagate_sensitivity<'a>(
         } else {
             member_effects[index - plan.effects.len()].0
         };
-        // An unconditional overwrite or delete ends the bytes an earlier copy
-        // left at that path, so a later read of it takes none of them. The
-        // engine names a copy into a directory as a write of that directory:
-        // a write that is itself a copy's destination adds an entry beside
-        // the copied ones, which stand. Any other write to the destination
-        // replaces a copied file.
-        if effect.condition.is_none()
-            && let effinterp_proto::ResourceExpr::Concrete {
-                identity: effinterp_proto::ResourceIdentity::FsPath { path },
-            } = &effect.resource
+        // An overwrite or delete ends the bytes an earlier copy left at that
+        // path, so a later read of it takes none of them; a conditional one
+        // ends them only for a read that runs where it ran. A write that
+        // keeps the bytes already there (an append, an edit in place) ends
+        // nothing. The engine names a copy into a directory as a write of
+        // that directory: a write that is itself a copy's destination adds an
+        // entry beside the copied ones, which stand. Any other write to the
+        // destination replaces a copied file.
+        if let effinterp_proto::ResourceExpr::Concrete {
+            identity: effinterp_proto::ResourceIdentity::FsPath { path },
+        } = &effect.resource
             && matches!(
                 effect.operation.as_str(),
                 "filesystem.write" | "filesystem.delete"
             )
         {
             let deletes = effect.operation.as_str() == "filesystem.delete";
+            let keeps_bytes = !deletes && partial_file_write(effect);
             let copies_into = graph.relations.iter().any(|relation| {
                 relation.kind == RelationKind::ContentPreservingTransfer
                     && graph.occurrences[relation.to.0 as usize].fact == Some(effect_facts[index])
             });
             copies.retain_mut(|copy| {
-                if copy.written >= order || *copy.realm != effect.realm {
+                if copy.written >= order || *copy.realm != effect.realm || keeps_bytes {
                     return true;
                 }
-                if deletes
-                    && nah_proto::labels::lexically_contains(path, copy.destination, platform)
+                // After a move's success the engine names its destination by
+                // the moved entry's identity, the source's path, and carries
+                // the move's write in that effect's provenance.
+                let through_move = copy.moved
+                    && plan.effects[copy.written]
+                        .provenance
+                        .iter()
+                        .all(|reference| effect.provenance.contains(reference));
+                if through_move
+                    || deletes
+                        && nah_proto::labels::lexically_contains(path, copy.destination, platform)
                     || !deletes
                         && !copies_into
                         && nah_proto::labels::lexical_path::same_path(
@@ -124,7 +135,17 @@ pub(super) fn propagate_sensitivity<'a>(
                             platform,
                         )
                 {
-                    return false;
+                    let Some(condition) = &effect.condition else {
+                        return false;
+                    };
+                    if runs_wherever_copied(view, &plan.effects[copy.written], None, condition) {
+                        return false;
+                    }
+                    copy.overwritten.push(condition);
+                    return true;
+                }
+                if effect.condition.is_some() {
+                    return true;
                 }
                 let named = copy.entries.len();
                 let destination = copy.destination;
@@ -627,6 +648,14 @@ pub(super) fn propagate_sensitivity<'a>(
             for copy in &copies {
                 if copy.written < order
                     && *copy.realm == effect.realm
+                    && !copy.overwritten.iter().any(|overwrite| {
+                        runs_wherever_copied(
+                            view,
+                            &plan.effects[copy.written],
+                            effect.condition.as_ref(),
+                            overwrite,
+                        )
+                    })
                     && copy.selected_by(view, effect, platform)
                 {
                     copied = true;
@@ -733,6 +762,16 @@ pub(super) fn propagate_sensitivity<'a>(
                     continue;
                 };
                 let destination = &plan.effects[written];
+                // A move's transfer starts at the delete of its source, which
+                // carries no bytes, so the engine's flow does not tie a read
+                // of the destination to what the move took.
+                let moved = graph.occurrences[relation.from.0 as usize]
+                    .fact
+                    .and_then(|fact| effect_facts.iter().position(|id| *id == fact))
+                    .is_some_and(|source| {
+                        source < plan.effects.len()
+                            && plan.effects[source].operation.as_str() == "filesystem.delete"
+                    });
                 if let effinterp_proto::ResourceExpr::Concrete {
                     identity: effinterp_proto::ResourceIdentity::FsPath { path },
                 } = &destination.resource
@@ -756,6 +795,8 @@ pub(super) fn propagate_sensitivity<'a>(
                                     .map(|(_, entry)| entry.clone())
                                     .collect(),
                                 tree,
+                                moved,
+                                overwritten: Vec::new(),
                                 source: tree_root,
                                 labels: vec![*label],
                             }
@@ -777,6 +818,8 @@ pub(super) fn propagate_sensitivity<'a>(
                             destination: path,
                             entries: entries.clone(),
                             tree,
+                            moved,
+                            overwritten: Vec::new(),
                             source: None,
                             labels: carried.clone(),
                         });
@@ -1112,6 +1155,14 @@ struct CopiedContent<'a> {
     /// The copy is of a whole tree, so `destination` is a directory and its
     /// content is `entries`, never the directory itself.
     tree: bool,
+    /// The content came by a move, whose transfer the engine pairs with the
+    /// source's delete rather than its read, so a read of `destination`
+    /// itself is not tied to the content by the engine's flow.
+    moved: bool,
+    /// The conditions of later overwrites or deletes of the destination
+    /// that may not run: each ends the copy for a read that runs only where
+    /// it ran.
+    overwritten: Vec<&'a effinterp_proto::Condition>,
     /// The observed root of a copied tree, whose listing shows which of the
     /// copy's entries are files.
     source: Option<&'a nah_proto::observation::PathObservation>,
@@ -1120,8 +1171,11 @@ struct CopiedContent<'a> {
 
 impl CopiedContent<'_> {
     /// Whether `effect` selects the copy: one of its entries by path or by
-    /// glob, or a tree that holds the destination. A read of the destination
-    /// path itself is already tied to the write by the engine's own flow.
+    /// glob, or a tree that holds the destination. A read of a copy's
+    /// destination path itself is already tied to the write by the engine's
+    /// own flow; a read of a move's is not, so it is selected here. Its own
+    /// labels stand beside these: where the move may have failed, the path
+    /// holds either what was moved there or what it held before.
     fn selected_by(
         &self,
         view: &crate::plan_view::PlanView<'_>,
@@ -1173,9 +1227,10 @@ impl CopiedContent<'_> {
                     || destinations().any(|destination| {
                         // The engine ties a read of a copied file to its write
                         // only where both name it alike, so a respelled one is
-                        // tied here. A directory is not its content.
+                        // tied here, as is any read of a moved file. A
+                        // directory is not its content.
                         let respelled = !self.tree
-                            && destination != self.destination
+                            && (destination != self.destination || self.moved)
                             && !view.observed_directory(destination)
                             && nah_proto::labels::lexical_path::same_path(
                                 path,
@@ -1227,12 +1282,18 @@ impl CopiedContent<'_> {
             } => {
                 through_unlisted_link(glob, true)
                     || destinations().any(|destination| {
-                        self.entries.iter().any(|entry| {
-                            effinterp_proto::glob_match(
-                                glob,
-                                &copied_entry_path(destination, entry),
-                            ) == Ok(true)
-                        })
+                        // A glob that matches a moved file's own path reads
+                        // it, as a respelled path does above.
+                        self.moved
+                            && !self.tree
+                            && !view.observed_directory(destination)
+                            && effinterp_proto::glob_match(glob, destination) == Ok(true)
+                            || self.entries.iter().any(|entry| {
+                                effinterp_proto::glob_match(
+                                    glob,
+                                    &copied_entry_path(destination, entry),
+                                ) == Ok(true)
+                            })
                     })
             }
             selection => crate::observation_request::subtree_root(selection).is_some_and(|root| {
@@ -1242,6 +1303,54 @@ impl CopiedContent<'_> {
             }),
         }
     }
+}
+
+/// Whether a later overwrite under `condition` ran wherever the copy that
+/// `copy` wrote stands and a read under `reader` runs. Each conjunct of
+/// `condition` must be one of the read's or the copy's own, or the success
+/// of the very command that made the copy, as `mv .env e.txt && echo > e.txt`
+/// overwrites wherever the move put anything there.
+fn runs_wherever_copied(
+    view: &crate::plan_view::PlanView<'_>,
+    copy: &effinterp_proto::Effect,
+    reader: Option<&effinterp_proto::Condition>,
+    condition: &effinterp_proto::Condition,
+) -> bool {
+    fn conjuncts(condition: &effinterp_proto::Condition) -> Vec<&effinterp_proto::Condition> {
+        match condition {
+            effinterp_proto::Condition::All { conditions } => {
+                conditions.iter().flat_map(conjuncts).collect()
+            }
+            condition => vec![condition],
+        }
+    }
+    let held: Vec<_> = reader
+        .into_iter()
+        .chain(copy.condition.as_ref())
+        .flat_map(conjuncts)
+        .collect();
+    // The copying command's span in the request's own script, which the
+    // atom of its success names by that script's digest.
+    let plan = view.plan();
+    let copying = super::shell_order::entry_launch_span(view, copy.execution).zip(
+        super::shell_order::shell_source(plan, plan.execution_graph.entry).map(|source| {
+            effinterp_proto::ConditionSource::new(source)
+                .digest()
+                .to_owned()
+        }),
+    );
+    conjuncts(condition).iter().all(|conjunct| {
+        // A widened condition stands for any condition at all.
+        !matches!(conjunct, effinterp_proto::Condition::Widened)
+            && (held.contains(conjunct)
+                || matches!(conjunct, effinterp_proto::Condition::Atom { atom }
+                if atom.origin.kind == effinterp_proto::ConditionKind::ShortCircuit
+                    && atom.polarity == Some(true)
+                    && atom.origin.call_instance.is_none()
+                    && copying.as_ref().is_some_and(|(span, digest)| {
+                        *span == atom.origin.span && *digest == atom.origin.source_digest
+                    })))
+    })
 }
 
 /// The path of `entry` inside the directory `destination`.

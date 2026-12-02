@@ -1827,6 +1827,14 @@ impl Shell<'_> {
                         attributes
                             .insert("append".to_string(), effinterp_proto::AttrValue::Bool(true));
                     }
+                    // `<>` opens the file without truncating it, so a write
+                    // through it leaves whatever bytes it does not reach.
+                    if *operation == "filesystem.write" && kind == RedirKind::ReadWrite {
+                        attributes.insert(
+                            "truncate".to_string(),
+                            effinterp_proto::AttrValue::Bool(false),
+                        );
+                    }
                     if *operation == "filesystem.write" {
                         attributes.insert(
                             "disclosure".to_string(),

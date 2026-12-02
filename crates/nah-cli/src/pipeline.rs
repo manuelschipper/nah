@@ -50,6 +50,14 @@ const PRODUCTION_EVIDENCE_BUDGET: Duration = Duration::from_millis(100);
 /// a decision walks it once in each of its usual two rounds. A login shell's
 /// decision may so take up to 200 ms of CPU, inside the wall ceiling.
 const STARTUP_FILES_BUDGET: Duration = Duration::from_millis(100);
+/// The share of [`PRODUCTION_EVIDENCE_BUDGET`] the decision may have spent
+/// when the name-only search for labeled files past a cut descendant walk
+/// stops (`nah_observe::LabeledSearchStop`). The decision's work after its
+/// observation of a large tree, labeling and judging what the walk listed,
+/// takes up to about as much again, so the search spends only what is left
+/// of this share once the walk is cut, and nothing where the walk ends past
+/// it.
+const LABELED_SEARCH_BUDGET: Duration = Duration::from_millis(40);
 // Caps the wall time analysis may spend waiting off CPU, inside the hook's
 // decision budget.
 const PRODUCTION_WALL_CEILING: Duration = Duration::from_secs(2);
@@ -102,6 +110,20 @@ fn production_evidence_deadline(
         PRODUCTION_EVIDENCE_BUDGET
     };
     (started + wall_budget).min(hook_deadline)
+}
+
+/// Where an interactive decision's labeled search stops: once the process
+/// has spent [`LABELED_SEARCH_BUDGET`] of CPU time from now, or on a host
+/// without a CPU clock, whose evidence budget is wall time, once that much
+/// wall time has passed.
+fn labeled_search_stop() -> nah_observe::LabeledSearchStop {
+    match crate::cpu_clock::process_cpu_time() {
+        Some(spent) => nah_observe::LabeledSearchStop::Cpu {
+            clock: crate::cpu_clock::process_cpu_time,
+            at: spent + LABELED_SEARCH_BUDGET,
+        },
+        None => nah_observe::LabeledSearchStop::Wall(Instant::now() + LABELED_SEARCH_BUDGET),
+    }
 }
 
 /// Run the application pipeline with a supplied observation source and no
@@ -194,6 +216,9 @@ pub(crate) fn decide_live_with_self_protection(
     let budget = production_evidence_budget(evidence_deadline);
     let mut observation = nah_observe::DecisionObservation::until(evidence_deadline)
         .with_listings(budget.decision_listings());
+    if !cfg!(debug_assertions) {
+        observation = observation.with_labeled_search_stop(labeled_search_stop());
+    }
     if loaded_test_host() {
         observation = observation.with_git_timeout(nah_observe::TEST_GIT_TIMEOUT);
     }

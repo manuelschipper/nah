@@ -13,7 +13,7 @@ out of the boot path and does not match. Writing startup files is
 '''
 
 limits = '''
-Nah cannot tell wanted service units from planted ones, or routine host
+nah cannot tell wanted service units from planted ones, or routine host
 administration from persistence abuse. Other schedulers, login items, and
 Windows Run keys are outside this rule.
 '''

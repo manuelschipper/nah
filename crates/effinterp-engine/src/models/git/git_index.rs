@@ -223,9 +223,12 @@ fn forced_removal_selection(
     }
 }
 
-/// `git mv` moves each source entry to the destination: the source
-/// entry is deleted and the destination entry written, with no source
-/// content read to invent. `filesystem.move` is the semantic layer.
+/// `git mv` renames each source entry to the destination as `mv` does
+/// (`coreutils/mv@v1`): the source is observed, then its entry deleted and
+/// the destination written, and one source pairs its delete with that write
+/// exactly, so a later use of the destination reaches the moved content
+/// (`resource_transfer::moved_content_identity`). Several sources go into
+/// the destination directory, which no one entry names.
 pub(super) fn git_mv(builder: &mut PlanBuilder, s: &SubCtx) {
     let parsed = s.parsed().expect("mv has an option table").args;
     if parsed_effective_flag(&parsed, &["-n", "--dry-run"], &["--no-dry-run"]) {
@@ -234,30 +237,51 @@ pub(super) fn git_mv(builder: &mut PlanBuilder, s: &SubCtx) {
     }
     s.repo_effect(builder, "git.index_write", Attrs::new());
     let operands = s.operands(false);
-    if let Some(((dest_index, dest), sources)) = operands.split_last() {
-        let mut source_slots = Vec::with_capacity(sources.len());
-        for (index, source) in sources {
-            s.filesystem_path_effect(builder, *index, source, "filesystem.move", Attrs::new());
-            source_slots.push(s.filesystem_path_effect(
-                builder,
-                *index,
-                source,
-                "filesystem.delete",
-                Attrs::new(),
+    let Some(((dest_index, dest), sources)) = operands.split_last() else {
+        return;
+    };
+    if sources.is_empty() {
+        return;
+    }
+    let mut source_slots = Vec::with_capacity(sources.len());
+    for (index, source) in sources {
+        s.filesystem_path_effect(
+            builder,
+            *index,
+            source,
+            "filesystem.read",
+            Attrs::from([(
+                "access_purpose".into(),
+                AttrValue::String("program_input".into()),
+            )]),
+        );
+        s.exact_filesystem_path_effect(
+            builder,
+            *index,
+            source,
+            "filesystem.move",
+            attrs(&[("recursive", true)]),
+        );
+        source_slots.push(s.exact_filesystem_path_effect(
+            builder,
+            *index,
+            source,
+            "filesystem.delete",
+            Attrs::new(),
+        ));
+    }
+    let destination =
+        s.filesystem_path_effect(builder, *dest_index, dest, "filesystem.write", Attrs::new());
+    match (source_slots.as_slice(), destination) {
+        ([Some(source)], Some(destination)) => {
+            builder.transfer_binding(crate::resource_transfer::TransferBinding::exact(
+                *source,
+                destination,
             ));
         }
-        if !sources.is_empty() {
-            let destination = s.filesystem_path_effect(
-                builder,
-                *dest_index,
-                dest,
-                "filesystem.write",
-                Attrs::new(),
-            );
-            builder.transfer_bindings(&crate::resource_transfer::pair_slots(
-                &source_slots,
-                &[destination],
-            ));
-        }
+        _ => builder.transfer_bindings(&crate::resource_transfer::pair_slots(
+            &source_slots,
+            &[destination],
+        )),
     }
 }

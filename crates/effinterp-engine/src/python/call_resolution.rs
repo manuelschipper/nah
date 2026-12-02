@@ -418,7 +418,7 @@ impl PythonWalker<'_, '_> {
                     provenance: vec![node],
                     limit: None,
                     detail: Some(
-                        "sys.argv or the argument vector is changed or shared where Nah cannot \
+                        "sys.argv or the argument vector is changed or shared where nah cannot \
                          recover it; the management command execute_from_command_line runs is \
                          unknown"
                             .to_string(),

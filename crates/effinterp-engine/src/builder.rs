@@ -173,6 +173,13 @@ pub struct PlanBuilder {
     pub(crate) stdout_unconsumed: bool,
     /// The command's stdout is wired to a pipe, a channel or a redirected descriptor.
     pub(crate) stdout_redirected: bool,
+    /// The command's stdout is the stdout of the launch that records
+    /// effects printing to it (`begin_stdout_effect_record`): no pipe,
+    /// capture or redirection lies between them.
+    pub(crate) stdout_reaches_launch_stdout: bool,
+    /// While a launch records them, the slots of the effects emitted by
+    /// commands whose stdout reaches that launch's stdout.
+    effects_printing_to_launch_stdout: Option<Vec<u32>>,
     /// The literal xargs stage a bare find listing feeds directly, when that
     /// xargs hands every item it reads to one command as operands.
     pub(crate) stdout_paths_consumer: Option<crate::models::PrintedPathConsumer>,
@@ -345,6 +352,8 @@ impl PlanBuilder {
             printed_texts: Vec::new(),
             stdout_unconsumed: false,
             stdout_redirected: false,
+            stdout_reaches_launch_stdout: true,
+            effects_printing_to_launch_stdout: None,
             stdout_paths_consumer: None,
             certified_executable: None,
             limit_cut_lookups: Default::default(),

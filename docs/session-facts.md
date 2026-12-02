@@ -331,11 +331,11 @@ lines occupied by unmodeled shell invocations in the call's own command
 text, including invocations that continue across lines. Each entry has
 inclusive, one-based integers `start_line` and `end_line`. These lines
 include text that parses as a command invocation even when it reads like
-prose. Nah has no model for the invocation and
+prose. nah has no model for the invocation and
 does not establish whether the shell can find the command. The field is
 absent when no whole line qualifies.
 
-When `source` or `.` follows a directory change and Nah knows the working
+When `source` or `.` follows a directory change and nah knows the working
 directory at that point, the selected file and its effects appear in the
 existing execution graph and effects list. Source admission still applies.
 An unresolved working directory leaves a relative operand unresolved.

@@ -96,7 +96,7 @@ pub fn tree_holds_credentials(
     {
         return true;
     }
-    let Some(relative) = relative_home_path(directory, home.as_str(), identity) else {
+    let Some(relative) = relative_home_path(directory, Some(home.as_str()), identity) else {
         return false;
     };
     let relative = relative.trim_end_matches('/');
@@ -118,7 +118,7 @@ pub fn sensitivity(
     pattern: bool,
 ) -> Sensitivity {
     let identity = identity.into();
-    path_sensitivity(requested, target, home, identity, pattern, false)
+    path_sensitivity(requested, target, Some(home), identity, pattern, false)
 }
 
 /// The path's own sensitivity after its credential format has been examined.
@@ -129,13 +129,25 @@ pub fn sensitivity_with_observed_content(
     identity: impl Into<PathIdentity>,
 ) -> Sensitivity {
     let identity = identity.into();
-    path_sensitivity(requested, target, home, identity, false, true)
+    path_sensitivity(requested, target, Some(home), identity, false, true)
+}
+
+/// Whether a file's path alone may carry a label once read with the
+/// session's home directory, which this does not know: a sensitivity by
+/// its name or place (a home rule reads a path under `/Users/NAME` or
+/// `/home/NAME` as under a home), or a credential-file name
+/// (`CredentialFile`) whose content decides one. A descendant walk that
+/// stops short of its tree keeps these files from the rest of it.
+pub fn path_may_carry_label(path: &AbsolutePath, identity: impl Into<PathIdentity>) -> bool {
+    let identity = identity.into();
+    super::credential_file::CredentialFile::at(path.as_str(), identity).is_some()
+        || path_sensitivity(path.as_str(), path, None, identity, false, false) != Sensitivity::None
 }
 
 fn path_sensitivity(
     requested: &str,
     target: &AbsolutePath,
-    home: &AbsolutePath,
+    home: Option<&AbsolutePath>,
     identity: PathIdentity,
     pattern: bool,
     content_observed: bool,
@@ -208,7 +220,7 @@ fn path_sensitivity(
     .flatten()
     .map(|path| Spelling {
         path: fold_path_spelling(path, identity),
-        home_relative: relative_home_path(path, home.as_str(), identity),
+        home_relative: relative_home_path(path, home.map(AbsolutePath::as_str), identity),
         basename: basename(path, identity),
     })
     .collect::<Vec<_>>();
@@ -281,7 +293,7 @@ fn path_sensitivity(
     if pattern {
         for expansion in pattern_alternatives(requested) {
             if let Ok(selected) = AbsolutePath::new(identity.platform(), &expansion) {
-                let widened = sensitivity(&expansion, &selected, home, identity, false);
+                let widened = path_sensitivity(&expansion, &selected, home, identity, false, false);
                 if widened != Sensitivity::None {
                     return widened;
                 }
@@ -391,7 +403,7 @@ fn basename(path: &str, identity: PathIdentity) -> String {
 fn matches_home_path(
     path: &str,
     home_relative: Option<&str>,
-    home: &AbsolutePath,
+    home: Option<&AbsolutePath>,
     entries: &[&str],
     identity: PathIdentity,
     pattern: bool,
@@ -418,7 +430,8 @@ fn matches_home_path(
         home_relative.is_some_and(|relative| {
             (pattern || shares_first(entry))
                 && selects_known_path(entry, relative, identity, pattern)
-        }) || glob && matches_home_glob(path, home.as_str(), entry, identity)
+        }) || glob
+            && home.is_some_and(|home| matches_home_glob(path, home.as_str(), entry, identity))
     })
 }
 
@@ -535,15 +548,17 @@ fn strip_folded_prefix<'a>(path: &'a str, prefix: &str, identity: PathIdentity) 
         .then(|| &path[prefix.len()..])
 }
 
-/// The part of `path` under a home directory, in `fold_home_spelling` form.
-fn relative_home_path(path: &str, home: &str, identity: PathIdentity) -> Option<String> {
+/// The part of `path` under a home directory, `home` or one of the usual
+/// places for homes, in `fold_home_spelling` form.
+fn relative_home_path(path: &str, home: Option<&str>, identity: PathIdentity) -> Option<String> {
     let path = fold_home_spelling(path, identity);
-    let home = home.trim_end_matches(['/', '\\']);
     if let Some(relative) = path.strip_prefix("~/") {
         return Some(relative.to_owned());
     }
-    if let Some(relative) =
-        strip_folded_prefix(&path, home, identity).and_then(|relative| relative.strip_prefix('/'))
+    if let Some(home) = home
+        && let Some(relative) =
+            strip_folded_prefix(&path, home.trim_end_matches(['/', '\\']), identity)
+                .and_then(|relative| relative.strip_prefix('/'))
     {
         return Some(relative.to_owned());
     }

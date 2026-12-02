@@ -75,15 +75,15 @@ fn summary_lines(app: &App, form: SummaryForm) -> Vec<Line<'static>> {
     let summary = &app.log_summary;
     if app.log_unreadable.is_some() {
         // The footer says why.
-        return vec![Line::from("Nah could not read its decision log.")];
+        return vec![Line::from("nah could not read its decision log.")];
     }
     if summary.calls == 0 {
-        return vec![Line::from("Nah has not judged a call yet.")];
+        return vec![Line::from("nah has not judged a call yet.")];
     }
     let dim = Style::new().add_modifier(Modifier::DIM);
     let mut lines = vec![Line::styled(
         format!(
-            "Nah recorded {} {}",
+            "nah recorded {} {}",
             summary.calls,
             if summary.calls == 1 { "call" } else { "calls" }
         ),

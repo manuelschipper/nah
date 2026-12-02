@@ -205,7 +205,7 @@ fn require_single_architecture(program: &Path) -> Result<(), String> {
         .map_err(|error| format!("{} could not be read: {error}", program.display()))?;
     if magic != MACH_O_64_MAGIC {
         return Err(format!(
-            "{} is not a single-architecture Mach-O program, such as a universal binary or a script, so its hardened runtime cannot be checked whole; install the Nah binary built for this Mac's architecture",
+            "{} is not a single-architecture Mach-O program, such as a universal binary or a script, so its hardened runtime cannot be checked whole; install the nah binary built for this Mac's architecture",
             program.display()
         ));
     }

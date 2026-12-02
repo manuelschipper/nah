@@ -1,4 +1,4 @@
-protects = "Nah won't let the agent wreck your computer: home and personal folders, system folders, disks, and the running system."
+protects = "nah won't let the agent wreck your computer: home and personal folders, system folders, disks, and the running system."
 
 description = '''
 `machine` covers the computer outside the project. By default it blocks

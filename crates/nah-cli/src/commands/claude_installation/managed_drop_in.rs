@@ -332,7 +332,7 @@ fn check_claude_managed_files(
     let tier = ClaudeFileTier::read(paths).map_err(|detail| {
         ManagedFailure::refused(
             "managed-vendor-file-invalid",
-            format!("{detail}; Nah does not write beside a managed file it cannot parse"),
+            format!("{detail}; nah does not write beside a managed file it cannot parse"),
         )
     })?;
     if let Some((Value::Bool(true), file)) =
@@ -341,7 +341,7 @@ fn check_claude_managed_files(
         return Err(ManagedFailure::refused(
             "managed-vendor-hooks-disabled",
             format!(
-                "{} sets disableAllHooks: true, so Claude Code would run no hook, Nah's included",
+                "{} sets disableAllHooks: true, so Claude Code would run no hook, nah's included",
                 file.display()
             ),
         ));
@@ -354,7 +354,7 @@ fn refuse_symlinked_drop_in(paths: &ClaudeManagedPaths) -> Result<(), ManagedFai
         return Err(ManagedFailure::refused(
             "managed-vendor-file-symlink",
             format!(
-                "{} is a link; Nah writes only a regular file there and does not replace a link it did not make",
+                "{} is a link; nah writes only a regular file there and does not replace a link it did not make",
                 paths.nah_drop_in.display()
             ),
         ));
@@ -381,7 +381,7 @@ fn claude_install_warnings(
             ManagedWarning::new(
                 "managed-exclusive-overridden",
                 format!(
-                    "{} sets allowManagedHooksOnly: false after Nah's drop-in, and the later file wins, so user, project and plugin hooks still run",
+                    "{} sets allowManagedHooksOnly: false after nah's drop-in, and the later file wins, so user, project and plugin hooks still run",
                     file.path.display()
                 ),
             )
@@ -394,7 +394,7 @@ fn claude_install_warnings(
                 warnings.push(ManagedWarning::new(
                     "managed-claude-version-unknown",
                     format!(
-                        "account `{}`'s Claude Code version is unknown: Nah reads it only from the native installer's ~/.local/bin/claude link and never runs the program; Claude Code before {ON_FAILURE_MINIMUM_VERSION} ignores onFailure, so check `claude --version` as that account",
+                        "account `{}`'s Claude Code version is unknown: nah reads it only from the native installer's ~/.local/bin/claude link and never runs the program; Claude Code before {ON_FAILURE_MINIMUM_VERSION} ignores onFailure, so check `claude --version` as that account",
                         account.name
                     ),
                 ));
@@ -540,7 +540,7 @@ fn claude_managed_status_lines_at(
             lines.push(format!("managed file: owner {owner}, mode {mode:04o}"));
             if metadata.uid() != host.owner || mode != 0o644 || !metadata.is_file() {
                 lines.push(
-                    "warning: Nah's drop-in must be a regular file, root-owned, mode 0644: Claude Code skips one its account cannot read, and an account that can write it can remove the hook".to_owned(),
+                    "warning: nah's drop-in must be a regular file, root-owned, mode 0644: Claude Code skips one its account cannot read, and an account that can write it can remove the hook".to_owned(),
                 );
             }
             if let Some(command) = command {
@@ -555,10 +555,10 @@ fn claude_managed_status_lines_at(
     }
     lines.push(match install.failure_policy {
         FailurePolicy::Block => format!(
-            "managed failure policy: fail-closed; Claude Code {ON_FAILURE_MINIMUM_VERSION} or later blocks the call when Nah's hook crashes, times out or is missing (onFailure \"block\")"
+            "managed failure policy: fail-closed; Claude Code {ON_FAILURE_MINIMUM_VERSION} or later blocks the call when nah's hook crashes, times out or is missing (onFailure \"block\")"
         ),
         FailurePolicy::Delegate => {
-            "managed failure policy: fail-open; Claude Code runs the call when Nah's hook crashes or times out".to_owned()
+            "managed failure policy: fail-open; Claude Code runs the call when nah's hook crashes or times out".to_owned()
         }
     });
     let tier = match tier {
@@ -587,7 +587,7 @@ fn claude_managed_status_lines_at(
             );
         }
         Some((_, file)) if install.exclusive => lines.push(format!(
-            "warning: managed exclusive: off; {} sets allowManagedHooksOnly: false after Nah's drop-in, so user, project and plugin hooks still run",
+            "warning: managed exclusive: off; {} sets allowManagedHooksOnly: false after nah's drop-in, so user, project and plugin hooks still run",
             file.display()
         )),
         _ => lines.push("managed exclusive: off".to_owned()),
@@ -613,7 +613,7 @@ fn claude_managed_status_lines_at(
     }
     if let Some((Value::Bool(true), file)) = tier.effective(DISABLE_ALL_HOOKS, None) {
         lines.push(format!(
-            "warning: {} sets disableAllHooks: true, so Claude Code runs no hook, Nah's included: managed-vendor-hooks-disabled",
+            "warning: {} sets disableAllHooks: true, so Claude Code runs no hook, nah's included: managed-vendor-hooks-disabled",
             file.display()
         ));
     }
@@ -720,7 +720,7 @@ mod tests {
         assert_eq!(
             std::fs::read_dir(&paths.drop_ins).unwrap().count(),
             1,
-            "only Nah's drop-in"
+            "only nah's drop-in"
         );
         assert!(!paths.settings.exists());
         // The fixture program is a local build, which the install signs.
@@ -1002,7 +1002,7 @@ mod tests {
             &recorded,
         );
         for expected in [
-            "allowManagedHooksOnly: false after Nah's drop-in",
+            "allowManagedHooksOnly: false after nah's drop-in",
             "managed-vendor-hooks-disabled",
             "96-link.json is a link",
         ] {

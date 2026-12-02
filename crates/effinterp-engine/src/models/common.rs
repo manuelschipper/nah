@@ -1109,9 +1109,9 @@ pub(crate) fn concrete_fs_path(resource: &ResourceExpr) -> Option<String> {
 /// that the host still answers for is resolved with the rest of the path
 /// joined beneath it as spelled: `/tmp/d/f` after `mkdir /tmp/d` is
 /// `/private/tmp/d/f`. The components joined that way are as uncertain as
-/// the spelling was, and a link this invocation created among them is
-/// followed from the plan's own evidence instead
-/// (`PlanBuilder::created_alias_identity`).
+/// the spelling was, and a link this invocation created among them was
+/// already followed from the plan's own evidence
+/// (`PlanBuilder::follow_created_parent_links`).
 ///
 /// A refusal all the way up is no evidence either way: the caller keeps the
 /// spelled name and raises no boundary, since nothing it claims depended on
@@ -1141,7 +1141,7 @@ pub(crate) fn resolved_pattern_name(budget: &crate::nest::Budget, glob: &str) ->
 /// own process, does not describe it (on Linux `/dev/fd` is a link to
 /// `/proc/self/fd`, which follows to Nah's pid), so such a path keeps its
 /// spelling and the descriptor model reads it lexically.
-fn is_per_process(path: &str) -> bool {
+pub(crate) fn is_per_process(path: &str) -> bool {
     ["/dev/fd/", "/proc/self/", "/proc/thread-self/"]
         .iter()
         .any(|prefix| path.starts_with(prefix))
@@ -1324,6 +1324,40 @@ pub(crate) fn directory_entry(
     {
         return DirectoryEntry::Unknown;
     }
+    // An entry this call moved there is what its source was when the
+    // invocation began, found by the spelling or by the entry's resolved
+    // name, as a move into `/tmp/` names `/private/tmp/x`.
+    let moved_from = {
+        let budget = builder.budget();
+        budget.has_moved_entries().then(|| {
+            budget.moved_entry_source(path).or_else(|| {
+                resolved_entry_name(&budget, path)
+                    .and_then(|entry| budget.moved_entry_source(&entry))
+            })
+        })
+    }
+    .flatten();
+    if let Some(source) = moved_from {
+        return match builder.budget().observe_initial_path(&source) {
+            ObservationOutcome::Path(fact) if fact.kind == PathKind::Directory => {
+                DirectoryEntry::Directory
+            }
+            ObservationOutcome::Path(fact)
+                if !matches!(fact.kind, PathKind::Symlink | PathKind::Missing) =>
+            {
+                DirectoryEntry::NotDirectory
+            }
+            _ => DirectoryEntry::Unknown,
+        };
+    }
+    // A link this call made or moved to the name is not in the host's
+    // answer: entering it enters wherever the link leads.
+    if builder
+        .created_alias_identity(&crate::value::fs_path_resource(path))
+        .is_some()
+    {
+        return DirectoryEntry::Unknown;
+    }
     let outcome = builder.budget().observe_path(path);
     let ObservationOutcome::Path(fact) = &outcome else {
         return DirectoryEntry::Unknown;
@@ -1337,9 +1371,12 @@ pub(crate) fn directory_entry(
         (PathKind::Symlink, Fact::Unavailable(_)) => return DirectoryEntry::Unknown,
         _ => false,
     };
-    // An earlier extraction may have made the directory the host did not
-    // show, as `tar -xzf src.tar.gz && cd src` enters it.
-    if !directory && builder.budget().may_be_extracted(path) {
+    // An earlier extraction or recursive copy may have made the directory
+    // the host did not show, as `tar -xzf src.tar.gz && cd src` and
+    // `cp -r src /tmp/s && cd /tmp/s` enter it.
+    if !directory
+        && (builder.budget().may_be_extracted(path) || builder.budget().may_be_copied(path))
+    {
         return DirectoryEntry::Unknown;
     }
     // The plan records the fact its cwd rests on, so the observation manifest
@@ -1385,7 +1422,10 @@ pub(crate) fn follow_operand_links(
 /// directory that holds the link, so the lexical collapse the path resolver
 /// performs is exact only when the component a `..` cancels is not a link.
 /// Each cancelled component is asked about, after any link or move this
-/// command made earlier at that path; a link continues from its target.
+/// command made earlier at that path; a link continues from its target. A
+/// directory this command made with `mkdir` is answered by the host's fact
+/// from before the call (`Budget::observe_created_directory`): a name the
+/// host showed missing is now a real directory.
 ///
 /// A trailing slash makes the final component a directory to resolve, so a
 /// link there is followed too (POSIX pathname resolution): `rm -r link/`
@@ -1491,7 +1531,30 @@ pub(crate) fn follow_parent_links(
                     }
                 };
                 physical = components(&entry);
-                let outcome = budget.observe_path(&entry);
+                // A directory this command moved here is what its source
+                // was, whatever the host shows at the new name.
+                if budget.moved_entry_source(&entry).is_some_and(|source| {
+                    matches!(budget.observe_initial_path(&source),
+                        ObservationOutcome::Path(fact) if fact.kind == PathKind::Directory)
+                }) {
+                    physical.pop();
+                    continue;
+                }
+                let mut outcome = budget.observe_path(&entry);
+                // A directory this command made with `mkdir` is a real
+                // directory, unless the name already held an entry, which
+                // `mkdir` leaves as the host showed it.
+                let mut made_directory = false;
+                let stale_or_missing = match &outcome {
+                    ObservationOutcome::Refused(ObservationRefusal::Stale) => true,
+                    ObservationOutcome::Path(fact) => fact.kind == PathKind::Missing,
+                    _ => false,
+                };
+                if stale_or_missing && let Some(initial) = budget.observe_created_directory(&entry)
+                {
+                    made_directory = true;
+                    outcome = initial;
+                }
                 nodes.push(builder.node(
                     ProvenanceKind::HostObservation {
                         query: ObservationQuery::Path {
@@ -1516,6 +1579,13 @@ pub(crate) fn follow_parent_links(
                 match (fact.kind, fact.followed) {
                     // The lexical collapse is exact beneath a directory.
                     (PathKind::Directory, _) => {}
+                    // A recursive copy may have put a directory, or a link
+                    // it copied, where the host showed nothing.
+                    (PathKind::Missing, _) if budget.may_be_copied(&entry) => {
+                        unavailable = Some(ObservationRefusal::Stale);
+                        break;
+                    }
+                    (PathKind::Missing, _) if made_directory => {}
                     (PathKind::Symlink, Fact::Known(target)) => match target.kind {
                         Fact::Known(PathKind::Directory) => physical = components(&target.path),
                         Fact::Known(_) => return false,

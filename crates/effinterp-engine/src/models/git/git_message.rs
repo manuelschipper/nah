@@ -17,6 +17,10 @@
 //!   nonempty literal `-m` rules out here.
 //!
 //! A path that opens descriptor 0 (`/dev/stdin`) is standard input for all.
+//!
+//! Without a message `commit` and an annotated `tag` open the editor
+//! instead (`commit_opens_editor`, `tag_opens_editor`), which
+//! `git_configured_programs` starts.
 
 use crate::builder::PlanBuilder;
 use crate::models::args::{Flag, FlagSpec, Scanned};
@@ -143,6 +147,48 @@ pub(super) fn commit_message(builder: &mut PlanBuilder, s: &SubCtx, parsed: &Sca
     {
         read_message_file(builder, s, template, true, &Base::Start);
     }
+}
+
+/// Whether `git commit` opens the editor for its message
+/// (builtin/commit.c `parse_and_validate_options`): unless `-m`, `-F`, `-C`
+/// or a `--fixup` without `amend:` or `reword:` gives the message, and
+/// whatever gives it, when the last of `-e`/`--edit` and `--no-edit` is
+/// `-e`. An amend without a message opens it too.
+pub(super) fn commit_opens_editor(parsed: &Scanned) -> bool {
+    if let Some(flag) = parsed
+        .flags
+        .iter()
+        .rfind(|flag| matches!(flag.name, "-e" | "--edit" | "--no-edit"))
+    {
+        return flag.name != "--no-edit";
+    }
+    let plain_fixup = parsed.flags.iter().any(|flag| {
+        flag.name == "--fixup"
+            && flag
+                .value
+                .as_ref()
+                .and_then(|value| value.as_literal())
+                .is_some_and(|value| !value.starts_with("amend:") && !value.starts_with("reword:"))
+    });
+    !plain_fixup
+        && !parsed.has(&["-m", "--message", "-C", "--reuse-message"])
+        && last_file(parsed, &["-F", "--file"], "--no-file").is_none()
+}
+
+/// Whether `git tag` opens the editor (builtin/tag.c `create_tag`): an
+/// annotated tag, which `-a`, `-s`, `-u`, `-m` or `-F` asks for, opens it
+/// without a message given or with `-e` after any `--no-edit`.
+pub(super) fn tag_opens_editor(parsed: &Scanned) -> bool {
+    let message = parsed.has(&["-m", "--message"])
+        || last_file(parsed, &["-F", "--file"], "--no-file").is_some();
+    let annotated =
+        message || parsed.has(&["-a", "--annotate", "-s", "--sign", "-u", "--local-user"]);
+    let edit = parsed
+        .flags
+        .iter()
+        .rfind(|flag| matches!(flag.name, "-e" | "--edit" | "--no-edit"))
+        .is_some_and(|flag| flag.name != "--no-edit");
+    annotated && (!message || edit)
 }
 
 /// The message file of `git tag`, whose other effects its dispatch arm

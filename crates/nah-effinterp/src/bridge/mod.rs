@@ -14,6 +14,7 @@ mod git_loss;
 pub(crate) mod grep_non_matching;
 mod guard_host_facts;
 mod missing_delete;
+mod moved_tree_delete;
 pub use guard_host_facts::INSTALLED_PROGRAM_KEY_PREFIX;
 mod input_selection;
 mod invocation_calls;
@@ -2046,6 +2047,7 @@ pub fn project_guard_evidence<'a>(
         }
     }
     project_content_flow(&view, &mut graph, &mut effects);
+    moved_tree_delete::reach_moved_sources(&view, &mut graph, &mut effects);
     name_disclosed_credentials(observation, &mut graph);
     add_content_searches(&mut graph, std::mem::take(&mut effects.content_searches));
     let labels = propagate_sensitivity(

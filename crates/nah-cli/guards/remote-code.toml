@@ -1,4 +1,4 @@
-protects = "Nah won't let the agent break code other people pull: remote Git history, hosted repositories, and published packages."
+protects = "nah won't let the agent break code other people pull: remote Git history, hosted repositories, and published packages."
 
 description = '''
 `remote-code` covers what leaves the machine for everyone who shares it:

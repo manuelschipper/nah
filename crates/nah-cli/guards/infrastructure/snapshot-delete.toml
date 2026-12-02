@@ -15,10 +15,10 @@ pgBackRest, and the major cloud CLIs.
 '''
 
 limits = '''
-Nah cannot see whether other copies of the backups exist, or tell whether a
+nah cannot see whether other copies of the backups exist, or tell whether a
 snapshot is the last good copy or routine rotation. With this rule on, a
 retention run with positive counts blocks. `restic forget --keep-last 0 --prune` has no removal policy and is
-rejected by Restic. An action, target kind, or mode Nah cannot resolve
+rejected by Restic. An action, target kind, or mode nah cannot resolve
 delegates with a coverage gap.
 '''
 
@@ -64,5 +64,5 @@ cause = "out-of-scope"
 
 [[passes]]
 row = "storage-boundary.rds-db-snapshot-unresolved-delegates"
-why = "$SNAP is never set, so Nah cannot name the snapshot."
+why = "$SNAP is never set, so nah cannot name the snapshot."
 cause = "unresolved"

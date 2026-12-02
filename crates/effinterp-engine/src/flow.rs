@@ -55,7 +55,7 @@ pub(crate) use command_bindings::{environment_stdout_effect, stdout_producer_bin
 pub(crate) use descriptor_redirections::{
     Descriptor, DupTarget, RedirRole, Redirection, StdoutDestination, descriptor_channel,
     descriptor_open, descriptor_stream, restore_descriptors, stdin_file_read, stdout_destination,
-    stdout_is_redirected,
+    stdout_is_parent_stdout, stdout_is_redirected,
 };
 pub(crate) use http_request_bindings::http_request_client;
 pub(crate) use stdin_arguments::{channel_writers, settle_stdin_arguments};

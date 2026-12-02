@@ -87,7 +87,7 @@ Python plugin hooks run before shell hooks. The first valid block wins; an
 earlier approval directive does not override a later nah block.
 
 Direct filesystem, subprocess, or network effects inside `execute_code` do not
-re-enter hooks. Nah can decide only from the exact visible Python source and
+re-enter hooks. nah can decide only from the exact visible Python source and
 keeps unsupported or dynamic behavior uncertain. An unapproved or revoked
 hook, inaccessible alternate home, manual action, and direct trusted-plugin
 work remain outside nah. Verify with

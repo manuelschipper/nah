@@ -9,6 +9,7 @@ use crate::commands::{GuardEntry, GuardTarget, default_name};
 use crate::guard_knowledge::{guard_record, knowledge_for_rule};
 use crate::tui::app::{App, NapStatus, RuleReason};
 
+use super::footer::KeyAction;
 use super::panes::{SELECTED_ROW_STYLE, list_pane_block, render_details_pane};
 
 /// The Guards screen shows staged switches and marks rules paused by a nap.
@@ -274,6 +275,27 @@ fn more(command: &str) -> Line<'static> {
     )
 }
 
+/// A guard's details title: how many of its rules block calls now, and how
+/// many a nap pauses. A paused rule is not counted on, though its staged
+/// switch, which the list row counts, still is.
+fn guard_title(app: &App, guard: Guard) -> String {
+    let rules = app.rules_of(guard).collect::<Vec<_>>();
+    let napping = rules
+        .iter()
+        .filter(|rule| app.rule_reason(rule) == Some(RuleReason::Napping))
+        .count();
+    let on = rules
+        .iter()
+        .filter(|rule| app.rule_on(rule) && app.rule_reason(rule) != Some(RuleReason::Napping))
+        .count();
+    let mut title = format!(" {}: {on} of {} rules on", guard.name(), rules.len());
+    if napping > 0 {
+        title.push_str(&format!(", {napping} napping"));
+    }
+    title.push(' ');
+    title
+}
+
 /// The details pane's title and text for one guard or rule.
 fn guard_details(app: &App, entry: &GuardEntry) -> (String, Text<'static>) {
     let bold = Style::new().add_modifier(Modifier::BOLD);
@@ -284,8 +306,7 @@ fn guard_details(app: &App, entry: &GuardEntry) -> (String, Text<'static>) {
             let record = guard_record(*guard);
             lines.push(Line::from(record.protects.trim().to_owned()));
             title = if guard.configurable() {
-                let (on, total) = app.rules_on(*guard);
-                format!(" {}: {on} of {total} rules on ", guard.name())
+                guard_title(app, *guard)
             } else {
                 format!(" {}: no permanent switch ", guard.name())
             };
@@ -320,8 +341,12 @@ fn guard_details(app: &App, entry: &GuardEntry) -> (String, Text<'static>) {
             if app.rule_reason(rule) == Some(RuleReason::Napping) {
                 lines.push(Line::from("A nap pauses it; w ends the nap."));
             }
-            if app.rule_reason(rule).is_some() {
-                lines.push(Line::from(format!("Default: {}", default_name(rule))));
+            match app.rule_reason(rule) {
+                Some(_) => lines.push(Line::from(format!("Default: {}", default_name(rule)))),
+                None if knowledge_for_rule(rule).nap_only => lines.push(Line::from(
+                    "For a one-off exception, ask the operator for a nap.",
+                )),
+                None => {}
             }
         }
     }
@@ -346,83 +371,39 @@ fn guard_details(app: &App, entry: &GuardEntry) -> (String, Text<'static>) {
     (title, Text::from(lines))
 }
 
-/// The keys that act on the selected guards row.
-pub(super) fn guard_keys(app: &App) -> &'static str {
+/// The keys that act on the selected guards row. Space names what it
+/// would do to the row as staged: a guard turns all its rules on unless
+/// they all are, and then turns them all off.
+pub(super) fn guard_keys(app: &App) -> Vec<KeyAction> {
     match app.selected_guard().map(|entry| &entry.target) {
-        Some(GuardTarget::Guard { guard }) if guard.configurable() => {
-            "Space on/off  \u{2190}/\u{2192} fold  d defaults"
-        }
-        Some(GuardTarget::Rule { .. }) => "Space on/off  d default  \u{2190} fold",
-        Some(GuardTarget::Guard { .. }) | None => "\u{2190}/\u{2192} fold  D defaults  S strict",
-    }
-}
-
-/// What the selected guards row is doing, and what Space would do to it.
-pub(super) fn guard_hint(app: &App) -> String {
-    let Some(entry) = app.selected_guard() else {
-        return String::new();
-    };
-    match &entry.target {
-        GuardTarget::Guard { guard } => {
-            let rules = app.rules_of(*guard).collect::<Vec<_>>();
-            if rules.is_empty() {
-                return "No permanent switch. Protects nah's own files, hooks and settings."
-                    .to_owned();
-            }
-            let on = rules
-                .iter()
-                .filter(|rule| {
-                    app.rule_on(rule) && app.rule_reason(rule) != Some(RuleReason::Napping)
-                })
-                .count();
-            let mut hint = format!(
-                "{on} of {} rules on.  Space: turn all {}",
-                rules.len(),
+        Some(GuardTarget::Guard { guard }) if guard.configurable() => vec![
+            KeyAction::new(
+                "Space",
                 if app.guard_all_on(*guard) {
-                    "off"
+                    "turn all off"
                 } else {
-                    "on"
-                }
-            );
-            let reasons = reason_counts(app, *guard)
-                .into_iter()
-                .map(|(reason, count)| format!("{count} {}", reason_words(app, reason)))
-                .collect::<Vec<_>>();
-            if !reasons.is_empty() {
-                hint.push_str(&format!(": {}", reasons.join(", ")));
-            }
-            hint
-        }
-        GuardTarget::Rule { rule } => {
-            let nap_only = if knowledge_for_rule(rule).nap_only {
-                "  For a one-off exception, ask the operator for a nap."
-            } else {
-                ""
-            };
-            let space = if app.rule_on(rule) {
-                "Space: turn off."
-            } else {
-                "Space: turn on."
-            };
-            let default = default_name(rule);
-            match app.rule_reason(rule) {
-                Some(RuleReason::Napping) => {
-                    "Napping: it blocks nothing until the nap ends. w ends it now".to_owned()
-                }
-                Some(RuleReason::SetOn) => {
-                    format!("Set on.  {space}  d: back to {default}")
-                }
-                Some(RuleReason::SetOff) => format!("Set off.  {space}  d: back to {default}"),
-                None => format!("{} by default.  {space}{nap_only}", capitalized(default)),
-            }
-        }
+                    "turn all on"
+                },
+            ),
+            KeyAction::new("\u{2190}/\u{2192}", "fold"),
+            KeyAction::new("d", "defaults"),
+        ],
+        Some(GuardTarget::Rule { rule }) => vec![
+            KeyAction::new(
+                "Space",
+                if app.rule_on(rule) {
+                    "turn off"
+                } else {
+                    "turn on"
+                },
+            ),
+            KeyAction::new("d", "default"),
+            KeyAction::new("\u{2190}", "fold"),
+        ],
+        Some(GuardTarget::Guard { .. }) | None => vec![
+            KeyAction::new("\u{2190}/\u{2192}", "fold"),
+            KeyAction::new("D", "defaults"),
+            KeyAction::new("S", "strict"),
+        ],
     }
-}
-
-/// `word` with its first letter capitalized.
-fn capitalized(word: &str) -> String {
-    let mut characters = word.chars();
-    characters.next().map_or_else(String::new, |first| {
-        first.to_uppercase().chain(characters).collect()
-    })
 }

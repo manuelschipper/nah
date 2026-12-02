@@ -1102,7 +1102,7 @@ fn wake<W: Write, E: Write>(arguments: &[String], stdout: &mut W, stderr: &mut E
                 .map(|other_version| {
                     let mut lines = Vec::new();
                     if other_version {
-                        lines.push("removed a nap written by another Nah version".to_owned());
+                        lines.push("removed a nap written by another nah version".to_owned());
                     }
                     lines.push("nah is awake".to_owned());
                     lines
@@ -1142,7 +1142,7 @@ fn managed_wake(
         let other_version = nap::wake_managed(&root).map_err(|error| error.to_string())?;
         let mut lines = Vec::new();
         if other_version {
-            lines.push("removed a nap written by another Nah version".to_owned());
+            lines.push("removed a nap written by another nah version".to_owned());
         }
         lines.push("nah is awake for every agent account".to_owned());
         return Ok(lines);

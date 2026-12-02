@@ -1,9 +1,9 @@
-summary = "Blocks running downloaded code and writing downloaded or decoded content for a pending launch where Nah keeps session memory."
+summary = "Blocks running downloaded code and writing downloaded or decoded content for a pending launch where nah keeps session memory."
 
 replaces = ["exec-remote"]
 
 description = '''
-Nah blocks same-command execution of downloaded code: piping into a shell or
+nah blocks same-command execution of downloaded code: piping into a shell or
 a SQL client that runs shell commands, running a saved file, or running,
 building or installing an unpacked archive or fetched manifest. It follows
 files through copies, renames, captured names, descriptors and feasible
@@ -202,5 +202,5 @@ cause = "out-of-scope"
 
 [[passes]]
 row = "exec.remote-dynamic-curl-url"
-why = "$URL is unset, so Nah cannot tell whether curl fetches network content."
+why = "$URL is unset, so nah cannot tell whether curl fetches network content."
 cause = "unresolved"

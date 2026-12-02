@@ -160,14 +160,14 @@ pub(super) fn history_rewrite(builder: &mut PlanBuilder, sub: &str, s: &SubCtx) 
                         rejected = true;
                         break;
                     };
+                    if FILTER_BRANCH_CODE_FLAGS.contains(&flag) {
+                        code.push((index, flag, value.clone(), value_index));
+                    }
                     match flag {
                         "-d" => tempdir = Some((value, value_index)),
                         "--original" => original = Some(value),
                         "--commit-filter" => commit_filter = true,
                         _ => {}
-                    }
-                    if FILTER_BRANCH_CODE_FLAGS.contains(&flag) {
-                        code.push((index, flag));
                     }
                 }
                 _ => break,
@@ -183,8 +183,9 @@ pub(super) fn history_rewrite(builder: &mut PlanBuilder, sub: &str, s: &SubCtx) 
                 .as_literal()
                 .map(|value| format!("{}/", value.trim_end_matches('/')))
         });
-        for (index, option) in code {
+        for (index, option, value, value_index) in code {
             filter_code_boundary(builder, s, index, option);
+            filter_code_launch(builder, s, &value, value_index);
         }
         // The last `-d` names the scratch directory. Without `--force`
         // an existing one stops the rewrite, and the directory it then
@@ -514,8 +515,38 @@ fn rebase_exec_commands(builder: &mut PlanBuilder, s: &SubCtx, parsed: &Scanned<
     }
 }
 
-/// A filter-branch filter runs as shell code in a scratch checkout, whose
-/// effects the rewrite model does not plan.
+/// A filter-branch filter runs as shell code in a scratch checkout, with
+/// the helper functions and variables git-filter-branch defines, once per
+/// rewritten commit; the rewrite model plans none of that.
+/// git-filter-branch evaluates a filter in its own `/bin/sh`, from its
+/// scratch checkout under the work tree. Plan that shell's reading of the
+/// code; `filter_code_boundary` keeps what it runs with.
+fn filter_code_launch(builder: &mut PlanBuilder, s: &SubCtx, code: &Word, index: u32) {
+    let command_node = arg_node(builder, s.ctx, index);
+    let argv = vec![Word::literal("/bin/sh"), Word::literal("-c"), code.clone()];
+    let provenance = vec![vec![s.model_node, command_node]; argv.len()];
+    s.ctx.nest.nest(
+        builder,
+        crate::nest::Transition::exec(argv.iter().map(crate::nest::word_resource).collect(), argv)
+            .cwd(
+                ResourceExpr::Parameter {
+                    name: "git_filter_branch_checkout".into(),
+                },
+                None,
+            )
+            .runtime_cwd(None)
+            .argv_provenance(Some(&provenance)),
+        &[s.model_node, command_node],
+        s.ctx.depth,
+    );
+}
+
+/// Whether `git rebase` opens the sequence editor on its todo list: an
+/// interactive rebase, or `--edit-todo` during one.
+pub(super) fn rebase_edits_todo(parsed: &Scanned<'_>) -> bool {
+    parsed.has(&["-i", "--interactive", "--edit-todo"])
+}
+
 fn filter_code_boundary(builder: &mut PlanBuilder, s: &SubCtx, index: u32, flag: &str) {
     builder.boundary(Boundary {
         reason: BoundaryReason::UNMODELED_INLINE_CODE,

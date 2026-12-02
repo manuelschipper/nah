@@ -110,7 +110,7 @@ pub(crate) fn run_interactive_nap<R: std::io::BufRead, W: Write, E: Write>(
     match result {
         Ok((active, replaced_other_version)) => {
             if replaced_other_version {
-                let _ = writeln!(stdout, "replaced a nap written by another Nah version");
+                let _ = writeln!(stdout, "replaced a nap written by another nah version");
             }
             let _ = writeln!(
                 stdout,
@@ -187,7 +187,7 @@ fn nap_accounts(users: &[String], named: &[ManagedAccount]) -> Result<Vec<Manage
 /// Whom the nap applies to, as the confirmation states it.
 fn applies_to(writer: &NapWriter) -> String {
     match writer {
-        NapWriter::User => "every session using this Nah installation".to_owned(),
+        NapWriter::User => "every session using this nah installation".to_owned(),
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         NapWriter::Managed { accounts, .. } => format!(
             "the hooks of {}",
@@ -227,7 +227,7 @@ fn nap_prompt(mode: &NapMode, applies_to: &str) -> String {
     let scope = nap_scope(mode);
     let (detail, stays_on) = match mode {
         NapMode::SelfProtection => (
-            " (Nah's files, hooks and settings)",
+            " (nah's files, hooks and settings)",
             "enabled guard rules and protection for the nap itself",
         ),
         NapMode::All => (
@@ -242,7 +242,7 @@ fn nap_prompt(mode: &NapMode, applies_to: &str) -> String {
         ""
     };
     format!(
-        "nah nap (10 minutes)\n\n  applies to  {applies_to}\n  pauses      {scope}{detail}\n  stays on    {stays_on}\n\n{delegation}  Changes made during the nap stay in place.\n  If Nah or its hook is removed, ending the nap cannot restore it.\n\nType nap to continue:"
+        "nah nap (10 minutes)\n\n  applies to  {applies_to}\n  pauses      {scope}{detail}\n  stays on    {stays_on}\n\n{delegation}  Changes made during the nap stay in place.\n  If nah or its hook is removed, ending the nap cannot restore it.\n\nType nap to continue:"
     )
 }
 

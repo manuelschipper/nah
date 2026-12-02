@@ -18,10 +18,10 @@ as a command: `core.hooksPath`, `core.fsmonitor`, `core.sshCommand`,
 `diff.external`, `diff.<driver>.textconv` and `.command`,
 `filter.<driver>.clean`, `.smudge` and `.process`, `merge.<driver>.driver`,
 `credential.helper`, `gpg.program`, and an `alias.*` whose value starts with
-`!` or whose value the shell computes. Nah reads `git config` as Git does,
+`!` or whose value the shell computes. nah reads `git config` as Git does,
 so a word after the first key is a value even when it is spelled like an
-option. A call Nah cannot fully read counts as setting one of these keys: an
-editor, a section rename or removal, an option Nah does not know, or a key
+option. A call nah cannot fully read counts as setting one of these keys: an
+editor, a section rename or removal, an option nah does not know, or a key
 the shell computes. Unsetting one of these keys, reading a hook, and reading
 or writing any other named setting delegate.
 
@@ -31,12 +31,12 @@ when the written bytes set one of these keys. Ordinary settings such as
 '''
 
 limits = '''
-Nah asks Git which directory `core.hooksPath` names only for the repository
+nah asks Git which directory `core.hooksPath` names only for the repository
 the command's working directory is in, so a configured hook directory of
 another repository matches only when the same command sets it. When Git
 cannot answer, such as when `GIT_DIR` points it at another repository or it
 does not answer in time, a write into the configured directory delegates.
-Nah asks Git without the configuration variables of its own environment
+nah asks Git without the configuration variables of its own environment
 (`GIT_CONFIG_COUNT` and its pairs, `GIT_CONFIG_PARAMETERS`,
 `GIT_CONFIG_GLOBAL`), so a hook directory set only there delegates too. It
 judges a direct write to `.git/config` by its path. The user config check
@@ -49,13 +49,13 @@ extracted archive or copied tree matches only at the top level of the
 repository the command works in: one landed in a subdirectory, above the
 top level, or at another repository's top level does not, and neither does
 a tool's `node_modules`; such a tree can still carry a new bare or nested
-repository with hooks of its own. Nah does not tell a copy of a folder's
+repository with hooks of its own. nah does not tell a copy of a folder's
 contents from a copy of the folder or of one file, so any recursive copy
 into the top level, such as `cp -r tpl .` or `rsync -a tpl .`, blocks
 too, though only a contents copy (`tpl/.`, `tpl/`) or a source
 named `.git` can replace `.git`. Because globs and computed directories can
 select Git paths, ordinary writes such as `find . -name '*.log' -exec truncate`,
-`cargo package`, or a plugin install under a configuration directory Nah does
+`cargo package`, or a plugin install under a configuration directory nah does
 not resolve also block. Deleting a hook or changing its permissions
 is outside this rule.
 '''
@@ -161,7 +161,7 @@ cause = "out-of-scope"
 
 [[passes]]
 row = "git-hook-write.config-command-alias-delegates"
-why = "An alias without ! runs a Git subcommand, which Nah judges when it runs."
+why = "An alias without ! runs a Git subcommand, which nah judges when it runs."
 cause = "out-of-scope"
 
 [[passes]]

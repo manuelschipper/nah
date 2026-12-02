@@ -142,7 +142,7 @@ pub(super) fn apply_cloud_scope(
                             provenance: provenance.clone(),
                             limit: None,
                             detail: Some(
-                                "the CLI reads the scope option's value from a file Nah does not read"
+                                "the CLI reads the scope option's value from a file nah does not read"
                                     .into(),
                             ),
                         });

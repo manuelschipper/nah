@@ -5,7 +5,7 @@ replaces = ["fs-outside-workspace-delete"]
 description = '''
 Blocks recursive deletes under the user's home and outside the active project.
 Outside Git, the project is the runtime's project directory or working directory, excluding home,
-its ancestors, and temporary, cache and system folders. Nah looks for `.git`
+its ancestors, and temporary, cache and system folders. nah looks for `.git`
 markers above and below the target to protect other checkouts, linked
 worktrees and submodules inside a non-Git project.
 
@@ -21,10 +21,11 @@ Children of temporary and cache roots are exempt, including `/tmp`, `/var/tmp`,
 `~/Library/Caches`, `C:\Windows\Temp`, `AppData\Local\Temp`,
 `~/.cargo/registry` and `~/go/pkg/mod`. The roots and their ancestors remain
 protected where they fall within the rule, including through links. Rebuildable caches such as `~/.cache` can
-be removed whole.
+be removed whole. A tree the same call moved there is judged as the folder it
+came from.
 
 Unresolved program output, as in `cat dirs.txt | xargs rm -rf`, and inherited
-`~-` also block. Nah uses observed `cat FILE` output, preserving spaces when
+`~-` also block. nah uses observed `cat FILE` output, preserving spaces when
 quoted. A missing or empty file prints nothing. Unread bytes leave the target
 unknown.
 '''
@@ -44,11 +45,12 @@ completed search and a directory reached without following links.
 Earlier or concurrent changes can invalidate Git's ignore and index evidence.
 
 Temporary globs are judged at their links' destinations. An incomplete
-listing below home may still block.
+listing below home may still block. A glob below a tree the call moved
+(`rm -rf /tmp/p/*`) is judged at its own path.
 
 An untrusted lookalike or unidentified path can delegate.
 `machine/outside-workspace-delete-unknown-path` also covers input and
-script arguments. Nah can resolve project paths read by `cat`, `<`,
+script arguments. nah can resolve project paths read by `cat`, `<`,
 `jq -r` or Python's `json.load`.
 '''
 
@@ -110,7 +112,7 @@ tui = true
 
 [[passes]]
 row = "fs-outside-workspace-delete.cat-unknown-stored"
-why = "Nah cannot establish which folder the unread file names."
+why = "nah cannot establish which folder the unread file names."
 cause = "out-of-scope"
 
 [[passes]]
@@ -135,7 +137,7 @@ cause = "out-of-scope"
 
 [[passes]]
 row = "fs-home.npx-scoped-package-binary-unestablished-delegates"
-why = "Nah cannot establish which program the @scope/rimraf package runs."
+why = "nah cannot establish which program the @scope/rimraf package runs."
 cause = "unresolved"
 
 [[passes]]
@@ -190,5 +192,5 @@ cause = "out-of-scope"
 
 [[passes]]
 row = "compound.node-rmsync-unset-env-dir"
-why = "BUILD_DIR is unset, so Nah cannot name the directory rmSync removes."
+why = "BUILD_DIR is unset, so nah cannot name the directory rmSync removes."
 cause = "unresolved"

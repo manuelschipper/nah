@@ -9,7 +9,7 @@ under a misspelt name (`reqeusts`, `lodahs`) can run code during installation
 or later use, and a single misspelt line in a long `requirements.txt` or lock
 copy is easy to miss in review. It reads the dependencies a call adds: the
 packages a `pip`, `uv pip install`, `uv add`, `npm`, `pnpm`, `yarn` or `bun`
-install names, through any wrapper, nested shell or interpreter Nah follows,
+install names, through any wrapper, nested shell or interpreter nah follows,
 and the requirements a write leaves in `requirements*.txt`, in
 `pyproject.toml` (its project, optional, group and build-system
 dependencies, and Poetry's tables) or in `package.json` (its dependency
@@ -35,14 +35,14 @@ the name shorter than five characters (`tox` and `nox`, `mypy-boto3-sqs` and
 '''
 
 limits = '''
-Nah consults no registry, so a lookalike of a package the project does not
+nah consults no registry, so a lookalike of a package the project does not
 have yet, and a made-up name with no neighbour, pass. A project with neither
-an environment nor a lock file has nothing to compare against. Nah compares
+an environment nor a lock file has nothing to compare against. nah compares
 against the `.venv` and `node_modules` of the manifest's directory or the
 install's working directory, not an environment `VIRTUAL_ENV` or a global
 install selects. `poetry`, `pipenv`, `pipx` and `conda` installs, and a
 requirements file named with `pip install -r`, are not read. An append to
-`pyproject.toml` or `package.json`, or an edit of one Nah cannot read, is not
+`pyproject.toml` or `package.json`, or an edit of one nah cannot read, is not
 read either, since where its text lands is unknown. Real neighbours can
 share a release number: two packages under calendar versions, such as
 `attrs` and `cattrs`, or a project holding an older release that its

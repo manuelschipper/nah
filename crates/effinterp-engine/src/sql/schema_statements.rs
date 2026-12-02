@@ -354,7 +354,7 @@ impl SqlCtx<'_> {
             None => self.unsupported_sql(
                 builder,
                 e.span,
-                "retention reverts to an inherited value Nah cannot observe",
+                "retention reverts to an inherited value nah cannot observe",
             ),
         }
     }

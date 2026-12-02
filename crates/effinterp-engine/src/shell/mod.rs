@@ -17,6 +17,7 @@
 //! saturated walk, `disclosed_environment_reads` marks printed environment
 //! values, and `launching_shell_options` reads how the shell was started.
 
+mod bash_variable;
 mod brace;
 mod capture_use;
 pub(crate) mod captured_file;
@@ -813,6 +814,10 @@ pub(crate) fn analyze_shell(
         .collect();
     let mut unset = unexported.clone();
     unset.remove("PWD");
+    // Bash sets BASH itself when it starts (`bash_variable`), so the
+    // environment's absence of it is no unset there.
+    let bash_shell = bash_variable::bash_shell(builder);
+    let inherited_bash_unset = bash_shell.is_some() && unset.remove("BASH");
     if builder.is_host_realm()
         && let Some(context) = nest.host_environment_context()
     {
@@ -1114,6 +1119,11 @@ pub(crate) fn analyze_shell(
                 },
             );
         }
+    }
+    if let Some(shell) = bash_shell {
+        let entry =
+            bash_variable::startup_bash_variable(shell, inherited_bash_unset, vars.get("BASH"));
+        vars.insert("BASH".into(), entry);
     }
     // Shell launches supply `$0`, `$1`, ... with their argument provenance.
     let mut arguments = nest.shell_arguments.borrow_mut().take().map(|arguments| {

@@ -34,7 +34,7 @@ upgrading; `status` reports `reinstall required` until the plugin has its
 it. `opencode plugin list --builtin` lists `nah` once loaded (it starts
 OpenCode's background service); load errors log `failed to load plugin`.
 
-Nah supports OpenCode 2.x only; 2.0.18 was live-verified on 2026-09-27.
+nah supports OpenCode 2.x only; 2.0.18 was live-verified on 2026-09-27.
 OpenCode 1.x rejects the plugin, so 1.x sessions run without nah even though
 status reports current wiring. Upgrade to 2.x (`@opencode/cli`, which installs
 `opencode` and `opencode2`), then reinstall; an older nah plugin reports

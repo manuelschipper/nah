@@ -90,7 +90,9 @@ use nah_proto::tool::ToolCallInput;
 use crate::live_state::LiveState;
 use crate::pipeline::DecisionResult;
 use crate::runtime::Runtime;
-pub(crate) use append_only_memory::{AppendOnlySessionMemory, carried_session_memory};
+pub(crate) use append_only_memory::AppendOnlySessionMemory;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(crate) use append_only_memory::carried_session_memory;
 pub(crate) use facts::CallFacts;
 use judge::Judged;
 use ledger::{Change, ContentVerdict, Intent, Outcome, Row};

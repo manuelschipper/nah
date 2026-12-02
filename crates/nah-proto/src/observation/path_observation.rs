@@ -100,7 +100,10 @@ pub enum SymlinkTraversal {
 }
 
 /// A descendant snapshot lists regular files and records separately whether
-/// it omitted other entries or directories skipped by ignore rules.
+/// it omitted other entries or directories skipped by ignore rules. An
+/// incomplete snapshot whose walk a limit stopped also lists, from the rest
+/// of the tree as far as a name-only search reached, the files whose path
+/// may carry a label (`labels::sensitivity::path_may_carry_label`).
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct DescendantObservation {
     paths: Vec<AbsolutePath>,

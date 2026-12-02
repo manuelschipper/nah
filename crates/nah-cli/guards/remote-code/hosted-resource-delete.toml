@@ -12,9 +12,9 @@ known; one in an unresolved variable does not match.
 '''
 
 limits = '''
-Nah cannot see account permissions, whether backups exist, or whether a
+nah cannot see account permissions, whether backups exist, or whether a
 release or secret is still in use. In a few cases `gh` would reject the
-invocation before sending anything, yet Nah currently blocks it. A request
+invocation before sending anything, yet nah currently blocks it. A request
 whose target kind is unknown delegates with a coverage gap.
 '''
 

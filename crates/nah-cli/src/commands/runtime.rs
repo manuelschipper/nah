@@ -151,7 +151,7 @@ pub(crate) enum LastManagedDecision {
 
 /// What the last managed decision line can and cannot show, printed beneath
 /// it.
-pub(crate) const LAST_MANAGED_DECISION_CAVEAT: &str = "a diagnostic, not proof: this account can edit its own audit log, a session that made no call leaves no record, and no record shows the runtime loaded Nah's managed file";
+pub(crate) const LAST_MANAGED_DECISION_CAVEAT: &str = "a diagnostic, not proof: this account can edit its own audit log, a session that made no call leaves no record, and no record shows the runtime loaded nah's managed file";
 
 impl LastManagedDecision {
     /// The status line `nah hook <runtime> status` and the TUI show.
@@ -269,7 +269,7 @@ fn user_wiring_ignored_reason(runtime: Runtime) -> Option<String> {
         .is_some_and(|marker| marker.manages(runtime))
         .then(|| {
             format!(
-                "this machine's managed install runs Nah for {}, so a user-level Nah hook steps aside and records nothing",
+                "this machine's managed install runs nah for {}, so a user-level nah hook steps aside and records nothing",
                 runtime.display_name()
             )
         })

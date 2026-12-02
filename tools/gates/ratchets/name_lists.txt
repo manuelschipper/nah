@@ -211,11 +211,12 @@ crates/effinterp-engine/src/models/git/git_checkout.rs 3 1
 crates/effinterp-engine/src/models/git/git_clean.rs 1 0
 crates/effinterp-engine/src/models/git/git_config.rs 1 0
 crates/effinterp-engine/src/models/git/git_config_command.rs 3 0
+crates/effinterp-engine/src/models/git/git_configured_programs.rs 3 1
 crates/effinterp-engine/src/models/git/git_content_selection.rs 10 1
 crates/effinterp-engine/src/models/git/git_fetch.rs 4 1
 crates/effinterp-engine/src/models/git/git_history_rewrite.rs 1 2
 crates/effinterp-engine/src/models/git/git_listed_paths.rs 1 1
-crates/effinterp-engine/src/models/git/git_message.rs 0 3
+crates/effinterp-engine/src/models/git/git_message.rs 0 4
 crates/effinterp-engine/src/models/git/git_object_read.rs 3 7
 crates/effinterp-engine/src/models/git/git_options.rs 2 0
 crates/effinterp-engine/src/models/git/git_parser.rs 6 0

@@ -10,7 +10,7 @@ are `remote-code/force-push`.
 '''
 
 limits = '''
-Nah cannot tell a private feature branch from a shared one, or see whether
+nah cannot tell a private feature branch from a shared one, or see whether
 anyone else pushed.
 '''
 

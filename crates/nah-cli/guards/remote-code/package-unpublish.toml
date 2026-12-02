@@ -10,13 +10,13 @@ blocks unpublish and RubyGems yank, and the npm, pnpm, Yarn Classic, Cargo,
 and RubyGems owner commands that add or remove an owner. A reversible Cargo
 yank, npm deprecation, listing and other administration, NuGet deletion,
 restorable GitHub Packages deletion, and installing or removing dependencies
-stay outside, except for lifecycle scripts Nah follows into them.
+stay outside, except for lifecycle scripts nah follows into them.
 
 Publishing is `remote-code/package-publish`.
 '''
 
 limits = '''
-Nah cannot tell whether an owner change is a planned handover. Web-only PyPI
+nah cannot tell whether an owner change is a planned handover. Web-only PyPI
 and pub.dev operations are outside its reach.
 '''
 

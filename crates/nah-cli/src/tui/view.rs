@@ -85,6 +85,52 @@ struct Spacing {
     gap: u16,
     /// Blank columns inside a panel's border, between it and the text.
     padding: u16,
+    /// What the key bar adds to the screen's keys.
+    key_bar: KeyBarForm,
+}
+
+/// How the key bar fills its rows, decided once per frame.
+#[derive(Clone, Copy)]
+struct KeyBarForm {
+    /// A rule line above the keys, setting them apart from the panels.
+    rule: bool,
+    /// The keys every screen shares, below the screen's own.
+    shared_keys: bool,
+    /// Rows for the keys and the latest message, without the rule line.
+    text_rows: u16,
+}
+
+impl KeyBarForm {
+    /// The fullest form for a key bar that may take `room` rows on a screen
+    /// `width` columns wide. The screen's keys and the latest message take
+    /// up to four rows even where notices then give way, and more only from
+    /// rows that are free; the rule line and then the shared keys take only
+    /// rows still free after them.
+    fn within(app: &App, width: u16, room: u16) -> Self {
+        let rows = |shared_keys| {
+            u16::try_from(footer_rows(app, width, shared_keys))
+                .unwrap_or(u16::MAX)
+                .max(2)
+        };
+        let essential = rows(false);
+        let text_rows = essential.min(room.max(4));
+        let free = room.saturating_sub(text_rows);
+        let shared_rows = rows(true) - essential;
+        let rule = free >= 1;
+        // The shared keys come after the rule line's row; where a message
+        // stands in for them they cost nothing.
+        let shared_keys = shared_rows == 0 || (text_rows == essential && free > shared_rows);
+        Self {
+            rule,
+            shared_keys,
+            text_rows: text_rows + if shared_keys { shared_rows } else { 0 },
+        }
+    }
+
+    /// Rows the whole key bar takes.
+    fn height(self) -> u16 {
+        u16::from(self.rule) + self.text_rows
+    }
 }
 
 impl Spacing {
@@ -106,7 +152,13 @@ impl Spacing {
             })
             .unwrap_or(0);
         let width = terminal.width - 2 * columns;
-        let needed = (chrome_height(app, width) + MIN_BODY_HEIGHT).max(MIN_HEIGHT);
+        let above = height_above_body(app, width);
+        let key_bar = KeyBarForm::within(
+            app,
+            width,
+            terminal.height.saturating_sub(above + MIN_BODY_HEIGHT),
+        );
+        let needed = (above + key_bar.height() + MIN_BODY_HEIGHT).max(MIN_HEIGHT);
         let spare = terminal.height.saturating_sub(needed);
         let wanted_rows = if terminal.height >= ROOMY_HEIGHT {
             ROOMY_MARGIN_ROWS
@@ -123,6 +175,7 @@ impl Spacing {
             },
             gap: u16::from(spare - 2 * rows >= 2),
             padding: u16::from(columns > 0),
+            key_bar,
         }
     }
 }
@@ -153,7 +206,6 @@ impl WidthForms {
 /// The forms of `app`'s current screen, for any width.
 fn width_forms(app: &App) -> impl Fn(u16) -> WidthForms {
     let labels = tab_bar_labels(app);
-    let footer = footer_lines(app);
     let notice = unhooked_notice(app);
     let nap = app.nap.clone();
     // The decision list spans the content width.
@@ -168,13 +220,13 @@ fn width_forms(app: &App) -> impl Fn(u16) -> WidthForms {
             .map(|notice| notice.chars().count() <= usize::from(width)),
         nap_banner: nap.as_ref().map(|nap| nap.banner(nap_banner_room(width))),
         log_counts_fit: log_title.map(|needed| needed <= usize::from(width)),
-        footer_rows: wrapped_height(&footer, width.saturating_sub(2)),
+        footer_rows: footer_rows(app, width, true),
     }
 }
 
-/// Rows a screen `width` columns wide spends outside its body: the tab bar,
-/// its notices in full, and the key hints.
-fn chrome_height(app: &App, width: u16) -> u16 {
+/// Rows a screen `width` columns wide spends above its body: the tab bar
+/// and its notices in full.
+fn height_above_body(app: &App, width: u16) -> u16 {
     1 + status_row_height(app)
         + other_version_nap_notice(app).map_or(0, |notice| {
             u16::try_from(notice.line_count(width.saturating_sub(2))).unwrap_or(u16::MAX)
@@ -182,15 +234,14 @@ fn chrome_height(app: &App, width: u16) -> u16 {
         + stopped_custom_guards_notice(app).map_or(0, |notice| {
             u16::try_from(notice.line_count(width)).unwrap_or(u16::MAX)
         })
-        + footer_height(app, width)
 }
 
-/// A key line or message too long for the terminal wraps instead of being
-/// cut, and takes its extra rows from the body.
-fn footer_height(app: &App, width: u16) -> u16 {
-    u16::try_from(wrapped_height(&footer_lines(app), width.saturating_sub(2)))
-        .unwrap_or(u16::MAX)
-        .clamp(2, 4)
+/// Rows the key bar and messages fill on a screen `width` columns wide,
+/// inside the footer's padding. A row too long for the terminal wraps
+/// instead of being cut.
+fn footer_rows(app: &App, width: u16, shared_keys: bool) -> usize {
+    let width = width.saturating_sub(2);
+    wrapped_height(&footer_lines(app, width, shared_keys), width)
 }
 
 /// Lay out a whole frame, drawing the open help last so it covers other dialogs.
@@ -201,7 +252,7 @@ pub(crate) fn render_tui(frame: &mut Frame<'_>, app: &App) {
     }
     let spacing = Spacing::new(app, frame.area());
     let area = spacing.content;
-    let footer_height = footer_height(app, area.width);
+    let footer_height = spacing.key_bar.height();
     // With nothing hooked a nap pauses nothing, so that notice comes first.
     let status_row_height = status_row_height(app);
     let other_version = other_version_nap_notice(app);
@@ -292,10 +343,24 @@ pub(crate) fn render_tui(frame: &mut Frame<'_>, app: &App) {
         Screen::Runtimes => render_runtimes(frame, app, body[0], body[1], padding),
         Screen::Log => render_decision_log(frame, app, body[0], body[1], padding),
     }
+    // Untrimmed, so continued key rows keep the indent that lines them up
+    // under the first key, as `wrapped_height` measures them.
     frame.render_widget(
-        Paragraph::new(footer_lines(app))
-            .block(Block::default().padding(Padding::horizontal(1)))
-            .wrap(Wrap { trim: true }),
+        Paragraph::new(footer_lines(
+            app,
+            areas[6].width.saturating_sub(2),
+            spacing.key_bar.shared_keys,
+        ))
+        .block(
+            Block::default()
+                .borders(if spacing.key_bar.rule {
+                    Borders::TOP
+                } else {
+                    Borders::NONE
+                })
+                .padding(Padding::horizontal(1)),
+        )
+        .wrap(Wrap { trim: false }),
         areas[6],
     );
     if let Some(confirmation) = &app.confirmation {

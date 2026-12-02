@@ -377,6 +377,101 @@ fn descendant_path_bytes_are_bounded() {
     assert!(descendants.unlisted_entries());
 }
 
+/// A walk a limit stops still lists, from the part of the tree it did not
+/// reach, each file whose path may carry a label, and no other file there,
+/// as far as the labeled search's own budget and stop reach; each entry it
+/// reads spends that budget. Where the snapshot has no room left, a labeled
+/// file takes the place of an unlabeled one.
+#[test]
+fn a_walk_cut_short_still_lists_labeled_files_beyond_it() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(temp.path()).unwrap().join("root");
+    for file in 0..10 {
+        fs::create_dir_all(root.join(format!("d{file}"))).unwrap();
+        fs::write(root.join(format!("f{file}")), "").unwrap();
+    }
+    fs::create_dir_all(root.join("d9/deep/.ssh")).unwrap();
+    for file in [
+        "d9/deep/.ssh/id_ed25519",
+        "d9/deep/.env",
+        "d9/deep/notes.txt",
+    ] {
+        fs::write(root.join(file), "").unwrap();
+    }
+    let walk = |budget: &mut crate::descendants::DescendantBudget| {
+        crate::descendants::observe_descendants(
+            &PathObservation::new(absolute(&root), None, PathKind::Directory),
+            SymlinkTraversal::None,
+            None,
+            &crate::ignored_entries::Listings::new(),
+            budget,
+            &crate::descendants::Cutoff::new(None, Duration::ZERO, Duration::ZERO),
+        )
+    };
+    let listed = |descendants: &DescendantObservation, file: &str| {
+        descendants
+            .paths()
+            .iter()
+            .any(|path| path.as_str() == root.join(file).to_str().unwrap())
+    };
+
+    // The entry budget stops the walk in the root's own listing. The search
+    // reads the root's 20 entries, the one of `d9`, the three of `deep` and
+    // the one of `.ssh`.
+    let mut budget = crate::descendants::DescendantBudget::limited(3);
+    let descendants = walk(&mut budget);
+    assert_eq!(
+        budget.labeled_search_entries,
+        nah_proto::observation::MAX_DESCENDANT_ENTRIES - 25
+    );
+    assert!(!descendants.complete());
+    assert!(descendants.unlisted_entries());
+    assert!(listed(&descendants, "d9/deep/.ssh/id_ed25519"));
+    assert!(listed(&descendants, "d9/deep/.env"));
+    assert!(!listed(&descendants, "d9/deep/notes.txt"));
+
+    let descendants = walk(&mut crate::descendants::DescendantBudget::limited_labeled_search(3, 0));
+    assert!(!listed(&descendants, "d9/deep/.ssh/id_ed25519"));
+
+    // A decision whose labeled search stop has passed reads nothing more.
+    let mut budget = crate::descendants::DescendantBudget::limited(3).with_labeled_search_stop(
+        Some(crate::LabeledSearchStop::Cpu {
+            clock: || Some(Duration::from_secs(1)),
+            at: Duration::from_millis(40),
+        }),
+    );
+    let descendants = walk(&mut budget);
+    assert!(!listed(&descendants, "d9/deep/.ssh/id_ed25519"));
+    assert_eq!(
+        budget.labeled_search_entries,
+        nah_proto::observation::MAX_DESCENDANT_ENTRIES
+    );
+
+    // The path bytes hold five of the root's files, the first the walk lists.
+    let five = (0..5)
+        .map(|file| root.join(format!("f{file}")).to_str().unwrap().len())
+        .sum();
+    let descendants = walk(&mut crate::descendants::DescendantBudget::limited_path_bytes(five));
+    assert!(listed(&descendants, "d9/deep/.ssh/id_ed25519"));
+    assert!(descendants.paths().len() <= 5);
+
+    // A listing the search reads that fails partway still spends what it
+    // took: more entries than one bulk call returns, which the walk never
+    // reads.
+    #[cfg(target_os = "macos")]
+    {
+        for index in 0..600 {
+            fs::write(root.join("d0").join(format!("{index:0>200}")), "").unwrap();
+        }
+        crate::directory_entries::bulk::failing::fail_every_second_call(&root.join("d0"));
+        let mut budget = crate::descendants::DescendantBudget::limited(3);
+        walk(&mut budget);
+        assert!(
+            budget.labeled_search_entries < nah_proto::observation::MAX_DESCENDANT_ENTRIES - 25
+        );
+    }
+}
+
 #[test]
 fn duplicate_descendant_queries_reuse_one_scan() {
     let temp = tempfile::tempdir().unwrap();

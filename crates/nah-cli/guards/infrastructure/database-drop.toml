@@ -24,9 +24,9 @@ recovery copies that `infrastructure/snapshot-delete` covers.
 '''
 
 limits = '''
-Nah cannot tell a development database from production: the connection comes
+nah cannot tell a development database from production: the connection comes
 from configuration it does not read. A drop whose object kind, or a cloud
-delete whose resource kind, Nah cannot resolve delegates with a coverage gap.
+delete whose resource kind, nah cannot resolve delegates with a coverage gap.
 '''
 
 default_reason = '''
@@ -98,5 +98,5 @@ cause = "out-of-scope"
 
 [[passes]]
 row = "storage-boundary.rds-unresolved-identifier-delegates"
-why = "$DB is never set, so Nah cannot name the instance being deleted."
+why = "$DB is never set, so nah cannot name the instance being deleted."
 cause = "unresolved"

@@ -756,7 +756,13 @@ fn a_fact_a_modeled_mutation_invalidated_is_stale_at_the_dependent_use() {
     let plan = observed("cat /w/secret > /w/alias; ln -s /w/other /w/alias", &facts);
     assert!(has(&plan, "filesystem.write", "/w/target"));
 
+    // Without `-f`, `ln` refuses a name the host already holds (EEXIST), so
+    // the new link names nothing the write reaches.
     let plan = observed("ln -s /w/other /w/alias; cat /w/secret > /w/alias", &facts);
+    assert!(!has(&plan, "filesystem.write", "/w/other"));
+    assert!(!filesystem_is_full(&plan));
+
+    let plan = observed("ln -sf /w/other /w/alias; cat /w/secret > /w/alias", &facts);
     assert!(has(&plan, "filesystem.write", "/w/other"));
     assert!(!has(&plan, "filesystem.write", "/w/alias"));
     assert!(!has(&plan, "filesystem.write", "/w/target"));

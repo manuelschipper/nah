@@ -10,7 +10,7 @@ macOS `launchctl` job, and stopping or killing every container.
 '''
 
 limits = '''
-Nah cannot tell a disposable service from one the user depends on. When a
+nah cannot tell a disposable service from one the user depends on. When a
 service control it needs is unstated or unresolved, the call delegates with
 a coverage gap.
 '''

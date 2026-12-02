@@ -17,9 +17,9 @@ Deleting or pruning remote branches and tags is
 '''
 
 limits = '''
-Nah cannot see account permissions, whether backups exist, or whether a
+nah cannot see account permissions, whether backups exist, or whether a
 remote branch is still in use. In a few cases `gh` would reject the
-invocation before sending anything, yet Nah currently blocks it. A request
+invocation before sending anything, yet nah currently blocks it. A request
 whose target kind is unknown delegates with a coverage gap.
 '''
 
@@ -98,5 +98,5 @@ cause = "out-of-scope"
 
 [[passes]]
 row = "git-remote-repo-delete.gh-dynamic-api-option-delegates"
-why = "* expands to file names at run time, so Nah cannot tell how gh parses the call."
+why = "* expands to file names at run time, so nah cannot tell how gh parses the call."
 cause = "unresolved"

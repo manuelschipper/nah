@@ -6,20 +6,20 @@ description = '''
 This rule stops Git from throwing away uncommitted changes, which Git cannot
 bring back once they were never staged. It blocks `git reset --hard`, however
 it is spelled: aliases, command chains, and a subcommand held in a variable
-Nah can resolve all count. It also blocks `git checkout`, `git restore`, or
+nah can resolve all count. It also blocks `git checkout`, `git restore`, or
 `git switch` discards that select the whole project, forced branch changes
 that drop local edits, and `git worktree remove --force`,
 `git worktree prune --force`, and `git submodule deinit --force`.
 
 For the selections described under Limits, this rule lets a discard through
-when Nah can establish from Git that it loses no local edits. A forced
+when nah can establish from Git that it loses no local edits. A forced
 worktree removal also needs evidence that there are no untracked or ignored
 entries, including build output.
 Discards of named paths are `work/uncommitted-edits-overwrite`.
 Choosing `--ours` or `--theirs` delegates when the selected ordinary tracked
 files have no edits to lose. Git still overwrites any ordinary tracked
 files that match the pathspec. A pathspec supplied by a direct Git listing
-of unmerged paths can delegate when Nah can verify that the consumer
+of unmerged paths can delegate when nah can verify that the consumer
 passes whole names and those names select only unmerged entries. Plain
 `xargs` splits names at spaces, and some `xargs -I` implementations collapse
 consecutive spaces. A quoted `IFS= read -r` loop preserves spaces in line
@@ -29,7 +29,7 @@ Other unresolved stage selections can reach the whole project and block.
 '''
 
 limits = '''
-Nah reads the repository before the command runs. It can carry that evidence
+nah reads the repository before the command runs. It can carry that evidence
 past a fetch or a clean branch change and credit a stash that must succeed
 before the discard. A patch can preserve unstaged edits when written to a new
 file the discard leaves available. A hard reset needs evidence that it keeps any staged changes
@@ -37,7 +37,7 @@ and that the landing tree leaves untracked and ignored work alone. Unreadable
 state and steps that can add unsaved work before
 the discard can block. A reset run in a subdirectory is judged by the whole
 repository. A file Git converts (a `text`, `eol` or `filter` attribute,
-`core.autocrlf`) counts as changed. Nah does
+`core.autocrlf`) counts as changed. nah does
 not read submodule working trees, so a forced deinit always
 blocks, as does a discard of a shell glob, whose reach Git cannot match. A
 reset mode or selection it cannot resolve delegates with a coverage gap.
@@ -135,11 +135,11 @@ why = "The worktree holds an ignored .env that the removal would delete."
 
 [[blocks]]
 row = "git-worktree-discard.switch-force-merge-delegates"
-why = "Git rejects -f with --merge. Nah checks the forced switch for lost local changes."
+why = "Git rejects -f with --merge. nah checks the forced switch for lost local changes."
 
 [[blocks]]
 row = "git-worktree-discard.rejected-git-checkout-f-no-merge-merge"
-why = "The final --merge conflicts with -f. Nah checks the forced checkout for lost local changes."
+why = "The final --merge conflicts with -f. nah checks the forced checkout for lost local changes."
 
 [[passes]]
 row = "git-hard-reset.clean-tree-delegates"
@@ -178,7 +178,7 @@ cause = "out-of-scope"
 
 [[passes]]
 row = "git-hard-reset.gh-repo-sync-local-force-unresolved"
-why = "Without a repository argument, Nah cannot tell which branch gh resets."
+why = "Without a repository argument, nah cannot tell which branch gh resets."
 cause = "unresolved"
 
 [[passes]]

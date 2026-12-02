@@ -4,6 +4,7 @@ use effinterp_proto::{BoundaryClass, BoundaryReason};
 
 use crate::builder::PlanBuilder;
 use crate::flow::FlowRef;
+use crate::shell::bash_variable::{BashShell, assign_startup_bash_default, startup_bash_reading};
 use crate::shell::lex::{ParamTransform, Seg, ShellSpan, WordTok};
 use crate::shell::shell_env::ShellEnv;
 use crate::shell::{PendingAssign, SHELL_INTERNAL_VARS, Shell, lex};
@@ -239,12 +240,23 @@ impl Shell<'_> {
                 .flatten()
                 .filter(|target| {
                     !env.arrays.contains_key(target)
-                        && env
-                            .vars
-                            .get(target)
-                            .is_none_or(|entry| !entry.script_set && !entry.script_may_set)
+                        && env.vars.get(target).is_none_or(|entry| {
+                            !entry.script_set
+                                && !entry.script_may_set
+                                && startup_bash_reading(target, entry).is_none()
+                        })
                 });
         parts.push(inherited.map_or(WordPart::Unknown, WordPart::Env));
+        // A shell that may not be bash assigns the default where it
+        // inherited BASH unset; bash keeps its own path.
+        if default.assign
+            && positional.is_none()
+            && is_plain_default_word(&default.word)
+            && let Some(entry) = env.vars.get_mut(name)
+            && startup_bash_reading(name, entry) == Some(BashShell::Possibly)
+        {
+            assign_startup_bash_default(entry, &default.word);
+        }
         if tok.segs.len() == 1 {
             if !default.word.is_empty() && default.quoted_literal.is_none() {
                 alts.push(default.word.clone());
@@ -253,7 +265,8 @@ impl Shell<'_> {
             if positional.is_none()
                 && let Some(entry) = env.vars.get(name)
             {
-                alts.extend(entry.may.iter().cloned());
+                // An empty value runs no command.
+                alts.extend(entry.may.iter().filter(|value| !value.is_empty()).cloned());
                 *unresolved_default_override |= entry.unresolved_default_override;
             }
         }
@@ -396,6 +409,14 @@ impl Shell<'_> {
         if !env.vars.contains_key(&name) && env.arrays.contains_key(&name) {
             return self.parameter_is_set(env, &name, None, colon);
         }
+        if env
+            .vars
+            .get(&name)
+            .and_then(|entry| startup_bash_reading(&name, entry))
+            == Some(BashShell::Certainly)
+        {
+            return Some(true);
+        }
         if env.unset.contains(&name) {
             return (!env.startup_may_set.contains(&name)).then_some(false);
         }
@@ -532,6 +553,14 @@ impl Shell<'_> {
                 None => Some(false),
             };
         }
+        if env
+            .vars
+            .get(name)
+            .and_then(|entry| startup_bash_reading(name, entry))
+            == Some(BashShell::Certainly)
+        {
+            return Some(true);
+        }
         if env.unset.contains(name) {
             return (!env.startup_may_set.contains(name)).then_some(false);
         }
@@ -558,6 +587,15 @@ impl Shell<'_> {
             None => Some(false),
         }
     }
+}
+
+/// Whether a parameter default word is literal text that needs no
+/// expansion or quote removal.
+fn is_plain_default_word(word: &str) -> bool {
+    !word.is_empty()
+        && word
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "/._-+:,@%".contains(c))
 }
 
 /// Shell-provided initial values prevent absence in the host snapshot from proving a name unset.

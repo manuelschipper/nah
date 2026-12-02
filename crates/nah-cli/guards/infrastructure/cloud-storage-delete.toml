@@ -16,7 +16,7 @@ and deleting a snapshot, a backup archive, or a retention run
 '''
 
 limits = '''
-Nah cannot see whether other copies of the backups exist. It cannot tell
+nah cannot see whether other copies of the backups exist. It cannot tell
 whether a bucket being torn down holds backups, and removing an empty bucket
 or directory is outside this rule. `restic prune`, Borg compact, and Kopia
 maintenance collect unreferenced data rather than deleting the backup set.
@@ -27,7 +27,7 @@ Cloud SQL keeps backups for a while after an instance is deleted, Spanner
 refuses to delete an instance that still has backups, and deleting an Azure
 SQL database keeps its point-in-time backups while deleting its server does
 not, leaving only long-term-retention backups where they were configured. An
-action, target kind, or mode Nah cannot resolve delegates with a coverage gap.
+action, target kind, or mode nah cannot resolve delegates with a coverage gap.
 '''
 
 default_reason = '''
@@ -61,7 +61,7 @@ why = "repo-delete removes the Borg repository; --force skips its checks."
 
 [[blocks]]
 row = "storage-backup-destroy.borg-repo-delete"
-why = "Nah retains the whole-repository deletion request when Borg rejects --yes."
+why = "nah retains the whole-repository deletion request when Borg rejects --yes."
 
 [[blocks]]
 row = "storage-backup-destroy.confirmation-pipe"
@@ -122,7 +122,7 @@ cause = "out-of-scope"
 
 [[passes]]
 row = "storage-boundary.opaque-delete-manifest-delegates"
-why = "Nah cannot read which keys objects.json lists."
+why = "nah cannot read which keys objects.json lists."
 cause = "unresolved"
 
 [[passes]]

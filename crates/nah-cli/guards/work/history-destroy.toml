@@ -7,7 +7,7 @@ This rule blocks immediate pruning of unreachable objects and immediate
 reflog expiry across all refs. Configuration that makes a plain `git gc`
 prune immediately counts too. It also blocks `git filter-repo --force`
 that bypasses the fresh-clone check. The `git filter-branch --force -- --all`
-example blocks when Git reports an earlier backup or Nah cannot establish
+example blocks when Git reports an earlier backup or nah cannot establish
 whether one exists. It is outside this rule when Git confirms there is no
 backup to overwrite.
 
@@ -17,9 +17,9 @@ when enabled.
 '''
 
 limits = '''
-Nah cannot tell whether unreachable commits still matter. It does not read
+nah cannot tell whether unreachable commits still matter. It does not read
 reflogs or unreachable objects, so immediate expiry across all refs and
-immediate pruning block regardless of what they would remove. Nah cannot
+immediate pruning block regardless of what they would remove. nah cannot
 tell a private feature branch from shared history, or a throwaway fresh clone,
 where forcing is safe, from the user's working repository. When it cannot
 tell which expiry or prune setting wins, or cannot resolve an operation's
@@ -95,7 +95,7 @@ why = "Whatever $DIR holds, --force bypasses the safety check."
 
 [[blocks]]
 row = "git-rewrite-force.empty-path-rename-delegates"
-why = "An empty rename is invalid. Nah still checks the forced history rewrite."
+why = "An empty rename is invalid. nah still checks the forced history rewrite."
 
 [[passes]]
 row = "git-history-rewrite.rebase-abort-delegates"

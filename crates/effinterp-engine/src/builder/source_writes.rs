@@ -125,10 +125,17 @@ impl PlanBuilder {
     }
 
     pub(super) fn writes_into_directory(&self, slot: u32) -> bool {
+        self.placed_entries(slot).is_some()
+    }
+
+    /// The entries the write in `slot` places into the directory it names,
+    /// when it is such a placement; an empty list leaves them unknown.
+    pub(super) fn placed_entries(&self, slot: u32) -> Option<&[ResourceExpr]> {
         self.source_writes
             .iter()
             .rev()
-            .any(|write| write.effect == Some(slot) && write.placed_entries.is_some())
+            .find(|write| write.effect == Some(slot) && write.placed_entries.is_some())
+            .and_then(|write| write.placed_entries.as_deref())
     }
 
     /// Record the exact bytes a file holds after the write effect in `slot`.

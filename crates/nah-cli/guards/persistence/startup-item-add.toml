@@ -9,12 +9,12 @@ Recursive removal of a parent counts. It also blocks literal code that
 downloads and runs a script when it is added to a user shell profile, using
 the same flow analysis as `untrusted-code/remote-script-run`. That includes
 text inserted by an in-place `sed` edit or a Python file write. When Python
-reads and rewrites the same profile, Nah can judge the literal text it adds
+reads and rewrites the same profile, nah can judge the literal text it adds
 or substitutes, including updates through an append handle that seeks to
-the start before reading. Nah also checks bytes copied by `cp` or `install` when it
+the start before reading. nah also checks bytes copied by `cp` or `install` when it
 can establish the source. It follows a literal
 Bash `PROMPT_COMMAND`, a zsh `precmd_functions` entry with a known function
-body, and a sourced file whose bytes Nah can read or establish at the end of
+body, and a sourced file whose bytes nah can read or establish at the end of
 the same call. Ordinary `PATH` and alias edits stay with
 `persistence/shell-profile-write`. Startup code,
 the code written into a user shell profile or into a `.pth` or
@@ -36,7 +36,7 @@ system shell profiles, cron directories and crontabs, `/etc/rc.local`,
 systemd unit and generator directories, and macOS `/Library/LaunchAgents`
 and `/Library/LaunchDaemons`.
 
-Where Nah keeps session memory (`nah docs runtimes`), it also blocks placing
+Where nah keeps session memory (`nah docs runtimes`), it also blocks placing
 flagged or uninspectable content at a path a scheduled launch in the session is
 waiting to run.
 
@@ -44,12 +44,12 @@ Service-manager and cron commands are `persistence/startup-service-change`.
 '''
 
 limits = '''
-Nah cannot tell a wanted startup file from a planted one. Profile content it cannot read
+nah cannot tell a wanted startup file from a planted one. Profile content it cannot read
 reports a coverage gap, without proving remote execution. Edits are analyzed
 as inserted fragments, without their unchanged surrounding shell syntax.
 Copies need known source bytes. Prompt hooks need a literal command or a
 registered function with a known body. When the call changes a sourced file,
-Nah needs a complete write whose order it can establish.
+nah needs a complete write whose order it can establish.
 Structured configurations need a readable command field in the written
 bytes or in the resulting file the engine can reconstruct. Code in runtime
 plugins and commands reached through a separate configuration include are

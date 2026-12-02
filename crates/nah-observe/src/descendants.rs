@@ -1,6 +1,6 @@
 //! Bounded descendant snapshots for recursive reads that can reach the network.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::ffi::OsString;
 use std::fs;
 use std::io;
@@ -9,6 +9,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use nah_proto::ctx::AbsolutePath;
+use nah_proto::labels::lexical_path::PathIdentity;
+use nah_proto::labels::sensitivity::path_may_carry_label;
 use nah_proto::observation::{
     DescendantObservation, IgnoredEntriesObservation, MAX_DESCENDANT_DEPTH, MAX_DESCENDANT_ENTRIES,
     MAX_DESCENDANT_PATH_BYTES, MAX_DESCENDANT_PATHS, ObservationFailure, PathKind, PathObservation,
@@ -23,11 +25,48 @@ use crate::io_paths::{absolute_from_path, is_reparse_point};
 use crate::path_facts::has_multiple_links;
 use crate::read_ahead::ReadAhead;
 
+/// The most entries a name-only search for labeled files reads, across
+/// every walk of one observation request, beyond where the walks stopped
+/// (`keep_labeled_files`): as many as the walks themselves take. It bounds
+/// a replayed or debug decision's search; an interactive decision's search
+/// usually ends earlier, at its `LabeledSearchStop`.
+const LABELED_FILE_SEARCH_ENTRIES: usize = MAX_DESCENDANT_ENTRIES;
+
+/// Where the name-only search for labeled files past a cut walk
+/// (`keep_labeled_files`) stops, so a decision keeps the rest of its
+/// evidence budget for its work after the observation. The search reads a
+/// directory per open, so its cost is mostly the system's, which no build
+/// optimizes, and the entry bound alone would let it spend most of an
+/// interactive decision's CPU time.
+#[derive(Clone, Copy, Debug)]
+pub enum LabeledSearchStop {
+    /// Once `clock`, the process CPU time, reads `at` or more.
+    Cpu {
+        clock: fn() -> Option<Duration>,
+        at: Duration,
+    },
+    /// Once the wall clock reaches the instant, on a host whose process
+    /// has no CPU clock.
+    Wall(Instant),
+}
+
+impl LabeledSearchStop {
+    fn reached(self) -> bool {
+        match self {
+            Self::Cpu { clock, at } => clock().is_none_or(|spent| spent >= at),
+            Self::Wall(at) => Instant::now() >= at,
+        }
+    }
+}
+
 /// The descendant entry and path-byte budget that every recursive read in one
-/// observation request draws from.
+/// observation request draws from, and the entries and the stop of the
+/// name-only search for labeled files past where a walk stopped.
 pub(crate) struct DescendantBudget {
     pub(crate) entries: usize,
     path_bytes: usize,
+    pub(crate) labeled_search_entries: usize,
+    labeled_search_stop: Option<LabeledSearchStop>,
 }
 
 impl Default for DescendantBudget {
@@ -35,6 +74,8 @@ impl Default for DescendantBudget {
         Self {
             entries: MAX_DESCENDANT_ENTRIES,
             path_bytes: MAX_DESCENDANT_PATH_BYTES,
+            labeled_search_entries: LABELED_FILE_SEARCH_ENTRIES,
+            labeled_search_stop: None,
         }
     }
 }
@@ -43,6 +84,15 @@ impl DescendantBudget {
     pub(crate) const fn exhausted(&self) -> bool {
         self.entries == 0 || self.path_bytes == 0
     }
+
+    /// This budget, whose labeled search ends at `stop` as well.
+    pub(crate) const fn with_labeled_search_stop(
+        mut self,
+        stop: Option<LabeledSearchStop>,
+    ) -> Self {
+        self.labeled_search_stop = stop;
+        self
+    }
 }
 
 #[cfg(test)]
@@ -50,14 +100,22 @@ impl DescendantBudget {
     pub(crate) fn limited(entries: usize) -> Self {
         Self {
             entries,
-            path_bytes: MAX_DESCENDANT_PATH_BYTES,
+            ..Self::default()
         }
     }
 
     pub(crate) fn limited_path_bytes(path_bytes: usize) -> Self {
         Self {
-            entries: MAX_DESCENDANT_ENTRIES,
             path_bytes,
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn limited_labeled_search(entries: usize, labeled_search_entries: usize) -> Self {
+        Self {
+            entries,
+            labeled_search_entries,
+            ..Self::default()
         }
     }
 }
@@ -108,7 +166,9 @@ impl Cutoff {
 }
 
 /// Snapshots the descendants below `path`; a snapshot cut short by the budget or
-/// an unreadable entry is marked incomplete rather than failing. An entry
+/// an unreadable entry is marked incomplete rather than failing. A walk the
+/// budget stops still lists, from the rest of the tree, the files whose path
+/// may carry a label (`keep_labeled_files`). An entry
 /// below `path` that another process removes while the walk runs is absent,
 /// not unreadable (`entry_vanished`). A directory
 /// `ignored` lists below `path` is not entered but named among the
@@ -206,6 +266,9 @@ pub(crate) fn observe_descendants(
     let mut asked_entries = 0;
     let entered =
         |visible_path: &Path| !ignored_below(visible_path, &visible_root, &ignored_directories);
+    // The directory, with its depth, whose entries the walk was reading when
+    // the budget stopped it.
+    let mut stopped_in = None;
     let out_of_time = |complete: &mut bool, unlisted: &mut bool, held: usize| {
         cutoff.held.store(held, Ordering::Relaxed);
         let expired = passed(cutoff.at());
@@ -325,6 +388,7 @@ pub(crate) fn observe_descendants(
                     if budget.entries == 0 {
                         complete = false;
                         unlisted = true;
+                        stopped_in = Some((physical_directory, visible_directory, depth));
                         break 'walk;
                     }
                     budget.entries -= 1;
@@ -359,6 +423,8 @@ pub(crate) fn observe_descendants(
                                     &mut complete,
                                     &mut unlisted,
                                 ) {
+                                    stopped_in =
+                                        Some((physical_directory, visible_directory, depth));
                                     break 'walk;
                                 }
                             }
@@ -379,6 +445,7 @@ pub(crate) fn observe_descendants(
                             if skipped.len() == MAX_DESCENDANT_PATHS || bytes > budget.path_bytes {
                                 complete = false;
                                 unlisted = true;
+                                stopped_in = Some((physical_directory, visible_directory, depth));
                                 break 'walk;
                             }
                             budget.path_bytes -= bytes;
@@ -411,6 +478,8 @@ pub(crate) fn observe_descendants(
                                     &mut complete,
                                     &mut unlisted,
                                 ) {
+                                    stopped_in =
+                                        Some((physical_directory, visible_directory, depth));
                                     break 'walk;
                                 }
                             }
@@ -443,6 +512,23 @@ pub(crate) fn observe_descendants(
             ahead.store(0, Ordering::Relaxed);
         },
     );
+    if let Some(stopped_in) = stopped_in {
+        let identity = PathIdentity::new(crate::io_paths::host_platform(), path.folds_case());
+        let directories = pending
+            .into_iter()
+            .map(|(physical, visible, ancestors)| (physical, visible, ancestors.len()))
+            .chain([stopped_in])
+            .collect();
+        keep_labeled_files(
+            directories,
+            identity,
+            &entered,
+            listings,
+            budget,
+            cutoff,
+            &mut paths,
+        );
+    }
 
     let snapshot = DescendantObservation::new(paths.into_iter().collect(), complete)
         .and_then(|descendants| descendants.with_links(links))
@@ -458,6 +544,112 @@ pub(crate) fn observe_descendants(
     } else {
         snapshot
     }
+}
+
+/// Keeps, from the part of a tree its walk did not reach, the files whose
+/// path may carry a label (`path_may_carry_label`), so a walk the budget
+/// stops still lists a secret anywhere below its root. The search reads
+/// names alone: no file's metadata, and no link followed, as the snapshot
+/// already counts every entry it omits. `directories` are those the walk
+/// had yet to read or read only in part, each with its visible path and
+/// depth; it passes over a directory the walk does not enter. It draws on
+/// the budget's labeled search entries, stops at the cutoff or the budget's
+/// labeled search stop, whichever comes first, and a file it keeps takes the
+/// room of a listed file that carries no label where the path budget has
+/// none left.
+fn keep_labeled_files(
+    mut directories: Vec<(PathBuf, PathBuf, usize)>,
+    identity: PathIdentity,
+    entered: &impl Fn(&Path) -> bool,
+    listings: &Listings,
+    budget: &mut DescendantBudget,
+    cutoff: &Cutoff,
+    paths: &mut BTreeSet<AbsolutePath>,
+) {
+    // A directory the walk had queued is also an entry of the one it
+    // stopped in, which the search reads again whole.
+    let mut searched = HashSet::new();
+    let stop = budget.labeled_search_stop;
+    let stopped = || passed(cutoff.at()) || stop.is_some_and(LabeledSearchStop::reached);
+    while let Some((physical_directory, visible_directory, depth)) = directories.pop() {
+        if budget.labeled_search_entries == 0 || stopped() {
+            return;
+        }
+        if depth >= MAX_DESCENDANT_DEPTH
+            || !searched.insert(visible_directory.clone())
+            || cfg!(windows)
+                && fs::symlink_metadata(&physical_directory)
+                    .is_ok_and(|metadata| is_reparse_point(&metadata))
+        {
+            continue;
+        }
+        let remaining = AtomicUsize::new(budget.labeled_search_entries);
+        let listed =
+            listings.read_directory(&physical_directory, &remaining, &stopped, cutoff.at());
+        // A read that fails partway has spent the entries it took.
+        budget.labeled_search_entries = remaining.load(Ordering::Relaxed);
+        let Ok(Listed { entries, .. }) = listed else {
+            continue;
+        };
+        for entry in entries.into_iter().flatten() {
+            let visible_path = visible_directory.join(&entry.name);
+            match entry.kind {
+                EntryKind::File => {
+                    let physical_path = physical_directory.join(&entry.name);
+                    let spellings = std::iter::once(&physical_path)
+                        .chain((physical_path != visible_path).then_some(&visible_path));
+                    for file in spellings {
+                        let Ok(file) = absolute_from_path(file) else {
+                            continue;
+                        };
+                        if path_may_carry_label(&file, identity)
+                            && !keep_labeled_file(file, identity, budget, paths)
+                        {
+                            return;
+                        }
+                    }
+                }
+                EntryKind::Directory if entered(&visible_path) => {
+                    directories.push((
+                        physical_directory.join(&entry.name),
+                        visible_path,
+                        depth + 1,
+                    ));
+                }
+                EntryKind::Directory | EntryKind::Symlink | EntryKind::Other => {}
+            }
+        }
+    }
+}
+
+/// Lists the labeled `file`, in place of listed files that carry no label
+/// where the snapshot has no room left; false where every listed file
+/// carries one.
+fn keep_labeled_file(
+    file: AbsolutePath,
+    identity: PathIdentity,
+    budget: &mut DescendantBudget,
+    paths: &mut BTreeSet<AbsolutePath>,
+) -> bool {
+    if paths.contains(&file) {
+        return true;
+    }
+    let bytes = file.as_str().len();
+    while paths.len() >= MAX_DESCENDANT_PATHS || bytes > budget.path_bytes {
+        let Some(unlabeled) = paths
+            .iter()
+            .rev()
+            .find(|listed| !path_may_carry_label(listed, identity))
+            .cloned()
+        else {
+            return false;
+        };
+        paths.remove(&unlabeled);
+        budget.path_bytes += unlabeled.as_str().len();
+    }
+    budget.path_bytes -= bytes;
+    paths.insert(file);
+    true
 }
 
 /// Whether the walk below `visible_root` passes over the directory at

@@ -30,11 +30,13 @@ use crate::value::unresolved_resource;
 use crate::word::Word;
 
 mod git_apply;
+mod git_bisect;
 mod git_checkout;
 mod git_clean;
 mod git_config;
 pub use git_config::git_config_settings;
 mod git_config_command;
+mod git_configured_programs;
 mod git_content_selection;
 mod git_fetch;
 mod git_history_rewrite;
@@ -599,27 +601,13 @@ impl CommandModel for Git {
                 );
                 let command_node =
                     builder.node(ProvenanceKind::Argument { index: sub_index }, &command_node);
-                let invokes_shell = git_runs_through_shell(source);
                 // Git runs a shell alias through its compiled-in SHELL_PATH
                 // (`/bin/sh` by default), not an `sh` found on PATH; an alias
                 // without shell syntax is exec'd directly and searched on PATH.
-                let mut argv = if invokes_shell {
-                    vec![
-                        Word::literal("/bin/sh"),
-                        Word::literal("-c"),
-                        // Git appends "$@" only when extra arguments are supplied.
-                        Word::literal(if base.len() > sub_index as usize + 1 {
-                            format!("{source} \"$@\"")
-                        } else {
-                            source.to_string()
-                        }),
-                        Word::literal(source),
-                    ]
-                } else {
-                    vec![Word::literal(source)]
-                };
-                let mut provenance = vec![vec![model_node, alias_node, command_node]; argv.len()];
-                argv.extend_from_slice(&base[sub_index as usize + 1..]);
+                let forwarded = &base[sub_index as usize + 1..];
+                let argv = git_run_command_argv(source, forwarded.to_vec());
+                let mut provenance =
+                    vec![vec![model_node, alias_node, command_node]; argv.len() - forwarded.len()];
                 for index in sub_index as usize + 1..base.len() {
                     provenance.push(
                         alias_provenance
@@ -656,8 +644,13 @@ impl CommandModel for Git {
                     )
                     .cwd(cwd, None)
                     .runtime_cwd(toplevel.as_deref())
+                    // The alias's commands receive the `-c` settings in
+                    // GIT_CONFIG_PARAMETERS, as every command Git runs does.
                     .environment(
-                        [("GIT_PREFIX".to_string(), None)].into(),
+                        git_configured_programs::command_parameters_environment(&globals)
+                            .into_iter()
+                            .chain([("GIT_PREFIX".to_string(), None)])
+                            .collect(),
                         Default::default(),
                         Default::default(),
                     )
@@ -1031,6 +1024,29 @@ fn git_runs_through_shell(source: &str) -> bool {
     ])
 }
 
+/// The argv git's run-command starts for the command `source` with `args`
+/// under `use_shell` (run-command.c `prepare_shell_cmd`): `/bin/sh -c`
+/// with `source` as `$0`, adding `"$@"` only when there are arguments, when
+/// [`git_runs_through_shell`]; otherwise `source` itself as the program.
+fn git_run_command_argv(source: &str, args: Vec<Word>) -> Vec<Word> {
+    let mut argv = if git_runs_through_shell(source) {
+        vec![
+            Word::literal("/bin/sh"),
+            Word::literal("-c"),
+            Word::literal(if args.is_empty() {
+                source.to_string()
+            } else {
+                format!("{source} \"$@\"")
+            }),
+            Word::literal(source),
+        ]
+    } else {
+        vec![Word::literal(source)]
+    };
+    argv.extend(args);
+    argv
+}
+
 fn alias_context<'a>(
     ctx: &'a InvocationCtx<'a>,
     argv: &'a [Word],
@@ -1128,6 +1144,7 @@ fn dispatch_invocation(
     }
     let first_effect = builder.effects_len();
     dispatch(builder, sub, &sub_ctx);
+    git_configured_programs::configured_programs(builder, sub, &sub_ctx);
     if unmodeled_option.get() {
         git_argument_rejection(
             builder,
@@ -1487,6 +1504,35 @@ impl SubCtx<'_> {
             operation,
             resource,
             attributes,
+        )
+    }
+
+    /// A filesystem effect on the entry a path operand names exactly, as
+    /// the source of a rename is named: the request is that entry, not a
+    /// selection the command may widen.
+    fn exact_filesystem_path_effect(
+        &self,
+        builder: &mut PlanBuilder,
+        index: u32,
+        path: &Word,
+        operation: &str,
+        attributes: Attrs,
+    ) -> Option<u32> {
+        let provenance = vec![fs_arg_node(builder, self.ctx, index, path), self.model_node];
+        builder.path_operand_effect(
+            Effect {
+                request_assurance: effinterp_proto::RequestAssurance::Exact,
+                id: Default::default(),
+                operation: Operation::new(operation),
+                resource: resolve_fs_word(path, self.cwd.as_deref()),
+                attributes,
+                modality: Modality::May,
+                realm: effinterp_proto::ExecutionRealm::Host,
+                condition: None,
+                execution: effinterp_proto::ExecutionNodeRef(0),
+                provenance,
+            },
+            path,
         )
     }
 
@@ -2202,6 +2248,7 @@ fn dispatch(builder: &mut PlanBuilder, sub: &str, s: &SubCtx) {
                 s.hooks_boundary(builder);
             }
         }
+        "bisect" => git_bisect::bisect(builder, s),
         "symbolic-ref" => git_ref_update::symbolic_ref(builder, s),
         "notes" => git_message::notes(builder, s),
         "commit-tree" => git_message::commit_tree(builder, s),

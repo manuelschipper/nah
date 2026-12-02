@@ -367,7 +367,7 @@ pub(super) fn tokenize(
     };
     if stop.is_some() {
         if compile_time_word(unlexed) {
-            return Err("Perl source Nah cannot lex may declare compile-time code or subs".into());
+            return Err("Perl source nah cannot lex may declare compile-time code or subs".into());
         }
         let mut depth = 0i64;
         let mut complete = 0;

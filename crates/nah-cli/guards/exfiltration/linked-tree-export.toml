@@ -25,13 +25,13 @@ sends nothing and is not blocked.
 '''
 
 limits = '''
-Nah reads the links on disk before the call runs, so a link the same call
+nah reads the links on disk before the call runs, so a link the same call
 creates, a hard link, or a mount is not seen. A folder the command names
 that is itself a link counts as named. A content search such as `grep -R`
 prints matched lines, not the tree. An exclusion the command's model does
 not state, such as `zip -x`, is not seen, so the call still blocks. An
 archive or upload made by a program
-Nah cannot read as following links, such as Python's `tarfile`, `7z`,
+nah cannot read as following links, such as Python's `tarfile`, `7z`,
 `rclone -L`, `gcloud storage cp` or `find -L ... | zip -@`, delegates. An
 archive made in an earlier call is not remembered as carrying the folder,
 so uploading it later is judged as an ordinary file.
@@ -39,7 +39,7 @@ so uploading it later is judged as an ordinary file.
 
 default_reason = '''
 It is off by default because what leaves need not be private: whether
-the linked folder holds anything sensitive is context Nah cannot establish,
+the linked folder holds anything sensitive is context nah cannot establish,
 and deliberately shipping a project whose data folder links to a shared
 dataset is ordinary work. The trigger is still narrow, a link out of both
 the named folder and the project in a command that follows it, and the fix

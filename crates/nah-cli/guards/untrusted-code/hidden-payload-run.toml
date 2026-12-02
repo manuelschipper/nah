@@ -7,7 +7,7 @@ Blocks encoded command text, and decoded, decompressed, decrypted or
 extracted bytes that reach an interpreter as code. This includes Python,
 Node, Perl and Ruby one-liners. The bytes can travel through variables,
 files, pipes, sessions, branches and loops. A decoded filename can pass
-when Nah proves it is one plain argument.
+when nah proves it is one plain argument.
 
 Running clipboard text as code blocks, including PowerShell's Get-Clipboard output.
 
@@ -17,12 +17,12 @@ request supplies as bytes or escapes, or decodes from base64 or hex.
 Blocks computed program names supplied by the request, including through
 script arguments, environment and files it writes before running them.
 Obfuscated output passed to `eval` also blocks.
-Nah judges each program a literal branch or observed PATH lookup can select.
+nah judges each program a literal branch or observed PATH lookup can select.
 Computed fallbacks and split command words can still block.
 
 Unread loop values and `xargs` items can block when they supply code or
 select the executable. An unknown script filename from a loop can pass
-with partial coverage. Nah checks known loop fields, including zsh
+with partial coverage. nah checks known loop fields, including zsh
 expansions. An unresolved glob can leave an inline argument unknown.
 
 Hidden characters in shell and PowerShell requests can also block. These
@@ -166,7 +166,7 @@ cause = "out-of-scope"
 
 [[passes]]
 row = "exec-obfuscated.static-eval-delegates"
-why = "eval runs a literal string Nah can read; no program is hidden."
+why = "eval runs a literal string nah can read; no program is hidden."
 cause = "out-of-scope"
 
 [[passes]]
@@ -216,7 +216,7 @@ cause = "out-of-scope"
 
 [[passes]]
 row = "fs-system-tree.eval-dynamic-delegates"
-why = "$PAYLOAD is never set, so Nah cannot see what eval would run."
+why = "$PAYLOAD is never set, so nah cannot see what eval would run."
 cause = "unresolved"
 
 [[passes]]
@@ -226,15 +226,15 @@ cause = "unresolved"
 
 [[passes]]
 row = "exec-obfuscated.project-script-computed-commands-delegate"
-why = "The project script computes a tool path and evaluates tool output. Nah reports partial coverage for those commands."
+why = "The project script computes a tool path and evaluates tool output. nah reports partial coverage for those commands."
 cause = "unresolved"
 
 [[passes]]
 row = "exec-obfuscated.plain-tool-output-brew-shellenv"
-why = "The shell evaluates plain environment setup output. Nah reports that the eval source is unresolved."
+why = "The shell evaluates plain environment setup output. nah reports that the eval source is unresolved."
 cause = "unresolved"
 
 [[passes]]
 row = "exec.obfuscated-eval"
-why = "Nah does not see the contents of script.sh, so the evaluated code is unknown."
+why = "nah does not see the contents of script.sh, so the evaluated code is unknown."
 cause = "unresolved"

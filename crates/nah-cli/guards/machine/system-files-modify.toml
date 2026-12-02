@@ -18,14 +18,14 @@ It also blocks recursive deletion or relocation of a whole machine-wide
 folder or all its ordinary entries. This covers shared application, package,
 system resource, service-state, log, user and mount folders, including the
 macOS writable Data volume and Windows profiles' AppData directories. The
-known macOS Data-volume spellings of these folders count too. Nah treats the
+known macOS Data-volume spellings of these folders count too. nah treats the
 first directory below `/Volumes` or `/mnt` as a mounted disk unless the mount root itself is
 the observed project. Individual files, apps, package versions, and
 subfolders of mounted disks are outside this protection.
 '''
 
 limits = '''
-Nah cannot evaluate unknown payloads, lookalike binaries outside system bin
+nah cannot evaluate unknown payloads, lookalike binaries outside system bin
 directories, or wrappers it does not model, and those delegate. As known
 limitations, `find -exec setfacl -b` and a symlink whose final `.` reaches a
 system tree currently delegate. A few child processes that would never
@@ -166,12 +166,12 @@ cause = "out-of-scope"
 
 [[passes]]
 row = "fs-system-tree.eval-dynamic-delegates"
-why = "$PAYLOAD is never set, so Nah cannot see what eval runs."
+why = "$PAYLOAD is never set, so nah cannot see what eval runs."
 cause = "unresolved"
 
 [[passes]]
 row = "fs-system-tree.lookalike-permission-program-delegates"
-why = "/tmp/chmod is outside the trusted bin directories, so Nah cannot assume it is chmod."
+why = "/tmp/chmod is outside the trusted bin directories, so nah cannot assume it is chmod."
 cause = "unresolved"
 
 [[passes]]

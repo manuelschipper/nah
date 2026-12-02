@@ -12,8 +12,8 @@
 //! already ordered by its ledger's lock, and each append is one whole-line
 //! write. A state that cannot be read fails like an unreadable ledger.
 //! The root rotation job starts each new file with the newest state of each
-//! session recorded in the last [`CARRIED_SESSION_DAYS`] days
-//! ([`carried_session_memory`]).
+//! session recorded in the last `CARRIED_SESSION_DAYS` days
+//! (`carried_session_memory`).
 //!
 //! The account can still add a line, as its hook must, and a line it adds
 //! for a session becomes that session's state. It cannot change or remove
@@ -23,15 +23,18 @@ use std::path::PathBuf;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 use std::time::Instant;
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use serde::{Deserialize, Serialize};
 
 use super::ledger::{Row, SessionState};
 
 /// How long the rotation job keeps carrying an idle session's state.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub(crate) const CARRIED_SESSION_DAYS: u64 = 30;
 
 /// One line of the append-only session memory. `session` comes first, so a
 /// reader finds a session's lines by their first bytes.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 #[derive(Deserialize, Serialize)]
 struct MemoryLine<Rows, State> {
     session: String,
@@ -174,6 +177,7 @@ impl AppendOnlySessionMemory {
 /// [`CARRIED_SESSION_DAYS`] of `now` (Unix seconds), without its rows, in
 /// the order they were written. Lines that do not parse are left behind
 /// in the archive.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub(crate) fn carried_session_memory(bytes: &[u8], now: u64) -> Vec<u8> {
     let oldest = now.saturating_sub(CARRIED_SESSION_DAYS * 86_400);
     let mut newest = std::collections::BTreeMap::new();

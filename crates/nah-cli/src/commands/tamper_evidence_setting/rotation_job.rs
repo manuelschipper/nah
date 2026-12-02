@@ -73,12 +73,12 @@ impl RotationJobHost {
                 (
                     self.directory.join(ROTATION_SERVICE),
                     format!(
-                        "# Written by `nah tamper-evidence on`; removed by `nah tamper-evidence off`.\n[Unit]\nDescription=Rotate Nah's append-only decision logs and session memory\n\n[Service]\nType=oneshot\nExecStart=\"{program}\" tamper-evidence rotate\n"
+                        "# Written by `nah tamper-evidence on`; removed by `nah tamper-evidence off`.\n[Unit]\nDescription=Rotate nah's append-only decision logs and session memory\n\n[Service]\nType=oneshot\nExecStart=\"{program}\" tamper-evidence rotate\n"
                     ),
                 ),
                 (
                     self.directory.join(ROTATION_TIMER),
-                    "# Written by `nah tamper-evidence on`; removed by `nah tamper-evidence off`.\n[Unit]\nDescription=Rotate Nah's append-only records daily\n\n[Timer]\nOnCalendar=daily\nPersistent=true\n\n[Install]\nWantedBy=timers.target\n".to_owned(),
+                    "# Written by `nah tamper-evidence on`; removed by `nah tamper-evidence off`.\n[Unit]\nDescription=Rotate nah's append-only records daily\n\n[Timer]\nOnCalendar=daily\nPersistent=true\n\n[Install]\nWantedBy=timers.target\n".to_owned(),
                 ),
             ]
         }

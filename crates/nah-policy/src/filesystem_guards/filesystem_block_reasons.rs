@@ -126,7 +126,7 @@ pub(crate) fn filesystem_effects_reason(
             "work/project-delete" => "Whatever is not pushed elsewhere cannot be recovered",
             _ if system => "It can break this computer and cannot be undone",
             _ if changes[0].1.starts_with(UNRESOLVED_TARGET) => {
-                "Nah cannot tell what would be lost. Name the path in the command so Nah can judge the delete"
+                "nah cannot tell what would be lost. Name the path in the command so nah can judge the delete"
             }
             _ => "The files could be lost permanently",
         },
@@ -148,7 +148,7 @@ pub(crate) fn filesystem_effects_reason(
 }
 
 /// The target phrase in the reason for an unresolved tree delete.
-const UNRESOLVED_TARGET: &str = "a folder whose path Nah could not work out";
+const UNRESOLVED_TARGET: &str = "a folder whose path nah could not work out";
 
 /// What the shell spelled for an unresolved delete's target, as the reason
 /// may show it: the parameters its operand word names, such as `$D` or

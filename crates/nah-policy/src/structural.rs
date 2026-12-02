@@ -121,7 +121,7 @@ fn fact_blocks(
                             && tier == NahProtectionTier::Critical
                             && labels.unlisted_archive_at_nah_install
                         {
-                            block.reason = Some("this archive could replace the Nah executable because Nah could not verify what it would extract. If the installation is intended, the operator can verify and name the specific file to extract, or extract elsewhere and move only the verified file. Leave Nah's executable in place");
+                            block.reason = Some("this archive could replace the nah executable because nah could not verify what it would extract. If the installation is intended, the operator can verify and name the specific file to extract, or extract elsewhere and move only the verified file. Leave nah's executable in place");
                         }
                         block
                     })

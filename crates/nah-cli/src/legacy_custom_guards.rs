@@ -121,7 +121,7 @@ impl StoppedCustomGuards {
     /// The full notice: which guards stopped and what the operator should do.
     pub(crate) fn notice(&self) -> String {
         let mut notice =
-            "Nah 2.0 no longer runs custom guards, so the blocks of these guards nah 1.x ran no longer apply:\n"
+            "nah 2.0 no longer runs custom guards, so the blocks of these guards nah 1.x ran no longer apply:\n"
                 .to_owned();
         match &self.guards {
             Some(guards) => {
@@ -149,7 +149,7 @@ impl StoppedCustomGuards {
     pub(crate) fn banner(&self) -> String {
         match &self.guards {
             Some(guards) => format!(
-                "Nah 2.0 no longer runs custom guards; the blocks of these nah 1.x guards no longer apply: {}. See `nah guards`.",
+                "nah 2.0 no longer runs custom guards; the blocks of these nah 1.x guards no longer apply: {}. See `nah guards`.",
                 guards
                     .iter()
                     .map(|guard| guard.name.as_str())
@@ -157,7 +157,7 @@ impl StoppedCustomGuards {
                     .join(", ")
             ),
             None => format!(
-                "Nah 2.0 no longer runs custom guards; the blocks of the nah 1.x guards {} lists no longer apply. See `nah guards`.",
+                "nah 2.0 no longer runs custom guards; the blocks of the nah 1.x guards {} lists no longer apply. See `nah guards`.",
                 self.activations.display()
             ),
         }

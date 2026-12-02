@@ -23,7 +23,7 @@ covers other unresolved operands.
 
 default_reason = '''
 It is off by default because server and container cleanup routinely deletes
-service folders whose value Nah cannot establish. Turn this rule on with
+service folders whose value nah cannot establish. Turn this rule on with
 `nah rule on machine/outside-home-delete` to block those deletes. The system
 and home folder rules apply independently.
 '''

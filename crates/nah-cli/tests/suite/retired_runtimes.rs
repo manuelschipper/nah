@@ -42,7 +42,7 @@ fn run_hook(home: &Path, runtime: &str, event: &Value) -> std::process::Output {
 /// that Nah no longer checks it.
 #[test]
 fn a_retired_runtimes_hook_lets_every_call_go_on_and_says_so_once_per_session() {
-    let notice = "Nah 2.0 no longer supports";
+    let notice = "nah 2.0 no longer supports";
     for (runtime, pre_call, post_call, said_code) in [
         (
             "amp",

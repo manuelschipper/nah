@@ -35,6 +35,7 @@ mod staged_after;
 mod user_homes;
 
 pub use bounded::observe_within_deadline;
+pub use descendants::LabeledSearchStop;
 pub use git_state::{
     git_filter_drivers_disabled, git_moves_logged, git_reflog_objects, git_unproven_by_index,
     spelled_as_listed,
@@ -180,6 +181,7 @@ pub struct DecisionObservation {
     git: PathBuf,
     wait: GitWait,
     facts: DecisionFacts,
+    labeled_search_stop: Option<LabeledSearchStop>,
 }
 
 #[derive(Default)]
@@ -201,7 +203,15 @@ impl DecisionObservation {
                 deadline: Some(deadline),
             },
             facts: DecisionFacts::default(),
+            labeled_search_stop: None,
         }
+    }
+
+    /// This observation, whose name-only search for labeled files past a
+    /// cut walk also ends at `stop`.
+    pub fn with_labeled_search_stop(mut self, stop: LabeledSearchStop) -> Self {
+        self.labeled_search_stop = Some(stop);
+        self
     }
 
     /// This observation, taking a directory `listings` read whole rather
@@ -228,13 +238,15 @@ impl DecisionObservation {
         let git = self.git.clone();
         let wait = self.wait;
         let mut facts = std::mem::take(&mut self.facts);
+        let labeled_search_stop = self.labeled_search_stop;
         let deadline = self.wait.deadline.expect("a decision's deadline");
         let answered = bounded::run_bounded(deadline + bounded::OVERRUN, move || {
             let observed = fulfill_with_git_and_budget(
                 &asked,
                 &git,
                 wait,
-                descendants::DescendantBudget::default(),
+                descendants::DescendantBudget::default()
+                    .with_labeled_search_stop(labeled_search_stop),
                 &mut facts,
                 ASSEMBLY_COST,
             );

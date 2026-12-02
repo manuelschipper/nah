@@ -14,13 +14,13 @@ access, such as `chmod 644` on files or `chmod -R u+w`, destroys nothing and
 delegates.
 
 Deleting `.git` or a direct entry in it, or moving `.git` aside, delegates when
-Nah can establish that the same call cloned the repository into a previously
+nah can establish that the same call cloned the repository into a previously
 absent directory and has added no work to its Git data. The move destination
 is still checked for existing Git data.
 '''
 
 limits = '''
-Nah cannot resolve a path written by a program whose behavior it does not
+nah cannot resolve a path written by a program whose behavior it does not
 trust, or a move whose destination it cannot follow. Those calls delegate with
 a coverage gap.
 '''

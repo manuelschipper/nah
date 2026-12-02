@@ -10,13 +10,13 @@ an executable regular file's privileged mode.
 '''
 
 limits = '''
-Nah needs a mode that sets at least one of the special bits. When a mode
+nah needs a mode that sets at least one of the special bits. When a mode
 change leaves the execute bits unknown, it treats the target as possibly
-executable. A nonrecursive change to a directory Nah can identify can still
+executable. A nonrecursive change to a directory nah can identify can still
 set group inheritance, including a directory the call establishes first.
 A missing parent directory that `mkdir -p` establishes in the same call also
-qualifies when Nah can rule out a replacement before the mode change.
-For extraction, Nah needs a bounded listing of a local tar archive and must
+qualifies when nah can rule out a replacement before the mode change.
+For extraction, nah needs a bounded listing of a local tar archive and must
 be able to determine which members the command extracts. An earlier step
 that could rewrite the archive makes its pre-call listing unusable.
 '''

@@ -496,12 +496,12 @@ mod tests {
         // The carried session keeps the records non-empty, so each day
         // rotates; only the newest 30 archives stay.
         for day in 1..=31 {
-            let stamp = format!("202612{day:02}T031500Z");
+            let stamp = format!("202701{day:02}T031500Z");
             rotate_managed_records(&host, &accounts, &stamp, now).unwrap();
         }
         let archives = archive_directories(&host, &accounts[0]);
         assert_eq!(archives.len(), RETAINED_ARCHIVES);
-        assert!(archives[0].ends_with("agent.20261202T031500Z"));
+        assert!(archives[0].ends_with("agent.20270102T031500Z"));
 
         let stopped = stop_managed_records(&host, &accounts).unwrap();
         assert!(

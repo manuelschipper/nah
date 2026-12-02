@@ -56,7 +56,10 @@
   whether a pattern matches some file and no entry holding files below it,
   so deleting its entries empties the folder (`takes_matched_entries_whole` in
   `bridge/guard_host_facts.rs`, read by `machine/home-folder-modify`). In `bridge/`,
-  `label_propagation.rs` propagates sensitivity, `observed_labels.rs` serves
+  `label_propagation.rs` propagates sensitivity, including to a moved
+  file's destination, `moved_tree_delete.rs` adds a move's source to the
+  reach of a later delete of where it landed (`reach_moved_sources`),
+  `observed_labels.rs` serves
   the labels the matcher reads, `git_content_selection.rs` binds Git content
   selections to observed filenames, decides when an earlier change leaves
   a `git add` selection as observed (`change_leaves_add_candidates`) and
@@ -357,7 +360,11 @@
   module its `dispatch` arm calls, in a function named for the subcommand
   (`gc`, `reflog`, `history_rewrite`); a few short arms (`commit`, `init`,
   `clone`, and `merge`/`cherry-pick`/`revert`/`am`/`apply`) stay inline, and
-  the `config` arm calls `git/git_config_command.rs`. Git command plan tests live in the engine suite `git_models` (`git_apply` covers patch application).
+  the `config` arm calls `git/git_config_command.rs`. After `dispatch`,
+  `git/git_configured_programs.rs` (`configured_programs`) launches what
+  the call's settings make Git start: the fsmonitor hook, external diff,
+  editors, ssh command and credential helpers, each through
+  `git_run_command_argv`. Git command plan tests live in the engine suite `git_models` (`git_apply` covers patch application).
 - The `find` command model enters at `crates/effinterp-engine/src/models/find.rs` (`Find::apply`), with plan tests in `crates/effinterp-engine/tests/suite/sysutil_models.rs`.
 - Docker, Podman, Compose and nerdctl dispatch from `crates/effinterp-engine/src/models/container.rs`. Plan tests live in the engine's `tests/suite/{docker_realm,realms,subprocess_models}.rs`.
 - Build command models register at `crates/effinterp-engine/src/models/build.rs` (`build_models`). Engine tests in `tests/suite/{nesting,cargo_install,runtime_selection}.rs` cover target execution, Cargo package effects, and build hooks.

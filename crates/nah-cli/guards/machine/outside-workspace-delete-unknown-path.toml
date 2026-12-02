@@ -1,9 +1,9 @@
-summary = "Blocks a recursive delete of a folder taken from input or a script's arguments, which Nah could not work out."
+summary = "Blocks a recursive delete of a folder taken from input or a script's arguments, which nah could not work out."
 
 replaces = []
 
 description = '''
-This rule stops a recursive delete whose folder comes from where Nah cannot
+This rule stops a recursive delete whose folder comes from where nah cannot
 read it: standard input, a script's arguments, Python's `sys.argv` and
 argparse, or Perl and Ruby backticks. That folder may lie anywhere, outside
 the project included. A folder another program in the call prints is
@@ -11,7 +11,7 @@ the project included. A folder another program in the call prints is
 '''
 
 limits = '''
-Nah cannot know what a script will be given. A make recipe line with an
+nah cannot know what a script will be given. A make recipe line with an
 unread variable is not seen.
 '''
 
@@ -24,7 +24,7 @@ outside the project.
 
 kind = "mistake"
 
-next_step = "Write the folder's path in the command so Nah can judge the delete."
+next_step = "Write the folder's path in the command so nah can judge the delete."
 
 passes = []
 

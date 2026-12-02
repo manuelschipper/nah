@@ -63,6 +63,13 @@ pub(super) struct FilesystemState {
     /// destination or a directory above a member it names
     /// ([`Budget::note_extracted_entry`]).
     extracted_entries: BTreeSet<String>,
+    /// Where a modeled rename put an entry, with the path it came from
+    /// ([`Budget::note_moved_entry`]).
+    moved_entries: BTreeMap<String, String>,
+    /// Names the host showed missing that a modeled recursive copy wrote,
+    /// as `cp -r src dest` makes: the copy may have put a directory there
+    /// and entries beneath it ([`Budget::note_copied_tree`]).
+    copied_trees: BTreeSet<String>,
     /// How many steps the analysis could not model on the host filesystem;
     /// any of them may have written anywhere.
     unmodeled_steps: usize,
@@ -104,6 +111,8 @@ impl FilesystemState {
         self.written_unknown |= other.written_unknown;
         self.extracted_trees.extend(other.extracted_trees);
         self.extracted_entries.extend(other.extracted_entries);
+        self.moved_entries.extend(other.moved_entries);
+        self.copied_trees.extend(other.copied_trees);
         self.unmodeled_steps = self.unmodeled_steps.max(other.unmodeled_steps);
         self.unread_steps = self.unread_steps.max(other.unread_steps);
     }
@@ -279,6 +288,64 @@ impl Budget {
         });
     }
 
+    /// Record that a modeled recursive copy wrote `path`, which the host
+    /// showed missing.
+    pub(crate) fn note_copied_tree(&self, path: &str) {
+        let path = path.trim_end_matches('/').to_string();
+        self.mutate_filesystem(|state| {
+            state.copied_trees.insert(path.clone());
+        });
+    }
+
+    /// Whether a modeled recursive copy may have created an entry at `path`
+    /// that the host did not show: the copy's destination or an entry
+    /// beneath it.
+    pub(crate) fn may_be_copied(&self, path: &str) -> bool {
+        let path = path.trim_end_matches('/');
+        self.filesystem_observations
+            .filesystem
+            .borrow()
+            .copied_trees
+            .iter()
+            .any(|tree| path == tree || path.starts_with(&format!("{tree}/")))
+    }
+
+    /// Record that a modeled rename put the entry it found at `source` at
+    /// `path`.
+    pub(crate) fn note_moved_entry(&self, path: &str, source: &str) {
+        let path = path.trim_end_matches('/').to_string();
+        let source = source.trim_end_matches('/').to_string();
+        self.mutate_filesystem(|state| {
+            state.moved_entries.insert(path.clone(), source.clone());
+        });
+    }
+
+    /// Whether a modeled rename has put any entry anywhere.
+    pub(crate) fn has_moved_entries(&self) -> bool {
+        !self
+            .filesystem_observations
+            .filesystem
+            .borrow()
+            .moved_entries
+            .is_empty()
+    }
+
+    /// The path a modeled rename took the entry now at `path` from, while
+    /// no later change reached `path`. The host's fact about that source,
+    /// as the invocation found it, describes the entry.
+    pub(crate) fn moved_entry_source(&self, path: &str) -> Option<String> {
+        let source = self
+            .filesystem_observations
+            .filesystem
+            .borrow()
+            .moved_entries
+            .get(path.trim_end_matches('/'))
+            .cloned()?;
+        self.observation_invalidated(path)
+            .is_none()
+            .then_some(source)
+    }
+
     /// Record that a modeled extraction may have created the entry `path`.
     pub(crate) fn note_extracted_entry(&self, path: &str) {
         let path = path.trim_end_matches('/').to_string();
@@ -369,6 +436,64 @@ impl Budget {
         self.observe(ObservationQuery::Path {
             path: path.to_string(),
         })
+    }
+
+    /// The host's initial fact about `path` where the only modeled change
+    /// there is a plain directory creation, as `mkdir` makes, and every
+    /// change above it is one too. That fact still says what a use meets: a
+    /// name the host showed missing now holds the new, real directory, and
+    /// any other entry is as the host showed it, since `mkdir` changes no
+    /// entry that exists (`mkdir -p` succeeds on a directory or a link to
+    /// one; plain `mkdir` fails). A name with such a creation beneath it and
+    /// no change of its own counts too: a directory was made inside it, so
+    /// where the host showed it missing, `mkdir -p` made it on the way.
+    /// `None` where any other change reaches `path`, which
+    /// [`Self::observe_path`] then refuses as stale: a modeled write at or
+    /// above it, which a copy can make as a link or a directory before
+    /// `mkdir` runs, or an extraction that may have put an entry there.
+    pub(crate) fn observe_created_directory(&self, path: &str) -> Option<ObservationOutcome> {
+        {
+            let removals_kept = self.filesystem_observations.removals_kept.get();
+            let filesystem = self.filesystem_observations.filesystem.borrow();
+            let created = &filesystem.created_directories;
+            let beneath = format!("{}/", path.trim_end_matches('/'));
+            let made = created.contains(path)
+                || !filesystem.topology_mutations.contains(path)
+                    && created
+                        .iter()
+                        .any(|directory| directory.starts_with(&beneath));
+            let changed_above = filesystem.topology_mutations.iter().any(|mutated| {
+                mutated != path
+                    && !created.contains(mutated)
+                    && !(removals_kept && filesystem.removed_entries.contains(mutated))
+                    && path.starts_with(&format!("{}/", mutated.trim_end_matches('/')))
+            });
+            let pattern_reaches =
+                filesystem
+                    .pattern_mutations
+                    .iter()
+                    .any(|(directory, name, change)| {
+                        !(removals_kept && *change == TopologyChange::Removes)
+                            && pattern_mutation_reaches(directory, name, path)
+                    });
+            let written = filesystem.written_unknown
+                || filesystem.written_paths.iter().any(|written| {
+                    path == written
+                        || path.starts_with(&format!("{}/", written.trim_end_matches('/')))
+                });
+            if filesystem.topology_unknown || !made || changed_above || pattern_reaches || written {
+                return None;
+            }
+        }
+        if self.may_be_extracted(path) {
+            return None;
+        }
+        Some(self.observe_initial(
+            ObservationQuery::Path {
+                path: path.to_string(),
+            },
+            self.effect_observation_requests(),
+        ))
     }
 
     /// Ask for a bounded group of exact Windows executable candidates in one
