@@ -27,6 +27,26 @@ use crate::plan::Plan;
 
 /// Check every semantic invariant of a v1 plan, accumulating all violations.
 pub fn validate_plan(plan: &Plan) -> Result<(), Vec<ValidationError>> {
+    validate_plan_against(plan, plan.expected_effect_ids().ok().as_deref())
+}
+
+/// Stamp a plan's effect IDs, then check every semantic invariant: the same
+/// result as `Plan::stamp_effect_ids` followed by [`validate_plan`], deriving
+/// each effect ID once instead of again to compare it with the stamped one.
+pub fn stamp_and_validate_plan(plan: &mut Plan) -> Result<(), Vec<ValidationError>> {
+    let ids = plan.expected_effect_ids()?;
+    for (effect, id) in plan.effects.iter_mut().zip(&ids) {
+        effect.id = id.clone();
+    }
+    validate_plan_against(plan, Some(&ids))
+}
+
+/// `expected_ids` are the effect IDs the plan's effects derive, when every
+/// effect names an existing execution.
+fn validate_plan_against(
+    plan: &Plan,
+    expected_ids: Option<&[crate::EffectId]>,
+) -> Result<(), Vec<ValidationError>> {
     let mut errors = Vec::new();
 
     if plan.schema != SCHEMA_V1 {
@@ -55,7 +75,7 @@ pub fn validate_plan(plan: &Plan) -> Result<(), Vec<ValidationError>> {
         errors.push(ValidationError::InvalidCommandWalkCut);
     }
 
-    validate_plan_effects(plan, &mut errors);
+    validate_plan_effects(plan, expected_ids, &mut errors);
     validate_plan_provenance(plan, &mut errors);
     validate_execution_graph(plan, &mut errors);
     validate_boundary_coverage(plan, &mut errors);

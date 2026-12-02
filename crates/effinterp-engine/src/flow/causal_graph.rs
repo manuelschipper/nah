@@ -218,21 +218,26 @@ pub(super) fn occurrence_port_key(port: &Port) -> String {
 
 /// Assign canonical edge order after merging duplicates with the weakest assurance.
 pub(super) fn normalize_causal_edges(mut edges: Vec<CausalEdge>) -> Vec<CausalEdge> {
-    // Serialize each edge's key once: conditions grow with a short-circuit
-    // chain, and a comparator that serialized them per comparison made this
-    // sort dominate analysis time.
-    edges.sort_by_cached_key(|edge| {
-        (
-            edge.from.clone(),
-            edge.to.clone(),
-            edge.reason,
-            effinterp_proto::canonical_json(&edge.modality),
-            effinterp_proto::canonical_json(&edge.condition),
-            edge.cardinality.min,
-            edge.cardinality.max,
-            edge.assurance,
-        )
-    });
+    // Edges sort by (from, to, reason) and then by the serialized modality
+    // and condition. Endpoints and reason almost always decide, so only the
+    // edges that tie on them are serialized, each once: conditions grow with
+    // a short-circuit chain, and serializing them per comparison, or for every
+    // edge, made this sort dominate analysis time.
+    edges.sort_by(|a, b| (&a.from, &a.to, a.reason).cmp(&(&b.from, &b.to, b.reason)));
+    for tied in edges.chunk_by_mut(|a, b| a.from == b.from && a.to == b.to && a.reason == b.reason)
+    {
+        if tied.len() > 1 {
+            tied.sort_by_cached_key(|edge| {
+                (
+                    effinterp_proto::canonical_json(&edge.modality),
+                    effinterp_proto::canonical_json(&edge.condition),
+                    edge.cardinality.min,
+                    edge.cardinality.max,
+                    edge.assurance,
+                )
+            });
+        }
+    }
     let mut merged: Vec<CausalEdge> = Vec::with_capacity(edges.len());
     for mut edge in edges {
         if let Some(previous) = merged.last_mut()

@@ -1042,7 +1042,7 @@ impl Plan {
             return Err(errors);
         }
         let mut subjects = BTreeMap::new();
-        let mut ordinals = BTreeMap::<String, u32>::new();
+        let mut ordinals = BTreeMap::<crate::EffectId, u32>::new();
         Ok(self
             .effects
             .iter()
@@ -1068,11 +1068,16 @@ impl Plan {
                         ordinal: 0,
                     },
                 };
-                let key = serde_json::to_string(&identity).expect("effect identity serialization");
-                let ordinal = ordinals.entry(key).or_default();
+                // Equal identities are those whose first-occurrence IDs are equal.
+                let first = crate::EffectId::derive_projected(&identity);
+                let ordinal = ordinals.entry(first.clone()).or_default();
                 identity.occurrence.ordinal = *ordinal;
                 *ordinal += 1;
-                crate::EffectId::derive(&identity)
+                if identity.occurrence.ordinal == 0 {
+                    first
+                } else {
+                    crate::EffectId::derive_projected(&identity)
+                }
             })
             .collect())
     }

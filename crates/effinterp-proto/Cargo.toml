@@ -13,4 +13,5 @@ blake3 = "1"
 serde_path_to_error = "0.1"
 
 [dev-dependencies]
+serde_json = { workspace = true, features = ["raw_value"] }
 jsonschema = { version = "0.33", default-features = false }

@@ -72,8 +72,17 @@ impl VarEntry {
         builder: &PlanBuilder,
         held: &[effinterp_proto::Condition],
     ) -> Vec<FlowRef> {
-        let current =
-            effinterp_proto::Condition::compose(builder.current_condition().iter().chain(held));
+        // The use's condition only weighs a write that ran under a condition
+        // of its own; most names have none, and composing it is not free.
+        let current = (self.producers_condition.is_some()
+            || self
+                .earlier_producers
+                .iter()
+                .any(|(condition, _)| condition.is_some()))
+        .then(|| {
+            effinterp_proto::Condition::compose(builder.current_condition().iter().chain(held))
+        })
+        .flatten();
         let mut fixed = Vec::new();
         if let Some(current) = &current {
             condition_atoms(current, &mut fixed);

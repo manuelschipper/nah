@@ -16,105 +16,8 @@ pub struct OperationSpec {
 }
 
 // Destructive means removing or overwriting existing state outside the computation.
+// Sorted by name: `Operation::spec` binary-searches it.
 pub const OPERATIONS: &[OperationSpec] = &[
-    OperationSpec {
-        name: "cloud.resource.create",
-        domain: "cloud",
-        families: &[ResourceFamily(Cow::Borrowed("cloud"))],
-        destructive: false,
-        outcomes: &[],
-    },
-    OperationSpec {
-        name: "cloud.resource.read",
-        domain: "cloud",
-        families: &[ResourceFamily(Cow::Borrowed("cloud"))],
-        destructive: false,
-        outcomes: &[],
-    },
-    OperationSpec {
-        name: "cloud.resource.update",
-        domain: "cloud",
-        families: &[ResourceFamily(Cow::Borrowed("cloud"))],
-        destructive: true,
-        outcomes: &[],
-    },
-    OperationSpec {
-        name: "cloud.resource.start",
-        domain: "cloud",
-        families: &[ResourceFamily(Cow::Borrowed("cloud"))],
-        destructive: false,
-        outcomes: &[],
-    },
-    OperationSpec {
-        name: "cloud.resource.stop",
-        domain: "cloud",
-        families: &[ResourceFamily(Cow::Borrowed("cloud"))],
-        destructive: false,
-        outcomes: &[],
-    },
-    OperationSpec {
-        name: "cloud.resource.restart",
-        domain: "cloud",
-        families: &[ResourceFamily(Cow::Borrowed("cloud"))],
-        destructive: false,
-        outcomes: &[],
-    },
-    OperationSpec {
-        name: "container.resource.create",
-        domain: "container",
-        families: &[ResourceFamily(Cow::Borrowed("container"))],
-        destructive: false,
-        outcomes: &[],
-    },
-    OperationSpec {
-        name: "container.resource.read",
-        domain: "container",
-        families: &[ResourceFamily(Cow::Borrowed("container"))],
-        destructive: false,
-        outcomes: &[],
-    },
-    OperationSpec {
-        name: "container.resource.update",
-        domain: "container",
-        families: &[ResourceFamily(Cow::Borrowed("container"))],
-        destructive: true,
-        outcomes: &[],
-    },
-    OperationSpec {
-        name: "container.resource.delete",
-        domain: "container",
-        families: &[ResourceFamily(Cow::Borrowed("container"))],
-        destructive: true,
-        outcomes: &[],
-    },
-    OperationSpec {
-        name: "container.resource.restart",
-        domain: "container",
-        families: &[ResourceFamily(Cow::Borrowed("container"))],
-        destructive: false,
-        outcomes: &[],
-    },
-    OperationSpec {
-        name: "container.resource.pause",
-        domain: "container",
-        families: &[ResourceFamily(Cow::Borrowed("container"))],
-        destructive: false,
-        outcomes: &[],
-    },
-    OperationSpec {
-        name: "container.resource.unpause",
-        domain: "container",
-        families: &[ResourceFamily(Cow::Borrowed("container"))],
-        destructive: false,
-        outcomes: &[],
-    },
-    OperationSpec {
-        name: "container.resource.rollback",
-        domain: "container",
-        families: &[ResourceFamily(Cow::Borrowed("container"))],
-        destructive: true,
-        outcomes: &[],
-    },
     OperationSpec {
         name: "artifact.create",
         domain: "artifact",
@@ -130,17 +33,17 @@ pub const OPERATIONS: &[OperationSpec] = &[
         outcomes: &[],
     },
     OperationSpec {
-        name: "artifact.publish",
-        domain: "artifact",
-        families: &[ResourceFamily(Cow::Borrowed("artifact"))],
-        destructive: false,
-        outcomes: &[],
-    },
-    OperationSpec {
         name: "artifact.owner_change",
         domain: "artifact",
         families: &[ResourceFamily(Cow::Borrowed("artifact"))],
         destructive: true,
+        outcomes: &[],
+    },
+    OperationSpec {
+        name: "artifact.publish",
+        domain: "artifact",
+        families: &[ResourceFamily(Cow::Borrowed("artifact"))],
+        destructive: false,
         outcomes: &[],
     },
     OperationSpec {
@@ -165,20 +68,6 @@ pub const OPERATIONS: &[OperationSpec] = &[
         outcomes: &["artifact.delete"],
     },
     OperationSpec {
-        name: "credential.read_request",
-        domain: "credential",
-        families: &[ResourceFamily(Cow::Borrowed("cred"))],
-        destructive: false,
-        outcomes: &["credential.read"],
-    },
-    OperationSpec {
-        name: "credential.delete_request",
-        domain: "credential",
-        families: &[ResourceFamily(Cow::Borrowed("cred"))],
-        destructive: true,
-        outcomes: &["credential.delete"],
-    },
-    OperationSpec {
         name: "cloud.object.delete",
         domain: "cloud",
         families: &[ResourceFamily(Cow::Borrowed("obj"))],
@@ -200,7 +89,49 @@ pub const OPERATIONS: &[OperationSpec] = &[
         outcomes: &[],
     },
     OperationSpec {
+        name: "cloud.resource.create",
+        domain: "cloud",
+        families: &[ResourceFamily(Cow::Borrowed("cloud"))],
+        destructive: false,
+        outcomes: &[],
+    },
+    OperationSpec {
         name: "cloud.resource.delete",
+        domain: "cloud",
+        families: &[ResourceFamily(Cow::Borrowed("cloud"))],
+        destructive: true,
+        outcomes: &[],
+    },
+    OperationSpec {
+        name: "cloud.resource.read",
+        domain: "cloud",
+        families: &[ResourceFamily(Cow::Borrowed("cloud"))],
+        destructive: false,
+        outcomes: &[],
+    },
+    OperationSpec {
+        name: "cloud.resource.restart",
+        domain: "cloud",
+        families: &[ResourceFamily(Cow::Borrowed("cloud"))],
+        destructive: false,
+        outcomes: &[],
+    },
+    OperationSpec {
+        name: "cloud.resource.start",
+        domain: "cloud",
+        families: &[ResourceFamily(Cow::Borrowed("cloud"))],
+        destructive: false,
+        outcomes: &[],
+    },
+    OperationSpec {
+        name: "cloud.resource.stop",
+        domain: "cloud",
+        families: &[ResourceFamily(Cow::Borrowed("cloud"))],
+        destructive: false,
+        outcomes: &[],
+    },
+    OperationSpec {
+        name: "cloud.resource.update",
         domain: "cloud",
         families: &[ResourceFamily(Cow::Borrowed("cloud"))],
         destructive: true,
@@ -249,6 +180,62 @@ pub const OPERATIONS: &[OperationSpec] = &[
         outcomes: &[],
     },
     OperationSpec {
+        name: "container.resource.create",
+        domain: "container",
+        families: &[ResourceFamily(Cow::Borrowed("container"))],
+        destructive: false,
+        outcomes: &[],
+    },
+    OperationSpec {
+        name: "container.resource.delete",
+        domain: "container",
+        families: &[ResourceFamily(Cow::Borrowed("container"))],
+        destructive: true,
+        outcomes: &[],
+    },
+    OperationSpec {
+        name: "container.resource.pause",
+        domain: "container",
+        families: &[ResourceFamily(Cow::Borrowed("container"))],
+        destructive: false,
+        outcomes: &[],
+    },
+    OperationSpec {
+        name: "container.resource.read",
+        domain: "container",
+        families: &[ResourceFamily(Cow::Borrowed("container"))],
+        destructive: false,
+        outcomes: &[],
+    },
+    OperationSpec {
+        name: "container.resource.restart",
+        domain: "container",
+        families: &[ResourceFamily(Cow::Borrowed("container"))],
+        destructive: false,
+        outcomes: &[],
+    },
+    OperationSpec {
+        name: "container.resource.rollback",
+        domain: "container",
+        families: &[ResourceFamily(Cow::Borrowed("container"))],
+        destructive: true,
+        outcomes: &[],
+    },
+    OperationSpec {
+        name: "container.resource.unpause",
+        domain: "container",
+        families: &[ResourceFamily(Cow::Borrowed("container"))],
+        destructive: false,
+        outcomes: &[],
+    },
+    OperationSpec {
+        name: "container.resource.update",
+        domain: "container",
+        families: &[ResourceFamily(Cow::Borrowed("container"))],
+        destructive: true,
+        outcomes: &[],
+    },
+    OperationSpec {
         name: "container.restart",
         domain: "container",
         families: &[ResourceFamily(Cow::Borrowed("container"))],
@@ -291,11 +278,25 @@ pub const OPERATIONS: &[OperationSpec] = &[
         outcomes: &[],
     },
     OperationSpec {
+        name: "credential.delete_request",
+        domain: "credential",
+        families: &[ResourceFamily(Cow::Borrowed("cred"))],
+        destructive: true,
+        outcomes: &["credential.delete"],
+    },
+    OperationSpec {
         name: "credential.read",
         domain: "credential",
         families: &[ResourceFamily(Cow::Borrowed("cred"))],
         destructive: false,
         outcomes: &[],
+    },
+    OperationSpec {
+        name: "credential.read_request",
+        domain: "credential",
+        families: &[ResourceFamily(Cow::Borrowed("cred"))],
+        destructive: false,
+        outcomes: &["credential.read"],
     },
     OperationSpec {
         name: "credential.write",
@@ -424,18 +425,18 @@ pub const OPERATIONS: &[OperationSpec] = &[
         outcomes: &[],
     },
     OperationSpec {
-        name: "git.history_rewrite_request",
-        domain: "git",
-        families: &[ResourceFamily(Cow::Borrowed("git"))],
-        destructive: false,
-        outcomes: &["git.history_rewrite"],
-    },
-    OperationSpec {
         name: "git.history_rewrite",
         domain: "git",
         families: &[ResourceFamily(Cow::Borrowed("git"))],
         destructive: true,
         outcomes: &[],
+    },
+    OperationSpec {
+        name: "git.history_rewrite_request",
+        domain: "git",
+        families: &[ResourceFamily(Cow::Borrowed("git"))],
+        destructive: false,
+        outcomes: &["git.history_rewrite"],
     },
     OperationSpec {
         name: "git.index_write",
@@ -445,10 +446,24 @@ pub const OPERATIONS: &[OperationSpec] = &[
         outcomes: &[],
     },
     OperationSpec {
+        name: "git.push_request",
+        domain: "git",
+        families: &[ResourceFamily(Cow::Borrowed("git"))],
+        destructive: false,
+        outcomes: &["git.remote_sync"],
+    },
+    OperationSpec {
         name: "git.read",
         domain: "git",
         families: &[ResourceFamily(Cow::Borrowed("git"))],
         destructive: false,
+        outcomes: &[],
+    },
+    OperationSpec {
+        name: "git.recovery_destroy",
+        domain: "git",
+        families: &[ResourceFamily(Cow::Borrowed("git"))],
+        destructive: true,
         outcomes: &[],
     },
     OperationSpec {
@@ -457,13 +472,6 @@ pub const OPERATIONS: &[OperationSpec] = &[
         families: &[ResourceFamily(Cow::Borrowed("git"))],
         destructive: false,
         outcomes: &["git.recovery_destroy"],
-    },
-    OperationSpec {
-        name: "git.recovery_destroy",
-        domain: "git",
-        families: &[ResourceFamily(Cow::Borrowed("git"))],
-        destructive: true,
-        outcomes: &[],
     },
     OperationSpec {
         name: "git.ref_delete_request",
@@ -480,20 +488,6 @@ pub const OPERATIONS: &[OperationSpec] = &[
         outcomes: &[],
     },
     OperationSpec {
-        name: "git.push_request",
-        domain: "git",
-        families: &[ResourceFamily(Cow::Borrowed("git"))],
-        destructive: false,
-        outcomes: &["git.remote_sync"],
-    },
-    OperationSpec {
-        name: "git.reset_request",
-        domain: "git",
-        families: &[ResourceFamily(Cow::Borrowed("git"))],
-        destructive: false,
-        outcomes: &["git.worktree_discard"],
-    },
-    OperationSpec {
         name: "git.remote_sync",
         domain: "git",
         families: &[ResourceFamily(Cow::Borrowed("git"))],
@@ -501,7 +495,7 @@ pub const OPERATIONS: &[OperationSpec] = &[
         outcomes: &[],
     },
     OperationSpec {
-        name: "git.worktree_discard_request",
+        name: "git.reset_request",
         domain: "git",
         families: &[ResourceFamily(Cow::Borrowed("git"))],
         destructive: false,
@@ -513,6 +507,13 @@ pub const OPERATIONS: &[OperationSpec] = &[
         families: &[ResourceFamily(Cow::Borrowed("git"))],
         destructive: true,
         outcomes: &[],
+    },
+    OperationSpec {
+        name: "git.worktree_discard_request",
+        domain: "git",
+        families: &[ResourceFamily(Cow::Borrowed("git"))],
+        destructive: false,
+        outcomes: &["git.worktree_discard"],
     },
     OperationSpec {
         name: "git.worktree_write",
@@ -564,6 +565,13 @@ pub const OPERATIONS: &[OperationSpec] = &[
         outcomes: &[],
     },
     OperationSpec {
+        name: "network.delete_request",
+        domain: "network",
+        families: &[ResourceFamily(Cow::Borrowed("net"))],
+        destructive: true,
+        outcomes: &[],
+    },
+    OperationSpec {
         name: "network.download",
         domain: "network",
         families: &[ResourceFamily(Cow::Borrowed("net"))],
@@ -585,23 +593,9 @@ pub const OPERATIONS: &[OperationSpec] = &[
         outcomes: &[],
     },
     OperationSpec {
-        name: "network.delete_request",
-        domain: "network",
-        families: &[ResourceFamily(Cow::Borrowed("net"))],
-        destructive: true,
-        outcomes: &[],
-    },
-    OperationSpec {
         name: "network.upload",
         domain: "network",
         families: &[ResourceFamily(Cow::Borrowed("net"))],
-        destructive: false,
-        outcomes: &[],
-    },
-    OperationSpec {
-        name: "process.stream_transform",
-        domain: "process",
-        families: &[ResourceFamily(Cow::Borrowed("proc"))],
         destructive: false,
         outcomes: &[],
     },
@@ -621,6 +615,13 @@ pub const OPERATIONS: &[OperationSpec] = &[
     },
     OperationSpec {
         name: "process.signal",
+        domain: "process",
+        families: &[ResourceFamily(Cow::Borrowed("proc"))],
+        destructive: false,
+        outcomes: &[],
+    },
+    OperationSpec {
+        name: "process.stream_transform",
         domain: "process",
         families: &[ResourceFamily(Cow::Borrowed("proc"))],
         destructive: false,
@@ -710,7 +711,10 @@ pub const OPERATIONS: &[OperationSpec] = &[
 
 impl Operation {
     pub fn spec(&self) -> Option<&'static OperationSpec> {
-        OPERATIONS.iter().find(|spec| spec.name == self.as_str())
+        OPERATIONS
+            .binary_search_by(|spec| spec.name.cmp(self.as_str()))
+            .ok()
+            .map(|index| &OPERATIONS[index])
     }
 }
 
@@ -734,6 +738,12 @@ mod tests {
     fn registry_has_unique_well_formed_operations_and_covers_the_domain_universe() {
         let mut names = BTreeSet::new();
         let mut domains = BTreeSet::new();
+        assert!(
+            OPERATIONS
+                .windows(2)
+                .all(|pair| pair[0].name < pair[1].name),
+            "OPERATIONS must stay sorted by name"
+        );
         for spec in OPERATIONS {
             assert!(names.insert(spec.name), "{}", spec.name);
             let operation = Operation::new(spec.name);

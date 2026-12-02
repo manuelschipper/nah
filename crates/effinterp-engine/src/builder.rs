@@ -888,7 +888,6 @@ impl PlanBuilder {
             coverage: Coverage(coverage),
             causality,
         };
-        plan.stamp_effect_ids()?;
         // Readers keep reasons outside the registry, but the engine emits only
         // registered ones: a consumer refuses a reason it has no code for.
         debug_assert!(
@@ -898,7 +897,7 @@ impl PlanBuilder {
             "unregistered boundary reason in {:?}",
             plan.boundaries
         );
-        effinterp_proto::validate_plan(&plan)?;
+        effinterp_proto::stamp_and_validate_plan(&mut plan)?;
         Ok(plan)
     }
 }

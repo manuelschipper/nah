@@ -1,3 +1,5 @@
+mod stable_json;
+
 use std::collections::BTreeSet;
 use std::fmt;
 
@@ -24,8 +26,7 @@ pub fn canonical_hash<T: Serialize>(value: &T) -> String {
 /// object keys. Unlike envelope serialization, this does not depend on Rust
 /// field declaration order.
 pub fn stable_hash<T: Serialize>(domain: &str, value: &T) -> String {
-    let value = serde_json::to_value(value).expect("protocol identity must serialize");
-    let bytes = serde_json::to_vec(&value).expect("protocol identity must serialize");
+    let bytes = stable_json::stable_json(value).expect("protocol identity must serialize");
     let mut hasher = blake3::Hasher::new();
     hasher.update(b"effinterp/stable-id/v1\0");
     hasher.update(domain.as_bytes());

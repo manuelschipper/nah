@@ -8,10 +8,13 @@ use crate::provenance::ProvenanceKind;
 
 /// Exact request assurance requires exact execution selection and model
 /// application evidence and excludes widened conditions.
-pub(super) fn validate_plan_effects(plan: &Plan, errors: &mut Vec<ValidationError>) {
+pub(super) fn validate_plan_effects(
+    plan: &Plan,
+    expected_ids: Option<&[crate::EffectId]>,
+    errors: &mut Vec<ValidationError>,
+) {
     let execution_count = plan.execution_graph.nodes.len() as u32;
     let request_selections = plan.execution_graph.exact_request_selections();
-    let expected_ids = plan.expected_effect_ids().ok();
     let mut effect_ids = BTreeSet::new();
     for (i, effect) in plan.effects.iter().enumerate() {
         if effect.request_assurance == crate::RequestAssurance::Exact
@@ -37,9 +40,7 @@ pub(super) fn validate_plan_effects(plan: &Plan, errors: &mut Vec<ValidationErro
                 context: format!("effect[{i}]"),
             });
         }
-        if !effect.id.is_well_formed()
-            || expected_ids.as_ref().is_some_and(|ids| effect.id != ids[i])
-        {
+        if !effect.id.is_well_formed() || expected_ids.is_some_and(|ids| effect.id != ids[i]) {
             errors.push(ValidationError::InvalidEffectId { effect: i });
         }
         if !effect_ids.insert(&effect.id) {

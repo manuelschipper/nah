@@ -217,9 +217,15 @@ impl EffectId {
         identity.condition = identity.condition.as_ref().map(Condition::identity);
         identity.resource =
             crate::normalize_resource(identity.resource, crate::PathPlatform::Posix);
+        Self::derive_projected(&identity)
+    }
+
+    /// [`EffectId::derive`] of an identity whose condition is already its
+    /// identity projection and whose resource is already Posix-normalized.
+    pub(crate) fn derive_projected(identity: &EffectIdentity) -> Self {
         Self(format!(
             "effect:{}",
-            crate::stable_hash("effinterp/plan-effect/v1", &identity)
+            crate::stable_hash("effinterp/plan-effect/v1", identity)
         ))
     }
 

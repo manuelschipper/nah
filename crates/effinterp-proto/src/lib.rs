@@ -95,8 +95,8 @@ pub use validate::repo_query::{
     RepoQueryParseError, RepoQueryValidationError, from_repo_query_json, validate_repo_query,
 };
 pub use validate::{
-    SubjectValidationError, ValidationError, validate_effect_resource, validate_plan,
-    validate_subject,
+    SubjectValidationError, ValidationError, stamp_and_validate_plan, validate_effect_resource,
+    validate_plan, validate_subject,
 };
 
 /// Schema identifier every v1 plan must carry.
