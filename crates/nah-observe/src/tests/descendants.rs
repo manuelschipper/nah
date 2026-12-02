@@ -347,10 +347,11 @@ fn a_walk_takes_the_directories_the_decision_listed() {
         &crate::descendants::Cutoff::new(None, Duration::ZERO, Duration::ZERO),
     );
     let found = |name: &str| {
+        let expected = canonical(&root.join("src").join(name));
         descendants
             .paths()
             .iter()
-            .any(|path| path.as_str() == root.join("src").join(name).to_str().unwrap())
+            .any(|path| path.as_str() == expected)
     };
     assert!(found("listed.js"));
     assert!(!found("later.js"));
@@ -409,10 +410,11 @@ fn a_walk_cut_short_still_lists_labeled_files_beyond_it() {
         )
     };
     let listed = |descendants: &DescendantObservation, file: &str| {
+        let expected = canonical(&root.join(file));
         descendants
             .paths()
             .iter()
-            .any(|path| path.as_str() == root.join(file).to_str().unwrap())
+            .any(|path| path.as_str() == expected)
     };
 
     // The entry budget stops the walk in the root's own listing. The search
@@ -449,7 +451,7 @@ fn a_walk_cut_short_still_lists_labeled_files_beyond_it() {
 
     // The path bytes hold five of the root's files, the first the walk lists.
     let five = (0..5)
-        .map(|file| root.join(format!("f{file}")).to_str().unwrap().len())
+        .map(|file| canonical(&root.join(format!("f{file}"))).len())
         .sum();
     let descendants = walk(&mut crate::descendants::DescendantBudget::limited_path_bytes(five));
     assert!(listed(&descendants, "d9/deep/.ssh/id_ed25519"));
