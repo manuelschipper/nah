@@ -51,10 +51,20 @@ pub(super) fn tab_bar_labels(app: &App) -> [(Screen, String); 3] {
     [
         (
             Screen::Guards,
-            tab_label("1 Guards", app.pending_count(), '*'),
+            tab_label(
+                &format!("{} Guards", Screen::Guards.key()),
+                app.pending_count(),
+                '*',
+            ),
         ),
-        (Screen::Runtimes, "2 Runtimes".to_owned()),
-        (Screen::Log, tab_label("3 Log", app.new_blocks, '!')),
+        (
+            Screen::Runtimes,
+            format!("{} Runtimes", Screen::Runtimes.key()),
+        ),
+        (
+            Screen::Log,
+            tab_label(&format!("{} Log", Screen::Log.key()), app.new_blocks, '!'),
+        ),
     ]
 }
 

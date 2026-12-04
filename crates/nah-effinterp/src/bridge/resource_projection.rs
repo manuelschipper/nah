@@ -298,6 +298,16 @@ pub(super) fn label_effect_target_path(
             labels.self_rule = Some(nah_proto::labels::SelfRule::NahConfigChange);
         }
         labels.reach = selection_reach(view, effect);
+        if labels.sensitivity == Unknown
+            && let Some(label) = crate::annotate::lexical_sensitivity(
+                effect,
+                view.authority().home(),
+                view.authority().platform(),
+            )
+            && !super::missing_delete::move_destination_has_no_source(view, effect)
+        {
+            labels.sensitivity = Known(label);
+        }
         if labels.host_integrity == Unknown
             && let Some(class) = crate::annotate::lexical_host_integrity(
                 effect,

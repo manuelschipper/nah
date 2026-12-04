@@ -9,6 +9,7 @@ import os
 import pty
 import select
 import struct
+import subprocess
 import termios
 import time
 
@@ -18,21 +19,26 @@ BIN = os.path.join(HERE, "..", "target", "release", "nah")
 SANDBOX = os.path.join(HERE, ".tui-home")
 OUT = os.path.join(HERE, "nah-tui.cast")
 
-# (delay-before-send seconds, bytes). None = just wait.
+# (delay-before-send seconds, bytes). None = just wait. The tour: open the
+# work guard, turn one of its rules on, apply, glance at Runtimes, come back.
 SCRIPT = [
     (1.6, None),
-    (0.8, b"j"), (0.4, b"j"), (0.4, b"j"),
-    (1.0, b" "),
-    (1.2, b"\r"),
-    (1.5, b" "),
-    (1.1, b"\r"),
-    (2.2, b"q"),
+    (0.9, b"\x1b[C"),
+    (1.0, b"\x1b[B"),
+    (0.8, b" "),
+    (1.3, b"\r"),
+    (1.6, b"2"),
+    (2.2, b"1"),
+    (1.4, b"q"),
     (0.9, None),
 ]
 
 os.makedirs(SANDBOX, exist_ok=True)
 env = dict(os.environ, HOME=SANDBOX, TERM="xterm-256color",
            COLUMNS=str(COLS), LINES=str(ROWS))
+# A hooked runtime keeps the "nothing is hooked" notice out of the demo.
+subprocess.run([BIN, "hook", "claude", "install"], env=env, check=True,
+               stdout=subprocess.DEVNULL)
 
 pid, fd = pty.fork()
 if pid == 0:

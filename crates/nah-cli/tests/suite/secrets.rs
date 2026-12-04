@@ -10,6 +10,117 @@ use nah_proto::labels::Sensitivity;
 use serde_json::json;
 use support::{call, ctx, repo};
 
+/// A denied ancestor must not drop the secret's lexical label, while
+/// non-secret names below that same ancestor remain unclassified.
+#[test]
+fn secret_paths_keep_labels_when_ancestor_is_unobservable() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = tempfile::tempdir().unwrap();
+    let home = support::test_temp_path(temp.path());
+    let project = repo(&home);
+    let denied = project.join("denied");
+    std::fs::create_dir(&denied).unwrap();
+    for name in ["id_rsa", "id_rsa.pub", "ordinary.txt"] {
+        std::fs::write(denied.join(name), "fixture").unwrap();
+    }
+    std::fs::set_permissions(&denied, std::fs::Permissions::from_mode(0o000)).unwrap();
+    // Root can still observe this directory; frozen corpus cases cover
+    // the unobserved-path decision even when tests run as root.
+    let unobservable = std::fs::metadata(denied.join("id_rsa"))
+        .is_err_and(|error| error.kind() == std::io::ErrorKind::PermissionDenied);
+    let cases: &[(&[&str], bool)] = &[
+        (&["test", "--json", "cat denied/id_rsa"], true),
+        (&["test", "--json", "sudo cat denied/id_rsa"], true),
+        (
+            &[
+                "test",
+                "--json",
+                "--tool",
+                "Read",
+                "--args-json",
+                r#"{"file_path":"denied/id_rsa"}"#,
+            ],
+            true,
+        ),
+        (
+            &[
+                "test",
+                "--json",
+                "--runtime",
+                "grok",
+                "--tool",
+                "read_file",
+                "--args-json",
+                r#"{"target_file":"denied/id_rsa"}"#,
+            ],
+            true,
+        ),
+        (
+            &[
+                "test",
+                "--json",
+                "--tool",
+                "Write",
+                "--args-json",
+                r#"{"file_path":"denied/id_rsa","content":"fixture replacement"}"#,
+            ],
+            true,
+        ),
+        // An absent optional input cannot overwrite an unobservable key.
+        (&["test", "--json", "mv absent.txt denied/id_rsa"], false),
+        (
+            &[
+                "test",
+                "--json",
+                "if [ -f absent.txt ]; then mv absent.txt denied/id_rsa; fi",
+            ],
+            false,
+        ),
+        // Do not excuse a move when its input exists, is unobservable,
+        // or can be made first.
+        (&["test", "--json", "mv src/lib.rs denied/id_rsa"], true),
+        (
+            &["test", "--json", "mv denied/ordinary.txt denied/id_rsa"],
+            true,
+        ),
+        (
+            &[
+                "test",
+                "--json",
+                "printf fixture > absent.txt; mv absent.txt denied/id_rsa",
+            ],
+            true,
+        ),
+        (&["test", "--json", "cat denied/id_rsa.pub"], false),
+        (&["test", "--json", "cat denied/ordinary.txt"], false),
+    ];
+    let outputs = cases
+        .iter()
+        .map(|(args, _)| support::nah(&home, &project, args, None))
+        .collect::<Vec<_>>();
+    std::fs::set_permissions(&denied, std::fs::Permissions::from_mode(0o700)).unwrap();
+    if !unobservable {
+        return;
+    }
+    for ((args, blocks), output) in cases.iter().zip(outputs) {
+        assert!(output.status.success(), "{args:?}: {output:?}");
+        let answer: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        let verdict = if *blocks { "block" } else { "delegate" };
+        assert_eq!(answer["decision"]["verdict"], verdict, "{args:?}: {answer}");
+        if *blocks {
+            assert!(
+                answer["decision"]["policy_attributions"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|guard| guard["name"] == "secrets/key-files-access"),
+                "{args:?}: {answer}"
+            );
+        }
+    }
+}
+
 /// Project files, aliases and pipes the exfiltration rows read through.
 #[cfg(unix)]
 fn exfiltration_fixture(repo: &std::path::Path) {

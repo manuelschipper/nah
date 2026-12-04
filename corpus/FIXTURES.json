@@ -9933,6 +9933,49 @@
         }
       ]
     },
+    "secret-key-rename-linux-v1": {
+      "platform": "linux",
+      "cwd": "/workspace/project",
+      "env": {
+        "HOME": "/home/test"
+      },
+      "roots": [
+        {
+          "kind": "project",
+          "path": "/workspace/project"
+        }
+      ],
+      "paths": [
+        {
+          "requested": "/workspace/project",
+          "resolved": "/workspace/project",
+          "realpath": "/workspace/project",
+          "kind": "directory",
+          "exists": true
+        },
+        {
+          "requested": "/home/test/.ssh",
+          "resolved": "/home/test/.ssh",
+          "realpath": "/home/test/.ssh",
+          "kind": "directory",
+          "exists": true
+        },
+        {
+          "requested": "/home/test/.ssh/id_rsa",
+          "resolved": "/home/test/.ssh/id_rsa",
+          "realpath": "/home/test/.ssh/id_rsa",
+          "kind": "file",
+          "exists": true
+        },
+        {
+          "requested": "/home/test/.ssh/id_rsa.bak",
+          "resolved": "/home/test/.ssh/id_rsa.bak",
+          "followed": "/home/test/.ssh/id_rsa.bak",
+          "kind": "missing",
+          "exists": false
+        }
+      ]
+    },
     "secrets-linux-v1": {
       "platform": "linux",
       "cwd": "/workspace/project",

@@ -2,7 +2,8 @@
 
 > nah checks tool calls that reach a loaded coding-agent hook. Its rules can
 > stop loss of local work, credential exposure and other recognized dangers.
-> Session memory follows certain effects across calls. One Rust binary, no LLM.
+> nah remembers what earlier calls in a session did. One Rust binary, no LLM,
+> no telemetry.
 
 ## Install
 

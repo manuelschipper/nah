@@ -122,9 +122,11 @@ fn handle_key(app: &mut App, key: KeyEvent) -> Option<SessionAction> {
         KeyCode::Char('q') | KeyCode::Esc => {
             return app.request_quit().then_some(SessionAction::Quit);
         }
-        KeyCode::Char('1') => app.select_screen(Screen::Guards),
-        KeyCode::Char('2') => app.select_screen(Screen::Runtimes),
-        KeyCode::Char('3') => app.select_screen(Screen::Log),
+        KeyCode::Char(key) if key == Screen::Guards.key() => app.select_screen(Screen::Guards),
+        KeyCode::Char(key) if key == Screen::Runtimes.key() => {
+            app.select_screen(Screen::Runtimes);
+        }
+        KeyCode::Char(key) if key == Screen::Log.key() => app.select_screen(Screen::Log),
         KeyCode::Tab => app.next_screen(),
         KeyCode::BackTab => app.previous_screen(),
         KeyCode::Up | KeyCode::Char('k') => app.move_selection(false),

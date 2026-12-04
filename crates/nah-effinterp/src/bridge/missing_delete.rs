@@ -316,6 +316,44 @@ fn path_spellings<'a>(
     .flatten()
 }
 
+/// Excuse check: an unobserved move destination is not overwritten when
+/// every source is observed missing and the complete invocation leaves it
+/// missing. Do not excuse a move when another command could create a source
+/// or an unknown effect could run before it.
+pub(super) fn move_destination_has_no_source(view: &PlanView<'_>, write: &Effect) -> bool {
+    let plan = view.plan();
+    write.operation.as_str() == "filesystem.write"
+        && write.realm.is_host()
+        && view
+            .effects_exact("filesystem.move")
+            .any(|moved| moved.execution == write.execution)
+        && view.boundaries().next().is_none()
+        && !startup_changes_command(plan, write)
+        && move_of_missing_sources(view, write)
+        && plan.effects.iter().all(|effect| {
+            // A proof about this execution cannot establish what another
+            // program may do. The shell's environment reads change nothing.
+            if effect.execution != write.execution {
+                return effect.operation.as_str() == "environment.read";
+            }
+            effect.realm.is_host()
+                && !nah_proto::labels::filesystem_model_untrusted(
+                    plan, effect, view.authority().platform(),
+                )
+                && !crate::annotate::process_protection::model_identity_unresolved(plan, effect)
+                // An engine observation that saw a source present
+                // contradicts the bridge's later missing observation.
+                && (!matches!(
+                    effect.operation.as_str(),
+                    "filesystem.move" | "filesystem.read" | "filesystem.delete"
+                ) || !matches!(
+                    crate::observation_request::effect_path_observation(plan, effect),
+                    Some((_, effinterp_proto::ObservationOutcome::Path(fact)))
+                        if fact.kind != effinterp_proto::PathKind::Missing
+                ))
+        })
+}
+
 /// Whether `other` is the move, or the destination write, of a move whose
 /// every source the host shows missing and no step of the call that can
 /// succeed can make: the move fails and writes nothing (`mv` reports

@@ -23,8 +23,8 @@
 nah sits in your coding agent's hook path and reads each tool call that
 reaches its hook before it runs. It blocks the ones it can show are
 disasters, remembers relevant effects of earlier calls in the session, and
-never approves anything: everything else goes to your runtime's own
-permissions. One Rust binary, deterministic, no LLM.
+never approves anything: everything else goes to your runtime for approval.
+One Rust binary, deterministic, no LLM, no telemetry.
 
 ## It knows a disaster when it sees one.
 
@@ -121,8 +121,15 @@ a rule's scope, limits and tested examples.
 
 ## It remembers the session.
 
-With `GITHUB_TOKEN` set, each call delegates alone. In a followed session,
-the second call blocks because it would print the token:
+Some harm is split across calls: each call looks fine alone, and together
+they leak a secret or run something bad. So nah remembers what earlier calls
+in the session did. When a call writes a file, nah notes what went into it
+(a secret, code it flagged, a script something will run later), and judges a
+later call that prints, sends, commits or runs that file as if it touched the
+original.
+
+With `GITHUB_TOKEN` set, writing it to a file is fine; printing the file back
+is not:
 
 ```text
 $ echo "$GITHUB_TOKEN" > t.txt
@@ -130,9 +137,7 @@ $ cat t.txt
 nah · secrets/env-files-read: t.txt holds secret material written earlier in this session
 ```
 
-Session memory follows written code, pending launches, and files holding
-secrets across a session's calls, and each block names the rule that owns the
-loss. It works on macOS and Linux in supported runtimes, and on Windows in some
+It works on macOS and Linux in supported runtimes, and on Windows in some
 ([where it works](docs/runtimes.md#where-it-works)).
 
 ## Your agent can't just turn it off.
@@ -143,15 +148,11 @@ If you want your agent to reconfigure nah, run `nah nap` in a real
 terminal: a ten-minute window, guards still running. `nah wake` ends it
 early.
 
-This is built to stop a hijacked agent, not you. Outside the session your
-user account can still change anything, and nah is not a sandbox. Details
-in the [threat model](docs/threat-model.md).
-
-On macOS and Linux (not WSL), Claude Code and Codex can load nah from
-root-owned, machine-wide settings (managed install), so an agent account
-without root cannot remove the managed hook, change its rules or start a
-nap. Opt-in tamper evidence also writes each decision to the system log.
-See `nah docs security`.
+A managed install adds a second lock. On macOS and Linux (not WSL), it loads
+nah for Claude Code and Codex from root-owned, machine-wide settings, so the
+operating system itself stops an agent account without root from removing the
+hook, changing its rules or starting a nap. Opt-in tamper evidence also writes
+each decision to the system log. See `nah docs security`.
 
 ## Deterministic programs, not LLM judges.
 
@@ -164,7 +165,7 @@ Every decision ends in one of two verdicts:
   The message gives the deciding reason and a safer next step.
 - **delegate** — the runtime keeps control of the call.
 
-Certain effects from earlier calls in a followed session can inform the decision.
+What earlier calls in the same session did can inform the decision.
 
 For example:
 ```text
@@ -242,9 +243,7 @@ nah rule off work/changes-discard
 ```
 
 <img src="assets/nah-tui.gif" width="520"
-     alt="the nah 1.x TUI showing the former guard catalog and Projects tab">
-
-*1.x recording. In 2.0, expand a guard to see its rule switches.*
+     alt="the nah TUI: opening the work guard, turning on its branch-delete rule, applying it, and the Runtimes tab">
 
 ## Documentation
 
@@ -271,17 +270,6 @@ nah 2.0 imports your 1.x guard choices once, and `nah guards` lists each it
 could not carry exactly. It reads no `.nah/project.toml`; turn on the rules one
 enabled with `nah rule on`. 2.0 runs no custom guards. Rerun
 `nah hook <runtime> install` after upgrading. See `nah docs configuration`.
-
-## Coming from 0.x
-
-nah 1.0 and later are a Rust rewrite of the Python 0.x line, with breaking
-changes. The Python 0.x line is still available. Pin `nah<1` if you depend on
-its behavior.
-
-Installing nah 2.0 does not remove 0.x, and a pip-installed `nah` earlier on
-your PATH still answers. Check `nah --version`, then `pip uninstall nah` in
-the environment that owns the old one. nah 2.0 keeps its state in `~/.nah`
-and ignores `~/.config/nah`.
 
 ## License
 

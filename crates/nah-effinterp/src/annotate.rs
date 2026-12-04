@@ -673,6 +673,31 @@ fn archive_member_write(effect: &Effect) -> bool {
         || effect.attributes.get("archive_members") == Some(&AttrValue::Bool(true))
 }
 
+/// The sensitivity a concrete path effect establishes by spelling alone,
+/// when its identity could not be observed. A non-secret spelling does not
+/// establish that the path is safe: its sensitivity remains unknown.
+pub(crate) fn lexical_sensitivity(
+    effect: &Effect,
+    home: &AbsolutePath,
+    platform: Platform,
+) -> Option<nah_proto::labels::Sensitivity> {
+    let ResourceExpr::Concrete {
+        identity: ResourceIdentity::FsPath { path },
+    } = &effect.resource
+    else {
+        return None;
+    };
+    let target = AbsolutePath::new(platform, path.as_str()).ok()?;
+    let label = sensitivity(
+        spelled_path(effect).unwrap_or(path),
+        &target,
+        home,
+        platform,
+        false,
+    );
+    (label != nah_proto::labels::Sensitivity::None).then_some(label)
+}
+
 /// The host-integrity class a concrete path effect reaches by its spelling
 /// alone. It stands in when the host could not observe the path (an unreadable
 /// parent such as `/etc/sudoers.d`): the spelling still names a protected

@@ -286,17 +286,19 @@ fn every_nah_hook_grok_runs_decides_each_call_once_as_grok() {
     assert_eq!(decided.len(), 1, "{decided:?}");
     assert_eq!(decided[0]["runtime"], "grok");
 
-    // A Claude Code entry alone decides as Grok.
-    let secret = grok_event(
-        &project,
-        "call-2",
-        "read_file",
-        json!({"target_file":"/etc/../root/.ssh/id_rsa"}),
-    );
+    // A Claude Code entry alone decides as Grok. Use a synthetic key in
+    // the test home, so its path can be observed on every platform.
+    let key = home.join("id_rsa");
+    std::fs::write(&key, "test fixture\n").unwrap();
+    let secret = grok_event(&project, "call-2", "read_file", json!({"target_file":key}));
     let blocked = run_as_grok(home, program, &["hook", "claude", "run"], &secret);
     assert_eq!(blocked.status.code(), Some(2), "{blocked:?}");
-    assert_eq!(records(home).len(), 2);
-    assert_eq!(records(home)[1]["runtime"], "grok");
+    let reply: Value = serde_json::from_slice(&blocked.stdout).unwrap();
+    assert_eq!(reply["hookSpecificOutput"]["permissionDecision"], "deny");
+    let decided = records(home);
+    assert_eq!(decided.len(), 2);
+    assert_eq!(decided[1]["runtime"], "grok");
+    assert_eq!(decided[1]["core"]["verdict"], "block");
 
     // A retired Cursor entry gets Cursor's input and answers in Cursor's
     // fields, which Grok reads only from a run that exits 0.
@@ -314,20 +316,29 @@ fn every_nah_hook_grok_runs_decides_each_call_once_as_grok() {
         "tool_input_truncated": false,
         "model": ""
     });
-    let denied = run_as_grok(home, program, &["hook", "cursor", "run"], &cursor_entry);
-    assert!(denied.status.success(), "{denied:?}");
-    let reply: Value = serde_json::from_slice(&denied.stdout).unwrap();
-    assert_eq!(reply["permission"], "deny", "{denied:?}");
-    assert!(
-        reply["agent_message"]
-            .as_str()
-            .unwrap()
-            .starts_with("nah · ")
-    );
+    let output = run_as_grok(home, program, &["hook", "cursor", "run"], &cursor_entry);
+    assert!(output.status.success(), "{output:?}");
     let decided = records(home);
     assert_eq!(decided.len(), 3);
     assert_eq!(decided[2]["runtime"], "grok");
-    assert_eq!(decided[2]["core"]["verdict"], "block");
+    // Native Windows shell calls are opaque; only Unix analyses the shell.
+    #[cfg(unix)]
+    {
+        let reply: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(reply["permission"], "deny", "{output:?}");
+        assert!(
+            reply["agent_message"]
+                .as_str()
+                .unwrap()
+                .starts_with("nah · ")
+        );
+        assert_eq!(decided[2]["core"]["verdict"], "block");
+    }
+    #[cfg(windows)]
+    {
+        assert_eq!(output.stdout, b"{}\n", "{output:?}");
+        assert_eq!(decided[2]["core"]["verdict"], "delegate");
+    }
 
     // A tool input Grok cut to fit its payload is not judged.
     let mut cut = grok_event(

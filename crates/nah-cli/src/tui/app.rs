@@ -36,6 +36,18 @@ pub(crate) enum Screen {
     Log,
 }
 
+impl Screen {
+    /// The digit key that opens this screen: the key handler, the tab bar and
+    /// every hint that names a tab read it here, so they cannot disagree.
+    pub(crate) const fn key(self) -> char {
+        match self {
+            Self::Guards => '1',
+            Self::Runtimes => '2',
+            Self::Log => '3',
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum MessageKind {
     Info,

@@ -17,7 +17,7 @@ pub(super) fn unhooked_notice(app: &App) -> Option<String> {
     app.nothing_hooked().then(|| {
         let mut notice = " No runtime is hooked: nah is checking nothing.".to_owned();
         if app.screen != Screen::Runtimes {
-            notice.push_str(" Press 3.");
+            notice.push_str(&format!(" Press {}.", Screen::Runtimes.key()));
         }
         notice
     })

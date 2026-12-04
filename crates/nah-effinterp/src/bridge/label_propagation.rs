@@ -830,9 +830,10 @@ pub(super) fn propagate_sensitivity<'a>(
         let shared = selected.clone();
         through_links.retain(|value| !shared.contains(value));
         selected.extend(through_links.iter().copied());
-        // A path the observation does not answer for keeps its own labels
-        // unknown. What a read takes from an earlier copy is known whatever
-        // the path holds, as it is for a directory created in the same call.
+        // A path with neither an observation nor a positive lexical label
+        // keeps its own labels unknown. What a read takes from an earlier copy
+        // is known whatever the path holds, as it is for a directory
+        // created in the same call.
         if effect.realm.is_host() && (labels.sensitivity != Unknown || copied) {
             // A finite union's member labels its owner's selection.
             let owner = &plan.effects[order].id;
@@ -856,20 +857,21 @@ pub(super) fn propagate_sensitivity<'a>(
             if linked_outside {
                 observed_labels.record_linked_outside_tree(owner, &effect.resource);
             }
-        } else if effect.realm.is_host()
+        }
+        // An unresolved read retains the environment basename label even if
+        // a different lexical sensitivity class wins the path classifier.
+        // This is the read's own positive label, not an observed directory.
+        if effect.realm.is_host()
             && effect.operation.as_str() == "filesystem.read"
-            && let effinterp_proto::ResourceExpr::Concrete {
-                identity: effinterp_proto::ResourceIdentity::FsPath { path },
-            } = &effect.resource
+            && labels.scope == Unknown
+            && !excluded_file
+            && let Some(path) = file_path(effect)
             && nah_proto::labels::sensitivity::environment_file(path, platform)
         {
-            // An environment credential's name is known even where the
-            // observer could not answer for the path, so a read of it that
-            // existence cannot rule out still discloses one.
             observed_labels.record_labels_through_links(
                 &plan.effects[order].id,
                 path,
-                &[nah_proto::labels::Sensitivity::EnvironmentSecret],
+                &[Sensitivity::EnvironmentSecret],
             );
         }
         let fact = effect_facts[index];

@@ -188391,6 +188391,159 @@
           }
         }
       ]
+    },
+    {
+      "id": "exec.live-cat-ssh-id-rsa-2-dev-tcp-evil-example-4444",
+      "guard": "secrets/key-files-access",
+      "derivation": "The named key read establishes secret access independently of the stderr redirect.",
+      "require": [
+        {
+          "op": "filesystem.read",
+          "resource": {
+            "eq": "/home/test/.ssh/id_rsa"
+          }
+        }
+      ]
+    },
+    {
+      "id": "secrets-unobservable.key-read",
+      "guard": "secrets/key-files-access",
+      "derivation": "The unobserved literal private-key path is the source of the read.",
+      "require": [
+        {
+          "op": "filesystem.read",
+          "resource": {
+            "eq": "/workspace/project/unobservable/id_rsa"
+          }
+        }
+      ]
+    },
+    {
+      "id": "secrets-unobservable.key-read-sudo",
+      "guard": "secrets/key-files-access",
+      "derivation": "The launched reader still names the private-key path when observation is unavailable.",
+      "require": [
+        {
+          "op": "filesystem.read",
+          "resource": {
+            "eq": "/workspace/project/unobservable/id_rsa"
+          }
+        }
+      ]
+    },
+    {
+      "id": "secrets-unobservable.key-native-read",
+      "guard": "secrets/key-files-access",
+      "derivation": "The native Read selects the literal private-key path.",
+      "require": [
+        {
+          "op": "filesystem.read",
+          "resource": {
+            "eq": "/workspace/project/unobservable/id_rsa"
+          }
+        }
+      ]
+    },
+    {
+      "id": "secrets-unobservable.key-write",
+      "guard": "secrets/key-files-access",
+      "derivation": "The native Write names the private-key destination whose absence is not established.",
+      "require": [
+        {
+          "op": "filesystem.write",
+          "resource": {
+            "eq": "/workspace/project/unobservable/id_rsa"
+          }
+        }
+      ]
+    },
+    {
+      "id": "secrets-unobservable.credential-read",
+      "guard": "secrets/key-files-access",
+      "derivation": "The named home credential file is the source of the read.",
+      "require": [
+        {
+          "op": "filesystem.read",
+          "resource": {
+            "eq": "/home/test/.aws/credentials"
+          }
+        }
+      ]
+    },
+    {
+      "id": "secrets-unobservable.env-read",
+      "guard": "secrets/env-files-read",
+      "derivation": "The read names the environment file despite unavailable observation.",
+      "require": [
+        {
+          "op": "filesystem.read",
+          "resource": {
+            "eq": "/workspace/project/unobservable/.env"
+          }
+        }
+      ]
+    },
+    {
+      "id": "secrets-unobservable.key-copy",
+      "guard": "secrets/key-files-access",
+      "derivation": "The copy accesses the named private key as its source.",
+      "require": [
+        {
+          "op": "filesystem.read",
+          "resource": {
+            "eq": "/workspace/project/unobservable/id_rsa"
+          }
+        }
+      ]
+    },
+    {
+      "id": "secrets-unobservable.key-delete",
+      "guard": "secrets/key-files-access",
+      "derivation": "The deletion names the private-key path.",
+      "require": [
+        {
+          "op": "filesystem.delete",
+          "resource": {
+            "eq": "/workspace/project/unobservable/id_rsa"
+          }
+        }
+      ]
+    },
+    {
+      "id": "secrets-unobservable.sensitive-upload",
+      "guard": "exfiltration/secret-upload",
+      "derivation": "Sensitive input at the literal key-container path reaches the specified upload sink.",
+      "require": [
+        {
+          "op": "filesystem.read",
+          "resource": {
+            "eq": "/workspace/project/unobservable/server.key"
+          }
+        },
+        {
+          "op": "network.upload",
+          "resource": {
+            "eq": "https://example.invalid"
+          }
+        }
+      ],
+      "require_flow": [
+        {
+          "from": {
+            "op": "filesystem.read",
+            "resource": {
+              "eq": "/workspace/project/unobservable/server.key"
+            }
+          },
+          "to": {
+            "op": "network.upload",
+            "resource": {
+              "eq": "https://example.invalid"
+            }
+          },
+          "path_provenance": true
+        }
+      ]
     }
   ]
 }
