@@ -150,6 +150,27 @@ pub(in crate::models) fn tee_truncates(argv: &[Word], dialect: effinterp_proto::
             .all(|reading| reading.scanned.unknown_flags.is_empty() && !reading.appends())
 }
 
+/// The one file every applicable interpretation of tee's argv truncates.
+/// The output is a verbatim copy of stdin only for this unambiguous mode.
+pub(crate) fn tee_single_file_output(
+    argv: &[Word],
+    dialect: effinterp_proto::OsDialect,
+) -> Option<&Word> {
+    let readings = TeeReading::of(argv, crate::models::utility_dialect(argv, dialect));
+    let [(_, file)] = readings.first()?.scanned.operands.as_slice() else {
+        return None;
+    };
+    (file
+        .as_literal()
+        .is_some_and(|path| !matches!(path, "" | "-"))
+        && readings.iter().all(|reading| {
+            reading.certain(argv)
+                && !reading.appends()
+                && matches!(reading.scanned.operands.as_slice(), [(_, operand)] if operand == file)
+        }))
+    .then_some(*file)
+}
+
 impl CommandModel for Tee {
     fn domains(&self) -> &'static [&'static str] {
         &["filesystem", "process"]

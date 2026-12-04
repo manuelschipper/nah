@@ -822,7 +822,7 @@ fn authentication_header(scanned: CurlArgs<'_>, url: &Word) -> Option<(u32, &'st
     }
     // curl withholds Authorization on cross-origin redirects. Other
     // application-defined headers do not get that treatment.
-    authentication.filter(|(_, kind)| !follows_redirects || *kind == "bearer")
+    authentication.filter(|(_, kind)| !follows_redirects || matches!(*kind, "bearer" | "token"))
 }
 
 fn authentication_header_kind(value: &Word) -> Option<&'static str> {
@@ -848,10 +848,12 @@ fn authentication_header_kind(value: &Word) -> Option<&'static str> {
         return None;
     }
     let (name, contents) = prefix.split_once(':')?;
-    if name.eq_ignore_ascii_case("authorization")
-        && contents.trim_start().eq_ignore_ascii_case("bearer ")
-    {
+    let scheme = contents.trim_start();
+    if name.eq_ignore_ascii_case("authorization") && scheme.eq_ignore_ascii_case("bearer ") {
         Some("bearer")
+    } else if name.eq_ignore_ascii_case("authorization") && scheme.eq_ignore_ascii_case("token ") {
+        // GitHub's own scheme for the same token.
+        Some("token")
     } else if name.eq_ignore_ascii_case("x-amz-security-token") && contents.trim().is_empty() {
         Some("aws_session_token")
     } else {

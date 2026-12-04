@@ -121,11 +121,10 @@ fn install_approves_only_nah_and_uninstall_preserves_other_hooks() {
     let stdout = String::from_utf8_lossy(&current.stdout);
     let lines: Vec<&str> = stdout.lines().collect();
     assert_eq!(lines[0], "Hermes: wiring current", "{stdout}");
-    assert!(lines.contains(&"failure policy: fail-open"), "{stdout}");
     assert!(
-        lines.iter().any(|line| line
-            .strip_prefix("guarantee: ")
-            .is_some_and(|text| !text.is_empty())),
+        lines
+            .iter()
+            .any(|line| line.starts_with("failure policy: fail-open (")),
         "{stdout}"
     );
     assert!(
@@ -162,13 +161,9 @@ fn install_approves_only_nah_and_uninstall_preserves_other_hooks() {
     let lines: Vec<&str> = stdout.lines().collect();
     assert_eq!(lines[0], "Hermes: reinstall required", "{stdout}");
     assert!(
-        lines.contains(&"detected failure policy: fail-open"),
-        "{stdout}"
-    );
-    assert!(
-        lines.iter().any(|line| line
-            .strip_prefix("guarantee: ")
-            .is_some_and(|text| !text.is_empty())),
+        lines
+            .iter()
+            .any(|line| line.starts_with("detected failure policy: fail-open (")),
         "{stdout}"
     );
     assert!(lines.contains(&"next: nah hook hermes install"), "{stdout}");

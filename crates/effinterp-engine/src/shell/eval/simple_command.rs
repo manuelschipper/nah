@@ -618,7 +618,15 @@ impl Shell<'_> {
         // Field splitting can produce different command heads. Dispatch each
         // argv independently so a builtin cannot hide an external alternative.
         let copied_source = if !overflowed && variants.len() == 1 {
-            copied_file_source(builder, self.nest, env, name.as_deref(), converted)
+            copied_file_source(
+                builder,
+                self.nest,
+                env,
+                name.as_deref(),
+                converted,
+                cmd,
+                stdin.as_ref(),
+            )
         } else {
             None
         };
@@ -632,6 +640,7 @@ impl Shell<'_> {
         // What each argv proves about reaching later commands.
         let mut calls = Vec::with_capacity(variants.len());
         let script_reads_from = builder.script_read_count();
+        let model_writes_from = builder.source_write_count();
         // Bash starts a redirection target's process substitution before the
         // command runs; the walk expands the target after it.
         let code_reads_from = builder.code_read_count();
@@ -765,6 +774,12 @@ impl Shell<'_> {
                 &redirects.target_writes,
                 |resource, path| self.nest.source_mutation_may_alias(resource, path),
             );
+            builder.discard_copies_rewritten_by_redirects(
+                model_writes_from,
+                &redirects.flows,
+                &redirects.target_writes,
+                |resource, path| self.nest.source_mutation_may_alias(resource, path),
+            );
             for process in env.deferred.iter_mut().skip(deferred_from) {
                 process.code_reads_from = process.code_reads_from.min(code_reads_from);
             }
@@ -830,7 +845,14 @@ impl Shell<'_> {
             !env.functions.contains_key(name) && !env.disabled_builtins.contains(name)
         });
         if model_eligible && let Some(source) = copied_source {
-            predict_copied_output(builder, self.nest, source, execution, initial_effect_start);
+            predict_copied_output(
+                builder,
+                self.nest,
+                source,
+                execution,
+                initial_effect_start,
+                &redirs,
+            );
         }
         if variants
             .iter()

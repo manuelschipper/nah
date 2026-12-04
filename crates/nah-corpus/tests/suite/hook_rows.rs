@@ -8,8 +8,9 @@ use nah_corpus_schema::{HookCase, HookRuntime};
 /// The runtimes every hook row runs in, covering known and unknown shells.
 const EVERY_ROW: [HookRuntime; 3] = [HookRuntime::Claude, HookRuntime::Codex, HookRuntime::Hermes];
 
-/// Extra runtimes that decide shell calls the same way as Codex.
-const SAMPLED: [HookRuntime; 3] = [HookRuntime::Cursor, HookRuntime::Opencode, HookRuntime::Pi];
+/// Extra runtimes that decide shell calls as Codex (an unknown shell) or
+/// Hermes (bash) does.
+const SAMPLED: [HookRuntime; 3] = [HookRuntime::Grok, HookRuntime::Opencode, HookRuntime::Pi];
 const SAMPLE: usize = 8;
 
 #[test]

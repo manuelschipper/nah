@@ -1,13 +1,14 @@
 //! `nah hook` for the runtimes Nah 2.0 dropped (`RetiredRuntime`). A user who
-//! upgrades from 1.x may still have one hooked, and some of those runtimes
+//! upgrades from 1.x, or from a 2.0 beta for Cursor, may still have one hooked, and some of those runtimes
 //! deny every call whose hook fails, so `run` answers each call with the
 //! runtime's own "go on" reply, and says once per session that Nah no longer
-//! checks it. `uninstall` removes the 1.x wiring; install and status do no
-//! more than say the runtime is no longer supported.
+//! checks it. `uninstall` removes the old wiring; status reports whether
+//! that wiring remains, and install refuses.
 
 mod amp;
 mod cline;
 mod copilot;
+mod cursor;
 mod devin;
 mod droid;
 mod kiro;
@@ -15,6 +16,7 @@ mod kiro;
 use std::io::{Read, Write};
 use std::time::Instant;
 
+use nah_proto::ctx::Platform;
 use nah_proto::decision::ExitCode;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -23,6 +25,7 @@ use crate::args::HookAction;
 use crate::hook_adapter::write_hook_reply_line;
 use crate::ignored_project_file::{CLAIM_WAIT, claim};
 use crate::live_state;
+use crate::operator_hint::operator_hint;
 use crate::runtime::RetiredRuntime;
 use crate::state_protection::nah_state_file_path;
 
@@ -35,14 +38,28 @@ pub(crate) fn dispatch<R: Read, W: Write, E: Write>(
     stdout: &mut W,
     stderr: &mut E,
 ) -> u8 {
-    let name = runtime.cli_name();
     let display = runtime.display_name();
     match action {
         HookAction::Run(_) => run(runtime, stdin, stdout, stderr),
         HookAction::Status => {
             let _ = writeln!(stdout, "{display}: no longer supported");
-            let _ = writeln!(stdout, "remove: nah hook {name} uninstall");
-            0
+            let error = match retired_wiring_status(runtime) {
+                Ok(RetiredWiringStatus::Present { conflict }) => {
+                    let _ = writeln!(stdout, "remove: {}", retired_uninstall_hint(runtime));
+                    conflict
+                }
+                Ok(RetiredWiringStatus::Absent) => {
+                    let _ = writeln!(stdout, "no nah wiring remains");
+                    None
+                }
+                Err(error) => Some(error),
+            };
+            if let Some(error) = error {
+                let _ = writeln!(stderr, "nah: could not inspect retired wiring: {error}");
+                ExitCode::COMMAND_FAILURE.value()
+            } else {
+                0
+            }
         }
         HookAction::Install(_) => {
             let _ = writeln!(
@@ -66,11 +83,63 @@ pub(crate) fn dispatch<R: Read, W: Write, E: Write>(
     }
 }
 
+enum RetiredWiringStatus {
+    Absent,
+    /// At least one owned hook remains, even if another needs manual removal.
+    Present {
+        conflict: Option<String>,
+    },
+}
+
+/// Whether a retired runtime's old wiring is still present, using the
+/// uninstallers' ownership checks but never mutating the hook files.
+fn retired_wiring_status(runtime: RetiredRuntime) -> Result<RetiredWiringStatus, String> {
+    let platform = live_state::host_platform();
+    if platform == Platform::Windows
+        && matches!(runtime, RetiredRuntime::Amp | RetiredRuntime::Droid)
+    {
+        return Ok(RetiredWiringStatus::Absent);
+    }
+    let home = live_state::session_home(platform)?;
+    let present = match runtime {
+        RetiredRuntime::Amp => amp::amp_hook_status(&home),
+        RetiredRuntime::Cline => return cline::cline_hook_status(&home, platform),
+        RetiredRuntime::Copilot => copilot::copilot_hook_status(&home),
+        RetiredRuntime::Cursor => cursor::cursor_hook_status(&home),
+        RetiredRuntime::Devin => devin::devin_hook_status(&home),
+        RetiredRuntime::Droid => droid::droid_hook_status(&home),
+        RetiredRuntime::Kiro => kiro::kiro_hook_status(&home, platform),
+    }?;
+    Ok(if present {
+        RetiredWiringStatus::Present { conflict: None }
+    } else {
+        RetiredWiringStatus::Absent
+    })
+}
+
+/// On a managed machine the operator must uninstall the agent account's
+/// wiring, not the root account's own hook.
+fn retired_uninstall_hint(runtime: RetiredRuntime) -> String {
+    let hint = operator_hint();
+    let name = runtime.cli_name();
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    if let Some(marker) = crate::managed_mode::machine_mode().marker() {
+        let uid = crate::managed_authority::real_uid();
+        if uid != crate::managed_mode::ROOT_UID {
+            let account = marker.accounts.iter().find(|account| account.uid == uid);
+            let account = account.map_or("NAME", |account| account.name.as_str());
+            return hint.command(&["hook", name, "uninstall", "--user", account]);
+        }
+    }
+    hint.command(&["hook", name, "uninstall"])
+}
+
 fn uninstall(runtime: RetiredRuntime) -> Result<RuntimeMutation, String> {
     match runtime {
         RetiredRuntime::Amp => amp::uninstall(),
         RetiredRuntime::Cline => cline::uninstall(),
         RetiredRuntime::Copilot => copilot::uninstall(),
+        RetiredRuntime::Cursor => cursor::uninstall(),
         RetiredRuntime::Devin => devin::uninstall(),
         RetiredRuntime::Droid => droid::uninstall(),
         RetiredRuntime::Kiro => kiro::uninstall(),
@@ -128,6 +197,15 @@ fn run<R: Read, W: Write, E: Write>(
             }
             0
         }
+        // A hook that prints nothing fails under Cursor's `failClosed`, and
+        // stderr reaches Cursor's Hooks output channel.
+        RetiredRuntime::Cursor => {
+            if let Some(notice) = notice {
+                let _ = writeln!(stderr, "{notice}");
+            }
+            write_hook_reply_line(stdout, json!({}));
+            0
+        }
         RetiredRuntime::Devin => {
             if let Some(notice) = notice {
                 let _ = writeln!(stderr, "{notice}");
@@ -168,7 +246,7 @@ fn pre_call(event: &Value) -> bool {
 
 /// The session `event` belongs to, in the field each runtime names it by.
 fn session(event: &Value) -> Option<&str> {
-    ["session_id", "sessionId", "taskId"]
+    ["session_id", "sessionId", "taskId", "conversation_id"]
         .into_iter()
         .find_map(|field| event.get(field).and_then(Value::as_str))
         .filter(|session| !session.is_empty())

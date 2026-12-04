@@ -12,10 +12,10 @@ use effinterp_proto::{
 use crate::builder::PlanBuilder;
 use crate::models::args::{FlagSpec, scan_with_value_indices};
 use crate::models::common::{
-    Attrs, arg_effect, arg_node, boundary, code_execution, fs_arg_effect, has_unknown,
-    leading_symbolic_without, nest_remote_shell, opaque_source_with_provenance, operand_effect,
-    program_input_attrs, program_output_attrs, remote_endpoint, symbolic_expr,
-    unrecognized_arguments_boundary,
+    Attrs, DirectoryEntry, arg_effect, arg_node, boundary, code_execution, concrete_fs_path,
+    directory_entry, fs_arg_effect, has_unknown, leading_symbolic_without, nest_remote_shell,
+    opaque_source_with_provenance, operand_effect, program_input_attrs, program_output_attrs,
+    remote_endpoint, symbolic_expr, unrecognized_arguments_boundary,
 };
 use crate::models::subprocess::ssh::nest_ssh_client_commands;
 use crate::models::{CommandModel, InvocationCtx};
@@ -1218,9 +1218,9 @@ impl CommandModel for Rsync {
             } else {
                 None
             };
-            let certified = scanned.flags.iter().all(|flag| {
+            let transfer_preserving_flag = |name: &str| {
                 matches!(
-                    flag.name,
+                    name,
                     "-a" | "--archive"
                         | "-r"
                         | "--recursive"
@@ -1251,7 +1251,19 @@ impl CommandModel for Rsync {
                         | "-h"
                         | "--human-readable"
                 )
-            });
+            };
+            let certified = scanned
+                .flags
+                .iter()
+                .all(|flag| transfer_preserving_flag(flag.name));
+            // Reporting progress does not change the file transferred.
+            // Local byte identity does not depend on the certificate for
+            // remote transfers and directory placement.
+            let local_file_copy = scanned.unknown_flags.is_empty()
+                && scanned.flags.iter().all(|flag| {
+                    transfer_preserving_flag(flag.name)
+                        || matches!(flag.name, "--progress" | "-P" | "--partial")
+                });
             transfer(
                 builder,
                 ctx,
@@ -1260,6 +1272,7 @@ impl CommandModel for Rsync {
                 TransferOptions {
                     delete,
                     certified,
+                    local_file_copy,
                     certified_download: certified && !recursive && !directories,
                     recursive_source: recursive || !file_lists.is_empty(),
                     copies_source_entries: certified && literal_argv && (recursive || directories),
@@ -1444,6 +1457,7 @@ impl CommandModel for Scp {
             TransferOptions {
                 delete: false,
                 certified,
+                local_file_copy: false,
                 certified_download: false,
                 recursive_source: scanned.has(&["-r"]),
                 copies_source_entries: false,
@@ -1622,6 +1636,8 @@ fn ssh_command_argv(source: &str) -> Option<Vec<Word>> {
 struct TransferOptions<'a> {
     delete: bool,
     certified: bool,
+    /// The parsed transfer options preserve a single local file's bytes.
+    local_file_copy: bool,
     certified_download: bool,
     recursive_source: bool,
     copies_source_entries: bool,
@@ -1641,6 +1657,7 @@ fn transfer(
     let TransferOptions {
         delete,
         certified,
+        local_file_copy,
         certified_download,
         recursive_source,
         copies_source_entries,
@@ -1650,8 +1667,7 @@ fn transfer(
     } = options;
     // Endpoint identity may stay patterned, but an unresolved control word
     // could change the source/destination grammar and cannot certify bytes.
-    let certified = certified
-        && builder.execution_is_exact(builder.current_execution())
+    let literal_controls = builder.execution_is_exact(builder.current_execution())
         && operands
             .last()
             .is_some_and(|(_, destination)| destination.as_literal().is_some())
@@ -1661,6 +1677,7 @@ fn transfer(
                     if pattern.split(['*', '?', '[', '{', '@', '!', '+']).next()
                         .is_some_and(|prefix| !prefix.starts_with('-') && prefix.contains('/')))
         });
+    let certified = certified && literal_controls;
     let mut unknown = false;
     if let Some(((dest_index, dest), sources)) = operands.split_last() {
         let destination = classify(dest, ctx.cwd_resource());
@@ -1670,6 +1687,27 @@ fn transfer(
             .iter()
             .map(|(_, source)| classify(source, ctx.cwd_resource()))
             .collect::<Vec<_>>();
+        let file_copy = if local_file_copy
+            && literal_controls
+            && additional_sources.is_empty()
+            && let [(_, source)] = sources
+            && source.as_literal().is_some_and(|path| !path.ends_with('/'))
+            && dest.as_literal().is_some_and(|path| !path.ends_with('/'))
+            && let [TransferTarget::Local(source)] = sources_classified.as_slice()
+            && let TransferTarget::Local(target) = &destination
+            && directory_entry(builder, target, &[model_node]) != DirectoryEntry::Directory
+            && let Some(path) = concrete_fs_path(source)
+        {
+            builder
+                .file_copy_source(path, !follow_links, |resource, path| {
+                    ctx.nest.source_mutation_may_alias(resource, path)
+                })
+                .filter(|(path, source)| {
+                    !follow_links || builder.copy_source_is_regular_entry(path, source)
+                })
+        } else {
+            None
+        };
         let certified = certified
             && (matches!(destination, TransferTarget::Remote(_))
                 && sources_classified
@@ -1732,12 +1770,30 @@ fn transfer(
         );
         unknown |= destination.unknown;
         if let Some(destination) = destination.slot {
+            let file_copy = file_copy.and_then(|(path, source)| {
+                let read = source_slots.iter().flatten().copied().find(|slot| {
+                    builder.effect_operation(*slot as usize) == Some("filesystem.read")
+                        && builder
+                            .effect_is_on(*slot as usize, &crate::value::fs_path_resource(&path))
+                })?;
+                Some((read, path, source))
+            });
             for source in source_slots.into_iter().flatten() {
                 builder.transfer_binding(if certified && !unknown {
                     crate::resource_transfer::TransferBinding::exact(source, destination)
                 } else {
                     crate::resource_transfer::TransferBinding::new(source, destination)
                 });
+            }
+            if !unknown && let Some((read, path, source)) = file_copy {
+                builder.predict_copied_content(
+                    destination,
+                    read,
+                    path,
+                    source,
+                    true,
+                    |resource, path| ctx.nest.source_mutation_may_alias(resource, path),
+                );
             }
         }
     }

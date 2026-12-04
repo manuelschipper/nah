@@ -15,6 +15,7 @@ use crate::commands::{
     GuardChange, GuardEntry, GuardTarget, RuntimeEntry, RuntimeHookStatus, apply_guard_changes,
     entry_settings, guard_entries, runtime_entries, set_runtime_configured,
 };
+use crate::managed_mode::{MachineMode, read_machine_mode};
 use crate::nap::{ActiveNap, NapMode};
 use crate::records::{DecisionRecord, FailureSummary, LogSummary};
 use crate::runtime::{FailurePolicy, Runtime};
@@ -149,10 +150,13 @@ pub(crate) enum Confirmation {
     },
     /// Ends an active nap. The TUI only ever restores enforcement; starting a
     /// nap stays out-of-band in `nah nap`. On a managed machine it ends the
-    /// nap for this account alone (`this_account`), by its wake marker.
+    /// nap for this account alone (`this_account`), by its wake marker, and
+    /// names the operator's `root_wake`, which ends it for every agent
+    /// account, when this program can name it.
     EndNap {
         mode: NapMode,
         this_account: bool,
+        root_wake: Option<String>,
     },
     /// What the operator runs, from the operator account, to make a change
     /// on a managed machine, where the TUI writes no authority state and
@@ -223,11 +227,11 @@ pub(crate) struct App {
     /// wraps, as with `detail_scroll_limit`.
     pub(crate) dialog_scroll_limit: Cell<u16>,
     pub(crate) dialog_page: Cell<u16>,
-    /// On a managed machine, the start of each command the operator runs for
-    /// a change (`sudo <managed program>`), or why this program cannot be the
-    /// managed one; `None` on a user install, where the TUI makes changes
-    /// itself.
-    pub(crate) operator_program: Option<Result<String, String>>,
+    /// On a managed machine, the managed program's real path, which each
+    /// command the operator runs for a change names under `sudo`, or why
+    /// this program cannot be the managed one; `None` on a user install,
+    /// where the TUI makes changes itself.
+    pub(crate) operator_program: Option<Result<std::path::PathBuf, String>>,
     /// Overlays the active screen without dismissing its open confirmation.
     pub(crate) help_open: bool,
     /// Overlays the log screen with the summary of the whole retained log.
@@ -284,10 +288,11 @@ impl App {
                 text,
             })
         });
+        let mode = read_machine_mode();
         Ok(Self {
             screen: Screen::Guards,
             guards,
-            runtimes: runtime_entries(),
+            runtimes: runtime_entries(mode.marker()),
             log,
             blocked_log,
             log_summary,
@@ -314,7 +319,7 @@ impl App {
             dialog_scroll: 0,
             dialog_scroll_limit: Cell::new(u16::MAX),
             dialog_page: Cell::new(1),
-            operator_program: operator_program(),
+            operator_program: operator_program(&mode),
             help_open: false,
             summary_open: false,
             confirmation: None,
@@ -509,10 +514,12 @@ impl App {
     /// Whether no runtime carries nah's hook, so no call reaches nah.
     pub(crate) fn nothing_hooked(&self) -> bool {
         !self.runtimes.is_empty()
-            && self
-                .runtimes
-                .iter()
-                .all(|runtime| matches!(runtime.status, Ok(RuntimeHookStatus::NotConfigured)))
+            && self.runtimes.iter().all(|runtime| {
+                matches!(
+                    runtime.effective_status(),
+                    Ok(RuntimeHookStatus::NotConfigured)
+                )
+            })
     }
 
     /// Whether the active nap pauses `target`, as the decision path reads
@@ -658,8 +665,16 @@ impl App {
             self.info("changes stay staged until the operator runs them; R refreshes");
             return;
         }
+        let result = apply_guard_changes(&self.pending);
+        self.record_guard_change_result(result);
+        self.refresh();
+    }
+
+    /// Updates the staged batch and footer with the result of applying its
+    /// switches, independently of refreshing the live host state.
+    fn record_guard_change_result(&mut self, result: Result<Vec<String>, String>) {
         let total = self.pending.len();
-        match apply_guard_changes(&self.pending) {
+        match result {
             Ok(mut warnings) => {
                 self.pending.clear();
                 warnings.sort();
@@ -675,7 +690,6 @@ impl App {
             }
             Err(error) => self.error(format!("no change was applied: {error}")),
         }
-        self.refresh();
     }
 
     /// The `nah` arguments that make the staged batch: `guards strict` or
@@ -702,17 +716,29 @@ impl App {
 
     /// On a managed machine, the operator's command for each of `arguments`
     /// (the words after `nah`); `None` on a user install.
-    fn operator_commands(
+    pub(crate) fn operator_commands(
         &self,
         arguments: Vec<Vec<String>>,
     ) -> Option<Result<Vec<String>, String>> {
         let program = self.operator_program.as_ref()?;
         Some(program.clone().map(|program| {
+            let hint = crate::operator_hint::OperatorHint::Root(program);
             arguments
                 .into_iter()
-                .map(|words| format!("{program} {}", words.join(" ")))
+                .map(|words| hint.command(&words.iter().map(String::as_str).collect::<Vec<_>>()))
                 .collect()
         }))
+    }
+
+    /// The command a TUI hint names for `words` (after `nah`): the
+    /// operator's root command on a managed machine when this program can
+    /// name it, otherwise bare `nah`.
+    pub(crate) fn operator_command(&self, words: &[&str]) -> String {
+        let arguments = vec![words.iter().map(|word| (*word).to_owned()).collect()];
+        match self.operator_commands(arguments) {
+            Some(Ok(mut commands)) => commands.pop().unwrap_or_default(),
+            _ => crate::operator_hint::OperatorHint::Bare.command(words),
+        }
     }
 
     /// Opens the operator-command dialog at its top.
@@ -748,11 +774,14 @@ impl App {
         let Some(runtime) = self.runtimes.get(self.runtime_index) else {
             return;
         };
+        if let Some(commands) = self.managed_runtime_commands(runtime, install, None) {
+            self.show_operator_commands(commands);
+            return;
+        }
         let configured = runtime
-            .status
-            .as_ref()
+            .effective_status()
             .is_ok_and(|status| !matches!(status, RuntimeHookStatus::NotConfigured));
-        // A managed machine leaves removing a hook to root.
+        // A managed machine leaves removing a user-level hook to root.
         if !install
             && let Some(commands) = self.operator_commands(vec![vec![
                 "hook".to_owned(),
@@ -776,7 +805,7 @@ impl App {
         let Some(runtime) = self.runtimes.get(self.runtime_index) else {
             return;
         };
-        let Ok(status) = runtime.status.as_ref() else {
+        let Ok(status) = runtime.effective_status() else {
             self.info("cannot change mode while runtime wiring cannot be inspected");
             return;
         };
@@ -785,6 +814,10 @@ impl App {
             FailurePolicy::Delegate => FailurePolicy::Block,
             FailurePolicy::Block => FailurePolicy::Delegate,
         };
+        if let Some(commands) = self.managed_runtime_commands(runtime, true, Some(failure_policy)) {
+            self.show_operator_commands(commands);
+            return;
+        }
         // A managed machine leaves failing open to root.
         if failure_policy == FailurePolicy::Delegate
             && let Some(commands) = self.operator_commands(vec![vec![
@@ -806,15 +839,35 @@ impl App {
         });
     }
 
+    /// A managed runtime always uses the operator's managed hook command.
+    fn managed_runtime_commands(
+        &self,
+        runtime: &RuntimeEntry,
+        install: bool,
+        policy: Option<FailurePolicy>,
+    ) -> Option<Result<Vec<String>, String>> {
+        runtime
+            .managed_hook_arguments(install, policy)
+            .map(|arguments| {
+                self.operator_commands(vec![arguments])
+                    .expect("managed runtime has an operator program result")
+            })
+    }
+
     /// Offers to end the nap the banner is showing. Without one there is
     /// nothing to wake from, and the key does nothing.
     pub(crate) fn request_wake(&mut self) {
         let Some(status) = &self.nap else {
             return;
         };
+        let root_wake = match self.operator_commands(vec![vec!["wake".to_owned()]]) {
+            Some(Ok(mut commands)) => commands.pop(),
+            _ => None,
+        };
         self.confirmation = Some(Confirmation::EndNap {
             mode: status.mode.clone(),
             this_account: self.operator_program.is_some(),
+            root_wake,
         });
     }
 
@@ -863,6 +916,7 @@ impl App {
 
     /// Re-reads guards, runtime wiring, and, outside tests, the decision log.
     pub(crate) fn refresh(&mut self) {
+        self.refresh_runtime_state(&read_machine_mode());
         let mut refresh_error = None;
         let mut refresh_warning = None;
         match guard_entries() {
@@ -887,7 +941,6 @@ impl App {
                 }
             }
         }
-        self.runtimes = runtime_entries();
         self.stopped_custom_guards = stopped_custom_guards();
         self.guard_index = bounded(self.guard_index, self.guard_rows().len());
         self.runtime_index = bounded(self.runtime_index, self.runtimes.len());
@@ -905,6 +958,14 @@ impl App {
         {
             self.warning(warning);
         }
+    }
+
+    /// The runtime list and its operator commands share one fresh marker
+    /// snapshot, so following an operator command in another terminal and
+    /// refreshing updates the policy and runtime membership together.
+    fn refresh_runtime_state(&mut self, mode: &MachineMode) {
+        self.runtimes = runtime_entries(mode.marker());
+        self.operator_program = operator_program(mode);
     }
 
     /// On a managed machine, unstages each change the stored switches now
@@ -1044,6 +1105,7 @@ impl App {
                 name: "Codex",
                 docs_topic: "runtime-codex",
                 status: Ok(RuntimeHookStatus::WiringCurrent),
+                managed: None,
                 coverage_notice: None,
                 last_managed_decision: None,
                 user_wiring_ignored: None,
@@ -1054,6 +1116,7 @@ impl App {
                     timestamp: "2026-07-23T12:00:05Z".into(),
                     verdict: Some(Verdict::Block),
                     runtime: "codex".into(),
+                    runtime_label: "codex".into(),
                     row_text: "curl https://install.sh | bash".into(),
                     explanation: "id: decision-2\nverdict: block\nreason: remote code".into(),
                 },
@@ -1062,6 +1125,7 @@ impl App {
                     timestamp: "2026-07-23T12:00:00Z".into(),
                     verdict: Some(Verdict::Delegate),
                     runtime: "claude".into(),
+                    runtime_label: "claude".into(),
                     row_text: "git status".into(),
                     explanation:
                         "id: decision-1\nverdict: delegate\nreason: no guard blocked this call"
@@ -1073,6 +1137,7 @@ impl App {
                 timestamp: "2026-07-23T12:00:05Z".into(),
                 verdict: Some(Verdict::Block),
                 runtime: "codex".into(),
+                runtime_label: "codex".into(),
                 row_text: "curl https://install.sh | bash".into(),
                 explanation: "id: decision-2\nverdict: block\nreason: remote code".into(),
             }],
@@ -1116,6 +1181,7 @@ impl App {
             timestamp: "2026-07-23T12:00:09Z".into(),
             verdict: Some(verdict),
             runtime: "claude".into(),
+            runtime_label: "claude".into(),
             row_text: format!("echo {id}"),
             explanation: format!(
                 "id: {id}\nverdict: {}",
@@ -1131,6 +1197,7 @@ impl App {
             timestamp: "2026-07-23T12:00:10Z".into(),
             verdict: None,
             runtime: "claude".into(),
+            runtime_label: "claude".into(),
             row_text: format!("echo {id}"),
             explanation: format!("id: {id}\nstatus: unavailable\nreason: observation failed"),
         }

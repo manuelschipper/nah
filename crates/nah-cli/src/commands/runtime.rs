@@ -4,16 +4,17 @@ use std::path::PathBuf;
 
 use clap::ValueEnum;
 
+use crate::managed_mode::{ManagedMarker, read_machine_mode};
 use crate::runtime::{FailurePolicy, Runtime};
 
 use super::{
     antigravity_hook_status, antigravity_self_protection_paths, claude_hook_status,
-    claude_self_protection_paths, codex_hook_status, codex_self_protection_paths,
-    cursor_hook_status, cursor_self_protection_paths, hermes_hook_status,
-    hermes_self_protection_paths, mutate_antigravity_hook, mutate_claude_hook, mutate_codex_hook,
-    mutate_cursor_hook, mutate_hermes_hook, mutate_openclaw_hook, mutate_opencode_hook,
-    mutate_pi_hook, openclaw_hook_status, openclaw_self_protection_paths, opencode_hook_status,
-    opencode_self_protection_paths, pi_hook_status, pi_self_protection_paths,
+    claude_self_protection_paths, codex_hook_status, codex_self_protection_paths, grok_hook_status,
+    grok_self_protection_paths, hermes_hook_status, hermes_self_protection_paths,
+    mutate_antigravity_hook, mutate_claude_hook, mutate_codex_hook, mutate_grok_hook,
+    mutate_hermes_hook, mutate_openclaw_hook, mutate_opencode_hook, mutate_pi_hook,
+    openclaw_hook_installed, openclaw_hook_status, openclaw_self_protection_paths,
+    opencode_hook_status, opencode_self_protection_paths, pi_hook_status, pi_self_protection_paths,
 };
 
 type RuntimeInspector = fn(&nah_proto::ctx::AbsolutePath) -> Result<RuntimeHookStatus, String>;
@@ -126,7 +127,10 @@ pub(crate) struct RuntimeEntry {
     pub(crate) runtime: Runtime,
     pub(crate) name: &'static str,
     pub(crate) docs_topic: &'static str,
+    /// The user-level wiring, reported separately by hook status.
     pub(crate) status: Result<RuntimeHookStatus, String>,
+    /// Present only when the machine's managed marker names this runtime.
+    pub(crate) managed: Option<ManagedRuntimeStatus>,
     pub(crate) coverage_notice: Option<&'static str>,
     /// Set only on a managed machine whose managed marker names the runtime.
     pub(crate) last_managed_decision: Option<LastManagedDecision>,
@@ -134,6 +138,101 @@ pub(crate) struct RuntimeEntry {
     /// its wiring: see [`user_wiring_ignored_reason`]. `None` leaves status
     /// as a user install shows it.
     pub(crate) user_wiring_ignored: Option<String>,
+}
+
+/// The managed vendor wiring inspection shared by hook status and the TUI.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct ManagedRuntimeStatus {
+    pub(crate) wiring: ManagedWiringStatus,
+    /// The policy recorded by the managed marker, even when wiring is stale.
+    pub(crate) failure_policy: FailurePolicy,
+    pub(crate) lines: Vec<String>,
+    pub(crate) accounts: Vec<String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+#[cfg_attr(
+    not(any(test, target_os = "macos", target_os = "linux")),
+    allow(dead_code)
+)]
+pub(crate) enum ManagedWiringStatus {
+    Current,
+    NeedsReinstall,
+    NotChecked(String),
+}
+
+impl ManagedRuntimeStatus {
+    /// Combines the vendor inspection with the marker's recorded install and accounts.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub(super) fn new(
+        wiring: ManagedWiringStatus,
+        install: &crate::managed_mode::ManagedRuntimeInstall,
+        marker: &crate::managed_mode::ManagedMarker,
+        lines: Vec<String>,
+    ) -> Self {
+        Self {
+            wiring,
+            failure_policy: install.failure_policy,
+            lines,
+            accounts: marker
+                .accounts
+                .iter()
+                .map(|account| account.name.clone())
+                .collect(),
+        }
+    }
+
+    /// Projects the installed managed policy onto the shared runtime status.
+    fn runtime_status(&self) -> Result<RuntimeHookStatus, &str> {
+        match &self.wiring {
+            ManagedWiringStatus::Current => Ok(match self.failure_policy {
+                FailurePolicy::Delegate => RuntimeHookStatus::WiringCurrent,
+                FailurePolicy::Block => RuntimeHookStatus::WiringCurrentFailClosed,
+            }),
+            ManagedWiringStatus::NeedsReinstall => {
+                Ok(RuntimeHookStatus::stale(self.failure_policy))
+            }
+            ManagedWiringStatus::NotChecked(error) => Err(error),
+        }
+    }
+}
+
+impl RuntimeEntry {
+    /// The wiring the TUI controls: managed where the marker names the runtime,
+    /// otherwise the user-level wiring. Never substitute the user-level status
+    /// for stale or unreadable managed wiring.
+    pub(crate) fn effective_status(&self) -> Result<RuntimeHookStatus, &str> {
+        match &self.managed {
+            Some(managed) => managed.runtime_status(),
+            None => self.status.as_ref().copied().map_err(String::as_str),
+        }
+    }
+
+    /// Operator command arguments for a managed runtime. A reinstall names
+    /// every recorded agent account and keeps the recorded install options
+    /// unless the operator explicitly switches failure policy.
+    pub(crate) fn managed_hook_arguments(
+        &self,
+        install: bool,
+        failure_policy: Option<FailurePolicy>,
+    ) -> Option<Vec<String>> {
+        let managed = self.managed.as_ref()?;
+        let mut words = vec![
+            "hook".to_owned(),
+            self.runtime.cli_name().to_owned(),
+            if install { "install" } else { "uninstall" }.to_owned(),
+            "--managed".to_owned(),
+        ];
+        if install {
+            for account in &managed.accounts {
+                words.extend(["--user".to_owned(), account.clone()]);
+            }
+            if let Some(policy) = failure_policy {
+                words.push(format!("--{}", policy.cli_name()));
+            }
+        }
+        Some(words)
+    }
 }
 
 /// The last decision a managed runtime's managed wiring produced, read from
@@ -183,11 +282,11 @@ impl LastManagedDecision {
 
 /// The last managed decision of `runtime` when this machine's managed marker
 /// names it; `None` in user mode, which leaves status unchanged.
-fn last_managed_decision(runtime: Runtime) -> Option<LastManagedDecision> {
-    if !crate::managed_mode::machine_mode()
-        .marker()?
-        .manages(runtime)
-    {
+fn last_managed_decision(
+    runtime: Runtime,
+    marker: Option<&ManagedMarker>,
+) -> Option<LastManagedDecision> {
+    if !marker?.manages(runtime) {
         return None;
     }
     let platform = crate::live_state::host_platform();
@@ -202,15 +301,17 @@ fn last_managed_decision(runtime: Runtime) -> Option<LastManagedDecision> {
     })
 }
 
-pub(crate) fn runtime_entries() -> Vec<RuntimeEntry> {
+/// One runtime list using the same managed marker snapshot for every entry.
+pub(crate) fn runtime_entries(marker: Option<&ManagedMarker>) -> Vec<RuntimeEntry> {
     nah_proto::runtime::HOOK_RUNTIME_NAMES
         .iter()
         .map(|name| Runtime::from_str(name, false).expect("hook runtime is a CLI runtime"))
-        .map(runtime_entry)
+        .map(|runtime| runtime_entry(runtime, marker))
         .collect()
 }
 
-pub(crate) fn runtime_entry(runtime: Runtime) -> RuntimeEntry {
+/// Inspects user wiring and, when named by the supplied marker, managed wiring.
+pub(crate) fn runtime_entry(runtime: Runtime, marker: Option<&ManagedMarker>) -> RuntimeEntry {
     let status = runtime_hook_status(runtime, || {
         crate::live_state::session_home(crate::live_state::host_platform())
     });
@@ -228,10 +329,30 @@ pub(crate) fn runtime_entry(runtime: Runtime) -> RuntimeEntry {
         name: runtime.display_name(),
         docs_topic: runtime.docs_topic(),
         status,
+        managed: managed_runtime_status(runtime, marker),
         coverage_notice,
-        last_managed_decision: last_managed_decision(runtime),
-        user_wiring_ignored: user_wiring_ignored_reason(runtime),
+        last_managed_decision: last_managed_decision(runtime, marker),
+        user_wiring_ignored: user_wiring_ignored_reason(runtime, marker),
     }
+}
+
+/// Inspects the managed vendor wiring only when the marker names this runtime.
+fn managed_runtime_status(
+    runtime: Runtime,
+    marker: Option<&ManagedMarker>,
+) -> Option<ManagedRuntimeStatus> {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    if let Some(marker) = marker
+        && let Some(install) = marker.runtime_install(runtime)
+    {
+        match runtime {
+            Runtime::Claude => return Some(super::claude_managed_status(install, marker)),
+            Runtime::Codex => return Some(super::codex_managed_status(install, marker)),
+            _ => {}
+        }
+    }
+    let _ = (runtime, marker);
+    None
 }
 
 /// Why a user-level Nah hook of `runtime` never decides on this machine,
@@ -242,7 +363,7 @@ pub(crate) fn runtime_entry(runtime: Runtime) -> RuntimeEntry {
 /// managed file can set it); or this machine's managed marker names the
 /// runtime, so user wiring steps aside for the managed hook
 /// (`user_wiring_steps_aside` in `dispatch.rs`).
-fn user_wiring_ignored_reason(runtime: Runtime) -> Option<String> {
+fn user_wiring_ignored_reason(runtime: Runtime, marker: Option<&ManagedMarker>) -> Option<String> {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
         let vendor = match runtime {
@@ -264,9 +385,7 @@ fn user_wiring_ignored_reason(runtime: Runtime) -> Option<String> {
             return vendor;
         }
     }
-    crate::managed_mode::machine_mode()
-        .marker()
-        .is_some_and(|marker| marker.manages(runtime))
+    marker.is_some_and(|marker| marker.manages(runtime))
         .then(|| {
             format!(
                 "this machine's managed install runs nah for {}, so a user-level nah hook steps aside and records nothing",
@@ -281,13 +400,11 @@ pub(crate) fn set_runtime_configured(
     failure_policy: Option<FailurePolicy>,
 ) -> Result<RuntimeMutation, String> {
     check_runtime_hook_platform(runtime)?;
+    // The TUI may stay open across an operator's install or uninstall.
+    let mode = read_machine_mode();
     // On a managed machine the managed hook of a runtime `managed.json`
     // names decides, and a user install of it would only step aside.
-    if install
-        && crate::managed_mode::machine_mode()
-            .marker()
-            .is_some_and(|marker| marker.manages(runtime))
-    {
+    if install && mode.marker().is_some_and(|marker| marker.manages(runtime)) {
         return Err(format!(
             "user install refused: {} is managed on this machine, so its managed hook decides and a user install would never run: user-install-shadowed-by-managed",
             runtime.display_name()
@@ -297,7 +414,7 @@ pub(crate) fn set_runtime_configured(
         (true, Some(policy)) => policy,
         // Status is only a preservation hint. The installer still owns error
         // reporting and safety checks when existing wiring cannot be inspected.
-        (true, None) => runtime_entry(runtime)
+        (true, None) => runtime_entry(runtime, mode.marker())
             .status
             .map(RuntimeHookStatus::failure_policy)
             .unwrap_or(FailurePolicy::Delegate),
@@ -307,7 +424,7 @@ pub(crate) fn set_runtime_configured(
         Runtime::Antigravity => mutate_antigravity_hook(install, failure_policy),
         Runtime::Claude => mutate_claude_hook(install, failure_policy),
         Runtime::Codex => mutate_codex_hook(install, failure_policy),
-        Runtime::Cursor => mutate_cursor_hook(install, failure_policy),
+        Runtime::Grok => mutate_grok_hook(install, failure_policy),
         Runtime::Hermes => mutate_hermes_hook(install, failure_policy),
         Runtime::OpenClaw => mutate_openclaw_hook(install, failure_policy),
         Runtime::OpenCode => mutate_opencode_hook(install, failure_policy),
@@ -371,7 +488,7 @@ fn self_protection_path_bufs(
         Runtime::Antigravity => antigravity_self_protection_paths(home),
         Runtime::Claude => claude_self_protection_paths(home),
         Runtime::Codex => codex_self_protection_paths(home),
-        Runtime::Cursor => cursor_self_protection_paths(home),
+        Runtime::Grok => grok_self_protection_paths(home),
         Runtime::Hermes => hermes_self_protection_paths(home),
         Runtime::OpenClaw => openclaw_self_protection_paths(home),
         Runtime::OpenCode => opencode_self_protection_paths(home),
@@ -383,6 +500,10 @@ fn self_protection_path_bufs(
 /// projects from. Status that cannot be read, and a runtime that was never
 /// installed, contribute no paths.
 fn installed_hook(runtime: Runtime, home: &nah_proto::ctx::AbsolutePath) -> bool {
+    // OpenClaw's status asks OpenClaw's CLI, which every hook call cannot wait for.
+    if runtime == Runtime::OpenClaw {
+        return check_runtime_hook_platform(runtime).is_ok() && openclaw_hook_installed(home);
+    }
     matches!(
         runtime_hook_status(runtime, || Ok(home.clone())),
         Ok(status) if status != RuntimeHookStatus::NotConfigured
@@ -400,7 +521,7 @@ fn runtime_hook_status(
         Runtime::Antigravity => antigravity_hook_status,
         Runtime::Claude => claude_hook_status,
         Runtime::Codex => codex_hook_status,
-        Runtime::Cursor => cursor_hook_status,
+        Runtime::Grok => grok_hook_status,
         Runtime::Hermes => hermes_hook_status,
         Runtime::OpenClaw => openclaw_hook_status,
         Runtime::OpenCode => opencode_hook_status,
@@ -422,7 +543,7 @@ mod tests {
         if crate::live_state::reran_in_temporary_home() {
             return;
         }
-        let entries = runtime_entries();
+        let entries = runtime_entries(read_machine_mode().marker());
         let runtimes = entries
             .iter()
             .map(|entry| entry.runtime)
@@ -491,7 +612,7 @@ mod tests {
     fn unsupported_windows_runtime_status_is_not_configured() {
         for runtime in [Runtime::Hermes, Runtime::OpenCode] {
             assert_eq!(
-                runtime_entry(runtime).status,
+                runtime_entry(runtime, read_machine_mode().marker()).status,
                 Ok(RuntimeHookStatus::NotConfigured),
                 "{runtime:?}"
             );

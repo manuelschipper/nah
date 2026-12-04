@@ -51,8 +51,9 @@ pub(crate) fn claim_notice(file: &Path) -> Option<String> {
         nah_observe::observe_within_deadline(Instant::now() + CLAIM_WAIT, move || claim(&marker))?;
     claimed.then(|| {
         format!(
-            "{} is not read: nah 2.0 has no per-project rules. Turn on the rules it enabled for your user with `nah rule on GUARD/RULE`",
-            file.display()
+            "{} is not read: nah 2.0 has no per-project rules. Turn on the rules it enabled with `{}`",
+            file.display(),
+            crate::operator_hint::operator_hint().command(&["rule", "on", "GUARD/RULE"])
         )
     })
 }

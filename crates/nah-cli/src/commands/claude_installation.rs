@@ -15,7 +15,7 @@ use crate::runtime::{FailurePolicy, HookWiring};
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub(crate) use managed_drop_in::{
-    claude_managed_hooks_only_source, claude_managed_status_lines, install_claude_managed_hook,
+    claude_managed_hooks_only_source, claude_managed_status, install_claude_managed_hook,
     uninstall_claude_managed_hook,
 };
 

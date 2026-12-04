@@ -32,10 +32,6 @@ mod runtimes;
 mod status_notices;
 mod tab_bar;
 
-/// Columns a log row spends on the deciding runtime: the longest name an
-/// adapter stamps (`antigravity`) plus a separating space.
-const RUNTIME_WIDTH: usize = 12;
-
 /// Columns a log row spends on what happened to the call. `unavailable` is
 /// longer and rare, and pushes the rest of its row right.
 const OUTCOME_WIDTH: usize = 8;

@@ -11,6 +11,7 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
 use crate::dispatch::{current_timestamp_rfc3339, decision_id, run_decide_for_runtime};
+use crate::operator_hint::OperatorHint;
 use crate::runtime::{FailurePolicy, HookWiring, Runtime};
 use crate::{
     adapter_fields::runtime_field_names_covered, code_input::CodeInput, guard_knowledge,
@@ -462,7 +463,8 @@ pub(crate) fn block_message(reason: &str, attributions: &[GuardAttribution]) -> 
         ),
         (None, None) => (String::new(), "Ask the operator, who"),
     };
-    let mut follow = next_step(reason, attributions, mode, operator);
+    let hint = crate::operator_hint::operator_hint();
+    let mut follow = next_step(reason, attributions, mode, operator, &hint);
     // The stop step already sends the agent to the operator.
     if stop.is_some() && follow == ASK_THE_OPERATOR {
         follow.clear();
@@ -471,7 +473,7 @@ pub(crate) fn block_message(reason: &str, attributions: &[GuardAttribution]) -> 
     message.truncate(message.trim_end().len());
     if nap == Err(crate::nap::NapError::UnsupportedVersion) {
         message.push(' ');
-        message.push_str(crate::nap::OTHER_VERSION_NOTICE);
+        message.push_str(&crate::nap::other_version_notice(&hint.command(&["nap"])));
     }
     message
 }
@@ -513,7 +515,7 @@ pub(crate) fn feedback(decision: &HookDecision) -> String {
 /// Self-protection and evaluation failures say in their reason how the
 /// operator allows them, even when a self rule leads shipped rules that are
 /// named after it. `operator` opens each sentence that says what the
-/// operator can run.
+/// operator can run, and `hint` spells each command it names.
 const ASK_THE_OPERATOR: &str = "Ask the operator.";
 
 fn next_step(
@@ -521,10 +523,14 @@ fn next_step(
     attributions: &[GuardAttribution],
     nap: Option<&crate::nap::NapMode>,
     operator: &str,
+    hint: &OperatorHint,
 ) -> String {
     use crate::nap::NapMode;
     let ask = if nap.is_some() {
-        format!("{operator} can end the current nap with `nah wake`.")
+        format!(
+            "{operator} can end the current nap with `{}`.",
+            hint.command(&["wake"])
+        )
     } else {
         ASK_THE_OPERATOR.to_owned()
     };
@@ -536,7 +542,7 @@ fn next_step(
     }
     if matches!(nap, Some(NapMode::SelfProtection)) {
         // Only an all nap can keep both self-protection and guards paused.
-        return extend_nap(operator, "all");
+        return extend_nap(operator, &["all"], hint);
     }
     let mut guards = Vec::new();
     for attribution in attributions {
@@ -548,19 +554,29 @@ fn next_step(
         guards.extend(paused.iter().map(String::as_str));
         guards.sort_unstable();
         guards.dedup();
-        return extend_nap(operator, &guards.join(" "));
+        return extend_nap(operator, &guards, hint);
     }
-    let command = format!("`nah nap {}` (10 min, in every session)", guards.join(" "));
-    nap_or_disable(operator, &guards, &command)
+    nap_or_disable(operator, &guards, hint)
 }
 
-fn extend_nap(operator: &str, guards: &str) -> String {
+/// `nah nap GUARDS...` as `hint` spells it.
+fn nap_command(guards: &[&str], hint: &OperatorHint) -> String {
+    let words = std::iter::once("nap")
+        .chain(guards.iter().copied())
+        .collect::<Vec<_>>();
+    hint.command(&words)
+}
+
+fn extend_nap(operator: &str, guards: &[&str], hint: &OperatorHint) -> String {
     format!(
-        "{operator} can run `nah nap {guards}` (10 min, in every session) if it is intended, or end the current nap with `nah wake`."
+        "{operator} can run `{}` (10 min, in every session) if it is intended, or end the current nap with `{}`.",
+        nap_command(guards, hint),
+        hint.command(&["wake"])
     )
 }
 
-fn nap_or_disable(operator: &str, guards: &[&str], command: &str) -> String {
+fn nap_or_disable(operator: &str, guards: &[&str], hint: &OperatorHint) -> String {
+    let command = format!("`{}` (10 min, in every session)", nap_command(guards, hint));
     let nap_only = guards.iter().any(|guard| {
         guard_knowledge::guard_knowledge()
             .iter()
@@ -571,7 +587,7 @@ fn nap_or_disable(operator: &str, guards: &[&str], command: &str) -> String {
     }
     let disable = guards
         .iter()
-        .map(|guard| format!("`nah rule off {guard}`"))
+        .map(|guard| format!("`{}`", hint.command(&["rule", "off", guard])))
         .collect::<Vec<_>>();
     format!(
         "{operator} can run {command} or {} (off until turned on) if it is intended.",
@@ -703,6 +719,7 @@ mod tests {
     use crate::code_input::CodeInput;
     use crate::guard_knowledge::{guard_record, knowledge_for_rule};
     use crate::nap::NapMode;
+    use crate::operator_hint::OperatorHint;
     use crate::runtime::Runtime;
     use nah_proto::ctx::Guard;
     use nah_proto::decision::GuardAttribution;
@@ -741,15 +758,30 @@ mod tests {
             ),
             (Some(&NapMode::All), vec!["nah wake"]),
         ] {
-            let message = next_step(reason, &blocking, nap, "Ask the operator, who");
-            let commands = message.split('`').skip(1).step_by(2).collect::<Vec<_>>();
-            for command in &commands {
+            let commands = |hint| {
+                let message = next_step(reason, &blocking, nap, "Ask the operator, who", &hint);
+                message
+                    .split('`')
+                    .skip(1)
+                    .step_by(2)
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>()
+            };
+            let bare = commands(OperatorHint::Bare);
+            for command in &bare {
                 assert!(
                     crate::args::parse_from(command.split_whitespace()).is_ok(),
                     "{command}"
                 );
             }
-            assert_eq!(commands, expected, "{message}");
+            assert_eq!(bare, expected);
+            // A managed machine names the operator's root command instead.
+            let root = commands(OperatorHint::Root("/opt/nah/bin/nah".into()));
+            let expected_root = expected
+                .iter()
+                .map(|command| format!("sudo /opt/nah/bin/{command}"))
+                .collect::<Vec<_>>();
+            assert_eq!(root, expected_root);
         }
     }
 

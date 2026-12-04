@@ -337,7 +337,7 @@ Describe 'nah Windows installer and release artifact' `
                 "stdout: $($powerShellDecision.Stdout); stderr: $($powerShellDecision.Stderr); " +
                 "audit: $($powerShellAudit.Stdout)")
 
-        foreach ($runtime in @('claude', 'codex', 'cursor')) {
+        foreach ($runtime in @('claude', 'codex', 'grok')) {
             $before = Invoke-NahProcess -Executable $nah -Arguments @('hook', $runtime, 'status')
             $before.ExitCode | Should -Be 0
             (Invoke-NahProcess -Executable $nah `
@@ -367,9 +367,10 @@ Describe 'nah Windows installer and release artifact' `
                 tool_use_id = 'call-1'; model = 'test'; permission_mode = 'default'
                 tool_input = @{ command = $dangerousCommand }
             }
-            cursor = @{
-                hook_event_name = 'preToolUse'; cwd = $project; tool_name = 'Shell'
-                tool_input = @{ command = $dangerousCommand; working_directory = $project }
+            grok = @{
+                hook_event_name = 'PreToolUse'; sessionId = 'release-acceptance'
+                cwd = $project; toolName = 'run_terminal_command'; toolUseId = 'call-1'
+                toolInput = @{ command = $dangerousCommand }
             }
         }
         foreach ($runtime in $partialPayloads.Keys) {
@@ -377,8 +378,8 @@ Describe 'nah Windows installer and release artifact' `
                 -Arguments @('hook', $runtime, 'run') `
                 -Payload ($partialPayloads[$runtime] | ConvertTo-Json -Compress -Depth 8)
             $result.ExitCode | Should -Be 0
-            if ($runtime -eq 'cursor') {
-                # Cursor needs a reply even when Nah leaves approval to it.
+            if ($runtime -eq 'grok') {
+                # Grok's hand-back is a reply that decides nothing.
                 $result.Stdout | Should -BeExactly '{}'
             } else {
                 $result.Stdout | Should -BeNullOrEmpty

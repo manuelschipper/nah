@@ -48,7 +48,9 @@ use nah_proto::tool::ToolCallInput;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use crate::source_observation::{HostSourceObservations, SourceObservation, SourceProvider};
+use crate::source_observation::{
+    CopiedSourceObservations, HostSourceObservations, SourceObservation, SourceProvider,
+};
 use nah_proto::runtime_protection::SelfProtectionProjection;
 
 use content_flow::{add_content_searches, name_disclosed_credentials, project_content_flow};
@@ -713,6 +715,7 @@ pub fn plan_evidence(
         None => {
             host_sources = HostSourceObservations::new(
                 site.requested_cwd().clone(),
+                ctx.home().clone(),
                 engine.limits().max_source_bytes,
                 budget.deadline.clone(),
             );
@@ -850,7 +853,7 @@ pub fn plan_evidence(
     let mut judged_startup = Vec::new();
     let mut shell_profile_writes = Vec::new();
     let mut unread_startup_writes = BTreeSet::new();
-    let mut copied_paths = BTreeSet::new();
+    let mut copied_sources = CopiedSourceObservations::new(sources, engine.limits());
     for (index, effect) in plan.effects.iter().enumerate() {
         if !matches!(
             effect.operation.as_str(),
@@ -899,9 +902,14 @@ pub fn plan_evidence(
         if written_config::writes_git_command(&names, path, ctx, identity, effect, sources) {
             git_command_writes.insert(index);
         }
-        for command in
-            written_config::autorun_commands(&names, path, ctx, identity, effect, sources)
-        {
+        for command in written_config::autorun_commands(
+            &names,
+            path,
+            ctx,
+            identity,
+            effect,
+            &mut copied_sources,
+        ) {
             if budget.deadline_exceeded() {
                 return Err(deadline_refusal(root, "effinterp-engine"));
             }
@@ -953,25 +961,8 @@ pub fn plan_evidence(
             && files
                 .iter()
                 .any(|file| matches!(file, StartupFile::ShellProfile { .. }))
-            && let Some(effinterp_proto::AttrValue::String(path)) =
-                effect.attributes.get("copied_source")
-            && (copied_paths.contains(path.as_str())
-                || (copied_paths.len() as u64) < engine.limits().max_resolved_source_files)
         {
-            copied_paths.insert(path.as_str());
-            match sources.resolve(effinterp_engine::SourceRequest {
-                path,
-                namespace: effinterp_engine::SourceNamespace::Host,
-                purpose: effinterp_engine::SourcePurpose::InvocationInput,
-                requester_language: None,
-            }) {
-                effinterp_engine::SourceResponse::Source(bytes)
-                    if bytes.len() as u64 <= engine.limits().max_source_bytes =>
-                {
-                    String::from_utf8(bytes).ok()
-                }
-                _ => None,
-            }
+            copied_sources.copied_content(effect)
         } else {
             None
         };
@@ -1426,7 +1417,7 @@ pub fn plan_evidence(
             key: retyped_credentials::CREDENTIAL_ENVIRONMENT_KEY.into(),
         });
     }
-    if guard_host_facts::has_enterprise_credential_request(&plan) {
+    if guard_host_facts::needs_github_cli_hosts(&plan) {
         queries.push(ObservationQuery::GitHubCliHosts {
             key: "effinterp-github-cli-hosts".into(),
             home: ctx.home().clone(),

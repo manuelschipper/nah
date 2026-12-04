@@ -15,6 +15,9 @@ fn nah(
     if let Some(flag) = flag {
         command.arg(flag);
     }
+    // OpenClaw's installer records its plugin through OpenClaw's CLI.
+    #[cfg(unix)]
+    command.env("PATH", crate::support::openclaw_cli_path(home));
     command
         .env("HOME", home)
         .env("USERPROFILE", home)
@@ -37,7 +40,7 @@ fn every_installer_selects_preserves_and_downgrades_failure_policy() {
         "antigravity",
         "claude",
         "codex",
-        "cursor",
+        "grok",
         "hermes",
         "openclaw",
         "opencode",
@@ -49,17 +52,14 @@ fn every_installer_selects_preserves_and_downgrades_failure_policy() {
         let temp = tempfile::tempdir().unwrap();
         std::fs::create_dir(temp.path().join(".hermes")).unwrap();
 
-        // Install states the policy it wrote and what it means for an
-        // unanswered hook, including when reinstalling keeps it.
+        // Install states the policy it wrote, with what it means for a call
+        // nah cannot finish checking, including when reinstalling keeps it.
         let installed_policy = |output: &std::process::Output, policy: &str| {
             let stdout = String::from_utf8_lossy(&output.stdout);
             assert!(
-                stdout.contains(&format!("failure policy: {policy}\nguarantee: ")),
-                "{runtime}: {stdout}"
-            );
-            assert_eq!(
-                stdout.contains("runtime approval remains authoritative when nah cannot decide"),
-                policy == "fail-open",
+                stdout
+                    .lines()
+                    .any(|line| line.starts_with(&format!("failure policy: {policy} ("))),
                 "{runtime}: {stdout}"
             );
         };
@@ -79,10 +79,6 @@ fn every_installer_selects_preserves_and_downgrades_failure_policy() {
         assert!(status.status.success(), "{runtime}: {status:?}");
         assert!(
             String::from_utf8_lossy(&status.stdout).contains("failure policy: fail-closed"),
-            "{runtime}: {status:?}"
-        );
-        assert!(
-            String::from_utf8_lossy(&status.stdout).contains("guarantee:"),
             "{runtime}: {status:?}"
         );
 
@@ -131,7 +127,7 @@ fn stale_strict_wiring_is_preserved_for_path_based_installers() {
         "antigravity",
         "claude",
         "codex",
-        "cursor",
+        "grok",
         "hermes",
         "openclaw",
         "opencode",
@@ -164,7 +160,6 @@ fn stale_strict_wiring_is_preserved_for_path_based_installers() {
             stale_stdout.contains("detected failure policy: fail-closed"),
             "{runtime}: {stale:?}"
         );
-        assert!(stale_stdout.contains("guarantee:"), "{runtime}: {stale:?}");
 
         let preserved = nah(temp.path(), runtime, "install", None);
         assert!(preserved.status.success(), "{runtime}: {preserved:?}");
@@ -176,7 +171,14 @@ fn stale_strict_wiring_is_preserved_for_path_based_installers() {
     }
 }
 
+/// OpenClaw's stand-in CLI is a Node script with a POSIX shebang.
 fn installation_supported_on_host(runtime: &&str) -> bool {
+    if *runtime == "openclaw" {
+        #[cfg(unix)]
+        return crate::support::interpreter_available("node");
+        #[cfg(not(unix))]
+        return false;
+    }
     !cfg!(windows) || !matches!(*runtime, "hermes" | "opencode")
 }
 

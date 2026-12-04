@@ -214,7 +214,9 @@ fn header_command(cmd: &ShellSimpleCommand, uses_value: &impl Fn(&Seg) -> bool) 
         if header
             || !(word_is(option, "-H") || word_is(option, "--header"))
             || !matches!(word.segs.as_slice(), [Seg::Literal { text, quoted: true }, segment]
-                if text.eq_ignore_ascii_case("Authorization: Bearer ") && uses_value(segment))
+                if (text.eq_ignore_ascii_case("Authorization: Bearer ")
+                    || text.eq_ignore_ascii_case("Authorization: token "))
+                    && uses_value(segment))
         {
             return false;
         }

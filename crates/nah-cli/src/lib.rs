@@ -17,9 +17,9 @@ mod cpu_clock;
 // The browser engine excludes the TUI, so its CLI-only helpers have no WASM callers.
 #[cfg_attr(target_arch = "wasm32", allow(dead_code, unused_imports))]
 mod commands;
-mod cursor_adapter;
 mod dispatch;
 mod docs;
+mod grok_adapter;
 mod guard_knowledge;
 mod hermes_adapter;
 mod hook_adapter;
@@ -40,6 +40,7 @@ mod managed_mode;
 mod nap;
 mod openclaw_adapter;
 mod opencode_adapter;
+mod operator_hint;
 mod pi_adapter;
 mod pipeline;
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]

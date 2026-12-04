@@ -512,7 +512,7 @@ impl Nest<'_> {
         };
         let (copied, appended) = match written {
             crate::builder::WrittenSource::Host => (None, None),
-            crate::builder::WrittenSource::Copied(path) => (Some(path), None),
+            crate::builder::WrittenSource::Copied { path, .. } => (Some(path), None),
             crate::builder::WrittenSource::Appended {
                 prefix,
                 bytes,

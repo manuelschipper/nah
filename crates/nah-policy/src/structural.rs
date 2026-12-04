@@ -8,13 +8,15 @@ use nah_proto::labels::{SelfRule, nah_protection_tier::NahProtectionTier};
 
 /// What each `self` rule protects and how a change to it is allowed: only
 /// from the operator's own terminal, since a nap the agent starts is the
-/// change the rule exists to stop.
+/// change the rule exists to stop. `operator_command` spells the nap the
+/// operator runs ([`crate::reduce_policy_decision`]).
 pub(crate) fn reason(
     rule: SelfRule,
     tier: NahProtectionTier,
     others_block: bool,
     mode: crate::EnforcementMode,
     rules_paused: bool,
+    operator_command: &dyn Fn(&[&str]) -> String,
 ) -> String {
     let risk = match rule {
         SelfRule::NahConfigChange if tier == NahProtectionTier::Permanent => {
@@ -37,11 +39,20 @@ pub(crate) fn reason(
         return format!("{risk}. Do not retry it another way; it needs the operator");
     }
     let nap = if others_block {
-        "`nah nap all` in a separate terminal first, since the other rules named here block it too"
+        format!(
+            "`{}` in a separate terminal first, since the other rules named here block it too",
+            operator_command(&["nap", "all"])
+        )
     } else if rules_paused {
-        "`nah nap all` in a separate terminal first, since a nap replaces the rules already paused"
+        format!(
+            "`{}` in a separate terminal first, since a nap replaces the rules already paused",
+            operator_command(&["nap", "all"])
+        )
     } else {
-        "`nah nap` in a separate terminal first"
+        format!(
+            "`{}` in a separate terminal first",
+            operator_command(&["nap"])
+        )
     };
     format!("{risk}. Do not retry it another way; if it is intended, the operator can run {nap}")
 }

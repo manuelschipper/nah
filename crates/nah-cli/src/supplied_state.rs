@@ -179,9 +179,13 @@ impl ObservationFixture {
     }
 
     /// Supplies recorded bytes and listings under the bridge's source admission rules,
-    /// which can admit a launched script outside the worktree.
-    pub fn sources(&self) -> Result<crate::DeclaredSourceObservations, String> {
-        fixture_source_observations(&self.paths, &self.cwd, self.platform)
+    /// including direct hook inputs at their exact session-home locations and
+    /// launched scripts outside the worktree.
+    pub fn sources(
+        &self,
+        home: &AbsolutePath,
+    ) -> Result<crate::DeclaredSourceObservations, String> {
+        fixture_source_observations(&self.paths, &self.cwd, home, self.platform)
     }
 
     /// Initial metadata for the engine, independent of source-byte admission.

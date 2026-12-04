@@ -4,6 +4,7 @@ use super::lexical_path::{
     comparison_key, fold_path_spelling, join_lexical_path, lexically_contains, same_path,
 };
 use super::pattern::pattern_reaches;
+use super::sensitivity::tree_holds_credentials;
 use crate::ctx::{AbsolutePath, Platform};
 
 /// The Unix temporary roots. macOS links /tmp and /var/tmp into /private and
@@ -282,14 +283,72 @@ fn lies_in_app_cache(target: &str, home: &str, platform: Platform) -> bool {
         && components.all(|component| component != "..")
 }
 
+/// The scratch folders a tool keeps directly inside its own hidden folder in
+/// home, such as `~/.sdkman/tmp`: the tool downloads and unpacks into them,
+/// and what lies there it fetches or writes again.
+const TOOL_SCRATCH_FOLDERS: [&str; 3] = ["tmp", "temp", "cache"];
+
+/// Hidden folders in home that are not one tool's own: the macOS Trash holds
+/// the user's deleted files, and the XDG `.config` and `.local` folders are
+/// shared by many programs, so a `tmp` there may be anyone's.
+const SHARED_HIDDEN_HOME_FOLDERS: [&str; 3] = [".Trash", ".config", ".local"];
+
+/// Whether `target` lies below a tool's scratch folder: one of
+/// [`TOOL_SCRATCH_FOLDERS`] directly inside a hidden folder directly in home
+/// (`~/.sdkman/tmp/sdkman-*`, `~/.gradle/temp/x`). Only what lies below the
+/// scratch folder counts: the folder itself and the tool folder holding it
+/// stay guarded, since nothing says the tool recreates them. Not a tool's
+/// scratch folder: one in a visible folder (`~/Documents/tmp`, `~/tmp`), one
+/// deeper in the tool folder (`~/.foo/bar/tmp`), one in a
+/// [`SHARED_HIDDEN_HOME_FOLDERS`] entry, one in a tool folder that holds
+/// credentials or key material (`~/.ssh`, `~/.gnupg`, `~/.aws`,
+/// `~/.password-store`, wallets, as
+/// `sensitivity::tree_holds_credentials` lists them), or one whose tool
+/// folder is a pattern, which may select any of those.
+fn lies_in_tool_scratch(target: &str, home: &str, platform: Platform) -> bool {
+    let Ok(home_path) = AbsolutePath::new(platform, home) else {
+        return false;
+    };
+    let base = comparison_key(home, platform);
+    let path = comparison_key(target, platform);
+    let Some(rest) = path
+        .strip_prefix(&*base)
+        .and_then(|rest| rest.strip_prefix('/'))
+    else {
+        return false;
+    };
+    let mut components = rest.split('/');
+    let (Some(tool), Some(scratch), Some(entry)) =
+        (components.next(), components.next(), components.next())
+    else {
+        return false;
+    };
+    tool.starts_with('.')
+        && !matches!(tool, "." | "..")
+        && !tool.contains(['*', '?', '[', '{', '('])
+        && !SHARED_HIDDEN_HOME_FOLDERS
+            .iter()
+            .any(|folder| fold_path_spelling(folder, platform) == tool)
+        && TOOL_SCRATCH_FOLDERS
+            .iter()
+            .any(|folder| fold_path_spelling(folder, platform) == scratch)
+        && !matches!(entry, "" | "." | "..")
+        && components.all(|component| component != "..")
+        && !tree_holds_credentials(
+            &join_lexical_path(home, tool, platform),
+            &home_path,
+            platform,
+        )
+}
+
 /// The profile temporary directory, matched below any Windows folder.
 const WINDOWS_PROFILE_TEMP: [&str; 3] = ["appdata", "local", "temp"];
 
 /// Whether `target` lies below a temporary or cache root: a Unix temporary
 /// root, a Windows drive's `Windows\Temp`, a profile's `AppData\Local\Temp`,
 /// a cache under `home`, an app's cache folder (which may be deleted whole),
-/// a system package cache, or the observed temporary
-/// directory (`$TMPDIR`, or `%TEMP%` on Windows). A target is compared by its
+/// a tool's scratch folder in home, a system package cache, or the observed
+/// temporary directory (`$TMPDIR`, or `%TEMP%` on Windows). A target is compared by its
 /// canonical path, so `observed_roots` adds the other spellings the host
 /// observed: the temporary directory as the environment spells it, and the
 /// canonical path of it and of each [`named_temporary_roots`] entry, which a
@@ -309,6 +368,7 @@ pub fn lies_under_temporary_root(
         && (listed_roots(home, observed_roots, platform)
             .any(|root| lexically_contains(&root, target, platform))
             || lies_in_app_cache(target, home, platform)
+            || lies_in_tool_scratch(target, home, platform)
             || windows_components(target, |components| {
                 components.starts_with(&["windows", "temp"])
                     || components

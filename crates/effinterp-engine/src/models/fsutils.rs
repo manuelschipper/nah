@@ -23,6 +23,7 @@ use patch_command::PatchCommand;
 use sed::Sed;
 pub use sed::sed_substitution;
 use tee::Tee;
+pub(crate) use tee::tee_single_file_output;
 pub(super) use tee::tee_truncates;
 use vim_ex::VimEx;
 

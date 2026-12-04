@@ -77,7 +77,9 @@ const SYSTEM_CREDENTIAL_PATHS: &[&str] = &[
 /// Whether a private key or credential `sensitivity` lists by path lies at
 /// or below `directory`, so a change applied to its whole tree reaches one: a
 /// home directory or a folder above one, such as `/home`, or a folder that
-/// holds a listed entry, such as `~/.aws` for `~/.aws/credentials`. The POSIX
+/// holds a listed entry, such as `~/.aws` for `~/.aws/credentials`. The
+/// password store of `pass` (`~/.password-store`) holds credentials too,
+/// though `sensitivity` lists none of its encrypted entries by path. The POSIX
 /// system credential paths apply only on Unix hosts. Read from the path
 /// alone; whether the entry exists is not observed, and names that are
 /// secrets wherever they lie, such as `id_rsa`, are not searched for.
@@ -100,7 +102,7 @@ pub fn tree_holds_credentials(
         return false;
     };
     let relative = relative.trim_end_matches('/');
-    [".ssh", ".gnupg", ".config/solana"]
+    [".ssh", ".gnupg", ".config/solana", ".password-store"]
         .iter()
         .chain(KEY_MATERIAL_HOME_PATHS)
         .chain(KEY_HOME_PATHS)

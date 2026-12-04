@@ -61,7 +61,16 @@ pub(super) fn only_private_credential_use(
     let gcloud_identity =
         provider == "gcloud-auth" && text(effect, "credential_kind") == Some("identity_token");
     let audience = text(effect, "audience_host").filter(|_| gcloud_identity);
-    let gh_host = store.as_deref().filter(|_| provider == "gh");
+    // Without a named host, gh prints the token of its default host. That is
+    // github.com whenever its hosts file lists github.com.
+    let gh_host = store
+        .as_deref()
+        .or_else(|| {
+            (effect.attributes.get("default_host") == Some(&AttrValue::Bool(true))
+                && host.github_cli_configures_host("github.com"))
+            .then_some("github.com")
+        })
+        .filter(|_| provider == "gh");
     let gh_enterprise =
         gh_host.filter(|name| !public_github_host(name) && host.github_cli_configures_host(name));
     let scoped_header = (audience.is_some() || gh_enterprise.is_some())
@@ -351,7 +360,11 @@ fn authentication_input(
             .strip_suffix(".run.app")
             .is_some_and(|service| !service.is_empty());
     let gh_provider = public_github.is_some() && public_github_host(host)
-        || enterprise_github.is_some_and(|store| host.eq_ignore_ascii_case(store));
+        || enterprise_github.is_some_and(|store| {
+            let host = host.to_ascii_lowercase();
+            let store = store.to_ascii_lowercase();
+            host == store || host.strip_prefix("api.") == Some(store.as_str())
+        });
     if !scheme
         .as_deref()
         .is_some_and(|scheme| scheme.eq_ignore_ascii_case("https"))
@@ -375,6 +388,7 @@ fn authentication_input(
         }))
         && let Some(AttrValue::Int(argument)) = effect.attributes.get("authentication_argument")
         && (text(effect, "authentication_header") == Some("bearer")
+            || provider == "gh" && text(effect, "authentication_header") == Some("token")
             || provider == "aws-sts"
                 && text(effect, "authentication_header") == Some("aws_session_token"))
     {
@@ -384,7 +398,9 @@ fn authentication_input(
 }
 
 fn public_github_host(host: &str) -> bool {
-    host.eq_ignore_ascii_case("github.com") || host.eq_ignore_ascii_case("api.github.com")
+    ["github.com", "api.github.com", "uploads.github.com"]
+        .iter()
+        .any(|name| host.eq_ignore_ascii_case(name))
 }
 
 fn provider_host(provider: &str, host: &str) -> bool {

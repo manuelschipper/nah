@@ -36,11 +36,10 @@ boundary.
   operator.
 - Valid unknown, opaque, or bounded semantics delegate unless understood
   evidence positively identifies danger. Uncertainty alone is not a block.
-- Some refusals, including nesting-limit refusals, block by default. Other
-  failed analysis can block when evidence suggests a protected operation.
-  A loaded
-  `--fail-closed` hook blocks explicit failures/refusals and uses native denial
-  for malformed/no-decision input; ordinary uncertainty still delegates.
+- Failed analysis delegates under the default `--fail-open`, except the
+  blocks `nah docs configuration` lists. A loaded `--fail-closed` hook blocks
+  it and uses native denial for malformed/no-decision input; ordinary
+  uncertainty still delegates.
 - Shipped host-integrity policy recognizes writes and deletes of a finite path
   catalog. `persistence/auth-files-modify` and `persistence/startup-item-add`
   are on by default. `persistence/shell-profile-write` is off by default

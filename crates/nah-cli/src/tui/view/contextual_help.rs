@@ -35,7 +35,10 @@ pub(super) fn help_lines(app: &App) -> Vec<Line<'static>> {
             Line::from("Rules block understood danger; they never approve a call."),
             Line::from("Each rule is on or off, with a default; a guard groups rules."),
             Line::from("[x] on  [ ] off  [z] napping"),
-            Line::from("Pause one for 10 minutes: run `nah nap NAME` in another terminal."),
+            Line::from(format!(
+                "Pause one for 10 minutes: run `{}` in another terminal.",
+                app.operator_command(&["nap", "NAME"])
+            )),
             Line::from(""),
             help_heading("KEYS"),
             Line::from("Space toggle a rule. On a guard, turn all on if any are off."),
@@ -47,8 +50,9 @@ pub(super) fn help_lines(app: &App) -> Vec<Line<'static>> {
         ],
         Screen::Runtimes => vec![
             Line::from("Runtime wiring lets nah inspect supported tool calls before execution."),
-            Line::from("Default: some refusals block, as do failures with guarded evidence."),
-            Line::from("Fail-closed: other explicit failures and refusals also block."),
+            Line::from("Fail-open (default): unfinished evaluations delegate, except some blocks."),
+            Line::from("Fail-closed: every unfinished evaluation blocks."),
+            Line::from("`nah docs configuration` lists the blocks either mode keeps."),
             Line::from("Ordinary unknown or uncertain calls delegate in either mode."),
             Line::from("nah never approves a call; delegation returns control to the runtime."),
             Line::from(""),

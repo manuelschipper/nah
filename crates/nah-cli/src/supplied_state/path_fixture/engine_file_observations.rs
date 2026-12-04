@@ -11,6 +11,7 @@ use super::PathFixture;
 pub(in crate::supplied_state) fn fixture_source_observations(
     paths: &[PathFixture],
     cwd: &str,
+    home: &AbsolutePath,
     platform: Platform,
 ) -> Result<crate::DeclaredSourceObservations, String> {
     use crate::DeclaredSource;
@@ -55,7 +56,9 @@ pub(in crate::supplied_state) fn fixture_source_observations(
         }
     }
     Ok(crate::DeclaredSourceObservations::new(
+        platform,
         AbsolutePath::new(platform, cwd).map_err(|error| error.to_string())?,
+        home.clone(),
         declared,
         listings,
         realpaths,

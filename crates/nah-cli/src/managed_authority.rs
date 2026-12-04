@@ -18,6 +18,7 @@
 use std::path::{Path, PathBuf};
 
 use crate::managed_mode::ManagedInstall;
+use crate::operator_hint::{OperatorHint, operator_word};
 use crate::state_protection::{OwnedPathError, check_owned_path};
 
 /// Proof that this process may write `install`'s authority state: it runs as
@@ -138,16 +139,32 @@ pub(crate) fn operator_command(
     install: &ManagedInstall,
     arguments: &[String],
 ) -> Result<String, String> {
+    operator_program(install).map(|real| operator_command_line(&real, arguments))
+}
+
+/// The real path of the running program, which the operator's root
+/// commands name (`OperatorHint::Root`). `Err` is [`operator_command`]'s.
+pub(crate) fn operator_program(install: &ManagedInstall) -> Result<PathBuf, String> {
     let program = running_program().ok_or_else(|| {
         "this program's path is unavailable: managed-program-path-writable".to_owned()
     })?;
     match checked_program(&program, install.owner()) {
-        Ok(real) => Ok(operator_command_line(&real, arguments)),
+        Ok(real) => Ok(real),
         Err((real, error)) => Err(format!(
             "{} is not the root-owned managed program ({error}); run the managed program with sudo from the operator account: managed-program-path-writable",
             real.display()
         )),
     }
+}
+
+/// The hint when `program` runs on a machine whose managed files belong to
+/// `owner` (root in production): the root command when `program` passes
+/// the owned-path check for `owner` and is a regular file, otherwise bare
+/// `nah`. The managed installer asks it before any managed install exists.
+pub(crate) fn root_program_operator_hint(owner: u32, program: Option<PathBuf>) -> OperatorHint {
+    program
+        .and_then(|program| checked_program(&program, owner).ok())
+        .map_or(OperatorHint::Bare, OperatorHint::Root)
 }
 
 /// The program's real path once it passes the owned-path check and is a
@@ -161,26 +178,13 @@ fn checked_program(program: &Path, owner: u32) -> Result<PathBuf, (PathBuf, Owne
     }
 }
 
-/// `sudo <program> <arguments>`, each word quoted for a POSIX shell only
-/// where it needs it.
+/// `sudo <program> <arguments>`, from the one builder of the operator's
+/// root command.
 fn operator_command_line(program: &Path, arguments: &[String]) -> String {
-    std::iter::once("sudo".to_owned())
-        .chain(std::iter::once(operator_word(&program.to_string_lossy())))
-        .chain(arguments.iter().map(|word| operator_word(word)))
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-
-fn operator_word(word: &str) -> String {
-    let plain = !word.is_empty()
-        && word
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || b"/._-=+:,@".contains(&byte));
-    if plain {
-        word.to_owned()
-    } else {
-        crate::commands::quote_posix_shell_word(word)
-    }
+    crate::operator_hint::operator_command_line(
+        program,
+        arguments.iter().map(|word| operator_word(word)),
+    )
 }
 
 /// Whether this process runs as `install`'s owner, root in production, and
@@ -278,18 +282,31 @@ mod tests {
         );
     }
 
+    /// A managed machine's hints name the root command for the managed
+    /// program; a program that is not the root-owned one, like a user
+    /// install, keeps bare `nah`.
     #[test]
-    fn operator_command_quotes_only_words_that_need_it() {
+    fn operator_hint_names_root_only_for_the_managed_program() {
+        let fixture = crate::managed_mode::test_fixture_directory();
+        let install = crate::managed_mode::test_install(fixture.path(), &[]);
+        let bin = fixture.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        let program = bin.join("nah");
+        std::fs::write(&program, "").unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let real = std::fs::canonicalize(&program).unwrap();
+        let nap = ["nap", "secrets/key-files-access"];
+
         assert_eq!(
-            operator_command_line(
-                Path::new("/opt/nah/bin/nah"),
-                &words(&["nap", "--user", "agents", "work"])
-            ),
-            "sudo /opt/nah/bin/nah nap --user agents work"
+            root_program_operator_hint(install.owner(), Some(program.clone())).command(&nap),
+            operator_command_line(&real, &words(&nap))
         );
-        assert_eq!(
-            operator_command_line(Path::new("/Applications/My Nah/nah"), &words(&["it's"])),
-            "sudo '/Applications/My Nah/nah' 'it'\"'\"'s'"
-        );
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o777)).unwrap();
+        for hint in [
+            root_program_operator_hint(install.owner(), Some(program.clone())),
+            root_program_operator_hint(install.owner(), None),
+        ] {
+            assert_eq!(hint.command(&nap), "nah nap secrets/key-files-access");
+        }
     }
 }

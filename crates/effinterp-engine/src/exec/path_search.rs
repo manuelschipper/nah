@@ -601,7 +601,7 @@ fn certified_path_search(
             }
             WrittenSource::Exact { .. }
             | WrittenSource::Appended { .. }
-            | WrittenSource::Copied(_)
+            | WrittenSource::Copied { .. }
             | WrittenSource::Conditional { .. } => false,
             WrittenSource::JsonFields(_)
             | WrittenSource::BackgroundPid(..)
@@ -669,7 +669,7 @@ fn certified_path_search(
             written,
             WrittenSource::Exact { .. }
                 | WrittenSource::Appended { .. }
-                | WrittenSource::Copied(_)
+                | WrittenSource::Copied { .. }
                 | WrittenSource::Conditional { .. }
         ) {
             let mode = if extension_selects {

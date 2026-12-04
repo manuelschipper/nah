@@ -187,6 +187,125 @@ fn aliases_and_install_prefixes_retain_shell_copy_source() {
 }
 
 #[test]
+fn observed_file_copies_keep_the_original_content_reference() {
+    use effinterp_engine::{
+        ObservationBudget, ObservationResolver, SourceRefusal, SourceRequest, SourceResolver,
+        SourceResponse, UnavailableReason,
+    };
+    use effinterp_proto::{
+        Fact, ObservationOutcome, ObservationQuery, ObservationRefusal, OsDialect, PathFact,
+        PathKind, PathTarget,
+    };
+    use std::sync::Arc;
+
+    struct CopyFiles;
+    impl ObservationResolver for CopyFiles {
+        fn observe(&self, query: &ObservationQuery, _: ObservationBudget) -> ObservationOutcome {
+            let ObservationQuery::Path { path } = query else {
+                return ObservationOutcome::Refused(ObservationRefusal::Unobserved);
+            };
+            let kind = match path.as_str() {
+                "/" | "/work" => PathKind::Directory,
+                "/work/notes" => PathKind::File,
+                "/work/link" => PathKind::Symlink,
+                _ => PathKind::Missing,
+            };
+            let (target, target_kind) = if kind == PathKind::Symlink {
+                ("/work/notes".into(), PathKind::File)
+            } else {
+                (path.clone(), kind)
+            };
+            ObservationOutcome::Path(PathFact {
+                entry: path.clone(),
+                kind,
+                followed: Fact::Known(PathTarget {
+                    path: target,
+                    kind: Fact::Known(target_kind),
+                }),
+                link_text: (kind == PathKind::Symlink).then(|| "notes".into()),
+                executable: None,
+                folds_case: None,
+            })
+        }
+    }
+    impl SourceResolver for CopyFiles {
+        fn resolve(&self, request: SourceRequest<'_>) -> SourceResponse {
+            if matches!(request.path, "/work/notes" | "/work/link") {
+                SourceResponse::Source(b"{}".to_vec())
+            } else {
+                SourceResponse::Refused(SourceRefusal::Unavailable(UnavailableReason::Missing))
+            }
+        }
+
+        fn siblings(&self, _: &str) -> Option<Vec<String>> {
+            None
+        }
+
+        fn source_mutation_disjoint(
+            &self,
+            resource: &ResourceExpr,
+            request: SourceRequest<'_>,
+        ) -> bool {
+            fn canonical(path: &str) -> &str {
+                if path == "/work/link" {
+                    "/work/notes"
+                } else {
+                    path
+                }
+            }
+            matches!(resource, ResourceExpr::Concrete {
+                identity: ResourceIdentity::FsPath { path },
+            } if !std::path::Path::new(canonical(request.path)).starts_with(canonical(path.as_str())))
+        }
+    }
+    // All these commands transfer the same benign file, or deliberately
+    // change/append their output instead of copying its exact contents.
+    for (source, copied) in [
+        ("cp notes staged; mv staged copy", true),
+        ("cp notes staged; ditto staged copy", true),
+        ("cp notes staged; rsync staged copy", true),
+        ("cp link copy", true),
+        ("mv link copy", false),
+        ("cp -a link copy", false),
+        ("rsync -a link copy", false),
+        ("rsync -L link copy", true),
+        ("cat -- notes > copy", true),
+        ("cat -u notes > copy 2> log", true),
+        ("tee -- copy < notes", true),
+        ("tee -i copy < notes 2> log", true),
+        ("rsync -av --progress notes copy", true),
+        ("cat -n notes > copy", false),
+        ("cat notes >> copy", false),
+        ("cat notes > copy 2>&1", false),
+        ("cat notes > copy 2> copy", false),
+        ("tee -a copy < notes", false),
+        ("tee copy < notes > notes", false),
+    ] {
+        let plan = Engine::new()
+            .analyze_with_observations(
+                &Subject::Shell {
+                    source: source.into(),
+                    cwd: Some("/work".into()),
+                    context: HostContext {
+                        os_dialect: OsDialect::Linux,
+                        ..Default::default()
+                    },
+                },
+                None,
+                Some(&CopyFiles),
+                Some(Arc::new(CopyFiles)),
+            )
+            .unwrap();
+        validate_plan(&plan).unwrap();
+        assert_eq!(
+            attr_for(&plan, "filesystem.write", "/work/copy", "copied_source"),
+            copied.then(|| AttrValue::String("/work/notes".into())),
+            "{source}",
+        );
+    }
+}
+
+#[test]
 fn apple_short_options_depend_on_the_selected_executable() {
     let engine = Engine::new();
     for (base, system, gnu, args, operation) in [

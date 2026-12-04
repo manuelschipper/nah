@@ -24,8 +24,12 @@ pub(crate) enum WrittenSource {
     },
     /// Known top-level JSON members, with the remaining members unobserved.
     JsonFields(String),
-    /// A copy retained the initial bytes at this host path.
-    Copied(String),
+    /// A copy retained the initial bytes at this host path. A verbatim file
+    /// copy can also establish a regular entry at a previously absent name.
+    Copied {
+        path: String,
+        file_copy: bool,
+    },
     BackgroundPid(effinterp_proto::ExecutionNodeRef, usize),
     /// Known bytes on the paths where a conditional write ran. Other paths
     /// still need a boundary rather than a claim about the host's old bytes.
@@ -427,7 +431,14 @@ impl PlanBuilder {
                 } else if let Some(pid) = pid {
                     pid
                 } else if let Some(copied) = copied {
-                    WrittenSource::Copied(copied.clone())
+                    WrittenSource::Copied {
+                        path: copied.clone(),
+                        file_copy: write.effect.is_some_and(|slot| {
+                            self.effects[slot as usize]
+                                .attributes
+                                .contains_key("copied_source")
+                        }),
+                    }
                 } else {
                     WrittenSource::JsonFields(fields.expect("JSON members retained").clone())
                 };

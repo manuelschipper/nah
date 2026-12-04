@@ -2,6 +2,8 @@
 //! decided call, its wire validation, and the one deterministic redaction
 //! boundary every record is built through.
 
+use std::borrow::Cow;
+
 use nah_proto::ctx::SchemaVersion;
 use nah_proto::decision::{DecisionCore, DecisionEnvelope, GuardAttribution, Verdict};
 use nah_proto::labels::Sensitivity;
@@ -72,14 +74,19 @@ struct DecidingHook {
 /// The suffix the stored runtime of a managed decision carries.
 const MANAGED_WIRING_SUFFIX: &str = "/managed";
 
+impl DecidingHook {
+    /// The full runtime label, including managed wiring when present.
+    fn label(&self) -> Cow<'_, str> {
+        match self.wiring {
+            HookWiring::User => Cow::Borrowed(&self.runtime),
+            HookWiring::Managed => Cow::Owned(format!("{}{MANAGED_WIRING_SUFFIX}", self.runtime)),
+        }
+    }
+}
+
 impl Serialize for DecidingHook {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        match self.wiring {
-            HookWiring::User => serializer.serialize_str(&self.runtime),
-            HookWiring::Managed => {
-                serializer.serialize_str(&format!("{}{MANAGED_WIRING_SUFFIX}", self.runtime))
-            }
-        }
+        serializer.serialize_str(&self.label())
     }
 }
 
@@ -481,6 +488,11 @@ impl AuditRecordV1 {
 
     pub(super) fn runtime(&self) -> &str {
         &self.runtime.runtime
+    }
+
+    /// The runtime label shown in log lists, including the deciding wiring.
+    pub(super) fn runtime_label(&self) -> Cow<'_, str> {
+        self.runtime.label()
     }
 
     pub(super) const fn wiring(&self) -> HookWiring {

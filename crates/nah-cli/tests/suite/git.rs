@@ -542,7 +542,7 @@ fn written_git_hooks_use_the_last_ordered_path_and_the_worktree_cwd() {
             &context,
             &protection,
             nah_policy::EnforcementMode::Normal,
-            &fixture.sources().unwrap(),
+            &fixture.sources(context.home()).unwrap(),
             fixture.observations(),
             |request| fixture.observation(request),
         );

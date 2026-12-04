@@ -210,6 +210,7 @@ impl PlanBuilder {
                     subject_spans: Vec::new(),
                     plain_content_write: false,
                     copied_from: None,
+                    copy_input: None,
                     pipeline_stages: self.pipeline_stages.clone(),
                     conditions: None,
                     fresh: false,

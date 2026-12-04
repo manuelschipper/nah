@@ -263,14 +263,20 @@ fn show_nah_case(layout: &BenchLayout, id: &str) -> ExitCode {
     let analyses: Vec<_> = cases
         .iter()
         .filter_map(|load| match load {
-            CaseLoad::Ok(case) => Some((case.analysis_subject(), case.observation.clone())),
+            CaseLoad::Ok(case) => Some((
+                case.analysis_subject(),
+                case.observation.clone(),
+                case.source_home.clone(),
+            )),
             CaseLoad::Malformed { .. } => None,
         })
         .collect();
     let report = run_corpus(&engine, cases, digest, nah_commit);
-    for (case, (subject, observation)) in report.cases.iter().zip(analyses) {
+    for (case, (subject, observation, home)) in report.cases.iter().zip(analyses) {
         println!("{}", serde_json::to_string_pretty(case).unwrap());
-        let resolver = observation.as_deref().map(FixtureResolver::new);
+        let resolver = observation
+            .as_deref()
+            .map(|fixture| FixtureResolver::new(fixture, home.as_deref()));
         let observations = observation
             .clone()
             .map(|fixture| std::sync::Arc::new(FixtureObservations::new(fixture)));

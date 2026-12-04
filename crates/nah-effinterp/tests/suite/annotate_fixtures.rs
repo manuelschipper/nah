@@ -297,7 +297,9 @@ fn planned_link_targets_supply_credential_labels_with_unavailable_engine_metadat
     let mut fixture = AnnotationFixture::load("cat-dotenv");
     let ctx = fixture.context();
     let sources = DeclaredSourceObservations::new(
+        ctx.platform(),
         fixture.absolute("/repo"),
+        ctx.home().clone(),
         Default::default(),
         Default::default(),
         Default::default(),

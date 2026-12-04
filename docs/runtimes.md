@@ -17,14 +17,14 @@ Run `nah docs runtime-<name>` for a runtime-specific guide:
 - `antigravity` — Google Antigravity
 - `claude` — Claude Code
 - `codex` — Codex
-- `cursor` — Cursor
+- `grok` — Grok Build
 - `hermes` — Hermes
 - `openclaw` — OpenClaw
 - `opencode` — OpenCode
 - `pi` — Pi
 
-nah 2.0 no longer supports Amp, Cline, GitHub Copilot, Devin, Factory Droid
-or Kiro CLI. nah 1.x still supports them. After the upgrade, their old hooks
+nah 2.0 no longer supports Amp, Cline, GitHub Copilot, the Cursor CLI, Devin,
+Factory Droid or Kiro CLI. nah 1.x still supports them. After the upgrade, their old hooks
 return control to the runtime and normally report retirement once per
 identifiable session. Remove the wiring with
 `nah hook <runtime> uninstall`. To ask for nah in another harness, open an
@@ -37,7 +37,7 @@ runtime's page for the events its hook reports.
 
 | Runtime | Session memory |
 | --- | --- |
-| Claude Code, Google Antigravity, Codex, Cursor | macOS, Linux, Windows |
+| Claude Code, Google Antigravity, Codex, Grok Build | macOS, Linux, Windows |
 | Hermes, OpenClaw, OpenCode, Pi | macOS, Linux |
 
 ## Analysis on Windows
@@ -48,16 +48,16 @@ These integrations have an explicit Windows contract:
 | --- | --- | --- |
 | Claude Code | supported | Bash, PowerShell |
 | Codex | supported | partial |
-| Cursor | supported | partial |
 | Google Antigravity | outside this matrix | outside this matrix |
+| Grok Build | supported | partial |
 | Hermes | unsupported | not available |
 | OpenCode | unsupported | not available |
 | OpenClaw | outside this matrix | outside this matrix |
 | Pi | outside this matrix | outside this matrix |
 
 Supported lifecycle includes native install, status, reinstall, uninstall,
-typed filesystem tools, self-protection, and failure policy. Codex and Cursor
-delegate native Windows shell payloads without shell effects in either failure
+typed filesystem tools, self-protection, and failure policy. Codex and Grok
+Build delegate native Windows shell payloads without shell effects in either failure
 mode. Typed filesystem tools still receive their usual checks. Hermes and
 OpenCode return `runtime-platform-unsupported` before installation writes and
 report `not configured` in status. Antigravity's session-memory support is
@@ -73,18 +73,19 @@ a call.
 Unknown valid tool semantics delegate absent understood danger. If an adapter
 cannot produce a valid nah decision, including from malformed outer input, it
 uses its runtime-specific unavailable fallback. Fixed, non-secret feedback is
-sent only when the runtime has a non-blocking channel. Built-in evaluation
-failures delegate unless the available evidence suggests an enabled guard,
-and send that feedback only when what nah evaluated shows an operation an
-enabled rule judges. Redacted details are in `nah log` and `nah why`.
+sent only when the runtime has a non-blocking channel. A built-in evaluation
+failure that delegates sends that feedback only when what nah evaluated shows
+an operation an enabled rule judges. Redacted details are in `nah log` and
+`nah why`.
 
-Some refusals, including nesting-limit refusals, block by default. `--fail-closed` blocks other
-explicit failures/refusals; ordinary uncertainty delegates, and adapter
-unavailability uses native denial. `--fail-open` restores the default; flagless
-reinstall keeps a known mode. This needs nah to respond.
+`--fail-closed` blocks calls nah could not finish evaluating, and adapter
+unavailability uses native denial. The default `--fail-open` delegates them,
+except the blocks `nah docs configuration` lists. Ordinary uncertainty
+delegates under either policy; flagless reinstall keeps a known mode. This
+needs nah to respond.
 
 If the nah process crashes or times out, Claude Code 2.1.295 or later,
-Cursor, Hermes, OpenClaw, OpenCode and Pi can block it in fail-closed mode
+Grok Build, Hermes, OpenClaw, OpenCode and Pi can block it in fail-closed mode
 or return control in fail-open mode. Codex and Antigravity own their
 handling of process failure. Runtime-level timeouts have separate behavior
 in Claude Code's Code Mode, Hermes and OpenClaw. See the integration guides.

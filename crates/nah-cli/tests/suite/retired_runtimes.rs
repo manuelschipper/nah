@@ -1,5 +1,5 @@
-//! The runtimes Nah 2.0 dropped: a hook Nah 1.x installed for one keeps
-//! letting calls go on after the upgrade, and `uninstall` removes it.
+//! The runtimes Nah 2.0 dropped: a hook an earlier nah installed for one
+//! keeps letting calls go on after the upgrade, and `uninstall` removes it.
 #![cfg(unix)]
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
 
@@ -17,6 +17,7 @@ fn nah(home: &Path, args: &[&str]) -> Command {
         .env_remove("XDG_CONFIG_HOME")
         .env_remove("KIRO_HOME")
         .env_remove("COPILOT_HOME")
+        .env_remove("GROK_HOOK_EVENT")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     command
@@ -60,6 +61,12 @@ fn a_retired_runtimes_hook_lets_every_call_go_on_and_says_so_once_per_session() 
             "copilot",
             json!({"sessionId":"s-1","toolName":"bash","toolArgs":"{\"command\":\"rm -rf /\"}","cwd":"/repo"}),
             json!({"sessionId":"s-1","toolName":"bash","toolResult":{"resultType":"success"}}),
+            0,
+        ),
+        (
+            "cursor",
+            json!({"hook_event_name":"preToolUse","conversation_id":"c-1","tool_name":"Shell","tool_input":{"command":"rm -rf /"},"cwd":"/repo"}),
+            json!({"hook_event_name":"postToolUse","conversation_id":"c-1"}),
             0,
         ),
         (
@@ -122,11 +129,16 @@ fn a_retired_runtimes_hook_lets_every_call_go_on_and_says_so_once_per_session() 
                 assert_eq!(reply(&first)["type"], "progress", "{first:?}");
                 assert!(again.stdout.is_empty(), "{again:?}");
             }
+            // Cursor's `failClosed` blocks a hook that prints nothing.
+            "cursor" => {
+                assert_eq!(reply(&first), json!({}), "{first:?}");
+                assert_eq!(reply(&again), json!({}), "{again:?}");
+            }
             _ => {}
         }
         // Another session is told once too, however the two interleave.
         let mut other = pre_call.clone();
-        for field in ["session_id", "sessionId", "taskId"] {
+        for field in ["session_id", "sessionId", "taskId", "conversation_id"] {
             if other.get(field).is_some() {
                 other[field] = json!("another");
             }
@@ -145,12 +157,42 @@ fn a_retired_runtimes_hook_lets_every_call_go_on_and_says_so_once_per_session() 
 
 /// Removing a runtime's 1.x hook by hand means finding it among the user's
 /// own configuration, so `uninstall` still recognizes and removes exactly
-/// the wiring 1.x wrote. Install refuses and status says no more than that
-/// the runtime is no longer supported.
+/// the wiring 1.x wrote. Status must track that same wiring without changing
+/// it or creating mutation locks, and install still refuses.
 #[test]
 fn uninstall_removes_the_1x_wiring_and_keeps_the_users() {
     let home = tempfile::tempdir().unwrap();
     let home = home.path();
+    let runtimes = [
+        "amp", "cline", "copilot", "cursor", "devin", "droid", "kiro",
+    ];
+    let status = |runtime: &str, installed: bool| {
+        let output = nah(home, &["hook", runtime, "status"]).output().unwrap();
+        assert!(output.status.success(), "{runtime}: {output:?}");
+        let printed = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            printed.contains("no longer supported"),
+            "{runtime}: {printed}"
+        );
+        assert_eq!(
+            printed.contains("remove:"),
+            installed,
+            "{runtime}: {printed}"
+        );
+        if installed {
+            assert!(
+                printed.contains(&format!("nah hook {runtime} uninstall")),
+                "{runtime}: {printed}"
+            );
+        } else {
+            assert!(printed.contains("no nah wiring"), "{runtime}: {printed}");
+        }
+    };
+    for runtime in runtimes {
+        status(runtime, false);
+    }
+    assert!(!home.join(".nah").exists());
+
     let write = |path: &str, contents: &str| {
         let path = home.join(path);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -217,13 +259,39 @@ fn uninstall_removes_the_1x_wiring_and_keeps_the_users() {
         }]})
         .to_string(),
     );
-    for runtime in ["amp", "cline", "copilot", "devin", "droid", "kiro"] {
-        let status = nah(home, &["hook", runtime, "status"]).output().unwrap();
-        assert!(status.status.success(), "{runtime}: {status:?}");
-        assert!(
-            String::from_utf8_lossy(&status.stdout).contains("no longer supported"),
-            "{runtime}: {status:?}"
-        );
+    write(
+        ".cursor/hooks.json",
+        &json!({"version":1,"hooks":{
+            "preToolUse":[
+                {"command":"'/usr/bin/nah' hook cursor run --fail-closed","matcher":"*","timeout":5,"failClosed":true},
+                {"command":"./mine.sh"}
+            ],
+            "postToolUse":[{"command":"'/usr/bin/nah' hook cursor run","matcher":"*","timeout":60}],
+            "postToolUseFailure":[{"command":"'/usr/bin/nah' hook cursor run","matcher":"*","timeout":60}]
+        }})
+        .to_string(),
+    );
+    let configs = [
+        ".config/amp/plugins/nah.ts",
+        &pre_tool,
+        ".copilot/hooks/nah.json",
+        ".cursor/hooks.json",
+        ".config/devin/config.json",
+        ".factory/hooks.json",
+        ".kiro/hooks/nah.json",
+    ];
+    let before: Vec<_> = configs
+        .iter()
+        .map(|path| std::fs::read(home.join(path)).unwrap())
+        .collect();
+    for runtime in runtimes {
+        status(runtime, true);
+    }
+    for (path, contents) in configs.into_iter().zip(before) {
+        assert_eq!(std::fs::read(home.join(path)).unwrap(), contents, "{path}");
+    }
+    assert!(!home.join(".nah").exists());
+    for runtime in runtimes {
         let install = nah(home, &["hook", runtime, "install"]).output().unwrap();
         assert!(!install.status.success(), "{runtime}: {install:?}");
         let mut command = nah(home, &["hook", runtime, "uninstall"]);
@@ -232,6 +300,7 @@ fn uninstall_removes_the_1x_wiring_and_keeps_the_users() {
         }
         let uninstall = crate::support::operator_output(&mut command);
         assert!(uninstall.status.success(), "{runtime}: {uninstall:?}");
+        status(runtime, false);
     }
     for removed in [
         ".config/amp/plugins/nah.ts",
@@ -249,6 +318,10 @@ fn uninstall_removes_the_1x_wiring_and_keeps_the_users() {
         json!({"version":1,"model":"mine","hooks":{"PreToolUse":[{"matcher":"","hooks":[user_handler]}]}})
     );
     assert_eq!(
+        json_at(".cursor/hooks.json"),
+        json!({"version":1,"hooks":{"preToolUse":[{"command":"./mine.sh"}]}})
+    );
+    assert_eq!(
         json_at(".factory/hooks.json"),
         json!({"PreToolUse":[{"matcher":"Execute","hooks":[user_handler]}]})
     );
@@ -259,6 +332,43 @@ fn uninstall_removes_the_1x_wiring_and_keeps_the_users() {
         &pre_tool,
         "#!/bin/sh\n# Managed by nah: Cline PreToolUse\nexec '/usr/bin/nah' hook cline run\n# mine\n",
     );
+    let conflict = nah(home, &["hook", "cline", "status"]).output().unwrap();
+    assert!(!conflict.status.success(), "{conflict:?}");
+    let printed = String::from_utf8_lossy(&conflict.stdout);
+    assert!(
+        !printed.contains("remove:") && !printed.contains("no nah wiring"),
+        "{conflict:?}"
+    );
+    assert!(
+        String::from_utf8_lossy(&conflict.stderr).contains("cline-hook-file-conflict"),
+        "{conflict:?}"
+    );
+    // A second, intact hook is still removable even when an edited one
+    // needs manual removal. Status must give both instructions.
+    let intact_path = ".cline/hooks/PreToolUse";
+    let intact =
+        "#!/bin/sh\n# Managed by nah: Cline PreToolUse\nexec '/usr/bin/nah' hook cline run\n";
+    write(intact_path, intact);
+    let edited = std::fs::read(home.join(&pre_tool)).unwrap();
+    let conflict = nah(home, &["hook", "cline", "status"]).output().unwrap();
+    assert!(!conflict.status.success(), "{conflict:?}");
+    let printed = String::from_utf8_lossy(&conflict.stdout);
+    assert!(
+        printed.contains("remove: nah hook cline uninstall"),
+        "{conflict:?}"
+    );
+    assert!(!printed.contains("no nah wiring"), "{conflict:?}");
+    let error = String::from_utf8_lossy(&conflict.stderr);
+    assert!(
+        error.contains("cline-hook-file-conflict") && error.contains(&pre_tool),
+        "{conflict:?}"
+    );
+    assert_eq!(
+        std::fs::read(home.join(intact_path)).unwrap(),
+        intact.as_bytes()
+    );
+    assert_eq!(std::fs::read(home.join(&pre_tool)).unwrap(), edited);
+
     let uninstall =
         crate::support::operator_output(&mut nah(home, &["hook", "cline", "uninstall"]));
     assert!(!uninstall.status.success(), "{uninstall:?}");
@@ -266,5 +376,6 @@ fn uninstall_removes_the_1x_wiring_and_keeps_the_users() {
         String::from_utf8_lossy(&uninstall.stderr).contains("cline-hook-file-conflict"),
         "{uninstall:?}"
     );
-    assert!(home.join(pre_tool).exists());
+    assert!(!home.join(intact_path).exists());
+    assert_eq!(std::fs::read(home.join(&pre_tool)).unwrap(), edited);
 }

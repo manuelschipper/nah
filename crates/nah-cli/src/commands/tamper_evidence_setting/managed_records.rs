@@ -51,7 +51,9 @@ impl ManagedRecordsHost {
     /// rotation job running `program`.
     pub(crate) fn this_machine(program: &Path) -> Self {
         Self {
-            records_directory: PathBuf::from(crate::tamper_evidence::MANAGED_RECORDS_DIRECTORY),
+            records_directory: crate::managed_mode::managed_install_directory(
+                crate::tamper_evidence::MANAGED_RECORDS_DIRECTORY,
+            ),
             owner: crate::managed_mode::ROOT_UID,
             flag: AppendOnlyFlag::System,
             rotation_job: RotationJobHost::this_machine(program),

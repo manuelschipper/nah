@@ -104,7 +104,10 @@ fn analyze_one(engine: &Engine, row: &InvocationRow, mutation: Mutation) -> Subj
     }
     // A row with an observation fixture is analyzed as the parity section
     // analyzes it: source bytes and path facts both come from that fixture.
-    let resolver = row.observation.as_deref().map(FixtureResolver::new);
+    let resolver = row
+        .observation
+        .as_deref()
+        .map(|fixture| FixtureResolver::new(fixture, row.source_home.as_deref()));
     let resolver = resolver
         .as_ref()
         .map(|resolver| resolver as &dyn SourceResolver);

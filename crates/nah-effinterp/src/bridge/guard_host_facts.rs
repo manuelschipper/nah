@@ -103,23 +103,52 @@ pub(super) fn temporary_root_queries(
 /// The key prefix of the observations of Nah's standard install paths.
 pub const INSTALLED_PROGRAM_KEY_PREFIX: &str = "effinterp-installed-program-";
 
-pub(super) fn has_enterprise_credential_request(plan: &effinterp_proto::Plan) -> bool {
-    use effinterp_proto::{ResourceExpr, ResourceIdentity};
+/// Whether the policy asks GitHub CLI's hosts file about a gh token the call
+/// sends in an authentication header: one gh prints for its default host, or
+/// for a named host other than github.com that a request goes to.
+pub(super) fn needs_github_cli_hosts(plan: &effinterp_proto::Plan) -> bool {
+    use effinterp_proto::{AttrValue, ResourceExpr, ResourceIdentity};
 
+    let requests = || {
+        plan.effects
+            .iter()
+            .filter_map(|request| match &request.resource {
+                ResourceExpr::Concrete {
+                    identity: ResourceIdentity::NetworkEndpoint { host, .. },
+                } if request.realm.is_host()
+                    && request.attributes.contains_key("authentication_argument") =>
+                {
+                    Some(host.to_ascii_lowercase())
+                }
+                _ => None,
+            })
+    };
     plan.effects.iter().any(|effect| {
         effect.realm.is_host()
             && effect.operation.as_str() == "credential.read_request"
-            && matches!(&effect.resource, ResourceExpr::Concrete {
-                identity: ResourceIdentity::CredentialStore { provider, store: Some(host), .. }
-            } if provider == "gh" && !host.eq_ignore_ascii_case("github.com")
-                && !host.eq_ignore_ascii_case("api.github.com")
-                && plan.effects.iter().any(|request| {
-                    request.realm.is_host()
-                        && request.attributes.contains_key("authentication_argument")
-                        && matches!(&request.resource, ResourceExpr::Concrete {
-                            identity: ResourceIdentity::NetworkEndpoint { host: target, .. }
-                        } if target.eq_ignore_ascii_case(host))
-                }))
+            && match &effect.resource {
+                ResourceExpr::Concrete {
+                    identity:
+                        ResourceIdentity::CredentialStore {
+                            provider, store, ..
+                        },
+                } if provider == "gh" => match store {
+                    None => {
+                        effect.attributes.get("default_host") == Some(&AttrValue::Bool(true))
+                            && requests().next().is_some()
+                    }
+                    Some(store) => {
+                        let store = store.to_ascii_lowercase();
+                        store != "github.com"
+                            && store != "api.github.com"
+                            && requests().any(|target| {
+                                target == store
+                                    || target.strip_prefix("api.") == Some(store.as_str())
+                            })
+                    }
+                },
+                _ => false,
+            }
     })
 }
 

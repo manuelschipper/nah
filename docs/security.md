@@ -9,9 +9,9 @@ protected-state changes outside maintenance.
 
 - Eight guards of 60 rules, each on or off with a default, plus `self`.
 - nah only blocks/delegates; guards never authorize.
-- Nesting refusals block by default. Failures block suspected guarded deletes
-  or credential-file reads; else warn and delegate. `--fail-closed` blocks
-  failures/refusals. Live failures enter the redacted log when writable.
+- Failures delegate under the default `--fail-open`, except the blocks
+  `nah docs configuration` lists; `--fail-closed` blocks them. Live failures
+  enter the redacted log when writable.
 - Understood nah-state/executable/authority changes and host power block;
   `machine/system-services-stop` (off by default) covers service and stop-all
   container shutdown.
@@ -169,9 +169,11 @@ It needs two kinds of account:
   install, and the installer warns about such an account
   (`managed-agent-account-can-sudo`).
 - **The operator account** has sudo and makes every change, from a login,
-  terminal or `su` no agent started. Name nah by absolute path under sudo,
-  `sudo /opt/nah/bin/nah ...`, since a bare `sudo nah` may find another
-  `nah`; nah's root commands refuse a program an agent account can write.
+  terminal or `su` no agent started. The install puts nah on every login
+  `PATH` (`/etc/paths.d/nah`, `/etc/profile.d/nah.sh`) for plain commands;
+  under sudo, nah and its hints name it by absolute path,
+  `sudo /opt/nah/bin/nah ...`, as a bare `sudo nah` may find another
+  `nah`. Root commands refuse a program an agent account can write.
   An agent sharing this account can capture the next `sudo` (`nah docs
   threat-model`).
 
@@ -232,11 +234,13 @@ Install:
    account can edit its own log.
 
 The runtime behaviour these docs report was observed on Linux. On a Mac,
-check what has not been exercised there yet: the first managed install
-under sudo; Claude Code's `/status` listing nah's drop-in with no skipped
-source, and no claude.ai, gateway or MDM managed settings outranking it;
-and your sudoers `secure_path` and `timestamp_type`, since a cached
-credential an agent's process can reuse is root for the agent.
+so were the install under sudo, Claude Code deciding through its
+drop-in and tamper evidence's append-only copies, but not yet a Codex
+session deciding through `/etc/codex/requirements.toml` or the unified-log
+witness read back. On each machine, check in Claude Code's `/status` that
+no managed source outranks nah's drop-in, and your sudoers `secure_path`
+and `timestamp_type`: a cached credential an agent's process can reuse is
+root for the agent.
 
 Managed state lives in `/Library/Application Support/Nah/` or `/etc/nah/`.
 If its `managed.json` is not root-owned or does not parse, every call
@@ -273,6 +277,7 @@ files without limit, so keep `/var/log` on a volume it cannot fill.
 clears the flags; the files stay.
 
 `sudo /opt/nah/bin/nah hook <runtime> uninstall --managed` removes only
-what nah added. The managed directory stays, and the machine stays managed
+what nah added; the last also removes the `PATH` file. The managed
+directory stays, and the machine stays managed
 until the operator deletes it after the last runtime; deleting it while a
 vendor file still names nah makes every call through that file block.

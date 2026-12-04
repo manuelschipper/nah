@@ -44,9 +44,12 @@ const MAC_DOMAIN: &[u8] = b"nah nap state v2\0";
 
 /// What a command says when the nap file holds a version this build neither
 /// reads nor converts: another Nah build, older or newer, wrote it, and it
-/// pauses nothing here. It fits two rows of the narrowest TUI.
-pub(crate) const OTHER_VERSION_NOTICE: &str =
-    "A nap from another nah version is ignored; run `nah nap` again with this nah.";
+/// pauses nothing here. `nap_command` is the operator's `nah nap` as this
+/// machine spells it (`crate::operator_hint`). With bare `nah nap` it fits
+/// two rows of the narrowest TUI.
+pub(crate) fn other_version_notice(nap_command: &str) -> String {
+    format!("A nap from another nah version is ignored; run `{nap_command}` again with this nah.")
+}
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]

@@ -26,6 +26,9 @@ pub(super) struct SourceWrite {
     plain_content_write: bool,
     /// Initial host bytes retained by a copy or append, observed only if needed as source.
     copied_from: Option<String>,
+    /// The read this predicted copy used, so a shell redirect opened before
+    /// that read can invalidate the prediction.
+    copy_input: Option<u32>,
     pipeline_stages: Vec<usize>,
     /// Conditions active at the mutation; `None` when they cannot be compared.
     conditions: Option<Vec<Condition>>,
@@ -97,6 +100,7 @@ impl PlanBuilder {
                 subject_spans: Vec::new(),
                 plain_content_write: false,
                 copied_from: None,
+                copy_input: None,
                 pipeline_stages: self.pipeline_stages.clone(),
                 conditions: (self.condition_overflow == 0).then(|| {
                     if preset_condition {
@@ -233,6 +237,7 @@ impl PlanBuilder {
         self.source_writes[index].subject_spans = subject_spans;
         self.source_writes[index].plain_content_write = true;
         self.source_writes[index].copied_from = copied_from;
+        self.source_writes[index].copy_input = None;
         if !append {
             self.effects[slot as usize]
                 .attributes
@@ -286,10 +291,58 @@ impl PlanBuilder {
         self.set_effect_string_attribute(slot as usize, "written_json_fields", fields);
     }
 
+    /// Whether a transfer that preserves entries can copy file bytes from
+    /// this name. An ordered earlier file write can establish a regular
+    /// entry at a name the initial host showed absent.
+    pub(crate) fn copy_source_is_regular_entry(&self, path: &str, source: &WrittenSource) -> bool {
+        use effinterp_proto::{ObservationOutcome, PathKind};
+        self.created_alias_path(path).is_none()
+            && matches!(self.budget.observe_initial_path(path),
+                ObservationOutcome::Path(fact)
+                    if fact.kind == PathKind::File
+                        || fact.kind == PathKind::Missing
+                            && matches!(source, WrittenSource::Exact { .. }
+                                | WrittenSource::Copied { file_copy: true, .. }))
+    }
+
+    /// Snapshot the input of a file transfer before it can change either name.
+    /// Content readers follow the final link as the emitted read does; an
+    /// entry-preserving transfer must instead establish a regular entry.
+    pub(crate) fn file_copy_source(
+        &self,
+        path: String,
+        require_regular_entry: bool,
+        may_alias: impl Fn(&ResourceExpr, &str) -> bool,
+    ) -> Option<(String, WrittenSource)> {
+        if !self.is_host_realm() {
+            return None;
+        }
+        let alias = self.created_alias_path(&path);
+        if require_regular_entry && alias.is_some() {
+            return None;
+        }
+        let mut path = alias.map_or(path, |(path, _)| path);
+        if !require_regular_entry
+            && path.starts_with('/')
+            && self.budget.observations.is_some()
+            && let effinterp_proto::ObservationOutcome::Path(fact) = self.budget.observe_path(&path)
+            && let effinterp_proto::Fact::Known(target) = fact.followed
+            && target.kind == effinterp_proto::Fact::Known(effinterp_proto::PathKind::File)
+        {
+            path = target.path;
+        }
+        let source = self.written_source(&path, may_alias);
+        if require_regular_entry && !self.copy_source_is_regular_entry(&path, &source) {
+            return None;
+        }
+        Some((path, source))
+    }
+
     /// Retain the source state a copy read, before the destination was written.
     pub(crate) fn predict_copied_content(
         &mut self,
         slot: u32,
+        read: u32,
         source_path: String,
         source: WrittenSource,
         plain_copy: bool,
@@ -311,9 +364,6 @@ impl PlanBuilder {
         if !self.sole_region_write(index, path, &may_alias) {
             return;
         }
-        let plain_copy = plain_copy
-            && self.effects[slot as usize].attributes.get("recursive")
-                != Some(&AttrValue::Bool(true));
         let (source, condition) = match source {
             WrittenSource::Conditional { source, condition } => (*source, Some(condition)),
             source => (source, None),
@@ -324,7 +374,10 @@ impl PlanBuilder {
                 .map(|content| ("written_content", content)),
             WrittenSource::JsonFields(fields) => Some(("written_json_fields", fields.as_str())),
             WrittenSource::Host if plain_copy => Some(("copied_source", source_path.as_str())),
-            WrittenSource::Copied(path) if plain_copy => Some(("copied_source", path.as_str())),
+            WrittenSource::Copied {
+                path,
+                file_copy: true,
+            } if plain_copy => Some(("copied_source", path.as_str())),
             _ => None,
         };
         if let Some((name, content)) = attribute {
@@ -360,6 +413,7 @@ impl PlanBuilder {
             }
         }
         let write = &mut self.source_writes[index];
+        write.copy_input = attribute.is_some().then_some(read);
         write.plain_content_write = false;
         if let Some(condition) = condition
             && let Some(conditions) = &mut write.conditions
@@ -368,7 +422,7 @@ impl PlanBuilder {
         }
         match source {
             WrittenSource::Host => write.copied_from = Some(source_path),
-            WrittenSource::Copied(path) => write.copied_from = Some(path),
+            WrittenSource::Copied { path, .. } => write.copied_from = Some(path),
             WrittenSource::Exact {
                 bytes,
                 subject_spans,
@@ -473,6 +527,7 @@ impl PlanBuilder {
             None => {
                 write.subject_spans.clear();
                 write.copied_from = None;
+                write.copy_input = None;
             }
             _ => {}
         }
@@ -590,6 +645,64 @@ impl PlanBuilder {
             })
         {
             self.note_unpinned_source();
+        }
+    }
+
+    /// Models run before the shell walk opens their redirects. A pre-command
+    /// redirect that can change a copied input invalidates the bytes the
+    /// model predicted, not the write effect itself.
+    pub(crate) fn discard_copies_rewritten_by_redirects(
+        &mut self,
+        writes_from: usize,
+        redirections: &[crate::flow::Redirection],
+        target_writes: &[(usize, std::ops::Range<usize>)],
+        may_alias: impl Fn(&ResourceExpr, &str) -> bool,
+    ) {
+        if redirections.is_empty() && target_writes.is_empty() {
+            return;
+        }
+        let invalidated = self
+            .source_writes
+            .iter()
+            .enumerate()
+            .skip(writes_from)
+            .filter_map(|(index, write)| {
+                let slot = write.effect?;
+                let ResourceExpr::Concrete {
+                    identity: ResourceIdentity::FsPath { path },
+                } = self.effect_resource(write.copy_input? as usize)?
+                else {
+                    return None;
+                };
+                (redirections
+                    .iter()
+                    .flat_map(|flow| flow.writes(self))
+                    .any(|slot| {
+                        self.effect_resource(slot as usize)
+                            .is_some_and(|resource| may_alias(resource, path))
+                    })
+                    || target_writes.iter().any(|(_, writes)| {
+                        self.source_written_in(writes.clone(), path, &may_alias)
+                    }))
+                .then_some((index, slot))
+            })
+            .collect::<Vec<_>>();
+        for (index, slot) in invalidated {
+            let write = &mut self.source_writes[index];
+            write.content = None;
+            write.subject_spans.clear();
+            write.copied_from = None;
+            write.copy_input = None;
+            let attributes = &mut self.effects[slot as usize].attributes;
+            for name in [
+                "copied_source",
+                "written_content",
+                "written_file_complete",
+                "written_from_subject",
+                "written_json_fields",
+            ] {
+                attributes.remove(name);
+            }
         }
     }
 

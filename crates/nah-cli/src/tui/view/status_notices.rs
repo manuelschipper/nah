@@ -3,7 +3,7 @@ use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::widgets::{Block, Padding, Paragraph, Wrap};
 
-use crate::nap::{NapMode, OTHER_VERSION_NOTICE};
+use crate::nap::{NapMode, other_version_notice};
 use crate::tui::app::{App, NapStatus, Screen};
 
 /// A status row exists only while nothing is hooked or a nap runs, and
@@ -28,7 +28,7 @@ pub(super) fn unhooked_notice(app: &App) -> Option<String> {
 /// leaves the body its minimum height.
 pub(super) fn other_version_nap_notice(app: &App) -> Option<Paragraph<'static>> {
     (app.nap.is_none() && app.other_version_nap).then(|| {
-        Paragraph::new(OTHER_VERSION_NOTICE)
+        Paragraph::new(other_version_notice(&app.operator_command(&["nap"])))
             .style(Style::new().fg(Color::Yellow).add_modifier(Modifier::BOLD))
             .wrap(Wrap { trim: true })
             .block(Block::default().padding(Padding::horizontal(1)))

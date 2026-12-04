@@ -118,7 +118,7 @@ impl Wired {
     fn plugin(self, home: &Path) -> PathBuf {
         home.join(match self {
             Self::Hermes => ".hermes/config.yaml",
-            Self::OpenClaw => ".openclaw/extensions/nah/index.js",
+            Self::OpenClaw => ".openclaw/nah-plugin/index.js",
             Self::OpenCode => ".config/opencode/plugins/nah.js",
             Self::Pi => ".pi/agent/extensions/nah/index.js",
         })
@@ -238,6 +238,8 @@ fn nah_command(home: &Path) -> Command {
     let mut command = support::nah_command();
     command
         .env("HOME", home)
+        // OpenClaw's installer records its plugin through OpenClaw's CLI.
+        .env("PATH", support::openclaw_cli_path(home))
         .env("USERPROFILE", home)
         .env_remove("XDG_CONFIG_HOME")
         .env_remove("HERMES_HOME")

@@ -50,16 +50,14 @@ pub(super) fn wake_nap() -> Result<(), String> {
     result.map_err(|error| error.to_string())
 }
 
-/// On a managed machine, `sudo` and the managed program, which start every
-/// command the TUI shows the operator for a change, or why this program
-/// cannot be the managed one. `None` on a user install.
-pub(super) fn operator_program() -> Option<Result<String, String>> {
-    match machine_mode() {
+/// On a managed machine, the managed program's real path, which every
+/// command the TUI shows the operator for a change names under `sudo`, or
+/// why this program cannot be the managed one. `None` on a user install.
+pub(super) fn operator_program(mode: &MachineMode) -> Option<Result<std::path::PathBuf, String>> {
+    match mode {
         MachineMode::User => None,
         #[cfg(any(target_os = "macos", target_os = "linux"))]
-        MachineMode::Managed(install) => {
-            Some(crate::managed_authority::operator_command(install, &[]))
-        }
+        MachineMode::Managed(install) => Some(crate::managed_authority::operator_program(install)),
         MachineMode::Broken(error) => Some(Err(error.to_string())),
     }
 }

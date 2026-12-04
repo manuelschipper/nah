@@ -167,7 +167,10 @@ pub fn run_corpus(
                     CaseInput::Code { .. } => {}
                 }
                 let subject = case.analysis_subject();
-                let resolver = case.observation.as_deref().map(FixtureResolver::new);
+                let resolver = case
+                    .observation
+                    .as_deref()
+                    .map(|fixture| FixtureResolver::new(fixture, case.source_home.as_deref()));
                 // Both channels read the same fixture, so a case sees one world.
                 let observations = case
                     .observation
@@ -693,6 +696,7 @@ mod tests {
             id: id.to_string(),
             input: CaseInput::Command(command.to_string()),
             cwd: Some("/workspace/project".to_string()),
+            source_home: None,
             context: Default::default(),
             expected: Expectation::Decision {
                 verdict: nah_corpus_schema::ExpectedVerdict::Delegate,

@@ -17,6 +17,16 @@ const SEARCH_CURRENT_DIR_KEY: &str = "effinterp-search-current-directory";
 /// no-follow one.
 pub(crate) const FOLLOWED_KEY_SUFFIX: &str = "-followed";
 
+/// The one source path a transfer states it copies unchanged, as of its
+/// read. The source observer must still establish that it holds file bytes.
+/// Directory-tree selections and transformations are not single-file copies.
+pub(crate) fn copied_file_source(effect: &effinterp_proto::Effect) -> Option<&str> {
+    match effect.attributes.get("copied_source") {
+        Some(AttrValue::String(path)) => Some(path),
+        _ => None,
+    }
+}
+
 /// Request the stable host facts needed to annotate every effect in a plan.
 pub fn plan_observation_request(plan: &Plan, call_site: &CallSite) -> ObservationRequest {
     // Each path's answer: whether it lists descendants, whether an effect

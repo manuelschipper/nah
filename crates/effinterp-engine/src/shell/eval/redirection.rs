@@ -913,10 +913,17 @@ fn jq_written_fields(
 }
 
 pub(super) struct CopiedSource {
-    destination: ResourceExpr,
+    destination: CopyDestination,
+    spelling: String,
     path: String,
     source: WrittenSource,
     plain_copy: bool,
+}
+
+enum CopyDestination {
+    Operand(ResourceExpr),
+    CatStdout,
+    TeeFile(ResourceExpr),
 }
 
 /// Snapshot a plain copy's input before its write invalidates the old
@@ -927,6 +934,8 @@ pub(super) fn copied_file_source(
     env: &ShellEnv,
     name: Option<&str>,
     converted: &[Converted],
+    cmd: &ShellSimpleCommand,
+    stdin: Option<&StdinValue>,
 ) -> Option<CopiedSource> {
     let spelling = name?.rsplit('/').next()?;
     let name = crate::models::utility_base(spelling);
@@ -936,18 +945,74 @@ pub(super) fn copied_file_source(
             .context
             .is_some_and(|context| context.os_dialect == effinterp_proto::OsDialect::Macos);
     let gnu_install = install && (spelling != name || !apple);
-    if matches!(name, "cp" | "mv" | "install")
-        && converted
-            .first()
-            .is_some_and(|head| crate::exec::established_program(&head.word))
+    if !(converted
+        .first()
+        .is_some_and(|head| crate::exec::established_program(&head.word))
         && !env.functions.contains_key(spelling)
         && !env.aliases.contains_key(spelling)
         && !env.function_alternatives.contains_key(spelling)
         && !env.alias_alternatives.contains_key(spelling)
         && !env.unread_alias_names
-        && !env.unread_aliases.contains(spelling)
-        && let Some((source, destination, directory)) =
-            copy_operands(converted, install, gnu_install)
+        && !env.unread_aliases.contains(spelling))
+    {
+        return None;
+    }
+    let copied_stream = |source: &Word, destination| {
+        let ResourceExpr::Concrete {
+            identity: ResourceIdentity::FsPath { path },
+        } = crate::paths::resolve_fs_word_with_cwd(source, env.cwd_resource.clone())
+        else {
+            return None;
+        };
+        if source
+            .as_literal()
+            .is_none_or(|text| matches!(text, "" | "-"))
+        {
+            return None;
+        }
+        Some((path, destination))
+    };
+    if !cmd.redirs.is_empty()
+        && env.redirections.is_empty()
+        && let Some((path, destination)) = match name {
+            "cat" => copied_stream(cat_copy_operand(converted)?, CopyDestination::CatStdout),
+            "tee" => {
+                let stdin = stdin.filter(|stdin| !stdin.piped)?;
+                let file = stdin.file.as_ref()?;
+                let argv = converted
+                    .iter()
+                    .map(|arg| arg.word.clone())
+                    .collect::<Vec<_>>();
+                let dialect = nest
+                    .context
+                    .map_or(effinterp_proto::OsDialect::Unknown, |ctx| ctx.os_dialect);
+                let destination = crate::models::tee_single_file_output(&argv, dialect)?;
+                copied_stream(
+                    file,
+                    CopyDestination::TeeFile(crate::paths::resolve_fs_word_with_cwd(
+                        destination,
+                        env.cwd_resource.clone(),
+                    )),
+                )
+            }
+            _ => None,
+        }
+    {
+        let spelling = path.clone();
+        let (path, source) = builder.file_copy_source(path, false, |resource, path| {
+            nest.source_mutation_may_alias(resource, path)
+        })?;
+        return Some(CopiedSource {
+            destination,
+            spelling,
+            path,
+            source,
+            plain_copy: true,
+        });
+    }
+    if matches!(name, "cp" | "mv" | "install")
+        && let Some((source, destination, directory, recursive)) =
+            copy_operands(converted, name == "cp", install, gnu_install)
         && source
             .word
             .as_literal()
@@ -960,12 +1025,27 @@ pub(super) fn copied_file_source(
         } = crate::paths::resolve_fs_word_with_cwd(&source.word, env.cwd_resource.clone())
     {
         let basename = source.word.as_literal()?.rsplit('/').next()?;
-        let path = builder
-            .created_alias_path(&path)
-            .map_or(path, |(path, _)| path);
-        let source = builder.written_source(&path, |resource, path| {
-            nest.source_mutation_may_alias(resource, path)
-        });
+        // A move or recursive copy can carry a directory or a symlink as
+        // an entry. Mark initial bytes only when the source is a regular file.
+        let may_alias =
+            |resource: &ResourceExpr, path: &str| nest.source_mutation_may_alias(resource, path);
+        let spelling = path.clone();
+        let (path, source, plain_copy) = if name == "mv" || recursive {
+            // These commands take the entry, not the contents of its link
+            // target. A previously written regular file can be that entry.
+            if builder.created_alias_path(&path).is_some()
+                || matches!(builder.budget().observe_initial_path(&path),
+                    ObservationOutcome::Path(fact) if fact.kind == PathKind::Symlink)
+            {
+                return None;
+            }
+            let source = builder.written_source(&path, may_alias);
+            let regular = builder.copy_source_is_regular_entry(&path, &source);
+            (path, source, regular)
+        } else {
+            let (path, source) = builder.file_copy_source(path, false, may_alias)?;
+            (path, source, true)
+        };
         let destination =
             crate::paths::resolve_fs_word_with_cwd(&destination, env.cwd_resource.clone());
         let destination = if directory
@@ -987,23 +1067,45 @@ pub(super) fn copied_file_source(
             destination
         };
         Some(CopiedSource {
-            destination,
+            destination: CopyDestination::Operand(destination),
+            spelling,
             path,
             source,
-            plain_copy: name != "mv",
+            plain_copy,
         })
     } else {
         None
     }
 }
 
+/// A single file operand of cat, with no options that change its bytes.
+/// The literal "-" always reads stdin, even after the option delimiter.
+fn cat_copy_operand(converted: &[Converted]) -> Option<&Word> {
+    let mut args = converted.get(1..)?;
+    while let Some(option) = args.first()?.word.as_literal() {
+        match option {
+            "--" => {
+                args = &args[1..];
+                break;
+            }
+            "-u" => args = &args[1..],
+            option if option.starts_with('-') => return None,
+            _ => break,
+        }
+    }
+    let [source] = args else { return None };
+    Some(&source.word)
+}
+
 fn copy_operands(
     converted: &[Converted],
+    cp: bool,
     install: bool,
     gnu_install: bool,
-) -> Option<(&Converted, Word, bool)> {
+) -> Option<(&Converted, Word, bool, bool)> {
     let mut operands = converted.get(1..)?;
     let mut directory = None;
+    let mut recursive = false;
     while let Some(option) = operands.first()?.word.as_literal() {
         if option == "--" {
             operands = &operands[1..];
@@ -1056,21 +1158,21 @@ fn copy_operands(
                 }
                 break;
             }
-            if !(matches!(flag, 'f' | 'p' | 'v')
-                || install && flag == 'D'
-                || !install && flag == 'a')
-            {
+            if cp && matches!(flag, 'a' | 'R' | 'r') {
+                recursive = true;
+            } else if !(matches!(flag, 'f' | 'p' | 'v') || install && flag == 'D') {
                 return None;
             }
         }
         operands = operands.get(consumed..)?;
     }
     match (operands, directory) {
-        ([source], Some(directory)) => Some((source, directory, true)),
+        ([source], Some(directory)) => Some((source, directory, true, recursive)),
         ([source, destination], None) => Some((
             source,
             destination.word.clone(),
             destination.word.as_literal()?.ends_with('/'),
+            recursive,
         )),
         _ => None,
     }
@@ -1083,26 +1185,114 @@ pub(super) fn predict_copied_output(
     copied_source: CopiedSource,
     execution: Option<ExecutionNodeRef>,
     effect_start: usize,
+    redirects: &Redirects,
 ) {
     let CopiedSource {
         destination,
+        spelling,
         path,
         source,
         plain_copy,
     } = copied_source;
-    let [slot] = (effect_start..builder.effects_len())
-        .filter(|&effect| {
-            builder.effect_execution(effect) == execution
-                && builder.effect_operation(effect) == Some("filesystem.write")
-                && builder.effect_is_on(effect, &destination)
-        })
-        .collect::<Vec<_>>()[..]
-    else {
+    let stream_copy = !matches!(destination, CopyDestination::Operand(_));
+    let slots = match &destination {
+        CopyDestination::Operand(destination) | CopyDestination::TeeFile(destination) => {
+            (effect_start..builder.effects_len())
+                .filter(|&effect| {
+                    builder.effect_execution(effect) == execution
+                        && builder.effect_operation(effect) == Some("filesystem.write")
+                        && builder.effect_is_on(effect, destination)
+                })
+                .collect::<Vec<_>>()
+        }
+        CopyDestination::CatStdout => {
+            // The final stdout descriptor owns the write; independent diagnostic
+            // redirects do not change it. Appending or sharing it with stderr
+            // does not establish a verbatim file.
+            let descriptors = descriptor_write_redirects(&redirects.flows);
+            let Some(stdout) = descriptors.get(&Descriptor::Number(1)).copied().flatten() else {
+                return;
+            };
+            if !matches!(stdout.role, crate::flow::RedirRole::Out)
+                || stdout.both
+                || descriptors
+                    .get(&Descriptor::Number(2))
+                    .copied()
+                    .flatten()
+                    .is_some_and(|stderr| std::ptr::eq(stdout, stderr))
+            {
+                return;
+            }
+            stdout.writes(builder).map(|slot| slot as usize).collect()
+        }
+    };
+    let [slot] = slots[..] else {
         return;
     };
-    builder.predict_copied_content(slot as u32, path, source, plain_copy, |resource, path| {
-        nest.source_mutation_may_alias(resource, path)
-    });
+    let source_resource = crate::value::fs_path_resource(&path);
+    // The modeled read must name the same file the snapshot named. For
+    // example, a lexical ".." can resolve differently through a host link.
+    let read = match destination {
+        CopyDestination::TeeFile(_) => crate::flow::stdin_file_read(&redirects.flows, None)
+            .map(|read| read as usize)
+            .filter(|&read| {
+                // A shell input open can retain the entry name instead of
+                // the content identity the source snapshot resolved.
+                builder.effect_is_on(read, &source_resource)
+                    || builder.effect_is_on(read, &crate::value::fs_path_resource(&spelling))
+            }),
+        _ => (effect_start..builder.effects_len()).find(|&read| {
+            builder.effect_execution(read) == execution
+                && builder.effect_operation(read) == Some("filesystem.read")
+                && builder.effect_is_on(read, &source_resource)
+        }),
+    };
+    let Some(read) = read else {
+        return;
+    };
+    let effect = builder.effect_at(slot).expect("selected write exists");
+    let may_change_input = |resource: &ResourceExpr| {
+        nest.source_mutation_may_alias(resource, &path)
+            || spelling != path && nest.source_mutation_may_alias(resource, &spelling)
+    };
+    let destination_path = crate::models::common::concrete_fs_path(&effect.resource);
+    // An output redirect (or tee's output open) can truncate the input
+    // before its bytes are read. Do not use the pre-call bytes in that case.
+    if stream_copy && may_change_input(&effect.resource)
+        || redirects
+            .flows
+            .iter()
+            .flat_map(|flow| flow.writes(builder))
+            .any(|write| {
+                write as usize != slot
+                    && builder
+                        .effect_resource(write as usize)
+                        .is_some_and(|resource| {
+                            may_change_input(resource)
+                                || stream_copy
+                                    && destination_path.as_ref().is_some_and(|destination| {
+                                        nest.source_mutation_may_alias(resource, destination)
+                                    })
+                        })
+            })
+        || redirects.target_writes.iter().any(|(_, writes)| {
+            [&path, &spelling].into_iter().any(|path| {
+                builder.source_written_in(writes.clone(), path, |resource, path| {
+                    nest.source_mutation_may_alias(resource, path)
+                })
+            })
+        })
+    {
+        return;
+    }
+    builder.predict_copied_content(
+        slot as u32,
+        read as u32,
+        path,
+        source,
+        plain_copy,
+        |resource, path| nest.source_mutation_may_alias(resource, path),
+    );
 }
 
 /// Each descriptor's file open after applying redirects and descriptor copies.

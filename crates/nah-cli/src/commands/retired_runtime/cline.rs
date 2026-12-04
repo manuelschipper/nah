@@ -1,8 +1,8 @@
-//! Removes the user-level Cline hook scripts of Nah 1.x.
+//! Inspects and removes the user-level Cline hook scripts of Nah 1.x.
 
 use std::path::{Path, PathBuf};
 
-use nah_proto::ctx::Platform;
+use nah_proto::ctx::{AbsolutePath, Platform};
 
 use crate::{live_state, runtime::FailurePolicy};
 
@@ -11,6 +11,7 @@ use super::super::hook_paths::{
     HookLockErrorCodes, acquire_hook_lock_in_unlinked_directory, reject_hook_path_symlink,
 };
 use super::super::shell_word::quote_posix_shell_word;
+use super::RetiredWiringStatus;
 
 /// The hook events Nah installed a script for: the first decided.
 const EVENTS: [&str; 2] = ["PreToolUse", "PostToolUse"];
@@ -23,11 +24,43 @@ pub(super) fn uninstall() -> Result<RuntimeMutation, String> {
     Ok(RuntimeMutation::new(false, "Cline hook", path, None))
 }
 
+/// Reports owned wiring and edited hooks needing manual removal, without
+/// changing configuration.
+pub(super) fn cline_hook_status(
+    home: &AbsolutePath,
+    platform: Platform,
+) -> Result<RetiredWiringStatus, String> {
+    let home = Path::new(home.as_str());
+    let directories = cline_hook_directories(home, documents_paths(home)?);
+    let scan = inspect_or_remove_cline_hooks(&directories, platform, false)?;
+    match (scan.first_owned, scan.conflict) {
+        (Some(_), conflict) => Ok(RetiredWiringStatus::Present { conflict }),
+        (None, Some(conflict)) => Err(conflict),
+        (None, None) => Ok(RetiredWiringStatus::Absent),
+    }
+}
+
 fn uninstall_cline_hook(
     home: &Path,
     platform: Platform,
     documents: Vec<PathBuf>,
 ) -> Result<PathBuf, String> {
+    let directories = cline_hook_directories(home, documents);
+    let lock = acquire_hook_lock_in_unlinked_directory(
+        &home.join(".nah/cline-hook.lock"),
+        &CLINE_HOOK_LOCK_ERRORS,
+    )?;
+    let scan = inspect_or_remove_cline_hooks(&directories, platform, true)?;
+    drop(lock);
+    if let Some(conflict) = scan.conflict {
+        return Err(conflict);
+    }
+    Ok(scan
+        .first_owned
+        .unwrap_or_else(|| directories[0].join(hook_file(EVENTS[0], platform))))
+}
+
+fn cline_hook_directories(home: &Path, documents: Vec<PathBuf>) -> Vec<PathBuf> {
     let mut directories: Vec<_> = documents
         .into_iter()
         .map(|path| path.join("Cline/Hooks"))
@@ -38,11 +71,22 @@ fn uninstall_cline_hook(
         directories.push(legacy_hooks);
     }
     directories.push(home.join(".cline/hooks"));
-    let lock = acquire_hook_lock_in_unlinked_directory(
-        &home.join(".nah/cline-hook.lock"),
-        &CLINE_HOOK_LOCK_ERRORS,
-    )?;
-    for directory in &directories {
+    directories
+}
+
+struct ClineHookScan {
+    first_owned: Option<PathBuf>,
+    conflict: Option<String>,
+}
+
+/// Finds the first owned hook and reports edited hooks separately, removing
+/// each owned hook only for uninstall.
+fn inspect_or_remove_cline_hooks(
+    directories: &[PathBuf],
+    platform: Platform,
+    remove: bool,
+) -> Result<ClineHookScan, String> {
+    for directory in directories {
         for path in [directory.parent().unwrap(), directory] {
             reject_hook_path_symlink(path, "cline-hook-symlink-unsupported")?;
         }
@@ -53,7 +97,7 @@ fn uninstall_cline_hook(
     // user's. A Nah script someone edited stays too, and is reported so it
     // can be removed by hand.
     let mut changed = Vec::new();
-    let mut removed = None;
+    let mut found = None;
     for event in EVENTS {
         let file = hook_file(event, platform);
         for path in directories.iter().map(|directory| directory.join(&file)) {
@@ -66,21 +110,25 @@ fn uninstall_cline_hook(
             let configured =
                 std::fs::read_to_string(&path).map_err(|_| "cline-hook-read-failed".to_owned())?;
             if is_owned_cline_hook(&configured) {
-                std::fs::remove_file(&path).map_err(|_| "cline-hook-remove-failed")?;
-                removed.get_or_insert(path);
+                if remove {
+                    std::fs::remove_file(&path).map_err(|_| "cline-hook-remove-failed")?;
+                }
+                found.get_or_insert(path);
             } else if configured.contains("Managed by nah: Cline") {
                 changed.push(path.display().to_string());
             }
         }
     }
-    drop(lock);
-    if !changed.is_empty() {
-        return Err(format!(
+    let conflict = (!changed.is_empty()).then(|| {
+        format!(
             "cline-hook-file-conflict: {} changed since nah wrote it; remove it by hand",
             changed.join(", ")
-        ));
-    }
-    Ok(removed.unwrap_or_else(|| directories[0].join(hook_file(EVENTS[0], platform))))
+        )
+    });
+    Ok(ClineHookScan {
+        first_owned: found,
+        conflict,
+    })
 }
 
 #[cfg(not(any(target_os = "linux", windows)))]

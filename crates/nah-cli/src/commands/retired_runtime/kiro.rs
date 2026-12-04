@@ -1,4 +1,4 @@
-//! Removes the Kiro CLI 3 global hook of Nah 1.x.
+//! Inspects and removes the Kiro CLI 3 global hook of Nah 1.x.
 
 use std::fs::File;
 #[cfg(not(all(unix, not(target_os = "redox"))))]
@@ -25,6 +25,15 @@ pub(super) fn uninstall() -> Result<RuntimeMutation, String> {
     Ok(RuntimeMutation::new(false, "Kiro CLI hook", path, None))
 }
 
+/// Whether Nah's own old wiring is present, without changing configuration.
+pub(super) fn kiro_hook_status(home: &AbsolutePath, platform: Platform) -> Result<bool, String> {
+    let paths = KiroHookPaths::new(home, &kiro_root(home, platform)?);
+    let Some(directory) = open_hook_directory(&paths)? else {
+        return Ok(false);
+    };
+    Ok(load_owned_kiro_hook(&directory)?.is_some())
+}
+
 fn uninstall_kiro_hook(home: &AbsolutePath, root: &Path) -> Result<PathBuf, String> {
     let paths = KiroHookPaths::new(home, root);
     let lock = acquire_kiro_hook_lock(&paths)?;
@@ -32,14 +41,22 @@ fn uninstall_kiro_hook(home: &AbsolutePath, root: &Path) -> Result<PathBuf, Stri
         drop(lock);
         return Ok(paths.hook);
     };
-    if let Some(configured) = load_kiro_hook(&directory)? {
-        if !is_owned_kiro_hook(&configured.config) {
-            return Err("kiro-hook-file-conflict".into());
-        }
+    if let Some(configured) = load_owned_kiro_hook(&directory)? {
         remove_kiro_hook(&directory, &configured)?;
     }
     drop(lock);
     Ok(paths.hook)
+}
+
+fn load_owned_kiro_hook(directory: &HookDirectory) -> Result<Option<LoadedHook>, String> {
+    let configured = load_kiro_hook(directory)?;
+    if configured
+        .as_ref()
+        .is_some_and(|hook| !is_owned_kiro_hook(&hook.config))
+    {
+        return Err("kiro-hook-file-conflict".into());
+    }
+    Ok(configured)
 }
 
 fn kiro_root(home: &AbsolutePath, platform: Platform) -> Result<PathBuf, String> {

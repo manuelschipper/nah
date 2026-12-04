@@ -19,9 +19,56 @@ pub enum AutorunConfig {
     CodexTomlHooks,
     CursorHooks,
     HermesHooks,
+    GrokHooks,
     Ssh,
 }
 
+/// Recognizes runtime hook and settings files by their path suffix, in a
+/// project or a user configuration directory.
+pub fn runtime_hook_config(path: &str, identity: impl Into<PathIdentity>) -> Option<AutorunConfig> {
+    runtime_hook_config_suffix(&comparison_key(path, identity)).map(|(config, _)| config)
+}
+
+/// Recognizes a user-level runtime hook file at its canonical home-relative
+/// location, not a hook-shaped path nested elsewhere under the home.
+pub fn home_runtime_hook_config(path: &str, home: &str, identity: impl Into<PathIdentity>) -> bool {
+    let identity = identity.into();
+    let key = comparison_key(path, identity);
+    let home = comparison_key(home, identity);
+    let relative = if home.as_ref() == "/" {
+        key.strip_prefix('/')
+    } else {
+        key.strip_prefix(home.as_ref())
+            .and_then(|tail| tail.strip_prefix('/'))
+    };
+    relative.is_some_and(|relative| {
+        runtime_hook_config_suffix(relative).is_some_and(|(_, prefix)| prefix.is_none())
+    })
+}
+
+// The unconsumed prefix distinguishes project hook suffixes from exact
+// home-relative hook locations; both use one filename catalogue.
+fn runtime_hook_config_suffix(key: &str) -> Option<(AutorunConfig, Option<&str>)> {
+    use AutorunConfig::*;
+    let mut components = key.rsplit('/');
+    let name = components.next()?;
+    let directory = components.next();
+    let config = match (name, directory) {
+        ("settings.json" | "settings.local.json", Some(".claude"))
+        | ("hooks.json", Some(".codex")) => Some(NestedHooks),
+        ("config.toml", Some(".codex")) => Some(CodexTomlHooks),
+        ("hooks.json", Some("config")) if components.next() == Some(".gemini") => Some(NestedHooks),
+        ("hooks.json", Some(".cursor")) => Some(CursorHooks),
+        ("config.yaml", Some(".hermes")) => Some(HermesHooks),
+        (name, Some("hooks")) if name.ends_with(".json") && components.next() == Some(".grok") => {
+            Some(GrokHooks)
+        }
+        _ => None,
+    }?;
+    Some((config, components.next()))
+}
+
+/// Recognizes configuration files whose command fields run automatically.
 pub fn autorun_config(
     path: &str,
     home: &AbsolutePath,
@@ -44,12 +91,6 @@ pub fn autorun_config(
         }
         (".envrc", _) => Some(Direnv),
         (".mcp.json", _) => Some(Mcp),
-        ("settings.json" | "settings.local.json", Some(".claude"))
-        | ("hooks.json", Some(".codex")) => Some(NestedHooks),
-        ("config.toml", Some(".codex")) => Some(CodexTomlHooks),
-        ("hooks.json", Some("config")) if components.next() == Some(".gemini") => Some(NestedHooks),
-        ("hooks.json", Some(".cursor")) => Some(CursorHooks),
-        ("config.yaml", Some(".hermes")) => Some(HermesHooks),
         ("config", Some(".ssh"))
             if same_path(
                 path,
@@ -59,7 +100,7 @@ pub fn autorun_config(
         {
             Some(Ssh)
         }
-        _ => None,
+        _ => runtime_hook_config(path, identity),
     }
 }
 
@@ -130,13 +171,32 @@ impl AutorunConfig {
                     .filter(|server| server["type"].is_null() || server["type"] == "stdio")
                     .filter_map(exec),
             ),
-            Self::NestedHooks | Self::CodexTomlHooks | Self::CursorHooks | Self::HermesHooks => {
+            Self::NestedHooks
+            | Self::CodexTomlHooks
+            | Self::CursorHooks
+            | Self::HermesHooks
+            | Self::GrokHooks => {
                 for entries in values(&document["hooks"]).flat_map(array) {
-                    if matches!(self, Self::NestedHooks | Self::CodexTomlHooks) {
+                    if matches!(
+                        self,
+                        Self::NestedHooks | Self::CodexTomlHooks | Self::GrokHooks
+                    ) {
                         commands.extend(
                             array(&entries["hooks"])
                                 .filter(|hook| hook["type"] == "command")
-                                .filter_map(|hook| shell(&hook["command"])),
+                                .filter_map(|hook| {
+                                    // Only a nonempty string vector establishes Grok's direct
+                                    // execution form; otherwise judge the shell command.
+                                    if self == Self::GrokHooks
+                                        && hook["args"].as_array().is_some_and(|args| {
+                                            !args.is_empty() && args.iter().all(Value::is_string)
+                                        })
+                                    {
+                                        exec(hook)
+                                    } else {
+                                        shell(&hook["command"])
+                                    }
+                                }),
                         );
                     } else {
                         commands.extend(shell(&entries["command"]));
@@ -270,4 +330,29 @@ fn ssh_commands(content: &str) -> Vec<AutorunCommand> {
             Some(AutorunCommand::Shell(command.to_owned()))
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn grok_hooks_need_a_nonempty_string_vector_for_direct_execution() {
+        let content = r#"{"hooks":{"Stop":[{"hooks":[
+            {"type":"command","command":"echo hello | wc -c"},
+            {"type":"command","command":"echo hello | wc -c","args":[]},
+            {"type":"command","command":"echo hello | wc -c","args":["hello",42]},
+            {"type":"command","command":"echo","args":["hello | wc -c"]}
+        ]}]}}"#;
+        let shell = AutorunCommand::Shell("echo hello | wc -c".into());
+        assert_eq!(
+            AutorunConfig::GrokHooks.commands(content, Platform::Linux, |_| None),
+            vec![
+                shell.clone(),
+                shell.clone(),
+                shell,
+                AutorunCommand::Exec(vec!["echo".into(), "hello | wc -c".into()]),
+            ]
+        );
+    }
 }

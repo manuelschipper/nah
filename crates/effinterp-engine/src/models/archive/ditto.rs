@@ -3,7 +3,8 @@ use effinterp_proto::{AttrValue, BoundaryClass, BoundaryReason, ProvenanceRef};
 use crate::builder::PlanBuilder;
 use crate::models::args::{FlagSpec, scan_with_value_indices};
 use crate::models::common::{
-    boundary, fs_full_no_spawn, operand_effect, program_input_attrs, program_output_attrs,
+    DirectoryEntry, boundary, concrete_fs_path, directory_entry, fs_full_no_spawn, operand_effect,
+    program_input_attrs, program_output_attrs,
 };
 use crate::models::{CommandModel, InvocationCtx};
 
@@ -67,6 +68,28 @@ impl CommandModel for Ditto {
         {
             let extracting = scanned.has(&["-x"]);
             let creating = !extracting && scanned.has(&["-c"]);
+            let mut file_copy = if !extracting
+                && !creating
+                && scanned.unknown_flags.is_empty()
+                && scanned
+                    .flags
+                    .iter()
+                    .all(|flag| matches!(flag.name, "-v" | "-V"))
+                && let [(_, source)] = sources
+                && source.as_literal().is_some_and(|path| !path.ends_with('/'))
+                && destination
+                    .as_literal()
+                    .is_some_and(|path| !path.ends_with('/'))
+                && directory_entry(builder, &ctx.resolve_fs_word(destination), &[model_node])
+                    != DirectoryEntry::Directory
+                && let Some(path) = concrete_fs_path(&ctx.resolve_fs_word(source))
+            {
+                builder.file_copy_source(path, true, |resource, path| {
+                    ctx.nest.source_mutation_may_alias(resource, path)
+                })
+            } else {
+                None
+            };
             let archive = if creating {
                 operand_effect(
                     builder,
@@ -125,6 +148,19 @@ impl CommandModel for Ditto {
                         builder.transfer_binding(crate::resource_transfer::TransferBinding::new(
                             read, write,
                         ));
+                        if let Some((path, source)) = file_copy.take()
+                            && builder
+                                .effect_is_on(read as usize, &crate::value::fs_path_resource(&path))
+                        {
+                            builder.predict_copied_content(
+                                write,
+                                read,
+                                path,
+                                source,
+                                true,
+                                |resource, path| ctx.nest.source_mutation_may_alias(resource, path),
+                            );
+                        }
                     }
                 }
             }

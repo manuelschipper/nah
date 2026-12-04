@@ -27,6 +27,7 @@ fn critical_self_protection_is_not_a_disableable_guard() {
             &guard_policy("machine/system-files-modify", false),
             EnforcementMode::Normal,
             false,
+            &support::bare_operator_command,
         )
         .unwrap()
     };
@@ -64,6 +65,7 @@ fn every_blocking_self_rule_is_named_after_the_first() {
             &policy,
             mode,
             false,
+            &support::bare_operator_command,
         )
         .unwrap()
     };
@@ -156,6 +158,7 @@ fn self_blocks_name_every_matching_shipped_rule() {
         &policy,
         EnforcementMode::Normal,
         false,
+        &support::bare_operator_command,
     )
     .unwrap();
     assert_eq!(decision.verdict(), Verdict::Block);
@@ -186,6 +189,7 @@ fn self_blocks_name_every_matching_shipped_rule() {
             &policy,
             mode,
             false,
+            &support::bare_operator_command,
         )
         .unwrap()
     };
@@ -219,6 +223,7 @@ fn a_rule_nap_and_self_protection_suggest_a_nap_of_everything() {
             &policy,
             EnforcementMode::Normal,
             rules_paused,
+            &support::bare_operator_command,
         )
         .unwrap()
     };
@@ -237,6 +242,7 @@ fn a_rule_nap_and_self_protection_suggest_a_nap_of_everything() {
         &policy,
         EnforcementMode::AllPaused,
         false,
+        &support::bare_operator_command,
     )
     .unwrap();
     assert_eq!(all_paused.verdict(), Verdict::Block);
@@ -260,6 +266,7 @@ fn nap_modes_pause_only_the_agreed_enforcement_layers() {
             &policy,
             mode,
             false,
+            &support::bare_operator_command,
         )
         .unwrap()
     };
@@ -306,6 +313,7 @@ fn terminal_candidates_follow_structural_nap_modes() {
                 &guard_policy("machine/system-files-modify", false),
                 mode,
                 false,
+                &support::bare_operator_command,
             )
             .unwrap();
             assert_eq!(

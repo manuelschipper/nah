@@ -235,7 +235,7 @@ fn decide_case_under(
             .map_err(|error| error.to_string())?,
         None => ctx,
     };
-    let sources = observation_fixture.sources()?;
+    let sources = observation_fixture.sources(ctx.home())?;
     let observe = |request: &_| observation_fixture.observation(request);
     // Code rows take the code hook's route; command and tool rows arrive as
     // one tool call.
@@ -623,7 +623,7 @@ mod tests {
         let ctx_fixture = &fixtures.ctx_fixtures["default-linux-v1"];
         let observation_fixture = &fixtures.observation_fixtures["filesystem-linux-v1"];
         let ctx = ctx_fixture.context().unwrap();
-        let sources = observation_fixture.sources().unwrap();
+        let sources = observation_fixture.sources(ctx.home()).unwrap();
         for (command, verdict) in [
             ("PATH=/usr/local/bin rm -rf /", Verdict::Block),
             ("PATH=/usr/bin/../bin rm -rf /", Verdict::Block),

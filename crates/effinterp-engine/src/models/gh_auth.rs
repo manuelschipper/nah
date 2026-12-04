@@ -7,7 +7,7 @@ use effinterp_proto::{
 
 use crate::builder::PlanBuilder;
 use crate::models::artifact::github_release_options::GhArguments;
-use crate::models::common::{Attrs, arg_node, boundary};
+use crate::models::common::{Attrs, arg_node, boundary, known_environment_value};
 use crate::models::{InvocationCtx, ModelBindingEnd, ModelCausalBinding};
 use crate::word::Word;
 
@@ -91,14 +91,29 @@ pub(super) fn apply(
     );
     let argument = arg_node(builder, ctx, args.command_indices[1] as u32);
     let hostname = args.last("--hostname").and_then(|flag| flag.value.as_ref());
+    // Without a hostname, gh prints the token of GH_HOST or, when that is
+    // unset or empty, of its default host, which its hosts file decides.
+    let mut default_host = false;
     let store = if token && hostname.is_none_or(|word| word.as_literal() == Some("")) {
-        match super::credential::client_output::config_environment(builder, ctx, node, "GH_HOST") {
-            Some(ResourceExpr::Literal { value }) if !value.is_empty() => Some(value),
-            _ => None,
+        match known_environment_value(builder, ctx, node, "GH_HOST") {
+            Some(Some(value)) if !value.is_empty() => Some(value),
+            Some(_) => {
+                default_host = true;
+                None
+            }
+            None => None,
         }
     } else {
         hostname.and_then(Word::as_literal).map(str::to_owned)
     };
+    let mut attributes = Attrs::from([
+        ("mode".into(), AttrValue::String("value".into())),
+        ("purpose".into(), AttrValue::String("explicit".into())),
+        ("output".into(), AttrValue::String("stdout".into())),
+    ]);
+    if default_host {
+        attributes.insert("default_host".into(), AttrValue::Bool(true));
+    }
     builder.effect(effinterp_proto::Effect {
         id: Default::default(),
         operation: effinterp_proto::Operation::new("credential.read_request"),
@@ -114,11 +129,7 @@ pub(super) fn apply(
                     .map(str::to_owned),
             },
         },
-        attributes: Attrs::from([
-            ("mode".into(), AttrValue::String("value".into())),
-            ("purpose".into(), AttrValue::String("explicit".into())),
-            ("output".into(), AttrValue::String("stdout".into())),
-        ]),
+        attributes,
         modality: effinterp_proto::Modality::MustOnSuccess,
         realm: effinterp_proto::ExecutionRealm::Host,
         execution: effinterp_proto::ExecutionNodeRef(0),

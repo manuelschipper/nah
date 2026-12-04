@@ -404,7 +404,7 @@ crates/effinterp-repo/src/module/rust_crates.rs 1 0
 crates/effinterp-repo/src/module/source_admission.rs 1 0
 crates/effinterp-repo/src/resource.rs 2 0
 crates/effinterp-repo/src/snapshot.rs 1 0
-crates/nah-cli/src/adapter_fields.rs 0 5
+crates/nah-cli/src/adapter_fields.rs 0 7
 crates/nah-cli/src/commands/retired_runtime/kiro.rs 1 0
 crates/nah-cli/src/openclaw_adapter.rs 2 0
 crates/nah-cli/src/pipeline/failure_suspicion.rs 3 0

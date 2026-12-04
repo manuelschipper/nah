@@ -1648,6 +1648,7 @@ dependencies = [
  "getrandom 0.4.3",
  "hmac",
  "libc",
+ "nah-cli",
  "nah-corpus-schema",
  "nah-effinterp",
  "nah-observe",

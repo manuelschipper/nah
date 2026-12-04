@@ -23,11 +23,10 @@ inventing effects.
 - `block` — a rule, self-protection, or the applicable failure policy stopped the call.
 - `delegate` — nothing blocked; the runtime keeps control.
 
-An evaluation failure can accompany either verdict. Some refusals, including
-nesting-limit refusals, block by default. For other failures, evidence suggesting
-an enabled rule can block a failed analysis. `--fail-closed` also blocks other
-explicit failures and refusals. Ordinary uncertainty still delegates. See
-`nah docs security`.
+An evaluation failure can accompany either verdict. The hook's failure policy
+decides it: `--fail-closed` blocks it, and the default `--fail-open` delegates
+it, except the blocks `nah docs configuration` lists. Ordinary uncertainty
+still delegates.
 
 A budget that stops the walk before it enters the rest of the typed shell
 command is an evaluation failure; split the operation into smaller calls.
@@ -39,8 +38,9 @@ If guards never ran, any `.env` read can block on the error path, even one used
 for counting, copying or Compose configuration. A late deadline preserves
 completed guard exemptions; work exhaustion checks only the unfinished guards.
 With no plan, a small screen covers plain-word `rm`, `cat`, curl file uploads,
-and native `Read`, not quoting, shell syntax, wrappers or source files. Other
-failures delegate with a `nah why <ID>` hint; rule switches and naps apply.
+and native `Read`, not quoting, shell syntax, wrappers or source files. A
+failure that delegates carries a `nah why <ID>` hint; rule switches and naps
+apply.
 
 nah never approves. Delegation returns control to the runtime's permission or
 execution behavior; nah is neither an approval UI nor a sandbox.

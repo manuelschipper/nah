@@ -19,7 +19,9 @@ no existing work.
 Children of temporary and cache roots are exempt, including `/tmp`, `/var/tmp`,
 `$TMPDIR` (`%TEMP%` on Windows), macOS's `/private/var/folders` and
 `~/Library/Caches`, `C:\Windows\Temp`, `AppData\Local\Temp`,
-`~/.cargo/registry` and `~/go/pkg/mod`. The roots and their ancestors remain
+`~/.cargo/registry` and `~/go/pkg/mod`, and a `tmp`, `temp` or `cache` folder
+directly inside a tool's hidden folder in home, such as `~/.sdkman/tmp`,
+unless that tool folder holds credentials. The roots and their ancestors remain
 protected where they fall within the rule, including through links. Rebuildable caches such as `~/.cache` can
 be removed whole. A tree the same call moved there is judged as the folder it
 came from.

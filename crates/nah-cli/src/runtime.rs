@@ -38,13 +38,14 @@ impl FailurePolicy {
         }
     }
 
-    /// What the policy promises, as install and status state it.
-    pub(crate) const fn guarantee(self) -> &'static str {
+    /// The failure policy as install and status print it: the flag name and,
+    /// in plain words, what happens to a call nah cannot finish checking.
+    pub(crate) const fn summary(self) -> &'static str {
         match self {
-            Self::Delegate => "runtime approval remains authoritative when nah cannot decide",
-            Self::Block => {
-                "intercepted calls are denied when nah cannot complete required safety evaluation"
+            Self::Delegate => {
+                "fail-open (if nah can't finish a check, the runtime's own approval decides)"
             }
+            Self::Block => "fail-closed (if nah can't finish a check, the call is blocked)",
         }
     }
 }
@@ -68,7 +69,7 @@ pub(crate) enum Runtime {
     Antigravity,
     Claude,
     Codex,
-    Cursor,
+    Grok,
     Hermes,
     #[value(name = "openclaw")]
     OpenClaw,
@@ -89,7 +90,7 @@ impl Runtime {
             Self::Antigravity => "Antigravity",
             Self::Claude => "Claude Code",
             Self::Codex => "Codex",
-            Self::Cursor => "Cursor",
+            Self::Grok => "Grok Build",
             Self::Hermes => "Hermes",
             Self::OpenClaw => "OpenClaw",
             Self::OpenCode => "OpenCode",
@@ -102,7 +103,7 @@ impl Runtime {
             Self::Antigravity => "runtime-antigravity",
             Self::Claude => "runtime-claude",
             Self::Codex => "runtime-codex",
-            Self::Cursor => "runtime-cursor",
+            Self::Grok => "runtime-grok",
             Self::Hermes => "runtime-hermes",
             Self::OpenClaw => "runtime-openclaw",
             Self::OpenCode => "runtime-opencode",
@@ -116,6 +117,9 @@ impl Runtime {
     ///
     /// - Hermes's terminal runs `bash -c` and refuses to start without bash,
     ///   Git Bash on Windows (`_find_bash` in `tools/environments/local.py`).
+    /// - Grok Build's `run_terminal_command` runs bash on macOS and Linux
+    ///   (its tool description, 2.0.9). On Windows it runs pwsh, Windows
+    ///   PowerShell or Git Bash, which the hook cannot tell apart.
     /// - Claude Code takes `CLAUDE_CODE_SHELL` when it names bash or zsh,
     ///   then `SHELL` when it does, then probes for one in an order it does
     ///   not document; on Windows it runs Git Bash.
@@ -124,8 +128,7 @@ impl Runtime {
     ///   is set (zsh among them), else `/bin/bash`, `bash` on PATH, or `sh`.
     ///   OpenCode's `shell` setting chooses the program its shell tool runs.
     ///   Codex runs the user's shell (zsh, bash, sh or PowerShell) or a
-    ///   per-call override its payload leaves out. Cursor follows the user's
-    ///   terminal profile. OpenClaw's exec may run sh, zsh, PowerShell or a
+    ///   per-call override its payload leaves out. OpenClaw's exec may run sh, zsh, PowerShell or a
     ///   node's shell. Antigravity documents none.
     ///
     /// `variable` reads the hook's environment, and `windows` says the hook
@@ -137,13 +140,12 @@ impl Runtime {
     ) -> CommandShell {
         match self {
             Self::Hermes => return CommandShell::Bash,
+            Self::Grok if windows => return CommandShell::Unknown,
+            Self::Grok => return CommandShell::Bash,
             Self::Claude => {}
-            Self::Antigravity
-            | Self::Codex
-            | Self::Cursor
-            | Self::OpenClaw
-            | Self::OpenCode
-            | Self::Pi => return CommandShell::Unknown,
+            Self::Antigravity | Self::Codex | Self::OpenClaw | Self::OpenCode | Self::Pi => {
+                return CommandShell::Unknown;
+            }
         }
         if windows {
             return CommandShell::Bash;
@@ -189,6 +191,7 @@ pub(crate) enum RetiredRuntime {
     Amp,
     Cline,
     Copilot,
+    Cursor,
     Devin,
     Droid,
     Kiro,
@@ -200,6 +203,7 @@ impl RetiredRuntime {
             Self::Amp => "amp",
             Self::Cline => "cline",
             Self::Copilot => "copilot",
+            Self::Cursor => "cursor",
             Self::Devin => "devin",
             Self::Droid => "droid",
             Self::Kiro => "kiro",
@@ -211,6 +215,7 @@ impl RetiredRuntime {
             Self::Amp => "Amp",
             Self::Cline => "Cline",
             Self::Copilot => "GitHub Copilot",
+            Self::Cursor => "Cursor",
             Self::Devin => "Devin",
             Self::Droid => "Factory Droid",
             Self::Kiro => "Kiro CLI",
@@ -232,7 +237,7 @@ impl ValueEnum for HookRuntime {
             Self::Supported(Runtime::Antigravity),
             Self::Supported(Runtime::Claude),
             Self::Supported(Runtime::Codex),
-            Self::Supported(Runtime::Cursor),
+            Self::Supported(Runtime::Grok),
             Self::Supported(Runtime::Hermes),
             Self::Supported(Runtime::OpenClaw),
             Self::Supported(Runtime::OpenCode),
@@ -240,6 +245,7 @@ impl ValueEnum for HookRuntime {
             Self::Retired(RetiredRuntime::Amp),
             Self::Retired(RetiredRuntime::Cline),
             Self::Retired(RetiredRuntime::Copilot),
+            Self::Retired(RetiredRuntime::Cursor),
             Self::Retired(RetiredRuntime::Devin),
             Self::Retired(RetiredRuntime::Droid),
             Self::Retired(RetiredRuntime::Kiro),

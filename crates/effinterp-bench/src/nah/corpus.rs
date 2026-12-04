@@ -49,6 +49,8 @@ pub struct LoadedCase {
     /// subject; a runtime-native tool call is translated here.
     pub input: CaseInput,
     pub cwd: Option<String>,
+    /// Session home from the context fixture, independent of command environment.
+    pub source_home: Option<String>,
     pub context: HostContext,
     pub expected: Expectation,
     /// The frozen host observation this case is analyzed against, shared by
@@ -323,6 +325,9 @@ struct CtxFixture {
 
 #[derive(Debug, Deserialize)]
 pub struct ObservationFixture {
+    /// Nah's declared host platform. Invocation-only fixtures may omit it.
+    #[serde(default)]
+    platform: OsDialect,
     pub(crate) cwd: Option<String>,
     /// `null` records a name observed unset, as nah's fixture schema does.
     #[serde(default)]
@@ -427,13 +432,57 @@ impl PathFixture {
 const CARGO_INSTALL_REGISTRY: &str = ".crates2.json";
 
 /// nah's source admission, mirrored: bytes beneath the admitted work tree,
-/// plus the Cargo install registry and named Git global configuration files.
-fn admits_source(cwd: Option<&str>, canonical: &str) -> bool {
+/// plus named runtime records. Direct inputs also admit the exact session-home
+/// hook locations recognized in nah-proto's `labels/autorun.rs`.
+fn admits_source(
+    cwd: Option<&str>,
+    home: Option<&str>,
+    canonical: &str,
+    purpose: SourcePurpose,
+    platform: OsDialect,
+) -> bool {
     if matches!(
         canonical.rsplit('/').next(),
         Some(CARGO_INSTALL_REGISTRY | ".gitconfig")
     ) || Path::new(canonical).ends_with("git/config")
         || Path::new(canonical).ends_with("go/env")
+        || purpose == SourcePurpose::InvocationInput
+            && home.is_some_and(|home| {
+                // The declared Windows source provider folds separators and case.
+                let windows = platform == OsDialect::Windows;
+                let fold = |path: &str| {
+                    if windows {
+                        path.replace('\\', "/").to_ascii_lowercase()
+                    } else {
+                        path.to_owned()
+                    }
+                };
+                let home = fold(home);
+                let key = fold(canonical);
+                let Some(relative) = key
+                    .strip_prefix(home.trim_end_matches('/'))
+                    .and_then(|tail| tail.strip_prefix('/'))
+                else {
+                    return false;
+                };
+                // On macOS only hook names fold; the canonical home
+                // prefix must agree exactly, as on the live host.
+                let relative = if platform == OsDialect::Macos {
+                    std::borrow::Cow::Owned(relative.to_ascii_lowercase())
+                } else {
+                    std::borrow::Cow::Borrowed(relative)
+                };
+                let parts = relative.split('/').collect::<Vec<_>>();
+                match parts.as_slice() {
+                    [".claude", "settings.json" | "settings.local.json"]
+                    | [".codex", "hooks.json" | "config.toml"]
+                    | [".cursor", "hooks.json"]
+                    | [".hermes", "config.yaml"]
+                    | [".gemini", "config", "hooks.json"] => true,
+                    [".grok", "hooks", name] => name.ends_with(".json"),
+                    _ => false,
+                }
+            })
     {
         return true;
     }
@@ -487,6 +536,8 @@ fn unobserved() -> SourceResponse {
 pub struct FixtureResolver<'a> {
     paths: &'a [PathFixture],
     source_root: Option<&'a str>,
+    source_home: Option<&'a str>,
+    platform: OsDialect,
     undeclared: Mutex<BTreeSet<String>>,
 }
 
@@ -525,7 +576,7 @@ impl ObservationFixture {
 }
 
 impl<'a> FixtureResolver<'a> {
-    pub fn new(fixture: &'a ObservationFixture) -> Self {
+    pub fn new(fixture: &'a ObservationFixture, home: Option<&'a str>) -> Self {
         let mut source_root = fixture.cwd.as_deref();
         if let Some(cwd) = source_root {
             for ancestor in Path::new(cwd).ancestors() {
@@ -552,6 +603,14 @@ impl<'a> FixtureResolver<'a> {
         Self {
             paths: &fixture.paths,
             source_root,
+            source_home: home.map(|home| {
+                fixture
+                    .paths
+                    .iter()
+                    .find(|path| path.aliases().contains(&home))
+                    .map_or(home, PathFixture::canonical)
+            }),
+            platform: fixture.platform,
             undeclared: Mutex::new(BTreeSet::new()),
         }
     }
@@ -648,8 +707,13 @@ impl SourceResolver for FixtureResolver<'_> {
             return if !matches!(
                 request.purpose,
                 SourcePurpose::LaunchedScript | SourcePurpose::LaunchedExecutable
-            ) && !admits_source(self.source_root, path.canonical())
-            {
+            ) && !admits_source(
+                self.source_root,
+                self.source_home,
+                path.canonical(),
+                request.purpose,
+                self.platform,
+            ) {
                 SourceResponse::Refused(SourceRefusal::Unavailable(UnavailableReason::Escapes))
             } else if let Some(contents) = &path.contents {
                 SourceResponse::Source(contents.clone().into_bytes())
@@ -899,6 +963,9 @@ fn loaded_case(
         id: case.id,
         input: case.input,
         cwd: observation.cwd.clone(),
+        source_home: ctx_fixtures
+            .get(&case.ctx_fixture)
+            .and_then(|ctx| ctx.home.clone()),
         context,
         expected: case.expected,
         observation: Some(observation.clone()),
@@ -979,6 +1046,7 @@ mod tests {
             executable: None,
         };
         let fixture = ObservationFixture {
+            platform: OsDialect::Macos,
             cwd: Some("/w/subdir".to_string()),
             env: BTreeMap::new(),
             cache_query_path_only: false,
@@ -986,6 +1054,11 @@ mod tests {
             process_identity: None,
             paths: vec![
                 entry("/w", "/w", PathKind::Directory),
+                PathFixture {
+                    realpath: Some("/elsewhere".to_owned()),
+                    target_kind: Some(PathKind::Directory),
+                    ..entry("/home-alias", "/home-alias", PathKind::Symlink)
+                },
                 entry("/w/.git/HEAD", "/w/.git/HEAD", PathKind::File),
                 PathFixture {
                     contents: Some("[alias]\n x = !echo ok\n".to_string()),
@@ -1033,6 +1106,38 @@ mod tests {
                     )
                 },
                 PathFixture {
+                    contents: Some("{}".to_string()),
+                    ..entry(
+                        "/elsewhere/.GROK/hooks/check.json",
+                        "/elsewhere/.GROK/hooks/check.json",
+                        PathKind::File,
+                    )
+                },
+                PathFixture {
+                    contents: Some("{}".to_string()),
+                    ..entry(
+                        "/elsewhere/backup/.grok/hooks/check.json",
+                        "/elsewhere/backup/.grok/hooks/check.json",
+                        PathKind::File,
+                    )
+                },
+                PathFixture {
+                    contents: Some("{}".to_string()),
+                    ..entry(
+                        "/other/.grok/hooks/check.json",
+                        "/other/.grok/hooks/check.json",
+                        PathKind::File,
+                    )
+                },
+                PathFixture {
+                    contents: Some("{}".to_string()),
+                    ..entry(
+                        "/Elsewhere/.GROK/hooks/check.json",
+                        "/Elsewhere/.GROK/hooks/check.json",
+                        PathKind::File,
+                    )
+                },
+                PathFixture {
                     contents: Some("outside".to_string()),
                     ..entry("/elsewhere/secret", "/elsewhere/secret", PathKind::File)
                 },
@@ -1047,7 +1152,7 @@ mod tests {
             ],
         };
         let fixture = Arc::new(fixture);
-        let resolver = FixtureResolver::new(&fixture);
+        let resolver = FixtureResolver::new(&fixture, Some("/home-alias"));
         let request = |path| SourceRequest {
             path,
             namespace: SourceNamespace::Host,
@@ -1132,6 +1237,28 @@ mod tests {
             resolver.resolve(request("/elsewhere/.gitconfig")),
             SourceResponse::Source(b"[alias]\n x = !echo ok\n".to_vec())
         );
+        let hook = request("/elsewhere/.GROK/hooks/check.json");
+        assert_eq!(
+            resolver.resolve(hook),
+            SourceResponse::Source(b"{}".to_vec())
+        );
+        assert_eq!(
+            resolver.resolve(SourceRequest {
+                purpose: SourcePurpose::DependencySource,
+                ..hook
+            }),
+            refused(UnavailableReason::Escapes)
+        );
+        for outside in [
+            "/other/.grok/hooks/check.json",
+            "/elsewhere/backup/.grok/hooks/check.json",
+            "/Elsewhere/.GROK/hooks/check.json",
+        ] {
+            assert_eq!(
+                resolver.resolve(request(outside)),
+                refused(UnavailableReason::Escapes)
+            );
+        }
         assert_eq!(
             resolver.resolve(request("/elsewhere/secret")),
             refused(UnavailableReason::Escapes)
@@ -1218,7 +1345,7 @@ mod tests {
             }"#,
         )
         .unwrap();
-        let resolver = FixtureResolver::new(&fixture);
+        let resolver = FixtureResolver::new(&fixture, None);
         let direct = Some(vec!["/w/util/direct.py".to_string()]);
         assert_eq!(resolver.siblings("/w/util/."), direct);
         assert_eq!(resolver.siblings("/w/alias/."), direct);
@@ -1265,6 +1392,7 @@ mod tests {
             "/elsewhere/native.so".into(),
         ));
         let fixture = ObservationFixture {
+            platform: OsDialect::Linux,
             cwd: Some("/w".to_string()),
             env: BTreeMap::new(),
             cache_query_path_only: false,
@@ -1285,7 +1413,7 @@ mod tests {
                 linked,
             ],
         };
-        let resolver = FixtureResolver::new(&fixture);
+        let resolver = FixtureResolver::new(&fixture, None);
         let absent = |path| {
             resolver.python_native_candidates_absent(SourceRequest {
                 path,

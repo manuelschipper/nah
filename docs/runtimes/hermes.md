@@ -10,11 +10,11 @@ Hermes installation is not supported on Windows. Install and uninstall return
 `runtime-platform-unsupported` before writing, and status reports `not
 configured`.
 
-Nesting-limit refusals block by default. `--fail-closed` denies other
-explicit failures/refusals; ordinary uncertainty still
-delegates. It also marks the Hermes hook `fail_closed`, so Hermes blocks the call
-when nah cannot start, times out, or prints invalid output. `--fail-open`
-restores the default; flagless reinstall preserves it.
+`--fail-closed` blocks calls nah could not finish evaluating; the default
+`--fail-open` delegates them, except the blocks `nah docs configuration` lists.
+Ordinary uncertainty still delegates. `--fail-closed` also marks the Hermes hook
+`fail_closed`, so Hermes blocks the call when nah cannot start, times out, or
+prints invalid output. Flagless reinstall preserves the mode.
 
 The hook command names the absolute path of the `nah` executable that ran the
 install, so Hermes does not need nah on its `PATH`. Reinstall after moving or

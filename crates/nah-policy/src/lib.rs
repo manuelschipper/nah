@@ -50,7 +50,10 @@ pub enum EnforcementMode {
 /// the selected public analysis; `matches` are the shipped guard matches
 /// `shipped.evaluate` found for the same evidence. `rules_paused` means a
 /// nap of named rules is already running, so a self-protection block must
-/// not suggest a bare nap, which would wake those rules.
+/// not suggest a bare nap, which would wake those rules. `operator_command`
+/// spells the nah command a self-protection block tells the operator to
+/// run, from its words after `nah`: bare `nah nap` on a user install, the
+/// operator's root command on a managed machine.
 #[allow(clippy::too_many_arguments)]
 pub fn reduce_policy_decision(
     evidence: &nah_proto::effects::GuardEvidence,
@@ -60,6 +63,7 @@ pub fn reduce_policy_decision(
     settings: &GuardSettings,
     mode: EnforcementMode,
     rules_paused: bool,
+    operator_command: &dyn Fn(&[&str]) -> String,
 ) -> Result<DecisionCore, DecisionError> {
     use nah_proto::labels::nah_protection_tier::NahProtectionTier::{Critical, Permanent};
     // Every self rule that blocks is named; the first leads. A self rule at
@@ -96,6 +100,7 @@ pub fn reduce_policy_decision(
                     !contributions.is_empty(),
                     mode,
                     rules_paused,
+                    operator_command,
                 )
             },
             str::to_owned,
@@ -123,6 +128,7 @@ pub fn reduce_policy_decision(
                     !contributions.is_empty(),
                     mode,
                     rules_paused,
+                    operator_command,
                 )
             },
             str::to_owned,

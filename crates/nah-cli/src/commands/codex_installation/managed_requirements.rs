@@ -45,7 +45,7 @@ use serde_json::{Value, json};
 use toml_edit::{Item, Table};
 
 use crate::live_state;
-use crate::managed_mode::{ManagedMarker, ManagedRuntimeInstall};
+use crate::managed_mode::{ManagedMarker, ManagedRuntimeInstall, managed_install_directory};
 use crate::runtime::{FailurePolicy, Runtime};
 use crate::state_protection::check_owned_path;
 
@@ -59,6 +59,7 @@ use super::super::managed_installation::{
     ManagedReport, check_managed_install, commit_managed_install, create_root_directory,
     inspect_root_directory, named_account_user_install_lines, uninstall_managed,
 };
+use super::super::runtime::{ManagedRuntimeStatus, ManagedWiringStatus};
 use super::{
     codex_command, inspect_codex_user_hooks, is_nah_codex_handler, nah_codex_executable_word,
 };
@@ -114,7 +115,7 @@ pub(crate) fn install_codex_managed_hook(
 ) -> Result<ManagedReport, ManagedFailure> {
     install_codex_managed_hook_at(
         &ManagedHost::this_machine()?,
-        Path::new(CODEX_MANAGED_DIRECTORY),
+        &managed_install_directory(CODEX_MANAGED_DIRECTORY),
         request,
     )
 }
@@ -123,7 +124,7 @@ pub(crate) fn install_codex_managed_hook(
 pub(crate) fn uninstall_codex_managed_hook() -> Result<ManagedReport, ManagedFailure> {
     uninstall_codex_managed_hook_at(
         &ManagedHost::this_machine()?,
-        Path::new(CODEX_MANAGED_DIRECTORY),
+        &managed_install_directory(CODEX_MANAGED_DIRECTORY),
     )
 }
 
@@ -133,18 +134,23 @@ pub(crate) fn uninstall_codex_managed_hook() -> Result<ManagedReport, ManagedFai
 /// the failure policy and what Codex is assumed to do when the hook fails,
 /// Nah's handler in the system `hooks.json`, and user-level installs in the
 /// named agent accounts.
-pub(crate) fn codex_managed_status_lines(
+pub(crate) fn codex_managed_status(
     install: &ManagedRuntimeInstall,
     marker: &ManagedMarker,
-) -> Vec<String> {
+) -> ManagedRuntimeStatus {
     match ManagedHost::this_machine() {
-        Ok(host) => codex_managed_status_lines_at(
+        Ok(host) => codex_managed_status_at(
             &host,
-            Path::new(CODEX_MANAGED_DIRECTORY),
+            &managed_install_directory(CODEX_MANAGED_DIRECTORY),
             install,
             marker,
         ),
-        Err(error) => vec![error.to_string()],
+        Err(error) => ManagedRuntimeStatus::new(
+            ManagedWiringStatus::NotChecked(error.to_string()),
+            install,
+            marker,
+            vec![error.to_string()],
+        ),
     }
 }
 
@@ -154,7 +160,7 @@ pub(crate) fn codex_managed_status_lines(
 /// read. Cloud and MDM requirements are not files Nah can read, so they are
 /// not seen here.
 pub(crate) fn codex_managed_hooks_only_source() -> Option<PathBuf> {
-    codex_managed_hooks_only_source_at(Path::new(CODEX_MANAGED_DIRECTORY))
+    codex_managed_hooks_only_source_at(&managed_install_directory(CODEX_MANAGED_DIRECTORY))
 }
 
 fn codex_managed_hooks_only_source_at(directory: &Path) -> Option<PathBuf> {
@@ -922,8 +928,7 @@ fn install_codex_managed_hook_at(
             "exclusive: {}",
             if checked.exclusive { "on" } else { "off" }
         ),
-        format!("failure policy: {}", policy.cli_name()),
-        format!("guarantee: {}", policy.guarantee()),
+        format!("failure policy: {}", policy.summary()),
         format!("note: {CODEX_HOOK_FAILURE}"),
     ];
     lines.extend(committed);
@@ -1019,33 +1024,40 @@ fn uninstall_codex_managed_hook_at(
     })
 }
 
-fn codex_managed_status_lines_at(
+fn codex_managed_status_at(
     host: &ManagedHost,
     directory: &Path,
     install: &ManagedRuntimeInstall,
     marker: &ManagedMarker,
-) -> Vec<String> {
+) -> ManagedRuntimeStatus {
     use std::os::unix::fs::MetadataExt;
 
     let paths = CodexManagedPaths::new(directory);
     let path = &paths.requirements;
-    let reinstall = format!(
-        "sudo {} hook codex install --managed --user NAME",
-        host.program.display()
-    );
+    let reinstall = host.managed_reinstall_command(Runtime::Codex);
     let mut lines = Vec::new();
-    match read_codex_requirements(path) {
-        Ok(None) => lines.push(format!(
-            "Codex managed wiring: missing from {}; reinstall: {reinstall}",
-            path.display()
-        )),
-        Err(RequirementsError::Symlink) => lines.push(format!(
-            "Codex managed wiring: not checked; {} is a link, which nah does not follow: managed-vendor-file-symlink",
-            path.display()
-        )),
-        Err(RequirementsError::Invalid(detail)) => lines.push(format!(
-            "Codex managed wiring: not checked; {detail}: managed-vendor-file-invalid"
-        )),
+    let wiring = match read_codex_requirements(path) {
+        Ok(None) => {
+            lines.push(format!(
+                "Codex managed wiring: missing from {}; reinstall: {reinstall}",
+                path.display()
+            ));
+            ManagedWiringStatus::NeedsReinstall
+        }
+        Err(RequirementsError::Symlink) => {
+            let detail = format!(
+                "Codex managed wiring: not checked; {} is a link, which nah does not follow: managed-vendor-file-symlink",
+                path.display()
+            );
+            lines.push(detail.clone());
+            ManagedWiringStatus::NotChecked(detail)
+        }
+        Err(RequirementsError::Invalid(detail)) => {
+            let detail =
+                format!("Codex managed wiring: not checked; {detail}: managed-vendor-file-invalid");
+            lines.push(detail.clone());
+            ManagedWiringStatus::NotChecked(detail)
+        }
         Ok(Some(requirements)) => {
             let added = &install.vendor_keys_set;
             let program = requirements.nah_program(added);
@@ -1053,14 +1065,19 @@ fn codex_managed_status_lines_at(
                 .as_deref()
                 .and_then(|program| managed_codex_handlers(program, install.failure_policy).ok())
                 .is_some_and(|handlers| requirements.nah_entries_current(&handlers, added));
-            lines.push(if current {
-                format!("Codex managed wiring: current in {}", path.display())
+            let wiring = if current {
+                lines.push(format!(
+                    "Codex managed wiring: current in {}",
+                    path.display()
+                ));
+                ManagedWiringStatus::Current
             } else {
-                format!(
+                lines.push(format!(
                     "Codex managed wiring: reinstall required in {}; reinstall: {reinstall}",
                     path.display()
-                )
-            });
+                ));
+                ManagedWiringStatus::NeedsReinstall
+            };
             if let Ok(metadata) = std::fs::symlink_metadata(path) {
                 let owner = match metadata.uid() {
                     0 => "root".to_owned(),
@@ -1116,8 +1133,9 @@ fn codex_managed_status_lines_at(
             } else {
                 "managed exclusive: off".to_owned()
             });
+            wiring
         }
-    }
+    };
     lines.push(format!(
         "managed failure policy: {}; {CODEX_HOOK_FAILURE}",
         install.failure_policy.cli_name(),
@@ -1133,7 +1151,7 @@ fn codex_managed_status_lines_at(
         Runtime::Codex,
         codex_user_install_present,
     ));
-    lines
+    ManagedRuntimeStatus::new(wiring, install, marker, lines)
 }
 
 /// Whether the system `hooks.json`, which Codex loads beside
@@ -1232,9 +1250,9 @@ mod tests {
         keys
     }
 
-    fn status(fixture: &Fixture) -> Vec<String> {
+    fn status(fixture: &Fixture) -> ManagedRuntimeStatus {
         let recorded = marker(fixture);
-        codex_managed_status_lines_at(
+        codex_managed_status_at(
             &fixture.host,
             &fixture.codex,
             recorded.runtime_install(Runtime::Codex).unwrap(),
@@ -1335,7 +1353,10 @@ identity = { command = "docs-mcp" }   # trailing comment
         ] {
             assert!(codex.vendor_keys_set.contains(&handler), "{handler}");
         }
-        let lines = status(&fixture);
+        let current = status(&fixture);
+        assert_eq!(current.wiring, ManagedWiringStatus::Current);
+        assert_eq!(current.failure_policy, FailurePolicy::Block);
+        let lines = current.lines;
         assert!(
             lines[0].starts_with("Codex managed wiring: current"),
             "{lines:?}"
@@ -1380,7 +1401,10 @@ identity = { command = "docs-mcp" }   # trailing comment
             .unwrap()
             .replace("timeout = 5\n", "timeout = 6\n");
         std::fs::write(&path, edited).unwrap();
-        assert!(status(&fixture)[0].contains("reinstall required"));
+        let stale = status(&fixture);
+        assert!(stale.lines[0].contains("reinstall required"));
+        assert_eq!(stale.wiring, ManagedWiringStatus::NeedsReinstall);
+        assert_eq!(stale.failure_policy, FailurePolicy::Block);
 
         let report = uninstall_codex_managed_hook_at(host, &fixture.codex).unwrap();
         assert_eq!(
@@ -1463,6 +1487,7 @@ identity = { command = "docs-mcp" }   # trailing comment
         assert!(recorded_keys(&fixture).is_empty());
         assert!(
             status(&fixture)
+                .lines
                 .iter()
                 .any(|line| line.ends_with("set by the administrator")),
         );
@@ -1584,6 +1609,7 @@ identity = { command = "docs-mcp" }   # trailing comment
         install_codex_managed_hook_at(host, &fixture.codex, &request(false, None)).unwrap();
         assert!(
             status(&fixture)
+                .lines
                 .iter()
                 .any(|line| line.starts_with("managed exclusive: on, set by the administrator")),
         );
@@ -1601,12 +1627,19 @@ identity = { command = "docs-mcp" }   # trailing comment
             .unwrap()
             .replace("hooks = true", "web_search = false");
         std::fs::write(&path, text).unwrap();
-        let lines = status(&fixture);
+        let lines = status(&fixture).lines;
         for expected in ["runs nah twice per call", "managed hooks pin: none"] {
             assert!(
                 lines.iter().any(|line| line.contains(expected)),
                 "{expected}: {lines:?}"
             );
         }
+        std::fs::write(&path, "[").unwrap();
+        assert!(matches!(
+            status(&fixture).wiring,
+            ManagedWiringStatus::NotChecked(_)
+        ));
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(status(&fixture).wiring, ManagedWiringStatus::NeedsReinstall);
     }
 }

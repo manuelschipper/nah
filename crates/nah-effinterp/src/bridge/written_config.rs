@@ -12,7 +12,7 @@ use nah_proto::labels::autorun::{AutorunCommand, autorun_config};
 use nah_proto::labels::git_config::{git_setting_runs_command, is_user_git_config_path};
 use nah_proto::labels::lexical_path::PathIdentity;
 
-use crate::source_observation::SourceProvider;
+use crate::source_observation::{CopiedSourceObservations, SourceProvider};
 
 pub(super) fn autorun_commands(
     names: &[String],
@@ -20,7 +20,7 @@ pub(super) fn autorun_commands(
     ctx: &Ctx,
     identity: PathIdentity,
     effect: &Effect,
-    sources: &dyn SourceProvider,
+    copied_sources: &mut CopiedSourceObservations<'_>,
 ) -> BTreeSet<AutorunCommand> {
     let mut formats = Vec::new();
     for name in names {
@@ -33,11 +33,21 @@ pub(super) fn autorun_commands(
     if formats.is_empty() {
         return BTreeSet::new();
     }
+    let copied;
     let (content, original) = match effect.attributes.get("resulting_content") {
-        Some(AttrValue::String(result)) => (result, original_content(path, sources)),
+        Some(AttrValue::String(result)) => (
+            result.as_str(),
+            original_content(path, copied_sources.sources),
+        ),
         _ => match effect.attributes.get("written_content") {
-            Some(AttrValue::String(written)) => (written, None),
-            _ => return BTreeSet::new(),
+            Some(AttrValue::String(written)) => (written.as_str(), None),
+            _ => {
+                copied = copied_sources.copied_content(effect);
+                let Some(content) = copied.as_deref() else {
+                    return BTreeSet::new();
+                };
+                (content, None)
+            }
         },
     };
     let mut commands = BTreeSet::new();

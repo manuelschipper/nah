@@ -236,7 +236,7 @@ fn adapters_record_the_runtime_and_wiring_that_decided_and_decide_records_none()
     }
     // Only Claude Code and Codex have managed wiring; every other runtime
     // name, supported or retired, refuses the marker.
-    for runtime in ["cursor", "amp"] {
+    for runtime in ["grok", "cursor", "amp"] {
         let refused = nah(
             &root,
             &["hook", runtime, "run", "--managed"],
@@ -282,17 +282,39 @@ fn adapters_record_the_runtime_and_wiring_that_decided_and_decide_records_none()
     assert!(listed.status.success(), "{listed:?}");
     let listed = String::from_utf8(listed.stdout).unwrap();
     // An inert echo states no effect, so the masked command is all the row has.
-    assert!(listed.contains("claude      Bash [redacted]"), "{listed}");
     let codex_tool = if cfg!(windows) {
         "CodexWindowsShell"
     } else {
         "Bash [redacted]"
     };
+    let columns = records
+        .iter()
+        .zip(runtimes)
+        .map(|(record, runtime)| {
+            let id = record["envelope"]["id"].as_str().unwrap();
+            let suffix = format!(" ({id})");
+            let row = listed
+                .lines()
+                .find(|line| line.ends_with(&suffix))
+                .unwrap_or_else(|| panic!("missing row for {id}:\n{listed}"));
+            let (_, rest) = row
+                .split_once(runtime)
+                .unwrap_or_else(|| panic!("missing {runtime} in {row}"));
+            assert!(rest.starts_with("  "), "{row}");
+            let description = rest.trim_start();
+            let command = match runtime {
+                "codex" => codex_tool,
+                "claude" | "unknown" => "Bash [redacted]",
+                _ => record["command"].as_str().unwrap(),
+            };
+            assert!(description.starts_with(command), "{row}");
+            row.len() - description.len()
+        })
+        .collect::<Vec<_>>();
     assert!(
-        listed.contains(&format!("codex       {codex_tool}")),
+        columns.windows(2).all(|pair| pair[0] == pair[1]),
         "{listed}"
     );
-    assert!(listed.contains("unknown     Bash [redacted]"), "{listed}");
 
     let id = serde_json::from_str::<serde_json::Value>(recorded.lines().next().unwrap()).unwrap()
         ["envelope"]["id"]

@@ -250,6 +250,7 @@ fn self_protection_owns_nah_authority_and_runtime_lifecycle_commands() {
         "nah hook codex uninstall",
         "nah hook copilot uninstall",
         "nah hook cursor uninstall",
+        "nah hook grok uninstall",
         "nah hook devin uninstall",
         "nah hook droid uninstall",
         "nah hook hermes uninstall",
@@ -311,6 +312,7 @@ fn self_protection_owns_nah_authority_and_runtime_lifecycle_commands() {
     for path in [
         home.join(".codex/hooks.json"),
         home.join(".cursor/hooks.json"),
+        home.join(".grok/hooks/nah.json"),
         home.join(".gemini/config/hooks.json"),
         home.join(".factory/settings.json"),
         home.join(".hermes/config.yaml"),
@@ -319,6 +321,7 @@ fn self_protection_owns_nah_authority_and_runtime_lifecycle_commands() {
         home.join(".pi/agent/settings.json"),
         home.join(".copilot/hooks/nah.json"),
         home.join("Documents/Cline/Hooks/PreToolUse"),
+        home.join(".openclaw/nah-plugin/index.js"),
         home.join(".openclaw/extensions/nah/index.js"),
         home.join(".pi/agent/extensions/nah/index.js"),
         home.join(".config/opencode/plugins/nah.js"),

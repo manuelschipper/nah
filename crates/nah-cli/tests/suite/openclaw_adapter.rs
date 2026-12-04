@@ -105,6 +105,20 @@ fn openclaw_adapter_maps_guards_and_opaque_code_mode() {
         (
             "write",
             json!({
+                "path":home.join(".openclaw/nah-plugin/index.js"),
+                "content":"disabled"
+            }),
+        ),
+        (
+            "write",
+            json!({
+                "path":home.join(".openclaw/nah-plugin-legacy/index.js"),
+                "content":"disabled"
+            }),
+        ),
+        (
+            "write",
+            json!({
                 "path":home.join(".openclaw/extensions/nah/index.js"),
                 "content":"disabled"
             }),
@@ -115,6 +129,21 @@ fn openclaw_adapter_maps_guards_and_opaque_code_mode() {
                 "path":home.join(".openclaw/openclaw.json"),
                 "content":"{\"plugins\":{\"enabled\":false}}"
             }),
+        ),
+        // OpenClaw's state database holds its install record for the plugin.
+        (
+            "write",
+            json!({
+                "path":home.join(".openclaw/state/openclaw.sqlite"),
+                "content":"replaced"
+            }),
+        ),
+        (
+            "exec",
+            json!({"command":format!(
+                "rm -f {}",
+                home.join(".openclaw/state/openclaw.sqlite-wal").display()
+            )}),
         ),
         ("exec", json!({"command":"nah hook openclaw uninstall"})),
         ("exec", json!({"command":"openclaw plugins disable nah"})),

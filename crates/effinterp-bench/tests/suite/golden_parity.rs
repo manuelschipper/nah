@@ -32,6 +32,7 @@ fn root_rm_case() -> CaseLoad {
             guards: None,
             refusal: None,
         },
+        source_home: None,
         observation: None,
     }))
 }
@@ -70,6 +71,7 @@ fn remote_pipe_satisfies_its_causal_golden() {
             guards: None,
             refusal: None,
         },
+        source_home: None,
         observation: None,
     }));
     let report = run_corpus(

@@ -150,11 +150,11 @@ fn ask(
             "hook_event_name": "PreToolUse", "tool_name": "Bash",
             "tool_input": command, "cwd": repo, "session_id": "corpus",
         }),
-        HookRuntime::Cursor => json!({
-            "conversation_id": "corpus", "generation_id": "generation", "model": "corpus",
-            "hook_event_name": "preToolUse", "cursor_version": "2.0.0",
-            "workspace_roots": [repo], "user_email": null, "transcript_path": null,
-            "tool_name": "Shell", "tool_input": command, "tool_use_id": "call", "cwd": repo,
+        HookRuntime::Grok => json!({
+            "hookEventName": "pre_tool_use", "hook_event_name": "PreToolUse",
+            "sessionId": "corpus", "cwd": repo, "workspaceRoot": repo,
+            "toolName": "run_terminal_command", "toolInput": command,
+            "toolUseId": case.id, "toolInputTruncated": false,
         }),
         HookRuntime::Opencode => json!({
             "tool_name": "shell", "tool_input": command, "cwd": repo, "session_id": "corpus",
@@ -170,10 +170,10 @@ fn ask(
         .env("NAH_TEST_LOADED_HOST", "1")
         .envs(&case.env)
         .current_dir(root);
-    // Cursor's hook blocks with exit status 2; every other hook succeeds.
+    // Grok's hook blocks with exit status 2; every other hook succeeds.
     let output = output_of(hook, &event.to_string())?;
-    let cursor_block = runtime == HookRuntime::Cursor && output.status.code() == Some(2);
-    if !(output.status.success() || cursor_block) {
+    let grok_block = runtime == HookRuntime::Grok && output.status.code() == Some(2);
+    if !(output.status.success() || grok_block) {
         return Err(format!("the hook failed: {output:?}"));
     }
     let reply: Value = if output.stdout.is_empty() {
@@ -182,16 +182,14 @@ fn ask(
         serde_json::from_slice(&output.stdout)
             .map_err(|error| format!("the hook printed no JSON ({error}): {output:?}"))?
     };
-    // Hermes blocks with `{"decision":"block","reason":...}`, Cursor with
-    // `{"permission":"deny","agent_message":...}`, the plugins with
-    // `{"block":true,"reason":...}`; Claude Code and Codex answer in a
-    // `PreToolUse` reply.
+    // Hermes blocks with `{"decision":"block","reason":...}`, the plugins
+    // with `{"block":true,"reason":...}`; Claude Code, Codex and Grok answer
+    // in a `PreToolUse` reply.
     let decision = &reply["hookSpecificOutput"];
     let (blocked, reason) = match runtime {
         HookRuntime::Hermes => (reply["decision"] == "block", &reply["reason"]),
-        HookRuntime::Cursor => (reply["permission"] == "deny", &reply["agent_message"]),
         HookRuntime::Opencode | HookRuntime::Pi => (reply["block"] == true, &reply["reason"]),
-        HookRuntime::Claude | HookRuntime::Codex => (
+        HookRuntime::Claude | HookRuntime::Codex | HookRuntime::Grok => (
             decision["permissionDecision"] == "deny",
             &decision["permissionDecisionReason"],
         ),

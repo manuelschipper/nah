@@ -130,10 +130,15 @@ fn install_runs_real_hook_and_uninstall_preserves_other_hooks() {
 
     let status = nah(home, &["hook", "antigravity", "status"]);
     assert!(status.status.success(), "{status:?}");
-    assert_eq!(
-        String::from_utf8_lossy(&status.stdout),
-        "Antigravity: wiring current\nfailure policy: fail-open\nguarantee: runtime approval remains authoritative when nah cannot decide\nverify: nah docs runtime-antigravity\n"
+    let stdout = String::from_utf8_lossy(&status.stdout);
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(lines.len(), 3, "{stdout}");
+    assert_eq!(lines[0], "Antigravity: wiring current", "{stdout}");
+    assert!(
+        lines[1].starts_with("failure policy: fail-open ("),
+        "{stdout}"
     );
+    assert_eq!(lines[2], "verify: nah docs runtime-antigravity", "{stdout}");
 
     let installed_again = nah(home, &["hook", "antigravity", "install"]);
     assert!(installed_again.status.success(), "{installed_again:?}");
@@ -303,10 +308,16 @@ fn install_runs_real_hook_and_uninstall_preserves_other_hooks() {
     std::fs::write(&path, serde_json::to_vec_pretty(&stale).unwrap()).unwrap();
     let status = nah(home, &["hook", "antigravity", "status"]);
     assert!(status.status.success(), "{status:?}");
-    assert_eq!(
-        String::from_utf8_lossy(&status.stdout),
-        "Antigravity: reinstall required\ndetected failure policy: fail-open\nguarantee: runtime approval remains authoritative when nah cannot decide\nnext: nah hook antigravity install\ndocs: nah docs runtime-antigravity\n"
+    let stdout = String::from_utf8_lossy(&status.stdout);
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(lines.len(), 4, "{stdout}");
+    assert_eq!(lines[0], "Antigravity: reinstall required", "{stdout}");
+    assert!(
+        lines[1].starts_with("detected failure policy: fail-open ("),
+        "{stdout}"
     );
+    assert_eq!(lines[2], "next: nah hook antigravity install", "{stdout}");
+    assert_eq!(lines[3], "docs: nah docs runtime-antigravity", "{stdout}");
     let repaired = nah(home, &["hook", "antigravity", "install"]);
     assert!(repaired.status.success(), "{repaired:?}");
     assert_eq!(hooks(home)["nah"]["enabled"], true);

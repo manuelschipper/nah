@@ -7,9 +7,9 @@ reason and the next step. A **delegate** returns control to the runtime.
 nah's only verdicts are block and delegate.
 
 Ordinary uncertainty leaves partial coverage. Understood effects can still
-match a rule. Self-protection, some analysis refusals such as excessive nesting,
-and failed analyses with evidence of an enabled rule can block without a rule
-match. Fail-closed hooks also block other explicit failures and refusals.
+match a rule. Self-protection and the failure policy can block without a rule
+match: `nah docs configuration` lists the unfinished evaluations that block
+under either policy, and fail-closed hooks block the rest.
 Use `nah why <id>` to inspect a recorded decision. Filesystem rules trust a program run by a
 `/`-spelled path only from a standard executable directory;
 `/usr/local` and Homebrew directories are not

@@ -23,7 +23,7 @@ use super::{RuntimeHookStatus, RuntimeMutation};
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub(crate) use managed_requirements::{
-    codex_managed_hooks_only_source, codex_managed_status_lines, install_codex_managed_hook,
+    codex_managed_hooks_only_source, codex_managed_status, install_codex_managed_hook,
     uninstall_codex_managed_hook,
 };
 

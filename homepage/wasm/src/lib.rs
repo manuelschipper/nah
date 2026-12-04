@@ -60,7 +60,9 @@ fn decide_core(command: &str) -> Result<String, String> {
     let cwd = AbsolutePath::new(Platform::Linux, CWD).map_err(|error| error.to_string())?;
     // The project directory is the one source path, an empty directory.
     let sources = DeclaredSourceObservations::new(
+        ctx.platform(),
         cwd,
+        ctx.home().clone(),
         BTreeMap::from([(CWD.to_owned(), DeclaredSource::NotAFile)]),
         BTreeMap::from([(CWD.to_owned(), Vec::new())]),
         BTreeMap::from([(CWD.to_owned(), CWD.to_owned())]),

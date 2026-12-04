@@ -87,13 +87,13 @@ scenario_per_account_nap() {
 }
 
 # An agent account's own hook of a runtime the machine does not manage
-# (Cursor): the account may install it, but its `install --fail-open` and
+# (Grok Build): the account may install it, but its `install --fail-open` and
 # `uninstall` need root, which changes it with `--user`, acting as the
 # account, so every file stays the account's.
 account_hook_changes_by_root() {
   local out status
-  as_agent $NAH hook cursor install --fail-closed 2>&1 </dev/null | indent
-  for command in "hook cursor install --fail-open" "hook cursor uninstall"; do
+  as_agent $NAH hook grok install --fail-closed 2>&1 </dev/null | indent
+  for command in "hook grok install --fail-open" "hook grok uninstall"; do
     out=$(as_agent $NAH $command 2>&1 </dev/null)
     status=$?
     evidence "as agent: nah $command: exit $status"
@@ -102,24 +102,24 @@ account_hook_changes_by_root() {
     check_result "6-agent-$(echo "$command" | tr ' ' '-')-refused" $? "exit $status"
   done
 
-  out=$(as_operator_sudo $NAH hook cursor install --fail-open --user agent 2>&1 </dev/null)
+  out=$(as_operator_sudo $NAH hook grok install --fail-open --user agent 2>&1 </dev/null)
   status=$?
-  evidence "as operator: sudo $NAH hook cursor install --fail-open --user agent: exit $status"
+  evidence "as operator: sudo $NAH hook grok install --fail-open --user agent: exit $status"
   printf '%s\n' "$out" | indent
-  listing /home/agent/.cursor /home/agent/.cursor/* | indent
-  out=$(as_agent $NAH hook cursor status 2>&1)
+  listing /home/agent/.grok /home/agent/.grok/hooks/* | indent
+  out=$(as_agent $NAH hook grok status 2>&1)
   printf '%s\n' "$out" | indent
   [ "$status" -eq 0 ] && printf '%s\n' "$out" | grep -qx 'failure policy: fail-open' \
-    && [ -z "$(find /home/agent/.cursor /home/agent/.nah ! -user agent)" ]
-  check_result "6-root-installs-account-hook-as-account" $? "exit $status, files not owned by agent: $(find /home/agent/.cursor /home/agent/.nah ! -user agent | tr '\n' ' ')"
+    && [ -z "$(find /home/agent/.grok /home/agent/.nah ! -user agent)" ]
+  check_result "6-root-installs-account-hook-as-account" $? "exit $status, files not owned by agent: $(find /home/agent/.grok /home/agent/.nah ! -user agent | tr '\n' ' ')"
 
-  out=$(as_operator_sudo $NAH hook cursor uninstall --user agent 2>&1 </dev/null)
+  out=$(as_operator_sudo $NAH hook grok uninstall --user agent 2>&1 </dev/null)
   status=$?
-  evidence "as operator: sudo $NAH hook cursor uninstall --user agent: exit $status"
+  evidence "as operator: sudo $NAH hook grok uninstall --user agent: exit $status"
   printf '%s\n' "$out" | indent
-  out=$(as_agent $NAH hook cursor status 2>&1)
+  out=$(as_agent $NAH hook grok status 2>&1)
   printf '%s\n' "$out" | indent
   [ "$status" -eq 0 ] && printf '%s\n' "$out" | grep -q 'not configured' \
-    && [ -z "$(find /home/agent/.cursor /home/agent/.nah ! -user agent)" ]
+    && [ -z "$(find /home/agent/.grok /home/agent/.nah ! -user agent)" ]
   check_result "6-root-uninstalls-account-hook-as-account" $? "exit $status"
 }

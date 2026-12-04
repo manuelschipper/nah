@@ -7,7 +7,6 @@ use effinterp_proto::{
 };
 
 use crate::builder::PlanBuilder;
-use crate::limits::AnalysisLimits;
 use crate::nest::Nest;
 use crate::paths::{
     resolve_literal_tool_path, resolve_literal_tool_path_under_root, resolve_literal_tool_pattern,
@@ -16,7 +15,10 @@ use crate::value::unresolved_resource;
 
 mod original_edit;
 pub(crate) mod patch;
-use patch::{PatchError, PatchOperation, UnifiedPaths, parse_apply_patch, parse_unified};
+use patch::{
+    PatchError, PatchOperation, UnifiedPaths, apply_patch_resulting_content, parse_apply_patch,
+    parse_unified,
+};
 
 const FILESYSTEM: &str = "filesystem";
 const MAX_FILE_EDIT_BATCH: usize = 64;
@@ -30,7 +32,6 @@ pub(crate) fn analyze_tool_call(
     let Subject::ToolCall { call, cwd, .. } = subject else {
         return;
     };
-    let limits = nest.limits;
     let cwd = cwd.as_deref();
     let context = nest.context.filter(|_| builder.is_host_realm());
     match call {
@@ -376,7 +377,7 @@ pub(crate) fn analyze_tool_call(
             declare_path_coverage(builder, [(path.resource, vec![path_provenance])]);
         }
         ToolCall::FilePatch(args) => {
-            analyze_patch(builder, args.format, &args.text, cwd, limits, context);
+            analyze_patch(builder, nest, args.format, &args.text, cwd, context);
         }
         ToolCall::FsGlob(args) => {
             let resource =
@@ -695,12 +696,13 @@ fn is_symbolic(resource: &ResourceExpr) -> bool {
 
 fn analyze_patch(
     builder: &mut PlanBuilder,
+    nest: &Nest,
     format: PatchFormat,
     text: &str,
     cwd: Option<&str>,
-    limits: &AnalysisLimits,
     context: Option<&HostContext>,
 ) {
+    let limits = nest.limits;
     let text_node = tool_argument(builder, "text");
     let max_bytes = limits.max_patch_bytes;
     let max_files = limits.max_patch_files;
@@ -712,7 +714,7 @@ fn analyze_patch(
                 parse_unified(text, max_files, &mut UnifiedPaths::Tool).map(|operations| {
                     operations
                         .into_iter()
-                        .map(|parsed| parsed.operation)
+                        .map(|parsed| (parsed.operation, Vec::new()))
                         .collect()
                 })
             }
@@ -744,7 +746,7 @@ fn analyze_patch(
     };
 
     let mut targets = Vec::new();
-    for operation in operations {
+    for (operation, apply_hunks) in operations {
         let (path, operation, mut attributes, written_content) = match operation {
             PatchOperation::Add {
                 path,
@@ -819,6 +821,23 @@ fn analyze_patch(
         let resource = resolve_literal_tool_path(&path, cwd, context);
         let provenance = vec![text_node];
         let resource = tool_path_resource(resource);
+        if operation == "filesystem.write"
+            && !apply_hunks.is_empty()
+            && let ResourceExpr::Concrete {
+                identity: effinterp_proto::ResourceIdentity::FsPath { path },
+            } = &resource
+            && let crate::nest::SourceResolution::Source { source, .. } =
+                nest.resolve_data_file(builder, path, crate::SourceNamespace::Host)
+            && let Some(result) = apply_patch_resulting_content(&apply_hunks, &source, |steps| {
+                crate::nest::charge_analysis_steps(builder, nest.budget, steps, None)
+            })
+        {
+            if result.len() as u64 <= limits.max_source_bytes {
+                attributes.insert("resulting_content".into(), AttrValue::String(result));
+            } else {
+                builder.note_saturated("max_source_bytes");
+            }
+        }
         add_effect(
             builder,
             operation,

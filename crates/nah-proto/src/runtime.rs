@@ -8,7 +8,7 @@ pub const HOOK_RUNTIME_NAMES: &[&str] = &[
     "antigravity",
     "claude",
     "codex",
-    "cursor",
+    "grok",
     "hermes",
     "openclaw",
     "opencode",

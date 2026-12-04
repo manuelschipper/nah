@@ -8,7 +8,9 @@
 //! makes the refusals every runtime shares, in the order the design lists
 //! them; its own vendor checks; then [`commit_managed_install`], which
 //! creates the managed directory, takes `install.lock`, writes the vendor
-//! file and only then records the runtime in `managed.json`. A vendor file
+//! file and only then records the runtime in `managed.json`, then puts the
+//! program on every account's `PATH` (`managed_program_path.rs`), which the
+//! uninstall that leaves no runtime managed undoes. A vendor file
 //! without a marker makes the managed hook block every call
 //! (`managed-marker-missing`); a marker without the vendor file would make
 //! the user wiring step aside with no hook deciding.
@@ -40,6 +42,7 @@ use crate::managed_mode::{
     MANAGED_INSTALL_LOCK, MANAGED_MARKER_FILE, MachineMode, ManagedAccount, ManagedMarker,
     ManagedRuntimeInstall, detect_machine_mode,
 };
+use crate::operator_hint::OperatorHint;
 use crate::runtime::{FailurePolicy, HookRuntime, Runtime};
 use crate::shipped_state::ShippedState;
 use crate::state_protection::check_owned_path;
@@ -53,6 +56,12 @@ use super::hook_paths::{
     HookFileWriteErrorCodes, HookLockErrorCodes, acquire_hook_lock_in_unlinked_directory,
     write_managed_file_atomically,
 };
+mod managed_program_path;
+
+use managed_program_path::{
+    MANAGED_PROGRAM_PATH_FILE, remove_managed_program_path, write_managed_program_path,
+};
+
 use super::tamper_evidence_setting::managed_records::{
     ManagedRecordsHost, start_managed_records, stop_managed_records,
 };
@@ -134,6 +143,9 @@ pub(crate) struct ManagedHost {
     pub(crate) owner: u32,
     /// The running program, which the vendor files name.
     pub(crate) program: PathBuf,
+    /// The file that puts `program`'s directory on every account's `PATH`
+    /// (`managed_program_path.rs`).
+    pub(crate) program_path_file: PathBuf,
     under_wsl: bool,
     /// Whether an unprivileged process can create a user namespace, in which
     /// it can bind-mount its own directory over a runtime's managed one.
@@ -168,12 +180,17 @@ impl ManagedHost {
             )
         })?;
         Ok(Self {
-            directory: PathBuf::from(crate::managed_mode::MANAGED_DIRECTORY),
+            directory: crate::managed_mode::managed_install_directory(
+                crate::managed_mode::MANAGED_DIRECTORY,
+            ),
             owner: crate::managed_mode::ROOT_UID,
             records: ManagedRecordsHost::this_machine(
                 &std::fs::canonicalize(&program).unwrap_or_else(|_| program.clone()),
             ),
             program,
+            program_path_file: crate::managed_mode::managed_install_directory(
+                MANAGED_PROGRAM_PATH_FILE,
+            ),
             under_wsl: running_under_wsl(),
             unprivileged_user_namespaces: unprivileged_user_namespaces_enabled(),
             #[cfg(target_os = "macos")]
@@ -191,6 +208,7 @@ impl ManagedHost {
             // SAFETY: `getuid` has no preconditions and cannot fail.
             owner: unsafe { libc::getuid() },
             program: program.to_owned(),
+            program_path_file: managed_program_path::fixture_program_path_file(directory),
             under_wsl: false,
             unprivileged_user_namespaces: false,
             #[cfg(target_os = "macos")]
@@ -217,6 +235,27 @@ impl ManagedHost {
 
     fn marker_path(&self) -> PathBuf {
         self.directory.join(MANAGED_MARKER_FILE)
+    }
+
+    /// The operator's command that reinstalls `runtime`'s managed hook,
+    /// which a status line names when its vendor file is missing or stale.
+    pub(crate) fn managed_reinstall_command(&self, runtime: Runtime) -> String {
+        self.operator_hint().command(&[
+            "hook",
+            runtime.cli_name(),
+            "install",
+            "--managed",
+            "--user",
+            "NAME",
+        ])
+    }
+
+    /// How the installer's hints spell an operator command: the root
+    /// command for `program` when it passes the owned-path check for
+    /// `owner`, which a first install's program does before any managed
+    /// install exists.
+    pub(crate) fn operator_hint(&self) -> OperatorHint {
+        crate::managed_authority::root_program_operator_hint(self.owner, Some(self.program.clone()))
     }
 }
 
@@ -263,8 +302,8 @@ pub(crate) struct CheckedManagedInstall {
 /// managed, naming why.
 pub(crate) fn managed_runtime_unsupported(runtime: HookRuntime) -> ManagedFailure {
     let reason = match runtime {
-        HookRuntime::Supported(Runtime::Cursor) => {
-            "managed install for Cursor is not in this version".to_owned()
+        HookRuntime::Supported(Runtime::Grok) => {
+            "managed install for Grok Build is not in this version".to_owned()
         }
         HookRuntime::Supported(
             runtime @ (Runtime::Antigravity | Runtime::OpenClaw | Runtime::Pi),
@@ -357,10 +396,16 @@ pub(crate) fn check_managed_install(
         let detail = match user_install_present(account) {
             Ok(false) => continue,
             Ok(true) => format!(
-                "account `{}` has a user-level {} install of nah, which would run nah a second time per call; remove it first, as that account: nah hook {} uninstall",
+                "account `{}` has a user-level {} install of nah, which would run nah a second time per call; remove it first, from the operator account: {}",
                 account.name,
                 runtime.display_name(),
-                runtime.cli_name()
+                host.operator_hint().command(&[
+                    "hook",
+                    runtime.cli_name(),
+                    "uninstall",
+                    "--user",
+                    &account.name,
+                ])
             ),
             Err(error) => format!(
                 "account `{}`'s {} configuration could not be checked for a user-level install of nah ({error})",
@@ -436,8 +481,9 @@ pub(crate) fn check_managed_install(
 /// managed directory (root, 0755) when absent, takes
 /// `install.lock`, runs `write_vendor_file`, which returns the vendor keys
 /// Nah set, and then records `runtime`'s install and the named accounts in
-/// `managed.json`, adding them to the accounts it already names. Returns the
-/// report lines: the program signed, the marker, the managed accounts, and each rule a named
+/// `managed.json`, adding them to the accounts it already names, and puts the
+/// program's directory on every account's `PATH`. Returns the
+/// report lines: the program signed, the `PATH` file, the marker, the managed accounts, and each rule a named
 /// account's own rule switches turn off, which is not imported.
 pub(crate) fn commit_managed_install(
     host: &ManagedHost,
@@ -483,6 +529,11 @@ pub(crate) fn commit_managed_install(
         });
     }
     write_managed_marker(host, &marker)?;
+    lines.push(write_managed_program_path(
+        &host.program_path_file,
+        &host.program,
+        host.owner,
+    )?);
     if tamper_evidence_on(host)? {
         lines.extend(
             start_managed_records(&host.records, &marker.accounts)
@@ -511,7 +562,8 @@ pub(crate) fn commit_managed_install(
 /// Removes a managed runtime: as root, under `install.lock` when the managed
 /// directory exists, runs `remove_vendor_file` with the runtime's install as
 /// `managed.json` records it (the vendor keys Nah set), which returns its
-/// report lines, and then drops `runtime` from `managed.json`. The managed
+/// report lines, and then drops `runtime` from `managed.json`. When no
+/// runtime stays managed it also takes the program off `PATH`. The managed
 /// directory stays, and the report names it.
 pub(crate) fn uninstall_managed(
     host: &ManagedHost,
@@ -556,6 +608,7 @@ pub(crate) fn uninstall_managed(
                 stop_managed_records(&host.records, &marker.accounts)
                     .map_err(ManagedFailure::Failed)?,
             );
+            lines.extend(remove_managed_program_path(&host.program_path_file)?);
             lines.push(format!(
                 "no runtime is managed now; this machine stays in managed mode until the operator deletes {}",
                 host.directory.display()
@@ -597,10 +650,16 @@ pub(crate) fn named_account_user_install_lines(
         match user_install_present(&account) {
             Ok(false) => {}
             Ok(true) => lines.push(format!(
-                "warning: managed account `{}` also has a user-level {} install of nah; remove it as that account: nah hook {} uninstall",
+                "warning: managed account `{}` also has a user-level {} install of nah; remove it from the operator account: {}",
                 account.name,
                 runtime.display_name(),
-                runtime.cli_name()
+                host.operator_hint().command(&[
+                    "hook",
+                    runtime.cli_name(),
+                    "uninstall",
+                    "--user",
+                    &account.name,
+                ])
             )),
             Err(error) => lines.push(format!(
                 "note: managed account `{}`'s user-level {} wiring cannot be checked from this account ({error})",
@@ -760,10 +819,10 @@ fn not_imported_rule_lines(host: &ManagedHost, account: &AgentAccount) -> Vec<St
         .filter(|rule| is_on(defaults.settings(), rule) && !is_on(settings.settings(), rule))
         .map(|rule| {
             format!(
-                "not imported: account `{}`'s {} turns {rule} off; managed rule switches start at shipped defaults, so to keep it off run: sudo {} rule off {rule}",
+                "not imported: account `{}`'s {} turns {rule} off; managed rule switches start at shipped defaults, so to keep it off run: {}",
                 account.name,
                 path.display(),
-                host.program.display()
+                host.operator_hint().command(&["rule", "off", rule])
             )
         })
         .collect()
@@ -1105,6 +1164,16 @@ pub(crate) mod tests {
             code(&host, &request(&["agent"]), true),
             "managed-user-install-present"
         );
+        // It names the operator's root command that removes that wiring.
+        let present =
+            check_managed_install(&host, Runtime::Claude, &request(&["agent"]), |_| Ok(true))
+                .unwrap_err()
+                .to_string();
+        let uninstall = format!(
+            "sudo {} hook claude uninstall --user agent",
+            std::fs::canonicalize(&program).unwrap().display()
+        );
+        assert!(present.contains(&uninstall), "{present}");
         let checked =
             check_managed_install(&host, Runtime::Claude, &request(&["agent"]), |_| Ok(false))
                 .unwrap();
@@ -1189,7 +1258,11 @@ pub(crate) mod tests {
     #[test]
     fn an_agent_accounts_rule_switches_are_reported_not_imported() {
         let fixture = crate::managed_mode::test_fixture_directory();
-        let program = fixture_program(fixture.path());
+        // A program path with a space, which the root command quotes.
+        let programs = fixture.path().join("Program Files");
+        std::fs::create_dir(&programs).unwrap();
+        std::fs::set_permissions(&programs, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let program = fixture_program(&programs);
         let home = fixture.path().join("agent-home");
         std::fs::create_dir_all(home.join(".nah")).unwrap();
         let account = fixture_account("agent", &home);
@@ -1208,8 +1281,9 @@ pub(crate) mod tests {
         .unwrap();
         let lines = not_imported_rule_lines(&host, &account);
         assert_eq!(lines.len(), 1, "{lines:?}");
+        let real = std::fs::canonicalize(&program).unwrap();
         assert!(
-            lines[0].contains(&format!("{} rule off {rule}", program.display())),
+            lines[0].ends_with(&format!("run: sudo '{}' rule off {rule}", real.display())),
             "{lines:?}"
         );
 

@@ -6,22 +6,25 @@
 nah hook openclaw install
 ```
 
-Nesting refusals block; `--fail-closed` denies other failures/refusals;
-uncertainty delegates. `--fail-open` restores the default; flagless reinstall
-keeps known modes.
-The loaded nah process must be able to respond.
+`--fail-closed` blocks calls nah could not finish evaluating; the default
+`--fail-open` delegates them, except the blocks `nah docs configuration` lists.
+Uncertainty delegates; flagless reinstall keeps known modes.
+The loaded nah process must respond.
 
-Restart the OpenClaw Gateway. Remove nah through the managed lifecycle:
+Uninstall:
 
 ```sh
 nah hook openclaw uninstall
 ```
 
-The installer writes only nah's ESM plugin under
-`~/.openclaw/extensions/nah`. It never changes `openclaw.json`, allow/deny
-lists, or plugin entries. Users with an explicit allowlist or disabled entry
-must enable `nah` themselves. Rerun the install after upgrading; `status`
-reports `reinstall required` until the plugin has its `after_tool_call` hook.
+Requires OpenClaw 2026.9.2+ on `PATH` or the login shell's. Nah writes and links
+`~/.openclaw/nah-plugin` via `openclaw plugins install --link` and enables it
+with `plugins enable nah`, setting the Gateway's load path, entry and allowlist.
+A successful reinstall removes the owned legacy `~/.openclaw/extensions/nah`.
+Uninstall uses `openclaw plugins uninstall nah --keep-files`, restores nah's
+allow, deny and entry settings from before the first install, and deletes its files.
+`status` says `reinstall required` until OpenClaw's `plugins inspect` reports
+it loaded with `origin-path` trust.
 
 ## Behavior
 

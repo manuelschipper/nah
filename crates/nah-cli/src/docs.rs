@@ -57,7 +57,7 @@ const TOPICS: &[Topic] = &[
         "configuration",
         "Configure guards and rules.",
         "../../../docs/configuration.md",
-        8_192
+        9_216
     ),
     topic!(
         "runtimes",
@@ -84,10 +84,10 @@ const TOPICS: &[Topic] = &[
         6_656
     ),
     topic!(
-        "runtime-cursor",
-        "Install nah for Cursor.",
-        "../../../docs/runtimes/cursor.md",
-        4_096
+        "runtime-grok",
+        "Install nah for Grok Build.",
+        "../../../docs/runtimes/grok.md",
+        5_120
     ),
     topic!(
         "runtime-hermes",
@@ -117,7 +117,7 @@ const TOPICS: &[Topic] = &[
         "security",
         "Review nah's enforcement and trust boundaries.",
         "../../../docs/security.md",
-        15_872
+        16_128
     ),
     topic!(
         "threat-model",

@@ -185,12 +185,91 @@ impl UnifiedOperation {
     }
 }
 
-fn push_operation(
-    operations: &mut Vec<PatchOperation>,
+/// One native apply_patch hunk, including its unchanged context. Only exact
+/// matches are used to reconstruct a whole file.
+pub(crate) struct ApplyPatchHunk<'a> {
+    anchor: Option<&'a str>,
+    old_lines: Vec<&'a str>,
+    new_lines: Vec<&'a str>,
+    end_of_file: bool,
+}
+
+/// The postimage of ordered, uniquely matching native patch hunks. Ambiguous,
+/// empty-context or non-exact matches do not establish resulting bytes.
+pub(crate) fn apply_patch_resulting_content(
+    hunks: &[ApplyPatchHunk<'_>],
+    original: &str,
+    mut charge_steps: impl FnMut(u64) -> bool,
+) -> Option<String> {
+    if hunks.is_empty() || original.contains('\r') {
+        return None;
+    }
+    let mut lines: Vec<_> = original.split('\n').collect();
+    if lines.last() == Some(&"") {
+        lines.pop();
+    }
+    let mut result = Vec::new();
+    let mut cursor = 0;
+    for hunk in hunks {
+        let mut search_from = cursor;
+        if let Some(anchor) = hunk.anchor {
+            let mut matched = None;
+            for (offset, line) in lines[cursor..].iter().enumerate() {
+                if !charge_steps(1) {
+                    return None;
+                }
+                if *line == anchor && matched.replace(offset).is_some() {
+                    return None;
+                }
+            }
+            search_from += matched? + 1;
+        }
+        let count = hunk.old_lines.len();
+        if count == 0 {
+            return None;
+        }
+        if hunk.end_of_file {
+            search_from = search_from.max(lines.len().saturating_sub(count));
+        }
+        let mut matched = None;
+        for (offset, candidate) in lines[search_from..].windows(count).enumerate() {
+            let start = search_from + offset;
+            // Each rejected offset usually compares only its first line.
+            // Charge the comparisons actually made, not the whole context.
+            let mut matches = true;
+            for (line, old) in candidate.iter().zip(&hunk.old_lines) {
+                if !charge_steps(1) {
+                    return None;
+                }
+                if line != old {
+                    matches = false;
+                    break;
+                }
+            }
+            if matches && matched.replace(start).is_some() {
+                return None;
+            }
+        }
+        let start = matched?;
+        result.extend_from_slice(&lines[cursor..start]);
+        result.extend_from_slice(&hunk.new_lines);
+        cursor = start + count;
+    }
+    result.extend_from_slice(&lines[cursor..]);
+    // apply_patch joins the resulting lines with a final newline.
+    if result.last().is_none_or(|line| !line.is_empty()) {
+        result.push("");
+    }
+    Some(result.join("\n"))
+}
+
+fn push_apply_patch_operation<'a>(
+    operations: &mut Vec<(PatchOperation, Vec<ApplyPatchHunk<'a>>)>,
     operation: PatchOperation,
+    hunks: Vec<ApplyPatchHunk<'a>>,
     max_files: u64,
 ) -> Result<(), PatchError> {
-    operations.push(operation);
+    operations.push((operation, hunks));
     if operations.len() as u64 > max_files {
         Err(PatchError::Limit("max_patch_files"))
     } else {
@@ -893,7 +972,7 @@ fn lexical_hunk_counts(header: &str) -> Option<(u64, u64)> {
 pub(crate) fn parse_apply_patch(
     text: &str,
     max_files: u64,
-) -> Result<Vec<PatchOperation>, PatchError> {
+) -> Result<Vec<(PatchOperation, Vec<ApplyPatchHunk<'_>>)>, PatchError> {
     let lines = text.lines().collect::<Vec<_>>();
     if lines.first() != Some(&"*** Begin Patch")
         || lines.last() != Some(&"*** End Patch")
@@ -928,13 +1007,14 @@ pub(crate) fn parse_apply_patch(
                 written_content.push('\n');
                 index += 1;
             }
-            push_operation(
+            push_apply_patch_operation(
                 &mut operations,
                 PatchOperation::Add {
                     path: path.to_string(),
                     hunks: 0,
                     written_content: Some(written_content),
                 },
+                Vec::new(),
                 max_files,
             )?;
         } else if let Some(path) = line.strip_prefix("*** Delete File: ") {
@@ -945,12 +1025,13 @@ pub(crate) fn parse_apply_patch(
             if index + 1 < lines.len() && !lines[index].starts_with("*** ") {
                 return Err(PatchError::Parse);
             }
-            push_operation(
+            push_apply_patch_operation(
                 &mut operations,
                 PatchOperation::Delete {
                     path: path.to_string(),
                     hunks: 0,
                 },
+                Vec::new(),
                 max_files,
             )?;
         } else if let Some(path) = line.strip_prefix("*** Update File: ") {
@@ -968,16 +1049,20 @@ pub(crate) fn parse_apply_patch(
                 move_to = Some(path.to_string());
                 index += 1;
             }
-            let mut hunks = 0;
+            let mut hunks = Vec::new();
             let mut written_content = String::new();
             while index + 1 < lines.len() && lines[index].starts_with("@@") {
                 if lines[index] != "@@" && !lines[index].starts_with("@@ ") {
                     return Err(PatchError::Parse);
                 }
-                hunks += 1;
+                let mut hunk = ApplyPatchHunk {
+                    anchor: lines[index].strip_prefix("@@ "),
+                    old_lines: Vec::new(),
+                    new_lines: Vec::new(),
+                    end_of_file: false,
+                };
                 index += 1;
                 let mut body_lines = 0;
-                let mut end_of_file = false;
                 while index + 1 < lines.len()
                     && !lines[index].starts_with("@@")
                     && !lines[index].starts_with("*** Add File: ")
@@ -986,18 +1071,25 @@ pub(crate) fn parse_apply_patch(
                     && lines[index] != "*** End Patch"
                 {
                     if lines[index] == "*** End of File" {
-                        if end_of_file {
+                        if hunk.end_of_file {
                             return Err(PatchError::Parse);
                         }
-                        end_of_file = true;
+                        hunk.end_of_file = true;
                         index += 1;
                         break;
                     }
                     if !matches!(lines[index].as_bytes().first(), Some(b' ' | b'+' | b'-')) {
                         return Err(PatchError::Parse);
                     }
-                    if let Some(added) = lines[index].strip_prefix('+') {
-                        written_content.push_str(added);
+                    let content = &lines[index][1..];
+                    if !lines[index].starts_with('+') {
+                        hunk.old_lines.push(content);
+                    }
+                    if !lines[index].starts_with('-') {
+                        hunk.new_lines.push(content);
+                    }
+                    if lines[index].starts_with('+') {
+                        written_content.push_str(content);
                         written_content.push('\n');
                     }
                     body_lines += 1;
@@ -1006,27 +1098,29 @@ pub(crate) fn parse_apply_patch(
                 if body_lines == 0 {
                     return Err(PatchError::Parse);
                 }
-                if end_of_file && index + 1 < lines.len() && !lines[index].starts_with("*** ") {
+                if hunk.end_of_file && index + 1 < lines.len() && !lines[index].starts_with("*** ")
+                {
                     return Err(PatchError::Parse);
                 }
+                hunks.push(hunk);
             }
-            if hunks == 0 {
+            if hunks.is_empty() {
                 return Err(PatchError::Parse);
             }
             let operation = match move_to {
                 None => PatchOperation::Modify {
                     path: path.to_string(),
-                    hunks,
+                    hunks: hunks.len(),
                     written_content: Some(written_content),
                 },
                 Some(to) => PatchOperation::Move {
                     from: path.to_string(),
                     to,
-                    hunks,
+                    hunks: hunks.len(),
                     written_content: Some(written_content),
                 },
             };
-            push_operation(&mut operations, operation, max_files)?;
+            push_apply_patch_operation(&mut operations, operation, hunks, max_files)?;
         } else {
             return Err(PatchError::Parse);
         }

@@ -80,11 +80,9 @@ fn confirmation_lines(confirmation: &Confirmation) -> Vec<Line<'static>> {
                     Line::from(""),
                     Line::from(match policy {
                         FailurePolicy::Delegate => {
-                            "Failures return to the runtime unless guarded evidence remains."
+                            "Unfinished evaluations delegate, except those `nah docs configuration` lists."
                         }
-                        FailurePolicy::Block => {
-                            "Explicit evaluation failures and refusals will block."
-                        }
+                        FailurePolicy::Block => "Unfinished evaluations will block.",
                     }),
                     Line::from("Valid unknown calls still delegate in either mode."),
                     Line::from(""),
@@ -115,7 +113,11 @@ fn confirmation_lines(confirmation: &Confirmation) -> Vec<Line<'static>> {
                 ]
             }
         }
-        Confirmation::EndNap { mode, this_account } => {
+        Confirmation::EndNap {
+            mode,
+            this_account,
+            root_wake,
+        } => {
             let sessions = if *this_account {
                 "this account's sessions"
             } else {
@@ -145,10 +147,10 @@ fn confirmation_lines(confirmation: &Confirmation) -> Vec<Line<'static>> {
                     ),
                 }),
             ];
-            if *this_account {
-                lines.push(Line::from(
-                    "Root's `nah wake` ends the nap for every agent account.",
-                ));
+            if let Some(command) = root_wake {
+                lines.push(Line::from(format!(
+                    "`{command}` from the operator account ends the nap for every agent account."
+                )));
             }
             lines
         }

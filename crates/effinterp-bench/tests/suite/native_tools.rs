@@ -22,6 +22,7 @@ fn native(id: &str, tool: &str, input: serde_json::Value, verdict: ExpectedVerdi
             guards: None,
             refusal: None,
         },
+        source_home: None,
         observation: None,
     }))
 }
@@ -249,6 +250,7 @@ fn native_read_preserves_literal_tilde_with_fixture_context() {
             guards: None,
             refusal: None,
         },
+        source_home: None,
         observation: None,
     };
     let report = run_corpus(

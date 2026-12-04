@@ -21,8 +21,8 @@ use crate::commands::{
     runtime_entry, runtime_self_protection, set_guard_switch, set_rule_switch,
     set_runtime_configured, set_strict_preset, test_command,
 };
-use crate::cursor_adapter;
 use crate::docs;
+use crate::grok_adapter;
 use crate::hermes_adapter;
 use crate::live_state;
 use crate::managed_mode::{MANAGED_RUNTIMES, MachineMode, ManagedMarker, machine_mode};
@@ -34,7 +34,7 @@ use crate::pipeline::{
     DecisionResult, EvaluationFailure, decide_live_with_self_protection, failed_delegate,
 };
 use crate::records;
-use crate::runtime::{FailurePolicy, HookRuntime, HookWiring, Runtime};
+use crate::runtime::{FailurePolicy, HookRuntime, HookWiring, RetiredRuntime, Runtime};
 use crate::session_memory;
 
 pub(crate) static HOOK_STARTED: std::sync::LazyLock<Instant> =
@@ -128,6 +128,22 @@ fn run_with<R: BufRead, W: Write, E: Write>(
         }
         Command::Guard { action } => configure_guard(action, stdout, stderr),
         Command::Rule { action } => configure_rule(action, stdout, stderr),
+        // Grok Build also runs the hooks of Claude Code's settings and of
+        // Cursor's `hooks.json`, with Grok's payload, so the call is Grok's.
+        Command::Hook(HookArgs {
+            runtime:
+                HookRuntime::Supported(Runtime::Claude) | HookRuntime::Retired(RetiredRuntime::Cursor),
+            action: HookAction::Run(run),
+        }) if !run.managed && grok_adapter::started_by_grok() => grok_adapter::run(
+            stdin,
+            stdout,
+            stderr,
+            if run.fail_closed {
+                FailurePolicy::Block
+            } else {
+                FailurePolicy::Delegate
+            },
+        ),
         Command::Hook(HookArgs {
             runtime: HookRuntime::Retired(runtime),
             action,
@@ -417,8 +433,7 @@ fn configure_runtime_hook<W: Write, E: Write>(
                 let _ = writeln!(stdout, "{line}");
             }
             if let Some(policy) = mutation.failure_policy() {
-                let _ = writeln!(stdout, "failure policy: {}", policy.cli_name());
-                let _ = writeln!(stdout, "guarantee: {}", policy.guarantee());
+                let _ = writeln!(stdout, "failure policy: {}", policy.summary());
             }
             if install {
                 let platform = live_state::host_platform();
@@ -521,49 +536,29 @@ fn inspect_runtime_hook<W: Write, E: Write>(
         return 0;
     }
     write_runtime_hook_status(
-        &runtime_entry(runtime),
-        &managed_wiring_status_lines(runtime),
+        &runtime_entry(runtime, machine_mode().marker()),
         stdout,
         stderr,
     )
 }
 
-/// The managed wiring part of `runtime`'s status, when this machine's
-/// managed marker names it; none in user mode, which leaves status as it
-/// was.
-fn managed_wiring_status_lines(runtime: Runtime) -> Vec<String> {
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    if let Some(marker) = machine_mode().marker()
-        && let Some(install) = marker.runtime_install(runtime)
-    {
-        match runtime {
-            Runtime::Claude => {
-                return crate::commands::claude_managed_status_lines(install, marker);
-            }
-            Runtime::Codex => return crate::commands::codex_managed_status_lines(install, marker),
-            _ => {}
-        }
-    }
-    let _ = runtime;
-    Vec::new()
-}
-
 /// Writes one runtime's status: its user wiring, reported as not effective
 /// when the entry's `user_wiring_ignored` says why a user-level hook never
-/// decides here, then its managed wiring (`managed_lines`)
+/// decides here, then its managed wiring
 /// and last managed decision. Those two are reported even
 /// when the user wiring cannot be inspected: the managed hook decides apart
 /// from it.
 fn write_runtime_hook_status<W: Write, E: Write>(
     entry: &RuntimeEntry,
-    managed_lines: &[String],
     stdout: &mut W,
     stderr: &mut E,
 ) -> u8 {
     let runtime = entry.runtime;
     let write_last_managed_decision = |stdout: &mut W| {
-        for line in managed_lines {
-            let _ = writeln!(stdout, "{line}");
+        if let Some(managed) = &entry.managed {
+            for line in &managed.lines {
+                let _ = writeln!(stdout, "{line}");
+            }
         }
         if let Some(decision) = &entry.last_managed_decision {
             let _ = writeln!(stdout, "{}", decision.status_line());
@@ -590,19 +585,13 @@ fn write_runtime_hook_status<W: Write, E: Write>(
                     let _ = writeln!(
                         stdout,
                         "failure policy: {}",
-                        FailurePolicy::Delegate.cli_name()
+                        FailurePolicy::Delegate.summary()
                     );
-                    let _ = writeln!(stdout, "guarantee: {}", FailurePolicy::Delegate.guarantee());
                     let _ = writeln!(stdout, "verify: nah docs {docs_topic}");
                 }
                 (RuntimeHookStatus::WiringCurrentFailClosed, None) => {
                     let _ = writeln!(stdout, "{}: wiring current", entry.name);
-                    let _ = writeln!(
-                        stdout,
-                        "failure policy: {}",
-                        FailurePolicy::Block.cli_name()
-                    );
-                    let _ = writeln!(stdout, "guarantee: {}", FailurePolicy::Block.guarantee());
+                    let _ = writeln!(stdout, "failure policy: {}", FailurePolicy::Block.summary());
                     let _ = writeln!(stdout, "verify: nah docs {docs_topic}");
                 }
                 (RuntimeHookStatus::NotConfigured, None) => {
@@ -612,15 +601,21 @@ fn write_runtime_hook_status<W: Write, E: Write>(
                 }
                 (RuntimeHookStatus::NeedsReinstall, None) => {
                     let _ = writeln!(stdout, "{}: reinstall required", entry.name);
-                    let _ = writeln!(stdout, "detected failure policy: fail-open");
-                    let _ = writeln!(stdout, "guarantee: {}", FailurePolicy::Delegate.guarantee());
+                    let _ = writeln!(
+                        stdout,
+                        "detected failure policy: {}",
+                        FailurePolicy::Delegate.summary()
+                    );
                     let _ = writeln!(stdout, "next: nah hook {runtime_name} install");
                     let _ = writeln!(stdout, "docs: nah docs {docs_topic}");
                 }
                 (RuntimeHookStatus::NeedsReinstallFailClosed, None) => {
                     let _ = writeln!(stdout, "{}: reinstall required", entry.name);
-                    let _ = writeln!(stdout, "detected failure policy: fail-closed");
-                    let _ = writeln!(stdout, "guarantee: {}", FailurePolicy::Block.guarantee());
+                    let _ = writeln!(
+                        stdout,
+                        "detected failure policy: {}",
+                        FailurePolicy::Block.summary()
+                    );
                     let _ = writeln!(stdout, "next: nah hook {runtime_name} install");
                     let _ = writeln!(stdout, "docs: nah docs {docs_topic}");
                 }
@@ -638,7 +633,8 @@ fn write_runtime_hook_status<W: Write, E: Write>(
             if live_state::account_home(platform).is_ok_and(|home| {
                 nap::load(&home, platform) == Err(nap::NapError::UnsupportedVersion)
             }) {
-                let _ = writeln!(stdout, "{}", nap::OTHER_VERSION_NOTICE);
+                let nap_command = crate::operator_hint::operator_hint().command(&["nap"]);
+                let _ = writeln!(stdout, "{}", nap::other_version_notice(&nap_command));
             }
             if let Some(notice) =
                 crate::ignored_project_file::status_notice(std::path::Path::new("."), platform)
@@ -685,7 +681,7 @@ fn run_runtime_hook<R: Read, W: Write, E: Write>(
             )
         }
         Runtime::Codex => codex_adapter::run(stdin, stdout, stderr, failure_policy, wiring),
-        Runtime::Cursor => cursor_adapter::run(stdin, stdout, stderr, failure_policy),
+        Runtime::Grok => grok_adapter::run(stdin, stdout, stderr, failure_policy),
         Runtime::Hermes => hermes_adapter::run(stdin, stdout, stderr, failure_policy),
         Runtime::OpenClaw => openclaw_adapter::run(stdin, stdout, stderr, failure_policy),
         Runtime::OpenCode => opencode_adapter::run(stdin, stdout, stderr, failure_policy),
@@ -1550,7 +1546,7 @@ mod tests {
     }
 
     /// A user wiring that cannot be inspected keeps its error and exit
-    /// status, and the last managed decision is still reported: it is how
+    /// status, and managed wiring and the last managed decision are still reported: it is how
     /// the operator sees whether the managed hook decides.
     #[test]
     fn status_reports_the_last_managed_decision_when_user_wiring_cannot_be_inspected() {
@@ -1559,6 +1555,12 @@ mod tests {
             name: Runtime::Claude.display_name(),
             docs_topic: Runtime::Claude.docs_topic(),
             status: Err("invalid-claude-settings".to_owned()),
+            managed: Some(crate::commands::ManagedRuntimeStatus {
+                wiring: crate::commands::ManagedWiringStatus::Current,
+                failure_policy: FailurePolicy::Delegate,
+                lines: vec!["managed wiring diagnostic".to_owned()],
+                accounts: vec!["agents".to_owned()],
+            }),
             coverage_notice: None,
             last_managed_decision: Some(crate::commands::LastManagedDecision::Never),
             user_wiring_ignored: None,
@@ -1566,12 +1568,13 @@ mod tests {
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
         assert_eq!(
-            write_runtime_hook_status(&entry, &[], &mut stdout, &mut stderr),
+            write_runtime_hook_status(&entry, &mut stdout, &mut stderr),
             ExitCode::COMMAND_FAILURE.value()
         );
         let stdout = String::from_utf8(stdout).unwrap();
         assert!(
-            stdout.starts_with(&crate::commands::LastManagedDecision::Never.status_line()),
+            stdout.starts_with("managed wiring diagnostic\n")
+                && stdout.contains(&crate::commands::LastManagedDecision::Never.status_line()),
             "{stdout}"
         );
         assert!(stdout.contains(LAST_MANAGED_DECISION_CAVEAT), "{stdout}");
@@ -1597,12 +1600,13 @@ mod tests {
                 name: Runtime::Claude.display_name(),
                 docs_topic: Runtime::Claude.docs_topic(),
                 status: Ok(status),
+                managed: None,
                 coverage_notice: None,
                 last_managed_decision: None,
                 user_wiring_ignored: Some(reason.to_owned()),
             };
             let mut stdout = Vec::new();
-            write_runtime_hook_status(&entry, &[], &mut stdout, &mut Vec::new());
+            write_runtime_hook_status(&entry, &mut stdout, &mut Vec::new());
             String::from_utf8(stdout).unwrap()
         };
         for wired in [

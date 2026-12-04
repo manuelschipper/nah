@@ -8,7 +8,7 @@
 
 <p align="center">
   <a href="https://nahguard.ai/">nahguard.ai</a> &bull;
-  <a href="#disasters-dont-run">what it blocks</a> &bull;
+  <a href="#it-knows-a-disaster-when-it-sees-one">what it blocks</a> &bull;
   <a href="#deterministic-programs-not-llm-judges">how it decides</a> &bull;
   <a href="#already-using-auto-mode">how it compares</a> &bull;
   <a href="#install">install</a> &bull;
@@ -16,7 +16,7 @@
 </p>
 
 <p align="center">
-  claude code &middot; codex &middot; cursor &middot; opencode &middot;
+  claude code &middot; codex &middot; grok build &middot; opencode &middot;
   antigravity &middot; openclaw &middot; hermes &middot; pi
 </p>
 
@@ -26,7 +26,7 @@ disasters, remembers relevant effects of earlier calls in the session, and
 never approves anything: everything else goes to your runtime's own
 permissions. One Rust binary, deterministic, no LLM.
 
-## Disasters don't run.
+## It knows a disaster when it sees one.
 
 Nine guards group rules by what they protect.
 
@@ -219,7 +219,7 @@ To guard a runtime:
 nah hook claude install
 ```
 
-Replace `claude` with `antigravity`, `codex`, `cursor`, `hermes`,
+Replace `claude` with `antigravity`, `codex`, `grok`, `hermes`,
 `openclaw`, `opencode`, or `pi`.
 Each adapter plugs into the runtime's own hook mechanism, and
 answers in that runtime's deny format, so a block reads to the agent as a

@@ -113,9 +113,8 @@ pub(crate) enum Command {
     ///
     /// `cwd` must be an absolute path. Exit 1 means block, 2 means delegate,
     /// 3 means no valid decision body could be produced, and 4 means the CLI
-    /// invocation itself was invalid. Some refusals block by default.
-    /// Other failed evaluations can block when available evidence suggests
-    /// an enabled rule. Humans should use
+    /// invocation itself was invalid. A failed evaluation delegates, except
+    /// the blocks `nah docs configuration` lists. Humans should use
     /// `nah test <command>` instead.
     Decide(DecideArgs),
 
@@ -463,11 +462,11 @@ pub(crate) enum HookAction {
 
 #[derive(Clone, Debug, Default, Args)]
 pub(crate) struct HookInstallArgs {
-    /// Block all explicit evaluation failures/refusals. Nesting-limit refusals always block.
+    /// Block every call nah could not finish evaluating; see `nah docs configuration`.
     #[arg(long, conflicts_with = "fail_open")]
     pub(crate) fail_closed: bool,
 
-    /// Delegate other failed evaluations unless evidence suggests a guarded operation.
+    /// Delegate calls nah could not finish evaluating, except the blocks `nah docs configuration` lists.
     /// Requires an interactive operator terminal, or on a managed install root
     /// running the managed program.
     #[arg(long, conflicts_with = "fail_closed")]

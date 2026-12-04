@@ -274,7 +274,9 @@ fn an_expired_budget_stops_source_reads_and_returns_a_typed_refusal() {
     let budget = budget();
     budget.expire();
     let sources = DeclaredSourceObservations::new(
+        Platform::Linux,
         AbsolutePath::new(Platform::Linux, root.to_str().unwrap()).unwrap(),
+        context().home().clone(),
         BTreeMap::new(),
         BTreeMap::new(),
         BTreeMap::new(),

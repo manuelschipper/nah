@@ -76,9 +76,12 @@ fn assert_native_deny(runtime: &str, observed: &Value) {
             observed["stdout"]["hookSpecificOutput"]["permissionDecision"], "deny",
             "{runtime}: {observed}"
         ),
-        "cursor" => {
+        "grok" => {
             assert_eq!(observed["code"], 2, "{runtime}: {observed}");
-            assert_eq!(observed["stdout"]["permission"], "deny");
+            assert_eq!(
+                observed["stdout"]["hookSpecificOutput"]["permissionDecision"], "deny",
+                "{runtime}: {observed}"
+            );
         }
         "pi" | "opencode" | "openclaw" => {
             assert_eq!(observed["stdout"]["block"], true, "{runtime}: {observed}")
@@ -123,13 +126,13 @@ fn danger(project: &std::path::Path) -> Vec<(&'static str, Value)> {
             }),
         ),
         (
-            "cursor",
+            "grok",
             json!({
-                "hook_event_name":"preToolUse",
-                "tool_name":"Shell",
+                "hook_event_name":"PreToolUse",
+                "tool_name":"run_terminal_command",
                 "tool_input":{"command":"rm -rf /"},
                 "cwd":cwd,
-                "conversation_id":"conversation-1"
+                "session_id":"session-1"
             }),
         ),
         (
@@ -213,8 +216,7 @@ fn with_unavailable_cwd(runtime: &str, mut payload: Value) -> Value {
 
 fn with_irrelevant_event(runtime: &str, mut payload: Value) -> Option<Value> {
     match runtime {
-        "claude" | "codex" => payload["hook_event_name"] = json!("PostToolUse"),
-        "cursor" => payload["hook_event_name"] = json!("postToolUse"),
+        "claude" | "codex" | "grok" => payload["hook_event_name"] = json!("PostToolUse"),
         "hermes" => payload["hook_event_name"] = json!("post_tool_call"),
         _ => return None,
     }
@@ -223,8 +225,7 @@ fn with_irrelevant_event(runtime: &str, mut payload: Value) -> Option<Value> {
 
 fn minimal_irrelevant_event(runtime: &str) -> Option<Value> {
     match runtime {
-        "claude" | "codex" => Some(json!({"hook_event_name":"PostToolUse"})),
-        "cursor" => Some(json!({"hook_event_name":"postToolUse"})),
+        "claude" | "codex" | "grok" => Some(json!({"hook_event_name":"PostToolUse"})),
         "hermes" => Some(json!({"hook_event_name":"post_tool_call"})),
         _ => None,
     }
@@ -239,10 +240,11 @@ fn delegated(runtime: &str, evaluation_failed: bool) -> Value {
     );
     let native = |code: i64, stdout: Value| json!({"code":code,"stdout":stdout});
     match (runtime, evaluation_failed) {
-        ("claude" | "codex", true) => native(0, json!({"systemMessage":message.as_ref().unwrap()})),
-        // Cursor hands a call back with a reply, which its `failClosed`
-        // does not take for a failed hook.
-        ("cursor", _) => native(0, json!({})),
+        ("claude" | "codex" | "grok", true) => {
+            native(0, json!({"systemMessage":message.as_ref().unwrap()}))
+        }
+        // Grok hands a call back with a reply that decides nothing.
+        ("grok", false) => native(0, json!({})),
         ("pi" | "opencode" | "openclaw", failed) => {
             let mut response = json!({"block":false,"evaluation_failed":failed});
             if failed {
@@ -275,7 +277,7 @@ fn every_adapter_delegates_when_nah_cannot_decide() {
             "{runtime}: {observed}"
         );
         match runtime {
-            "cursor" | "antigravity" | "hermes" => assert!(
+            "antigravity" | "hermes" => assert!(
                 observed["stderr"]
                     .as_str()
                     .unwrap()
@@ -336,7 +338,7 @@ fn every_adapter_warns_of_an_incomplete_evaluation_only_on_guarded_evidence() {
                     .as_str()
                     .unwrap()
                     .contains("could not finish safety evaluation"),
-                rules_on && matches!(*runtime, "cursor" | "antigravity" | "hermes"),
+                rules_on && matches!(*runtime, "antigravity" | "hermes"),
                 "{runtime}: {observed}"
             );
         }
@@ -385,7 +387,7 @@ fn every_adapter_warns_of_an_incomplete_evaluation_only_on_guarded_evidence() {
                     .as_str()
                     .unwrap()
                     .contains("could not finish safety evaluation"),
-                matches!(*runtime, "cursor" | "antigravity" | "hermes"),
+                matches!(*runtime, "antigravity" | "hermes"),
                 "{runtime}: {observed}"
             );
         }
@@ -464,7 +466,7 @@ fn fail_closed_blocks_a_parser_refusal_in_json_and_exit_code_adapters() {
 
     for (runtime, payload) in danger(&project)
         .into_iter()
-        .filter(|(runtime, _)| matches!(*runtime, "pi" | "cursor"))
+        .filter(|(runtime, _)| matches!(*runtime, "pi" | "grok"))
     {
         let observed = run_adapter_mode(
             runtime,
@@ -620,7 +622,7 @@ fn fail_closed_blocks_environment_name_saturation() {
 
     for (runtime, payload) in danger(&project)
         .into_iter()
-        .filter(|(runtime, _)| matches!(*runtime, "pi" | "cursor"))
+        .filter(|(runtime, _)| matches!(*runtime, "pi" | "grok"))
     {
         let observed = run_adapter_mode(
             runtime,

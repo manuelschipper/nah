@@ -522,6 +522,158 @@ fn native_selection_purpose_is_explicit_without_program_input_claims() {
     );
 }
 
+// Without the original bytes, an edit's fragment is not a hook document.
+// Exercise command extraction and unchanged-command filtering in the bridge
+// using ordinary print commands; no configured command is executed.
+#[test]
+#[cfg(unix)]
+#[allow(clippy::disallowed_methods)]
+fn home_hook_edits_plan_only_changed_commands() {
+    use nah_proto::ctx::SchemaVersion;
+    use serde_json::json;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(dir.path()).unwrap();
+    let home = root.join("home");
+    let cwd = root.join("project");
+    std::fs::create_dir_all(&cwd).unwrap();
+    let ctx = Ctx::new(
+        Platform::Linux,
+        AbsolutePath::new(Platform::Linux, home.to_str().unwrap()).unwrap(),
+        nah_proto::ctx::GuardSettings::default(),
+    )
+    .unwrap();
+    for relative in [".claude/settings.json", ".grok/hooks/check.json"] {
+        let path = home.join(relative);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let before = concat!(
+            "{\n",
+            "  \"model\":\"original\",\n",
+            "  \"hooks\":{\"Stop\":[{\"hooks\":[{\"type\":\"command\",\n",
+            "    \"command\":\"printf first\"\n",
+            "  }]}]}\n",
+            "}\n",
+        );
+        std::fs::write(&path, before).unwrap();
+        let path = path.to_str().unwrap();
+        for (tool, fields, changed_command, needs_original) in [
+            (
+                "Edit",
+                json!({"file_path":path,"old_string":"original","new_string":"updated"}),
+                None,
+                true,
+            ),
+            (
+                "Edit",
+                json!({"file_path":path,"old_string":"first","new_string":"second"}),
+                Some("printf second"),
+                true,
+            ),
+            (
+                "MultiEdit",
+                json!({"file_path":path,"edits":[{"old_string":"original","new_string":"updated"},{"old_string":"first","new_string":"second"}]}),
+                Some("printf second"),
+                true,
+            ),
+            (
+                "Edit",
+                json!({"file_path":path,"edits":[{"oldText":"first","newText":"second"}]}),
+                Some("printf second"),
+                true,
+            ),
+            (
+                "apply_patch",
+                json!({"command":format!("*** Begin Patch\n*** Update File: {path}\n@@\n-    \"command\":\"printf first\"\n+    \"command\":\"printf second\"\n*** End Patch\n")}),
+                Some("printf second"),
+                true,
+            ),
+            (
+                "apply_patch",
+                json!({"command":format!("*** Begin Patch\n*** Update File: {path}\n@@\n-  \"model\":\"original\",\n+  \"model\":\"updated\",\n*** End Patch\n")}),
+                None,
+                true,
+            ),
+            (
+                "Bash",
+                json!({"command":format!("sed -i 's/first/second/' '{path}'")}),
+                Some("printf second"),
+                true,
+            ),
+            (
+                "Bash",
+                json!({"command":format!("perl -pi -e 's/first/second/' '{path}'")}),
+                Some("printf second"),
+                true,
+            ),
+            (
+                "Bash",
+                json!({"command":format!("printf '%s' '{before}' >> '{path}'")}),
+                Some("printf first"),
+                false,
+            ),
+        ] {
+            // A complete literal appended to an empty file is already modeled
+            // without having to read the original. Keep that behavior too.
+            if !needs_original {
+                std::fs::write(path, "").unwrap();
+            }
+            let input =
+                ToolCallInput::new(SchemaVersion::V1, tool, fields, cwd.to_str().unwrap(), None)
+                    .unwrap();
+            let selected = if tool == "Bash" {
+                SelectedInput::Shell(&input)
+            } else {
+                SelectedInput::Native(&input)
+            };
+            let mut plan = plan_evidence(
+                selected,
+                &ctx,
+                ObservedHost::default(),
+                &EvidenceBudget::after(std::time::Duration::from_secs(30)),
+                None,
+            )
+            .unwrap();
+            if needs_original {
+                assert!(
+                    plan.source_observations()
+                        .iter()
+                        .any(|observed| observed.observed_path() == Some(path)),
+                    "{relative}: {tool}"
+                );
+            }
+            let commands = plan
+                .written_command_plans
+                .values()
+                .flatten()
+                .filter_map(|command| match &command.plan.subject {
+                    Subject::Shell { source, .. } => Some(source.as_str()),
+                    _ => None,
+                })
+                .collect::<BTreeSet<_>>();
+            assert_eq!(
+                commands,
+                changed_command.into_iter().collect::<BTreeSet<_>>(),
+                "{relative}: {tool}"
+            );
+            if tool == "Edit" && needs_original {
+                let observation = nah_observe::fulfill_observation_request(plan.request()).unwrap();
+                let (_, matches) = finalize_shipped(&plan, &observation, &ctx).unwrap();
+                assert!(!matches.matched("persistence/startup-item-add"));
+                if changed_command.is_some() {
+                    // Inject a typed unsafe-command classification without an
+                    // unsafe command string. The actual guard must consume the
+                    // command plan from this home edit.
+                    for command in plan.written_command_plans.values_mut().flatten() {
+                        command.autorun_hidden_characters = Some(true);
+                    }
+                    let (_, matches) = finalize_shipped(&plan, &observation, &ctx).unwrap();
+                    assert!(matches.matched("persistence/startup-item-add"));
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn named_user_tilde_requests_the_account_home_and_replans_with_it() {
     use nah_proto::ctx::{AbsolutePath, Platform, SchemaVersion};

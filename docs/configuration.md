@@ -142,11 +142,30 @@ entries in Hermes, and preserves unrelated configuration. Each runtime has loadi
 and coverage limitations that nah cannot repair. Read `nah docs runtimes` and
 the selected `runtime-*` topic before relying on the hook.
 
-Nesting-limit refusals block by default. `--fail-closed` also blocks other
-explicit failures/refusals; `--fail-open` restores the
-default. Flagless reinstall preserves a recognized mode, otherwise delegate is
-used. In the TUI runtime screen, `f` switches the selected integration's mode;
-`i` installs or refreshes it without changing a recognized mode.
+These unfinished evaluations block under either failure policy; only `nah
+nap all` lifts them:
+
+- syntax nested past nah's parser;
+- code the call runs that nah declined to read, such as a too-deep script
+  chain;
+- a write past an observation limit that may land on startup code, such as a
+  shell profile;
+- code read from a file the same command writes, in an unknown order;
+- a call over the 1 MiB input limit, except a native write or edit that nah
+  can judge by its target alone: under the limit without its content, and
+  writing no startup code;
+- a call whose partial view, or a screen of the raw command when analysis
+  failed outright, matches an enabled rule such as a home folder delete, a
+  system tree or a credential read; it blocks under that rule.
+
+Others (a time or step budget, the environment name limit, a walk cut short
+with nothing suspicious) delegate under the default `--fail-open` and block
+under `--fail-closed`. A delegated one warns when what nah saw touches an
+enabled rule, when a walk was cut short, when nah's own state failed, or when
+its decision went unrecorded.
+Flagless reinstall preserves a recognized mode, otherwise delegate is used.
+In the TUI runtime screen, `f` switches the selected integration's mode; `i`
+installs or refreshes it without changing a recognized mode.
 
 While a hook is active, nah blocks visible install/uninstall commands,
 mutations to its active wiring and standard enablement files, native removal

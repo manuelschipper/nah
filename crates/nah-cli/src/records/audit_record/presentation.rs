@@ -57,12 +57,13 @@ impl AuditRecordV1 {
     }
 
     /// The `nah log` summary line: time, outcome, runtime, row text and id.
-    pub(in crate::records) fn summary(&self) -> String {
+    /// The runtime width is shared by every row of the listing, before the gap.
+    pub(in crate::records) fn summary(&self, runtime_width: usize) -> String {
         format!(
-            "{}  {:<8}  {:<10}  {}  ({})",
+            "{}  {:<8}  {:<runtime_width$}  {}  ({})",
             short_time(self.envelope.timestamp_rfc3339()),
             self.outcome_name(),
-            self.runtime(),
+            self.runtime_label(),
             self.row_text(),
             self.envelope.id()
         )
@@ -70,8 +71,8 @@ impl AuditRecordV1 {
 
     /// The `nah log` entry: the summary line and, for a block, the message
     /// the agent was given on the line below it.
-    pub(in crate::records) fn listing(&self) -> String {
-        let mut lines = vec![self.summary()];
+    pub(in crate::records) fn listing(&self, runtime_width: usize) -> String {
+        let mut lines = vec![self.summary(runtime_width)];
         lines.extend(self.block_message());
         lines.join("\n  ")
     }

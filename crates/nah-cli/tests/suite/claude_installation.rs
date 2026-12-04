@@ -588,7 +588,7 @@ fn managed_options_never_reach_the_user_install() {
         &["hook", "claude", "uninstall", "--managed"],
         "managed-not-root",
     );
-    for runtime in ["cursor", "pi", "opencode", "amp"] {
+    for runtime in ["grok", "pi", "opencode", "amp", "cursor"] {
         refusal(
             &["hook", runtime, "install", "--managed", "--user", "agent"],
             "managed-unsupported-runtime",

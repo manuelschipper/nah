@@ -81,13 +81,13 @@ fn native_claude_adapter_maps_verdicts_without_leaking_warnings() {
 }
 
 #[test]
-fn claude_hook_blocks_a_write_to_an_installed_cursor_hook() {
+fn claude_hook_blocks_a_write_to_an_installed_grok_hook() {
     let home_temp = tempfile::tempdir().unwrap();
     let home = support::test_temp_path(home_temp.path());
     let home = home.as_path();
     let repo = repo(home);
     let installed = Command::new(env!("CARGO_BIN_EXE_nah"))
-        .args(["hook", "cursor", "install"])
+        .args(["hook", "grok", "install"])
         .env("HOME", home)
         .env("USERPROFILE", home)
         .env_remove("XDG_CONFIG_HOME")
@@ -95,7 +95,7 @@ fn claude_hook_blocks_a_write_to_an_installed_cursor_hook() {
         .unwrap();
     assert!(installed.status.success(), "{installed:?}");
 
-    let hook = home.join(".cursor/hooks.json");
+    let hook = home.join(".grok/hooks/nah.json");
     let blocked = run_tool(
         home,
         &repo,

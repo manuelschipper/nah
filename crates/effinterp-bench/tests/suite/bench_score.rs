@@ -153,6 +153,7 @@ fn a_fixture_backed_row_is_analyzed_and_mutated_against_its_fixture() {
                 ..Default::default()
             },
         },
+        source_home: None,
         observation: Some(fixture.clone()),
     };
     let rows = vec![
@@ -189,6 +190,7 @@ fn understood_excludes_failed_rows() {
             cwd: None,
             context: Default::default(),
         },
+        source_home: None,
         observation: None,
     };
     let analyzed = |reasons: &[&str]| SubjectOutcome {

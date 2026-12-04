@@ -10,12 +10,12 @@ OpenCode installation is not supported on Windows. Install and uninstall
 return `runtime-platform-unsupported` before writing, and status reports `not
 configured`.
 
-Nesting-limit refusals block by default; `--fail-closed` blocks other
-explicit failures/refusals. Unknown or opaque calls still delegate.
-`--fail-open` restores the default; flagless reinstall preserves a recognized
-mode. The guarantee requires the loaded nah process to return a response;
-missing hooks/binaries, runtime timeout, process termination, bypass, and
-broken output pipes remain outside it.
+`--fail-closed` blocks calls nah could not finish evaluating; the default
+`--fail-open` delegates them, except the blocks `nah docs configuration` lists.
+Unknown or opaque calls still delegate. Flagless reinstall preserves a
+recognized mode. The guarantee requires the loaded nah process to return a
+response; missing hooks/binaries, runtime timeout, process termination,
+bypass, and broken output pipes remain outside it.
 
 Restart OpenCode. Remove only nah's plugin with:
 

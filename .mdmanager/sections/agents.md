@@ -132,8 +132,10 @@
   `commands/hook_paths.rs`, and adapters read tool input through the
   `tool_input_*` readers in `adapter_fields.rs`; a private copy exists only
   where its behavior differs. Each runtime's post-call adapter hands the
-  finished event to `session_memory::post_call::settle`. Cursor, Hermes and
-  Antigravity normalize it with `hook_adapter::finished_call`. OpenCode,
+  finished event to `session_memory::post_call::settle`. Grok, Hermes and
+  Antigravity normalize it with `hook_adapter::finished_call`; every nah
+  hook Grok starts, also from Claude Code or Cursor hook files, decides
+  as Grok (`grok_adapter::started_by_grok`), once per call. OpenCode,
   OpenClaw and Pi reach it through `PluginEvent::call_to_decide`.
   Antigravity uses `--settle` to identify the post-call hook when the
   payload omits the event name. The runtimes 2.0 dropped
@@ -241,7 +243,14 @@
   uids it pauses; an account's `nah wake` writes its own wake marker
   (`<account home>/.nah/woke-at`), which only ends a nap. The TUI writes no
   authority state there and shows the operator's `sudo` command
-  (`Confirmation::OperatorCommands`). A hook run
+  (`Confirmation::OperatorCommands`). Every hint that names an operator
+  command (a block's nap, rule and wake steps, the self-protection
+  reason's nap, the TUI and status lines) spells it through
+  `crates/nah-cli/src/operator_hint.rs` (`operator_hint`,
+  `operator_command_line`, the one builder of the `sudo` form; the
+  installer's lines through `ManagedHost::operator_hint`, which holds
+  before the machine is managed); the install puts the program on `PATH`
+  (`managed_installation/managed_program_path.rs`). A hook run
   states its wiring (`HookWiring`, the hidden `--managed` run marker of
   Claude Code and Codex), and every audit record keeps it. On a managed
   machine, user wiring of a runtime `managed.json` names steps aside
@@ -260,7 +269,13 @@
   `commands/codex_installation/managed_requirements.rs`, which splices its
   additions into that file at places `toml_edit` parses, never re-rendering
   it, so every administrator byte survives. Their tests take a
-  `ManagedHost::fixture` location owned by the test's own uid. On macOS the
+  `ManagedHost::fixture` location owned by the test's own uid. Every
+  other test sees a machine with no managed install:
+  `managed_mode::managed_install_directory` moves each compiled-in managed
+  directory below an absent root under `cfg(test)` and the
+  `test-unmanaged-host` feature, which only dev-dependencies enable; the
+  gate `release_build_reads_the_real_managed_install` keeps it out of a
+  plain build. On macOS the
   managed program's hardened runtime is `commands/hardened_runtime.rs`
   (`inspect_program_hardening`, `sign_with_hardened_runtime`, code
   `managed-program-not-hardened`): the install signs a local build and

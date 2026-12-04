@@ -131,7 +131,7 @@ impl ReplayDecisionContext<'_> {
         archive_snapshots: Option<&mut BTreeMap<String, Vec<u8>>>,
         retained_pid_files: impl Iterator<Item = String>,
     ) -> DecisionResult {
-        let sources = match state.sources() {
+        let sources = match state.sources(self.ctx.home()) {
             Ok(sources) if archive_snapshots.is_some() => sources.with_archive_snapshots(),
             Ok(sources) => sources,
             Err(error) => {

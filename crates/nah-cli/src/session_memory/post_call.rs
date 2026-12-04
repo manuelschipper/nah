@@ -21,8 +21,8 @@ use crate::runtime::{HookWiring, Runtime};
 /// lists a failure's or a denial's text as one. The other runtimes'
 /// adapters hand it their event in Claude Code's shape. None of them says
 /// whether a shell command it reports as `PostToolUse` exited zero: Codex
-/// reports every end that way, Cursor does not say, and Hermes, OpenClaw,
-/// OpenCode, Pi and Antigravity report a failure the runtime states as
+/// reports every end that way, and Grok, Hermes, OpenClaw, OpenCode, Pi
+/// and Antigravity report a failure the runtime states as
 /// `PostToolUseFailure`. So such a command's changes are kept only where
 /// the disk shows them, as for a failed one; their file tools report
 /// success there. It never answers the runtime.

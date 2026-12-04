@@ -154,7 +154,7 @@ pub struct HookCase {
 pub enum HookRuntime {
     Claude,
     Codex,
-    Cursor,
+    Grok,
     Opencode,
     Pi,
     Hermes,
@@ -166,7 +166,7 @@ impl HookRuntime {
         match self {
             Self::Claude => "claude",
             Self::Codex => "codex",
-            Self::Cursor => "cursor",
+            Self::Grok => "grok",
             Self::Opencode => "opencode",
             Self::Pi => "pi",
             Self::Hermes => "hermes",

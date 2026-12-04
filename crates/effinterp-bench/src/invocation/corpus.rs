@@ -72,6 +72,8 @@ pub struct InvocationRow {
     pub category: Option<String>,
     pub expected_effects: Vec<String>,
     pub subject: Subject,
+    /// Session home from the nah context fixture, when present.
+    pub source_home: Option<String>,
     /// The frozen host facts the row is analyzed against: file contents, path
     /// kinds and listings. `None` analyzes the subject with no resolver.
     pub observation: Option<Arc<ObservationFixture>>,
@@ -155,6 +157,7 @@ fn parse_row(file: &str, line: &str, fixtures: &Fixtures) -> Result<InvocationRo
         category: raw.category,
         expected_effects: raw.expected_effects,
         subject,
+        source_home: None,
         observation: None,
     })
 }
@@ -180,6 +183,7 @@ pub fn nah_rows(cases: &[CaseLoad]) -> Vec<InvocationRow> {
                 category: None,
                 expected_effects: Vec::new(),
                 subject: case.analysis_subject(),
+                source_home: case.source_home.clone(),
                 observation: case.observation.clone(),
             }),
             CaseLoad::Malformed { .. } => None,

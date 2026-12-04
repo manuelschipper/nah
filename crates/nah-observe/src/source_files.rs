@@ -1,8 +1,11 @@
 //! Observes the current bytes of demanded source files.
 
-use crate::io_paths::{absolute_from_path, dataless, has_reparse_ancestor, map_io_error};
+use crate::io_paths::{
+    absolute_from_path, dataless, has_reparse_ancestor, host_platform, map_io_error,
+};
 use crate::path_facts::has_multiple_links;
-use nah_proto::ctx::AbsolutePath;
+use nah_proto::ctx::{AbsolutePath, Platform};
+use nah_proto::labels::autorun::{home_runtime_hook_config, runtime_hook_config};
 use nah_proto::observation::ObservationFailure;
 use std::fs;
 use std::io;
@@ -61,10 +64,16 @@ pub fn source_repository_root(root: &AbsolutePath) -> Option<AbsolutePath> {
 /// `SourcePurpose` to this, and the bench's `FixtureResolver`
 /// (`crates/effinterp-bench/src/nah/corpus.rs`) mirrors the same rule for
 /// fixtures, so a change here changes there too.
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub enum SourceAdmission {
     /// Inside the admitted root, or a named runtime record beside it.
     WithinRoot,
+    /// A direct invocation input may also be a named runtime hook or settings
+    /// file at its exact location in the session home, so edits can be judged
+    /// on their resulting bytes.
+    /// Missing, unreadable or oversized hook configurations stay unobserved:
+    /// edits retain the verdict possible from the request alone.
+    InvocationInput { home: AbsolutePath },
     /// Wherever its canonical identity lives: the script a launch runs, by an
     /// interpreter or by its own path, decides what the launch does whether
     /// or not it is inside the root.
@@ -73,30 +82,55 @@ pub enum SourceAdmission {
 
 impl SourceAdmission {
     /// Whether the file at canonical `path` is admitted under `root`.
-    pub fn admits(self, root: &Path, path: &Path) -> bool {
-        self == Self::LaunchedScript
+    pub fn admits(&self, root: &Path, path: &Path) -> bool {
+        if *self == Self::LaunchedScript
             || path.starts_with(root)
             || source_file_admitted_beside_root(path)
+        {
+            return true;
+        }
+        let Self::InvocationInput { home } = self else {
+            return false;
+        };
+        let platform = host_platform();
+        let Ok(path) = absolute_from_path(path) else {
+            return false;
+        };
+        if runtime_hook_config(path.as_str(), platform).is_none() {
+            return false;
+        }
+        let Ok(home) = crate::io_paths::canonical_absolute(Path::new(home.as_str())) else {
+            return false;
+        };
+        // Canonical prefixes must agree even on a case-sensitive macOS volume.
+        Path::new(path.as_str()).starts_with(home.as_str())
+            && home_runtime_hook_config(path.as_str(), home.as_str(), platform)
     }
 
-    /// Apply source admission to a replay's canonical slash-separated paths,
-    /// whose syntax may differ from the observing machine's native syntax.
+    /// Apply source admission in the replay's path syntax. The hook-file
+    /// exception requires its declared canonical identity, not just an alias.
     pub fn admits_declared(
-        self,
+        &self,
         root: &str,
         path: &str,
-        platform: nah_proto::ctx::Platform,
+        canonical: Option<&str>,
+        canonical_home: Option<&str>,
+        platform: Platform,
     ) -> bool {
-        self == Self::LaunchedScript
-            || nah_proto::labels::lexically_contains(
-                root,
-                path,
-                nah_proto::labels::lexical_path::PathIdentity::new(
-                    platform,
-                    Some(platform == nah_proto::ctx::Platform::Windows),
-                ),
-            )
+        let contains = |root: &str, path: &str| {
+            if platform == Platform::Windows {
+                nah_proto::labels::lexically_contains(root, path, platform)
+            } else {
+                Path::new(path).starts_with(root)
+            }
+        };
+        *self == Self::LaunchedScript
+            || contains(root, path)
             || source_file_admitted_beside_root(Path::new(path))
+            || matches!(self, Self::InvocationInput { .. })
+                && canonical.zip(canonical_home).is_some_and(|(path, home)| {
+                    contains(home, path) && home_runtime_hook_config(path, home, platform)
+                })
     }
 }
 

@@ -748,6 +748,7 @@ fn nah_protection_tiers_are_narrow_and_cross_platform() {
         ("/home/test/.config/devin", None),
         ("/home/test/.hermes/config.yaml", None),
         ("/home/test/.hermes/plugins/nah/__init__.py", None),
+        ("/home/test/.openclaw/nah-plugin/index.js", None),
         ("/home/test/.openclaw/extensions/nah/index.js", None),
         ("/home/test/.openclaw/openclaw.json", None),
         ("/repo/.openclaw/extensions/mutate.js", None),
@@ -1361,6 +1362,35 @@ fn temporary_roots_exempt_only_what_lies_below_them() {
         Platform::Macos
     ));
     assert!(!app("/home/test/.config/Code/Cache", Platform::Macos));
+    // A tool's scratch folder directly inside its hidden folder in home
+    // exempts what lies below it, not itself, its tool folder, a deeper or
+    // visible `tmp`, a shared or credential-holding folder's, or one a
+    // pattern for the tool folder could select.
+    assert!(app("/home/test/.sdkman/tmp/sdkman-*", Platform::Linux));
+    assert!(app("/home/test/.gradle/temp/x", Platform::Linux));
+    assert!(app("/home/test/.foo/Cache/x", Platform::Macos));
+    assert!(!app("/home/test/.foo/Cache/x", Platform::Linux));
+    for guarded in [
+        "/home/test/.sdkman/tmp",
+        "/home/test/.sdkman/tmp/",
+        "/home/test/.sdkman",
+        "/home/test/.sdkman/tmp/../candidates",
+        "/home/test/.sdkman/bin/tmp/x",
+        "/home/test/Documents/tmp/x",
+        "/home/test/tmp/x",
+        "/home/test/.Trash/tmp/x",
+        "/home/test/.local/tmp/x",
+        "/home/test/.ssh/tmp/x",
+        "/home/test/.gnupg/tmp/x",
+        "/home/test/.aws/cache/x",
+        "/home/test/.bitcoin/tmp/x",
+        "/home/test/.password-store/tmp/x",
+        "/home/test/.*/tmp/x",
+        "/home/test/.s?h/tmp/x",
+    ] {
+        assert!(!app(guarded, Platform::Linux), "{guarded}");
+    }
+    assert!(!app("/home/test/.SSH/tmp/x", Platform::Macos));
 
     let linux = |target, temporary: &[&str]| {
         lies_under_temporary_root(target, "/home/test", temporary, Platform::Linux)

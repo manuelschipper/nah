@@ -175,6 +175,7 @@ where
         settings,
         mode,
         rules_paused,
+        &|words| crate::operator_hint::operator_hint().command(words),
     ) {
         Ok(core) => core,
         Err(_) => {

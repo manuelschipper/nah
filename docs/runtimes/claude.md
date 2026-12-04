@@ -6,13 +6,12 @@
 nah hook claude install
 ```
 
-Nesting-limit refusals block by default. To deny other explicit evaluation
-failures and bounded analysis refusals, install with `--fail-closed`. Ordinary
-unknown or opaque calls still delegate.
-`--fail-open` restores the default; flagless reinstall preserves a recognized
-mode. This governs decisions nah returns. On Claude Code 2.1.295 or later,
-fail-closed installation also sets `onFailure: block` for hook crashes and
-timeouts.
+To block calls nah could not finish evaluating, install with `--fail-closed`.
+The default `--fail-open` delegates them, except the blocks `nah docs
+configuration` lists. Ordinary unknown or opaque calls still delegate.
+Flagless reinstall preserves a recognized mode. This governs decisions nah
+returns. On Claude Code 2.1.295 or later, fail-closed installation also sets
+`onFailure: block` for hook crashes and timeouts.
 
 Restart Claude Code and inspect the active PreToolUse hook with `/hooks`.
 Remove only nah's entry with:
@@ -65,11 +64,12 @@ last managed decision.
 
 User `disableAllHooks`, `--settings`, `--safe-mode`, `--bare`,
 `CLAUDE_CONFIG_DIR` and `HOME` leave the managed hook deciding. These
-observations come from Linux, Claude Code 2.1.332; on a Mac, confirm the
-`/status` line and that no higher source outranks the file yourself. A claude.ai, gateway or MDM managed source
-outranks the file and wins without warning; the last managed decision then
-stops advancing. Anthropic-hosted cloud sessions, remote Cowork and Cowork's
-VM sandbox do not read the file.
+observations come from Linux, Claude Code 2.1.332; on a Mac, the drop-in
+was observed deciding a new session's calls. A claude.ai, gateway or MDM
+managed source outranks the file and wins without warning; the last
+managed decision then stops advancing, so check `/status` on each
+machine. Anthropic-hosted cloud sessions, remote Cowork and Cowork's VM
+sandbox do not read the file.
 
 ## Behavior
 

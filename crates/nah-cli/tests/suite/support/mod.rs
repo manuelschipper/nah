@@ -366,6 +366,34 @@ pub(crate) fn interpreter_available(interpreter: &str) -> bool {
     available
 }
 
+/// The directory holding a stand-in for OpenClaw's CLI, written under
+/// `home`: `openclaw_cli_stand_in.mjs`, a Node script that keeps
+/// `~/.openclaw/openclaw.json`, the plugin install record and the Gateway's
+/// plugin state the way OpenClaw's commands nah runs leave them, and appends
+/// each call to `~/.openclaw/stand-in-calls`.
+#[cfg(unix)]
+pub(crate) fn openclaw_cli_stand_in(home: &Path) -> std::path::PathBuf {
+    let bin = home.join("openclaw-stand-in");
+    if !bin.exists() {
+        std::fs::create_dir_all(&bin).unwrap();
+        write_test_executable(
+            &bin.join("openclaw"),
+            include_str!("openclaw_cli_stand_in.mjs").as_bytes(),
+            0o755,
+        );
+    }
+    bin
+}
+
+/// A PATH that finds the stand-in for OpenClaw's CLI first.
+#[cfg(unix)]
+pub(crate) fn openclaw_cli_path(home: &Path) -> std::ffi::OsString {
+    let mut path = openclaw_cli_stand_in(home).into_os_string();
+    path.push(":");
+    path.push(std::env::var_os("PATH").unwrap_or_default());
+    path
+}
+
 /// A PATH a test owns: an empty `decoy` directory a test may fill with
 /// another `nah`, then a stand-in `nah` at the home's standard install
 /// location, then stand-ins for the `launchers` its commands run through.

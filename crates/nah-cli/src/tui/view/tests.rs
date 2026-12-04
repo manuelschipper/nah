@@ -3,7 +3,7 @@ use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 
 use crate::commands::RuntimeHookStatus;
-use crate::nap::{NapMode, OTHER_VERSION_NOTICE};
+use crate::nap::{NapMode, other_version_notice};
 use crate::tui::app::{App, Confirmation, MessageKind, NapStatus, Outcome, Screen};
 
 use super::contextual_help::{help_lines, help_title};
@@ -59,6 +59,34 @@ fn runtime_screen_offers_one_dynamic_failure_mode_action() {
     }
     assert!(!output.contains("install --fail-"), "{output}");
     assert!(!output.contains("fail-open: runtime decides"), "{output}");
+
+    // Managed status takes precedence over the absent user wiring, and is
+    // still a configured hook for the global status notice.
+    app.runtimes[0].status = Ok(RuntimeHookStatus::NotConfigured);
+    app.runtimes[0].user_wiring_ignored = Some("managed hook decides".into());
+    app.runtimes[0].managed = Some(crate::commands::ManagedRuntimeStatus {
+        wiring: crate::commands::ManagedWiringStatus::Current,
+        failure_policy: crate::runtime::FailurePolicy::Delegate,
+        lines: vec![],
+        accounts: vec!["agents".into()],
+    });
+    for width in [50, 80, 100] {
+        let output = rendered(&app, width, 24);
+        assert!(output.contains("managed · fail-open"), "{output}");
+        assert!(!output.contains("No runtime is hooked"), "{output}");
+        assert!(!output.contains("not configured"), "{output}");
+    }
+    let managed = app.runtimes[0].managed.as_mut().unwrap();
+    managed.failure_policy = crate::runtime::FailurePolicy::Block;
+    managed.wiring = crate::commands::ManagedWiringStatus::NeedsReinstall;
+    let output = rendered(&app, 100, 24);
+    assert!(output.contains("managed · fail-closed"), "{output}");
+    assert!(output.contains("reinstall required"), "{output}");
+    app.runtimes[0].managed.as_mut().unwrap().wiring =
+        crate::commands::ManagedWiringStatus::NotChecked("unreadable".into());
+    let output = rendered(&app, 100, 24);
+    assert!(output.contains("managed · fail-closed"), "{output}");
+    assert!(output.contains("cannot inspect"), "{output}");
 }
 
 #[test]
@@ -557,7 +585,7 @@ fn a_nap_from_another_version_is_named_whole_hooked_or_not() {
             .join(" ")
     };
     let mut app = App::fixture();
-    let notice = words(OTHER_VERSION_NOTICE);
+    let notice = words(&other_version_notice("nah nap"));
     assert!(!words(&rendered(&app, 100, 24)).contains(&notice));
 
     app.other_version_nap = true;
@@ -666,6 +694,7 @@ fn the_wake_modal_names_what_resumes() {
     app.confirmation = Some(Confirmation::EndNap {
         mode: NapMode::All,
         this_account: false,
+        root_wake: None,
     });
 
     let output = rendered(&app, 100, 24);
@@ -682,6 +711,7 @@ fn the_wake_modal_names_what_resumes() {
     app.confirmation = Some(Confirmation::EndNap {
         mode: NapMode::SelfProtection,
         this_account: false,
+        root_wake: None,
     });
     let output = rendered(&app, 100, 24);
     assert!(
@@ -716,8 +746,9 @@ fn every_stamped_runtime_renders_in_its_column() {
         .iter()
         .map(|runtime| runtime.cli_name())
         .chain(std::iter::once("unknown"))
+        .chain(["claude/managed", "codex/managed"])
         .collect::<Vec<_>>();
-    assert_eq!(names.len(), 9, "{names:?}");
+    assert_eq!(names.len(), 11, "{names:?}");
 
     let mut app = App::fixture();
     app.screen = Screen::Log;
@@ -726,19 +757,43 @@ fn every_stamped_runtime_renders_in_its_column() {
         .enumerate()
         .map(|(index, name)| {
             let mut record = App::record_fixture(&format!("decision-{index}"), Verdict::Delegate);
-            record.runtime = (*name).to_owned();
+            record.runtime = name.trim_end_matches("/managed").to_owned();
+            record.runtime_label = (*name).to_owned();
             record
         })
         .collect();
 
     let output = rendered(&app, 100, 36);
-    for name in names {
-        assert!(output.contains(name), "{name}:\n{output}");
+    let description_column = row(&output, &app.log[0].row_text)
+        .find(&app.log[0].row_text)
+        .unwrap();
+    for (name, record) in names.iter().zip(&app.log) {
+        let listed = row(&output, &record.row_text);
+        let (prefix, _) = listed.split_once(&record.row_text).unwrap();
+        assert!(prefix.trim_end().ends_with(name), "{listed}");
+        assert!(prefix.ends_with(' '), "{listed}");
+        assert_eq!(prefix.len(), description_column, "{listed}");
     }
 
-    // A name longer than any adapter stamps today clips at the pane edge
-    // rather than breaking the row.
+    // Blocks begin their rule at the same column as delegate descriptions.
+    let block_indices = ["claude", "claude/managed"]
+        .map(|label| names.iter().position(|name| *name == label).unwrap());
+    for index in block_indices {
+        app.log[index].verdict = Some(Verdict::Block);
+        app.log[index].explanation = "verdict: block · work/project-delete".into();
+    }
+    let output = rendered(&app, 100, 36);
+    let call_columns = block_indices.map(|index| {
+        let call = &app.log[index].row_text;
+        let listed = row(&output, call);
+        assert_eq!(listed.find("work/project-delete"), Some(description_column));
+        listed.find(call).unwrap()
+    });
+    assert_eq!(call_columns[0], call_columns[1]);
+
+    // A longer label still leaves a separating space and intact row.
     app.log[0].runtime = "a-runtime-named-well-past-the-column".into();
+    app.log[0].runtime_label = app.log[0].runtime.clone();
     let output = rendered(&app, 100, 36);
     assert!(output.contains("a-runtime-named"), "{output}");
     assert!(output.contains("claude"), "{output}");

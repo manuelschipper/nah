@@ -139,7 +139,11 @@ fn failed_preflight_preserves_the_complete_batch() {
 
     assert_eq!(app.pending_count(), 2);
 
-    app.apply_guards();
+    // The invalid batch fails before writing. Check the result without the
+    // live refresh: on a managed host HOME cannot isolate the account state.
+    let error = apply_guard_changes(&app.pending).unwrap_err();
+    assert!(error.contains("machine/retired-rule"), "{error}");
+    app.record_guard_change_result(Err(error));
 
     assert_eq!(app.pending_count(), 2);
     assert!(matches!(
@@ -161,7 +165,7 @@ fn managed_changes_show_the_operator_command_instead_of_writing() {
         other => panic!("expected the operator's commands, got {other:?}"),
     };
     let mut app = App::fixture();
-    app.operator_program = Some(Ok("sudo /opt/nah/bin/nah".into()));
+    app.operator_program = Some(Ok("/opt/nah/bin/nah".into()));
     // A rule off by default, so the defaults are not every rule on.
     app.guards.push(guard_entry(GuardTarget::Rule {
         rule: "infrastructure/database-drop".into(),
@@ -234,6 +238,45 @@ fn managed_changes_show_the_operator_command_instead_of_writing() {
         ])
     );
 
+    app.runtimes[0].status = Ok(RuntimeHookStatus::NotConfigured);
+    app.runtimes[0].managed = Some(crate::commands::ManagedRuntimeStatus {
+        wiring: crate::commands::ManagedWiringStatus::Current,
+        failure_policy: FailurePolicy::Delegate,
+        lines: vec![],
+        accounts: vec!["agents".into(), "second".into()],
+    });
+    app.request_runtime(true);
+    assert_eq!(
+        operator(&app),
+        Ok(vec![
+            "sudo /opt/nah/bin/nah hook codex install --managed --user agents --user second".into()
+        ])
+    );
+    app.request_runtime(false);
+    assert_eq!(
+        operator(&app),
+        Ok(vec![
+            "sudo /opt/nah/bin/nah hook codex uninstall --managed".into()
+        ])
+    );
+    app.request_runtime_failure_policy();
+    assert_eq!(
+        operator(&app),
+        Ok(vec![
+            "sudo /opt/nah/bin/nah hook codex install --managed --user agents --user second --fail-closed".into()
+        ])
+    );
+    let managed = app.runtimes[0].managed.as_mut().unwrap();
+    managed.failure_policy = FailurePolicy::Block;
+    managed.wiring = crate::commands::ManagedWiringStatus::NeedsReinstall;
+    app.request_runtime_failure_policy();
+    assert_eq!(
+        operator(&app),
+        Ok(vec![
+            "sudo /opt/nah/bin/nah hook codex install --managed --user agents --user second --fail-open".into()
+        ])
+    );
+
     app.nap = Some(NapStatus {
         mode: NapMode::All,
         remaining: 60,
@@ -244,6 +287,7 @@ fn managed_changes_show_the_operator_command_instead_of_writing() {
         Some(Confirmation::EndNap {
             mode: NapMode::All,
             this_account: true,
+            root_wake: Some("sudo /opt/nah/bin/nah wake".to_owned()),
         })
     );
 
@@ -251,6 +295,100 @@ fn managed_changes_show_the_operator_command_instead_of_writing() {
     app.operator_program = Some(Err("not the managed program".into()));
     app.request_runtime(false);
     assert_eq!(operator(&app), Err("not the managed program".to_owned()));
+}
+
+/// Following an operator's mode switch or uninstall in another terminal
+/// and refreshing must change the runtime's displayed policy and next action.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn refreshing_runtime_state_tracks_operator_policy_and_membership() {
+    use crate::managed_mode::{
+        MANAGED_MARKER_FILE, ManagedAccount, ManagedMarker, ManagedRuntimeInstall,
+        detect_machine_mode, test_fixture_directory,
+    };
+
+    if crate::live_state::reran_in_temporary_home() {
+        return;
+    }
+    let directory = test_fixture_directory();
+    let path = directory.path().join(MANAGED_MARKER_FILE);
+    // SAFETY: getuid has no preconditions.
+    let owner = unsafe { libc::getuid() };
+    let mut marker = ManagedMarker {
+        runtimes: vec![ManagedRuntimeInstall {
+            runtime: Runtime::Claude,
+            exclusive: false,
+            failure_policy: FailurePolicy::Delegate,
+            vendor_keys_set: vec![],
+        }],
+        accounts: vec![ManagedAccount {
+            name: "nah-fixture-agent".to_owned(),
+            uid: owner,
+        }],
+    };
+    let mut app = App::fixture();
+    let refresh = |app: &mut App, marker: &ManagedMarker| {
+        std::fs::write(&path, marker.to_file_bytes()).unwrap();
+        app.refresh_runtime_state(&detect_machine_mode(directory.path(), owner));
+        app.runtime_index = app
+            .runtimes
+            .iter()
+            .position(|entry| entry.runtime == Runtime::Claude)
+            .unwrap();
+    };
+    let requested_mode = |app: &mut App| {
+        app.request_runtime_failure_policy();
+        match &app.confirmation {
+            Some(Confirmation::OperatorCommands {
+                commands: Ok(commands),
+            }) => commands[0].clone(),
+            other => panic!("expected a managed operator command, got {other:?}"),
+        }
+    };
+
+    // The test host has no vendor file: this isolates the marker refresh
+    // from the managed vendor inspectors, which have their own fixtures.
+    refresh(&mut app, &marker);
+    assert_eq!(
+        app.selected_runtime().unwrap().effective_status(),
+        Ok(RuntimeHookStatus::NeedsReinstall)
+    );
+    assert!(
+        requested_mode(&mut app)
+            .ends_with("hook claude install --managed --user nah-fixture-agent --fail-closed")
+    );
+
+    // An operator reinstall changes the marker while this same App is open.
+    marker.runtimes[0].failure_policy = FailurePolicy::Block;
+    marker.accounts.push(ManagedAccount {
+        name: "nah-fixture-second".to_owned(),
+        uid: owner,
+    });
+    refresh(&mut app, &marker);
+    assert_eq!(
+        app.selected_runtime().unwrap().effective_status(),
+        Ok(RuntimeHookStatus::NeedsReinstallFailClosed)
+    );
+    assert!(requested_mode(&mut app).ends_with(
+        "hook claude install --managed --user nah-fixture-agent --user nah-fixture-second --fail-open"
+    ));
+
+    // An uninstall leaves the machine managed, but no longer this runtime.
+    marker.runtimes.clear();
+    refresh(&mut app, &marker);
+    let entry = app.selected_runtime().unwrap();
+    assert!(entry.managed.is_none());
+    assert!(entry.last_managed_decision.is_none());
+    assert!(entry.user_wiring_ignored.is_none());
+    app.request_runtime(true);
+    assert!(matches!(
+        app.confirmation,
+        Some(Confirmation::ConfigureRuntime {
+            runtime: Runtime::Claude,
+            install: true,
+            ..
+        })
+    ));
 }
 
 /// Entries beyond the fixture's, at their defaults.
@@ -967,6 +1105,7 @@ fn the_wake_key_needs_a_nap_to_end() {
         Some(Confirmation::EndNap {
             mode: NapMode::SelfProtection,
             this_account: false,
+            root_wake: None,
         })
     );
 }

@@ -143,9 +143,9 @@ fn nah_mutations_follow_source_operations_and_supplied_home() {
         (
             "openclaw",
             vec![
-                ".openclaw/extensions/nah/package.json",
-                ".openclaw/extensions/nah/openclaw.plugin.json",
-                ".openclaw/extensions/nah/index.js",
+                ".openclaw/nah-plugin/package.json",
+                ".openclaw/nah-plugin/openclaw.plugin.json",
+                ".openclaw/nah-plugin/index.js",
             ],
             true,
             ".nah/openclaw-hook.lock",
@@ -178,6 +178,25 @@ fn nah_mutations_follow_source_operations_and_supplied_home() {
             }
             if !deletes {
                 assert!(paths(&plan, "filesystem.delete").is_empty());
+            }
+            if agent == "openclaw" {
+                // Both install and uninstall can remove the old, nah-owned
+                // install target that prevented OpenClaw from linking it.
+                for path in [
+                    "/srv/person/.openclaw/extensions/nah",
+                    "/srv/person/.openclaw/nah-plugin-legacy",
+                ] {
+                    assert!(paths(&plan, "filesystem.delete").contains(&path));
+                }
+                if action == "install" {
+                    // Migration can write the backup or restore the old source.
+                    for path in [
+                        "/srv/person/.openclaw/nah-plugin-legacy/index.js",
+                        "/srv/person/.openclaw/extensions/nah/index.js",
+                    ] {
+                        assert!(paths(&plan, "filesystem.write").contains(&path));
+                    }
+                }
             }
             assert!(
                 paths(&plan, "filesystem.write").contains(&format!("/srv/person/{lock}").as_str())

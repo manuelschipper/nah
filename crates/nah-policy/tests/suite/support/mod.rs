@@ -10,6 +10,14 @@ use nah_proto::effects::{
 };
 use nah_proto::labels::{PathScope, SelfRule, Sensitivity, nah_protection_tier::NahProtectionTier};
 
+/// A user install's spelling of an operator command: bare `nah`.
+pub(crate) fn bare_operator_command(words: &[&str]) -> String {
+    std::iter::once("nah")
+        .chain(words.iter().copied())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 pub(crate) fn path(value: &str) -> AbsolutePath {
     AbsolutePath::new(Platform::Linux, value).unwrap()
 }

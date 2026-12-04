@@ -152,6 +152,7 @@ pub(crate) fn list_shipped_guards(docs: bool) -> Result<(String, Vec<String>), S
     } else {
         "Built-in:\n"
     });
+    let hint = crate::operator_hint::operator_hint();
     let mut settings = super::entry_settings(&entries);
     for entry in &entries {
         if let GuardTarget::Rule { rule } = &entry.target
@@ -194,10 +195,12 @@ pub(crate) fn list_shipped_guards(docs: bool) -> Result<(String, Vec<String>), S
                     };
                     writeln!(
                         output,
-                        "## {rule}\n\nStatus: {}{changed}\n\nDefault: {}\n\n{}\n\n{examples}\n\nWhile off, matching calls are no longer blocked by this rule and fall through to other rules or delegation.\n\nTurn on: `nah rule on {rule}`\nTurn off: `nah rule off {rule}`\n",
+                        "## {rule}\n\nStatus: {}{changed}\n\nDefault: {}\n\n{}\n\n{examples}\n\nWhile off, matching calls are no longer blocked by this rule and fall through to other rules or delegation.\n\nTurn on: `{}`\nTurn off: `{}`\n",
                         if napping { "napping" } else if on { "on" } else { "off" },
                         default_name(rule),
                         entry.behavior.as_deref().unwrap_or_default(),
+                        hint.command(&["rule", "on", rule]),
+                        hint.command(&["rule", "off", rule]),
                     )
                 } else {
                     writeln!(

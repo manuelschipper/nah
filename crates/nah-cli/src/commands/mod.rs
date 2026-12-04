@@ -5,8 +5,8 @@ mod agent_account_hook;
 mod antigravity_installation;
 mod claude_installation;
 mod codex_installation;
-mod cursor_installation;
 mod engine_plan_rendering;
+mod grok_installation;
 mod guard_config;
 #[cfg(target_os = "macos")]
 mod hardened_runtime;
@@ -37,7 +37,7 @@ pub(crate) use claude_installation::{
 };
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub(crate) use claude_installation::{
-    claude_managed_hooks_only_source, claude_managed_status_lines, install_claude_managed_hook,
+    claude_managed_hooks_only_source, claude_managed_status, install_claude_managed_hook,
     uninstall_claude_managed_hook,
 };
 pub(crate) use codex_installation::{
@@ -45,11 +45,11 @@ pub(crate) use codex_installation::{
 };
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub(crate) use codex_installation::{
-    codex_managed_hooks_only_source, codex_managed_status_lines, install_codex_managed_hook,
+    codex_managed_hooks_only_source, codex_managed_status, install_codex_managed_hook,
     uninstall_codex_managed_hook,
 };
-pub(crate) use cursor_installation::{
-    cursor_hook_status, cursor_self_protection_paths, mutate_cursor_hook,
+pub(crate) use grok_installation::{
+    grok_hook_status, grok_self_protection_paths, mutate_grok_hook,
 };
 pub(crate) use guard_config::{
     GuardChange, GuardEntry, GuardTarget, apply_guard_changes, entry_settings, guard_entries,
@@ -62,19 +62,20 @@ pub(crate) use interactive_nap::run_interactive_nap;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub(crate) use managed_installation::{ManagedInstallRequest, managed_runtime_unsupported};
 pub(crate) use openclaw_installation::{
-    mutate_openclaw_hook, openclaw_hook_status, openclaw_self_protection_paths,
+    mutate_openclaw_hook, openclaw_hook_installed, openclaw_hook_status,
+    openclaw_self_protection_paths,
 };
 pub(crate) use opencode_installation::{
     mutate_opencode_hook, opencode_hook_status, opencode_self_protection_paths,
 };
 pub(crate) use pi_installation::{mutate_pi_hook, pi_hook_status, pi_self_protection_paths};
-#[cfg(test)]
-pub(crate) use runtime::LastManagedDecision;
 pub(crate) use runtime::{
     LAST_MANAGED_DECISION_CAVEAT, RuntimeEntry, RuntimeHookStatus, RuntimeMutation,
     check_runtime_hook_platform, runtime_entries, runtime_entry, runtime_self_protection,
     set_runtime_configured,
 };
+#[cfg(test)]
+pub(crate) use runtime::{LastManagedDecision, ManagedRuntimeStatus, ManagedWiringStatus};
 pub(crate) use shell_word::quote_posix_shell_word;
 pub(crate) use shipped_guard::{
     default_name, list_shipped_guards, reset_shipped_rules, set_shipped_rules,

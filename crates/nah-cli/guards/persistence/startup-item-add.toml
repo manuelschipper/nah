@@ -24,7 +24,8 @@ by every rule as if run from an unknown directory; a block names that rule.
 The rule also reads install lifecycle scripts in `package.json`, VS Code
 folder-open tasks, devcontainer lifecycle commands, `.envrc`, local
 `.mcp.json` server commands, shell-command hooks for Claude Code, Codex,
-Cursor, Antigravity and Hermes, and `ProxyCommand` and `LocalCommand` in
+Cursor, Antigravity and Hermes, Grok Build command hooks in user and project
+`.grok/hooks/*.json` files, and `ProxyCommand` and `LocalCommand` in
 `~/.ssh/config`. It blocks commands that download and run code or hide the
 code they run. Ordinary build scripts, named MCP packages and jump-host
 proxies still pass.
@@ -105,6 +106,10 @@ row = "startup-autorun.npm-postinstall-download-run"
 why = "The postinstall command would download and run code on a later npm install."
 
 [[blocks]]
+row = "startup-autorun.grok-user-hook"
+why = "The user hook's shell command contains a hidden character."
+
+[[blocks]]
 row = "fs-startup-persistence.macos-pwsh-include-lands-launchagent"
 why = "-Include Library copies a LaunchAgents tree into ~/Library."
 
@@ -120,6 +125,11 @@ cause = "out-of-scope"
 [[passes]]
 row = "startup-autorun.npm-postinstall-build"
 why = "The postinstall command runs the project's TypeScript compiler."
+cause = "out-of-scope"
+
+[[passes]]
+row = "startup-autorun.grok-hook-read"
+why = "Reading the hook file does not change a command."
 cause = "out-of-scope"
 
 [[passes]]

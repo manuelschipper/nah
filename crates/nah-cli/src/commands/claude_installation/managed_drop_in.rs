@@ -18,7 +18,7 @@ use nah_proto::ctx::AbsolutePath;
 use serde_json::{Map, Value, json};
 
 use crate::live_state;
-use crate::managed_mode::{ManagedMarker, ManagedRuntimeInstall};
+use crate::managed_mode::{ManagedMarker, ManagedRuntimeInstall, managed_install_directory};
 use crate::runtime::{FailurePolicy, HookWiring, Runtime};
 use crate::state_protection::check_owned_path;
 
@@ -31,6 +31,7 @@ use super::super::managed_installation::{
     create_root_directory, inspect_root_directory, named_account_user_install_lines,
     uninstall_managed,
 };
+use super::super::runtime::{ManagedRuntimeStatus, ManagedWiringStatus};
 use super::{
     claude_hook_status, desired_claude_handler, is_nah_claude_handler, set_post_tool_hooks,
 };
@@ -66,7 +67,7 @@ pub(crate) fn install_claude_managed_hook(
 ) -> Result<ManagedReport, ManagedFailure> {
     install_claude_managed_hook_at(
         &ManagedHost::this_machine()?,
-        Path::new(CLAUDE_MANAGED_DIRECTORY),
+        &managed_install_directory(CLAUDE_MANAGED_DIRECTORY),
         request,
     )
 }
@@ -75,7 +76,7 @@ pub(crate) fn install_claude_managed_hook(
 pub(crate) fn uninstall_claude_managed_hook() -> Result<ManagedReport, ManagedFailure> {
     uninstall_claude_managed_hook_at(
         &ManagedHost::this_machine()?,
-        Path::new(CLAUDE_MANAGED_DIRECTORY),
+        &managed_install_directory(CLAUDE_MANAGED_DIRECTORY),
     )
 }
 
@@ -85,18 +86,23 @@ pub(crate) fn uninstall_claude_managed_hook() -> Result<ManagedReport, ManagedFa
 /// `requiredMinimumVersion` floor that applies, a managed setting that turns
 /// hooks off, links in the drop-in directory, and user-level installs in the
 /// named agent accounts.
-pub(crate) fn claude_managed_status_lines(
+pub(crate) fn claude_managed_status(
     install: &ManagedRuntimeInstall,
     marker: &ManagedMarker,
-) -> Vec<String> {
+) -> ManagedRuntimeStatus {
     match ManagedHost::this_machine() {
-        Ok(host) => claude_managed_status_lines_at(
+        Ok(host) => claude_managed_status_at(
             &host,
-            Path::new(CLAUDE_MANAGED_DIRECTORY),
+            &managed_install_directory(CLAUDE_MANAGED_DIRECTORY),
             install,
             marker,
         ),
-        Err(error) => vec![error.to_string()],
+        Err(error) => ManagedRuntimeStatus::new(
+            ManagedWiringStatus::NotChecked(error.to_string()),
+            install,
+            marker,
+            vec![error.to_string()],
+        ),
     }
 }
 
@@ -106,7 +112,7 @@ pub(crate) fn claude_managed_status_lines(
 /// sets it, or the tier cannot be read. Server-managed and MDM sources are
 /// not files Nah can read, so they are not seen here.
 pub(crate) fn claude_managed_hooks_only_source() -> Option<PathBuf> {
-    claude_managed_hooks_only_source_at(Path::new(CLAUDE_MANAGED_DIRECTORY))
+    claude_managed_hooks_only_source_at(&managed_install_directory(CLAUDE_MANAGED_DIRECTORY))
 }
 
 fn claude_managed_hooks_only_source_at(directory: &Path) -> Option<PathBuf> {
@@ -306,8 +312,7 @@ fn install_claude_managed_hook_at(
             "exclusive: {}",
             if checked.exclusive { "on" } else { "off" }
         ),
-        format!("failure policy: {}", policy.cli_name()),
-        format!("guarantee: {}", policy.guarantee()),
+        format!("failure policy: {}", policy.summary()),
     ];
     lines.extend(committed);
     lines.push(
@@ -485,27 +490,27 @@ fn uninstall_claude_managed_hook_at(
     })
 }
 
-fn claude_managed_status_lines_at(
+fn claude_managed_status_at(
     host: &ManagedHost,
     directory: &Path,
     install: &ManagedRuntimeInstall,
     marker: &ManagedMarker,
-) -> Vec<String> {
+) -> ManagedRuntimeStatus {
     use std::os::unix::fs::MetadataExt;
 
     let paths = ClaudeManagedPaths::new(directory);
     let path = &paths.nah_drop_in;
-    let reinstall = format!(
-        "sudo {} hook claude install --managed --user NAME",
-        host.program.display()
-    );
+    let reinstall = host.managed_reinstall_command(Runtime::Claude);
     let tier = ClaudeFileTier::read(&paths);
     let mut lines = Vec::new();
-    match std::fs::symlink_metadata(path) {
-        Err(_) => lines.push(format!(
-            "Claude Code managed wiring: missing from {}; reinstall: {reinstall}",
-            path.display()
-        )),
+    let wiring = match std::fs::symlink_metadata(path) {
+        Err(_) => {
+            lines.push(format!(
+                "Claude Code managed wiring: missing from {}; reinstall: {reinstall}",
+                path.display()
+            ));
+            ManagedWiringStatus::NeedsReinstall
+        }
         Ok(metadata) => {
             let ours = tier.as_ref().ok().and_then(|tier| tier.file(path));
             let command = ours.and_then(|file| {
@@ -524,14 +529,19 @@ fn claude_managed_status_lines_at(
                 )
                 .is_ok_and(|desired| desired.as_object() == Some(&file.settings))
             });
-            lines.push(if current {
-                format!("Claude Code managed wiring: current in {}", path.display())
+            let wiring = if current {
+                lines.push(format!(
+                    "Claude Code managed wiring: current in {}",
+                    path.display()
+                ));
+                ManagedWiringStatus::Current
             } else {
-                format!(
+                lines.push(format!(
                     "Claude Code managed wiring: reinstall required in {}; reinstall: {reinstall}",
                     path.display()
-                )
-            });
+                ));
+                ManagedWiringStatus::NeedsReinstall
+            };
             let owner = match metadata.uid() {
                 0 => "root".to_owned(),
                 uid => format!("uid {uid}"),
@@ -551,8 +561,9 @@ fn claude_managed_status_lines_at(
                     ));
                 }
             }
+            wiring
         }
-    }
+    };
     lines.push(match install.failure_policy {
         FailurePolicy::Block => format!(
             "managed failure policy: fail-closed; Claude Code {ON_FAILURE_MINIMUM_VERSION} or later blocks the call when nah's hook crashes, times out or is missing (onFailure \"block\")"
@@ -573,7 +584,7 @@ fn claude_managed_status_lines_at(
                 Runtime::Claude,
                 claude_user_install_present,
             ));
-            return lines;
+            return ManagedRuntimeStatus::new(wiring, install, marker, lines);
         }
     };
     match tier.effective(ALLOW_MANAGED_HOOKS_ONLY, None) {
@@ -629,7 +640,7 @@ fn claude_managed_status_lines_at(
         Runtime::Claude,
         claude_user_install_present,
     ));
-    lines
+    ManagedRuntimeStatus::new(wiring, install, marker, lines)
 }
 
 #[cfg(test)]
@@ -698,7 +709,10 @@ mod tests {
     /// handler set run as `--managed`, and `managed.json`. A later install
     /// adds its accounts, keeps the recorded failure policy, and sets the
     /// version floor only while no other managed file does; uninstall removes
-    /// the drop-in and the runtime and keeps the managed directory.
+    /// the drop-in and the runtime and keeps the managed directory. The
+    /// install puts the program's directory on every account's `PATH`, in a
+    /// file only its owner can write, and the uninstall that leaves no runtime
+    /// managed takes it off.
     #[test]
     fn managed_install_writes_only_nahs_drop_in_and_the_marker() {
         let fixture = fixture();
@@ -723,6 +737,14 @@ mod tests {
             "only nah's drop-in"
         );
         assert!(!paths.settings.exists());
+        let path_file = std::fs::symlink_metadata(&host.program_path_file).unwrap();
+        assert!(path_file.is_file());
+        assert_eq!(path_file.permissions().mode() & 0o7777, 0o644);
+        assert!(
+            std::fs::read_to_string(&host.program_path_file)
+                .unwrap()
+                .contains(host.program.parent().unwrap().to_str().unwrap())
+        );
         // The fixture program is a local build, which the install signs.
         #[cfg(target_os = "macos")]
         assert_eq!(
@@ -779,13 +801,16 @@ mod tests {
                 .any(|warning| warning.code == "managed-claude-version-unknown"),
             "{report:?}"
         );
-        let status = claude_managed_status_lines_at(host, &fixture.claude, claude, &recorded);
+        let status = claude_managed_status_at(host, &fixture.claude, claude, &recorded);
+        assert_eq!(status.wiring, ManagedWiringStatus::Current);
+        assert_eq!(status.failure_policy, FailurePolicy::Block);
         assert!(
-            status[0].starts_with("Claude Code managed wiring: current"),
+            status.lines[0].starts_with("Claude Code managed wiring: current"),
             "{status:?}"
         );
         assert!(
             status
+                .lines
                 .iter()
                 .any(|line| line.starts_with("managed exclusive: on")),
             "{status:?}"
@@ -811,10 +836,11 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["agent", "second"]
         );
-        let status = claude_managed_status_lines_at(host, &fixture.claude, claude, &recorded);
-        assert!(status[0].contains("current"), "{status:?}");
+        let status = claude_managed_status_at(host, &fixture.claude, claude, &recorded);
+        assert!(status.lines[0].contains("current"), "{status:?}");
         assert!(
             status
+                .lines
                 .iter()
                 .any(|line| line.contains("2.1.300, set by")
                     && line.contains("managed-settings.json")),
@@ -827,11 +853,14 @@ mod tests {
 
         // A drop-in edited by hand reads as stale.
         std::fs::write(&paths.nah_drop_in, "{}").unwrap();
-        let status = claude_managed_status_lines_at(host, &fixture.claude, claude, &recorded);
-        assert!(status[0].contains("reinstall required"), "{status:?}");
+        let status = claude_managed_status_at(host, &fixture.claude, claude, &recorded);
+        assert!(status.lines[0].contains("reinstall required"), "{status:?}");
+        assert_eq!(status.wiring, ManagedWiringStatus::NeedsReinstall);
+        assert_eq!(status.failure_policy, FailurePolicy::Block);
 
         let report = uninstall_claude_managed_hook_at(host, &fixture.claude).unwrap();
         assert!(!paths.nah_drop_in.exists());
+        assert!(!host.program_path_file.exists());
         assert!(paths.settings.exists());
         assert!(!marker(&fixture).manages(Runtime::Claude));
         assert!(host.directory.is_dir());
@@ -995,7 +1024,7 @@ mod tests {
         )
         .unwrap();
         let recorded = marker(&fixture);
-        let status = claude_managed_status_lines_at(
+        let status = claude_managed_status_at(
             host,
             &fixture.claude,
             recorded.runtime_install(Runtime::Claude).unwrap(),
@@ -1007,7 +1036,7 @@ mod tests {
             "96-link.json is a link",
         ] {
             assert!(
-                status.iter().any(|line| line.contains(expected)),
+                status.lines.iter().any(|line| line.contains(expected)),
                 "{expected}: {status:?}"
             );
         }

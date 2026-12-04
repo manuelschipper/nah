@@ -6,13 +6,13 @@
 nah hook pi install
 ```
 
-Nesting-limit refusals block by default. To deny other explicit evaluation
-failures and bounded analysis refusals, install with `--fail-closed`. Ordinary
-unknown or opaque calls still delegate.
-`--fail-open` restores the default; flagless reinstall preserves a recognized
-mode. The guarantee requires the loaded nah process to return a response;
-missing hooks/binaries, runtime timeout, process termination, bypass, and
-broken output pipes remain outside it.
+To block calls nah could not finish evaluating, install with `--fail-closed`.
+The default `--fail-open` delegates them, except the blocks `nah docs
+configuration` lists. Ordinary unknown or opaque calls still delegate.
+Flagless reinstall preserves a recognized mode. The guarantee requires the
+loaded nah process to return a response; missing hooks/binaries, runtime
+timeout, process termination, bypass, and broken output pipes remain outside
+it.
 
 Run `/reload` in Pi. Remove only nah's extension with:
 

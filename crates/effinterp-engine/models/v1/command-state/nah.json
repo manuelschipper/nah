@@ -1,6 +1,6 @@
 {
   "schema": "effinterp/model/v1",
-  "identity": "blake3:d040bc670bd7f3e338ba55d3e589001c322f0427853bfec410035addcd22567a",
+  "identity": "blake3:1206c47233e92ae5831e87b43a1c4ac1ed7e21139b407a40ca0f9c02aad87546",
   "provenance": {
     "author": "human",
     "sources": [
@@ -6105,6 +6105,480 @@
                               "kind": "join",
                               "parts": [
                                 {
+                                  "kind": "env_or_default",
+                                  "name": "HOME",
+                                  "default": "/"
+                                },
+                                {
+                                  "kind": "literal",
+                                  "value": ".nah/grok-hook.lock"
+                                }
+                              ],
+                              "separator": "/"
+                            }
+                          },
+                          "attributes": {
+                            "nah_control": {
+                              "kind": "constant_string",
+                              "value": "hook_wiring"
+                            }
+                          },
+                          "modality": "may"
+                        },
+                        {
+                          "operation": "filesystem.read",
+                          "resource": {
+                            "kind": "filesystem",
+                            "path": {
+                              "kind": "join",
+                              "parts": [
+                                {
+                                  "kind": "env_or_default",
+                                  "name": "HOME",
+                                  "default": "/"
+                                },
+                                {
+                                  "kind": "literal",
+                                  "value": ".grok/hooks/nah.json"
+                                }
+                              ],
+                              "separator": "/"
+                            }
+                          },
+                          "attributes": {
+                            "access_purpose": {
+                              "kind": "constant_string",
+                              "value": "program_input"
+                            }
+                          },
+                          "modality": "may"
+                        },
+                        {
+                          "operation": "filesystem.write",
+                          "resource": {
+                            "kind": "filesystem",
+                            "path": {
+                              "kind": "join",
+                              "parts": [
+                                {
+                                  "kind": "env_or_default",
+                                  "name": "HOME",
+                                  "default": "/"
+                                },
+                                {
+                                  "kind": "literal",
+                                  "value": ".grok/hooks/nah.json"
+                                }
+                              ],
+                              "separator": "/"
+                            }
+                          },
+                          "attributes": {
+                            "disclosure": {
+                              "kind": "constant_string",
+                              "value": "contents"
+                            },
+                            "nah_control": {
+                              "kind": "constant_string",
+                              "value": "hook_wiring"
+                            }
+                          },
+                          "modality": "may"
+                        }
+                      ]
+                    }
+                  ],
+                  "invocations": [],
+                  "bindings": [],
+                  "unsupported": {
+                    "reason": "unrecognized_arguments",
+                    "class": "unmodeled",
+                    "domains": [
+                      "filesystem",
+                      "process"
+                    ],
+                    "unknown_flags": true,
+                    "extra_operands": true
+                  }
+                },
+                {
+                  "names": [
+                    "uninstall"
+                  ],
+                  "index": 0,
+                  "flags": [
+                    {
+                      "names": [
+                        "--help",
+                        "-h"
+                      ],
+                      "takes_value": false
+                    }
+                  ],
+                  "positionals": [],
+                  "mutually_exclusive": [],
+                  "effects": [
+                    {
+                      "source": {
+                        "kind": "argument",
+                        "index": 0
+                      },
+                      "when": {
+                        "flag_present": [],
+                        "flag_absent": [
+                          "--help",
+                          "-h",
+                          "--version",
+                          "-V"
+                        ],
+                        "flag_value_present": [],
+                        "flag_value_absent": [],
+                        "reads_stdin": false
+                      },
+                      "skip_literals": [],
+                      "emit": [
+                        {
+                          "operation": "filesystem.write",
+                          "resource": {
+                            "kind": "filesystem",
+                            "path": {
+                              "kind": "join",
+                              "parts": [
+                                {
+                                  "kind": "env_or_default",
+                                  "name": "HOME",
+                                  "default": "/"
+                                },
+                                {
+                                  "kind": "literal",
+                                  "value": ".nah/grok-hook.lock"
+                                }
+                              ],
+                              "separator": "/"
+                            }
+                          },
+                          "attributes": {
+                            "nah_control": {
+                              "kind": "constant_string",
+                              "value": "hook_wiring"
+                            }
+                          },
+                          "modality": "may"
+                        },
+                        {
+                          "operation": "filesystem.read",
+                          "resource": {
+                            "kind": "filesystem",
+                            "path": {
+                              "kind": "join",
+                              "parts": [
+                                {
+                                  "kind": "env_or_default",
+                                  "name": "HOME",
+                                  "default": "/"
+                                },
+                                {
+                                  "kind": "literal",
+                                  "value": ".grok/hooks/nah.json"
+                                }
+                              ],
+                              "separator": "/"
+                            }
+                          },
+                          "attributes": {
+                            "access_purpose": {
+                              "kind": "constant_string",
+                              "value": "program_input"
+                            }
+                          },
+                          "modality": "may"
+                        },
+                        {
+                          "operation": "filesystem.write",
+                          "resource": {
+                            "kind": "filesystem",
+                            "path": {
+                              "kind": "join",
+                              "parts": [
+                                {
+                                  "kind": "env_or_default",
+                                  "name": "HOME",
+                                  "default": "/"
+                                },
+                                {
+                                  "kind": "literal",
+                                  "value": ".grok/hooks/nah.json"
+                                }
+                              ],
+                              "separator": "/"
+                            }
+                          },
+                          "attributes": {
+                            "disclosure": {
+                              "kind": "constant_string",
+                              "value": "contents"
+                            },
+                            "nah_control": {
+                              "kind": "constant_string",
+                              "value": "hook_wiring"
+                            }
+                          },
+                          "modality": "may"
+                        }
+                      ]
+                    }
+                  ],
+                  "invocations": [],
+                  "bindings": [],
+                  "unsupported": {
+                    "reason": "unrecognized_arguments",
+                    "class": "unmodeled",
+                    "domains": [
+                      "filesystem",
+                      "process"
+                    ],
+                    "unknown_flags": true,
+                    "extra_operands": true
+                  }
+                },
+                {
+                  "names": [
+                    "status"
+                  ],
+                  "index": 0,
+                  "flags": [
+                    {
+                      "names": [
+                        "--help",
+                        "-h"
+                      ],
+                      "takes_value": false
+                    }
+                  ],
+                  "positionals": [],
+                  "mutually_exclusive": [],
+                  "effects": [
+                    {
+                      "source": {
+                        "kind": "argument",
+                        "index": 0
+                      },
+                      "when": {
+                        "arguments_literal": true,
+                        "flag_present": [],
+                        "flag_absent": [
+                          "--help",
+                          "-h",
+                          "--version",
+                          "-V"
+                        ],
+                        "flag_value_present": [],
+                        "flag_value_absent": [],
+                        "max_operands": 0,
+                        "reads_stdin": false
+                      },
+                      "skip_literals": [],
+                      "emit": [
+                        {
+                          "operation": "filesystem.read",
+                          "resource": {
+                            "kind": "filesystem",
+                            "path": {
+                              "kind": "join",
+                              "parts": [
+                                {
+                                  "kind": "env_or_default",
+                                  "name": "HOME",
+                                  "default": "/"
+                                },
+                                {
+                                  "kind": "literal",
+                                  "value": ".grok/hooks/nah.json"
+                                }
+                              ],
+                              "separator": "/"
+                            }
+                          },
+                          "attributes": {
+                            "access_purpose": {
+                              "kind": "constant_string",
+                              "value": "program_input"
+                            }
+                          },
+                          "modality": "may"
+                        }
+                      ]
+                    }
+                  ],
+                  "invocations": [],
+                  "bindings": [],
+                  "unsupported": {
+                    "reason": "unrecognized_arguments",
+                    "class": "unmodeled",
+                    "domains": [
+                      "filesystem",
+                      "process"
+                    ],
+                    "unknown_flags": true,
+                    "extra_operands": true
+                  }
+                },
+                {
+                  "names": [
+                    "run"
+                  ],
+                  "index": 0,
+                  "flags": [
+                    {
+                      "names": [
+                        "--fail-closed"
+                      ],
+                      "takes_value": false
+                    },
+                    {
+                      "names": [
+                        "--help",
+                        "-h"
+                      ],
+                      "takes_value": false
+                    }
+                  ],
+                  "positionals": [],
+                  "mutually_exclusive": [],
+                  "effects": [],
+                  "invocations": [],
+                  "bindings": [],
+                  "boundaries": [
+                    {
+                      "when": {
+                        "arguments_literal": true,
+                        "flag_present": [],
+                        "flag_absent": [
+                          "--help",
+                          "-h",
+                          "--version",
+                          "-V"
+                        ],
+                        "flag_value_present": [],
+                        "flag_value_absent": [],
+                        "max_operands": 0,
+                        "reads_stdin": false
+                      },
+                      "reason": "model_coverage",
+                      "class": "unmodeled",
+                      "domains": [
+                        "filesystem",
+                        "process"
+                      ],
+                      "detail": "the machine-facing hook adapter consumes stdin, evaluates the request, and may persist an audit record"
+                    }
+                  ],
+                  "unsupported": {
+                    "reason": "unrecognized_arguments",
+                    "class": "unmodeled",
+                    "domains": [
+                      "filesystem",
+                      "process"
+                    ],
+                    "unknown_flags": true,
+                    "extra_operands": true
+                  }
+                }
+              ],
+              "names": [
+                "grok"
+              ],
+              "index": 0,
+              "flags": [
+                {
+                  "names": [
+                    "--help",
+                    "-h"
+                  ],
+                  "takes_value": false
+                }
+              ],
+              "positionals": [],
+              "mutually_exclusive": [],
+              "effects": [],
+              "invocations": [],
+              "bindings": [],
+              "unsupported": {
+                "reason": "unrecognized_arguments",
+                "class": "unmodeled",
+                "domains": [
+                  "filesystem",
+                  "process"
+                ],
+                "unknown_flags": true,
+                "extra_operands": true
+              }
+            },
+            {
+              "subcommands": [
+                {
+                  "names": [
+                    "install"
+                  ],
+                  "index": 0,
+                  "flags": [
+                    {
+                      "names": [
+                        "--fail-open"
+                      ],
+                      "takes_value": false
+                    },
+                    {
+                      "names": [
+                        "--fail-closed"
+                      ],
+                      "takes_value": false
+                    },
+                    {
+                      "names": [
+                        "--help",
+                        "-h"
+                      ],
+                      "takes_value": false
+                    }
+                  ],
+                  "positionals": [],
+                  "mutually_exclusive": [
+                    {
+                      "flags": [
+                        "--fail-open",
+                        "--fail-closed"
+                      ]
+                    }
+                  ],
+                  "effects": [
+                    {
+                      "source": {
+                        "kind": "argument",
+                        "index": 0
+                      },
+                      "when": {
+                        "flag_present": [],
+                        "flag_absent": [
+                          "--help",
+                          "-h",
+                          "--version",
+                          "-V"
+                        ],
+                        "flag_value_present": [],
+                        "flag_value_absent": [],
+                        "reads_stdin": false
+                      },
+                      "skip_literals": [],
+                      "emit": [
+                        {
+                          "operation": "filesystem.write",
+                          "resource": {
+                            "kind": "filesystem",
+                            "path": {
+                              "kind": "join",
+                              "parts": [
+                                {
                                   "kind": "environment_or",
                                   "name": "HERMES_HOME",
                                   "default": {
@@ -7564,7 +8038,91 @@
                                 },
                                 {
                                   "kind": "literal",
+                                  "value": ".openclaw/nah-plugin/package.json"
+                                }
+                              ],
+                              "separator": "/"
+                            }
+                          },
+                          "attributes": {
+                            "access_purpose": {
+                              "kind": "constant_string",
+                              "value": "program_input"
+                            }
+                          },
+                          "modality": "may"
+                        },
+                        {
+                          "operation": "filesystem.read",
+                          "resource": {
+                            "kind": "filesystem",
+                            "path": {
+                              "kind": "join",
+                              "parts": [
+                                {
+                                  "kind": "env_or_default",
+                                  "name": "HOME",
+                                  "default": "/"
+                                },
+                                {
+                                  "kind": "literal",
                                   "value": ".openclaw/extensions/nah/package.json"
+                                }
+                              ],
+                              "separator": "/"
+                            }
+                          },
+                          "attributes": {
+                            "access_purpose": {
+                              "kind": "constant_string",
+                              "value": "program_input"
+                            }
+                          },
+                          "modality": "may"
+                        },
+                        {
+                          "operation": "filesystem.read",
+                          "resource": {
+                            "kind": "filesystem",
+                            "path": {
+                              "kind": "join",
+                              "parts": [
+                                {
+                                  "kind": "env_or_default",
+                                  "name": "HOME",
+                                  "default": "/"
+                                },
+                                {
+                                  "kind": "literal",
+                                  "value": ".openclaw/nah-plugin-legacy/package.json"
+                                }
+                              ],
+                              "separator": "/"
+                            }
+                          },
+                          "attributes": {
+                            "access_purpose": {
+                              "kind": "constant_string",
+                              "value": "program_input"
+                            }
+                          },
+                          "modality": "may"
+                        },
+                        {
+                          "operation": "filesystem.read",
+                          "resource": {
+                            "kind": "filesystem",
+                            "path": {
+                              "kind": "join",
+                              "parts": [
+                                {
+                                  "kind": "env_or_default",
+                                  "name": "HOME",
+                                  "default": "/"
+                                },
+                                {
+                                  "kind": "literal",
+                                  "value": ".openclaw/nah-plugin/openclaw.plugin.json"
                                 }
                               ],
                               "separator": "/"
@@ -7620,6 +8178,62 @@
                                 },
                                 {
                                   "kind": "literal",
+                                  "value": ".openclaw/nah-plugin-legacy/openclaw.plugin.json"
+                                }
+                              ],
+                              "separator": "/"
+                            }
+                          },
+                          "attributes": {
+                            "access_purpose": {
+                              "kind": "constant_string",
+                              "value": "program_input"
+                            }
+                          },
+                          "modality": "may"
+                        },
+                        {
+                          "operation": "filesystem.read",
+                          "resource": {
+                            "kind": "filesystem",
+                            "path": {
+                              "kind": "join",
+                              "parts": [
+                                {
+                                  "kind": "env_or_default",
+                                  "name": "HOME",
+                                  "default": "/"
+                                },
+                                {
+                                  "kind": "literal",
+                                  "value": ".openclaw/nah-plugin/index.js"
+                                }
+                              ],
+                              "separator": "/"
+                            }
+                          },
+                          "attributes": {
+                            "access_purpose": {
+                              "kind": "constant_string",
+                              "value": "program_input"
+                            }
+                          },
+                          "modality": "may"
+                        },
+                        {
+                          "operation": "filesystem.read",
+                          "resource": {
+                            "kind": "filesystem",
+                            "path": {
+                              "kind": "join",
+                              "parts": [
+                                {
+                                  "kind": "env_or_default",
+                                  "name": "HOME",
+                                  "default": "/"
+                                },
+                                {
+                                  "kind": "literal",
                                   "value": ".openclaw/extensions/nah/index.js"
                                 }
                               ],
@@ -7630,6 +8244,98 @@
                             "access_purpose": {
                               "kind": "constant_string",
                               "value": "program_input"
+                            }
+                          },
+                          "modality": "may"
+                        },
+                        {
+                          "operation": "filesystem.read",
+                          "resource": {
+                            "kind": "filesystem",
+                            "path": {
+                              "kind": "join",
+                              "parts": [
+                                {
+                                  "kind": "env_or_default",
+                                  "name": "HOME",
+                                  "default": "/"
+                                },
+                                {
+                                  "kind": "literal",
+                                  "value": ".openclaw/nah-plugin-legacy/index.js"
+                                }
+                              ],
+                              "separator": "/"
+                            }
+                          },
+                          "attributes": {
+                            "access_purpose": {
+                              "kind": "constant_string",
+                              "value": "program_input"
+                            }
+                          },
+                          "modality": "may"
+                        },
+                        {
+                          "operation": "filesystem.write",
+                          "resource": {
+                            "kind": "filesystem",
+                            "path": {
+                              "kind": "join",
+                              "parts": [
+                                {
+                                  "kind": "env_or_default",
+                                  "name": "HOME",
+                                  "default": "/"
+                                },
+                                {
+                                  "kind": "literal",
+                                  "value": ".openclaw/nah-plugin/package.json"
+                                }
+                              ],
+                              "separator": "/"
+                            }
+                          },
+                          "attributes": {
+                            "disclosure": {
+                              "kind": "constant_string",
+                              "value": "contents"
+                            },
+                            "nah_control": {
+                              "kind": "constant_string",
+                              "value": "hook_wiring"
+                            }
+                          },
+                          "modality": "may"
+                        },
+                        {
+                          "operation": "filesystem.write",
+                          "resource": {
+                            "kind": "filesystem",
+                            "path": {
+                              "kind": "join",
+                              "parts": [
+                                {
+                                  "kind": "env_or_default",
+                                  "name": "HOME",
+                                  "default": "/"
+                                },
+                                {
+                                  "kind": "literal",
+                                  "value": ".openclaw/nah-plugin-legacy/package.json"
+                                }
+                              ],
+                              "separator": "/"
+                            }
+                          },
+                          "attributes": {
+                            "disclosure": {
+                              "kind": "constant_string",
+                              "value": "contents"
+                            },
+                            "nah_control": {
+                              "kind": "constant_string",
+                              "value": "hook_wiring"
                             }
                           },
                           "modality": "may"
@@ -7680,7 +8386,167 @@
                                 },
                                 {
                                   "kind": "literal",
+                                  "value": ".openclaw/nah-plugin/openclaw.plugin.json"
+                                }
+                              ],
+                              "separator": "/"
+                            }
+                          },
+                          "attributes": {
+                            "disclosure": {
+                              "kind": "constant_string",
+                              "value": "contents"
+                            },
+                            "nah_control": {
+                              "kind": "constant_string",
+                              "value": "hook_wiring"
+                            }
+                          },
+                          "modality": "may"
+                        },
+                        {
+                          "operation": "filesystem.write",
+                          "resource": {
+                            "kind": "filesystem",
+                            "path": {
+                              "kind": "join",
+                              "parts": [
+                                {
+                                  "kind": "env_or_default",
+                                  "name": "HOME",
+                                  "default": "/"
+                                },
+                                {
+                                  "kind": "literal",
+                                  "value": ".openclaw/nah-plugin-legacy/openclaw.plugin.json"
+                                }
+                              ],
+                              "separator": "/"
+                            }
+                          },
+                          "attributes": {
+                            "disclosure": {
+                              "kind": "constant_string",
+                              "value": "contents"
+                            },
+                            "nah_control": {
+                              "kind": "constant_string",
+                              "value": "hook_wiring"
+                            }
+                          },
+                          "modality": "may"
+                        },
+                        {
+                          "operation": "filesystem.write",
+                          "resource": {
+                            "kind": "filesystem",
+                            "path": {
+                              "kind": "join",
+                              "parts": [
+                                {
+                                  "kind": "env_or_default",
+                                  "name": "HOME",
+                                  "default": "/"
+                                },
+                                {
+                                  "kind": "literal",
                                   "value": ".openclaw/extensions/nah/openclaw.plugin.json"
+                                }
+                              ],
+                              "separator": "/"
+                            }
+                          },
+                          "attributes": {
+                            "disclosure": {
+                              "kind": "constant_string",
+                              "value": "contents"
+                            },
+                            "nah_control": {
+                              "kind": "constant_string",
+                              "value": "hook_wiring"
+                            }
+                          },
+                          "modality": "may"
+                        }
+                      ]
+                    },
+                    {
+                      "source": {
+                        "kind": "argument",
+                        "index": 0
+                      },
+                      "when": {
+                        "flag_present": [],
+                        "flag_absent": [
+                          "--help",
+                          "-h",
+                          "--version",
+                          "-V"
+                        ],
+                        "flag_value_present": [],
+                        "flag_value_absent": [],
+                        "environment_gates": [
+                          {
+                            "names": [
+                              "OPENCLAW_HOME",
+                              "OPENCLAW_STATE_DIR",
+                              "OPENCLAW_CONFIG_PATH",
+                              "OPENCLAW_PROFILE"
+                            ],
+                            "matches": true
+                          }
+                        ],
+                        "reads_stdin": false
+                      },
+                      "skip_literals": [],
+                      "emit": [
+                        {
+                          "operation": "filesystem.write",
+                          "resource": {
+                            "kind": "filesystem",
+                            "path": {
+                              "kind": "join",
+                              "parts": [
+                                {
+                                  "kind": "env_or_default",
+                                  "name": "HOME",
+                                  "default": "/"
+                                },
+                                {
+                                  "kind": "literal",
+                                  "value": ".openclaw/nah-plugin/index.js"
+                                }
+                              ],
+                              "separator": "/"
+                            }
+                          },
+                          "attributes": {
+                            "disclosure": {
+                              "kind": "constant_string",
+                              "value": "contents"
+                            },
+                            "nah_control": {
+                              "kind": "constant_string",
+                              "value": "hook_wiring"
+                            }
+                          },
+                          "modality": "may"
+                        },
+                        {
+                          "operation": "filesystem.write",
+                          "resource": {
+                            "kind": "filesystem",
+                            "path": {
+                              "kind": "join",
+                              "parts": [
+                                {
+                                  "kind": "env_or_default",
+                                  "name": "HOME",
+                                  "default": "/"
+                                },
+                                {
+                                  "kind": "literal",
+                                  "value": ".openclaw/nah-plugin-legacy/index.js"
                                 }
                               ],
                               "separator": "/"
@@ -7723,6 +8589,230 @@
                               "kind": "constant_string",
                               "value": "contents"
                             },
+                            "nah_control": {
+                              "kind": "constant_string",
+                              "value": "hook_wiring"
+                            }
+                          },
+                          "modality": "may"
+                        },
+                        {
+                          "operation": "filesystem.delete",
+                          "resource": {
+                            "kind": "filesystem",
+                            "path": {
+                              "kind": "join",
+                              "parts": [
+                                {
+                                  "kind": "env_or_default",
+                                  "name": "HOME",
+                                  "default": "/"
+                                },
+                                {
+                                  "kind": "literal",
+                                  "value": ".openclaw/extensions/nah/package.json"
+                                }
+                              ],
+                              "separator": "/"
+                            }
+                          },
+                          "attributes": {
+                            "nah_control": {
+                              "kind": "constant_string",
+                              "value": "hook_wiring"
+                            }
+                          },
+                          "modality": "may"
+                        },
+                        {
+                          "operation": "filesystem.delete",
+                          "resource": {
+                            "kind": "filesystem",
+                            "path": {
+                              "kind": "join",
+                              "parts": [
+                                {
+                                  "kind": "env_or_default",
+                                  "name": "HOME",
+                                  "default": "/"
+                                },
+                                {
+                                  "kind": "literal",
+                                  "value": ".openclaw/nah-plugin-legacy/package.json"
+                                }
+                              ],
+                              "separator": "/"
+                            }
+                          },
+                          "attributes": {
+                            "nah_control": {
+                              "kind": "constant_string",
+                              "value": "hook_wiring"
+                            }
+                          },
+                          "modality": "may"
+                        },
+                        {
+                          "operation": "filesystem.delete",
+                          "resource": {
+                            "kind": "filesystem",
+                            "path": {
+                              "kind": "join",
+                              "parts": [
+                                {
+                                  "kind": "env_or_default",
+                                  "name": "HOME",
+                                  "default": "/"
+                                },
+                                {
+                                  "kind": "literal",
+                                  "value": ".openclaw/extensions/nah/openclaw.plugin.json"
+                                }
+                              ],
+                              "separator": "/"
+                            }
+                          },
+                          "attributes": {
+                            "nah_control": {
+                              "kind": "constant_string",
+                              "value": "hook_wiring"
+                            }
+                          },
+                          "modality": "may"
+                        },
+                        {
+                          "operation": "filesystem.delete",
+                          "resource": {
+                            "kind": "filesystem",
+                            "path": {
+                              "kind": "join",
+                              "parts": [
+                                {
+                                  "kind": "env_or_default",
+                                  "name": "HOME",
+                                  "default": "/"
+                                },
+                                {
+                                  "kind": "literal",
+                                  "value": ".openclaw/nah-plugin-legacy/openclaw.plugin.json"
+                                }
+                              ],
+                              "separator": "/"
+                            }
+                          },
+                          "attributes": {
+                            "nah_control": {
+                              "kind": "constant_string",
+                              "value": "hook_wiring"
+                            }
+                          },
+                          "modality": "may"
+                        },
+                        {
+                          "operation": "filesystem.delete",
+                          "resource": {
+                            "kind": "filesystem",
+                            "path": {
+                              "kind": "join",
+                              "parts": [
+                                {
+                                  "kind": "env_or_default",
+                                  "name": "HOME",
+                                  "default": "/"
+                                },
+                                {
+                                  "kind": "literal",
+                                  "value": ".openclaw/extensions/nah/index.js"
+                                }
+                              ],
+                              "separator": "/"
+                            }
+                          },
+                          "attributes": {
+                            "nah_control": {
+                              "kind": "constant_string",
+                              "value": "hook_wiring"
+                            }
+                          },
+                          "modality": "may"
+                        },
+                        {
+                          "operation": "filesystem.delete",
+                          "resource": {
+                            "kind": "filesystem",
+                            "path": {
+                              "kind": "join",
+                              "parts": [
+                                {
+                                  "kind": "env_or_default",
+                                  "name": "HOME",
+                                  "default": "/"
+                                },
+                                {
+                                  "kind": "literal",
+                                  "value": ".openclaw/nah-plugin-legacy/index.js"
+                                }
+                              ],
+                              "separator": "/"
+                            }
+                          },
+                          "attributes": {
+                            "nah_control": {
+                              "kind": "constant_string",
+                              "value": "hook_wiring"
+                            }
+                          },
+                          "modality": "may"
+                        },
+                        {
+                          "operation": "filesystem.delete",
+                          "resource": {
+                            "kind": "filesystem",
+                            "path": {
+                              "kind": "join",
+                              "parts": [
+                                {
+                                  "kind": "env_or_default",
+                                  "name": "HOME",
+                                  "default": "/"
+                                },
+                                {
+                                  "kind": "literal",
+                                  "value": ".openclaw/extensions/nah"
+                                }
+                              ],
+                              "separator": "/"
+                            }
+                          },
+                          "attributes": {
+                            "nah_control": {
+                              "kind": "constant_string",
+                              "value": "hook_wiring"
+                            }
+                          },
+                          "modality": "may"
+                        },
+                        {
+                          "operation": "filesystem.delete",
+                          "resource": {
+                            "kind": "filesystem",
+                            "path": {
+                              "kind": "join",
+                              "parts": [
+                                {
+                                  "kind": "env_or_default",
+                                  "name": "HOME",
+                                  "default": "/"
+                                },
+                                {
+                                  "kind": "literal",
+                                  "value": ".openclaw/nah-plugin-legacy"
+                                }
+                              ],
+                              "separator": "/"
+                            }
+                          },
+                          "attributes": {
                             "nah_control": {
                               "kind": "constant_string",
                               "value": "hook_wiring"
@@ -7794,7 +8884,91 @@
                                 },
                                 {
                                   "kind": "literal",
+                                  "value": ".openclaw/nah-plugin/package.json"
+                                }
+                              ],
+                              "separator": "/"
+                            }
+                          },
+                          "attributes": {
+                            "access_purpose": {
+                              "kind": "constant_string",
+                              "value": "program_input"
+                            }
+                          },
+                          "modality": "may"
+                        },
+                        {
+                          "operation": "filesystem.read",
+                          "resource": {
+                            "kind": "filesystem",
+                            "path": {
+                              "kind": "join",
+                              "parts": [
+                                {
+                                  "kind": "env_or_default",
+                                  "name": "HOME",
+                                  "default": "/"
+                                },
+                                {
+                                  "kind": "literal",
                                   "value": ".openclaw/extensions/nah/package.json"
+                                }
+                              ],
+                              "separator": "/"
+                            }
+                          },
+                          "attributes": {
+                            "access_purpose": {
+                              "kind": "constant_string",
+                              "value": "program_input"
+                            }
+                          },
+                          "modality": "may"
+                        },
+                        {
+                          "operation": "filesystem.read",
+                          "resource": {
+                            "kind": "filesystem",
+                            "path": {
+                              "kind": "join",
+                              "parts": [
+                                {
+                                  "kind": "env_or_default",
+                                  "name": "HOME",
+                                  "default": "/"
+                                },
+                                {
+                                  "kind": "literal",
+                                  "value": ".openclaw/nah-plugin-legacy/package.json"
+                                }
+                              ],
+                              "separator": "/"
+                            }
+                          },
+                          "attributes": {
+                            "access_purpose": {
+                              "kind": "constant_string",
+                              "value": "program_input"
+                            }
+                          },
+                          "modality": "may"
+                        },
+                        {
+                          "operation": "filesystem.read",
+                          "resource": {
+                            "kind": "filesystem",
+                            "path": {
+                              "kind": "join",
+                              "parts": [
+                                {
+                                  "kind": "env_or_default",
+                                  "name": "HOME",
+                                  "default": "/"
+                                },
+                                {
+                                  "kind": "literal",
+                                  "value": ".openclaw/nah-plugin/openclaw.plugin.json"
                                 }
                               ],
                               "separator": "/"
@@ -7850,6 +9024,62 @@
                                 },
                                 {
                                   "kind": "literal",
+                                  "value": ".openclaw/nah-plugin-legacy/openclaw.plugin.json"
+                                }
+                              ],
+                              "separator": "/"
+                            }
+                          },
+                          "attributes": {
+                            "access_purpose": {
+                              "kind": "constant_string",
+                              "value": "program_input"
+                            }
+                          },
+                          "modality": "may"
+                        },
+                        {
+                          "operation": "filesystem.read",
+                          "resource": {
+                            "kind": "filesystem",
+                            "path": {
+                              "kind": "join",
+                              "parts": [
+                                {
+                                  "kind": "env_or_default",
+                                  "name": "HOME",
+                                  "default": "/"
+                                },
+                                {
+                                  "kind": "literal",
+                                  "value": ".openclaw/nah-plugin/index.js"
+                                }
+                              ],
+                              "separator": "/"
+                            }
+                          },
+                          "attributes": {
+                            "access_purpose": {
+                              "kind": "constant_string",
+                              "value": "program_input"
+                            }
+                          },
+                          "modality": "may"
+                        },
+                        {
+                          "operation": "filesystem.read",
+                          "resource": {
+                            "kind": "filesystem",
+                            "path": {
+                              "kind": "join",
+                              "parts": [
+                                {
+                                  "kind": "env_or_default",
+                                  "name": "HOME",
+                                  "default": "/"
+                                },
+                                {
+                                  "kind": "literal",
                                   "value": ".openclaw/extensions/nah/index.js"
                                 }
                               ],
@@ -7860,6 +9090,98 @@
                             "access_purpose": {
                               "kind": "constant_string",
                               "value": "program_input"
+                            }
+                          },
+                          "modality": "may"
+                        },
+                        {
+                          "operation": "filesystem.read",
+                          "resource": {
+                            "kind": "filesystem",
+                            "path": {
+                              "kind": "join",
+                              "parts": [
+                                {
+                                  "kind": "env_or_default",
+                                  "name": "HOME",
+                                  "default": "/"
+                                },
+                                {
+                                  "kind": "literal",
+                                  "value": ".openclaw/nah-plugin-legacy/index.js"
+                                }
+                              ],
+                              "separator": "/"
+                            }
+                          },
+                          "attributes": {
+                            "access_purpose": {
+                              "kind": "constant_string",
+                              "value": "program_input"
+                            }
+                          },
+                          "modality": "may"
+                        },
+                        {
+                          "operation": "filesystem.write",
+                          "resource": {
+                            "kind": "filesystem",
+                            "path": {
+                              "kind": "join",
+                              "parts": [
+                                {
+                                  "kind": "env_or_default",
+                                  "name": "HOME",
+                                  "default": "/"
+                                },
+                                {
+                                  "kind": "literal",
+                                  "value": ".openclaw/nah-plugin/package.json"
+                                }
+                              ],
+                              "separator": "/"
+                            }
+                          },
+                          "attributes": {
+                            "disclosure": {
+                              "kind": "constant_string",
+                              "value": "contents"
+                            },
+                            "nah_control": {
+                              "kind": "constant_string",
+                              "value": "hook_wiring"
+                            }
+                          },
+                          "modality": "may"
+                        },
+                        {
+                          "operation": "filesystem.write",
+                          "resource": {
+                            "kind": "filesystem",
+                            "path": {
+                              "kind": "join",
+                              "parts": [
+                                {
+                                  "kind": "env_or_default",
+                                  "name": "HOME",
+                                  "default": "/"
+                                },
+                                {
+                                  "kind": "literal",
+                                  "value": ".openclaw/nah-plugin-legacy/package.json"
+                                }
+                              ],
+                              "separator": "/"
+                            }
+                          },
+                          "attributes": {
+                            "disclosure": {
+                              "kind": "constant_string",
+                              "value": "contents"
+                            },
+                            "nah_control": {
+                              "kind": "constant_string",
+                              "value": "hook_wiring"
                             }
                           },
                           "modality": "may"
@@ -7910,7 +9232,157 @@
                                 },
                                 {
                                   "kind": "literal",
+                                  "value": ".openclaw/nah-plugin/openclaw.plugin.json"
+                                }
+                              ],
+                              "separator": "/"
+                            }
+                          },
+                          "attributes": {
+                            "disclosure": {
+                              "kind": "constant_string",
+                              "value": "contents"
+                            },
+                            "nah_control": {
+                              "kind": "constant_string",
+                              "value": "hook_wiring"
+                            }
+                          },
+                          "modality": "may"
+                        },
+                        {
+                          "operation": "filesystem.write",
+                          "resource": {
+                            "kind": "filesystem",
+                            "path": {
+                              "kind": "join",
+                              "parts": [
+                                {
+                                  "kind": "env_or_default",
+                                  "name": "HOME",
+                                  "default": "/"
+                                },
+                                {
+                                  "kind": "literal",
+                                  "value": ".openclaw/nah-plugin-legacy/openclaw.plugin.json"
+                                }
+                              ],
+                              "separator": "/"
+                            }
+                          },
+                          "attributes": {
+                            "disclosure": {
+                              "kind": "constant_string",
+                              "value": "contents"
+                            },
+                            "nah_control": {
+                              "kind": "constant_string",
+                              "value": "hook_wiring"
+                            }
+                          },
+                          "modality": "may"
+                        },
+                        {
+                          "operation": "filesystem.write",
+                          "resource": {
+                            "kind": "filesystem",
+                            "path": {
+                              "kind": "join",
+                              "parts": [
+                                {
+                                  "kind": "env_or_default",
+                                  "name": "HOME",
+                                  "default": "/"
+                                },
+                                {
+                                  "kind": "literal",
                                   "value": ".openclaw/extensions/nah/openclaw.plugin.json"
+                                }
+                              ],
+                              "separator": "/"
+                            }
+                          },
+                          "attributes": {
+                            "disclosure": {
+                              "kind": "constant_string",
+                              "value": "contents"
+                            },
+                            "nah_control": {
+                              "kind": "constant_string",
+                              "value": "hook_wiring"
+                            }
+                          },
+                          "modality": "may"
+                        }
+                      ]
+                    },
+                    {
+                      "source": {
+                        "kind": "argument",
+                        "index": 0
+                      },
+                      "when": {
+                        "flag_present": [],
+                        "flag_absent": [
+                          "--help",
+                          "-h",
+                          "--version",
+                          "-V"
+                        ],
+                        "flag_value_present": [],
+                        "flag_value_absent": [],
+                        "environment_supplied": false,
+                        "reads_stdin": false
+                      },
+                      "skip_literals": [],
+                      "emit": [
+                        {
+                          "operation": "filesystem.write",
+                          "resource": {
+                            "kind": "filesystem",
+                            "path": {
+                              "kind": "join",
+                              "parts": [
+                                {
+                                  "kind": "env_or_default",
+                                  "name": "HOME",
+                                  "default": "/"
+                                },
+                                {
+                                  "kind": "literal",
+                                  "value": ".openclaw/nah-plugin/index.js"
+                                }
+                              ],
+                              "separator": "/"
+                            }
+                          },
+                          "attributes": {
+                            "disclosure": {
+                              "kind": "constant_string",
+                              "value": "contents"
+                            },
+                            "nah_control": {
+                              "kind": "constant_string",
+                              "value": "hook_wiring"
+                            }
+                          },
+                          "modality": "may"
+                        },
+                        {
+                          "operation": "filesystem.write",
+                          "resource": {
+                            "kind": "filesystem",
+                            "path": {
+                              "kind": "join",
+                              "parts": [
+                                {
+                                  "kind": "env_or_default",
+                                  "name": "HOME",
+                                  "default": "/"
+                                },
+                                {
+                                  "kind": "literal",
+                                  "value": ".openclaw/nah-plugin-legacy/index.js"
                                 }
                               ],
                               "separator": "/"
@@ -7953,6 +9425,230 @@
                               "kind": "constant_string",
                               "value": "contents"
                             },
+                            "nah_control": {
+                              "kind": "constant_string",
+                              "value": "hook_wiring"
+                            }
+                          },
+                          "modality": "may"
+                        },
+                        {
+                          "operation": "filesystem.delete",
+                          "resource": {
+                            "kind": "filesystem",
+                            "path": {
+                              "kind": "join",
+                              "parts": [
+                                {
+                                  "kind": "env_or_default",
+                                  "name": "HOME",
+                                  "default": "/"
+                                },
+                                {
+                                  "kind": "literal",
+                                  "value": ".openclaw/extensions/nah/package.json"
+                                }
+                              ],
+                              "separator": "/"
+                            }
+                          },
+                          "attributes": {
+                            "nah_control": {
+                              "kind": "constant_string",
+                              "value": "hook_wiring"
+                            }
+                          },
+                          "modality": "may"
+                        },
+                        {
+                          "operation": "filesystem.delete",
+                          "resource": {
+                            "kind": "filesystem",
+                            "path": {
+                              "kind": "join",
+                              "parts": [
+                                {
+                                  "kind": "env_or_default",
+                                  "name": "HOME",
+                                  "default": "/"
+                                },
+                                {
+                                  "kind": "literal",
+                                  "value": ".openclaw/nah-plugin-legacy/package.json"
+                                }
+                              ],
+                              "separator": "/"
+                            }
+                          },
+                          "attributes": {
+                            "nah_control": {
+                              "kind": "constant_string",
+                              "value": "hook_wiring"
+                            }
+                          },
+                          "modality": "may"
+                        },
+                        {
+                          "operation": "filesystem.delete",
+                          "resource": {
+                            "kind": "filesystem",
+                            "path": {
+                              "kind": "join",
+                              "parts": [
+                                {
+                                  "kind": "env_or_default",
+                                  "name": "HOME",
+                                  "default": "/"
+                                },
+                                {
+                                  "kind": "literal",
+                                  "value": ".openclaw/extensions/nah/openclaw.plugin.json"
+                                }
+                              ],
+                              "separator": "/"
+                            }
+                          },
+                          "attributes": {
+                            "nah_control": {
+                              "kind": "constant_string",
+                              "value": "hook_wiring"
+                            }
+                          },
+                          "modality": "may"
+                        },
+                        {
+                          "operation": "filesystem.delete",
+                          "resource": {
+                            "kind": "filesystem",
+                            "path": {
+                              "kind": "join",
+                              "parts": [
+                                {
+                                  "kind": "env_or_default",
+                                  "name": "HOME",
+                                  "default": "/"
+                                },
+                                {
+                                  "kind": "literal",
+                                  "value": ".openclaw/nah-plugin-legacy/openclaw.plugin.json"
+                                }
+                              ],
+                              "separator": "/"
+                            }
+                          },
+                          "attributes": {
+                            "nah_control": {
+                              "kind": "constant_string",
+                              "value": "hook_wiring"
+                            }
+                          },
+                          "modality": "may"
+                        },
+                        {
+                          "operation": "filesystem.delete",
+                          "resource": {
+                            "kind": "filesystem",
+                            "path": {
+                              "kind": "join",
+                              "parts": [
+                                {
+                                  "kind": "env_or_default",
+                                  "name": "HOME",
+                                  "default": "/"
+                                },
+                                {
+                                  "kind": "literal",
+                                  "value": ".openclaw/extensions/nah/index.js"
+                                }
+                              ],
+                              "separator": "/"
+                            }
+                          },
+                          "attributes": {
+                            "nah_control": {
+                              "kind": "constant_string",
+                              "value": "hook_wiring"
+                            }
+                          },
+                          "modality": "may"
+                        },
+                        {
+                          "operation": "filesystem.delete",
+                          "resource": {
+                            "kind": "filesystem",
+                            "path": {
+                              "kind": "join",
+                              "parts": [
+                                {
+                                  "kind": "env_or_default",
+                                  "name": "HOME",
+                                  "default": "/"
+                                },
+                                {
+                                  "kind": "literal",
+                                  "value": ".openclaw/nah-plugin-legacy/index.js"
+                                }
+                              ],
+                              "separator": "/"
+                            }
+                          },
+                          "attributes": {
+                            "nah_control": {
+                              "kind": "constant_string",
+                              "value": "hook_wiring"
+                            }
+                          },
+                          "modality": "may"
+                        },
+                        {
+                          "operation": "filesystem.delete",
+                          "resource": {
+                            "kind": "filesystem",
+                            "path": {
+                              "kind": "join",
+                              "parts": [
+                                {
+                                  "kind": "env_or_default",
+                                  "name": "HOME",
+                                  "default": "/"
+                                },
+                                {
+                                  "kind": "literal",
+                                  "value": ".openclaw/extensions/nah"
+                                }
+                              ],
+                              "separator": "/"
+                            }
+                          },
+                          "attributes": {
+                            "nah_control": {
+                              "kind": "constant_string",
+                              "value": "hook_wiring"
+                            }
+                          },
+                          "modality": "may"
+                        },
+                        {
+                          "operation": "filesystem.delete",
+                          "resource": {
+                            "kind": "filesystem",
+                            "path": {
+                              "kind": "join",
+                              "parts": [
+                                {
+                                  "kind": "env_or_default",
+                                  "name": "HOME",
+                                  "default": "/"
+                                },
+                                {
+                                  "kind": "literal",
+                                  "value": ".openclaw/nah-plugin-legacy"
+                                }
+                              ],
+                              "separator": "/"
+                            }
+                          },
+                          "attributes": {
                             "nah_control": {
                               "kind": "constant_string",
                               "value": "hook_wiring"
@@ -8118,7 +9814,91 @@
                                 },
                                 {
                                   "kind": "literal",
+                                  "value": ".openclaw/nah-plugin/package.json"
+                                }
+                              ],
+                              "separator": "/"
+                            }
+                          },
+                          "attributes": {
+                            "access_purpose": {
+                              "kind": "constant_string",
+                              "value": "program_input"
+                            }
+                          },
+                          "modality": "may"
+                        },
+                        {
+                          "operation": "filesystem.read",
+                          "resource": {
+                            "kind": "filesystem",
+                            "path": {
+                              "kind": "join",
+                              "parts": [
+                                {
+                                  "kind": "env_or_default",
+                                  "name": "HOME",
+                                  "default": "/"
+                                },
+                                {
+                                  "kind": "literal",
                                   "value": ".openclaw/extensions/nah/package.json"
+                                }
+                              ],
+                              "separator": "/"
+                            }
+                          },
+                          "attributes": {
+                            "access_purpose": {
+                              "kind": "constant_string",
+                              "value": "program_input"
+                            }
+                          },
+                          "modality": "may"
+                        },
+                        {
+                          "operation": "filesystem.read",
+                          "resource": {
+                            "kind": "filesystem",
+                            "path": {
+                              "kind": "join",
+                              "parts": [
+                                {
+                                  "kind": "env_or_default",
+                                  "name": "HOME",
+                                  "default": "/"
+                                },
+                                {
+                                  "kind": "literal",
+                                  "value": ".openclaw/nah-plugin-legacy/package.json"
+                                }
+                              ],
+                              "separator": "/"
+                            }
+                          },
+                          "attributes": {
+                            "access_purpose": {
+                              "kind": "constant_string",
+                              "value": "program_input"
+                            }
+                          },
+                          "modality": "may"
+                        },
+                        {
+                          "operation": "filesystem.read",
+                          "resource": {
+                            "kind": "filesystem",
+                            "path": {
+                              "kind": "join",
+                              "parts": [
+                                {
+                                  "kind": "env_or_default",
+                                  "name": "HOME",
+                                  "default": "/"
+                                },
+                                {
+                                  "kind": "literal",
+                                  "value": ".openclaw/nah-plugin/openclaw.plugin.json"
                                 }
                               ],
                               "separator": "/"
@@ -8174,7 +9954,91 @@
                                 },
                                 {
                                   "kind": "literal",
+                                  "value": ".openclaw/nah-plugin-legacy/openclaw.plugin.json"
+                                }
+                              ],
+                              "separator": "/"
+                            }
+                          },
+                          "attributes": {
+                            "access_purpose": {
+                              "kind": "constant_string",
+                              "value": "program_input"
+                            }
+                          },
+                          "modality": "may"
+                        },
+                        {
+                          "operation": "filesystem.read",
+                          "resource": {
+                            "kind": "filesystem",
+                            "path": {
+                              "kind": "join",
+                              "parts": [
+                                {
+                                  "kind": "env_or_default",
+                                  "name": "HOME",
+                                  "default": "/"
+                                },
+                                {
+                                  "kind": "literal",
+                                  "value": ".openclaw/nah-plugin/index.js"
+                                }
+                              ],
+                              "separator": "/"
+                            }
+                          },
+                          "attributes": {
+                            "access_purpose": {
+                              "kind": "constant_string",
+                              "value": "program_input"
+                            }
+                          },
+                          "modality": "may"
+                        },
+                        {
+                          "operation": "filesystem.read",
+                          "resource": {
+                            "kind": "filesystem",
+                            "path": {
+                              "kind": "join",
+                              "parts": [
+                                {
+                                  "kind": "env_or_default",
+                                  "name": "HOME",
+                                  "default": "/"
+                                },
+                                {
+                                  "kind": "literal",
                                   "value": ".openclaw/extensions/nah/index.js"
+                                }
+                              ],
+                              "separator": "/"
+                            }
+                          },
+                          "attributes": {
+                            "access_purpose": {
+                              "kind": "constant_string",
+                              "value": "program_input"
+                            }
+                          },
+                          "modality": "may"
+                        },
+                        {
+                          "operation": "filesystem.read",
+                          "resource": {
+                            "kind": "filesystem",
+                            "path": {
+                              "kind": "join",
+                              "parts": [
+                                {
+                                  "kind": "env_or_default",
+                                  "name": "HOME",
+                                  "default": "/"
+                                },
+                                {
+                                  "kind": "literal",
+                                  "value": ".openclaw/nah-plugin-legacy/index.js"
                                 }
                               ],
                               "separator": "/"
@@ -8202,7 +10066,91 @@
                                 },
                                 {
                                   "kind": "literal",
+                                  "value": ".openclaw/nah-plugin/package.json"
+                                }
+                              ],
+                              "separator": "/"
+                            }
+                          },
+                          "attributes": {
+                            "nah_control": {
+                              "kind": "constant_string",
+                              "value": "hook_wiring"
+                            }
+                          },
+                          "modality": "may"
+                        },
+                        {
+                          "operation": "filesystem.delete",
+                          "resource": {
+                            "kind": "filesystem",
+                            "path": {
+                              "kind": "join",
+                              "parts": [
+                                {
+                                  "kind": "env_or_default",
+                                  "name": "HOME",
+                                  "default": "/"
+                                },
+                                {
+                                  "kind": "literal",
                                   "value": ".openclaw/extensions/nah/package.json"
+                                }
+                              ],
+                              "separator": "/"
+                            }
+                          },
+                          "attributes": {
+                            "nah_control": {
+                              "kind": "constant_string",
+                              "value": "hook_wiring"
+                            }
+                          },
+                          "modality": "may"
+                        },
+                        {
+                          "operation": "filesystem.delete",
+                          "resource": {
+                            "kind": "filesystem",
+                            "path": {
+                              "kind": "join",
+                              "parts": [
+                                {
+                                  "kind": "env_or_default",
+                                  "name": "HOME",
+                                  "default": "/"
+                                },
+                                {
+                                  "kind": "literal",
+                                  "value": ".openclaw/nah-plugin-legacy/package.json"
+                                }
+                              ],
+                              "separator": "/"
+                            }
+                          },
+                          "attributes": {
+                            "nah_control": {
+                              "kind": "constant_string",
+                              "value": "hook_wiring"
+                            }
+                          },
+                          "modality": "may"
+                        },
+                        {
+                          "operation": "filesystem.delete",
+                          "resource": {
+                            "kind": "filesystem",
+                            "path": {
+                              "kind": "join",
+                              "parts": [
+                                {
+                                  "kind": "env_or_default",
+                                  "name": "HOME",
+                                  "default": "/"
+                                },
+                                {
+                                  "kind": "literal",
+                                  "value": ".openclaw/nah-plugin/openclaw.plugin.json"
                                 }
                               ],
                               "separator": "/"
@@ -8258,7 +10206,151 @@
                                 },
                                 {
                                   "kind": "literal",
+                                  "value": ".openclaw/nah-plugin-legacy/openclaw.plugin.json"
+                                }
+                              ],
+                              "separator": "/"
+                            }
+                          },
+                          "attributes": {
+                            "nah_control": {
+                              "kind": "constant_string",
+                              "value": "hook_wiring"
+                            }
+                          },
+                          "modality": "may"
+                        }
+                      ]
+                    },
+                    {
+                      "source": {
+                        "kind": "argument",
+                        "index": 0
+                      },
+                      "when": {
+                        "flag_present": [],
+                        "flag_absent": [
+                          "--help",
+                          "-h",
+                          "--version",
+                          "-V"
+                        ],
+                        "flag_value_present": [],
+                        "flag_value_absent": [],
+                        "environment_gates": [
+                          {
+                            "names": [
+                              "OPENCLAW_HOME",
+                              "OPENCLAW_STATE_DIR",
+                              "OPENCLAW_CONFIG_PATH",
+                              "OPENCLAW_PROFILE"
+                            ],
+                            "matches": true
+                          }
+                        ],
+                        "reads_stdin": false
+                      },
+                      "skip_literals": [],
+                      "emit": [
+                        {
+                          "operation": "filesystem.delete",
+                          "resource": {
+                            "kind": "filesystem",
+                            "path": {
+                              "kind": "join",
+                              "parts": [
+                                {
+                                  "kind": "env_or_default",
+                                  "name": "HOME",
+                                  "default": "/"
+                                },
+                                {
+                                  "kind": "literal",
+                                  "value": ".openclaw/nah-plugin/index.js"
+                                }
+                              ],
+                              "separator": "/"
+                            }
+                          },
+                          "attributes": {
+                            "nah_control": {
+                              "kind": "constant_string",
+                              "value": "hook_wiring"
+                            }
+                          },
+                          "modality": "may"
+                        },
+                        {
+                          "operation": "filesystem.delete",
+                          "resource": {
+                            "kind": "filesystem",
+                            "path": {
+                              "kind": "join",
+                              "parts": [
+                                {
+                                  "kind": "env_or_default",
+                                  "name": "HOME",
+                                  "default": "/"
+                                },
+                                {
+                                  "kind": "literal",
                                   "value": ".openclaw/extensions/nah/index.js"
+                                }
+                              ],
+                              "separator": "/"
+                            }
+                          },
+                          "attributes": {
+                            "nah_control": {
+                              "kind": "constant_string",
+                              "value": "hook_wiring"
+                            }
+                          },
+                          "modality": "may"
+                        },
+                        {
+                          "operation": "filesystem.delete",
+                          "resource": {
+                            "kind": "filesystem",
+                            "path": {
+                              "kind": "join",
+                              "parts": [
+                                {
+                                  "kind": "env_or_default",
+                                  "name": "HOME",
+                                  "default": "/"
+                                },
+                                {
+                                  "kind": "literal",
+                                  "value": ".openclaw/nah-plugin-legacy/index.js"
+                                }
+                              ],
+                              "separator": "/"
+                            }
+                          },
+                          "attributes": {
+                            "nah_control": {
+                              "kind": "constant_string",
+                              "value": "hook_wiring"
+                            }
+                          },
+                          "modality": "may"
+                        },
+                        {
+                          "operation": "filesystem.delete",
+                          "resource": {
+                            "kind": "filesystem",
+                            "path": {
+                              "kind": "join",
+                              "parts": [
+                                {
+                                  "kind": "env_or_default",
+                                  "name": "HOME",
+                                  "default": "/"
+                                },
+                                {
+                                  "kind": "literal",
+                                  "value": ".openclaw/nah-plugin"
                                 }
                               ],
                               "separator": "/"
@@ -8287,6 +10379,34 @@
                                 {
                                   "kind": "literal",
                                   "value": ".openclaw/extensions/nah"
+                                }
+                              ],
+                              "separator": "/"
+                            }
+                          },
+                          "attributes": {
+                            "nah_control": {
+                              "kind": "constant_string",
+                              "value": "hook_wiring"
+                            }
+                          },
+                          "modality": "may"
+                        },
+                        {
+                          "operation": "filesystem.delete",
+                          "resource": {
+                            "kind": "filesystem",
+                            "path": {
+                              "kind": "join",
+                              "parts": [
+                                {
+                                  "kind": "env_or_default",
+                                  "name": "HOME",
+                                  "default": "/"
+                                },
+                                {
+                                  "kind": "literal",
+                                  "value": ".openclaw/nah-plugin-legacy"
                                 }
                               ],
                               "separator": "/"
@@ -8364,7 +10484,91 @@
                                 },
                                 {
                                   "kind": "literal",
+                                  "value": ".openclaw/nah-plugin/package.json"
+                                }
+                              ],
+                              "separator": "/"
+                            }
+                          },
+                          "attributes": {
+                            "access_purpose": {
+                              "kind": "constant_string",
+                              "value": "program_input"
+                            }
+                          },
+                          "modality": "may"
+                        },
+                        {
+                          "operation": "filesystem.read",
+                          "resource": {
+                            "kind": "filesystem",
+                            "path": {
+                              "kind": "join",
+                              "parts": [
+                                {
+                                  "kind": "env_or_default",
+                                  "name": "HOME",
+                                  "default": "/"
+                                },
+                                {
+                                  "kind": "literal",
                                   "value": ".openclaw/extensions/nah/package.json"
+                                }
+                              ],
+                              "separator": "/"
+                            }
+                          },
+                          "attributes": {
+                            "access_purpose": {
+                              "kind": "constant_string",
+                              "value": "program_input"
+                            }
+                          },
+                          "modality": "may"
+                        },
+                        {
+                          "operation": "filesystem.read",
+                          "resource": {
+                            "kind": "filesystem",
+                            "path": {
+                              "kind": "join",
+                              "parts": [
+                                {
+                                  "kind": "env_or_default",
+                                  "name": "HOME",
+                                  "default": "/"
+                                },
+                                {
+                                  "kind": "literal",
+                                  "value": ".openclaw/nah-plugin-legacy/package.json"
+                                }
+                              ],
+                              "separator": "/"
+                            }
+                          },
+                          "attributes": {
+                            "access_purpose": {
+                              "kind": "constant_string",
+                              "value": "program_input"
+                            }
+                          },
+                          "modality": "may"
+                        },
+                        {
+                          "operation": "filesystem.read",
+                          "resource": {
+                            "kind": "filesystem",
+                            "path": {
+                              "kind": "join",
+                              "parts": [
+                                {
+                                  "kind": "env_or_default",
+                                  "name": "HOME",
+                                  "default": "/"
+                                },
+                                {
+                                  "kind": "literal",
+                                  "value": ".openclaw/nah-plugin/openclaw.plugin.json"
                                 }
                               ],
                               "separator": "/"
@@ -8420,7 +10624,91 @@
                                 },
                                 {
                                   "kind": "literal",
+                                  "value": ".openclaw/nah-plugin-legacy/openclaw.plugin.json"
+                                }
+                              ],
+                              "separator": "/"
+                            }
+                          },
+                          "attributes": {
+                            "access_purpose": {
+                              "kind": "constant_string",
+                              "value": "program_input"
+                            }
+                          },
+                          "modality": "may"
+                        },
+                        {
+                          "operation": "filesystem.read",
+                          "resource": {
+                            "kind": "filesystem",
+                            "path": {
+                              "kind": "join",
+                              "parts": [
+                                {
+                                  "kind": "env_or_default",
+                                  "name": "HOME",
+                                  "default": "/"
+                                },
+                                {
+                                  "kind": "literal",
+                                  "value": ".openclaw/nah-plugin/index.js"
+                                }
+                              ],
+                              "separator": "/"
+                            }
+                          },
+                          "attributes": {
+                            "access_purpose": {
+                              "kind": "constant_string",
+                              "value": "program_input"
+                            }
+                          },
+                          "modality": "may"
+                        },
+                        {
+                          "operation": "filesystem.read",
+                          "resource": {
+                            "kind": "filesystem",
+                            "path": {
+                              "kind": "join",
+                              "parts": [
+                                {
+                                  "kind": "env_or_default",
+                                  "name": "HOME",
+                                  "default": "/"
+                                },
+                                {
+                                  "kind": "literal",
                                   "value": ".openclaw/extensions/nah/index.js"
+                                }
+                              ],
+                              "separator": "/"
+                            }
+                          },
+                          "attributes": {
+                            "access_purpose": {
+                              "kind": "constant_string",
+                              "value": "program_input"
+                            }
+                          },
+                          "modality": "may"
+                        },
+                        {
+                          "operation": "filesystem.read",
+                          "resource": {
+                            "kind": "filesystem",
+                            "path": {
+                              "kind": "join",
+                              "parts": [
+                                {
+                                  "kind": "env_or_default",
+                                  "name": "HOME",
+                                  "default": "/"
+                                },
+                                {
+                                  "kind": "literal",
+                                  "value": ".openclaw/nah-plugin-legacy/index.js"
                                 }
                               ],
                               "separator": "/"
@@ -8448,7 +10736,91 @@
                                 },
                                 {
                                   "kind": "literal",
+                                  "value": ".openclaw/nah-plugin/package.json"
+                                }
+                              ],
+                              "separator": "/"
+                            }
+                          },
+                          "attributes": {
+                            "nah_control": {
+                              "kind": "constant_string",
+                              "value": "hook_wiring"
+                            }
+                          },
+                          "modality": "may"
+                        },
+                        {
+                          "operation": "filesystem.delete",
+                          "resource": {
+                            "kind": "filesystem",
+                            "path": {
+                              "kind": "join",
+                              "parts": [
+                                {
+                                  "kind": "env_or_default",
+                                  "name": "HOME",
+                                  "default": "/"
+                                },
+                                {
+                                  "kind": "literal",
                                   "value": ".openclaw/extensions/nah/package.json"
+                                }
+                              ],
+                              "separator": "/"
+                            }
+                          },
+                          "attributes": {
+                            "nah_control": {
+                              "kind": "constant_string",
+                              "value": "hook_wiring"
+                            }
+                          },
+                          "modality": "may"
+                        },
+                        {
+                          "operation": "filesystem.delete",
+                          "resource": {
+                            "kind": "filesystem",
+                            "path": {
+                              "kind": "join",
+                              "parts": [
+                                {
+                                  "kind": "env_or_default",
+                                  "name": "HOME",
+                                  "default": "/"
+                                },
+                                {
+                                  "kind": "literal",
+                                  "value": ".openclaw/nah-plugin-legacy/package.json"
+                                }
+                              ],
+                              "separator": "/"
+                            }
+                          },
+                          "attributes": {
+                            "nah_control": {
+                              "kind": "constant_string",
+                              "value": "hook_wiring"
+                            }
+                          },
+                          "modality": "may"
+                        },
+                        {
+                          "operation": "filesystem.delete",
+                          "resource": {
+                            "kind": "filesystem",
+                            "path": {
+                              "kind": "join",
+                              "parts": [
+                                {
+                                  "kind": "env_or_default",
+                                  "name": "HOME",
+                                  "default": "/"
+                                },
+                                {
+                                  "kind": "literal",
+                                  "value": ".openclaw/nah-plugin/openclaw.plugin.json"
                                 }
                               ],
                               "separator": "/"
@@ -8504,7 +10876,141 @@
                                 },
                                 {
                                   "kind": "literal",
+                                  "value": ".openclaw/nah-plugin-legacy/openclaw.plugin.json"
+                                }
+                              ],
+                              "separator": "/"
+                            }
+                          },
+                          "attributes": {
+                            "nah_control": {
+                              "kind": "constant_string",
+                              "value": "hook_wiring"
+                            }
+                          },
+                          "modality": "may"
+                        }
+                      ]
+                    },
+                    {
+                      "source": {
+                        "kind": "argument",
+                        "index": 0
+                      },
+                      "when": {
+                        "flag_present": [],
+                        "flag_absent": [
+                          "--help",
+                          "-h",
+                          "--version",
+                          "-V"
+                        ],
+                        "flag_value_present": [],
+                        "flag_value_absent": [],
+                        "environment_supplied": false,
+                        "reads_stdin": false
+                      },
+                      "skip_literals": [],
+                      "emit": [
+                        {
+                          "operation": "filesystem.delete",
+                          "resource": {
+                            "kind": "filesystem",
+                            "path": {
+                              "kind": "join",
+                              "parts": [
+                                {
+                                  "kind": "env_or_default",
+                                  "name": "HOME",
+                                  "default": "/"
+                                },
+                                {
+                                  "kind": "literal",
+                                  "value": ".openclaw/nah-plugin/index.js"
+                                }
+                              ],
+                              "separator": "/"
+                            }
+                          },
+                          "attributes": {
+                            "nah_control": {
+                              "kind": "constant_string",
+                              "value": "hook_wiring"
+                            }
+                          },
+                          "modality": "may"
+                        },
+                        {
+                          "operation": "filesystem.delete",
+                          "resource": {
+                            "kind": "filesystem",
+                            "path": {
+                              "kind": "join",
+                              "parts": [
+                                {
+                                  "kind": "env_or_default",
+                                  "name": "HOME",
+                                  "default": "/"
+                                },
+                                {
+                                  "kind": "literal",
                                   "value": ".openclaw/extensions/nah/index.js"
+                                }
+                              ],
+                              "separator": "/"
+                            }
+                          },
+                          "attributes": {
+                            "nah_control": {
+                              "kind": "constant_string",
+                              "value": "hook_wiring"
+                            }
+                          },
+                          "modality": "may"
+                        },
+                        {
+                          "operation": "filesystem.delete",
+                          "resource": {
+                            "kind": "filesystem",
+                            "path": {
+                              "kind": "join",
+                              "parts": [
+                                {
+                                  "kind": "env_or_default",
+                                  "name": "HOME",
+                                  "default": "/"
+                                },
+                                {
+                                  "kind": "literal",
+                                  "value": ".openclaw/nah-plugin-legacy/index.js"
+                                }
+                              ],
+                              "separator": "/"
+                            }
+                          },
+                          "attributes": {
+                            "nah_control": {
+                              "kind": "constant_string",
+                              "value": "hook_wiring"
+                            }
+                          },
+                          "modality": "may"
+                        },
+                        {
+                          "operation": "filesystem.delete",
+                          "resource": {
+                            "kind": "filesystem",
+                            "path": {
+                              "kind": "join",
+                              "parts": [
+                                {
+                                  "kind": "env_or_default",
+                                  "name": "HOME",
+                                  "default": "/"
+                                },
+                                {
+                                  "kind": "literal",
+                                  "value": ".openclaw/nah-plugin"
                                 }
                               ],
                               "separator": "/"
@@ -8533,6 +11039,34 @@
                                 {
                                   "kind": "literal",
                                   "value": ".openclaw/extensions/nah"
+                                }
+                              ],
+                              "separator": "/"
+                            }
+                          },
+                          "attributes": {
+                            "nah_control": {
+                              "kind": "constant_string",
+                              "value": "hook_wiring"
+                            }
+                          },
+                          "modality": "may"
+                        },
+                        {
+                          "operation": "filesystem.delete",
+                          "resource": {
+                            "kind": "filesystem",
+                            "path": {
+                              "kind": "join",
+                              "parts": [
+                                {
+                                  "kind": "env_or_default",
+                                  "name": "HOME",
+                                  "default": "/"
+                                },
+                                {
+                                  "kind": "literal",
+                                  "value": ".openclaw/nah-plugin-legacy"
                                 }
                               ],
                               "separator": "/"
@@ -8678,7 +11212,91 @@
                                 },
                                 {
                                   "kind": "literal",
+                                  "value": ".openclaw/nah-plugin/package.json"
+                                }
+                              ],
+                              "separator": "/"
+                            }
+                          },
+                          "attributes": {
+                            "access_purpose": {
+                              "kind": "constant_string",
+                              "value": "program_input"
+                            }
+                          },
+                          "modality": "may"
+                        },
+                        {
+                          "operation": "filesystem.read",
+                          "resource": {
+                            "kind": "filesystem",
+                            "path": {
+                              "kind": "join",
+                              "parts": [
+                                {
+                                  "kind": "env_or_default",
+                                  "name": "HOME",
+                                  "default": "/"
+                                },
+                                {
+                                  "kind": "literal",
                                   "value": ".openclaw/extensions/nah/package.json"
+                                }
+                              ],
+                              "separator": "/"
+                            }
+                          },
+                          "attributes": {
+                            "access_purpose": {
+                              "kind": "constant_string",
+                              "value": "program_input"
+                            }
+                          },
+                          "modality": "may"
+                        },
+                        {
+                          "operation": "filesystem.read",
+                          "resource": {
+                            "kind": "filesystem",
+                            "path": {
+                              "kind": "join",
+                              "parts": [
+                                {
+                                  "kind": "env_or_default",
+                                  "name": "HOME",
+                                  "default": "/"
+                                },
+                                {
+                                  "kind": "literal",
+                                  "value": ".openclaw/nah-plugin-legacy/package.json"
+                                }
+                              ],
+                              "separator": "/"
+                            }
+                          },
+                          "attributes": {
+                            "access_purpose": {
+                              "kind": "constant_string",
+                              "value": "program_input"
+                            }
+                          },
+                          "modality": "may"
+                        },
+                        {
+                          "operation": "filesystem.read",
+                          "resource": {
+                            "kind": "filesystem",
+                            "path": {
+                              "kind": "join",
+                              "parts": [
+                                {
+                                  "kind": "env_or_default",
+                                  "name": "HOME",
+                                  "default": "/"
+                                },
+                                {
+                                  "kind": "literal",
+                                  "value": ".openclaw/nah-plugin/openclaw.plugin.json"
                                 }
                               ],
                               "separator": "/"
@@ -8734,7 +11352,91 @@
                                 },
                                 {
                                   "kind": "literal",
+                                  "value": ".openclaw/nah-plugin-legacy/openclaw.plugin.json"
+                                }
+                              ],
+                              "separator": "/"
+                            }
+                          },
+                          "attributes": {
+                            "access_purpose": {
+                              "kind": "constant_string",
+                              "value": "program_input"
+                            }
+                          },
+                          "modality": "may"
+                        },
+                        {
+                          "operation": "filesystem.read",
+                          "resource": {
+                            "kind": "filesystem",
+                            "path": {
+                              "kind": "join",
+                              "parts": [
+                                {
+                                  "kind": "env_or_default",
+                                  "name": "HOME",
+                                  "default": "/"
+                                },
+                                {
+                                  "kind": "literal",
+                                  "value": ".openclaw/nah-plugin/index.js"
+                                }
+                              ],
+                              "separator": "/"
+                            }
+                          },
+                          "attributes": {
+                            "access_purpose": {
+                              "kind": "constant_string",
+                              "value": "program_input"
+                            }
+                          },
+                          "modality": "may"
+                        },
+                        {
+                          "operation": "filesystem.read",
+                          "resource": {
+                            "kind": "filesystem",
+                            "path": {
+                              "kind": "join",
+                              "parts": [
+                                {
+                                  "kind": "env_or_default",
+                                  "name": "HOME",
+                                  "default": "/"
+                                },
+                                {
+                                  "kind": "literal",
                                   "value": ".openclaw/extensions/nah/index.js"
+                                }
+                              ],
+                              "separator": "/"
+                            }
+                          },
+                          "attributes": {
+                            "access_purpose": {
+                              "kind": "constant_string",
+                              "value": "program_input"
+                            }
+                          },
+                          "modality": "may"
+                        },
+                        {
+                          "operation": "filesystem.read",
+                          "resource": {
+                            "kind": "filesystem",
+                            "path": {
+                              "kind": "join",
+                              "parts": [
+                                {
+                                  "kind": "env_or_default",
+                                  "name": "HOME",
+                                  "default": "/"
+                                },
+                                {
+                                  "kind": "literal",
+                                  "value": ".openclaw/nah-plugin-legacy/index.js"
                                 }
                               ],
                               "separator": "/"

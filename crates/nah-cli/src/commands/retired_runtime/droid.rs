@@ -1,4 +1,4 @@
-//! Removes the Factory Droid hook handlers of Nah 1.x from each Factory
+//! Inspects and removes the Factory Droid hook handlers of Nah 1.x from each Factory
 //! file they may be in.
 
 use std::path::{Path, PathBuf};
@@ -31,19 +31,20 @@ pub(super) fn uninstall() -> Result<RuntimeMutation, String> {
     ))
 }
 
+/// Whether Nah's own old wiring is present, without changing configuration.
+pub(super) fn droid_hook_status(home: &AbsolutePath) -> Result<bool, String> {
+    let paths = DroidHookPaths::new(home);
+    let mut present = false;
+    for (_, mut config) in load_droid_configs(&paths)? {
+        present |= remove_owned_droid_handlers(&mut config, &EVENTS)?;
+    }
+    Ok(present)
+}
+
 fn uninstall_droid_hook(home: &AbsolutePath) -> Result<PathBuf, String> {
     let paths = DroidHookPaths::new(home);
     let lock = acquire_hook_lock(&paths.lock, &DROID_HOOK_LOCK_ERRORS)?;
-    reject_droid_hook_symlinks(&paths)?;
-    let mut configs = [
-        &paths.hooks,
-        &paths.legacy_settings,
-        &paths.legacy_nested_hooks,
-    ]
-    .into_iter()
-    .filter(|path| path.exists())
-    .map(|path| load_droid_settings(path).map(|config| (path, config)))
-    .collect::<Result<Vec<_>, _>>()?;
+    let mut configs = load_droid_configs(&paths)?;
     for (path, config) in &mut configs {
         if remove_owned_droid_handlers(config, &EVENTS)? {
             save_droid_settings(path, config)?;
@@ -51,6 +52,20 @@ fn uninstall_droid_hook(home: &AbsolutePath) -> Result<PathBuf, String> {
     }
     drop(lock);
     Ok(paths.hooks)
+}
+
+/// Reads every location the 1.x uninstaller checks, before removing handlers.
+fn load_droid_configs(paths: &DroidHookPaths) -> Result<Vec<(&Path, Value)>, String> {
+    reject_droid_hook_symlinks(paths)?;
+    [
+        paths.hooks.as_path(),
+        paths.legacy_settings.as_path(),
+        paths.legacy_nested_hooks.as_path(),
+    ]
+    .into_iter()
+    .filter(|path| path.exists())
+    .map(|path| load_droid_settings(path).map(|config| (path, config)))
+    .collect()
 }
 
 struct DroidHookPaths {

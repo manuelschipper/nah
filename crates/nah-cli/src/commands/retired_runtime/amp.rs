@@ -1,4 +1,4 @@
-//! Removes the Amp system plugin of Nah 1.x.
+//! Inspects and removes the Amp system plugin of Nah 1.x.
 
 use std::path::PathBuf;
 
@@ -20,37 +20,46 @@ pub(super) fn uninstall() -> Result<RuntimeMutation, String> {
     Ok(RuntimeMutation::new(false, "Amp plugin", path, None))
 }
 
+/// Whether Nah's own old wiring is present, without changing configuration.
+pub(super) fn amp_hook_status(home: &AbsolutePath) -> Result<bool, String> {
+    owned_amp_plugin_present(&AmpHookPaths::new(home))
+}
+
 fn uninstall_amp_plugin(home: &AbsolutePath) -> Result<PathBuf, String> {
     let paths = AmpHookPaths::new(home);
     let lock = acquire_hook_lock(&paths.lock, &AMP_HOOK_LOCK_ERRORS)?;
-    reject_amp_hook_symlinks(&paths)?;
-    match std::fs::read(&paths.plugin) {
-        Ok(bytes) if is_owned_amp_plugin(&bytes) => {
-            std::fs::remove_file(&paths.plugin).map_err(|_| "amp-plugin-remove-failed")?;
-            if let Some(parent) = paths.plugin.parent() {
-                sync_parent_directory(parent).map_err(|_| "amp-plugin-sync-failed".to_owned())?;
-                match std::fs::remove_dir(parent) {
-                    Ok(()) => {
-                        if let Some(config) = parent.parent() {
-                            sync_parent_directory(config)
-                                .map_err(|_| "amp-plugin-sync-failed".to_owned())?;
-                        }
+    if owned_amp_plugin_present(&paths)? {
+        std::fs::remove_file(&paths.plugin).map_err(|_| "amp-plugin-remove-failed")?;
+        if let Some(parent) = paths.plugin.parent() {
+            sync_parent_directory(parent).map_err(|_| "amp-plugin-sync-failed".to_owned())?;
+            match std::fs::remove_dir(parent) {
+                Ok(()) => {
+                    if let Some(config) = parent.parent() {
+                        sync_parent_directory(config)
+                            .map_err(|_| "amp-plugin-sync-failed".to_owned())?;
                     }
-                    Err(error)
-                        if matches!(
-                            error.kind(),
-                            std::io::ErrorKind::DirectoryNotEmpty | std::io::ErrorKind::NotFound
-                        ) => {}
-                    Err(_) => return Err("amp-plugin-remove-failed".into()),
                 }
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::DirectoryNotEmpty | std::io::ErrorKind::NotFound
+                    ) => {}
+                Err(_) => return Err("amp-plugin-remove-failed".into()),
             }
         }
-        Ok(_) => return Err("amp-plugin-not-owned".into()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(_) => return Err("amp-plugin-read-failed".into()),
     }
     drop(lock);
     Ok(paths.plugin)
+}
+
+fn owned_amp_plugin_present(paths: &AmpHookPaths) -> Result<bool, String> {
+    reject_amp_hook_symlinks(paths)?;
+    match std::fs::read(&paths.plugin) {
+        Ok(bytes) if is_owned_amp_plugin(&bytes) => Ok(true),
+        Ok(_) => Err("amp-plugin-not-owned".into()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(_) => Err("amp-plugin-read-failed".into()),
+    }
 }
 
 struct AmpHookPaths {

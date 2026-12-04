@@ -150,6 +150,107 @@ fn unified_null_side_hunk_lines_fail_closed() {
     }
 }
 
+// A guessed postimage can misjudge an edit to a configuration file. Require
+// complete exact context in order, and retain only fragment evidence when the
+// old lines have no unique position.
+#[test]
+fn apply_patch_reconstructs_only_exact_ordered_hunks() {
+    use effinterp_engine::{SourcePurpose, SourceRequest, SourceResolver, SourceResponse};
+    use effinterp_proto::{AttrValue, FilePatchArgs, PatchFormat};
+
+    struct Source<'a>(&'a str);
+    impl SourceResolver for Source<'_> {
+        fn resolve(&self, request: SourceRequest<'_>) -> SourceResponse {
+            assert_eq!(request.path, "/work/config.txt");
+            assert_eq!(request.purpose, SourcePurpose::InvocationInput);
+            SourceResponse::Source(self.0.as_bytes().to_vec())
+        }
+
+        fn siblings(&self, _: &str) -> Option<Vec<String>> {
+            None
+        }
+    }
+    let text = concat!(
+        "*** Begin Patch\n",
+        "*** Update File: /work/config.txt\n",
+        "@@ heading\n",
+        "-old\n",
+        "+new\n",
+        " middle\n",
+        "@@\n",
+        "-tail\n",
+        "+last\n",
+        "*** End of File\n",
+        "*** End Patch\n",
+    );
+    let subject = Subject::ToolCall {
+        call: ToolCall::FilePatch(FilePatchArgs {
+            format: PatchFormat::ApplyPatch,
+            text: text.into(),
+        }),
+        cwd: Some("/work".into()),
+        context: HostContext::default(),
+    };
+    for (original, expected) in [
+        (
+            "untouched\nheading\nold\nmiddle\ntail\n",
+            Some("untouched\nheading\nnew\nmiddle\nlast\n"),
+        ),
+        ("heading\nold\nmiddle\nold\nmiddle\ntail\n", None),
+        ("heading\nchanged\nmiddle\ntail\n", None),
+        ("heading\nold\nmiddle\ntail\nextra\n", None),
+    ] {
+        let plan = Engine::new()
+            .analyze_with_resolver(&subject, &Source(original))
+            .unwrap();
+        let write = &plan.effects[0];
+        assert_eq!(write.operation.0, "filesystem.write");
+        assert_eq!(
+            write.attributes.get("resulting_content"),
+            expected.map(|text| AttrValue::String(text.into())).as_ref()
+        );
+        assert!(write.attributes.contains_key("written_content"));
+    }
+
+    // A one-line edit with generous unchanged context must not exhaust the
+    // shared budget on an ordinary 2,000-line file of distinct lines.
+    let original = (0..2000)
+        .map(|n| format!("line {n:04}\n"))
+        .collect::<String>();
+    let context = (990..1000)
+        .map(|n| format!(" line {n:04}\n"))
+        .collect::<String>();
+    let suffix = (1001..1012)
+        .map(|n| format!(" line {n:04}\n"))
+        .collect::<String>();
+    let text = format!(
+        "*** Begin Patch\n*** Update File: /work/config.txt\n@@\n{context}-line 1000\n+updated 1000\n{suffix}*** End Patch\n"
+    );
+    let subject = Subject::ToolCall {
+        call: ToolCall::FilePatch(FilePatchArgs {
+            format: PatchFormat::ApplyPatch,
+            text,
+        }),
+        cwd: Some("/work".into()),
+        context: HostContext::default(),
+    };
+    let plan = Engine::new()
+        .analyze_with_resolver(&subject, &Source(&original))
+        .unwrap();
+    assert_eq!(
+        plan.effects[0].attributes.get("resulting_content"),
+        Some(&AttrValue::String(
+            original.replace("line 1000", "updated 1000")
+        ))
+    );
+    assert!(
+        plan.coverage
+            .0
+            .values()
+            .all(|claim| claim.level == CoverageLevel::Full)
+    );
+}
+
 #[test]
 fn apply_patch_empty_add_is_a_valid_creation() {
     let patch = "*** Begin Patch\n*** Add File: empty.txt\n*** End Patch\n";

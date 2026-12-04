@@ -29,8 +29,8 @@ EOF
     as_operator_sudo $NAH hook "$RUNTIME" install --managed
   expect_refusal "1-unknown-user-refused" managed-user-unknown \
     as_operator_sudo $NAH hook "$RUNTIME" install --managed --user no-such-account
-  expect_refusal "1-cursor-unsupported" managed-unsupported-runtime \
-    as_operator_sudo $NAH hook cursor install --managed --user agent
+  expect_refusal "1-grok-unsupported" managed-unsupported-runtime \
+    as_operator_sudo $NAH hook grok install --managed --user agent
   expect_refusal "1-pi-unsupported" managed-unsupported-runtime \
     as_operator_sudo $NAH hook pi install --managed --user agent
   not_run "1-wsl-unsupported" "managed-wsl-unsupported needs WSL; it is unit-tested only (shared_refusals_come_in_order in commands/managed_installation.rs)"

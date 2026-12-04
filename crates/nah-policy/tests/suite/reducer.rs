@@ -20,6 +20,7 @@ fn full_and_partial_coverage_both_delegate_when_no_guard_blocks() {
         &policy,
         EnforcementMode::Normal,
         false,
+        &support::bare_operator_command,
     )
     .unwrap();
     assert_eq!(full_decision.verdict(), Verdict::Delegate);
@@ -34,6 +35,7 @@ fn full_and_partial_coverage_both_delegate_when_no_guard_blocks() {
         &policy,
         EnforcementMode::Normal,
         false,
+        &support::bare_operator_command,
     )
     .unwrap();
     assert_eq!(partial_decision.verdict(), Verdict::Delegate);
@@ -66,6 +68,7 @@ fn a_guard_witness_stands_beside_an_unrelated_gap() {
         &policy,
         EnforcementMode::Normal,
         false,
+        &support::bare_operator_command,
     )
     .unwrap();
     assert_eq!(core.verdict(), Verdict::Block);
@@ -100,6 +103,7 @@ fn a_part_blocks_while_its_rule_is_on_and_each_rule_is_attributed_once() {
             &settings,
             EnforcementMode::Normal,
             false,
+            &support::bare_operator_command,
         )
         .unwrap()
     };

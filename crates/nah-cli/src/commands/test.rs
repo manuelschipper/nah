@@ -17,7 +17,7 @@ use crate::records::verdict_name;
 use crate::runtime::Runtime;
 use crate::session_memory;
 use crate::{
-    antigravity_adapter, codex_adapter, cursor_adapter, hermes_adapter, hook_adapter, live_state,
+    antigravity_adapter, codex_adapter, grok_adapter, hermes_adapter, hook_adapter, live_state,
     openclaw_adapter, opencode_adapter, pi_adapter,
 };
 
@@ -280,7 +280,7 @@ pub(crate) fn runtime_tool_call(
             )
         }
         Runtime::Codex => codex_adapter::normalize_call(tool, arguments, cwd).map(without_code),
-        Runtime::Cursor => cursor_adapter::normalize_call(tool, arguments, cwd).map(without_code),
+        Runtime::Grok => grok_adapter::normalize_call(tool, arguments, cwd).map(without_code),
         Runtime::Hermes => hermes_adapter::normalize_call(tool, arguments, cwd).map(with_code),
         Runtime::OpenClaw => openclaw_adapter::normalize_call(tool, arguments, cwd).map(with_code),
         Runtime::OpenCode => {

@@ -1,7 +1,7 @@
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
 #![cfg(unix)]
 
-//! Cursor and Google Antigravity through their real hooks, with the
+//! Grok Build and Google Antigravity through their real hooks, with the
 //! payloads their documentation gives. Session memory follows a call's
 //! content to later calls and settles how each call ended. An install without the post-call hook
 //! is stale. Each call is the pre-call hook's decision, the delegated call's
@@ -23,14 +23,14 @@ const TOKEN: &str = "ghp_a1b2c3d4e5f6a7b8c9d0a1b2c3d4e5f6a7b8";
 
 #[derive(Clone, Copy, Debug)]
 enum Wired {
-    Cursor,
+    Grok,
     Antigravity,
 }
 
 impl Wired {
     const fn name(self) -> &'static str {
         match self {
-            Self::Cursor => "cursor",
+            Self::Grok => "grok",
             Self::Antigravity => "antigravity",
         }
     }
@@ -70,6 +70,7 @@ impl Agent<'_> {
             .env("USERPROFILE", self.home)
             .env("GITHUB_TOKEN", TOKEN)
             .env_remove("XDG_CONFIG_HOME")
+            .env_remove("GROK_HOOK_EVENT")
             .current_dir(self.repo)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -88,19 +89,21 @@ impl Agent<'_> {
     fn pre_event(&self, tool: &str, input: Value, call: &str) -> Value {
         let (session, repo) = (self.session, self.repo);
         match self.runtime {
-            Wired::Cursor => json!({
-                "conversation_id": session,
-                "generation_id": "generation-1",
-                "model": "test-model",
-                "hook_event_name": "preToolUse",
-                "cursor_version": "2.0.0",
-                "workspace_roots": [repo],
-                "user_email": null,
-                "transcript_path": null,
-                "tool_name": tool,
-                "tool_input": input,
-                "tool_use_id": call,
+            Wired::Grok => json!({
+                "hookEventName": "pre_tool_use",
+                "hook_event_name": "PreToolUse",
+                "sessionId": session,
+                "session_id": session,
                 "cwd": repo,
+                "workspaceRoot": repo,
+                "permissionMode": "default",
+                "toolName": tool,
+                "tool_name": tool,
+                "toolInput": input,
+                "tool_input": input,
+                "toolUseId": call,
+                "tool_use_id": call,
+                "toolInputTruncated": false,
             }),
             Wired::Antigravity => json!({
                 "conversationId": session,
@@ -126,15 +129,17 @@ impl Agent<'_> {
                     pre["error"] = json!("exit status 1");
                     pre["hookEventName"] = json!("PostToolUse");
                 }
-                runtime => unimplemented!("{runtime:?} failure"),
+                Wired::Grok => {
+                    pre["hook_event_name"] = json!("PostToolUseFailure");
+                    pre["error"] = json!("spawn failed");
+                }
             }
             return pre;
         }
         match self.runtime {
-            Wired::Cursor => {
-                pre["hook_event_name"] = json!("postToolUse");
-                pre["tool_output"] = json!("{\"exitCode\":0}");
-                pre["duration"] = json!(1);
+            Wired::Grok => {
+                pre["hook_event_name"] = json!("PostToolUse");
+                pre["toolResult"] = json!({"type": "Bash", "exit_code": 0});
             }
             Wired::Antigravity => {
                 pre["hookEventName"] = json!("PostToolUse");
@@ -162,15 +167,17 @@ impl Agent<'_> {
         let stdout = String::from_utf8(output.stdout.clone()).unwrap();
         let blocked = output.status.code() == Some(2);
         match self.runtime {
-            Wired::Cursor => {
-                let reply = if stdout.is_empty() {
-                    Value::Null
-                } else {
-                    serde_json::from_str::<Value>(&stdout).unwrap()
-                };
-                assert_eq!(blocked, reply["permission"] == "deny", "{output:?}");
+            Wired::Grok => {
+                let reply = serde_json::from_str::<Value>(&stdout).unwrap();
+                let decision = &reply["hookSpecificOutput"]["permissionDecision"];
+                assert_eq!(blocked, decision == "deny", "{output:?}");
                 Reply {
-                    denial: blocked.then(|| reply["agent_message"].as_str().unwrap().to_owned()),
+                    denial: blocked.then(|| {
+                        reply["hookSpecificOutput"]["permissionDecisionReason"]
+                            .as_str()
+                            .unwrap()
+                            .to_owned()
+                    }),
                 }
             }
             Wired::Antigravity => {
@@ -222,7 +229,7 @@ impl Agent<'_> {
     /// The runtime's shell tool running `command`.
     fn shell_call(&self, command: &str) -> (&'static str, Value) {
         match self.runtime {
-            Wired::Cursor => ("Shell", json!({"command": command})),
+            Wired::Grok => ("run_terminal_command", json!({"command": command})),
             Wired::Antigravity => (
                 "run_command",
                 json!({"CommandLine": command, "Cwd": self.repo}),
@@ -243,8 +250,8 @@ impl Agent<'_> {
     fn write(&self, path: &Path, content: &str) -> Reply {
         let effect = || std::fs::write(path, content).unwrap();
         match self.runtime {
-            Wired::Cursor => self.call(
-                "Write",
+            Wired::Grok => self.call(
+                "write",
                 json!({"file_path": path, "content": content}),
                 effect,
             ),
@@ -303,11 +310,11 @@ fn drop_post_call_hook(runtime: Wired, home: &Path) {
         std::fs::write(path, serde_json::to_vec(&config).unwrap()).unwrap();
     };
     match runtime {
-        Wired::Cursor => edit_json(&home.join(".cursor/hooks.json"), &|config| {
+        Wired::Grok => edit_json(&home.join(".grok/hooks/nah.json"), &|config| {
             config["hooks"]
                 .as_object_mut()
                 .unwrap()
-                .remove("postToolUse");
+                .remove("PostToolUse");
         }),
         Wired::Antigravity => edit_json(&home.join(".gemini/config/hooks.json"), &|config| {
             config["nah"].as_object_mut().unwrap().remove("PostToolUse");
@@ -364,8 +371,9 @@ fn wired(runtime: Wired) {
 }
 
 #[test]
-fn cursor_remembers_and_wires_its_post_call_hooks() {
-    wired(Wired::Cursor);
+fn grok_remembers_and_wires_its_post_call_hooks() {
+    wired(Wired::Grok);
+    a_failed_call_labels_nothing(Wired::Grok);
 }
 
 #[test]

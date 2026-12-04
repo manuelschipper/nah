@@ -240,7 +240,7 @@ fn assert_machine_wide_folder_decisions(
     state: &ObservationFixture,
     cases: impl IntoIterator<Item = (String, bool)>,
 ) {
-    let sources = state.sources().unwrap();
+    let sources = state.sources(ctx.home()).unwrap();
     for (command, block) in cases {
         let input = ToolCallInput::new(
             SchemaVersion::V1,

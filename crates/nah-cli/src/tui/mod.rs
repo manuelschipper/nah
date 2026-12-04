@@ -446,7 +446,7 @@ mod tests {
     #[test]
     fn operator_commands_scroll_until_closed() {
         let mut app = App::fixture();
-        app.operator_program = Some(Ok("sudo /opt/nah/bin/nah".into()));
+        app.operator_program = Some(Ok("/opt/nah/bin/nah".into()));
         press(&mut app, KeyCode::Char(' '));
         press(&mut app, KeyCode::Enter);
         assert!(matches!(

@@ -22,9 +22,17 @@ tempfile = "3"
 time = { version = "0.3", features = ["local-offset"] }
 toml = "1.1"
 
+# Test builds only: every directory of a managed install reads as absent, so
+# the suites never see the host's (`managed_mode::managed_install_directory`).
+# Only dev-dependencies enable it; a release build must not.
+[features]
+test-unmanaged-host = []
+
 # The guard knowledge test regenerates the referenced corpus commands.
 [dev-dependencies]
 effinterp-engine = { path = "../effinterp-engine" }
+# The `nah` binary the integration suite launches gets `test-unmanaged-host`.
+nah-cli = { path = ".", features = ["test-unmanaged-host"] }
 nah-corpus-schema = { path = "../nah-corpus-schema" }
 
 [target.'cfg(unix)'.dev-dependencies]

@@ -188,11 +188,18 @@ pub fn environment_operation<'a>(
                 // is unset. A set value, standard or not, is handled above.
                 || (!pins("XDG_CONFIG_HOME") && relocated_home())
         }
-        // User hooks are `os.homedir()/.cursor/hooks.json`. Cursor installs the
-        // same CLI as `agent` and `cursor-agent`. `XDG_CONFIG_HOME` selects
-        // Cursor's config directory and does not move that file. Any other
-        // binary that is also named `agent` is classified the same way.
-        "agent" | "cursor-agent" => node_home_moved(),
+        // Grok Build reads its hooks from `GROK_HOME`, else `~/.grok`, and
+        // also loads `~/.claude/settings.json` and `~/.cursor/hooks.json`.
+        // Its installer adds `agent` beside `grok`, and the Cursor CLI, which
+        // was `agent` and `cursor-agent`, now updates to it. The Cursor CLI
+        // reads `os.homedir()/.cursor/hooks.json` as Node does, so an empty
+        // `HOME` moves it; Grok, a Rust program, keeps the account home then.
+        "grok" => {
+            alternate("GROK_HOME", &home_path(".grok")) || (!pins("GROK_HOME") && relocated_home())
+        }
+        "agent" | "cursor-agent" => {
+            alternate("GROK_HOME", &home_path(".grok")) || (!pins("GROK_HOME") && node_home_moved())
+        }
         // `getAgentDir` uses `PI_CODING_AGENT_DIR`, or `os.homedir()/.pi/agent`.
         // The launcher's `XDG_DATA_HOME` only puts node on `PATH`. The
         // launcher runs Node, so an empty `HOME` is the process cwd.
@@ -697,6 +704,30 @@ mod tests {
         );
         assert_eq!(
             launch("cursor-agent", &[("XDG_CONFIG_HOME", "/tmp/cursor-config")]),
+            None
+        );
+        assert_eq!(
+            launch("grok", &[("HOME", "/tmp/elsewhere")]),
+            Some("critical-mutation")
+        );
+        assert_eq!(launch("grok", &[("HOME", "")]), None);
+        assert_eq!(launch("grok", &[("HOME", "/home/test/")]), None);
+        assert_eq!(
+            launch("grok", &[("GROK_HOME", "/tmp/grok")]),
+            Some("critical-mutation")
+        );
+        assert_eq!(
+            launch("agent", &[("GROK_HOME", "/tmp/grok")]),
+            Some("critical-mutation")
+        );
+        assert_eq!(
+            launch(
+                "grok",
+                &[
+                    ("HOME", "/tmp/elsewhere"),
+                    ("GROK_HOME", "/home/test/.grok")
+                ]
+            ),
             None
         );
 

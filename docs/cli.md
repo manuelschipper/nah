@@ -51,9 +51,9 @@ rested on. See [session input and facts fields](session-facts.md).
 Use `nah hook --help` for runtime names and `nah docs runtimes` before
 installation.
 
-Nesting-limit refusals block by default. `--fail-closed` also blocks other
-explicit failures/refusals; `--fail-open` restores the
-default. Flagless reinstall preserves a recognized mode, and `status` reports it.
+`--fail-closed` blocks a call nah could not finish evaluating; `--fail-open`
+(the default) delegates it, except the blocks `nah docs configuration` lists.
+Flagless reinstall preserves a recognized mode, and `status` reports it.
 In the TUI, `f` changes runtime mode and `?` opens contextual help.
 
 Starting or extending a nap requires a separate interactive operator terminal

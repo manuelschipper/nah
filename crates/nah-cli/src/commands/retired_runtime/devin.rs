@@ -1,4 +1,4 @@
-//! Removes the Devin hook handlers of Nah 1.x from Devin's user config.
+//! Inspects and removes the Devin hook handlers of Nah 1.x from Devin's user config.
 
 use std::path::{Path, PathBuf};
 
@@ -22,19 +22,32 @@ pub(super) fn uninstall() -> Result<RuntimeMutation, String> {
     Ok(RuntimeMutation::new(false, "Devin hook", path, None))
 }
 
+/// Whether Nah's own old wiring is present, without changing configuration.
+pub(super) fn devin_hook_status(home: &AbsolutePath) -> Result<bool, String> {
+    Ok(devin_config_after_removal(&DevinHookPaths::new(home))?.is_some())
+}
+
 fn uninstall_devin_hook(home: &AbsolutePath) -> Result<PathBuf, String> {
     let paths = DevinHookPaths::new(home);
     let lock = acquire_hook_lock(&paths.lock, &DEVIN_HOOK_LOCK_ERRORS)?;
-    reject_devin_hook_symlinks(&paths)?;
+    if let Some(config) = devin_config_after_removal(&paths)? {
+        save_devin_config(&paths.config, &config)?;
+    }
+    drop(lock);
+    Ok(paths.config)
+}
+
+/// The configuration with Nah's wiring removed, if removal would change it.
+fn devin_config_after_removal(paths: &DevinHookPaths) -> Result<Option<Value>, String> {
+    reject_devin_hook_symlinks(paths)?;
     if paths.config.exists() {
         let mut config = load_devin_config(&paths.config)?;
         validate_devin_config_version(&mut config)?;
         if remove_owned_devin_handlers(&mut config)? {
-            save_devin_config(&paths.config, &config)?;
+            return Ok(Some(config));
         }
     }
-    drop(lock);
-    Ok(paths.config)
+    Ok(None)
 }
 
 struct DevinHookPaths {

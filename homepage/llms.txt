@@ -11,7 +11,7 @@
 - Windows releases are unsigned x86-64 builds. Windows ARM64 and package
   managers are not supported.
 - Then wire your runtime: `nah hook claude install` (replace `claude` with
-  `antigravity`, `codex`, `cursor`, `hermes`, `openclaw`, `opencode`, or
+  `antigravity`, `codex`, `grok`, `hermes`, `openclaw`, `opencode`, or
   `pi`). See supported platforms at https://nahguard.ai/docs/runtimes/.
 
 ## Docs

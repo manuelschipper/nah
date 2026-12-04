@@ -52,6 +52,35 @@ pub(crate) const MANAGED_RULE_SWITCHES_LOCK: &str = "built-ins.lock";
 pub(crate) const MANAGED_NAP_LOCK: &str = "nap.lock";
 pub(crate) const MANAGED_INSTALL_LOCK: &str = "install.lock";
 
+/// Where this machine keeps a compiled-in directory of a managed install:
+/// Nah's managed directory, its managed records directory, or Claude Code's
+/// or Codex's managed configuration directory.
+///
+/// Test builds see a machine with no managed install: under `cfg(test)` and
+/// the `test-unmanaged-host` feature, which only the test harnesses enable
+/// (dev-dependencies of `nah-cli` and `nah-corpus`), every such directory
+/// lies below [`TEST_UNMANAGED_HOST_ROOT`], which does not exist, so a
+/// developer's own managed install never changes what a test sees. A test of
+/// managed mode builds its own fixture (`ManagedHost::fixture`,
+/// `test_install`). A release build has no such switch: nothing set at run
+/// time moves these directories, and the `release` gate
+/// (`release_build_reads_the_real_managed_install`) keeps the feature out of
+/// a plain build.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(crate) fn managed_install_directory(compiled_in: &str) -> PathBuf {
+    #[cfg(any(test, feature = "test-unmanaged-host"))]
+    return Path::new(TEST_UNMANAGED_HOST_ROOT).join(compiled_in.trim_start_matches('/'));
+    #[cfg(not(any(test, feature = "test-unmanaged-host")))]
+    PathBuf::from(compiled_in)
+}
+
+/// The absent root below which test builds look for a managed install.
+#[cfg(all(
+    any(test, feature = "test-unmanaged-host"),
+    any(target_os = "macos", target_os = "linux")
+))]
+const TEST_UNMANAGED_HOST_ROOT: &str = "/nonexistent/nah-test-unmanaged-host";
+
 /// The account the managed directory and its ancestors must belong to.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub(crate) const ROOT_UID: u32 = 0;
@@ -310,16 +339,17 @@ impl std::fmt::Display for ManagedMarkerError {
 /// managed directory.
 pub(crate) fn machine_mode() -> &'static MachineMode {
     static MODE: OnceLock<MachineMode> = OnceLock::new();
-    MODE.get_or_init(detect_this_machine_mode)
+    MODE.get_or_init(read_machine_mode)
 }
 
+/// Reads this machine's mode afresh for long-lived operator screens.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-fn detect_this_machine_mode() -> MachineMode {
-    detect_machine_mode(Path::new(MANAGED_DIRECTORY), ROOT_UID)
+pub(crate) fn read_machine_mode() -> MachineMode {
+    detect_machine_mode(&managed_install_directory(MANAGED_DIRECTORY), ROOT_UID)
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-fn detect_this_machine_mode() -> MachineMode {
+pub(crate) fn read_machine_mode() -> MachineMode {
     MachineMode::User
 }
 

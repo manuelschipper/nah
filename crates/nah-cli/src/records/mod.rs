@@ -317,7 +317,10 @@ pub(crate) struct DecisionRecord {
     pub(crate) id: String,
     pub(crate) timestamp: String,
     pub(crate) verdict: Option<Verdict>,
+    /// Runtime identity used for filtering, independent of its hook wiring.
     pub(crate) runtime: String,
+    /// Full runtime label shown in the decision list.
+    pub(crate) runtime_label: String,
     /// Scannable row text: the command when it survived redaction, the tool
     /// and its effects when it did not.
     pub(crate) row_text: String,
@@ -388,9 +391,15 @@ pub(crate) fn list_decisions(
             .map(|record| serde_json::to_string(record).map_err(|_| AuditError::InvalidRecord))
             .collect::<Result<Vec<_>, _>>()?
     } else {
+        let runtime_width = records
+            .iter()
+            .map(|record| record.runtime_label().chars().count())
+            .max()
+            .unwrap_or(0)
+            .max(10);
         records
             .iter()
-            .map(audit_record::AuditRecordV1::listing)
+            .map(|record| record.listing(runtime_width))
             .collect()
     };
     Ok(DecisionLines {
@@ -406,6 +415,7 @@ fn decision_record(record: &audit_record::AuditRecordV1) -> DecisionRecord {
         timestamp: record.timestamp_rfc3339().to_owned(),
         verdict: record.verdict(),
         runtime: record.runtime().to_owned(),
+        runtime_label: record.runtime_label().into_owned(),
         row_text: record.row_text(),
         explanation: record.explanation(),
     }

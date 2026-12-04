@@ -1,4 +1,4 @@
-//! Removes the GitHub Copilot hook file of Nah 1.x.
+//! Inspects and removes the GitHub Copilot hook file of Nah 1.x.
 
 use std::fs::File;
 use std::path::{Path, PathBuf};
@@ -21,19 +21,32 @@ pub(super) fn uninstall() -> Result<RuntimeMutation, String> {
     Ok(RuntimeMutation::new(false, "Copilot hook", path, None))
 }
 
+/// Whether Nah's own old wiring is present, without changing configuration.
+pub(super) fn copilot_hook_status(home: &AbsolutePath) -> Result<bool, String> {
+    reject_custom_copilot_home()?;
+    owned_copilot_hook_present(&CopilotHookPaths::new(home))
+}
+
 fn uninstall_copilot_hook(home: &AbsolutePath) -> Result<PathBuf, String> {
     let paths = CopilotHookPaths::new(home);
     let lock = acquire_hook_lock_in_unlinked_directory(&paths.lock, &COPILOT_HOOK_LOCK_ERRORS)?;
-    reject_copilot_hook_symlinks(&paths)?;
-    if paths.hook.exists() {
-        let configured = load_copilot_hook(&paths.hook)?;
-        if !is_owned_copilot_hook(&configured) {
-            return Err("copilot-hook-file-conflict".into());
-        }
+    if owned_copilot_hook_present(&paths)? {
         std::fs::remove_file(&paths.hook).map_err(|_| "copilot-hook-remove-failed")?;
     }
     drop(lock);
     Ok(paths.hook)
+}
+
+fn owned_copilot_hook_present(paths: &CopilotHookPaths) -> Result<bool, String> {
+    reject_copilot_hook_symlinks(paths)?;
+    if !paths.hook.exists() {
+        return Ok(false);
+    }
+    let configured = load_copilot_hook(&paths.hook)?;
+    if !is_owned_copilot_hook(&configured) {
+        return Err("copilot-hook-file-conflict".into());
+    }
+    Ok(true)
 }
 
 struct CopilotHookPaths {

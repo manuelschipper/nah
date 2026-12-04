@@ -32,7 +32,10 @@ pub(crate) fn show_tamper_evidence() -> Result<Vec<String>, String> {
     }
     Ok(vec![
         tamper_evidence_summary(&evidence),
-        "turn it on: nah tamper-evidence on (nah docs configuration)".to_owned(),
+        format!(
+            "turn it on: {} (nah docs configuration)",
+            crate::operator_hint::operator_hint().command(&["tamper-evidence", "on"])
+        ),
     ])
 }
 

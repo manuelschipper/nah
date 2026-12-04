@@ -527,7 +527,7 @@ fn project_ownership_only_keeps_current_owner_access() {
             &context,
             &protection,
             nah_policy::EnforcementMode::Normal,
-            &fixture.sources().unwrap(),
+            &fixture.sources(context.home()).unwrap(),
             fixture.observations(),
             |request| fixture.observation(request),
         );

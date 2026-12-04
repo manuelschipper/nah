@@ -24,6 +24,7 @@ mod expect;
 mod find;
 pub(crate) mod framework;
 mod fsutils;
+pub(crate) use fsutils::tee_single_file_output;
 mod gh_auth;
 mod gh_refs;
 mod git;

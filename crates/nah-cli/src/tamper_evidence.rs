@@ -153,7 +153,7 @@ pub(crate) fn live_tamper_evidence(home: &AbsolutePath, platform: Platform) -> L
                 .and_then(|path| read_tamper_evidence_setting(&path)),
             install.marker(),
             crate::managed_authority::real_uid(),
-            Path::new(MANAGED_RECORDS_DIRECTORY),
+            &crate::managed_mode::managed_install_directory(MANAGED_RECORDS_DIRECTORY),
         ),
         // Every call blocks on a broken machine, and its setting is not
         // read.

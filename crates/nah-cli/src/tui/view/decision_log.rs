@@ -8,7 +8,7 @@ use crate::records::{detail_field, short_time};
 use crate::tui::app::{App, Outcome, deciding_rules};
 
 use super::panes::{SELECTED_ROW_STYLE, list_pane_block, render_details_pane};
-use super::{OUTCOME_WIDTH, RULE_WIDTH, RUNTIME_WIDTH};
+use super::{OUTCOME_WIDTH, RULE_WIDTH};
 
 /// The decision log shows filtered rows and the selected explanation. Its outcome counts cover the loaded window.
 pub(super) fn render_decision_log(
@@ -19,6 +19,12 @@ pub(super) fn render_decision_log(
     padding: u16,
 ) {
     let records = app.filtered_log();
+    let runtime_width = records
+        .iter()
+        .map(|record| record.runtime_label.chars().count())
+        .max()
+        .unwrap_or(0)
+        .max(11);
     let dim = Style::new().add_modifier(Modifier::DIM);
     // The date is the same on every row of most windows, so it is shown only
     // when the window spans more than one day.
@@ -45,9 +51,7 @@ pub(super) fn render_decision_log(
             let mut spans = vec![
                 Span::raw(format!("{time}  ")),
                 Span::styled(format!("{outcome:<OUTCOME_WIDTH$} "), style),
-                // A name longer than any adapter stamps today simply pushes the
-                // rest right and clips at the pane edge.
-                Span::styled(format!("{:<RUNTIME_WIDTH$}", record.runtime), dim),
+                Span::styled(format!("{:<runtime_width$} ", record.runtime_label), dim),
             ];
             // A row leads with what decided the call; the command or effects
             // follow.
