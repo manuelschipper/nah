@@ -408,15 +408,20 @@ impl Condition {
     /// other. Arms exclude each other only within one run of their
     /// construct, so only atoms `counts` accepts take part: a construct that
     /// can run more than once (a loop body, a script run twice) may take both
-    /// arms in one call.
+    /// arms in one call. Invalid formulas never exclude: the protocol forbids
+    /// them, and an empty `Any` would otherwise exclude everything.
     pub fn excludes(&self, other: &Condition, counts: &impl Fn(&ConditionAtom) -> bool) -> bool {
+        self.is_valid() && other.is_valid() && self.excludes_valid(other, counts)
+    }
+
+    fn excludes_valid(&self, other: &Condition, counts: &impl Fn(&ConditionAtom) -> bool) -> bool {
         match (self, other) {
             (Self::Any { conditions }, other) | (other, Self::Any { conditions }) => conditions
                 .iter()
-                .all(|condition| condition.excludes(other, counts)),
+                .all(|condition| condition.excludes_valid(other, counts)),
             (Self::All { conditions }, other) | (other, Self::All { conditions }) => conditions
                 .iter()
-                .any(|condition| condition.excludes(other, counts)),
+                .any(|condition| condition.excludes_valid(other, counts)),
             (Self::Atom { atom: left }, Self::Atom { atom: right }) => {
                 left.origin == right.origin
                     && left.arm != right.arm

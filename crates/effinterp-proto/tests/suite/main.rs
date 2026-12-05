@@ -5,6 +5,9 @@
 #![allow(clippy::disallowed_macros)]
 
 mod analysis_v1;
+mod condition_combine;
+mod condition_excludes;
+mod condition_model;
 mod effect_query;
 mod protocol;
 mod redacted;
