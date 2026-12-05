@@ -433,7 +433,9 @@ fn hermes_hook_program(command: &str) -> Option<String> {
         return None;
     }
     let program = quoted_hook_program(word)?;
-    Path::new(&program).is_absolute().then_some(program)
+    // Hermes installs POSIX shell words, independently of the host running
+    // the matcher. Windows does not support installing Hermes hooks.
+    program.starts_with('/').then_some(program)
 }
 
 /// Whether `command` is a Hermes shell-hook command that runs Nah's Hermes
@@ -444,12 +446,7 @@ fn hermes_hook_program(command: &str) -> Option<String> {
 fn is_nah_command(command: Option<&str>) -> bool {
     command
         .and_then(hermes_hook_program)
-        .is_some_and(|program| {
-            program == "nah"
-                || Path::new(&program)
-                    .file_name()
-                    .is_some_and(|name| name == "nah")
-        })
+        .is_some_and(|program| program.rsplit('/').next() == Some("nah"))
 }
 
 /// Rejects a hook that runs Nah's Hermes adapter without Nah's ownership
@@ -586,13 +583,21 @@ mod tests {
         for command in [
             "'/bin/echo' '/nah' hook hermes run",
             "'/tmp/example/nah-v1' hook hermes run --fail-closed",
+            "'/tmp/example/nah.old' hook hermes run",
             "'nah' hook hermes run",
+            "'/opt/nah/' hook hermes run",
             "'/opt/nah'x hook hermes run",
             "'/opt/o'neil/nah' hook hermes run",
             "/opt/homebrew/bin/nah hook hermes run",
             "'/opt/homebrew/bin/nah' hook hermes run --verbose",
         ] {
             assert!(!is_nah_command(Some(command)), "{command}");
+        }
+        // Only the canonical name can be installed, but an owned hook's
+        // managed_by marker allows replacement of older or renamed programs.
+        for path in ["/opt/homebrew/bin/nah", "/opt/nah-v1", "/opt/nah.old"] {
+            let command = command_for(Path::new(path), FailurePolicy::Block).unwrap();
+            assert_eq!(hermes_hook_program(&command).as_deref(), Some(path));
         }
     }
 }
