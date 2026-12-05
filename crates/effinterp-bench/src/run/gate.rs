@@ -223,7 +223,7 @@ pub fn check_gate_rules(
     } else {
         skip("(j) authored semantic expectations", NOT_MEASURED)
     });
-    const K: &str = "(k) nah cold catalog + first analyze median <= 5000 us";
+    const K: &str = "(k) nah cold catalog + first analyze median <= 15000 us";
     results.push(if measured.contains(&Plane::Performance) {
         match current
             .performance

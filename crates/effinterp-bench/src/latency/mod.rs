@@ -29,11 +29,11 @@ const NAH_ITERATIONS: usize = 5;
 /// How `nah_p99_us` is derived; part of the recorded configuration, so a
 /// record always says which statistic its number is.
 const NAH_STATISTIC: &str = "p99 over cases of each case's fastest of nah_iterations passes";
-/// Debug-profile ceiling for the fresh-process time spent constructing the
-/// builtin catalog and analyzing the first representative nah command. The
-/// current parsed catalog is about 57 ms; 75 ms leaves room for host noise and
-/// should ratchet to the post-precompile value when that implementation lands.
-pub const COLD_CATALOG_TARGET_US: u64 = 5_000;
+/// Ceiling for the fresh-process time spent constructing the builtin catalog
+/// and analyzing the first representative nah command. It measures about 3 ms
+/// locally but 4 to 7 ms on shared CI runners with no code change, so 15 ms
+/// fails only on a real startup regression, which every hook call would pay.
+pub const COLD_CATALOG_TARGET_US: u64 = 15_000;
 const COLD_ITERATIONS: usize = 7;
 const COLD_CASE_ID: &str = "exec.remote-pipe";
 const COLD_CATALOG_STATISTIC: &str =
