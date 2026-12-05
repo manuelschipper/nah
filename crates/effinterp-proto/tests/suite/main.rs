@@ -6,6 +6,7 @@
 
 mod analysis_v1;
 mod effect_query;
+mod path_normalization;
 mod protocol;
 mod redacted;
 mod resource_algebra;
