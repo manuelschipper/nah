@@ -9,6 +9,7 @@ mod condition_combine;
 mod condition_excludes;
 mod condition_model;
 mod effect_query;
+mod path_normalization;
 mod protocol;
 mod redacted;
 mod resource_algebra;
