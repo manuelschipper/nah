@@ -9,6 +9,7 @@ mod decision;
 mod decision_output;
 mod dependency;
 mod effects;
+mod host_script;
 mod labels;
 mod observation;
 mod tool;
