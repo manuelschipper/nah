@@ -28,7 +28,7 @@ pub(crate) struct LiveState {
 /// A broken managed marker fails the load.
 pub(crate) fn load() -> Result<LiveState, String> {
     let platform = host_platform();
-    match machine_mode() {
+    match machine_mode().as_ref() {
         MachineMode::User => load_user(platform, session_home(platform)?),
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         MachineMode::Managed(install) => load_managed(
@@ -207,14 +207,41 @@ pub(crate) fn account_home(platform: Platform) -> Result<AbsolutePath, String> {
     resolved_home(platform, account_database_home()?.into_os_string())
 }
 
-/// The home directory the account database records for the real uid
-/// (`getpwuid_r(getuid())`).
+/// The home directory the account database records for the real uid.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 fn account_database_home() -> Result<std::path::PathBuf, String> {
+    #[cfg(test)]
+    if let Some(home) = crate::managed_mode::test_account_home() {
+        return Ok(home);
+    }
+    real_account_record()
+        .map(|account| account.home)
+        .filter(|home| home.is_absolute())
+        .ok_or_else(|| "account home is unavailable from the account database".to_owned())
+}
+
+/// The real uid's login name from the account database, not the environment
+/// or a possibly incomplete managed marker.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(crate) fn account_database_name() -> Result<String, String> {
+    real_account_record()
+        .and_then(|account| account.name)
+        .filter(|name| !name.is_empty())
+        .ok_or_else(|| "account name is unavailable from the account database".to_owned())
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+struct RealAccountRecord {
+    name: Option<String>,
+    home: std::path::PathBuf,
+}
+
+/// The account database's record for the real uid (`getpwuid_r(getuid())`).
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn real_account_record() -> Option<RealAccountRecord> {
     use std::ffi::{CStr, OsStr};
     use std::os::unix::ffi::OsStrExt;
 
-    let unavailable = || "account home is unavailable from the account database".to_owned();
     // SAFETY: `getuid` has no preconditions and cannot fail.
     let uid = unsafe { libc::getuid() };
     let mut buffer = vec![0_u8; 4096];
@@ -237,17 +264,22 @@ fn account_database_home() -> Result<std::path::PathBuf, String> {
             continue;
         }
         if status != 0 || found.is_null() {
-            return Err(unavailable());
+            return None;
         }
-        // SAFETY: a successful lookup points `pw_dir` at a NUL-terminated
-        // string inside `buffer`.
-        let home = unsafe { CStr::from_ptr((*found).pw_dir) };
-        let home = std::path::PathBuf::from(OsStr::from_bytes(home.to_bytes()));
-        return if home.is_absolute() {
-            Ok(home)
-        } else {
-            Err(unavailable())
+        // SAFETY: a successful lookup points `pw_name` and `pw_dir` at
+        // NUL-terminated strings inside `buffer`.
+        let (name, home) = unsafe {
+            (
+                CStr::from_ptr((*found).pw_name)
+                    .to_str()
+                    .ok()
+                    .map(str::to_owned),
+                std::path::PathBuf::from(OsStr::from_bytes(
+                    CStr::from_ptr((*found).pw_dir).to_bytes(),
+                )),
+            )
         };
+        return Some(RealAccountRecord { name, home });
     }
 }
 

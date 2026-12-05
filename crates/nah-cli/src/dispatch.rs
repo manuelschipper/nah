@@ -238,7 +238,7 @@ fn run_with<R: BufRead, W: Write, E: Write>(
 fn authorize_command(command: &Command, arguments: &[String]) -> Result<(), String> {
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     let _ = arguments;
-    match machine_mode() {
+    match machine_mode().as_ref() {
         MachineMode::User => operator_action(command).map_or(Ok(()), require_operator_terminal),
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         MachineMode::Managed(install) if managed_authority_action(command) => {
@@ -620,6 +620,9 @@ fn write_runtime_hook_status<W: Write, E: Write>(
                     let _ = writeln!(stdout, "docs: nah docs {docs_topic}");
                 }
             }
+            for program in &entry.previous_programs {
+                let _ = writeln!(stdout, "configured nah program: {program}");
+            }
             if let Some(notice) = entry.coverage_notice {
                 let _ = writeln!(stdout, "{notice}");
             }
@@ -781,8 +784,8 @@ pub(crate) struct DecideOutcome {
     /// Whether the decision log holds this decision's record, so that a
     /// message may send the reader to `nah why` with its ID.
     pub(crate) recorded: bool,
-    /// The project file of the call's project, which Nah does not read and
-    /// the adapter's reply mentions once.
+    /// The call's `.nah/project.toml`, read only to name rule-on commands for
+    /// the 1.x guards it enabled in the adapter's once-only notice.
     pub(crate) ignored_project_file: Option<std::path::PathBuf>,
 }
 
@@ -870,7 +873,7 @@ fn decide_and_emit<R: Read, W: Write, E: Write>(
     // Managed wiring on a machine with no managed marker was installed
     // managed and left behind when the marker went: its context is the
     // managed one, which is gone, so it fails and blocks.
-    let state = match (wiring, machine_mode()) {
+    let state = match (wiring, machine_mode().as_ref()) {
         (HookWiring::Managed, MachineMode::User) => Err(
             "managed wiring ran on a machine with no managed marker: managed-marker-missing"
                 .to_owned(),
@@ -1092,7 +1095,7 @@ fn emit_decision_output<W: Write>(stdout: &mut W, output: &DecisionOutput) -> u8
 /// writes its own wake marker, which ends the nap for its hooks alone.
 fn wake<W: Write, E: Write>(arguments: &[String], stdout: &mut W, stderr: &mut E) -> u8 {
     let platform = live_state::host_platform();
-    let result = match machine_mode() {
+    let result = match machine_mode().as_ref() {
         MachineMode::User => live_state::account_home(platform).and_then(|home| {
             nap::wake(&home, platform)
                 .map(|other_version| {
@@ -1343,6 +1346,7 @@ mod tests {
             "guards strict",
             "guards reset",
             "hook claude uninstall",
+            "hook droid uninstall",
             "hook codex install --fail-open",
             "tamper-evidence on",
             "tamper-evidence off",
@@ -1555,6 +1559,7 @@ mod tests {
             name: Runtime::Claude.display_name(),
             docs_topic: Runtime::Claude.docs_topic(),
             status: Err("invalid-claude-settings".to_owned()),
+            previous_programs: vec![],
             managed: Some(crate::commands::ManagedRuntimeStatus {
                 wiring: crate::commands::ManagedWiringStatus::Current,
                 failure_policy: FailurePolicy::Delegate,
@@ -1600,6 +1605,7 @@ mod tests {
                 name: Runtime::Claude.display_name(),
                 docs_topic: Runtime::Claude.docs_topic(),
                 status: Ok(status),
+                previous_programs: vec![],
                 managed: None,
                 coverage_notice: None,
                 last_managed_decision: None,

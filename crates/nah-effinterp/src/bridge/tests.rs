@@ -1103,6 +1103,8 @@ fn project_guard_evidence_keeps_available_facts_and_names_missing_evidence() {
         // Positive lexical sensitivity survives unavailable path observation;
         // the ordinary operand still has unknown sensitivity.
         ("cat /home/test/.ssh/id_rsa /home/test/ordinary.txt", None),
+        ("printf x > /home/test/.nah/built-ins.json; rm -rf /home/test/Documents /repo/ordinary-unobservable", None),
+        ("rm -rf generated/inner", None),
         ("cat /repo/.git/.env", None),
         // The session's transfers each state their direction; only the
         // connection that opens them leaves it unstated, and opening a
@@ -1195,6 +1197,8 @@ fn project_guard_evidence_keeps_available_facts_and_names_missing_evidence() {
         let planning_budget = if matches!(source,
             "find /repo/link -exec rm -rf '{}' +"
             | "cat /home/test/.ssh/id_rsa /home/test/ordinary.txt"
+            | "printf x > /home/test/.nah/built-ins.json; rm -rf /home/test/Documents /repo/ordinary-unobservable"
+            | "rm -rf generated/inner"
             | "cat /repo/.git/.env"
         ) {
             &unobserved_budget
@@ -1207,11 +1211,12 @@ fn project_guard_evidence_keeps_available_facts_and_names_missing_evidence() {
         } else {
             &budget
         };
+        let cwd = if source == "rm -rf generated/inner" { "/home/test/project" } else { "/repo" };
         let input = ToolCallInput::new(
             SchemaVersion::V1,
             "Bash",
             serde_json::json!({"command": source}),
-            "/repo",
+            cwd,
             None,
         )
         .unwrap();
@@ -1300,7 +1305,7 @@ fn project_guard_evidence_keeps_available_facts_and_names_missing_evidence() {
                     },
                     ObservationQuery::Roots { .. } => ObservationValue::Roots {
                         observed: Observed::Ok {
-                            value: vec![Root::new(RootKind::Project, path("/repo"))],
+                            value: vec![Root::new(RootKind::Project, path(cwd))],
                         },
                     },
                     // Only the credential probes of a disclosed whole
@@ -1437,6 +1442,39 @@ fn project_guard_evidence_keeps_available_facts_and_names_missing_evidence() {
             .collect();
         let observation =
             Observation::new(SchemaVersion::V1, plan.request().request_id(), facts).unwrap();
+        // A refused root lookup is not an observed empty set. When a target
+        // below the call's project is also unobservable, no variant establishes
+        // outside-workspace reach. A known empty root set still supplies the
+        // lexical home evidence, which the non-Git project candidate excludes.
+        if source == "rm -rf generated/inner" {
+            for (roots, lexical_home) in [
+                (Observed::Ok { value: vec![Root::new(RootKind::Project, path("/home/test/project"))] }, false),
+                (Observed::Ok { value: vec![] }, true),
+                (Observed::Error { error: ObservationFailure::PermissionDenied }, false),
+            ] {
+                let adjusted = Observation::new(
+                    observation.version(),
+                    observation.request_id(),
+                    observation.facts().iter().map(|fact| {
+                        let value = if matches!(fact.query(), ObservationQuery::Roots { .. }) {
+                            ObservationValue::Roots { observed: roots.clone() }
+                        } else {
+                            fact.value().clone()
+                        };
+                        ObservationFact::new(fact.query().clone(), value).unwrap()
+                    }).collect(),
+                ).unwrap();
+                let (evidence, matches) = convert_shipped(&plan, &adjusted, &ctx);
+                assert!(!matches.matched("machine/outside-workspace-delete"), "{roots:?}");
+                assert!(evidence.graph().resources.iter().any(|resource| {
+                    resource.identity.name == Known("/home/test/project/generated/inner".into())
+                        && resource.labels.as_ref().is_some_and(|labels| {
+                            labels.scope == Unknown && labels.canonical == Unknown
+                                && labels.spells_home_outside_observed_roots == lexical_home
+                        })
+                }), "{roots:?}: {:?}", evidence.graph().resources);
+            }
+        }
         if !environment.is_empty() {
             let unset = Observation::new(
                 SchemaVersion::V1,
@@ -2128,6 +2166,28 @@ fn project_guard_evidence_keeps_available_facts_and_names_missing_evidence() {
                             })
                     }
                 )), "{suffix}: {:?}", evidence.graph().resources);
+            }
+        }
+        if source == "printf x > /home/test/.nah/built-ins.json; rm -rf /home/test/Documents /repo/ordinary-unobservable" {
+            use nah_proto::labels::{SelfRule, nah_protection_tier::NahProtectionTier};
+            // Positive lexical reach does not label canonical scope, nor does
+            // an ordinary project path turn unknown protection into a negative.
+            for (name, protection, self_rule, home_outside, personal) in [
+                ("/home/test/.nah/built-ins.json", Known(Some(NahProtectionTier::Critical)), Some(SelfRule::NahConfigChange), false, effects::Reach::Unknown),
+                ("/home/test/Documents", Unknown, None, true, effects::Reach::Yes),
+                ("/repo/ordinary-unobservable", Unknown, None, false, effects::Reach::Unknown),
+            ] {
+                assert!(evidence.graph().resources.iter().any(|resource| {
+                    matches!(&resource.identity.name, Known(value) if value == name)
+                        && resource.labels.as_ref().is_some_and(|labels| {
+                            labels.scope == Unknown
+                                && labels.canonical == Unknown
+                                && labels.protection == protection
+                                && labels.self_rule == self_rule
+                                && labels.spells_home_outside_observed_roots == home_outside
+                                && labels.selects_home_folder == personal
+                        })
+                }), "{name}: {:?}", evidence.graph().resources);
             }
         }
         if source == "cat /repo/.git/.env" {

@@ -1,6 +1,7 @@
 //! Nah is a per-user tool: no file in a repository changes what it enforces.
 //! Earlier releases read a project's `.nah/project.toml` to turn on rules
-//! there, so Nah says once per project file that it is not read: in the
+//! there, so Nah says once per project file that it does not affect enforcement,
+//! naming the rules that replaced its enabled guards: in the
 //! first hook reply that shows the user a notice (`hook_adapter::once_report`)
 //! or the first `nah hook <runtime> status`, whichever meets the file first.
 //! A live decision only finds the file ([`find`]); a decision no reply
@@ -11,6 +12,7 @@
 //! claim: `create_new` succeeds for exactly one of any processes racing on
 //! the first meeting, and none of them waits on a lock.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -24,9 +26,9 @@ use crate::live_state;
 use crate::private_files::restrict_file_to_owner;
 use crate::state_protection::nah_state_file_path;
 
-/// How long a reply waits for the claim, which runs on `nah_observe`'s
-/// bounded threads: a state directory that does not answer costs the reply
-/// no more than this, and the notice is then given another time.
+/// How long a reply waits for the claim and notice read on `nah_observe`'s
+/// bounded threads. A directory or file that does not answer costs the reply
+/// no more than this.
 pub(crate) const CLAIM_WAIT: Duration = Duration::from_millis(250);
 
 /// The project file of the project `observation` found, looked for on
@@ -47,15 +49,69 @@ pub(crate) fn claim_notice(file: &Path) -> Option<String> {
         "{:x}",
         Sha256::digest(file.as_os_str().as_encoded_bytes())
     ));
-    let claimed =
-        nah_observe::observe_within_deadline(Instant::now() + CLAIM_WAIT, move || claim(&marker))?;
+    let deadline = Instant::now() + CLAIM_WAIT;
+    let claimed = nah_observe::observe_within_deadline(deadline, move || claim(&marker))?;
     claimed.then(|| {
-        format!(
-            "{} is not read: nah 2.0 has no per-project rules. Turn on the rules it enabled with `{}`",
-            file.display(),
-            crate::operator_hint::operator_hint().command(&["rule", "on", "GUARD/RULE"])
-        )
+        let path = file.to_owned();
+        let bytes = nah_observe::observe_within_deadline(deadline, move || {
+            nah_observe::read_ignored_project_file(&path)
+        })
+        .flatten();
+        let mut notice = format!(
+            "{} is not read for enforcement: nah 2.0 has no per-project rules.",
+            file.display()
+        );
+        let Some(names) = bytes.as_deref().and_then(legacy_enabled_guards) else {
+            notice.push_str(" Its 1.x enable-guards declaration is unreadable or malformed.");
+            return notice;
+        };
+        let mut rules = BTreeSet::new();
+        let mut unmatched = BTreeSet::new();
+        for name in names {
+            let replacements = crate::catalog::rules_replacing(&name);
+            if replacements.is_empty() {
+                unmatched.insert(name);
+            } else {
+                rules.extend(replacements);
+            }
+        }
+        if !rules.is_empty() {
+            let hint = crate::operator_hint::operator_hint();
+            let commands = rules
+                .into_iter()
+                .map(|rule| format!("`{}`", hint.command(&["rule", "on", rule])))
+                .collect::<Vec<_>>();
+            notice.push_str(&format!(" To enable its rules: {}.", commands.join(", ")));
+        }
+        if !unmatched.is_empty() {
+            let names = unmatched
+                .into_iter()
+                .map(|name| format!("{name:?}"))
+                .collect::<Vec<_>>();
+            notice.push_str(&format!(" No 2.0 counterpart: {}.", names.join(", ")));
+        }
+        notice
     })
+}
+
+/// Mirrors the 1.x all-or-nothing declaration grammar: malformed files
+/// enabled no project guards, so they must not produce migration commands.
+fn legacy_enabled_guards(bytes: &[u8]) -> Option<BTreeSet<String>> {
+    let table = std::str::from_utf8(bytes)
+        .ok()?
+        .parse::<toml::Table>()
+        .ok()?;
+    if table.len() != 1 {
+        return None;
+    }
+    let mut names = BTreeSet::new();
+    for value in table.get("enable-guards")?.as_array()? {
+        let name = value.as_str()?;
+        if name.is_empty() || !names.insert(name.to_owned()) {
+            return None;
+        }
+    }
+    Some(names)
 }
 
 /// The notice for the project file of the project `directory` is in, as a

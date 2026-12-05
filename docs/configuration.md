@@ -78,21 +78,22 @@ lists every choice that does not carry exactly, with its notice:
 
 Commands given a 1.x guard name reject it and name the rules it became.
 
-nah 2.0 reads no `.nah/project.toml`. In a project that has one, the first
-hook reply that carries nah's notes, or the first `nah hook <runtime> status`,
-says once that it is not read. Turn on the rules it enabled for your user with
-`nah rule on <guard/rule>`.
+nah 2.0 ignores `.nah/project.toml` for enforcement. The first hook reply
+with nah's notes or `nah hook <runtime> status` in that project names the
+`nah rule on` commands and 1.x guards with no counterpart, once.
 
-For each supported runtime, rerun `nah hook <runtime> install`. `status`
-reports `reinstall required` until the wiring includes 2.0's post-call hooks.
-In Codex, trust the new hooks in `/hooks`.
+Rerun `nah hook <runtime> install` for each runtime. `status` says
+`reinstall required` for stale wiring (e.g. missing 2.0 post-call hooks)
+and names old program paths. Reinstall replaces versioned and backup Nah
+hooks (`nah-1.8.0`, `nah.old`); check unrelated executable names before
+reinstalling. Trust new Codex hooks in `/hooks`.
 
 nah 2.0 runs no custom guards, so a guard nah 1.x ran blocks nothing after the
 upgrade. While `~/.nah/activations.json` lists one, `nah guards`, the TUI's
 Guards tab and every `nah hook <runtime> install` name it and where its files
-are. Move what it protected into your agent runtime's own permission rules or
-another tool, then delete `~/.nah/activations.json` to clear the notice. nah
-never runs, changes or deletes those files.
+are. Move what it protected into your runtime's own rules or another tool,
+then delete `~/.nah/activations.json` to clear the notice. nah never runs,
+changes or deletes those files.
 
 ## Temporary operator maintenance
 

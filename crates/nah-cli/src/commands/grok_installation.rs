@@ -10,11 +10,12 @@ use serde_json::{Value, json};
 
 use crate::{live_state, runtime::FailurePolicy};
 
+use super::hook_config;
 use super::hook_paths::{
     HookFileWriteErrorCodes, HookJsonReadErrorCodes, HookLockErrorCodes, acquire_hook_lock,
     read_hook_json_object, reject_hook_path_symlink, write_hook_json_atomically,
 };
-use super::{RuntimeHookStatus, RuntimeMutation};
+use super::{RuntimeHookInspection, RuntimeHookStatus, RuntimeMutation};
 
 /// The post-call events whose handler settles session memory.
 const POST_EVENTS: [&str; 3] = ["PostToolUse", "PostToolUseFailure", "PermissionDenied"];
@@ -24,40 +25,43 @@ pub(crate) fn mutate_grok_hook(
     policy: FailurePolicy,
 ) -> Result<RuntimeMutation, String> {
     let platform = live_state::host_platform();
-    let path = live_state::session_home(platform).and_then(|home| {
+    let (path, replaced_programs) = live_state::session_home(platform).and_then(|home| {
         let paths = GrokHookPaths::new(&home)?;
         if install {
             let executable = std::env::current_exe()
                 .map_err(|_| "nah-executable-path-unavailable".to_owned())?;
             install_grok_hook(&paths, &executable, policy)
         } else {
-            uninstall_grok_hook(&paths)
+            uninstall_grok_hook(&paths).map(|path| (path, Vec::new()))
         }
     })?;
-    Ok(RuntimeMutation::new(
+    let mut mutation = RuntimeMutation::new(
         install,
         "Grok Build hook",
         path,
         Some("Restart Grok or reload hooks in /hooks, and trust the folder when Grok asks."),
-    ))
+    );
+    mutation.replaced_programs = replaced_programs;
+    Ok(mutation)
 }
 
-pub(crate) fn grok_hook_status(home: &AbsolutePath) -> Result<RuntimeHookStatus, String> {
+pub(crate) fn grok_hook_status(home: &AbsolutePath) -> Result<RuntimeHookInspection, String> {
     let paths = GrokHookPaths::new(home)?;
     reject_grok_hook_symlinks(&paths)?;
     let Some(configured) = load_grok_hook(&paths.hook)? else {
-        return Ok(RuntimeHookStatus::NotConfigured);
+        return Ok(RuntimeHookStatus::NotConfigured.into());
     };
     let executable =
         std::env::current_exe().map_err(|_| "nah-executable-path-unavailable".to_owned())?;
     if configured == desired_grok_hook(&executable, FailurePolicy::Delegate)? {
-        Ok(RuntimeHookStatus::WiringCurrent)
+        Ok(RuntimeHookStatus::WiringCurrent.into())
     } else if configured == desired_grok_hook(&executable, FailurePolicy::Block)? {
-        Ok(RuntimeHookStatus::WiringCurrentFailClosed)
+        Ok(RuntimeHookStatus::WiringCurrentFailClosed.into())
     } else if is_owned_grok_hook(&configured) {
-        Ok(RuntimeHookStatus::stale(stale_grok_hook_policy(
-            &configured,
-        )))
+        Ok(RuntimeHookInspection::new(
+            RuntimeHookStatus::stale(stale_grok_hook_policy(&configured)),
+            previous_grok_programs(&configured, &executable),
+        ))
     } else {
         Err("grok-hook-file-conflict".into())
     }
@@ -78,19 +82,25 @@ fn install_grok_hook(
     paths: &GrokHookPaths,
     executable: &Path,
     policy: FailurePolicy,
-) -> Result<PathBuf, String> {
+) -> Result<(PathBuf, Vec<String>), String> {
     let lock = acquire_hook_lock(&paths.lock, &GROK_HOOK_LOCK_ERRORS)?;
     reject_grok_hook_symlinks(paths)?;
     let desired = desired_grok_hook(executable, policy)?;
+    let mut previous_programs = Vec::new();
     match load_grok_hook(&paths.hook)? {
         Some(configured) if configured == desired => {}
         Some(configured) if !is_owned_grok_hook(&configured) => {
             return Err("grok-hook-file-conflict".into());
         }
-        _ => write_hook_json_atomically(&paths.hook, &desired, &GROK_HOOK_WRITE_ERRORS)?,
+        configured => {
+            if let Some(configured) = configured {
+                previous_programs = previous_grok_programs(&configured, executable);
+            }
+            write_hook_json_atomically(&paths.hook, &desired, &GROK_HOOK_WRITE_ERRORS)?;
+        }
     }
     drop(lock);
-    Ok(paths.hook.clone())
+    Ok((paths.hook.clone(), previous_programs))
 }
 
 fn uninstall_grok_hook(paths: &GrokHookPaths) -> Result<PathBuf, String> {
@@ -200,7 +210,7 @@ fn desired_grok_hook(executable: &Path, policy: FailurePolicy) -> Result<Value, 
 /// handlers ask for with `--fail-closed`, whatever Grok's `failClosed`
 /// says, so a flagless reinstall keeps it.
 fn stale_grok_hook_policy(config: &Value) -> FailurePolicy {
-    let mut deciding = grok_hook_handlers(&config["hooks"]["PreToolUse"]).peekable();
+    let mut deciding = hook_config::event_handlers(&config["hooks"]["PreToolUse"]).peekable();
     let fail_closed = deciding.peek().is_some()
         && deciding.all(|handler| {
             handler["args"]
@@ -214,12 +224,18 @@ fn stale_grok_hook_policy(config: &Value) -> FailurePolicy {
     }
 }
 
-fn grok_hook_handlers(groups: &Value) -> impl Iterator<Item = &Value> {
-    groups
-        .as_array()
-        .into_iter()
-        .flatten()
-        .flat_map(|group| group["hooks"].as_array().into_iter().flatten())
+fn previous_grok_programs(config: &Value, executable: &Path) -> Vec<String> {
+    hook_config::previous_grouped_hook_programs(
+        &config["hooks"],
+        &[
+            "PreToolUse",
+            "PostToolUse",
+            "PostToolUseFailure",
+            "PermissionDenied",
+        ],
+        |handler| handler["command"].as_str().map(str::to_owned),
+        executable,
+    )
 }
 
 /// Whether the file holds nothing but what an install of nah writes, so it
@@ -236,17 +252,11 @@ fn is_owned_grok_hook(config: &Value) -> bool {
     };
     let owned_handler = |handler: &Value| {
         let program = handler["command"].as_str().unwrap_or_default();
-        let named_nah = Path::new(program)
-            .file_name()
-            .and_then(|name| name.to_str())
-            .is_some_and(|name| {
-                name.eq_ignore_ascii_case("nah") || name.eq_ignore_ascii_case("nah.exe")
-            });
         only_keys(
             handler,
             &["type", "command", "args", "timeout", "failClosed"],
         ) && handler["type"] == "command"
-            && named_nah
+            && hook_config::is_nah_hook_program(program)
             && Path::new(program).is_absolute()
             && handler["args"].as_array().is_some_and(|args| {
                 args.starts_with(&[json!("hook"), json!("grok"), json!("run")])

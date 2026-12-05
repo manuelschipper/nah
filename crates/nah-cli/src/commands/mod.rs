@@ -70,9 +70,9 @@ pub(crate) use opencode_installation::{
 };
 pub(crate) use pi_installation::{mutate_pi_hook, pi_hook_status, pi_self_protection_paths};
 pub(crate) use runtime::{
-    LAST_MANAGED_DECISION_CAVEAT, RuntimeEntry, RuntimeHookStatus, RuntimeMutation,
-    check_runtime_hook_platform, runtime_entries, runtime_entry, runtime_self_protection,
-    set_runtime_configured,
+    LAST_MANAGED_DECISION_CAVEAT, RuntimeEntry, RuntimeHookInspection, RuntimeHookStatus,
+    RuntimeMutation, check_runtime_hook_platform, runtime_entries, runtime_entry,
+    runtime_self_protection, set_runtime_configured,
 };
 #[cfg(test)]
 pub(crate) use runtime::{LastManagedDecision, ManagedRuntimeStatus, ManagedWiringStatus};

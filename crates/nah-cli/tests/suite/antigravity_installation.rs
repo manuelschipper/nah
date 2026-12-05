@@ -382,11 +382,20 @@ fn installed_adapter_asks_on_malformed_input() {
 }
 
 #[test]
-fn malformed_configuration_is_preserved() {
+fn conflicting_or_malformed_configuration_is_preserved() {
+    let old_command = if cfg!(windows) {
+        r#""C:\old\nah-1.8.0.exe" hook antigravity run"#
+    } else {
+        "'/old/nah-1.8.0' hook antigravity run"
+    };
     for invalid in [
         json!([]),
         json!({"nah":{"enabled":true}}),
         json!({"nah":"reserved by another hook"}),
+        json!({"nah":{"enabled":true,"PreToolUse":[{"hooks":[
+            {"type":"command","command":old_command},
+            {"type":"command","command":"another-program"}
+        ]}]}}),
     ] {
         let other = tempfile::tempdir().unwrap();
         let path = hooks_path(other.path());

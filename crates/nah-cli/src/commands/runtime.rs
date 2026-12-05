@@ -1,6 +1,6 @@
 //! Typed runtime wiring status and mutations shared by the CLI and TUI.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use clap::ValueEnum;
 
@@ -17,7 +17,7 @@ use super::{
     opencode_hook_status, opencode_self_protection_paths, pi_hook_status, pi_self_protection_paths,
 };
 
-type RuntimeInspector = fn(&nah_proto::ctx::AbsolutePath) -> Result<RuntimeHookStatus, String>;
+type RuntimeInspector = fn(&nah_proto::ctx::AbsolutePath) -> Result<RuntimeHookInspection, String>;
 
 pub(super) fn reject_unsupported_windows_runtime(
     platform: nah_proto::ctx::Platform,
@@ -65,6 +65,47 @@ impl RuntimeHookStatus {
     }
 }
 
+/// User wiring status and the distinct previous program paths it still runs.
+pub(crate) struct RuntimeHookInspection {
+    pub(super) status: RuntimeHookStatus,
+    pub(super) previous_programs: Vec<String>,
+}
+
+impl RuntimeHookInspection {
+    pub(super) fn new(status: RuntimeHookStatus, previous_programs: Vec<String>) -> Self {
+        Self {
+            status: if !previous_programs.is_empty() {
+                RuntimeHookStatus::stale(status.failure_policy())
+            } else {
+                status
+            },
+            previous_programs,
+        }
+    }
+}
+
+impl From<RuntimeHookStatus> for RuntimeHookInspection {
+    fn from(status: RuntimeHookStatus) -> Self {
+        Self::new(status, Vec::new())
+    }
+}
+
+/// Returns distinct configured program paths other than the program installing
+/// or inspecting the hook. No old executable needs to exist or be run.
+pub(super) fn previous_hook_programs(
+    programs: impl IntoIterator<Item = impl AsRef<str>>,
+    executable: &Path,
+) -> Vec<String> {
+    let mut programs = programs
+        .into_iter()
+        .filter(|program| Path::new(program.as_ref()) != executable)
+        .map(|program| program.as_ref().to_owned())
+        .collect::<Vec<_>>();
+    programs.sort_unstable();
+    programs.dedup();
+    programs
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct RuntimeMutation {
     action: &'static str,
@@ -73,6 +114,7 @@ pub(crate) struct RuntimeMutation {
     follow_up: Option<&'static str>,
     pub(super) coverage_notice: Option<&'static str>,
     failure_policy: Option<FailurePolicy>,
+    pub(super) replaced_programs: Vec<String>,
 }
 
 impl RuntimeMutation {
@@ -93,6 +135,7 @@ impl RuntimeMutation {
             follow_up: if installed { follow_up } else { None },
             coverage_notice: None,
             failure_policy: None,
+            replaced_programs: Vec::new(),
         }
     }
 
@@ -108,6 +151,9 @@ impl RuntimeMutation {
             self.subject,
             self.path.display()
         )];
+        for program in &self.replaced_programs {
+            lines.push(format!("replaced older nah hook at {program}"));
+        }
         if let Some(follow_up) = self.follow_up {
             lines.push(follow_up.to_owned());
         }
@@ -129,6 +175,8 @@ pub(crate) struct RuntimeEntry {
     pub(crate) docs_topic: &'static str,
     /// The user-level wiring, reported separately by hook status.
     pub(crate) status: Result<RuntimeHookStatus, String>,
+    /// Program paths that user wiring still names instead of this executable.
+    pub(crate) previous_programs: Vec<String>,
     /// Present only when the machine's managed marker names this runtime.
     pub(crate) managed: Option<ManagedRuntimeStatus>,
     pub(crate) coverage_notice: Option<&'static str>,
@@ -312,9 +360,12 @@ pub(crate) fn runtime_entries(marker: Option<&ManagedMarker>) -> Vec<RuntimeEntr
 
 /// Inspects user wiring and, when named by the supplied marker, managed wiring.
 pub(crate) fn runtime_entry(runtime: Runtime, marker: Option<&ManagedMarker>) -> RuntimeEntry {
-    let status = runtime_hook_status(runtime, || {
+    let (status, previous_programs) = match runtime_hook_status(runtime, || {
         crate::live_state::session_home(crate::live_state::host_platform())
-    });
+    }) {
+        Ok(inspection) => (Ok(inspection.status), inspection.previous_programs),
+        Err(error) => (Err(error), Vec::new()),
+    };
     let coverage_notice = if runtime == Runtime::Codex
         && status
             .as_ref()
@@ -329,6 +380,7 @@ pub(crate) fn runtime_entry(runtime: Runtime, marker: Option<&ManagedMarker>) ->
         name: runtime.display_name(),
         docs_topic: runtime.docs_topic(),
         status,
+        previous_programs,
         managed: managed_runtime_status(runtime, marker),
         coverage_notice,
         last_managed_decision: last_managed_decision(runtime, marker),
@@ -506,7 +558,7 @@ fn installed_hook(runtime: Runtime, home: &nah_proto::ctx::AbsolutePath) -> bool
     }
     matches!(
         runtime_hook_status(runtime, || Ok(home.clone())),
-        Ok(status) if status != RuntimeHookStatus::NotConfigured
+        Ok(inspection) if inspection.status != RuntimeHookStatus::NotConfigured
     )
 }
 
@@ -516,7 +568,7 @@ fn installed_hook(runtime: Runtime, home: &nah_proto::ctx::AbsolutePath) -> bool
 fn runtime_hook_status(
     runtime: Runtime,
     home: impl FnOnce() -> Result<nah_proto::ctx::AbsolutePath, String>,
-) -> Result<RuntimeHookStatus, String> {
+) -> Result<RuntimeHookInspection, String> {
     let inspect: RuntimeInspector = match runtime {
         Runtime::Antigravity => antigravity_hook_status,
         Runtime::Claude => claude_hook_status,
@@ -530,7 +582,7 @@ fn runtime_hook_status(
     if check_runtime_hook_platform(runtime).is_ok() {
         inspect(&home()?)
     } else {
-        Ok(RuntimeHookStatus::NotConfigured)
+        Ok(RuntimeHookStatus::NotConfigured.into())
     }
 }
 

@@ -103,6 +103,7 @@ fn graph_rejects_duplicate_dangling_and_cross_realm_evidence() {
         lexical: Unknown,
         canonical: Unknown,
         scope: Unknown,
+        spells_home_outside_observed_roots: false,
         sensitivity: Unknown,
         protection: Unknown,
         self_rule: None,

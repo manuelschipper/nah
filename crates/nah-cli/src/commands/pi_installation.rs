@@ -12,8 +12,11 @@ use super::hook_paths::{
     HookFileWriteErrorCodes, HookLockErrorCodes, acquire_hook_lock, reject_hook_path_symlink,
     write_hook_file_atomically,
 };
-use super::javascript_bridge::{javascript_report_bridge, unrecorded_delegated_failure_message};
-use super::{RuntimeHookStatus, RuntimeMutation};
+use super::javascript_bridge::{
+    javascript_hook_program, javascript_report_bridge, unrecorded_delegated_failure_message,
+};
+use super::runtime::previous_hook_programs;
+use super::{RuntimeHookInspection, RuntimeHookStatus, RuntimeMutation};
 use crate::private_files::sync_parent_directory;
 
 const MARKER: &str = "// Managed by nah.";
@@ -23,30 +26,32 @@ pub(crate) fn mutate_pi_hook(
     policy: FailurePolicy,
 ) -> Result<RuntimeMutation, String> {
     let platform = live_state::host_platform();
-    let path = live_state::session_home(platform).and_then(|home| {
+    let (path, replaced_programs) = live_state::session_home(platform).and_then(|home| {
         if install {
             let executable = std::env::current_exe()
                 .map_err(|_| "nah-executable-path-unavailable".to_owned())?;
             install_pi_extension(&home, &executable, policy)
         } else {
-            uninstall_pi_extension(&home)
+            uninstall_pi_extension(&home).map(|path| (path, Vec::new()))
         }
     })?;
-    Ok(RuntimeMutation::new(
+    let mut mutation = RuntimeMutation::new(
         install,
         "Pi extension",
         path,
         Some("Run /reload in Pi before use."),
-    ))
+    );
+    mutation.replaced_programs = replaced_programs;
+    Ok(mutation)
 }
 
-pub(crate) fn pi_hook_status(home: &AbsolutePath) -> Result<RuntimeHookStatus, String> {
+pub(crate) fn pi_hook_status(home: &AbsolutePath) -> Result<RuntimeHookInspection, String> {
     let paths = PiHookPaths::new(home);
     reject_pi_hook_symlinks(&paths)?;
     let bytes = match std::fs::read(&paths.extension) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(RuntimeHookStatus::NotConfigured);
+            return Ok(RuntimeHookStatus::NotConfigured.into());
         }
         Err(_) => return Err("pi-extension-read-failed".into()),
     };
@@ -55,7 +60,7 @@ pub(crate) fn pi_hook_status(home: &AbsolutePath) -> Result<RuntimeHookStatus, S
     }
     let executable =
         std::env::current_exe().map_err(|_| "nah-executable-path-unavailable".to_owned())?;
-    Ok(
+    Ok(RuntimeHookInspection::new(
         if bytes == pi_extension_source(&executable, FailurePolicy::Delegate)?.as_bytes() {
             RuntimeHookStatus::WiringCurrent
         } else if bytes == pi_extension_source(&executable, FailurePolicy::Block)?.as_bytes() {
@@ -73,7 +78,8 @@ pub(crate) fn pi_hook_status(home: &AbsolutePath) -> Result<RuntimeHookStatus, S
                 FailurePolicy::Delegate
             })
         },
-    )
+        previous_hook_programs(javascript_hook_program(&bytes), &executable),
+    ))
 }
 
 pub(crate) fn pi_self_protection_paths(home: &AbsolutePath) -> Result<Vec<PathBuf>, String> {
@@ -84,7 +90,7 @@ fn install_pi_extension(
     home: &AbsolutePath,
     executable: &Path,
     policy: FailurePolicy,
-) -> Result<PathBuf, String> {
+) -> Result<(PathBuf, Vec<String>), String> {
     let paths = PiHookPaths::new(home);
     let lock = acquire_hook_lock(&paths.lock, &PI_HOOK_LOCK_ERRORS)?;
     reject_pi_hook_symlinks(&paths)?;
@@ -95,9 +101,11 @@ fn install_pi_extension(
     std::fs::create_dir_all(parent).map_err(|_| "pi-extension-write-failed")?;
     reject_pi_hook_symlinks(&paths)?;
     let desired = pi_extension_source(executable, policy)?;
+    let mut previous_programs = Vec::new();
     match std::fs::read(&paths.extension) {
         Ok(bytes) if bytes == desired.as_bytes() => {}
         Ok(bytes) if is_owned_pi_extension(&bytes) => {
+            previous_programs = previous_hook_programs(javascript_hook_program(&bytes), executable);
             save_pi_extension(&paths.extension, desired.as_bytes())?
         }
         Ok(_) => return Err("pi-extension-not-owned".into()),
@@ -107,7 +115,7 @@ fn install_pi_extension(
         Err(_) => return Err("pi-extension-read-failed".into()),
     }
     drop(lock);
-    Ok(paths.extension)
+    Ok((paths.extension, previous_programs))
 }
 
 fn uninstall_pi_extension(home: &AbsolutePath) -> Result<PathBuf, String> {

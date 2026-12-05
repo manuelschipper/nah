@@ -366,8 +366,8 @@ fn custom_guards_nah_1x_ran_are_named_as_stopped() {
     );
 }
 
-/// Nah reads no project file: a `.nah/project.toml` that names a rule turns
-/// nothing on. The first hook reply that shows the user a notice, or the
+/// Nah does not enforce project files: a `.nah/project.toml` that names a
+/// guard turns nothing on. The first hook reply that shows the user a notice, or the
 /// first `nah hook <runtime> status`, says once that the file is not read; a
 /// dry run says nothing and claims nothing, and processes racing on the first
 /// meeting tell it once between them.
@@ -380,7 +380,7 @@ fn a_project_file_turns_nothing_on_and_is_told_once() {
         std::fs::create_dir_all(project.join(".nah")).unwrap();
         std::fs::write(
             project.join(".nah/project.toml"),
-            "enable-rules = [\"persistence/shell-profile-write\"]\n",
+            "enable-guards = [\"fs-shell-profile\", \"git-ref-delete\", \"missing-guard\"]\n",
         )
         .unwrap();
     };
@@ -422,6 +422,23 @@ fn a_project_file_turns_nothing_on_and_is_told_once() {
             .is_some_and(|message| message.contains("is not read")),
         "{reply}"
     );
+    let message = reply["systemMessage"].as_str().unwrap();
+    for rule in [
+        "persistence/shell-profile-write",
+        "remote-code/remote-ref-delete",
+        "work/branch-delete",
+        "work/stash-drop",
+        "work/worktree-remove",
+    ] {
+        assert!(
+            message.contains(&format!("nah rule on {rule}")),
+            "{message}"
+        );
+    }
+    assert!(
+        message.contains("missing-guard") && message.contains("No 2.0 counterpart"),
+        "{message}"
+    );
     assert!(reply["hookSpecificOutput"]["permissionDecision"].is_null());
     let later = hook();
     assert!(later.status.success() && !told(&later), "{later:?}");
@@ -452,6 +469,36 @@ fn a_project_file_turns_nothing_on_and_is_told_once() {
         .collect::<Vec<_>>();
     assert!(outputs.iter().all(|output| output.status.success()));
     assert_eq!(outputs.iter().filter(|output| told(output)).count(), 1);
+    let notice = outputs.iter().find(|output| told(output)).unwrap();
+    assert!(
+        String::from_utf8_lossy(&notice.stdout)
+            .contains("nah rule on persistence/shell-profile-write"),
+        "{notice:?}"
+    );
+}
+
+/// 1.x rejected malformed declarations as a whole. The upgrade notice
+/// must not suggest globally enabling rules that the file never enabled.
+#[test]
+fn malformed_project_files_do_not_suggest_enabling_rules() {
+    for declaration in [
+        "enable-guards = [\"git-ref-delete\", \"git-ref-delete\"]",
+        "enable-guards = [\"git-ref-delete\"]\nversion = 1",
+        "enable-guards = [\"git-ref-delete\", \"\"]",
+        "enable-guards = [\"git-ref-delete\", 1]",
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let project = repo(temp.path());
+        std::fs::create_dir_all(project.join(".nah")).unwrap();
+        std::fs::write(project.join(".nah/project.toml"), declaration).unwrap();
+        let status = nah(temp.path(), &project, &["hook", "claude", "status"], None);
+        let notice = String::from_utf8_lossy(&status.stdout);
+        assert!(
+            status.status.success() && notice.contains("is not read"),
+            "{declaration}: {status:?}"
+        );
+        assert!(!notice.contains("nah rule on"), "{declaration}: {notice}");
+    }
 }
 
 /// A rule split off a two-part rule ships off beside the part that keeps

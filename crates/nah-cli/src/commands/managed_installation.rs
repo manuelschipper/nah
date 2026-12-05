@@ -1227,25 +1227,7 @@ pub(crate) mod tests {
     fn agent_accounts_come_from_the_account_database() {
         // SAFETY: `getuid` has no preconditions and cannot fail.
         let uid = unsafe { libc::getuid() };
-        let mut buffer = vec![0_u8; 16 * 1024];
-        let mut entry = std::mem::MaybeUninit::<libc::passwd>::uninit();
-        let mut found = std::ptr::null_mut();
-        // SAFETY: as in `account_by_name`.
-        let status = unsafe {
-            libc::getpwuid_r(
-                uid,
-                entry.as_mut_ptr(),
-                buffer.as_mut_ptr().cast(),
-                buffer.len(),
-                &mut found,
-            )
-        };
-        assert!(status == 0 && !found.is_null());
-        // SAFETY: a successful lookup points `pw_name` into `buffer`.
-        let name = unsafe { CStr::from_ptr((*found).pw_name) }
-            .to_str()
-            .unwrap()
-            .to_owned();
+        let name = crate::live_state::account_database_name().unwrap();
         let account = account_by_name(&name).unwrap().unwrap();
         assert_eq!((account.name.as_str(), account.uid), (name.as_str(), uid));
         assert!(account.home.is_absolute());

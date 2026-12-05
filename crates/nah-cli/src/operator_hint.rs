@@ -39,7 +39,7 @@ impl OperatorHint {
 /// How this machine's hints spell the operator's nah commands, from the
 /// machine mode and the running program.
 pub(crate) fn operator_hint() -> OperatorHint {
-    match crate::managed_mode::machine_mode() {
+    match crate::managed_mode::machine_mode().as_ref() {
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         crate::managed_mode::MachineMode::Managed(install) => {
             crate::managed_authority::root_program_operator_hint(

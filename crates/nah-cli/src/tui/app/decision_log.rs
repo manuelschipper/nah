@@ -4,7 +4,7 @@
 
 use nah_proto::decision::Verdict;
 
-use super::{App, Screen, bounded};
+use super::{App, Screen, bounded, host_state, unreadable_log_message};
 use crate::records::{DecisionLogView, DecisionRecord};
 
 /// What happened to a call, as a TUI log row names it.
@@ -54,24 +54,70 @@ pub(crate) fn deciding_rules(record: &DecisionRecord) -> String {
         .unwrap_or_default()
 }
 
+/// After switching log sources, the new source has no baseline until its
+/// first successful read. An observed empty log is different: every later
+/// block is new.
+pub(super) enum LogBaseline {
+    AwaitingRead,
+    Seen(Option<String>),
+}
+
 impl App {
+    /// Reloads the log on R, on a source or size change, or after a read
+    /// error. The destination home is resolved once for this read.
+    pub(super) fn reload_log(&mut self, force: bool) -> Result<(), String> {
+        let home = crate::live_state::account_home(crate::live_state::host_platform());
+        let source_changed = self.log_home.as_ref() != home.as_ref().ok();
+        if source_changed {
+            self.log_home = home.as_ref().ok().cloned();
+            // Do not keep another home's decisions or count the new
+            // home's existing history as arrivals, even if its read fails.
+            self.log.clear();
+            self.blocked_log.clear();
+            self.log_summary = Default::default();
+            self.failure_summary = None;
+            self.log_baseline = LogBaseline::AwaitingRead;
+            self.new_blocks = 0;
+            self.log_index = 0;
+            if self.screen == Screen::Log {
+                self.detail_scroll = 0;
+            }
+        }
+        let size = home.as_ref().ok().and_then(host_state::log_size);
+        if !force && !source_changed && size == self.log_size && self.log_unreadable.is_none() {
+            return Ok(());
+        }
+        self.log_size = size;
+        match home.and_then(|home| host_state::recent_log(&home)) {
+            Ok(view) => {
+                self.apply_reloaded_view(view);
+                Ok(())
+            }
+            Err(error) => {
+                let text = unreadable_log_message(&error);
+                self.log_unreadable = Some(text.clone());
+                Err(text)
+            }
+        }
+    }
+
     /// Badges the log tab with blocks that arrived while another screen was
     /// open. Records ahead of the last seen block are the new ones, so a
     /// window that slid past its old contents is still counted once.
     fn note_new_blocks(&mut self, blocked_log: &[DecisionRecord]) {
-        let new = self
-            .seen_block_id
-            .as_ref()
-            .map_or(blocked_log.len(), |seen| {
+        let new = match &self.log_baseline {
+            LogBaseline::AwaitingRead => 0,
+            LogBaseline::Seen(seen) => seen.as_ref().map_or(blocked_log.len(), |seen| {
                 blocked_log
                     .iter()
                     .position(|record| &record.id == seen)
                     .unwrap_or(blocked_log.len())
-            });
+            }),
+        };
         if self.screen != Screen::Log {
             self.new_blocks += new;
         }
-        self.seen_block_id = blocked_log.first().map(|record| record.id.clone());
+        self.log_baseline = LogBaseline::Seen(blocked_log.first().map(|record| record.id.clone()));
     }
 
     /// Keeps the newest record selected while following, otherwise keeps the

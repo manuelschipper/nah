@@ -141,9 +141,9 @@ fn stale_strict_wiring_is_preserved_for_path_based_installers() {
         let strict = nah(temp.path(), runtime, "install", Some("--fail-closed"));
         assert!(strict.status.success(), "{runtime}: {strict:?}");
         let stale_executable = if cfg!(windows) {
-            r"C:\old\nah.exe"
+            r"C:\old\nah-1.8.0.exe"
         } else {
-            "/old/nah"
+            "/old/nah-1.8.0"
         };
         assert!(
             rewrite_executable(temp.path(), env!("CARGO_BIN_EXE_nah"), stale_executable) > 0,
@@ -161,12 +161,50 @@ fn stale_strict_wiring_is_preserved_for_path_based_installers() {
             "{runtime}: {stale:?}"
         );
 
+        assert!(
+            stale_stdout.contains(stale_executable),
+            "{runtime}: {stale:?}"
+        );
+
         let preserved = nah(temp.path(), runtime, "install", None);
         assert!(preserved.status.success(), "{runtime}: {preserved:?}");
+        let output = String::from_utf8_lossy(&preserved.stdout);
+        assert!(
+            output.contains("replaced older nah hook") && output.contains(stale_executable),
+            "{runtime}: {preserved:?}"
+        );
+        if runtime == "hermes" {
+            let approvals: serde_json::Value = serde_json::from_slice(
+                &fs::read(temp.path().join(".hermes/shell-hooks-allowlist.json")).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(approvals["approvals"].as_array().unwrap().len(), 2);
+            assert!(!approvals.to_string().contains(stale_executable));
+        }
         let current = nah(temp.path(), runtime, "status", None);
         assert!(
             String::from_utf8_lossy(&current.stdout).contains("failure policy: fail-closed"),
             "{runtime}: {current:?}"
+        );
+        assert!(
+            String::from_utf8_lossy(&current.stdout).contains("wiring current"),
+            "{runtime}: {current:?}"
+        );
+
+        assert!(rewrite_executable(temp.path(), env!("CARGO_BIN_EXE_nah"), stale_executable) > 0);
+        let removed = nah(temp.path(), runtime, "uninstall", None);
+        assert!(removed.status.success(), "{runtime}: {removed:?}");
+        if runtime == "hermes" {
+            let approvals: serde_json::Value = serde_json::from_slice(
+                &fs::read(temp.path().join(".hermes/shell-hooks-allowlist.json")).unwrap(),
+            )
+            .unwrap();
+            assert!(approvals["approvals"].as_array().unwrap().is_empty());
+        }
+        let absent = nah(temp.path(), runtime, "status", None);
+        assert!(
+            String::from_utf8_lossy(&absent.stdout).contains("not configured"),
+            "{runtime}: {absent:?}"
         );
     }
 }
@@ -188,11 +226,18 @@ fn rewrite_executable(directory: &Path, from: &str, to: &str) -> usize {
         let path = entry.path();
         if path.is_dir() {
             changed += rewrite_executable(&path, from, to);
-        } else if let Ok(contents) = fs::read_to_string(&path)
-            && contents.contains(from)
-        {
-            fs::write(path, contents.replace(from, to)).unwrap();
-            changed += 1;
+        } else if let Ok(contents) = fs::read_to_string(&path) {
+            let escaped = |path: &str| {
+                let literal = serde_json::to_string(path).unwrap();
+                literal[1..literal.len() - 1].to_owned()
+            };
+            let rewritten = contents
+                .replace(&escaped(from), &escaped(to))
+                .replace(from, to);
+            if rewritten != contents {
+                fs::write(path, rewritten).unwrap();
+                changed += 1;
+            }
         }
     }
     changed

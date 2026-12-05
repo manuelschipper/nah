@@ -139,7 +139,7 @@ impl StoppedCustomGuards {
             )),
         }
         notice.push_str(&format!(
-            "To keep what they protected, move it into your agent's own permission rules or another tool, then delete {} to clear this notice.\n",
+            "To keep what they protected, move it into your runtime's own rules or another tool, then delete {} to clear this notice.\n",
             self.activations.display()
         ));
         notice

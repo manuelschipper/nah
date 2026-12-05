@@ -11,9 +11,11 @@ use super::hook_paths::{
     write_hook_file_atomically,
 };
 use super::javascript_bridge::{
-    javascript_decision_bridge, javascript_report_bridge, unrecorded_delegated_failure_message,
+    javascript_decision_bridge, javascript_hook_program, javascript_report_bridge,
+    unrecorded_delegated_failure_message,
 };
-use super::{RuntimeHookStatus, RuntimeMutation};
+use super::runtime::previous_hook_programs;
+use super::{RuntimeHookInspection, RuntimeHookStatus, RuntimeMutation};
 use crate::private_files::sync_parent_directory;
 
 const MARKER: &str = "// Managed by nah.";
@@ -23,34 +25,36 @@ pub(crate) fn mutate_opencode_hook(
     policy: FailurePolicy,
 ) -> Result<RuntimeMutation, String> {
     let platform = live_state::host_platform();
-    let path = live_state::session_home(platform).and_then(|home| {
+    let (path, replaced_programs) = live_state::session_home(platform).and_then(|home| {
         reject_custom_opencode_home(&home)?;
         if install {
             let executable = std::env::current_exe()
                 .map_err(|_| "nah-executable-path-unavailable".to_owned())?;
             install_opencode_plugin(&home, &executable, policy)
         } else {
-            uninstall_opencode_plugin(&home)
+            uninstall_opencode_plugin(&home).map(|path| (path, Vec::new()))
         }
     })?;
-    Ok(RuntimeMutation::new(
+    let mut mutation = RuntimeMutation::new(
         install,
         "OpenCode plugin",
         path,
         Some(
             "Restart OpenCode before use. OpenCode 1.x does not load this plugin; nah is not active there.",
         ),
-    ))
+    );
+    mutation.replaced_programs = replaced_programs;
+    Ok(mutation)
 }
 
-pub(crate) fn opencode_hook_status(home: &AbsolutePath) -> Result<RuntimeHookStatus, String> {
+pub(crate) fn opencode_hook_status(home: &AbsolutePath) -> Result<RuntimeHookInspection, String> {
     reject_custom_opencode_home(home)?;
     let paths = OpenCodeHookPaths::new(home);
     reject_opencode_hook_symlinks(&paths)?;
     let bytes = match std::fs::read(&paths.plugin) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(RuntimeHookStatus::NotConfigured);
+            return Ok(RuntimeHookStatus::NotConfigured.into());
         }
         Err(_) => return Err("opencode-plugin-read-failed".into()),
     };
@@ -59,7 +63,7 @@ pub(crate) fn opencode_hook_status(home: &AbsolutePath) -> Result<RuntimeHookSta
     }
     let executable =
         std::env::current_exe().map_err(|_| "nah-executable-path-unavailable".to_owned())?;
-    Ok(
+    Ok(RuntimeHookInspection::new(
         if bytes == opencode_plugin_source(&executable, FailurePolicy::Delegate)?.as_bytes() {
             RuntimeHookStatus::WiringCurrent
         } else if bytes == opencode_plugin_source(&executable, FailurePolicy::Block)?.as_bytes() {
@@ -79,7 +83,8 @@ pub(crate) fn opencode_hook_status(home: &AbsolutePath) -> Result<RuntimeHookSta
                 FailurePolicy::Delegate
             })
         },
-    )
+        previous_hook_programs(javascript_hook_program(&bytes), &executable),
+    ))
 }
 
 pub(crate) fn opencode_self_protection_paths(home: &AbsolutePath) -> Result<Vec<PathBuf>, String> {
@@ -102,7 +107,7 @@ fn install_opencode_plugin(
     home: &AbsolutePath,
     executable: &Path,
     policy: FailurePolicy,
-) -> Result<PathBuf, String> {
+) -> Result<(PathBuf, Vec<String>), String> {
     let paths = OpenCodeHookPaths::new(home);
     let lock = acquire_hook_lock(&paths.lock, &OPENCODE_HOOK_LOCK_ERRORS)?;
     reject_opencode_hook_symlinks(&paths)?;
@@ -113,9 +118,11 @@ fn install_opencode_plugin(
     std::fs::create_dir_all(parent).map_err(|_| "opencode-plugin-write-failed")?;
     reject_opencode_hook_symlinks(&paths)?;
     let desired = opencode_plugin_source(executable, policy)?;
+    let mut previous_programs = Vec::new();
     match std::fs::read(&paths.plugin) {
         Ok(bytes) if bytes == desired.as_bytes() => {}
         Ok(bytes) if is_owned_opencode_plugin(&bytes) => {
+            previous_programs = previous_hook_programs(javascript_hook_program(&bytes), executable);
             save_opencode_plugin(&paths.plugin, desired.as_bytes())?
         }
         Ok(_) => return Err("opencode-plugin-not-owned".into()),
@@ -125,7 +132,7 @@ fn install_opencode_plugin(
         Err(_) => return Err("opencode-plugin-read-failed".into()),
     }
     drop(lock);
-    Ok(paths.plugin)
+    Ok((paths.plugin, previous_programs))
 }
 
 fn uninstall_opencode_plugin(home: &AbsolutePath) -> Result<PathBuf, String> {

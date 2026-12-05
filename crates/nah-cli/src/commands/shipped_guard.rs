@@ -43,7 +43,7 @@ fn mutate_shipped(
     write: impl FnOnce(RuleSwitchesFile<'_>, bool) -> Result<Vec<String>, ShippedStateError>,
 ) -> Result<Vec<String>, String> {
     let platform = host_platform();
-    match machine_mode() {
+    match machine_mode().as_ref() {
         MachineMode::User => {
             let home = live_state::account_home(platform)?;
             let mut warnings = import_once(&home, platform).map_err(|error| error.to_string())?;
@@ -94,7 +94,7 @@ fn enforced_rule_switches(
     home: &nah_proto::ctx::AbsolutePath,
     platform: nah_proto::ctx::Platform,
 ) -> Result<std::path::PathBuf, String> {
-    match machine_mode() {
+    match machine_mode().as_ref() {
         MachineMode::User => Ok(state_path(home, platform)),
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         MachineMode::Managed(install) => install

@@ -50,8 +50,8 @@ pub(crate) fn rules_of(guard: Guard) -> impl Iterator<Item = &'static str> {
         .filter(move |rule| Guard::of_rule(rule) == Some(guard))
 }
 
-/// The rules a 1.x guard's clauses moved to, for the error that names a 1.x
-/// guard given to a 2.0 command.
+/// The rules a 1.x guard's clauses moved to, for upgrade notices and
+/// commands given a legacy guard name.
 pub(crate) fn rules_replacing(legacy: &str) -> Vec<&'static str> {
     let mut rules = shipped_guards()
         .definitions()

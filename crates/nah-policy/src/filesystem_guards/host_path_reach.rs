@@ -194,10 +194,23 @@ impl PathRule {
                     }
             }),
             Self::OutsideWorkspace { under_home } => {
-                let (Some(Knowledge::Known(scope)), Some(target)) =
-                    (labels.map(|labels| &labels.scope), target)
-                else {
+                // A spelling-only home delete is danger evidence for this
+                // guard, not resolved scope or an outside-home classification.
+                let Some(labels) = labels else {
                     return false;
+                };
+                let (scope, target) = match (&labels.scope, target) {
+                    (Knowledge::Known(scope), Some(target)) => (scope, target),
+                    (Knowledge::Unknown, _) if under_home && labels.spells_home_outside_observed_roots => {
+                        let Some(spelling) = spelling else {
+                            return false;
+                        };
+                        if host.spells_in_non_git_project_candidate(spelling) {
+                            return false;
+                        }
+                        (&PathScope::Home, spelling)
+                    }
+                    _ => return false,
                 };
                 if matches!(scope, PathScope::Project { .. })
                     || !pattern && host.lies_in_non_git_project(target)

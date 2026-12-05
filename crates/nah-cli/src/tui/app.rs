@@ -8,18 +8,18 @@ use std::cell::Cell;
 #[cfg(test)]
 use nah_proto::decision::Verdict;
 
-use nah_proto::ctx::{Guard, GuardSettings, RuleSwitch};
+use nah_proto::ctx::{AbsolutePath, Guard, GuardSettings, RuleSwitch};
 
 use crate::catalog::{is_on, on_by_default};
 use crate::commands::{
     GuardChange, GuardEntry, GuardTarget, RuntimeEntry, RuntimeHookStatus, apply_guard_changes,
     entry_settings, guard_entries, runtime_entries, set_runtime_configured,
 };
-use crate::managed_mode::{MachineMode, read_machine_mode};
+use crate::managed_mode::{machine_mode, refresh_machine_mode};
 use crate::nap::{ActiveNap, NapMode};
 use crate::records::{DecisionRecord, FailureSummary, LogSummary};
 use crate::runtime::{FailurePolicy, Runtime};
-use decision_log::recovered_log_message;
+use decision_log::{LogBaseline, recovered_log_message};
 pub(crate) use decision_log::{Outcome, deciding_rules};
 use host_state::{
     import_notice, log_size, nap_status, operator_program, recent_log, stopped_custom_guards,
@@ -227,8 +227,10 @@ pub(crate) struct App {
     pub(crate) stopped_custom_guards: Option<String>,
     /// Blocks recorded since the log screen was last viewed; badges its tab.
     pub(crate) new_blocks: usize,
-    /// Newest block already accounted for by the badge.
-    seen_block_id: Option<String>,
+    /// The home whose decision log is displayed, or none when unavailable.
+    log_home: Option<AbsolutePath>,
+    /// The current log's baseline for counting new blocks.
+    log_baseline: LogBaseline,
     /// Decision log size behind `log`; a change means new decisions to tail.
     log_size: Option<u64>,
     pending: Vec<GuardChange>,
@@ -250,6 +252,8 @@ pub(crate) struct App {
     pub(crate) summary_open: bool,
     pub(crate) confirmation: Option<Confirmation>,
     pub(crate) message: Option<Message>,
+    /// The mode-dependent legacy import warning, when one exists.
+    import_notice: Option<Message>,
 }
 
 impl App {
@@ -257,50 +261,49 @@ impl App {
     pub(crate) fn load() -> Result<Self, String> {
         // Size first: a decision appended during the load then looks like drift
         // and is tailed, rather than being skipped until the next append.
-        let log_size = log_size();
+        let log_home = crate::live_state::account_home(crate::live_state::host_platform());
+        let log_size = log_home.as_ref().ok().and_then(log_size);
         // Log recovery or an I/O failure must not keep the guard and runtime
         // screens from opening; its warning or error uses the footer.
-        let (log, blocked_log, log_summary, failure_summary, message) = match recent_log() {
-            Ok(view) => {
-                let message = view.recovered_from.as_deref().map(|path| Message {
-                    kind: MessageKind::Warning,
-                    text: recovered_log_message(path),
-                });
-                (
-                    view.records,
-                    view.blocked_records,
-                    view.summary,
-                    view.failures,
-                    message,
-                )
-            }
-            Err(error) => (
-                vec![],
-                vec![],
-                LogSummary::default(),
-                None,
-                Some(Message {
-                    kind: MessageKind::Error,
-                    text: unreadable_log_message(&error),
-                }),
-            ),
-        };
+        let (log, blocked_log, log_summary, failure_summary, message) =
+            match log_home.as_ref().map_err(Clone::clone).and_then(recent_log) {
+                Ok(view) => {
+                    let message = view.recovered_from.as_deref().map(|path| Message {
+                        kind: MessageKind::Warning,
+                        text: recovered_log_message(path),
+                    });
+                    (
+                        view.records,
+                        view.blocked_records,
+                        view.summary,
+                        view.failures,
+                        message,
+                    )
+                }
+                Err(error) => (
+                    vec![],
+                    vec![],
+                    LogSummary::default(),
+                    None,
+                    Some(Message {
+                        kind: MessageKind::Error,
+                        text: unreadable_log_message(&error),
+                    }),
+                ),
+            };
         let log_unreadable = message
             .as_ref()
             .filter(|message| message.kind == MessageKind::Error)
             .map(|message| message.text.clone());
         // The guard diagnostics below may join this message.
         // Decisions already recorded are not new arrivals.
-        let seen_block_id = blocked_log.first().map(|record| record.id.clone());
+        let log_baseline = LogBaseline::Seen(blocked_log.first().map(|record| record.id.clone()));
         let (guards, guard_diagnostics) = guard_entries()?;
         let (nap, other_version_nap) = nap_status();
-        let message = append_footer_warnings(message, guard_diagnostics).or_else(|| {
-            import_notice().map(|text| Message {
-                kind: MessageKind::Warning,
-                text,
-            })
-        });
-        let mode = read_machine_mode();
+        let import_notice = import_notice();
+        let message =
+            append_footer_warnings(message, guard_diagnostics).or_else(|| import_notice.clone());
+        let mode = machine_mode();
         Ok(Self {
             screen: Screen::Guards,
             guards,
@@ -325,7 +328,8 @@ impl App {
             other_version_nap,
             stopped_custom_guards: stopped_custom_guards(),
             new_blocks: 0,
-            seen_block_id,
+            log_home: log_home.ok(),
+            log_baseline,
             log_size,
             pending: vec![],
             dialog_scroll: 0,
@@ -336,6 +340,7 @@ impl App {
             summary_open: false,
             confirmation: None,
             message,
+            import_notice,
         })
     }
 
@@ -343,7 +348,6 @@ impl App {
         self.screen = screen;
         if screen == Screen::Log {
             self.new_blocks = 0;
-            self.seen_block_id = self.blocked_log.first().map(|record| record.id.clone());
         }
         self.detail_scroll = 0;
         self.message = None;
@@ -926,9 +930,12 @@ impl App {
         }
     }
 
-    /// Re-reads guards, runtime wiring, and, outside tests, the decision log.
+    /// Re-reads machine mode before guards, wiring, nap and the decision log
+    /// so all screens follow a managed install's appearance or removal.
     pub(crate) fn refresh(&mut self) {
-        self.refresh_runtime_state(&read_machine_mode());
+        let mode = refresh_machine_mode();
+        self.runtimes = runtime_entries(mode.marker());
+        self.operator_program = operator_program(&mode);
         let mut refresh_error = None;
         let mut refresh_warning = None;
         match guard_entries() {
@@ -941,17 +948,16 @@ impl App {
             }
             Err(error) => refresh_error = Some(error),
         }
-        #[cfg(not(test))]
-        {
-            self.log_size = log_size();
-            match recent_log() {
-                Ok(view) => self.apply_reloaded_view(view),
-                Err(error) => {
-                    let text = unreadable_log_message(&error);
-                    self.log_unreadable = Some(text.clone());
-                    refresh_error = Some(text);
-                }
+        self.poll_nap();
+        if let Err(error) = self.reload_log(true) {
+            refresh_error = Some(error);
+        }
+        let notice = import_notice();
+        if notice != self.import_notice {
+            if self.message.is_none() || self.message == self.import_notice {
+                self.message = notice.clone();
             }
+            self.import_notice = notice;
         }
         self.stopped_custom_guards = stopped_custom_guards();
         self.guard_index = bounded(self.guard_index, self.guard_rows().len());
@@ -972,14 +978,6 @@ impl App {
         }
     }
 
-    /// The runtime list and its operator commands share one fresh marker
-    /// snapshot, so following an operator command in another terminal and
-    /// refreshing updates the policy and runtime membership together.
-    fn refresh_runtime_state(&mut self, mode: &MachineMode) {
-        self.runtimes = runtime_entries(mode.marker());
-        self.operator_program = operator_program(mode);
-    }
-
     /// On a managed machine, unstages each change the stored switches now
     /// hold, once the operator ran its command; the rest stay staged.
     fn drop_applied_operator_changes(&mut self) {
@@ -998,20 +996,11 @@ impl App {
     /// A log whose last read failed, as while another process holds it, is
     /// read again on every tick, since its size may never change.
     pub(crate) fn poll_log(&mut self) {
-        let size = log_size();
-        if size == self.log_size && self.log_unreadable.is_none() {
-            return;
-        }
-        self.log_size = size;
-        match recent_log() {
-            Ok(view) => self.apply_reloaded_view(view),
-            Err(error) => {
-                let text = unreadable_log_message(&error);
-                if self.log_unreadable.as_ref() != Some(&text) {
-                    self.error(text.clone());
-                }
-                self.log_unreadable = Some(text);
-            }
+        let previous_error = self.log_unreadable.clone();
+        if let Err(error) = self.reload_log(false)
+            && previous_error.as_ref() != Some(&error)
+        {
+            self.error(error);
         }
     }
 
@@ -1117,6 +1106,7 @@ impl App {
                 name: "Codex",
                 docs_topic: "runtime-codex",
                 status: Ok(RuntimeHookStatus::WiringCurrent),
+                previous_programs: vec![],
                 managed: None,
                 coverage_notice: None,
                 last_managed_decision: None,
@@ -1172,7 +1162,8 @@ impl App {
             other_version_nap: false,
             stopped_custom_guards: None,
             new_blocks: 0,
-            seen_block_id: Some("decision-2".into()),
+            log_home: None,
+            log_baseline: LogBaseline::Seen(Some("decision-2".into())),
             log_size: None,
             pending: vec![],
             dialog_scroll: 0,
@@ -1183,6 +1174,7 @@ impl App {
             summary_open: false,
             confirmation: None,
             message: None,
+            import_notice: None,
         }
     }
 

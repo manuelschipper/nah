@@ -97,6 +97,111 @@ fn run_installed_hook(
     child.wait_with_output().unwrap()
 }
 
+/// A versioned or backed-up 1.x installation must not keep enforcing
+/// alongside 2.0. Its handler has the 1.x argument and timeout layout.
+#[test]
+fn upgrade_replaces_claude_hooks_at_older_program_paths() {
+    for old_name in [
+        if cfg!(windows) {
+            "nah-1.8.0-before-2.0-dev.exe"
+        } else {
+            "nah-1.8.0-before-2.0-dev"
+        },
+        "nah.old",
+        "nah.bak",
+        "nah-backup",
+        "nah~",
+        "nah.exe.old",
+        "nah.old.exe",
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let home = support::test_temp_path(temp.path());
+        let path = home.join(".claude/settings.json");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let old_program = home.join(old_name);
+        let foreign = json!({
+            "type":"command",
+            "command":home.join("nah-helper"),
+            "args":["hook","claude","run"],
+            "timeout":5
+        });
+        let old = json!({
+            "type":"command",
+            "command":old_program,
+            "args":["hook","claude","run"],
+            "timeout":5
+        });
+        let original = json!({"hooks":{"PreToolUse":[
+            {"matcher":"*", "hooks":[old, foreign.clone()]}
+        ]}});
+        std::fs::write(&path, original.to_string()).unwrap();
+
+        let status = nah(&home, &["hook", "claude", "status"]);
+        let output = String::from_utf8_lossy(&status.stdout);
+        assert!(
+            status.status.success() && output.contains("reinstall required"),
+            "{status:?}"
+        );
+        assert!(output.contains(old_program.to_str().unwrap()), "{output}");
+
+        let install = nah(&home, &["hook", "claude", "install"]);
+        let output = String::from_utf8_lossy(&install.stdout);
+        assert!(
+            install.status.success() && output.contains("replaced older nah"),
+            "{install:?}"
+        );
+        assert!(output.contains(old_program.to_str().unwrap()), "{output}");
+        let configured = settings(&home);
+        for event in [
+            "PreToolUse",
+            "PostToolUse",
+            "PostToolBatch",
+            "PostToolUseFailure",
+        ] {
+            let handlers = configured["hooks"][event]
+                .as_array()
+                .unwrap()
+                .iter()
+                .flat_map(|group| group["hooks"].as_array().unwrap())
+                .collect::<Vec<_>>();
+            assert_eq!(
+                handlers
+                    .iter()
+                    .filter(|handler| is_nah_handler(handler))
+                    .count(),
+                1,
+                "{event}: {handlers:?}"
+            );
+            assert!(
+                !handlers
+                    .iter()
+                    .any(|handler| handler["command"] == old["command"]),
+                "{event}: {handlers:?}"
+            );
+            assert_eq!(
+                handlers.len(),
+                if event == "PreToolUse" { 2 } else { 1 },
+                "{event}: {handlers:?}"
+            );
+        }
+        assert_eq!(configured["hooks"]["PreToolUse"][0]["hooks"][0], foreign);
+        let status = nah(&home, &["hook", "claude", "status"]);
+        assert!(
+            String::from_utf8_lossy(&status.stdout).contains("wiring current"),
+            "{status:?}"
+        );
+
+        // Uninstall must also recognize 1.x wiring without a reinstall first.
+        std::fs::write(&path, original.to_string()).unwrap();
+        let uninstall = nah(&home, &["hook", "claude", "uninstall"]);
+        assert!(uninstall.status.success(), "{uninstall:?}");
+        assert_eq!(
+            settings(&home),
+            json!({"hooks":{"PreToolUse":[{"matcher":"*","hooks":[foreign]}]}})
+        );
+    }
+}
+
 #[test]
 fn install_runs_the_real_hook_and_uninstall_preserves_other_settings() {
     let home_temp = tempfile::tempdir().unwrap();

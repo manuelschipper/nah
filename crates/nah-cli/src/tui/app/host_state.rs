@@ -3,11 +3,12 @@
 //! and on a managed machine the program the operator runs changes with.
 //! These functions read or write state under the real home directory.
 
-use super::NapStatus;
+use super::{Message, MessageKind, NapStatus};
 use crate::managed_mode::{MachineMode, machine_mode};
 use crate::nap;
 use crate::records::DecisionLogView;
 use crate::{live_state, records};
+use nah_proto::ctx::AbsolutePath;
 
 /// Bounds the browsable window so huge decision logs stay responsive.
 const LOG_LIMIT: usize = 200;
@@ -15,10 +16,9 @@ const LOG_LIMIT: usize = 200;
 /// Reads the newest window of the live decision log. Browsing
 /// can archive and rewrite a log holding an invalid record; see
 /// `records::recent_decisions` for that recovery contract.
-pub(super) fn recent_log() -> Result<DecisionLogView, String> {
-    let platform = live_state::host_platform();
-    let home = live_state::account_home(platform)?;
-    records::recent_decisions(&home, platform, LOG_LIMIT).map_err(|error| error.to_string())
+pub(super) fn recent_log(home: &AbsolutePath) -> Result<DecisionLogView, String> {
+    records::recent_decisions(home, live_state::host_platform(), LOG_LIMIT)
+        .map_err(|error| error.to_string())
 }
 
 /// Reads the same global nap state the decision path enforces, so an expired
@@ -41,7 +41,7 @@ pub(super) fn nap_status() -> (Option<NapStatus>, bool) {
 pub(super) fn wake_nap() -> Result<(), String> {
     let platform = live_state::host_platform();
     let home = live_state::account_home(platform)?;
-    let result = match machine_mode() {
+    let result = match machine_mode().as_ref() {
         MachineMode::User => nap::wake(&home, platform).map(|_| ()),
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         MachineMode::Managed(_) => nap::write_wake_marker(&home, platform),
@@ -63,14 +63,10 @@ pub(super) fn operator_program(mode: &MachineMode) -> Option<Result<std::path::P
 }
 
 /// Size of the live decision log, used to notice appended decisions.
-pub(super) fn log_size() -> Option<u64> {
-    let platform = live_state::host_platform();
-    let home = live_state::account_home(platform).ok()?;
-    records::decision_log_size(&home, platform)
+pub(super) fn log_size(home: &AbsolutePath) -> Option<u64> {
+    records::decision_log_size(home, live_state::host_platform())
 }
 
-/// Says that the nah 1.x import could not carry some choices exactly.
-/// `nah guards` prints each one, so this only counts them.
 /// The TUI line naming the nah 1.x custom guards that no longer run.
 pub(super) fn stopped_custom_guards() -> Option<String> {
     let platform = live_state::host_platform();
@@ -79,7 +75,9 @@ pub(super) fn stopped_custom_guards() -> Option<String> {
         .map(|stopped| stopped.banner())
 }
 
-pub(super) fn import_notice() -> Option<String> {
+/// Says that the nah 1.x import could not carry some choices exactly.
+/// `nah guards` prints each one, so this only counts them.
+pub(super) fn import_notice() -> Option<Message> {
     // A managed machine converts no nah 1.x configuration.
     if !machine_mode().is_user() {
         return None;
@@ -90,9 +88,10 @@ pub(super) fn import_notice() -> Option<String> {
         crate::shipped_state::import_notices(&crate::shipped_state::state_path(&home, platform))
             .ok()??;
     let count = notices.lines().filter(|line| !line.is_empty()).count();
-    (count > 0).then(|| {
-        format!(
+    (count > 0).then(|| Message {
+        kind: MessageKind::Warning,
+        text: format!(
             "the nah 1.x import could not carry {count} choice(s) exactly; `nah guards` lists them"
-        )
+        ),
     })
 }

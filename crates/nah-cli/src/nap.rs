@@ -111,7 +111,7 @@ struct StoredNap {
 /// nothing; the hook blocks every call there anyway.
 pub(crate) fn load(home: &AbsolutePath, platform: Platform) -> Result<Option<ActiveNap>, NapError> {
     use crate::managed_mode::MachineMode;
-    match crate::managed_mode::machine_mode() {
+    match crate::managed_mode::machine_mode().as_ref() {
         MachineMode::User => load_at(&nap_path(home, platform), unix_seconds()),
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         MachineMode::Managed(install) => managed_nap::load_managed(install, home, platform),

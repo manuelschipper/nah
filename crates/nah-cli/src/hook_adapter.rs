@@ -89,8 +89,8 @@ pub(crate) struct HookDecision {
     /// Whether the decision log holds this decision, so its messages may
     /// name its ID.
     recorded: bool,
-    /// The project file of the call's project, which Nah does not read; see
-    /// [`once_report`].
+    /// The call's `.nah/project.toml`, read only to name rule-on commands for
+    /// the 1.x guards it enabled; see [`once_report`].
     ignored_project_file: Option<std::path::PathBuf>,
 }
 

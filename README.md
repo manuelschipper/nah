@@ -267,9 +267,9 @@ The [changelog](CHANGELOG.md) is the news feed and lives in the repository.
 ## Coming from 1.x
 
 nah 2.0 imports your 1.x guard choices once, and `nah guards` lists each it
-could not carry exactly. It reads no `.nah/project.toml`; turn on the rules one
-enabled with `nah rule on`. 2.0 runs no custom guards. Rerun
-`nah hook <runtime> install` after upgrading. See `nah docs configuration`.
+could not carry exactly. It ignores `.nah/project.toml` for enforcement and
+names the corresponding `nah rule on` commands once. 2.0 runs no custom guards.
+Rerun `nah hook <runtime> install` after upgrading. See `nah docs configuration`.
 
 ## License
 

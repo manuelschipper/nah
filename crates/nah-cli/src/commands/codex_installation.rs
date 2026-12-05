@@ -19,7 +19,7 @@ use super::hook_paths::{
     read_hook_json_object, write_hook_json_atomically,
 };
 use super::shell_word::quote_posix_shell_word;
-use super::{RuntimeHookStatus, RuntimeMutation};
+use super::{RuntimeHookInspection, RuntimeHookStatus, RuntimeMutation};
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub(crate) use managed_requirements::{
@@ -33,13 +33,13 @@ pub(crate) fn mutate_codex_hook(
 ) -> Result<RuntimeMutation, String> {
     reject_custom_codex_home()?;
     let platform = live_state::host_platform();
-    let path = live_state::session_home(platform).and_then(|home| {
+    let (path, replaced_programs) = live_state::session_home(platform).and_then(|home| {
         if install {
             let executable = std::env::current_exe()
                 .map_err(|_| "nah-executable-path-unavailable".to_owned())?;
             install_codex_hook(&home, &executable, policy)
         } else {
-            uninstall_codex_hook(&home)
+            uninstall_codex_hook(&home).map(|path| (path, Vec::new()))
         }
     })?;
     let mut mutation = RuntimeMutation::new(
@@ -48,6 +48,7 @@ pub(crate) fn mutate_codex_hook(
         path,
         Some("Open Codex, run /hooks, and trust the new hooks before use."),
     );
+    mutation.replaced_programs = replaced_programs;
     if install {
         mutation.coverage_notice = codex_coverage_notice(platform);
     }
@@ -60,19 +61,20 @@ pub(super) fn codex_coverage_notice(platform: Platform) -> Option<&'static str> 
     )
 }
 
-pub(crate) fn codex_hook_status(home: &AbsolutePath) -> Result<RuntimeHookStatus, String> {
+pub(crate) fn codex_hook_status(home: &AbsolutePath) -> Result<RuntimeHookInspection, String> {
     reject_custom_codex_home()?;
     inspect_codex_user_hooks(home)
 }
 
 /// The user-level wiring in `home`'s `~/.codex/hooks.json`, whatever this
 /// process's `CODEX_HOME` says.
-fn inspect_codex_user_hooks(home: &AbsolutePath) -> Result<RuntimeHookStatus, String> {
+fn inspect_codex_user_hooks(home: &AbsolutePath) -> Result<RuntimeHookInspection, String> {
     let paths = CodexHookPaths::new(home);
     reject_codex_hook_symlinks(&paths)?;
     let mut hooks = load_codex_hooks(&paths.hooks)?;
     let executable =
         std::env::current_exe().map_err(|_| "nah-executable-path-unavailable".to_owned())?;
+    let previous_programs = previous_codex_programs(&hooks, &executable);
     let status = hook_config::inspect_modes(
         &hooks,
         &desired_codex_handler(&executable, FailurePolicy::Delegate)?,
@@ -88,9 +90,12 @@ fn inspect_codex_user_hooks(home: &AbsolutePath) -> Result<RuntimeHookStatus, St
         RuntimeHookStatus::WiringCurrent | RuntimeHookStatus::WiringCurrentFailClosed
     ) && set_post_tool_hooks(&mut hooks, &executable)?
     {
-        return Ok(RuntimeHookStatus::stale(status.failure_policy()));
+        return Ok(RuntimeHookInspection::new(
+            RuntimeHookStatus::stale(status.failure_policy()),
+            previous_programs,
+        ));
     }
-    Ok(status)
+    Ok(RuntimeHookInspection::new(status, previous_programs))
 }
 
 /// The user-level Codex files self-protection guards under `home`. A
@@ -123,11 +128,12 @@ fn install_codex_hook(
     home: &AbsolutePath,
     executable: &Path,
     policy: FailurePolicy,
-) -> Result<PathBuf, String> {
+) -> Result<(PathBuf, Vec<String>), String> {
     let paths = CodexHookPaths::new(home);
     let lock = acquire_hook_lock(&paths.lock, &CODEX_HOOK_LOCK_ERRORS)?;
     reject_codex_hook_symlinks(&paths)?;
     let mut hooks = load_codex_hooks(&paths.hooks)?;
+    let previous_programs = previous_codex_programs(&hooks, executable);
     let desired = desired_codex_handler(executable, policy)?;
     let post_tool = set_post_tool_hooks(&mut hooks, executable)?;
     if hook_config::add(
@@ -140,7 +146,7 @@ fn install_codex_hook(
         save_codex_hooks(&paths.hooks, &hooks)?;
     }
     drop(lock);
-    Ok(paths.hooks)
+    Ok((paths.hooks, previous_programs))
 }
 
 fn uninstall_codex_hook(home: &AbsolutePath) -> Result<PathBuf, String> {
@@ -270,24 +276,29 @@ fn set_post_tool_hooks(hooks: &mut Value, executable: &Path) -> Result<bool, Str
     )
 }
 
-/// Whether `handler` is one of Nah's Codex handlers, user-level or managed,
-/// found by its command.
+fn previous_codex_programs(config: &Value, executable: &Path) -> Vec<String> {
+    hook_config::previous_grouped_hook_programs(
+        &config["hooks"],
+        &["PreToolUse", "PostToolUse"],
+        nah_codex_program,
+        executable,
+    )
+}
+
 fn is_nah_codex_handler(handler: &Value) -> bool {
-    let Some(handler) = handler.as_object() else {
-        return false;
-    };
-    if handler.get("type").and_then(Value::as_str) != Some("command") {
-        return false;
+    nah_codex_program(handler).is_some()
+}
+
+fn nah_codex_program(handler: &Value) -> Option<String> {
+    if handler["type"] != "command" {
+        return None;
     }
-    handler
-        .get("command")
-        .and_then(Value::as_str)
-        .is_some_and(|command| nah_codex_executable_word(command).is_some())
+    hook_config::quoted_hook_program(nah_codex_executable_word(handler["command"].as_str()?)?)
 }
 
 /// The quoted program word of a Nah Codex command: the one quoted path to
-/// `nah` before `hook codex run`, then `--managed` for managed wiring and
-/// `--fail-closed` or `--settle`.
+/// Nah before `hook codex run`, then `--managed` for managed wiring and
+/// `--fail-closed` or `--settle`. User installs never open managed files.
 fn nah_codex_executable_word(command: &str) -> Option<&str> {
     let command = command
         .strip_suffix(" --fail-closed")
@@ -295,12 +306,7 @@ fn nah_codex_executable_word(command: &str) -> Option<&str> {
         .unwrap_or(command);
     let command = command.strip_suffix(" --managed").unwrap_or(command);
     let word = command.strip_suffix(" hook codex run")?;
-    let executable = word.to_ascii_lowercase();
-    (hook_config::is_one_quoted_word(&executable)
-        && ((executable.starts_with('\'') && executable.ends_with("/nah'"))
-            || (executable.starts_with('"')
-                && (executable.ends_with("\\nah.exe\"") || executable.ends_with("/nah.exe\"")))))
-    .then_some(word)
+    hook_config::quoted_nah_hook_program(word).map(|_| word)
 }
 
 fn is_fail_closed_codex_handler(handler: &Value) -> bool {

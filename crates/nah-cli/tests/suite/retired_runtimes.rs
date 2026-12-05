@@ -106,6 +106,12 @@ fn a_retired_runtimes_hook_lets_every_call_go_on_and_says_so_once_per_session() 
                 std::ptr::eq(output, &first),
                 "{runtime}: {printed}"
             );
+            if std::ptr::eq(output, &first) {
+                assert!(
+                    printed.contains(&format!("`nah hook {runtime} uninstall`")),
+                    "{runtime}: {printed}"
+                );
+            }
         }
         assert_eq!(first.status.code(), Some(said_code), "{runtime}: {first:?}");
         assert_eq!(again.status.code(), Some(0), "{runtime}: {again:?}");

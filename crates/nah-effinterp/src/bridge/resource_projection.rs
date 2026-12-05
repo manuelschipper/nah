@@ -237,6 +237,7 @@ pub(super) fn label_effect_target_path(
             },
             canonical: Unknown,
             scope: Known(scope),
+            spells_home_outside_observed_roots: false,
             sensitivity: Known(sensitivity),
             protection: Known(protection),
             self_rule,
@@ -275,6 +276,7 @@ pub(super) fn label_effect_target_path(
             lexical: Unknown,
             canonical: Unknown,
             scope: Unknown,
+            spells_home_outside_observed_roots: false,
             sensitivity: Unknown,
             protection: Unknown,
             self_rule: None,
@@ -316,6 +318,25 @@ pub(super) fn label_effect_target_path(
             )
         {
             labels.host_integrity = Known(vec![class]);
+        }
+        if labels.protection == Unknown
+            && let Some((tier, rule)) = crate::annotate::lexical_protection(view, effect)
+        {
+            labels.protection = Known(Some(tier));
+            labels.self_rule = Some(rule);
+        }
+        if labels.scope == Unknown
+            && let Some(path) = crate::annotate::lexical_home_delete(view, effect)
+        {
+            labels.spells_home_outside_observed_roots = true;
+            let home = view.authority().home().as_str();
+            let platform = view.authority().platform();
+            if nah_proto::labels::home_selection::selects_home(path, home, platform, false) {
+                labels.selects_home = Reach::Yes;
+            }
+            if nah_proto::labels::home_selection::selects_home_folder(path, home, platform, false) {
+                labels.selects_home_folder = Reach::Yes;
+            }
         }
         let exact_or_bounded_path = match &effect.resource {
             effinterp_proto::ResourceExpr::Concrete {
@@ -1135,6 +1156,7 @@ pub(super) fn add_structural_path_resource(
             lexical: Known(path.clone()),
             canonical: Unknown,
             scope: Known(scope),
+            spells_home_outside_observed_roots: false,
             sensitivity: Known(sensitivity),
             protection: Known(protection),
             self_rule,

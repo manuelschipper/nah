@@ -11,9 +11,11 @@ use serde_yaml_ng::{Mapping, Value};
 
 use crate::{live_state, runtime::FailurePolicy};
 
+use super::hook_config::quoted_hook_program;
 use super::hook_paths::reject_hook_path_symlink;
+use super::runtime::previous_hook_programs;
 use super::shell_word::quote_posix_shell_word;
-use super::{RuntimeHookStatus, RuntimeMutation};
+use super::{RuntimeHookInspection, RuntimeHookStatus, RuntimeMutation};
 
 const PRE_EVENT: &str = "pre_tool_call";
 const POST_EVENT: &str = "post_tool_call";
@@ -23,7 +25,7 @@ pub(crate) fn mutate_hermes_hook(
     policy: FailurePolicy,
 ) -> Result<RuntimeMutation, String> {
     let platform = live_state::host_platform();
-    let path = live_state::session_home(platform).and_then(|home| {
+    let (path, replaced_programs) = live_state::session_home(platform).and_then(|home| {
         let configured = configured_hermes_home(&home);
         let home = resolve_hermes_home(&configured, platform)?;
         if install {
@@ -35,35 +37,37 @@ pub(crate) fn mutate_hermes_hook(
             if !is_nah_command(Some(&hook_command)) {
                 return Err("nah-executable-name-unsupported".into());
             }
-            install_hermes_hook(&home, &hook_command, policy)
+            install_hermes_hook(&home, &executable, &hook_command, policy)
         } else {
-            uninstall_hermes_hook(&home)
+            uninstall_hermes_hook(&home).map(|path| (path, Vec::new()))
         }
     })?;
-    Ok(RuntimeMutation::new(
+    let mut mutation = RuntimeMutation::new(
         install,
         "Hermes shell hook",
         path,
         Some("Restart Hermes before use."),
-    ))
+    );
+    mutation.replaced_programs = replaced_programs;
+    Ok(mutation)
 }
 
-pub(crate) fn hermes_hook_status(home: &AbsolutePath) -> Result<RuntimeHookStatus, String> {
+pub(crate) fn hermes_hook_status(home: &AbsolutePath) -> Result<RuntimeHookInspection, String> {
     let platform = live_state::host_platform();
     let configured = configured_hermes_home(home);
     if !configured.exists() {
-        return Ok(RuntimeHookStatus::NotConfigured);
+        return Ok(RuntimeHookStatus::NotConfigured.into());
     }
     let home = resolve_hermes_home(&configured, platform)?;
     let paths = HermesHookPaths::new(&home);
     reject_hermes_hook_symlinks(&paths)?;
     if !paths.config.exists() {
-        return Ok(RuntimeHookStatus::NotConfigured);
+        return Ok(RuntimeHookStatus::NotConfigured.into());
     }
     let config = load_config(&paths.config)?;
     // Report the conflict install would refuse instead of recommending install
     let Some(owned) = owned_entry(&config, PRE_EVENT)? else {
-        return Ok(RuntimeHookStatus::NotConfigured);
+        return Ok(RuntimeHookStatus::NotConfigured.into());
     };
     let post = owned_entry(&config, POST_EVENT)?;
     let executable =
@@ -73,7 +77,7 @@ pub(crate) fn hermes_hook_status(home: &AbsolutePath) -> Result<RuntimeHookStatu
     // An install without the post-call hook is stale.
     let post_current = post == Some(&desired_post_hook(&delegate_command))
         && allowlisted(&paths.allowlist, POST_EVENT, &delegate_command)?;
-    Ok(
+    Ok(RuntimeHookInspection::new(
         if post_current
             && owned == &desired_hermes_hook(&delegate_command, FailurePolicy::Delegate)
             && allowlisted(&paths.allowlist, PRE_EVENT, &delegate_command)?
@@ -95,7 +99,15 @@ pub(crate) fn hermes_hook_status(home: &AbsolutePath) -> Result<RuntimeHookStatu
                 },
             )
         },
-    )
+        previous_hook_programs(
+            [Some(owned), post]
+                .into_iter()
+                .flatten()
+                .filter_map(hermes_hook_command)
+                .filter_map(hermes_hook_program),
+            &executable,
+        ),
+    ))
 }
 
 pub(crate) fn hermes_self_protection_paths(home: &AbsolutePath) -> Result<Vec<PathBuf>, String> {
@@ -131,9 +143,10 @@ fn resolve_hermes_home(
 
 fn install_hermes_hook(
     home: &AbsolutePath,
+    executable: &Path,
     hook_command: &str,
     policy: FailurePolicy,
-) -> Result<PathBuf, String> {
+) -> Result<(PathBuf, Vec<String>), String> {
     let paths = HermesHookPaths::new(home);
     let lock = acquire_hermes_hook_lock(&paths)?;
     reject_hermes_hook_symlinks(&paths)?;
@@ -142,6 +155,7 @@ fn install_hermes_hook(
     let post_command = hook_command
         .strip_suffix(FailurePolicy::Block.command_suffix())
         .unwrap_or(hook_command);
+    let mut previous_commands = Vec::new();
     for (event, desired) in [
         (PRE_EVENT, desired_hermes_hook(hook_command, policy)),
         (POST_EVENT, desired_post_hook(post_command)),
@@ -150,7 +164,14 @@ fn install_hermes_hook(
         reject_unowned(entries)?;
         match owned_indices(entries).as_slice() {
             [] => entries.push(desired),
-            [index] => entries[*index] = desired,
+            [index] => {
+                if let Some(command) = hermes_hook_command(&entries[*index])
+                    .filter(|command| hermes_hook_program(command).is_some())
+                {
+                    previous_commands.push((event, command.to_owned()));
+                }
+                entries[*index] = desired;
+            }
             _ => return Err("hermes-hook-ownership-ambiguous".into()),
         }
     }
@@ -158,9 +179,18 @@ fn install_hermes_hook(
     update_allowlist(
         &paths,
         &[(PRE_EVENT, hook_command), (POST_EVENT, post_command)],
+        &previous_commands,
     )?;
     drop(lock);
-    Ok(paths.config)
+    Ok((
+        paths.config,
+        previous_hook_programs(
+            previous_commands
+                .iter()
+                .filter_map(|(_, command)| hermes_hook_program(command)),
+            executable,
+        ),
+    ))
 }
 
 fn uninstall_hermes_hook(home: &AbsolutePath) -> Result<PathBuf, String> {
@@ -170,6 +200,7 @@ fn uninstall_hermes_hook(home: &AbsolutePath) -> Result<PathBuf, String> {
     if paths.config.exists() {
         let mut config = load_config(&paths.config)?;
         let mut removed = false;
+        let mut previous_commands = Vec::new();
         for event in [PRE_EVENT, POST_EVENT] {
             let owned = hook_entries(&config, event)?
                 .map(|entries| owned_indices(entries))
@@ -177,6 +208,12 @@ fn uninstall_hermes_hook(home: &AbsolutePath) -> Result<PathBuf, String> {
             match owned.as_slice() {
                 [] => {}
                 [index] => {
+                    if let Some(command) = hook_entries(&config, event)?
+                        .and_then(|entries| hermes_hook_command(&entries[*index]))
+                        .filter(|command| hermes_hook_program(command).is_some())
+                    {
+                        previous_commands.push((event, command.to_owned()));
+                    }
                     remove_hook(&mut config, event, *index)?;
                     removed = true;
                 }
@@ -184,7 +221,7 @@ fn uninstall_hermes_hook(home: &AbsolutePath) -> Result<PathBuf, String> {
             }
         }
         if removed {
-            update_allowlist(&paths, &[])?;
+            update_allowlist(&paths, &[], &previous_commands)?;
             save_config(&paths.config, &config)?;
         }
     }
@@ -384,34 +421,35 @@ fn command_for(executable: &Path, policy: FailurePolicy) -> Result<String, Strin
     ))
 }
 
+/// The program named by an already-owned Hermes hook, including a renamed
+/// executable. Its `managed_by` marker establishes ownership, not its name.
+fn hermes_hook_program(command: &str) -> Option<String> {
+    let command = command.strip_suffix(" --fail-closed").unwrap_or(command);
+    let word = command.strip_suffix(" hook hermes run")?;
+    if word == "nah" {
+        return Some(word.to_owned());
+    }
+    if !word.starts_with('\'') {
+        return None;
+    }
+    let program = quoted_hook_program(word)?;
+    Path::new(&program).is_absolute().then_some(program)
+}
+
 /// Whether `command` is a Hermes shell-hook command that runs Nah's Hermes
 /// adapter: `nah`, or one absolute path to an executable named `nah` quoted
 /// exactly as `command_for` writes it, then `hook hermes run`, optionally
 /// followed by `--fail-closed`. The Hermes model in the engine recognizes the
 /// same commands when `hermes hooks revoke` removes one.
 fn is_nah_command(command: Option<&str>) -> bool {
-    let Some(command) = command else {
-        return false;
-    };
-    let command = command.strip_suffix(" --fail-closed").unwrap_or(command);
-    let Some(executable) = command.strip_suffix(" hook hermes run") else {
-        return false;
-    };
-    if executable == "nah" {
-        return true;
-    }
-    let Some(path) = executable
-        .strip_prefix('\'')
-        .and_then(|word| word.strip_suffix('\''))
-        .map(|quoted| quoted.replace("'\"'\"'", "'"))
-    else {
-        return false;
-    };
-    // Requoting rejects anything but one word in the installer's quoting,
-    // such as `'/bin/echo' '/nah'`.
-    quote_posix_shell_word(&path) == executable
-        && path.starts_with('/')
-        && path.rsplit('/').next() == Some("nah")
+    command
+        .and_then(hermes_hook_program)
+        .is_some_and(|program| {
+            program == "nah"
+                || Path::new(&program)
+                    .file_name()
+                    .is_some_and(|name| name == "nah")
+        })
 }
 
 /// Rejects a hook that runs Nah's Hermes adapter without Nah's ownership
@@ -467,7 +505,11 @@ fn allowlisted(path: &Path, event: &str, hook_command: &str) -> Result<bool, Str
 
 /// Replaces Nah's approvals for both events with one for each of
 /// `approve`'s `(event, command)` pairs.
-fn update_allowlist(paths: &HermesHookPaths, approve: &[(&str, &str)]) -> Result<(), String> {
+fn update_allowlist(
+    paths: &HermesHookPaths,
+    approve: &[(&str, &str)],
+    previous_commands: &[(&str, String)],
+) -> Result<(), String> {
     let lock = open_lock(&paths.allowlist_lock, "hermes-hook-allowlist-lock-failed")?;
     let mut value = match std::fs::read_to_string(&paths.allowlist) {
         Ok(text) => serde_json::from_str::<serde_json::Value>(&text)
@@ -483,11 +525,15 @@ fn update_allowlist(paths: &HermesHookPaths, approve: &[(&str, &str)]) -> Result
         .and_then(serde_json::Value::as_array_mut)
         .ok_or_else(|| "hermes-hook-allowlist-invalid".to_owned())?;
     approvals.retain(|entry| {
-        !entry
-            .get("event")
-            .and_then(serde_json::Value::as_str)
-            .is_some_and(|event| [PRE_EVENT, POST_EVENT].contains(&event))
-            || !is_nah_command(entry.get("command").and_then(serde_json::Value::as_str))
+        let event = entry.get("event").and_then(serde_json::Value::as_str);
+        let command = entry.get("command").and_then(serde_json::Value::as_str);
+        !(event.is_some_and(|event| [PRE_EVENT, POST_EVENT].contains(&event))
+            && (is_nah_command(command)
+                || previous_commands
+                    .iter()
+                    .any(|(previous_event, previous_command)| {
+                        event == Some(*previous_event) && command == Some(previous_command.as_str())
+                    })))
     });
     for (event, hook_command) in approve {
         approvals.push(serde_json::json!({

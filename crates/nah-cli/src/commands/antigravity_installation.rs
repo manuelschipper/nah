@@ -15,7 +15,7 @@ use super::hook_paths::{
     write_hook_json_atomically,
 };
 use super::shell_word::quote_posix_shell_word;
-use super::{RuntimeHookStatus, RuntimeMutation};
+use super::{RuntimeHookInspection, RuntimeHookStatus, RuntimeMutation};
 
 const HOOK_NAME: &str = "nah";
 const HOOK_MATCHER: &str = "run_command|view_file|write_to_file|replace_file_content|multi_replace_file_content|list_dir|find_by_name|grep_search";
@@ -25,42 +25,49 @@ pub(crate) fn mutate_antigravity_hook(
     policy: FailurePolicy,
 ) -> Result<RuntimeMutation, String> {
     let platform = live_state::host_platform();
-    let path = live_state::session_home(platform).and_then(|home| {
+    let (path, replaced_programs) = live_state::session_home(platform).and_then(|home| {
         if install {
             let executable = std::env::current_exe()
                 .map_err(|_| "nah-executable-path-unavailable".to_owned())?;
             install_antigravity_hook(&home, &executable, policy)
         } else {
-            uninstall_antigravity_hook(&home)
+            uninstall_antigravity_hook(&home).map(|path| (path, Vec::new()))
         }
     })?;
-    Ok(RuntimeMutation::new(
+    let mut mutation = RuntimeMutation::new(
         install,
         "Antigravity hook",
         path,
         Some("Restart Antigravity, then review the hook in /hooks."),
-    ))
+    );
+    mutation.replaced_programs = replaced_programs;
+    Ok(mutation)
 }
 
-pub(crate) fn antigravity_hook_status(home: &AbsolutePath) -> Result<RuntimeHookStatus, String> {
+pub(crate) fn antigravity_hook_status(
+    home: &AbsolutePath,
+) -> Result<RuntimeHookInspection, String> {
     let paths = AntigravityHookPaths::new(home);
     reject_hook_symlinks(&paths)?;
     let config = load_antigravity_hooks(&paths.hooks)?;
     let Some(configured) = config.get(HOOK_NAME) else {
-        return Ok(RuntimeHookStatus::NotConfigured);
+        return Ok(RuntimeHookStatus::NotConfigured.into());
     };
     let executable =
         std::env::current_exe().map_err(|_| "nah-executable-path-unavailable".to_owned())?;
     if configured == &desired_antigravity_hook(&executable, FailurePolicy::Delegate)? {
-        Ok(RuntimeHookStatus::WiringCurrent)
+        Ok(RuntimeHookStatus::WiringCurrent.into())
     } else if configured == &desired_antigravity_hook(&executable, FailurePolicy::Block)? {
-        Ok(RuntimeHookStatus::WiringCurrentFailClosed)
+        Ok(RuntimeHookStatus::WiringCurrentFailClosed.into())
     } else if is_owned_antigravity_hook(configured) {
-        Ok(RuntimeHookStatus::stale(if is_fail_closed(configured) {
-            FailurePolicy::Block
-        } else {
-            FailurePolicy::Delegate
-        }))
+        Ok(RuntimeHookInspection::new(
+            RuntimeHookStatus::stale(if is_fail_closed(configured) {
+                FailurePolicy::Block
+            } else {
+                FailurePolicy::Delegate
+            }),
+            previous_antigravity_programs(configured, &executable),
+        ))
     } else {
         Err("antigravity-hook-name-conflict".into())
     }
@@ -76,7 +83,7 @@ fn install_antigravity_hook(
     home: &AbsolutePath,
     executable: &Path,
     policy: FailurePolicy,
-) -> Result<PathBuf, String> {
+) -> Result<(PathBuf, Vec<String>), String> {
     let paths = AntigravityHookPaths::new(home);
     let lock = acquire_hook_lock_in_unlinked_directory(&paths.lock, &ANTIGRAVITY_HOOK_LOCK_ERRORS)?;
     reject_hook_symlinks(&paths)?;
@@ -85,18 +92,22 @@ fn install_antigravity_hook(
     let root = config
         .as_object_mut()
         .ok_or_else(|| "invalid-antigravity-hooks".to_owned())?;
+    let mut previous_programs = Vec::new();
     match root.get(HOOK_NAME) {
         Some(configured) if configured == &desired => {}
         Some(configured) if !is_owned_antigravity_hook(configured) => {
             return Err("antigravity-hook-name-conflict".into());
         }
-        _ => {
+        configured => {
+            if let Some(configured) = configured {
+                previous_programs = previous_antigravity_programs(configured, executable);
+            }
             root.insert(HOOK_NAME.into(), desired);
             save_antigravity_hooks(&paths.hooks, &config)?;
         }
     }
     drop(lock);
-    Ok(paths.hooks)
+    Ok((paths.hooks, previous_programs))
 }
 
 fn uninstall_antigravity_hook(home: &AbsolutePath) -> Result<PathBuf, String> {
@@ -204,14 +215,40 @@ fn antigravity_command(executable: &Path, suffix: &str) -> Result<String, String
     })
 }
 
+fn previous_antigravity_programs(definition: &Value, executable: &Path) -> Vec<String> {
+    hook_config::previous_grouped_hook_programs(
+        definition,
+        &["PreToolUse", "PostToolUse"],
+        |handler| antigravity_hook_program(handler["command"].as_str()?),
+        executable,
+    )
+}
+
+// The named entry is replaced whole, so a foreign handler anywhere in it
+// makes it a conflict rather than a Nah-owned definition.
 fn is_owned_antigravity_hook(definition: &Value) -> bool {
-    definition["PreToolUse"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .flat_map(|group| group["hooks"].as_array().into_iter().flatten())
-        .filter_map(|handler| handler["command"].as_str())
-        .any(is_owned_antigravity_command)
+    let Some(events) = definition.as_object() else {
+        return false;
+    };
+    let owned_group = |group: &Value| {
+        group["hooks"].as_array().is_some_and(|handlers| {
+            !handlers.is_empty()
+                && handlers.iter().all(|handler| {
+                    handler["type"] == "command"
+                        && handler["command"]
+                            .as_str()
+                            .is_some_and(is_owned_antigravity_command)
+                })
+        })
+    };
+    events.contains_key("PreToolUse")
+        && events.iter().all(|(event, groups)| match event.as_str() {
+            "enabled" => groups.is_boolean(),
+            "PreToolUse" | "PostToolUse" => groups
+                .as_array()
+                .is_some_and(|groups| !groups.is_empty() && groups.iter().all(owned_group)),
+            _ => false,
+        })
 }
 
 fn is_fail_closed(definition: &Value) -> bool {
@@ -229,18 +266,16 @@ fn is_fail_closed(definition: &Value) -> bool {
 }
 
 fn is_owned_antigravity_command(command: &str) -> bool {
+    antigravity_hook_program(command).is_some()
+}
+
+fn antigravity_hook_program(command: &str) -> Option<String> {
     let command = command
         .strip_suffix(" --fail-closed")
         .or_else(|| command.strip_suffix(" --settle"))
         .unwrap_or(command);
-    let Some(executable) = command.strip_suffix(" hook antigravity run") else {
-        return false;
-    };
-    let executable = executable.to_ascii_lowercase();
-    hook_config::is_one_quoted_word(&executable)
-        && ((executable.starts_with('\'') && executable.ends_with("/nah'"))
-            || (executable.starts_with('"')
-                && (executable.ends_with("\\nah.exe\"") || executable.ends_with("/nah.exe\""))))
+    let word = command.strip_suffix(" hook antigravity run")?;
+    hook_config::quoted_nah_hook_program(word)
 }
 
 const ANTIGRAVITY_HOOKS_WRITE_ERRORS: HookFileWriteErrorCodes = HookFileWriteErrorCodes {

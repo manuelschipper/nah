@@ -141,7 +141,7 @@ pub(crate) struct LiveTamperEvidence {
 /// The tamper evidence of the account whose home is `home`, as this
 /// machine's mode and setting give it.
 pub(crate) fn live_tamper_evidence(home: &AbsolutePath, platform: Platform) -> LiveTamperEvidence {
-    match machine_mode() {
+    match machine_mode().as_ref() {
         MachineMode::User => from_setting(read_tamper_evidence_setting(
             &user_tamper_evidence_path(home, platform),
         )),

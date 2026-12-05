@@ -44,7 +44,7 @@ pub(crate) fn show_tamper_evidence() -> Result<Vec<String>, String> {
 pub(crate) fn set_tamper_evidence(on: bool, arguments: &[String]) -> Result<Vec<String>, String> {
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     let _ = arguments;
-    match machine_mode() {
+    match machine_mode().as_ref() {
         MachineMode::User => set_user_tamper_evidence(on),
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         MachineMode::Managed(install) => {
@@ -168,7 +168,7 @@ fn write_managed_setting(
 /// the managed installers do, so it never re-seals records they release.
 pub(crate) fn rotate_tamper_evidence_records(arguments: &[String]) -> Result<Vec<String>, String> {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
-    if let MachineMode::Managed(install) = machine_mode() {
+    if let MachineMode::Managed(install) = machine_mode().as_ref() {
         let root = crate::managed_authority::require_managed_root(install, arguments)?;
         let host = managed_records::ManagedRecordsHost::this_machine(&running_program()?);
         let now = std::time::SystemTime::now()

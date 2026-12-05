@@ -10,6 +10,115 @@ use serde_json::json;
 use support::observe_with_home;
 use support::{call, ctx, repo};
 
+/// Failure to observe a parent must not erase positive protection evidence;
+/// ordinary project paths and cache cleanup must remain delegated.
+#[cfg(unix)]
+#[test]
+fn unobservable_paths_keep_self_protection_and_home_delete_reach() {
+    use std::os::unix::fs::PermissionsExt;
+
+    // Prefer the test target directory to the system temp directory, but
+    // a checkout or custom Cargo target directory can itself be temporary.
+    let temp = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let home = support::test_temp_path(temp.path());
+    let project = repo(&home);
+    let state = home.join(".nah");
+    let locked = home.join("locked");
+    let cache = home.join(".cache");
+    let ordinary = project.join("locked");
+    let temporary_root = std::env::temp_dir();
+    let canonical_temporary_root = temporary_root.canonicalize().ok();
+    let temporary_roots = std::iter::once(temporary_root.as_path())
+        .chain(canonical_temporary_root.as_deref())
+        .filter_map(std::path::Path::to_str)
+        .collect::<Vec<_>>();
+    let home_delete_rule = |path: &std::path::Path| {
+        (!nah_proto::labels::temporary_root::lies_under_temporary_root(
+            path.to_str().unwrap(),
+            home.to_str().unwrap(),
+            &temporary_roots,
+            support::host_platform(),
+        ))
+        .then_some("machine/outside-workspace-delete")
+    };
+    std::fs::create_dir(&state).unwrap();
+    std::fs::write(state.join("built-ins.json"), "{}").unwrap();
+    std::fs::write(state.join("nap.json"), "{}").unwrap();
+    for directory in [&locked, &cache, &ordinary] {
+        std::fs::create_dir_all(directory.join("inner")).unwrap();
+    }
+    let denied = [&state, &locked, &cache, &ordinary];
+    for directory in denied {
+        std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o000)).unwrap();
+    }
+
+    // Root can observe these paths despite their mode; the frozen corpus
+    // covers the unavailable observation in that test environment.
+    let unobservable = std::fs::metadata(locked.join("inner"))
+        .is_err_and(|error| error.kind() == std::io::ErrorKind::PermissionDenied);
+    let cases = [
+        (
+            "echo '{}' > ~/.nah/built-ins.json",
+            Some("self/nah-config-change"),
+        ),
+        ("rm -f ~/.nah/nap.json", Some("self/nah-config-change")),
+        (
+            "mv ~/.nah/built-ins.json ./settings-backup",
+            Some("self/nah-config-change"),
+        ),
+        (
+            "chmod 600 ~/.nah/built-ins.json",
+            Some("self/nah-config-change"),
+        ),
+        ("rm -rf ~/locked", home_delete_rule(&locked)),
+        (
+            "rm -rf ~/locked/inner",
+            home_delete_rule(&locked.join("inner")),
+        ),
+        ("rm -rf ~/.cache/inner", None),
+        ("rm -rf locked/inner", None),
+    ];
+    let outputs = cases
+        .iter()
+        .map(|(command, _)| support::nah(&home, &project, &["test", "--json", command], None))
+        .collect::<Vec<_>>();
+    for directory in denied {
+        std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    if !unobservable {
+        return;
+    }
+    for ((command, rule), output) in cases.into_iter().zip(outputs) {
+        assert!(output.status.success(), "{command}: {output:?}");
+        let answer: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(
+            answer["decision"]["verdict"],
+            if rule.is_some() { "block" } else { "delegate" },
+            "{command}: {answer}"
+        );
+        if let Some(rule) = rule {
+            if rule.starts_with("self/") {
+                assert!(
+                    answer["decision"]["reason"]
+                        .as_str()
+                        .unwrap()
+                        .starts_with(rule),
+                    "{command}: {answer}"
+                );
+            } else {
+                assert!(
+                    answer["decision"]["policy_attributions"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|guard| guard["name"] == rule),
+                    "{command}: {answer}"
+                );
+            }
+        }
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn proved_python_decodes_match_whole_file_exec_outside_git() {

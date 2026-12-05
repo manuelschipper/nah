@@ -168,7 +168,6 @@ pub(crate) fn annotate_path_relation(
         (requested, path)
     };
     let access_control = access_control_change(effect);
-    let revokes_directory_access = directory_install_may_remove_search(effect, platform);
     let operation = filesystem_operation(effect);
     let selection = selection.unwrap_or_else(|| {
         if !pattern && operation == FilesystemOperation::Delete && path.kind() == PathKind::Symlink
@@ -239,84 +238,23 @@ pub(crate) fn annotate_path_relation(
         None => spelled_path(effect).unwrap_or(requested),
     };
     let sensitivity = sensitivity(spelled, &selected_target, home, identity, pattern);
-    // Recursive metadata mutation takes the whole container: a stated
-    // access-control action (chmod -R, chown -R), one applied to a directory
-    // and its whole subtree (find DIR -exec chmod ... {}), or a metadata write.
-    // Only the exact two-member union of DIR and DIR/** counts as the whole
-    // subtree. This relies on effinterp-engine's find model
-    // (`models/find.rs`), which emits that union once per root the tests may
-    // select and states on it the entry kinds and names that -type and
-    // ! -name leave out; the tier reads that narrowing below. It emits no
-    // bounded selection for a HOME search with -path.
     let subtree = crate::observation_request::subtree_root(&effect.resource).is_some();
-    let whole_container = operation == FilesystemOperation::Delete
-        || operation == FilesystemOperation::Write && recursive
-        || access_control && (recursive || subtree)
-        || revokes_directory_access
-        || recursive && effect.attributes.get("metadata") == Some(&AttrValue::Bool(true));
+    let whole_container = protects_whole_container(effect, platform);
     let unnarrowed = effinterp_proto::FsNarrowing::default();
     let narrowing =
         crate::observation_request::selection_narrowing(&effect.resource).unwrap_or(&unnarrowed);
-    // The narrowing says which entries the operation is applied to. One that
-    // reaches inside what it is applied to takes the entries the narrowing
-    // left out as well: a recursive operation, a move or the removal it
-    // states for what it moved away, which carry a directory's contents with
-    // them, or an access-control change that does not provably keep a
-    // directory's contents usable. A removal that does not recurse (`rm`,
-    // `unlink`, `rmdir`) leaves a directory's contents where they are, so it
-    // keeps the narrowing.
-    let applied_narrowing = if recursive
-        || operation == FilesystemOperation::Delete
-            && !crate::observation_request::removes_entries_only(plan, effect)
-        || effect.operation.as_str() == "filesystem.move"
-        || access_control && !keeps_enclosed_access(effect)
-        || revokes_directory_access
-    {
-        &unnarrowed
-    } else {
-        narrowing
-    };
-    // The tier the selection itself reaches. `critical_paths` are the agent
-    // runtime's protected paths; the same evaluation without them tells
-    // Nah's own state from the runtime's wiring.
+    // The tier the selection itself reaches. Evaluating without the runtime
+    // paths distinguishes Nah's own state from the runtime's wiring.
     let installed_executables = view.authority().installed_executables();
     let selected_protection = |critical_paths: &[AbsolutePath]| {
-        let tier_of = |operation| {
-            nah_protection_tier::nah_narrowed_protection_tier(
-                operation,
-                &selected_target,
-                &selected_target,
-                roots,
-                home,
-                critical_paths,
-                installed_executables,
-                identity,
-                pattern,
-                whole_container,
-                applied_narrowing,
-            )
-        };
-        // The delete classifier leaves removing the whole home to the
-        // machine guard. Losing search access cuts off Nah's state too.
-        if !pattern
-            && platform != Platform::Windows
-            && same_path(home.as_str(), selected_target.as_str(), identity)
-            && (revokes_directory_access || access_control && may_remove_home_access(effect))
-        {
-            return Some(NahProtectionTier::Critical);
-        }
-        // An access-control change also carries the tier of the paths it
-        // encloses, unless its literal mode provably keeps them usable.
-        if revokes_directory_access {
-            strongest_protection(tier_of(operation), tier_of(FilesystemOperation::Delete))
-        } else if access_control {
-            let enclosed = (recursive || subtree || pattern || !keeps_enclosed_access(effect))
-                .then(|| tier_of(FilesystemOperation::Delete))
-                .flatten();
-            strongest_protection(tier_of(operation), enclosed)
-        } else {
-            tier_of(operation)
-        }
+        selected_protection_tier(
+            view,
+            effect,
+            &selected_target,
+            identity,
+            pattern,
+            critical_paths,
+        )
     };
     let host_integrity = host_integrity_class(
         operation,
@@ -698,6 +636,171 @@ pub(crate) fn lexical_sensitivity(
     (label != nah_proto::labels::Sensitivity::None).then_some(label)
 }
 
+/// The protection tier named by a concrete path even if its identity could
+/// not be observed. Only positive tiers survive: absence proves nothing.
+pub(crate) fn lexical_protection(
+    view: &PlanView<'_>,
+    effect: &Effect,
+) -> Option<(NahProtectionTier, nah_proto::labels::SelfRule)> {
+    if filesystem_operation(effect) == FilesystemOperation::Read {
+        return None;
+    }
+    let ResourceExpr::Concrete {
+        identity: ResourceIdentity::FsPath { path },
+    } = &effect.resource
+    else {
+        return None;
+    };
+    let authority = view.authority();
+    let platform = authority.platform();
+    let target = AbsolutePath::new(platform, path.as_str()).ok()?;
+    let spelled = spelled_path(effect).unwrap_or(path);
+    let spelled_target = (spelled != path)
+        .then(|| AbsolutePath::new(platform, spelled).ok())
+        .flatten();
+    let protection_for = |critical_paths: &[AbsolutePath]| {
+        let tier_of = |path| {
+            selected_protection_tier(view, effect, path, platform.into(), false, critical_paths)
+        };
+        strongest_protection(tier_of(&target), spelled_target.as_ref().and_then(tier_of))
+    };
+    let nah_state = protection_for(&[]);
+    let protection = hook_configuration_protection(
+        effect,
+        spelled,
+        &target,
+        platform.into(),
+        false,
+        protection_for(authority.critical_paths()),
+    );
+    Some((protection?, self_rule(protection, nah_state)?))
+}
+
+/// The spelling of a concrete recursive delete in home outside the
+/// observed project roots. This is positive lexical reach, not resolved scope.
+/// An unavailable root observation cannot establish that a path is outside
+/// the project.
+pub(crate) fn lexical_home_delete<'a>(view: &PlanView<'_>, effect: &'a Effect) -> Option<&'a str> {
+    let authority = view.authority();
+    let ResourceExpr::Concrete {
+        identity: ResourceIdentity::FsPath { path },
+    } = &effect.resource
+    else {
+        return None;
+    };
+    let platform = authority.platform();
+    let target = AbsolutePath::new(platform, path.as_str()).ok()?;
+    (effect.operation.as_str() == "filesystem.delete"
+        && effect.attributes.get("recursive") == Some(&AttrValue::Bool(true))
+        && same_path(
+            path,
+            &nah_proto::labels::lexical_path::lexically_normalized(path, platform),
+            platform,
+        )
+        && path_scope(
+            &target,
+            authority.observed_root_set()?,
+            authority.home(),
+            platform,
+        ) == PathScope::Home)
+        .then_some(path.as_str())
+}
+
+/// Recursive metadata mutation takes the whole container: a stated
+/// access-control action (chmod -R, chown -R), one applied to a directory
+/// and its whole subtree (find DIR -exec chmod ... {}), or a metadata write.
+/// Only the exact two-member union of DIR and DIR/** counts as the whole
+/// subtree. This relies on effinterp-engine's find model
+/// (`models/find.rs`), which emits that union once per root the tests may
+/// select and states on it the entry kinds and names that -type and
+/// ! -name leave out; the tier reads that narrowing below. It emits no
+/// bounded selection for a HOME search with -path.
+fn protects_whole_container(effect: &Effect, platform: Platform) -> bool {
+    let operation = filesystem_operation(effect);
+    let recursive = effect.attributes.get("recursive") == Some(&AttrValue::Bool(true));
+    operation == FilesystemOperation::Delete
+        || operation == FilesystemOperation::Write && recursive
+        || access_control_change(effect)
+            && (recursive || crate::observation_request::subtree_root(&effect.resource).is_some())
+        || directory_install_may_remove_search(effect, platform)
+        || recursive && effect.attributes.get("metadata") == Some(&AttrValue::Bool(true))
+}
+
+/// The tier of the selected path itself, without observed folder members.
+/// Both resolved and spelling-only selections use the same access-control
+/// and operation rules.
+fn selected_protection_tier(
+    view: &PlanView<'_>,
+    effect: &Effect,
+    target: &AbsolutePath,
+    identity: PathIdentity,
+    pattern: bool,
+    critical_paths: &[AbsolutePath],
+) -> Option<NahProtectionTier> {
+    let authority = view.authority();
+    let platform = authority.platform();
+    let home = authority.home();
+    let operation = filesystem_operation(effect);
+    let access_control = access_control_change(effect);
+    let revokes_directory_access = directory_install_may_remove_search(effect, platform);
+    let recursive = effect.attributes.get("recursive") == Some(&AttrValue::Bool(true));
+    let subtree = crate::observation_request::subtree_root(&effect.resource).is_some();
+    let unnarrowed = effinterp_proto::FsNarrowing::default();
+    // The narrowing says which entries the operation is applied to. One that
+    // reaches inside what it is applied to takes the entries the narrowing
+    // left out as well: a recursive operation, a move or the removal it
+    // states for what it moved away, or an access-control change that does
+    // not provably keep a directory's contents usable. A nonrecursive
+    // removal of entries (rm, unlink, rmdir) keeps the narrowing.
+    let narrowing = if recursive
+        || operation == FilesystemOperation::Delete
+            && !crate::observation_request::removes_entries_only(view.plan(), effect)
+        || effect.operation.as_str() == "filesystem.move"
+        || access_control && !keeps_enclosed_access(effect)
+        || revokes_directory_access
+    {
+        &unnarrowed
+    } else {
+        crate::observation_request::selection_narrowing(&effect.resource).unwrap_or(&unnarrowed)
+    };
+    let tier_of = |operation| {
+        nah_protection_tier::nah_narrowed_protection_tier(
+            operation,
+            target,
+            target,
+            authority.observed_roots(),
+            home,
+            critical_paths,
+            authority.installed_executables(),
+            identity,
+            pattern,
+            protects_whole_container(effect, platform),
+            narrowing,
+        )
+    };
+    // The delete classifier leaves removing the whole home to the machine
+    // guard. Losing search access cuts off Nah's state too.
+    if !pattern
+        && platform != Platform::Windows
+        && same_path(home.as_str(), target.as_str(), identity)
+        && (revokes_directory_access || access_control && may_remove_home_access(effect))
+    {
+        return Some(NahProtectionTier::Critical);
+    }
+    // An access-control change also carries the tier of the paths it
+    // encloses unless its literal mode provably keeps them usable.
+    if revokes_directory_access {
+        strongest_protection(tier_of(operation), tier_of(FilesystemOperation::Delete))
+    } else if access_control {
+        let enclosed = (recursive || subtree || pattern || !keeps_enclosed_access(effect))
+            .then(|| tier_of(FilesystemOperation::Delete))
+            .flatten();
+        strongest_protection(tier_of(operation), enclosed)
+    } else {
+        tier_of(operation)
+    }
+}
+
 /// The host-integrity class a concrete path effect reaches by its spelling
 /// alone. It stands in when the host could not observe the path (an unreadable
 /// parent such as `/etc/sudoers.d`): the spelling still names a protected
@@ -858,9 +961,9 @@ pub(super) fn filesystem_operation(effect: &Effect) -> FilesystemOperation {
     }
 }
 
-/// The project roots the observation found; empty when it holds no
-/// successful roots answer.
-pub(crate) fn observed_roots(observation: &Observation) -> Vec<Root> {
+/// The project roots the observation found. No successful roots answer
+/// is unknown, distinct from successfully observing no roots.
+pub(crate) fn observed_roots(observation: &Observation) -> Option<Vec<Root>> {
     observation
         .facts()
         .iter()
@@ -870,5 +973,4 @@ pub(crate) fn observed_roots(observation: &Observation) -> Vec<Root> {
             } => Some(value.clone()),
             _ => None,
         })
-        .unwrap_or_default()
 }

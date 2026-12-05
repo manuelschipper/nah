@@ -962,7 +962,8 @@ fn codex_user_install_present(account: &AgentAccount) -> Result<bool, String> {
         .ok_or_else(|| "its home is not UTF-8".to_owned())?;
     let home =
         AbsolutePath::new(live_state::host_platform(), home).map_err(|error| error.to_string())?;
-    inspect_codex_user_hooks(&home).map(|status| status != RuntimeHookStatus::NotConfigured)
+    inspect_codex_user_hooks(&home)
+        .map(|inspection| inspection.status != RuntimeHookStatus::NotConfigured)
 }
 
 /// Removes Nah's handlers and what `managed.json` records Nah added: the

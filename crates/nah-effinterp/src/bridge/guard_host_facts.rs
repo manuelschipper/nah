@@ -1655,6 +1655,12 @@ impl GuardHostFacts for ConversionHostFacts<'_, '_> {
             })
     }
 
+    fn spells_in_non_git_project_candidate(&self, target: &str) -> bool {
+        self.project_directories
+            .iter()
+            .any(|project| lexically_contains(project.as_str(), target, self.platform()))
+    }
+
     fn observed_repository_tops(&self) -> Vec<&str> {
         self.view
             .authority()

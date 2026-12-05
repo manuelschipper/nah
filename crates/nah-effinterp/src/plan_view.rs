@@ -84,7 +84,7 @@ pub(crate) struct AuthorityContext {
     platform: Platform,
     home: AbsolutePath,
     workspace_roots: Vec<AbsolutePath>,
-    observed_roots: Vec<Root>,
+    observed_roots: Option<Vec<Root>>,
     critical_paths: Vec<AbsolutePath>,
     installed_executables: Vec<AbsolutePath>,
     managed_runtimes: Vec<String>,
@@ -100,6 +100,7 @@ impl AuthorityContext {
         let observed_roots = crate::annotate::observed_roots(observation);
         let workspace_roots = observed_roots
             .iter()
+            .flatten()
             .filter(|root| root.kind() == RootKind::Project)
             .map(|root| root.path().clone())
             .collect();
@@ -147,9 +148,15 @@ impl AuthorityContext {
         &self.home
     }
 
-    /// Project and other roots established by the decision observation.
+    /// Positive root evidence, whether or not the whole root set is known.
     pub(crate) fn observed_roots(&self) -> &[Root] {
-        &self.observed_roots
+        self.observed_root_set().unwrap_or_default()
+    }
+
+    /// The successful root observation, including an observed empty set.
+    /// Absence cannot establish that a selection is outside a project.
+    pub(crate) fn observed_root_set(&self) -> Option<&[Root]> {
+        self.observed_roots.as_deref()
     }
 
     /// Paths protected by the runtime self-protection projection.
@@ -169,7 +176,7 @@ impl AuthorityContext {
 
     fn validate_indexes(&self) {
         debug_assert!(self.workspace_roots.iter().all(|workspace| {
-            self.observed_roots
+            self.observed_roots()
                 .iter()
                 .any(|root| root.kind() == RootKind::Project && root.path() == workspace)
         }));
@@ -542,7 +549,7 @@ impl<'a> PlanView<'a> {
     /// Drop the observed project roots, for startup code: it runs from a
     /// directory, and so a project, unknown when it is written.
     pub(crate) fn forget_roots_for_startup_code(&mut self) {
-        self.authority.observed_roots.clear();
+        self.authority.observed_roots = None;
         self.authority.workspace_roots.clear();
     }
 

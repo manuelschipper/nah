@@ -22,14 +22,15 @@ use crate::operator_hint::{OperatorHint, operator_word};
 use crate::state_protection::{OwnedPathError, check_owned_path};
 
 /// Proof that this process may write `install`'s authority state: it runs as
-/// root, from a program that passes the owned-path check.
-pub(crate) struct ManagedRoot<'a> {
-    install: &'a ManagedInstall,
+/// root, from a program that passes the owned-path check. Holds the checked
+/// install snapshot throughout a confirmed command.
+pub(crate) struct ManagedRoot {
+    install: ManagedInstall,
 }
 
-impl<'a> ManagedRoot<'a> {
-    pub(crate) const fn install(&self) -> &'a ManagedInstall {
-        self.install
+impl ManagedRoot {
+    pub(crate) const fn install(&self) -> &ManagedInstall {
+        &self.install
     }
 }
 
@@ -37,10 +38,10 @@ impl<'a> ManagedRoot<'a> {
 /// `managed-not-root` or `managed-program-path-writable`. `arguments` are the
 /// command's words after `nah`, which the refusal repeats as the command to
 /// run from the operator account.
-pub(crate) fn require_managed_root<'a>(
-    install: &'a ManagedInstall,
+pub(crate) fn require_managed_root(
+    install: &ManagedInstall,
     arguments: &[String],
-) -> Result<ManagedRoot<'a>, String> {
+) -> Result<ManagedRoot, String> {
     check_managed_root(install, arguments, effective_uid(), running_program())
 }
 
@@ -76,14 +77,16 @@ pub(crate) fn require_root_program(
 
 /// The gate for `install`'s authority state, with the effective uid and the
 /// running program injected ([`check_root_program`]).
-fn check_managed_root<'a>(
-    install: &'a ManagedInstall,
+fn check_managed_root(
+    install: &ManagedInstall,
     arguments: &[String],
     effective_uid: u32,
     program: Option<PathBuf>,
-) -> Result<ManagedRoot<'a>, String> {
+) -> Result<ManagedRoot, String> {
     check_root_program(install.owner(), arguments, effective_uid, program)
-        .map(|()| ManagedRoot { install })
+        .map(|()| ManagedRoot {
+            install: install.clone(),
+        })
         .map_err(|refusal| refusal.to_string())
 }
 

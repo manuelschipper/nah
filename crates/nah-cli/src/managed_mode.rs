@@ -21,7 +21,9 @@
 //! locked rules), which a later marker version adds.
 
 use std::path::{Path, PathBuf};
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
 use std::sync::OnceLock;
+use std::sync::{Arc, LazyLock, RwLock};
 
 use serde::{Deserialize, Serialize};
 
@@ -335,16 +337,31 @@ impl std::fmt::Display for ManagedMarkerError {
     }
 }
 
-/// This machine's mode, detected once per process from the compiled-in
-/// managed directory.
-pub(crate) fn machine_mode() -> &'static MachineMode {
-    static MODE: OnceLock<MachineMode> = OnceLock::new();
-    MODE.get_or_init(read_machine_mode)
+static MACHINE_MODE: LazyLock<RwLock<Arc<MachineMode>>> =
+    LazyLock::new(|| RwLock::new(Arc::new(read_machine_mode())));
+
+/// A snapshot of this machine's mode, detected once for a CLI invocation.
+/// The long-lived TUI renews the shared snapshot on explicit refresh.
+pub(crate) fn machine_mode() -> Arc<MachineMode> {
+    Arc::clone(&MACHINE_MODE.read().expect("machine mode lock"))
+}
+
+/// Renews the TUI's machine mode snapshot for all readers, including the
+/// account home, rule switches, nap, runtime status and operator hints.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn refresh_machine_mode() -> Arc<MachineMode> {
+    let mode = Arc::new(read_machine_mode());
+    *MACHINE_MODE.write().expect("machine mode lock") = Arc::clone(&mode);
+    mode
 }
 
 /// Reads this machine's mode afresh for long-lived operator screens.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub(crate) fn read_machine_mode() -> MachineMode {
+    #[cfg(test)]
+    if let Some(machine) = TEST_MACHINE.get() {
+        return detect_machine_mode(&machine.directory, test_uid());
+    }
     detect_machine_mode(&managed_install_directory(MANAGED_DIRECTORY), ROOT_UID)
 }
 
@@ -398,6 +415,38 @@ pub(crate) fn detect_machine_mode(directory: &Path, owner: u32) -> MachineMode {
             detail: format!("{}: not a managed marker this nah reads", marker.display()),
         }),
     }
+}
+
+/// A stand-in machine for a test rerun in its own temporary-home process.
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+struct TestMachine {
+    directory: PathBuf,
+    account_home: PathBuf,
+}
+
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+static TEST_MACHINE: OnceLock<TestMachine> = OnceLock::new();
+
+/// Gives a temporary-home test process its own managed marker directory and
+/// account database home, so neither can reach the developer's real install.
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+pub(crate) fn set_test_machine(directory: PathBuf, account_home: PathBuf) {
+    assert!(
+        TEST_MACHINE
+            .set(TestMachine {
+                directory,
+                account_home
+            })
+            .is_ok()
+    );
+}
+
+/// The account database home of the stand-in test machine, when installed.
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+pub(crate) fn test_account_home() -> Option<PathBuf> {
+    TEST_MACHINE
+        .get()
+        .map(|machine| machine.account_home.clone())
 }
 
 /// A managed install at `directory`, its files owned by the test's own uid,

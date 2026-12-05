@@ -1,6 +1,8 @@
 //! Shared mutation of the PreToolUse group inside runtime hook JSON, and the
 //! quoted executable check that identifies Nah-owned hook handlers.
 
+use std::path::Path;
+
 use serde_json::{Map, Value, json};
 
 use crate::runtime::FailurePolicy;
@@ -153,6 +155,89 @@ pub(super) fn set_event_handlers(
         root.remove("hooks");
     }
     Ok(root.get("hooks") != before.as_ref())
+}
+
+/// Whether an executable name denotes Nah, including a versioned or conventional
+/// backup such as `nah-1.8.0-before-2.0-dev` or `nah.old`. A hook must also
+/// match Nah's command grammar; unrelated executables, even ones given
+/// `hook <runtime> run`, are not ours.
+/// An arbitrary rename without a Nah name cannot be identified safely by
+/// hook arguments alone.
+pub(super) fn is_nah_hook_program(program: &str) -> bool {
+    let Some(name) = Path::new(program)
+        .file_name()
+        .and_then(|name| name.to_str())
+    else {
+        return false;
+    };
+    let name = name.to_ascii_lowercase();
+    let name = name.strip_suffix(".exe").unwrap_or(&name);
+    let name = [".old", ".bak", ".backup", "-old", "-bak", "-backup", "~"]
+        .iter()
+        .find_map(|suffix| name.strip_suffix(suffix))
+        .map(|stem| stem.strip_suffix(".exe").unwrap_or(stem))
+        .unwrap_or(name);
+    name == "nah"
+        || name.strip_prefix("nah-").is_some_and(|version| {
+            version
+                .strip_prefix('v')
+                .unwrap_or(version)
+                .as_bytes()
+                .first()
+                .is_some_and(u8::is_ascii_digit)
+        })
+}
+
+/// Decodes the single, installer-quoted executable path before a shell hook's
+/// argument tail. Never interprets a command line or invokes the program.
+pub(super) fn quoted_hook_program(word: &str) -> Option<String> {
+    if !is_one_quoted_word(word) {
+        return None;
+    }
+    if let Some(inner) = word
+        .strip_prefix('\'')
+        .and_then(|word| word.strip_suffix('\''))
+    {
+        return Some(inner.replace("'\"'\"'", "'"));
+    }
+    word.strip_prefix('"')
+        .and_then(|word| word.strip_suffix('"'))
+        .map(str::to_owned)
+}
+
+/// The literal Nah program before a shell hook's fixed argument tail, using
+/// the quoting that the installer for this platform writes.
+pub(super) fn quoted_nah_hook_program(word: &str) -> Option<String> {
+    if !word.starts_with(if cfg!(windows) { '"' } else { '\'' }) {
+        return None;
+    }
+    let program = quoted_hook_program(word)?;
+    (Path::new(&program).is_absolute() && is_nah_hook_program(&program)).then_some(program)
+}
+
+/// The handlers under one event of a grouped runtime hook configuration.
+pub(super) fn event_handlers(groups: &Value) -> impl Iterator<Item = &Value> {
+    groups
+        .as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(|group| group["hooks"].as_array().into_iter().flatten())
+}
+
+/// The programs of Nah's own handlers in the runtime events being replaced.
+pub(super) fn previous_grouped_hook_programs(
+    hooks: &Value,
+    events: &[&str],
+    owned_program: impl Fn(&Value) -> Option<String>,
+    executable: &Path,
+) -> Vec<String> {
+    super::runtime::previous_hook_programs(
+        events
+            .iter()
+            .flat_map(|event| event_handlers(&hooks[*event]))
+            .filter_map(owned_program),
+        executable,
+    )
 }
 
 /// Whether a runtime hook command's executable word is a quoted path to Nah.

@@ -70,6 +70,10 @@ pub trait GuardHostFacts {
     /// folder tools rebuild, such as `node_modules`. False when a Git project
     /// holds the working directory.
     fn lies_in_non_git_project(&self, target: &str) -> bool;
+    /// Whether a spelling lies within a candidate non-Git project directory.
+    /// This cannot establish project scope: it only prevents an unobserved
+    /// spelling from establishing outside-workspace reach.
+    fn spells_in_non_git_project_candidate(&self, target: &str) -> bool;
     /// The top levels of the work trees the observed roots find for the
     /// call's working directory: its repository's and, for a linked
     /// worktree, the main one's, whose `.git` directory holds the hooks.

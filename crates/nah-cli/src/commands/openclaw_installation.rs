@@ -31,9 +31,11 @@ use crate::{hook_adapter, live_state, runtime::FailurePolicy};
 
 use super::hook_paths::reject_hook_path_symlink;
 use super::javascript_bridge::{
-    javascript_decision_bridge, javascript_report_bridge, unrecorded_delegated_failure_message,
+    javascript_decision_bridge, javascript_hook_program, javascript_report_bridge,
+    unrecorded_delegated_failure_message,
 };
-use super::{RuntimeHookStatus, RuntimeMutation};
+use super::runtime::previous_hook_programs;
+use super::{RuntimeHookInspection, RuntimeHookStatus, RuntimeMutation};
 
 const MARKER: &str = "// Managed by nah.";
 
@@ -45,7 +47,7 @@ pub(crate) fn mutate_openclaw_hook(
     policy: FailurePolicy,
 ) -> Result<RuntimeMutation, String> {
     let platform = live_state::host_platform();
-    let path = if unsupported_environment() {
+    let (path, replaced_programs) = if unsupported_environment() {
         Err("custom-openclaw-home-unsupported".to_owned())
     } else {
         live_state::session_home(platform).and_then(|home| {
@@ -54,16 +56,18 @@ pub(crate) fn mutate_openclaw_hook(
                     .map_err(|_| "nah-executable-path-unavailable".to_owned())?;
                 install_openclaw_plugin(&home, &executable, policy)
             } else {
-                uninstall_openclaw_plugin(&home)
+                uninstall_openclaw_plugin(&home).map(|path| (path, Vec::new()))
             }
         })
     }?;
     // OpenClaw's plugin commands apply to a running Gateway themselves, and a
     // stopped one loads the change when it starts.
-    Ok(RuntimeMutation::new(install, "OpenClaw plugin", path, None))
+    let mut mutation = RuntimeMutation::new(install, "OpenClaw plugin", path, None);
+    mutation.replaced_programs = replaced_programs;
+    Ok(mutation)
 }
 
-pub(crate) fn openclaw_hook_status(home: &AbsolutePath) -> Result<RuntimeHookStatus, String> {
+pub(crate) fn openclaw_hook_status(home: &AbsolutePath) -> Result<RuntimeHookInspection, String> {
     if unsupported_environment() {
         return Err("custom-openclaw-home-unsupported".into());
     }
@@ -81,17 +85,21 @@ pub(crate) fn openclaw_hook_status(home: &AbsolutePath) -> Result<RuntimeHookSta
     } else if current {
         &paths.plugin
     } else {
-        return Ok(RuntimeHookStatus::NotConfigured);
+        return Ok(RuntimeHookStatus::NotConfigured.into());
     };
     let executable =
         std::env::current_exe().map_err(|_| "nah-executable-path-unavailable".to_owned())?;
     let executable = executable
         .to_str()
         .ok_or_else(|| "invalid-nah-executable-path".to_owned())?;
-    let executable =
-        serde_json::to_string(executable).map_err(|_| "invalid-nah-executable-path".to_owned())?;
     let current_module =
         std::fs::read_to_string(&plugin.module).map_err(|_| "openclaw-plugin-read-failed")?;
+    let previous_programs = previous_hook_programs(
+        javascript_hook_program(current_module.as_bytes()),
+        Path::new(executable),
+    );
+    let executable =
+        serde_json::to_string(executable).map_err(|_| "invalid-nah-executable-path".to_owned())?;
     let files_current =
         read_json(&plugin.package)? == package() && read_json(&plugin.manifest)? == manifest();
     let current_policy = [FailurePolicy::Delegate, FailurePolicy::Block]
@@ -109,21 +117,25 @@ pub(crate) fn openclaw_hook_status(home: &AbsolutePath) -> Result<RuntimeHookSta
                 .and_then(|cli| cli.plugin_report(PLUGIN_ID))
                 .is_ok_and(|report| openclaw_loads_plugin(&report, &plugin.directory))
     };
-    Ok(match current_policy {
-        Some(FailurePolicy::Delegate) if loaded() => RuntimeHookStatus::WiringCurrent,
-        Some(FailurePolicy::Block) if loaded() => RuntimeHookStatus::WiringCurrentFailClosed,
-        Some(policy) => RuntimeHookStatus::stale(policy),
-        None => {
-            let strict = current_module
-                .contains(r#"nahExecutable, ["hook", "openclaw", "run", "--fail-closed"]"#);
-            let delegate = current_module.contains(r#"nahExecutable, ["hook", "openclaw", "run"]"#);
-            RuntimeHookStatus::stale(if strict && !delegate {
-                FailurePolicy::Block
-            } else {
-                FailurePolicy::Delegate
-            })
-        }
-    })
+    Ok(RuntimeHookInspection::new(
+        match current_policy {
+            Some(FailurePolicy::Delegate) if loaded() => RuntimeHookStatus::WiringCurrent,
+            Some(FailurePolicy::Block) if loaded() => RuntimeHookStatus::WiringCurrentFailClosed,
+            Some(policy) => RuntimeHookStatus::stale(policy),
+            None => {
+                let strict = current_module
+                    .contains(r#"nahExecutable, ["hook", "openclaw", "run", "--fail-closed"]"#);
+                let delegate =
+                    current_module.contains(r#"nahExecutable, ["hook", "openclaw", "run"]"#);
+                RuntimeHookStatus::stale(if strict && !delegate {
+                    FailurePolicy::Block
+                } else {
+                    FailurePolicy::Delegate
+                })
+            }
+        },
+        previous_programs,
+    ))
 }
 
 /// Whether nah's plugin files are under `home`, as self-protection asks on
@@ -179,11 +191,11 @@ fn install_openclaw_plugin(
     home: &AbsolutePath,
     executable: &Path,
     policy: FailurePolicy,
-) -> Result<PathBuf, String> {
+) -> Result<(PathBuf, Vec<String>), String> {
     let paths = OpenClawHookPaths::new(home);
     let lock = acquire_openclaw_hook_lock(&paths)?;
     paths.reject_state_symlink()?;
-    paths.plugin.validate_target()?;
+    let current = paths.plugin.validate_target()?;
     let legacy = paths.legacy_plugin.validate_target()?;
     let backup = paths.legacy_backup.validate_target()?;
     if legacy && backup {
@@ -192,6 +204,20 @@ fn install_openclaw_plugin(
     if !paths.state.exists() && paths.legacy_state.exists() {
         return Err("legacy-openclaw-state-unsupported".into());
     }
+    let previous_programs = previous_hook_programs(
+        [
+            (&paths.plugin, current),
+            (&paths.legacy_plugin, legacy),
+            (&paths.legacy_backup, backup),
+        ]
+        .into_iter()
+        .filter(|(_, exists)| *exists)
+        .map(|(plugin, _)| std::fs::read(&plugin.module).map_err(|_| "openclaw-plugin-read-failed"))
+        .collect::<Result<Vec<_>, _>>()?
+        .iter()
+        .filter_map(|bytes| javascript_hook_program(bytes)),
+        executable,
+    );
     std::fs::create_dir_all(&paths.state).map_err(|_| "openclaw-plugin-write-failed")?;
     paths.reject_state_symlink()?;
 
@@ -239,7 +265,7 @@ fn install_openclaw_plugin(
         linked?;
     }
     drop(lock);
-    Ok(paths.plugin.directory)
+    Ok((paths.plugin.directory, previous_programs))
 }
 
 fn uninstall_openclaw_plugin(home: &AbsolutePath) -> Result<PathBuf, String> {

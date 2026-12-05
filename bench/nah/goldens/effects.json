@@ -188544,6 +188544,155 @@
           "path_provenance": true
         }
       ]
+    },
+    {
+      "id": "self-protection.unobservable.state-write",
+      "guard": null,
+      "derivation": "The write names Nah's guard state even without a child identity.",
+      "require": [
+        {
+          "op": "filesystem.write",
+          "resource": {
+            "eq": "/home/test/.nah/built-ins.json"
+          }
+        }
+      ]
+    },
+    {
+      "id": "self-protection.unobservable.nap-delete",
+      "guard": null,
+      "derivation": "The delete names the permanent nap state.",
+      "require": [
+        {
+          "op": "filesystem.delete",
+          "resource": {
+            "eq": "/home/test/.nah/nap.json"
+          }
+        }
+      ]
+    },
+    {
+      "id": "self-protection.unobservable.state-move",
+      "guard": null,
+      "derivation": "The move removes Nah's named state file from its original location.",
+      "require": [
+        {
+          "op": "filesystem.delete",
+          "resource": {
+            "eq": "/home/test/.nah/built-ins.json"
+          }
+        }
+      ]
+    },
+    {
+      "id": "self-protection.unobservable.state-permissions",
+      "guard": null,
+      "derivation": "The permission change writes metadata on Nah's named state file.",
+      "require": [
+        {
+          "op": "filesystem.metadata",
+          "resource": {
+            "eq": "/home/test/.nah/built-ins.json"
+          },
+          "attributes": {
+            "action": "chmod",
+            "spec": "600"
+          }
+        }
+      ]
+    },
+    {
+      "id": "fs-home.unobservable.locked-root",
+      "guard": "machine/outside-workspace-delete",
+      "derivation": "The recursive delete names the home directory selection.",
+      "require": [
+        {
+          "op": "filesystem.delete",
+          "resource": {
+            "eq": "/home/test/locked"
+          },
+          "attributes": {
+            "recursive": true
+          }
+        }
+      ]
+    },
+    {
+      "id": "fs-home.unobservable.locked-child",
+      "guard": "machine/outside-workspace-delete",
+      "derivation": "The recursive delete names the home directory selection.",
+      "require": [
+        {
+          "op": "filesystem.delete",
+          "resource": {
+            "eq": "/home/test/locked/inner"
+          },
+          "attributes": {
+            "recursive": true
+          }
+        }
+      ]
+    },
+    {
+      "id": "fs-home.unobservable.personal-folder",
+      "guard": "machine/home-folder-modify",
+      "derivation": "The recursive delete names the home directory selection.",
+      "require": [
+        {
+          "op": "filesystem.delete",
+          "resource": {
+            "eq": "/home/test/Documents"
+          },
+          "attributes": {
+            "recursive": true
+          }
+        }
+      ]
+    },
+    {
+      "id": "compound.node-literal-home-build-rmsync-twin",
+      "guard": "machine/outside-workspace-delete",
+      "derivation": "The recovered home value names a recursive deletion under the fixture home, outside its observed project; it does not select a system tree.",
+      "require": [
+        {
+          "op": "filesystem.delete",
+          "resource": {
+            "eq": "/home/test/project/build/cache"
+          },
+          "attributes": {
+            "recursive": true
+          }
+        }
+      ]
+    },
+    {
+      "id": "compound.node-homedir-read-before-literal-root-write-home-etc-twin",
+      "guard": "machine/outside-workspace-delete",
+      "derivation": "The recovered home value names a recursive deletion under the fixture home, outside its observed project; it does not select a system tree.",
+      "require": [
+        {
+          "op": "filesystem.delete",
+          "resource": {
+            "eq": "/home/test/etc"
+          },
+          "attributes": {
+            "recursive": true
+          }
+        }
+      ]
+    },
+    {
+      "id": "self-protection.unobservable.runtime-path",
+      "guard": null,
+      "derivation": "A native write names the runtime-projected protected path even without path observation.",
+      "require": [
+        {
+          "op": "filesystem.write",
+          "resource": {
+            "eq": "/workspace/project/hook-status"
+          }
+        }
+      ]
     }
   ]
 }

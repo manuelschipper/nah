@@ -12,6 +12,17 @@ pub(super) fn unrecorded_delegated_failure_message() -> String {
         .expect("a string serializes")
 }
 
+/// The executable named in Nah's generated plugin source. Call only after
+/// checking that the file belongs to Nah, not on arbitrary JavaScript.
+pub(super) fn javascript_hook_program(bytes: &[u8]) -> Option<String> {
+    std::str::from_utf8(bytes).ok()?.lines().find_map(|line| {
+        let literal = line
+            .strip_prefix("const nahExecutable = ")?
+            .strip_suffix(';')?;
+        serde_json::from_str::<String>(literal).ok()
+    })
+}
+
 /// Expects a JSON-encoded executable; installers own encoding and runtime event handlers.
 pub(super) fn javascript_decision_bridge(
     executable: &str,

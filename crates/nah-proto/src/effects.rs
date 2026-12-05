@@ -245,6 +245,10 @@ pub struct ResourceLabels {
     pub lexical: Knowledge<AbsolutePath>,
     pub canonical: Knowledge<AbsolutePath>,
     pub scope: Knowledge<PathScope>,
+    /// An unobserved concrete recursive delete spells a path under home
+    /// outside the observed project roots. This does not establish scope.
+    #[serde(skip)]
+    pub spells_home_outside_observed_roots: bool,
     pub sensitivity: Knowledge<Sensitivity>,
     pub protection: Knowledge<Option<NahProtectionTier>>,
     /// The `self` rule a blocking `protection` falls under.

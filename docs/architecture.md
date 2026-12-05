@@ -89,7 +89,7 @@ facts, self-protection, and records.
 | Built-in guards and reduction | `nah-policy/src/{registry,*_guards,shared_queries,guard_evaluation,lib}.rs` |
 | Self-protection, runtime-CLI recognition, nap | `nah-proto/src/{runtime_protection,labels/tier}.rs`, `nah-effinterp/src/runtime_cli.rs`, `nah-cli/src/{commands/runtime,nap}.rs`, `nah-policy/src/structural.rs` |
 | Runtime translation and wiring | `nah-cli/src/<runtime>_adapter.rs`, shared `nah-cli/src/{hook_adapter,code_input,adapter_fields}.rs`, `nah-cli/src/commands/<runtime>_installation.rs` |
-| Live state, pipeline, dispatch, and records | `nah-cli/src/{live_state,pipeline,dispatch,runtime}.rs`, `nah-cli/src/records/`; the notice that a project file is not read, `nah-cli/src/ignored_project_file.rs` |
+| Live state, pipeline, dispatch, records | `nah-cli/src/{live_state,pipeline,dispatch,runtime,ignored_project_file}.rs`, `nah-cli/src/records/`; `.nah/project.toml` read only to name enabled 1.x guards' rule-on commands |
 | Git discard decisions and session memory | `nah-cli/src/work_discards.rs` and `nah-cli/src/session_memory.rs` |
 | Guard configuration and TUI | `nah-cli/src/commands/{shipped_guard,guard_config}.rs`, `nah-cli/src/{catalog,shipped_state,legacy_custom_guards}.rs`, `nah-cli/src/tui/` |
 | Corpus: rows plus `corpus/TRIAGE.md` Expected-fail, the verdict contract | `nah-corpus-schema/src/lib.rs`, `nah-corpus/src/{case,fixtures,runner}.rs` |

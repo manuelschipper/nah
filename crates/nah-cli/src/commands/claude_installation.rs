@@ -24,7 +24,7 @@ use super::hook_paths::{
     HookFileWriteErrorCodes, HookJsonReadErrorCodes, HookLockErrorCodes, acquire_hook_lock,
     read_hook_json_object, write_hook_json_atomically,
 };
-use super::{RuntimeHookStatus, RuntimeMutation};
+use super::{RuntimeHookInspection, RuntimeHookStatus, RuntimeMutation};
 
 /// The tool hook events where Nah 0.x registered its Claude hooks.
 const LEGACY_EVENTS: [&str; 3] = ["PreToolUse", "PostToolUse", "PostToolUseFailure"];
@@ -34,24 +34,27 @@ pub(crate) fn mutate_claude_hook(
     policy: FailurePolicy,
 ) -> Result<RuntimeMutation, String> {
     let platform = live_state::host_platform();
-    let path = live_state::session_home(platform).and_then(|home| {
+    let (path, replaced_programs) = live_state::session_home(platform).and_then(|home| {
         if install {
             let executable = std::env::current_exe()
                 .map_err(|_| "nah-executable-path-unavailable".to_owned())?;
             install_claude_hook(&home, &executable, policy)
         } else {
-            uninstall_claude_hook(&home)
+            uninstall_claude_hook(&home).map(|path| (path, Vec::new()))
         }
     })?;
-    Ok(RuntimeMutation::new(install, "Claude hook", path, None))
+    let mut mutation = RuntimeMutation::new(install, "Claude hook", path, None);
+    mutation.replaced_programs = replaced_programs;
+    Ok(mutation)
 }
 
-pub(crate) fn claude_hook_status(home: &AbsolutePath) -> Result<RuntimeHookStatus, String> {
+pub(crate) fn claude_hook_status(home: &AbsolutePath) -> Result<RuntimeHookInspection, String> {
     let paths = ClaudeHookPaths::new(home);
     reject_claude_hook_symlinks(&paths)?;
     let mut settings = load_claude_settings(&paths.settings)?;
     let executable =
         std::env::current_exe().map_err(|_| "nah-executable-path-unavailable".to_owned())?;
+    let previous_programs = previous_claude_programs(&settings, &executable);
     let status = hook_config::inspect_modes(
         &settings,
         &desired_claude_handler(&executable, FailurePolicy::Delegate, HookWiring::User)?,
@@ -66,9 +69,12 @@ pub(crate) fn claude_hook_status(home: &AbsolutePath) -> Result<RuntimeHookStatu
             RuntimeHookStatus::WiringCurrent | RuntimeHookStatus::WiringCurrentFailClosed
         ) && set_post_tool_hooks(&mut settings, &executable, HookWiring::User)?
     {
-        return Ok(RuntimeHookStatus::stale(status.failure_policy()));
+        return Ok(RuntimeHookInspection::new(
+            RuntimeHookStatus::stale(status.failure_policy()),
+            previous_programs,
+        ));
     }
-    Ok(status)
+    Ok(RuntimeHookInspection::new(status, previous_programs))
 }
 
 pub(crate) fn claude_self_protection_paths(home: &AbsolutePath) -> Result<Vec<PathBuf>, String> {
@@ -79,11 +85,12 @@ fn install_claude_hook(
     home: &AbsolutePath,
     executable: &Path,
     policy: FailurePolicy,
-) -> Result<PathBuf, String> {
+) -> Result<(PathBuf, Vec<String>), String> {
     let paths = ClaudeHookPaths::new(home);
     let lock = acquire_hook_lock(&paths.lock, &CLAUDE_HOOK_LOCK_ERRORS)?;
     reject_claude_hook_symlinks(&paths)?;
     let mut settings = load_claude_settings(&paths.settings)?;
+    let previous_programs = previous_claude_programs(&settings, executable);
     let desired = desired_claude_handler(executable, policy, HookWiring::User)?;
     let legacy = remove_legacy(&mut settings, home)?;
     let post_tool = set_post_tool_hooks(&mut settings, executable, HookWiring::User)?;
@@ -98,7 +105,7 @@ fn install_claude_hook(
         save_claude_settings(&paths.settings, &settings)?;
     }
     drop(lock);
-    Ok(paths.settings)
+    Ok((paths.settings, previous_programs))
 }
 
 fn set_post_tool_hooks(
@@ -273,33 +280,46 @@ fn set_post_tool_hook(
     )
 }
 
+fn previous_claude_programs(settings: &Value, executable: &Path) -> Vec<String> {
+    hook_config::previous_grouped_hook_programs(
+        &settings["hooks"],
+        &[
+            "PreToolUse",
+            "PostToolUse",
+            "PostToolBatch",
+            "PostToolUseFailure",
+        ],
+        |handler| nah_claude_program(handler).map(str::to_owned),
+        executable,
+    )
+}
+
 fn is_nah_claude_handler(handler: &Value) -> bool {
-    let Some(handler) = handler.as_object() else {
-        return false;
-    };
-    if handler.get("type").and_then(Value::as_str) != Some("command") {
-        return false;
+    nah_claude_program(handler).is_some()
+}
+
+fn nah_claude_program(handler: &Value) -> Option<&str> {
+    if handler["type"] != "command" {
+        return None;
     }
-    let command_name = handler
-        .get("command")
-        .and_then(Value::as_str)
-        .and_then(|command| Path::new(command).file_name())
-        .and_then(|name| name.to_str());
-    if !matches!(command_name, Some("nah" | "nah.exe")) {
-        return false;
+    let command = handler["command"].as_str()?;
+    if !hook_config::is_nah_hook_program(command) {
+        return None;
     }
-    let Some(args) = handler.get("args").and_then(Value::as_array) else {
-        return false;
-    };
-    let args = args.iter().map(Value::as_str).collect::<Option<Vec<_>>>();
+    let args = handler["args"]
+        .as_array()?
+        .iter()
+        .map(Value::as_str)
+        .collect::<Option<Vec<_>>>()?;
     // Keep recognizing the removed form so reinstall and uninstall clean up old entries.
     matches!(
-        args.as_deref(),
-        Some(["hook", "claude", "run"])
-            | Some(["hook", "claude", "run", "--fail-closed"])
-            | Some(["hook", "claude", "run", "--strict"])
-            | Some(["hook", "claude", "run", "--settle"])
+        args.as_slice(),
+        ["hook", "claude", "run"]
+            | ["hook", "claude", "run", "--fail-closed"]
+            | ["hook", "claude", "run", "--strict"]
+            | ["hook", "claude", "run", "--settle"]
     )
+    .then_some(command)
 }
 
 /// Removes the hook handlers Nah 0.x wrote to Claude settings, which 1.x

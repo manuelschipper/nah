@@ -45,7 +45,17 @@ pub(crate) fn dispatch<R: Read, W: Write, E: Write>(
             let _ = writeln!(stdout, "{display}: no longer supported");
             let error = match retired_wiring_status(runtime) {
                 Ok(RetiredWiringStatus::Present { conflict }) => {
-                    let _ = writeln!(stdout, "remove: {}", retired_uninstall_hint(runtime));
+                    match retired_uninstall_hint(runtime) {
+                        Ok(command) => {
+                            let _ = writeln!(stdout, "remove: {command}");
+                        }
+                        Err(error) => {
+                            let _ = writeln!(
+                                stdout,
+                                "remove: ask the operator to remove this account's hook ({error})"
+                            );
+                        }
+                    }
                     conflict
                 }
                 Ok(RetiredWiringStatus::Absent) => {
@@ -119,19 +129,19 @@ fn retired_wiring_status(runtime: RetiredRuntime) -> Result<RetiredWiringStatus,
 
 /// On a managed machine the operator must uninstall the agent account's
 /// wiring, not the root account's own hook.
-fn retired_uninstall_hint(runtime: RetiredRuntime) -> String {
+fn retired_uninstall_hint(runtime: RetiredRuntime) -> Result<String, String> {
     let hint = operator_hint();
     let name = runtime.cli_name();
     #[cfg(any(target_os = "macos", target_os = "linux"))]
-    if let Some(marker) = crate::managed_mode::machine_mode().marker() {
-        let uid = crate::managed_authority::real_uid();
-        if uid != crate::managed_mode::ROOT_UID {
-            let account = marker.accounts.iter().find(|account| account.uid == uid);
-            let account = account.map_or("NAME", |account| account.name.as_str());
-            return hint.command(&["hook", name, "uninstall", "--user", account]);
-        }
+    if crate::managed_mode::machine_mode().marker().is_some()
+        && crate::managed_authority::real_uid() != crate::managed_mode::ROOT_UID
+    {
+        // A retired hook can run in a local account the operator did not
+        // name in the managed marker. Resolve the real account instead.
+        let account = live_state::account_database_name()?;
+        return Ok(hint.command(&["hook", name, "uninstall", "--user", &account]));
     }
-    hint.command(&["hook", name, "uninstall"])
+    Ok(hint.command(&["hook", name, "uninstall"]))
 }
 
 fn uninstall(runtime: RetiredRuntime) -> Result<RuntimeMutation, String> {
@@ -159,10 +169,13 @@ fn run<R: Read, W: Write, E: Write>(
     let _ = stdin.read_to_end(&mut payload);
     let event = serde_json::from_slice::<Value>(&payload).unwrap_or(Value::Null);
     let notice = (pre_call(&event) && notice_due(runtime, session(&event))).then(|| {
+        let removal = match retired_uninstall_hint(runtime) {
+            Ok(command) => format!("Remove it with `{command}`"),
+            Err(error) => format!("Ask the operator to remove this account's hook ({error})"),
+        };
         format!(
-            "nah · nah 2.0 no longer supports {display}, so this hook checks no calls. Remove it with `nah hook {name} uninstall`, or keep nah 1.x for {display}.",
+            "nah · nah 2.0 no longer supports {display}, so this hook checks no calls. {removal}, or keep nah 1.x for {display}.",
             display = runtime.display_name(),
-            name = runtime.cli_name(),
         )
     });
     match runtime {
@@ -272,4 +285,58 @@ fn notice_due(runtime: RetiredRuntime, session: Option<&str>) -> bool {
     .join(format!("{:x}", Sha256::digest(session.as_bytes())));
     nah_observe::observe_within_deadline(Instant::now() + CLAIM_WAIT, move || claim(&marker))
         .unwrap_or(true)
+}
+
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+mod tests {
+    use super::*;
+    use crate::managed_mode::{
+        MANAGED_MARKER_FILE, ManagedAccount, ManagedMarker, ROOT_UID, set_test_machine,
+        test_fixture_directory,
+    };
+
+    /// A retired hook must name the operator's uninstall command for the
+    /// account the hook runs in, not the root account's own wiring.
+    #[test]
+    fn managed_retired_hook_notice_names_the_unlisted_local_account() {
+        if live_state::reran_in_temporary_home() {
+            return;
+        }
+        let directory = test_fixture_directory();
+        let home = std::path::PathBuf::from(std::env::var_os("HOME").unwrap());
+        set_test_machine(directory.path().to_owned(), home);
+        let uid = crate::managed_authority::real_uid();
+        let marker = ManagedMarker {
+            runtimes: vec![],
+            accounts: vec![ManagedAccount {
+                name: "nah-fixture-other-account".to_owned(),
+                uid: uid + 1,
+            }],
+        };
+        std::fs::write(
+            directory.path().join(MANAGED_MARKER_FILE),
+            marker.to_file_bytes(),
+        )
+        .unwrap();
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        assert_eq!(
+            run(
+                RetiredRuntime::Droid,
+                &mut "{}".as_bytes(),
+                &mut stdout,
+                &mut stderr
+            ),
+            0
+        );
+        let program = std::env::current_exe().unwrap().canonicalize().unwrap();
+        let account = live_state::account_database_name().unwrap();
+        let mut arguments = vec!["hook", "droid", "uninstall"];
+        if uid != ROOT_UID {
+            arguments.extend(["--user", &account]);
+        }
+        let expected = crate::operator_hint::OperatorHint::Root(program).command(&arguments);
+        let notice = String::from_utf8(stdout).unwrap();
+        assert!(notice.contains(&format!("`{expected}`")), "{notice}");
+    }
 }

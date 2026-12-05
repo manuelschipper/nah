@@ -83,6 +83,7 @@ pub(crate) fn protected_write(tier: NahProtectionTier) -> GuardEvidence {
         scope: Knowledge::Known(PathScope::Project {
             root: path("/repo"),
         }),
+        spells_home_outside_observed_roots: false,
         sensitivity: Knowledge::Known(Sensitivity::None),
         protection: Knowledge::Known(Some(tier)),
         self_rule: Some(SelfRule::NahConfigChange),

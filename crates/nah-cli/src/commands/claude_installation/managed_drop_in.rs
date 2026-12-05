@@ -455,7 +455,8 @@ fn claude_user_install_present(account: &AgentAccount) -> Result<bool, String> {
         .ok_or_else(|| "its home is not UTF-8".to_owned())?;
     let home =
         AbsolutePath::new(live_state::host_platform(), home).map_err(|error| error.to_string())?;
-    claude_hook_status(&home).map(|status| status != RuntimeHookStatus::NotConfigured)
+    claude_hook_status(&home)
+        .map(|inspection| inspection.status != RuntimeHookStatus::NotConfigured)
 }
 
 fn uninstall_claude_managed_hook_at(

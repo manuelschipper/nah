@@ -297,21 +297,36 @@ fn managed_changes_show_the_operator_command_instead_of_writing() {
     assert_eq!(operator(&app), Err("not the managed program".to_owned()));
 }
 
-/// Following an operator's mode switch or uninstall in another terminal
-/// and refreshing must change the runtime's displayed policy and next action.
+/// A TUI kept open across a managed install, reinstall and uninstall must
+/// refresh every screen from the same authority and home as a new process.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
-fn refreshing_runtime_state_tracks_operator_policy_and_membership() {
+fn refreshing_tracks_managed_install_and_removal_on_every_screen() {
+    use crate::live_state::{host_platform, session_home};
     use crate::managed_mode::{
-        MANAGED_MARKER_FILE, ManagedAccount, ManagedMarker, ManagedRuntimeInstall,
-        detect_machine_mode, test_fixture_directory,
+        MANAGED_MARKER_FILE, MANAGED_NAP_FILE, MANAGED_RULE_SWITCHES_FILE, ManagedAccount,
+        ManagedMarker, ManagedRuntimeInstall, set_test_machine, test_fixture_directory,
     };
+    use crate::runtime::HookWiring;
+    use nah_proto::action::Coverage;
+    use nah_proto::ctx::{AbsolutePath, Ctx, SchemaVersion};
+    use nah_proto::decision::{
+        DecisionCore, DecisionEnvelope, GuardAttribution, GuardContribution,
+    };
+    use nah_proto::tool::ToolCallInput;
+    use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
     if crate::live_state::reran_in_temporary_home() {
         return;
     }
     let directory = test_fixture_directory();
     let path = directory.path().join(MANAGED_MARKER_FILE);
+    let platform = host_platform();
+    let user_home = session_home(platform).unwrap();
+    let account_home = std::path::Path::new(user_home.as_str()).join("account");
+    std::fs::create_dir(&account_home).unwrap();
+    set_test_machine(directory.path().to_owned(), account_home.clone());
+    let account_home = AbsolutePath::new(platform, account_home.to_str().unwrap()).unwrap();
     // SAFETY: getuid has no preconditions.
     let owner = unsafe { libc::getuid() };
     let mut marker = ManagedMarker {
@@ -326,15 +341,111 @@ fn refreshing_runtime_state_tracks_operator_policy_and_membership() {
             uid: owner,
         }],
     };
-    let mut app = App::fixture();
-    let refresh = |app: &mut App, marker: &ManagedMarker| {
-        std::fs::write(&path, marker.to_file_bytes()).unwrap();
-        app.refresh_runtime_state(&detect_machine_mode(directory.path(), owner));
+    let rule = "secrets/env-files-read";
+    let user_switches = crate::shipped_state::state_path(&user_home, platform);
+    let user_nah = user_switches.parent().unwrap();
+    std::fs::create_dir_all(user_nah).unwrap();
+    std::fs::write(
+        &user_switches,
+        concat!(r#"{"v":4,"rules":{"secrets/env-files-read":"off"}}"#, "\n"),
+    )
+    .unwrap();
+    crate::shipped_state::record_import_notices(&user_switches, &["one import notice".into()])
+        .unwrap();
+    crate::nap::start(&user_home, platform, NapMode::SelfProtection).unwrap();
+    std::fs::write(
+        directory.path().join(MANAGED_RULE_SWITCHES_FILE),
+        concat!(r#"{"v":4,"rules":{}}"#, "\n"),
+    )
+    .unwrap();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap();
+    std::fs::write(
+        directory.path().join(MANAGED_NAP_FILE),
+        serde_json::json!({
+            "v": 4, "mode": {"guards": ["untrusted-code"]},
+            "started_at_ns": now.as_nanos(), "expires_at": now.as_secs() + 600, "accounts": [owner]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    // Give the two homes different block histories and retained summaries.
+    let append_block = |home: &AbsolutePath, id: &str, wiring: HookWiring| {
+        let ctx = Ctx::new(platform, home.clone(), GuardSettings::default()).unwrap();
+        let call = ToolCallInput::new(
+            SchemaVersion::V1,
+            "Bash",
+            serde_json::json!({"command":"echo fixture"}),
+            home.as_str(),
+            None,
+        )
+        .unwrap();
+        let mut result =
+            crate::pipeline::failed_delegate("fixture", "test-failure", "fixture decision");
+        result.replace_core(
+            DecisionCore::new_with_coverage(
+                Coverage::Full,
+                Verdict::Block,
+                vec![
+                    GuardContribution::new(
+                        GuardAttribution::shipped("machine/system-files-modify").unwrap(),
+                        "fixture block",
+                    )
+                    .unwrap(),
+                ],
+            )
+            .unwrap(),
+        );
+        crate::records::append_decision(
+            &ctx,
+            &call,
+            &result,
+            DecisionEnvelope::new(id, "2026-07-23T12:00:00Z", 0).unwrap(),
+            Some(Runtime::Claude),
+            wiring,
+            false,
+        )
+        .unwrap();
+    };
+    for (home, id, wiring) in [
+        (&user_home, "user-decision", HookWiring::User),
+        (&account_home, "managed-earlier", HookWiring::Managed),
+        (&account_home, "managed-decision", HookWiring::Managed),
+    ] {
+        append_block(home, id, wiring);
+    }
+    let mut app = App::load().unwrap();
+    let refresh = |app: &mut App| {
+        assert!(
+            crate::tui::handle_key(app, KeyEvent::new(KeyCode::Char('R'), KeyModifiers::SHIFT))
+                .is_none()
+        );
         app.runtime_index = app
             .runtimes
             .iter()
             .position(|entry| entry.runtime == Runtime::Claude)
             .unwrap();
+    };
+    let assert_user = |app: &App| {
+        assert!(app.operator_program.is_none());
+        assert!(!app.rule_on(rule));
+        assert_eq!(
+            app.nap.as_ref().map(|nap| &nap.mode),
+            Some(&NapMode::SelfProtection)
+        );
+        assert_eq!(app.log[0].id, "user-decision");
+        assert_eq!(app.log_summary.calls, 1);
+        assert_eq!(app.new_blocks, 0);
+        assert_eq!(app.import_notice, import_notice());
+    };
+    assert_user(&app);
+    let user_notice = app.message.clone().expect("user import warning");
+    assert_eq!(Some(&user_notice), app.import_notice.as_ref());
+    let write_marker_and_refresh = |app: &mut App, marker: &ManagedMarker| {
+        app.cancel_confirmation();
+        std::fs::write(&path, marker.to_file_bytes()).unwrap();
+        refresh(app);
     };
     let requested_mode = |app: &mut App| {
         app.request_runtime_failure_policy();
@@ -348,7 +459,7 @@ fn refreshing_runtime_state_tracks_operator_policy_and_membership() {
 
     // The test host has no vendor file: this isolates the marker refresh
     // from the managed vendor inspectors, which have their own fixtures.
-    refresh(&mut app, &marker);
+    write_marker_and_refresh(&mut app, &marker);
     assert_eq!(
         app.selected_runtime().unwrap().effective_status(),
         Ok(RuntimeHookStatus::NeedsReinstall)
@@ -357,6 +468,27 @@ fn refreshing_runtime_state_tracks_operator_policy_and_membership() {
         requested_mode(&mut app)
             .ends_with("hook claude install --managed --user nah-fixture-agent --fail-closed")
     );
+    assert!(app.operator_program.as_ref().unwrap().is_ok());
+    assert!(
+        app.rule_on(rule),
+        "refresh must read the managed guard switches"
+    );
+    assert_eq!(
+        app.nap.as_ref().map(|nap| &nap.mode),
+        Some(&NapMode::Guards(vec!["untrusted-code".to_owned()]))
+    );
+    assert_eq!(app.log[0].id, "managed-decision");
+    assert_eq!(app.log_summary.calls, 2);
+    assert_eq!(app.new_blocks, 0);
+    assert!(app.import_notice.is_none());
+    assert!(
+        app.message.is_none(),
+        "the old import warning must disappear"
+    );
+    assert!(matches!(
+        app.selected_runtime().unwrap().last_managed_decision,
+        Some(crate::commands::LastManagedDecision::At(_))
+    ));
 
     // An operator reinstall changes the marker while this same App is open.
     marker.runtimes[0].failure_policy = FailurePolicy::Block;
@@ -364,7 +496,7 @@ fn refreshing_runtime_state_tracks_operator_policy_and_membership() {
         name: "nah-fixture-second".to_owned(),
         uid: owner,
     });
-    refresh(&mut app, &marker);
+    write_marker_and_refresh(&mut app, &marker);
     assert_eq!(
         app.selected_runtime().unwrap().effective_status(),
         Ok(RuntimeHookStatus::NeedsReinstallFailClosed)
@@ -375,7 +507,7 @@ fn refreshing_runtime_state_tracks_operator_policy_and_membership() {
 
     // An uninstall leaves the machine managed, but no longer this runtime.
     marker.runtimes.clear();
-    refresh(&mut app, &marker);
+    write_marker_and_refresh(&mut app, &marker);
     let entry = app.selected_runtime().unwrap();
     assert!(entry.managed.is_none());
     assert!(entry.last_managed_decision.is_none());
@@ -389,6 +521,60 @@ fn refreshing_runtime_state_tracks_operator_policy_and_membership() {
             ..
         })
     ));
+
+    // Removing the entire install restores the user-mode sources.
+    app.cancel_confirmation();
+    std::fs::remove_file(&path).unwrap();
+    refresh(&mut app);
+    assert_user(&app);
+    assert_eq!(app.message.as_ref(), Some(&user_notice));
+    app.request_runtime(true);
+    assert!(matches!(
+        app.confirmation,
+        Some(Confirmation::ConfigureRuntime {
+            runtime: Runtime::Claude,
+            ..
+        })
+    ));
+
+    // A destination log that cannot yet be read must not show the source
+    // home's rows/summary. Recovering it establishes a baseline, even if
+    // the operator opened the empty Log screen while it was unavailable.
+    let locked_log = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(crate::state_protection::nah_state_file_path(
+            &account_home,
+            platform,
+            "audit.jsonl",
+        ))
+        .unwrap();
+    locked_log.try_lock().unwrap();
+    write_marker_and_refresh(&mut app, &marker);
+    assert!(app.log_unreadable.is_some());
+    assert!(app.log.is_empty());
+    assert!(app.blocked_log.is_empty());
+    assert_eq!(app.log_summary, LogSummary::default());
+    assert!(app.failure_summary.is_none());
+    assert_eq!(app.new_blocks, 0);
+    app.select_screen(Screen::Log);
+    app.select_screen(Screen::Guards);
+    drop(locked_log);
+    app.poll_log();
+    assert!(app.log_unreadable.is_none());
+    assert_eq!(app.log[0].id, "managed-decision");
+    assert_eq!(app.new_blocks, 0);
+    // Same-source arrivals still count, but a switch back resets the badge.
+    append_block(&account_home, "new-managed-decision", HookWiring::Managed);
+    app.poll_log();
+    assert_eq!(app.new_blocks, 1);
+    assert_eq!(app.log[0].id, "new-managed-decision");
+    app.info("unrelated operator message");
+    let message = app.message.clone();
+    std::fs::remove_file(&path).unwrap();
+    refresh(&mut app);
+    assert_user(&app);
+    assert_eq!(app.message, message);
 }
 
 /// Entries beyond the fixture's, at their defaults.

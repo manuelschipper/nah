@@ -58,7 +58,7 @@ use nah_proto::observation::{
     SymlinkTraversal,
 };
 pub use path_facts::{observe_executable, observe_link_text, observe_path};
-pub use project_file::ignored_project_file;
+pub use project_file::{ignored_project_file, read_ignored_project_file};
 pub use ref_deletion::{ListedRef, deleted_reflogs, deleted_refs};
 pub use roots::git_command;
 use roots::{GitWait, discover_roots};

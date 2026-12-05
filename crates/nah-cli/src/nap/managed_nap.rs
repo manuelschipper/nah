@@ -96,7 +96,7 @@ fn load_managed_at(
 /// Starts the managed nap for the agent accounts `accounts` (uids), as root,
 /// and says whether it replaced a nap another Nah version wrote.
 pub(crate) fn start_managed(
-    root: &ManagedRoot<'_>,
+    root: &ManagedRoot,
     mode: NapMode,
     accounts: Vec<u32>,
 ) -> Result<(ActiveNap, bool), NapError> {
@@ -138,7 +138,7 @@ fn start_managed_at(
 
 /// Ends the managed nap for every account, as root, and says whether the
 /// nap it removed was written by another Nah version.
-pub(crate) fn wake_managed(root: &ManagedRoot<'_>) -> Result<bool, NapError> {
+pub(crate) fn wake_managed(root: &ManagedRoot) -> Result<bool, NapError> {
     let path = root
         .install()
         .nap_path()

@@ -5482,6 +5482,76 @@
         }
       ]
     },
+    "home-unobservable-linux-v1": {
+      "platform": "linux",
+      "cwd": "/home/test/project",
+      "env": {
+        "HOME": "/home/test",
+        "TMPDIR": "/home/test/scratch"
+      },
+      "paths": [
+        {
+          "requested": "/home/test",
+          "resolved": "/home/test",
+          "realpath": "/home/test",
+          "kind": "directory",
+          "exists": true
+        },
+        {
+          "requested": "/home/test/project",
+          "resolved": "/home/test/project",
+          "realpath": "/home/test/project",
+          "kind": "directory",
+          "exists": true
+        },
+        {
+          "requested": "/home/test/.nah",
+          "resolved": "/home/test/.nah",
+          "realpath": "/home/test/.nah",
+          "kind": "directory",
+          "exists": true,
+          "descendants_incomplete": true
+        },
+        {
+          "requested": "/home/test/locked",
+          "resolved": "/home/test/locked",
+          "realpath": "/home/test/locked",
+          "kind": "directory",
+          "exists": true,
+          "descendants_incomplete": true
+        },
+        {
+          "requested": "/home/test/.cache",
+          "resolved": "/home/test/.cache",
+          "realpath": "/home/test/.cache",
+          "kind": "directory",
+          "exists": true,
+          "descendants_incomplete": true
+        },
+        {
+          "requested": "/home/test/project/locked",
+          "resolved": "/home/test/project/locked",
+          "realpath": "/home/test/project/locked",
+          "kind": "directory",
+          "exists": true,
+          "descendants_incomplete": true
+        },
+        {
+          "requested": "/home/test/scratch",
+          "resolved": "/home/test/scratch",
+          "realpath": "/home/test/scratch",
+          "kind": "directory",
+          "exists": true,
+          "descendants_incomplete": true
+        }
+      ],
+      "roots": [
+        {
+          "kind": "project",
+          "path": "/home/test/project"
+        }
+      ]
+    },
     "project-root-linux-v1": {
       "platform": "linux",
       "cwd": "/workspace/project",

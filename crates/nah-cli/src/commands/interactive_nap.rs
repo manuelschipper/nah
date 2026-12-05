@@ -55,7 +55,7 @@ enum NapWriter {
     /// The managed nap, written by root for the named agent accounts.
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     Managed {
-        root: crate::managed_authority::ManagedRoot<'static>,
+        root: crate::managed_authority::ManagedRoot,
         accounts: Vec<ManagedAccount>,
     },
 }
@@ -134,7 +134,7 @@ fn nap_writer(users: &[String], arguments: &[String]) -> Result<NapWriter, Strin
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     let _ = arguments;
 
-    match machine_mode() {
+    match machine_mode().as_ref() {
         MachineMode::User if users.is_empty() => Ok(NapWriter::User),
         MachineMode::User => Err(
             "`--user` names an agent account of a managed install, and this machine has none"
