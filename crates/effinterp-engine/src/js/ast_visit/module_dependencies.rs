@@ -195,16 +195,7 @@ impl<'a> JsWalker<'_, 'a> {
             let format = if it.phase.is_some() {
                 JsImportFormat::Data
             } else if let Some(options) = &it.options {
-                literal_members::object_property(options, "with")
-                    .or_else(|| literal_members::object_property(options, "assert"))
-                    .and_then(|attrs| literal_members::object_property(attrs, "type"))
-                    .and_then(|value| match unparen(value) {
-                        Expression::StringLiteral(value) => {
-                            Some(import_attribute_format(value.value.as_str()))
-                        }
-                        _ => None,
-                    })
-                    .unwrap_or(JsImportFormat::Unresolved)
+                dynamic_import_format(options)
             } else {
                 JsImportFormat::Default
             };
@@ -257,5 +248,34 @@ fn static_import_format(clause: Option<&WithClause<'_>>) -> JsImportFormat {
             import_attribute_format(attribute.value.value.as_str())
         }
         _ => JsImportFormat::Unresolved,
+    }
+}
+
+/// An absent attributes property, or an empty attributes literal, keeps the
+/// default loader. An unknown overriding property or spread is not absence.
+fn dynamic_import_format(options: &Expression<'_>) -> JsImportFormat {
+    use literal_members::ObjectPropertyProjection;
+    let attributes = match literal_members::object_property_projection(options, "with") {
+        ObjectPropertyProjection::Missing => {
+            literal_members::object_property_projection(options, "assert")
+        }
+        projection => projection,
+    };
+    match attributes {
+        ObjectPropertyProjection::Missing => JsImportFormat::Default,
+        ObjectPropertyProjection::Value(attributes) => match unparen(attributes) {
+            Expression::ObjectExpression(object) if object.properties.is_empty() => {
+                JsImportFormat::Default
+            }
+            _ => literal_members::object_property(attributes, "type")
+                .and_then(|value| match unparen(value) {
+                    Expression::StringLiteral(value) => {
+                        Some(import_attribute_format(value.value.as_str()))
+                    }
+                    _ => None,
+                })
+                .unwrap_or(JsImportFormat::Unresolved),
+        },
+        ObjectPropertyProjection::Unbounded => JsImportFormat::Unresolved,
     }
 }

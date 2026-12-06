@@ -88,9 +88,30 @@ pub(super) fn extract(root: &Node) -> LoadPathEvidence {
     evidence
 }
 
+pub(super) fn is_load_path(node: &Node) -> bool {
+    matches!(node, Node::Gvar(global) if matches!(global.name.as_str(), "$LOAD_PATH" | "$:"))
+}
+
+/// Unknown methods on the load path can change its order, but ordinary
+/// read-only array queries do not invalidate an established prefix.
+pub(super) fn load_path_may_mutate(send: &Send) -> bool {
+    send.recv.as_deref().is_some_and(is_load_path)
+        && !matches!(
+            send.method_name.as_str(),
+            "first"
+                | "last"
+                | "length"
+                | "size"
+                | "empty?"
+                | "include?"
+                | "at"
+                | "[]"
+                | "values_at"
+        )
+}
+
 pub(super) fn load_path_mutation(send: &Send) -> bool {
-    matches!(send.recv.as_deref(), Some(Node::Gvar(global))
-        if matches!(global.name.as_str(), "$LOAD_PATH" | "$:"))
+    send.recv.as_deref().is_some_and(is_load_path)
         && matches!(
             send.method_name.as_str(),
             "unshift" | "push" | "<<" | "insert" | "prepend"

@@ -382,6 +382,163 @@ fn runtime_module_selection_distinguishes_code_and_data() {
 }
 
 #[test]
+fn runtime_module_selection_preserves_observed_dependencies() {
+    // Compare actual loader contexts, not the spelling of a source request.
+    // A wrong winner either drops a local module or attributes its bytes to
+    // a runtime that never selected it.
+    let js = "try { require('./local.js') } catch (error) {}";
+    let ruby_preload = vec![
+        ("w/lib/preload.rb", "require './local'"),
+        ("w/local.rb", "VALUE = 1"),
+        ("w/sub/local.rb", "VALUE = 2"),
+    ];
+    let ruby_library = vec![("w/lib/net/fixture.rb", "VALUE = 1")];
+    let php = vec![
+        ("w/lib/config.php", "<?php echo 1;"),
+        ("w/config.php", "<?php echo 2;"),
+    ];
+    for (launch, files, expected) in [
+        (
+            "node main.mjs",
+            vec![("w/main.mjs", js), ("w/local.js", "1;")],
+            None,
+        ),
+        (
+            "node main.mts",
+            vec![("w/main.mts", js), ("w/local.js", "1;")],
+            None,
+        ),
+        (
+            "node main.cjs",
+            vec![("w/main.cjs", js), ("w/local.js", "1;")],
+            Some(("/w/local.js", "1;")),
+        ),
+        (
+            r#"node -e 'import("./local.js")'"#,
+            vec![("w/local.js", "1;")],
+            Some(("/w/local.js", "1;")),
+        ),
+        (
+            r#"node -e 'import("./local.js", {})'"#,
+            vec![("w/local.js", "1;")],
+            Some(("/w/local.js", "1;")),
+        ),
+        (
+            r#"node -e 'import("./local.js", {with: {}})'"#,
+            vec![("w/local.js", "1;")],
+            Some(("/w/local.js", "1;")),
+        ),
+        (
+            "ruby -C sub -I/w/lib -rpreload -e 1",
+            ruby_preload.clone(),
+            Some(("/w/sub/local.rb", "VALUE = 2")),
+        ),
+        (
+            r#"ruby -C sub -e 'require "./local"'"#,
+            ruby_preload,
+            Some(("/w/sub/local.rb", "VALUE = 2")),
+        ),
+        (
+            r#"ruby -Ilib -e 'require "net/fixture"'"#,
+            ruby_library.clone(),
+            Some(("/w/lib/net/fixture.rb", "VALUE = 1")),
+        ),
+        (
+            r#"ruby -Ilib -e '$LOAD_PATH.first; require "net/fixture"'"#,
+            ruby_library,
+            Some(("/w/lib/net/fixture.rb", "VALUE = 1")),
+        ),
+        (
+            r#"php -d include_path=lib -r 'ini_set("include_path", "."); include "config.php";'"#,
+            php.clone(),
+            Some(("/w/config.php", "<?php echo 2;")),
+        ),
+        (
+            r#"php -d include_path=lib -r 'ini_alter("include_path", "."); include "config.php";'"#,
+            php,
+            Some(("/w/config.php", "<?php echo 2;")),
+        ),
+    ] {
+        let plan = Engine::new()
+            .with_resolver(Box::new(MapResolver(
+                files
+                    .into_iter()
+                    .map(|(path, source)| (path.into(), source.into()))
+                    .collect(),
+            )))
+            .analyze(&Subject::Shell {
+                source: launch.into(),
+                cwd: Some("/w".into()),
+                context: Default::default(),
+            })
+            .unwrap();
+        validate_plan(&plan).unwrap();
+        let observed = plan
+            .execution_graph
+            .nodes
+            .iter()
+            .filter_map(|node| {
+                let input = node.input.as_ref()?;
+                if input.role != effinterp_proto::ExecutionInputRole::DependencyRequest {
+                    return None;
+                }
+                let effinterp_proto::ExecutionContent::Observed { digest } = &input.content else {
+                    return None;
+                };
+                Some((node.selected_source_path().unwrap(), digest.clone()))
+            })
+            .collect::<Vec<_>>();
+        let expected = expected
+            .map(|(path, source)| (path, effinterp_proto::content_digest(source.as_bytes())));
+        assert_eq!(
+            observed,
+            expected.into_iter().collect::<Vec<_>>(),
+            "{launch}"
+        );
+    }
+}
+
+#[test]
+fn custom_node_loader_leaves_module_selection_unestablished_for_its_launch() {
+    // A written module's known bytes are not proof that an unresolved custom
+    // loader supplies those bytes. An independent Node launch is unaffected.
+    let plan = Engine::new()
+        .with_resolver(Box::new(MapResolver(HashMap::new())))
+        .analyze(&Subject::Shell {
+            source: r#"printf 'export default 1;' > local.mjs; node --loader ./custom-loader.mjs --input-type=module -e 'import "./local.mjs"'; node --input-type=module -e 'import "./local.mjs"'"#.into(),
+            cwd: Some("/w".into()),
+            context: Default::default(),
+        })
+        .unwrap();
+    validate_plan(&plan).unwrap();
+    let requests = plan
+        .execution_graph
+        .nodes
+        .iter()
+        .filter(|node| {
+            node.input.as_ref().is_some_and(|input| {
+                input.role == effinterp_proto::ExecutionInputRole::DependencyRequest
+            })
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0].selected_source_path(), None);
+    assert_eq!(
+        requests[0].input.as_ref().unwrap().assurance,
+        effinterp_proto::ExecutionAssurance::Widened
+    );
+    assert!(matches!(
+        requests[0].input.as_ref().unwrap().content,
+        effinterp_proto::ExecutionContent::Unobserved { .. }
+    ));
+    assert_eq!(requests[1].selected_source_path(), Some("/w/local.mjs"));
+    assert!(
+        matches!(&requests[1].input.as_ref().unwrap().content, effinterp_proto::ExecutionContent::Predicted { digest, .. }
+        if digest == &effinterp_proto::content_digest(b"export default 1;"))
+    );
+}
+
+#[test]
 fn sh_c_nests_shell_source() {
     let plan = Engine::new()
         .with_causality_detail(true)

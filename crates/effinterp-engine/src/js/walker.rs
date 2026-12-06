@@ -59,21 +59,28 @@ pub(super) fn walk_js_program<'a>(
     let throws_reject = throws_reject(program, input.source);
     let _process_aliases = resolve::JsProcessAliases::enter(process_references.clone());
     let runtime = JsRuntime::launched_by(builder.launching_command());
-    // `deno eval` runs its code as an ES module, which has no `require`;
-    // a Deno file may still be CommonJS.
+    // Node's .mjs/.mts files and explicit inline ESM have no CommonJS
+    // globals. Deno eval is also ESM, although a Deno file may be CommonJS.
     let inline = nest
         .script_origins
         .borrow()
         .last()
         .is_none_or(Option::is_none);
-    let node_module = nest.node_inline_module.get()
-        && builder.launching_command().is_some_and(|command| {
-            matches!(
-                crate::models::folded_program(command).as_deref(),
-                Some("node" | "nodejs")
-            )
-        });
-    let commonjs_globals = !(inline && (runtime == JsRuntime::Deno || node_module));
+    let node_module = runtime == JsRuntime::Node
+        && builder.current_source_origin().map_or_else(
+            || {
+                inline
+                    && nest.node_inline_module.get()
+                    && builder.launching_command().is_some_and(|command| {
+                        matches!(
+                            crate::models::folded_program(command).as_deref(),
+                            Some("node" | "nodejs")
+                        )
+                    })
+            },
+            |origin| origin.ends_with(".mjs") || origin.ends_with(".mts"),
+        );
+    let commonjs_globals = !(node_module || inline && runtime == JsRuntime::Deno);
     let require_shadowed = !commonjs_globals
         || scoping.get_root_binding("require".into()).is_some()
         || builder.js_eval_require_shadowed();

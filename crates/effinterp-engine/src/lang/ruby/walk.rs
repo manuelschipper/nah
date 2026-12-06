@@ -442,6 +442,9 @@ impl RubyWalker<'_> {
                     }
                 }
                 Node::IndexAsgn(ix) => {
+                    if super::load_path::is_load_path(&ix.recv) {
+                        self.nest.ruby_include_roots.borrow_mut().clear();
+                    }
                     if ruby_constant_path(&ix.recv).as_deref() == Some("ENV") {
                         self.emit(
                             ruby_modeled_effect(
@@ -727,8 +730,7 @@ impl RubyWalker<'_> {
     }
 
     fn send_modeled(&mut self, s: &Send) -> RubySendControl {
-        if matches!(s.recv.as_deref(), Some(Node::Gvar(global)) if matches!(global.name.as_str(), "$LOAD_PATH" | "$:"))
-        {
+        if super::load_path::load_path_may_mutate(s) {
             self.nest.ruby_include_roots.borrow_mut().clear();
         }
         let scope = RubyModelScope {
@@ -819,22 +821,20 @@ impl RubyWalker<'_> {
                 self.builder.boundary(boundary);
                 RubySendControl::Unknown
             }
-            RubyModeledSend::Boundary(mut b) => {
-                if s.recv.is_none()
-                    && matches!(
-                        s.method_name.as_str(),
-                        "require" | "require_relative" | "load"
-                    )
-                    && let Some(Node::Str(literal)) = s.args.first()
-                {
+            RubyModeledSend::ModuleLoad(boundary) => {
+                if let Some(Node::Str(literal)) = s.args.first() {
                     let mut specifier = literal.value.to_string_lossy();
                     if s.method_name == "require_relative"
                         && !crate::dependency_calls::is_path_specifier(&specifier)
                     {
                         specifier = format!("./{specifier}");
                     }
-                    self.nest
-                        .follow_ruby_dependency(self.builder, &specifier, &s.method_name);
+                    self.nest.follow_ruby_dependency(
+                        self.builder,
+                        &specifier,
+                        &s.method_name,
+                        boundary.is_some(),
+                    );
                     if self.nest.dependency_calls.is_followed(
                         &crate::dependency_calls::DependencyRequestKey {
                             source_cwd: self.nest.current_source_cwd(),
@@ -846,6 +846,15 @@ impl RubyWalker<'_> {
                         return RubySendControl::Unknown;
                     }
                 }
+                if let Some(mut b) = boundary {
+                    b.provenance.push(self.span(begin, end));
+                    self.builder.boundary(b);
+                    RubySendControl::Unknown
+                } else {
+                    RubySendControl::builtin(s, self.ctx.exception_builtins)
+                }
+            }
+            RubyModeledSend::Boundary(mut b) => {
                 b.provenance.push(self.span(begin, end));
                 self.builder.boundary(b);
                 RubySendControl::Unknown

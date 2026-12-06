@@ -193,7 +193,7 @@ impl<'a, 'b> PhpWalker<'a, 'b> {
             && (matches!(
                 builtin.as_str(),
                 "set_include_path" | "restore_include_path"
-            ) || (builtin == "ini_set"
+            ) || (matches!(builtin.as_str(), "ini_set" | "ini_alter" | "ini_restore")
                 && args
                     .first()
                     .and_then(|arg| literal_string(*arg, self.src))

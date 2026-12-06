@@ -497,6 +497,13 @@ impl RubySummaryWalker<'_> {
                 self.spawned(decoded);
                 RubySendControl::Unknown
             }
+            RubyModeledSend::ModuleLoad(Some(b)) => {
+                self.cap.boundaries.push(b);
+                RubySendControl::Unknown
+            }
+            RubyModeledSend::ModuleLoad(None) => {
+                RubySendControl::builtin(s, self.ctx.exception_builtins)
+            }
             RubyModeledSend::Boundary(b) => {
                 self.cap.boundaries.push(b);
                 RubySendControl::Unknown

@@ -273,6 +273,17 @@ fn apply_parsed(
     model_node: ProvenanceRef,
     parsed: &Parsed,
 ) {
+    let prior = ctx.nest.node_custom_loader.replace(false);
+    apply_with_loader_context(builder, ctx, model_node, parsed);
+    ctx.nest.node_custom_loader.set(prior);
+}
+
+fn apply_with_loader_context(
+    builder: &mut PlanBuilder,
+    ctx: &InvocationCtx,
+    model_node: ProvenanceRef,
+    parsed: &Parsed,
+) {
     if !parsed.unknown.is_empty() {
         unrecognized_arguments_boundary(
             builder,
@@ -321,6 +332,11 @@ fn apply_parsed(
                     value,
                     ExecutionPhase::Preload,
                 );
+                if *name == "--experimental-loader" {
+                    // The loader itself was selected normally; its hooks
+                    // can change all subsequent module selections.
+                    ctx.nest.node_custom_loader.set(true);
+                }
             }
         }
     }
@@ -459,6 +475,18 @@ fn select_module(
         );
         return;
     };
+    if ctx.nest.node_custom_loader.get() {
+        runtime_unobserved_input(
+            builder,
+            ctx,
+            request,
+            ExecutionInputRole::UnexpectedSelected,
+            phase,
+            selector,
+            ExecutionInputReason::Ambiguous,
+        );
+        return;
+    }
     if item.name == "--require" {
         if !crate::js::is_node_builtin_module(request) && !request.starts_with(['.', '/']) {
             effects::gap(

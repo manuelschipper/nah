@@ -48,7 +48,8 @@ impl Nest<'_> {
         if !self.follows_js_dependencies(builder) {
             return;
         }
-        if self.source_resolution_disabled.get()
+        if self.node_loader_unestablished(builder)
+            || self.source_resolution_disabled.get()
             || !crate::dependency_calls::is_path_specifier(specifier)
         {
             self.record_untraversed_dependency(builder, specifier);
@@ -89,6 +90,16 @@ impl Nest<'_> {
         self.code_search(builder, "js", specifier, candidates, true);
     }
 
+    fn node_loader_unestablished(&self, builder: &PlanBuilder) -> bool {
+        self.node_custom_loader.get()
+            && builder.launching_command().is_some_and(|command| {
+                matches!(
+                    crate::models::folded_program(command).as_deref(),
+                    Some("node" | "nodejs")
+                )
+            })
+    }
+
     /// Follow a Ruby feature selected by the runtime cwd, requiring file, or
     /// established load-path prefix. A missing bare feature may be installed elsewhere.
     pub(crate) fn follow_ruby_dependency(
@@ -96,6 +107,7 @@ impl Nest<'_> {
         builder: &mut PlanBuilder,
         specifier: &str,
         method: &str,
+        record_missing: bool,
     ) {
         if !builder.current_execution_is_launched_source() {
             return;
@@ -132,13 +144,15 @@ impl Nest<'_> {
                 .collect::<Vec<_>>()
         };
         if paths.is_empty() {
-            self.record_untraversed_dependency(builder, specifier);
+            if record_missing {
+                self.record_untraversed_dependency(builder, specifier);
+            }
             return;
         }
         let Some(candidates) = self.realm_candidates(builder, paths) else {
             return;
         };
-        self.code_search(builder, "ruby", specifier, candidates, true);
+        self.code_search(builder, "ruby", specifier, candidates, record_missing);
     }
 
     /// Dependency paths joined onto the requiring file's directory, in the
@@ -469,7 +483,10 @@ impl Nest<'_> {
         );
         // Package names require runtime search. Only a literal path request
         // with an explicit extension identifies a candidate without opening it.
-        input.selected = if specifier.starts_with('/')
+        input.selected = if self.node_loader_unestablished(builder) {
+            input.assurance = effinterp_proto::ExecutionAssurance::Widened;
+            None
+        } else if specifier.starts_with('/')
             || (specifier.starts_with('.') && std::path::Path::new(specifier).extension().is_some())
         {
             crate::paths::join_source_path(self.current_source_cwd().as_deref(), specifier).map(

@@ -55,6 +55,8 @@ pub(super) enum RubyModeledSend {
         boundary: Option<Boundary>,
     },
     Boundary(Boundary),
+    /// A reached builtin load; its boundary is needed only if the feature is not modeled.
+    ModuleLoad(Option<Boundary>),
     LiteralEval(String),
     /// `eval` of a web response body: the endpoint the code is fetched from.
     RemoteEval(ResourceExpr),
@@ -158,8 +160,7 @@ pub(super) fn model_ruby_send(s: &Send, scope: &RubyModelScope) -> RubyModeledSe
     }
 
     if s.recv.is_none() && matches!(method, "require" | "require_relative" | "load") {
-        return ruby_module_load_boundary(s)
-            .map_or(RubyModeledSend::None, RubyModeledSend::Boundary);
+        return RubyModeledSend::ModuleLoad(ruby_module_load_boundary(s));
     }
 
     if s.recv.is_none() && scope.ctx.rake_dsl && scope.ctx.method_definition(method).is_none() {

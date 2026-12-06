@@ -126,7 +126,7 @@ fn apply_ruby(
         syntax_check_operand(builder, &current_ctx, model_node, check.index as usize + 1);
         return;
     }
-    ruby_preload_inputs(builder, ctx, model_node, invocation);
+    ruby_preload_inputs(builder, &current_ctx, model_node, invocation);
 
     if let Some(option) = source_option {
         let Some(source) = option.value.as_ref() else {
@@ -514,10 +514,8 @@ fn change_ruby_cwd(
         *cwd = None;
         return;
     };
-    *runtime_cwd = crate::paths::join_relative_file(runtime_cwd.as_deref(), directory);
-    *cwd = cwd
-        .as_deref()
-        .map(|cwd| crate::paths::join_cwd(cwd, directory));
+    *runtime_cwd = crate::paths::join_file(runtime_cwd.as_deref(), directory);
+    *cwd = crate::paths::join_file(cwd.as_deref(), directory);
 }
 
 fn stdin_program(

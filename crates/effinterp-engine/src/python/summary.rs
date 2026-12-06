@@ -116,6 +116,7 @@ pub(super) fn summarize_ast(
         physical_cwd: Default::default(),
         python_import_search: std::cell::RefCell::new(None),
         node_inline_module: std::cell::Cell::new(false),
+        node_custom_loader: std::cell::Cell::new(false),
         ruby_include_roots: std::cell::RefCell::new(Vec::new()),
         php_include_paths: std::cell::RefCell::new(None),
         python_exec_imports: Default::default(),

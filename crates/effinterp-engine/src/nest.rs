@@ -858,6 +858,8 @@ pub(crate) struct Nest<'a> {
     pub python_import_search: RefCell<Option<crate::python::PythonImportSearch>>,
     /// Explicit Node eval/stdin ESM mode, scoped to its launcher.
     pub node_inline_module: Cell<bool>,
+    /// A registered custom Node loader has unresolved module-selection semantics.
+    pub node_custom_loader: Cell<bool>,
     /// Established prefix of the Ruby launch's load path, in runtime order.
     pub ruby_include_roots: RefCell<Vec<String>>,
     /// PHP's ordered include_path when supplied explicitly for this launch.
