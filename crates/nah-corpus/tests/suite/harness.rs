@@ -266,7 +266,7 @@ fn corpus_families_keep_their_reviewed_row_counts() {
         ("code.jsonl", 147),
         ("compound.jsonl", 340),
         ("database-services.jsonl", 363),
-        ("database.jsonl", 516),
+        ("database.jsonl", 519),
         ("execution-flows.jsonl", 1159),
         ("filesystem.jsonl", 1532),
         ("git.jsonl", 1428),
