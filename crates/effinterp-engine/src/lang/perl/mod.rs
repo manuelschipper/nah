@@ -14,13 +14,15 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use effinterp_proto::{
     AttrValue, Boundary, BoundaryClass, BoundaryReason, BoundaryScope, CoverageLevel, Domain,
-    Effect, Modality, Operation, ProvenanceKind, ProvenanceRef, RequestAssurance, ResourceExpr,
-    ResourceIdentity,
+    Effect, ExecutionAssurance, ExecutionContent, ExecutionInput, ExecutionInputReason,
+    ExecutionInputRole, Modality, Operation, ProvenanceKind, ProvenanceRef, RequestAssurance,
+    ResourceExpr, ResourceIdentity,
 };
 
 use super::source_text::{nest_argv, nest_shell};
+use crate::SourcePurpose;
 use crate::builder::{KNOWN_DOMAINS, PlanBuilder};
-use crate::nest::{Nest, charge_analysis_bytes, charge_analysis_steps};
+use crate::nest::{Nest, SourceResolution, charge_analysis_bytes, charge_analysis_steps};
 use crate::resource_transfer::TransferBinding;
 use crate::value::{unresolved_resource, url_endpoint_resource};
 
@@ -41,6 +43,88 @@ pub(crate) struct PerlImports {
     socket_loaded: bool,
     io_loaded: bool,
     names: BTreeSet<String>,
+    require_search: Option<PerlRequireSearch>,
+}
+
+#[derive(Clone)]
+struct PerlRequireSearch {
+    directories: Vec<Option<String>>,
+    boundary: String,
+}
+
+/// Known @INC entries form an ordered prefix. An unknown directory or cwd
+/// cannot be skipped to select a later file.
+fn perl_module_candidates(
+    cwd: Option<&str>,
+    file: &str,
+    prefer_pmc: bool,
+    directories: impl Iterator<Item = Option<impl AsRef<str>>>,
+) -> Vec<(crate::SourceNamespace, String)> {
+    directories
+        .map_while(|directory| {
+            crate::paths::join_source_path(cwd, &format!("{}/{file}", directory?.as_ref()))
+        })
+        .flat_map(|candidate| perl_file_candidates(candidate, prefer_pmc))
+        .collect()
+}
+
+/// require and -M try the precompiled sibling before a .pm in each directory.
+/// A do file expression reads its named file directly.
+fn perl_file_candidates(
+    candidate: (crate::SourceNamespace, String),
+    prefer_pmc: bool,
+) -> impl Iterator<Item = (crate::SourceNamespace, String)> {
+    let cache = (prefer_pmc && candidate.1.ends_with(".pm"))
+        .then(|| (candidate.0, format!("{}c", candidate.1)));
+    cache.into_iter().chain(std::iter::once(candidate))
+}
+
+/// Resolve a literal Perl load only through the established search prefix.
+fn record_perl_module_search(
+    builder: &mut PlanBuilder,
+    nest: &Nest,
+    request: &str,
+    mut candidates: Vec<(crate::SourceNamespace, String)>,
+    input: ExecutionInput,
+) {
+    let mut seen = BTreeSet::new();
+    candidates.retain(|(_, path)| seen.insert(path.clone()));
+    if candidates.is_empty() {
+        return;
+    }
+    let (resolved, _) = nest.resolve_execution_search_with(
+        builder,
+        candidates,
+        SourcePurpose::DependencySource,
+        input,
+        false,
+        |_, _| {},
+        |builder, path, input| {
+            // Preloads retain the runtime-option role and phase. Dependency
+            // imports get these same effects from record_input_boundary.
+            if input.role == ExecutionInputRole::UnexpectedSelected
+                && input.assurance == ExecutionAssurance::Exact
+                && matches!(
+                    input.content,
+                    ExecutionContent::Unobserved {
+                        reason: ExecutionInputReason::Stale,
+                    }
+                )
+            {
+                builder.module_input_effects(path, Some(&input.requester_component), None);
+            }
+            nest.record_input_boundary(builder, request, input);
+        },
+    );
+    if let SourceResolution::Source { origin, .. } = resolved {
+        // The selected Perl module's body is opaque, but it runs.
+        nest.record_unsupported_source(builder, &origin);
+    }
+}
+
+/// A literal Perl package name becomes a file relative to an @INC directory.
+fn perl_module_file(module: &str) -> String {
+    format!("{}.pm", module.replace("::", "/"))
 }
 
 impl PerlImports {
@@ -229,6 +313,22 @@ pub(crate) fn analyze(
     imports: &PerlImports,
     depth: u64,
 ) {
+    analyze_perl_source(builder, nest, source, cwd, cwd, scope, imports, depth);
+}
+
+/// Launcher models carry the runtime source namespace separately from the
+/// process cwd; an exec nested under a shell may have changed either.
+#[allow(clippy::too_many_arguments)]
+fn analyze_perl_source(
+    builder: &mut PlanBuilder,
+    nest: &Nest,
+    source: &str,
+    cwd: Option<&str>,
+    runtime_cwd: Option<&str>,
+    scope: Option<ProvenanceRef>,
+    imports: &PerlImports,
+    depth: u64,
+) {
     if source.len() as u64 > nest.limits.max_source_bytes {
         builder.note_saturated_at("max_source_bytes", None);
         return;
@@ -300,9 +400,23 @@ pub(crate) fn analyze(
     // Compile the whole bounded program before publishing any source effects:
     // later declarations or syntax can change the meaning of earlier calls.
     let max_bytes = nest.limits.max_source_bytes as usize;
-    let parsed = tokenize(source, max_bytes, &mut env).and_then(|(tokens, stop)| {
+    let parsed = tokenize(
+        source,
+        max_bytes,
+        imports.require_search.is_some(),
+        &mut env,
+    )
+    .and_then(|(tokens, stop)| {
         compile_perl_program(&tokens, stop, imports, nest.budget, max_bytes, &mut env)
     });
+    // Custom module directories can change builtin and import ownership. Only
+    // extend the existing analysis to a reached literal file or module load.
+    if let Some(search) = &imports.require_search
+        && !matches!(&parsed, Ok((steps, _, _)) if steps.iter().any(|step| matches!(step, PerlPendingStep::Load { .. } | PerlPendingStep::SearchLoad { .. })))
+    {
+        perl_boundary(builder, node, &search.boundary);
+        return;
+    }
     let mut environment_reads = BTreeMap::new();
     for name in environment_names {
         let mut provenance = vec![node];
@@ -386,7 +500,51 @@ pub(crate) fn analyze(
                         }));
                         continue;
                     }
-                    PerlPendingStep::Load(path) => {
+                    PerlPendingStep::Load { path, prefer_pmc } => {
+                        // A direct .pm require still has a possible .pmc
+                        // winner, even though it does not consult @INC.
+                        if prefer_pmc
+                            && path.ends_with(".pm")
+                            && let Some(candidate) =
+                                crate::paths::join_source_path(runtime_cwd, &path)
+                        {
+                            let input = nest.source_input(
+                                builder,
+                                &path,
+                                SourcePurpose::DependencySource,
+                                ExecutionContent::Unobserved {
+                                    reason: ExecutionInputReason::ResolverUnavailable,
+                                },
+                                &builder.current_execution_component(),
+                            );
+                            record_perl_module_search(
+                                builder,
+                                nest,
+                                &path,
+                                perl_file_candidates(candidate, true).collect(),
+                                input,
+                            );
+                            slots.push(None);
+                            continue;
+                        }
+                        // An explicit file load selects this written source
+                        // without consulting @INC.
+                        if let Some((_, selected)) =
+                            crate::paths::join_source_path(runtime_cwd, &path)
+                            && nest.has_named_source_write(builder, &selected)
+                        {
+                            nest.record_source_boundary(
+                                builder,
+                                &selected,
+                                SourcePurpose::DependencySource,
+                                ExecutionContent::Unobserved {
+                                    reason: ExecutionInputReason::Stale,
+                                },
+                                &builder.current_execution_component(),
+                            );
+                            slots.push(None);
+                            continue;
+                        }
                         // The execution carries the read's provenance, which
                         // is what binds a file read to the code it supplies.
                         let load = builder.node(
@@ -430,7 +588,43 @@ pub(crate) fn analyze(
                         {
                             effect.provenance = provenance.to_vec();
                         }
-                        builder.effect(effect);
+                        let execution = builder.effect(effect);
+                        if let (Some(read), Some(execution)) = (read, execution) {
+                            builder.transfer_binding(TransferBinding::new(read, execution));
+                        }
+                        slots.push(None);
+                        continue;
+                    }
+                    PerlPendingStep::SearchLoad {
+                        specifier,
+                        file,
+                        prefer_pmc,
+                    } => {
+                        let search = imports
+                            .require_search
+                            .as_ref()
+                            .expect("compiled require search");
+                        let input = nest.source_input(
+                            builder,
+                            &specifier,
+                            SourcePurpose::DependencySource,
+                            ExecutionContent::Unobserved {
+                                reason: ExecutionInputReason::ResolverUnavailable,
+                            },
+                            &builder.current_execution_component(),
+                        );
+                        record_perl_module_search(
+                            builder,
+                            nest,
+                            &specifier,
+                            perl_module_candidates(
+                                runtime_cwd,
+                                &file,
+                                prefer_pmc,
+                                search.directories.iter().map(Option::as_deref),
+                            ),
+                            input,
+                        );
                         slots.push(None);
                         continue;
                     }

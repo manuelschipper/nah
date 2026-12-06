@@ -173,7 +173,12 @@ impl PerlCompiler<'_, '_> {
             .strip_prefix("@{[")
             .and_then(|text| text.strip_suffix("]}"))
         {
-            let (tokens, stop) = tokenize(expression.trim(), self.max_bytes, &mut |_| None)?;
+            let (tokens, stop) = tokenize(
+                expression.trim(),
+                self.max_bytes,
+                self.imports.require_search.is_some(),
+                &mut |_| None,
+            )?;
             if stop.is_none() && self.perl_value_is_decoded(&tokens) {
                 return Ok(Some(None));
             }
@@ -195,7 +200,12 @@ impl PerlCompiler<'_, '_> {
                 && let Some((expression, tail)) = expression.split_once("]}")
             {
                 rest = tail;
-                let (tokens, stop) = tokenize(expression.trim(), self.max_bytes, &mut |_| None)?;
+                let (tokens, stop) = tokenize(
+                    expression.trim(),
+                    self.max_bytes,
+                    self.imports.require_search.is_some(),
+                    &mut |_| None,
+                )?;
                 if stop.is_none() && self.perl_value_is_decoded(&tokens) {
                     found_decoder = true;
                     match tokens.as_slice() {

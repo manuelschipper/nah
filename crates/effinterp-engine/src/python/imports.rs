@@ -12,7 +12,7 @@
 //! entries are searched; a module found nowhere stays a precise boundary.
 
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 
 use effinterp_proto::{
@@ -20,7 +20,7 @@ use effinterp_proto::{
     ExecutionEdgeKind, ExecutionInputReason, ExecutionSelection, ProvenanceKind, Subject,
 };
 use rustpython_parser::Parse;
-use rustpython_parser::ast::{self, Expr};
+use rustpython_parser::ast::{self, Expr, Ranged};
 use rustpython_parser::text_size::TextRange;
 
 use crate::builder::PlanBuilder;
@@ -46,6 +46,14 @@ pub(crate) struct PythonImportSearch {
     /// directory or cwd (unless safe-path mode) and caller-supplied
     /// `PYTHONPATH` entries (unless isolated or environment-ignoring mode).
     pub roots: Vec<String>,
+    /// A reached change to the runtime finder leaves the launch roots possible
+    /// but no longer establishes their order or completeness.
+    resolution_unestablished: bool,
+    /// Module cache entries or package paths whose later selection is unknown.
+    changed_modules: BTreeSet<String>,
+    /// Imported attributes whose absence is no longer established by the
+    /// package initializer.
+    changed_attributes: BTreeSet<String>,
     /// The launching interpreter, used for extension-suffix observations.
     pub executable: Option<String>,
     /// Package directory of the importing module; None for `__main__`, where
@@ -136,11 +144,26 @@ impl PythonImportSearch {
     ) -> Self {
         Self {
             roots,
+            resolution_unestablished: false,
+            changed_modules: BTreeSet::new(),
+            changed_attributes: BTreeSet::new(),
             executable,
             package,
             package_name: None,
             pytest_mode: None,
             pytest_path: None,
+        }
+    }
+
+    /// A branch join retains every possible search root; divergent order
+    /// and any possible module or attribute mutation remain uncertain.
+    pub(super) fn merge_runtime_resolution(&mut self, other: Self) {
+        self.resolution_unestablished |=
+            other.resolution_unestablished || self.roots != other.roots;
+        self.changed_modules.extend(other.changed_modules);
+        self.changed_attributes.extend(other.changed_attributes);
+        for root in other.roots {
+            push_directory(&mut self.roots, root);
         }
     }
 
@@ -172,6 +195,18 @@ struct PythonModuleLookup {
 }
 
 impl PythonModuleLookup {
+    fn selected_unobserved_write(&self) -> bool {
+        matches!(
+            self.gap,
+            Some((
+                Some(_),
+                ExecutionContent::Unobserved {
+                    reason: ExecutionInputReason::Stale,
+                },
+            ))
+        )
+    }
+
     fn unobserved(&mut self, reason: ExecutionInputReason) {
         // A search may already be ambiguous when it runs out of probes.
         // Keep the limit that left the rest of its candidates unread.
@@ -202,11 +237,16 @@ pub(crate) struct ImportedFunction {
     positional_param_count: usize,
 }
 
-type ModuleKey = (PythonImportSearch, String);
+type ModuleKey = (
+    effinterp_proto::ExecutionNodeRef,
+    PythonImportSearch,
+    String,
+);
 type FunctionKey = (String, String, String);
 pub(crate) type PytestModuleKey = (effinterp_proto::ExecutionNodeRef, String);
 
-/// Per-invocation memo of module searches and imported function summaries.
+/// Per-invocation memo of module searches (scoped to each launch) and
+/// imported function summaries.
 #[derive(Default)]
 pub(crate) struct PythonImportCache {
     modules: RefCell<HashMap<ModuleKey, Rc<PythonModuleLookup>>>,
@@ -279,7 +319,12 @@ fn lookup_python_module(
         package_name: None,
         ..search.clone().without_pytest_collection()
     };
-    let key = (key_search, module.to_string());
+    // A subsequent interpreter launch may see writes made since the last one.
+    let key = (
+        builder.current_dependency_launch(),
+        key_search,
+        module.to_string(),
+    );
     if let Some(lookup) = nest.python_imports.modules.borrow().get(&key) {
         return Rc::clone(lookup);
     }
@@ -381,7 +426,15 @@ fn search_module_in_roots(
     let runtime_cwd = nest.current_runtime_cwd();
     let mut namespaces = Vec::new();
     let mut unknown_package = false;
-    if parents.unordered {
+    let order_unestablished = parents.unordered
+        || search.resolution_unestablished
+        || search.changed_modules.iter().any(|changed| {
+            specifier == changed
+                || specifier
+                    .strip_prefix(changed.as_str())
+                    .is_some_and(|suffix| suffix.starts_with('.'))
+        });
+    if order_unestablished {
         lookup.unobserved(ExecutionInputReason::Ambiguous);
     }
     for root in &parents.roots {
@@ -437,6 +490,24 @@ fn search_module_in_roots(
                         not_traversed: true,
                         ..Default::default()
                     };
+                }
+                SourceSearchObservation::Refused(SourceRefusal::Unavailable(
+                    UnavailableReason::Stale,
+                )) if lookup.gap.is_none()
+                    && !parents.unordered
+                    && nest.has_named_source_write(builder, &path) =>
+                {
+                    // The preceding candidates missed, so the written file
+                    // wins even though its new contents cannot be observed.
+                    lookup.gap = Some((
+                        Some(selected),
+                        ExecutionContent::Unobserved {
+                            reason: ExecutionInputReason::Stale,
+                        },
+                    ));
+                    unknown_package |= is_package;
+                    found = true;
+                    break;
                 }
                 SourceSearchObservation::Refused(refusal) => {
                     lookup.unobserved(source_refusal_reason(refusal));
@@ -497,7 +568,7 @@ fn search_module_in_roots(
                 }
             }
         }
-        if found && !parents.unordered {
+        if found && !order_unestablished {
             // A file in this entry wins if every earlier possible file is
             // absent. A namespace portion cannot win in either case.
             namespaces.clear();
@@ -519,7 +590,7 @@ fn search_module_in_roots(
         lookup.children.include_portions(parents, component);
     }
     lookup.children.unordered |= unknown_package
-        || parents.unordered
+        || order_unestablished
         || lookup.gap.is_some() && !lookup.children.roots.is_empty();
     lookup
 }
@@ -540,6 +611,125 @@ fn python_import_prefixes(module: &str) -> Vec<String> {
 }
 
 impl PythonWalker<'_, '_> {
+    /// A reached finder or cache write invalidates the affected selection,
+    /// not the candidate files themselves.
+    pub(super) fn record_import_resolution_write(&mut self, target: &Expr) {
+        if self.capture.is_some() {
+            return;
+        }
+        let (base, key) = match target {
+            Expr::Subscript(subscript) => (
+                subscript.value.as_ref(),
+                super::resolve::str_literal(&subscript.slice),
+            ),
+            _ => (target, None),
+        };
+        let Some(name) = super::ast_expressions::callee_written(base)
+            .and_then(|name| self.imports.resolve_import_written(&name))
+        else {
+            return;
+        };
+        let Some(search) = self.import_search.as_mut() else {
+            return;
+        };
+        match name.as_str() {
+            "sys.modules" => {
+                if let Some(key) = key {
+                    search.changed_modules.insert(key);
+                } else {
+                    search.resolution_unestablished = true;
+                }
+            }
+            "sys.path" | "sys.meta_path" | "sys.path_hooks" | "sys.path_importer_cache" => {
+                search.resolution_unestablished = true;
+            }
+            _ => {
+                if let Some(package) = name.strip_suffix(".__path__") {
+                    search.changed_modules.insert(package.to_string());
+                }
+                if matches!(target, Expr::Attribute(_)) {
+                    search.changed_attributes.insert(name);
+                } else if let Some(package) = name.strip_suffix(".__dict__") {
+                    if let Some(key) = key {
+                        search.changed_attributes.insert(format!("{package}.{key}"));
+                    } else {
+                        search.changed_modules.insert(package.to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    /// A literal, unconditional prepend supplies a new first search root.
+    /// Other finder mutations leave the previously established order uncertain.
+    pub(super) fn record_import_resolution_call(&mut self, call: &ast::ExprCall) {
+        if self.capture.is_some() {
+            return;
+        }
+        let Some(name) = super::ast_expressions::callee_written(&call.func)
+            .and_then(|name| self.imports.resolve_import_written(&name))
+        else {
+            return;
+        };
+        let Some((receiver, method)) = name.rsplit_once('.') else {
+            return;
+        };
+        let Some(search) = self.import_search.as_mut() else {
+            return;
+        };
+        match receiver {
+            "sys.path" if method == "insert" => {
+                if self.walk_depth == 1
+                    && self.current_function.is_none()
+                    && self.discarded_call == Some(call.range)
+                    && self.imports.resolve_callee(&call.func).as_deref() == Some("sys.path.insert")
+                    && call.keywords.is_empty()
+                    && let [index, directory] = call.args.as_slice()
+                    && super::literal_values::int_literal(index) == Some(0)
+                    && let Some(directory) = super::resolve::str_literal(directory)
+                {
+                    search.roots.insert(0, directory);
+                } else {
+                    search.resolution_unestablished = true;
+                }
+            }
+            "sys.path"
+                if method == "append"
+                    && self.imports.resolve_callee(&call.func).as_deref()
+                        == Some("sys.path.append")
+                    && call.keywords.is_empty()
+                    && matches!(call.args.as_slice(), [argument] if super::resolve::str_literal(argument).is_some()) =>
+            {
+                // A tail addition cannot replace an established earlier file.
+            }
+            "sys.path"
+            | "sys.meta_path"
+            | "sys.path_hooks"
+            | "sys.path_importer_cache"
+            | "sys.modules"
+                if matches!(
+                    method,
+                    "insert"
+                        | "append"
+                        | "extend"
+                        | "remove"
+                        | "reverse"
+                        | "sort"
+                        | "clear"
+                        | "pop"
+                        | "popitem"
+                        | "update"
+                        | "setdefault"
+                        | "__setitem__"
+                        | "__delitem__"
+                ) =>
+            {
+                search.resolution_unestablished = true;
+            }
+            _ => {}
+        }
+    }
+
     /// Resolve an import for the invocation's search context. `Some(true)`
     /// means the module resolved to source, `Some(false)` that the import is
     /// traversed but did not resolve, and None that traversal does not apply.
@@ -601,10 +791,85 @@ impl PythonWalker<'_, '_> {
             let separator = if last.ends_with('.') { "" } else { "." };
             let submodule = format!("{last}{separator}{member}");
             let lookup = lookup_python_module(self.builder, self.nest, &search, &submodule);
-            // A member can be an attribute with no file of its own.
+            // A member can be an attribute with no file of its own. Only
+            // retain a written child as an exact winner if the parent
+            // initializer establishes that this member is not an attribute.
+            if lookup.selected_unobserved_write()
+                && !self.python_member_needs_module(&search, last, member, span)
+            {
+                continue;
+            }
             self.follow_python_lookup(&submodule, &lookup, span, false);
         }
         true
+    }
+
+    fn python_member_needs_module(
+        &self,
+        search: &PythonImportSearch,
+        parent: &str,
+        member: &str,
+        span: TextRange,
+    ) -> bool {
+        let absolute_parent = absolute_module(search, parent);
+        let parent_name = absolute_parent.as_deref().unwrap_or(parent);
+        if matches!(
+            member,
+            "__name__"
+                | "__doc__"
+                | "__package__"
+                | "__spec__"
+                | "__loader__"
+                | "__path__"
+                | "__file__"
+        ) || search
+            .changed_attributes
+            .contains(&format!("{parent_name}.{member}"))
+        {
+            return false;
+        }
+        let lookup = lookup_python_module(self.builder, self.nest, search, parent);
+        if lookup.gap.is_some() || lookup.children.unordered {
+            return false;
+        }
+        // A namespace package has no initializer that could bind the member.
+        lookup.sources.iter().all(|module| {
+            if !self
+                .nest
+                .budget
+                .try_charge_steps(module.source.len() as u64)
+                || self.nest.budget.timed_out()
+            {
+                return false;
+            }
+            let Ok(suite) = ast::Suite::parse(&module.source, "<python-package>") else {
+                return false;
+            };
+            let namespace = if self.builder.current_source_origin().as_deref()
+                == Some(module.path.as_str())
+                && let Some(index) = suite.iter().position(|stmt| stmt.range() == span)
+            {
+                &suite[..index]
+            } else {
+                suite.as_slice()
+            };
+            let bound = super::name_bindings::bound_body_names(namespace);
+            !bound.contains(member)
+                && !bound.contains("*")
+                && !bound.contains("__getattr__")
+                && namespace.iter().all(|stmt| match stmt {
+                    ast::Stmt::Pass(_) => true,
+                    ast::Stmt::Expr(expr) => matches!(*expr.value, Expr::Constant(_)),
+                    ast::Stmt::Assign(assign) => {
+                        matches!(*assign.value, Expr::Constant(_))
+                            && assign
+                                .targets
+                                .iter()
+                                .all(|target| matches!(target, Expr::Name(_)))
+                    }
+                    _ => false,
+                })
+        })
     }
 
     fn follow_python_lookup(
@@ -615,7 +880,20 @@ impl PythonWalker<'_, '_> {
         record_missing: bool,
     ) {
         if !self.builder.dependency_request_recorded(specifier) {
-            if let Some((selected, content)) = &lookup.gap {
+            if lookup.selected_unobserved_write() && self.capture.is_some() {
+                // A summary is not an import execution. Do not turn its
+                // selected write into a code sink before the callable runs.
+                let selected = lookup
+                    .gap
+                    .as_ref()
+                    .and_then(|(selected, _)| *selected)
+                    .expect("selected write");
+                self.record_unsequenced_python_import(
+                    specifier,
+                    &lookup.candidates[selected],
+                    span,
+                );
+            } else if let Some((selected, content)) = &lookup.gap {
                 self.record_python_import_boundary(
                     specifier,
                     &lookup.candidates,
@@ -680,24 +958,7 @@ impl PythonWalker<'_, '_> {
             return;
         }
         if self.capture.is_some() {
-            let node = self.span_node(span);
-            self.out_boundary(effinterp_proto::Boundary {
-                reason: effinterp_proto::BoundaryReason::PARTIAL_ANALYSIS,
-                class: effinterp_proto::BoundaryClass::Unmodeled,
-                scope: effinterp_proto::BoundaryScope::Invocation,
-                domains: super::DOMAINS
-                    .iter()
-                    .map(|domain| effinterp_proto::Domain::new(*domain))
-                    .collect(),
-                affected_resource: Some(fs_path_resource(&module.path)),
-                callee: Some(effinterp_proto::CalleeReference {
-                    module: specifier.to_string(),
-                    symbol: "__module_init__".to_string(),
-                }),
-                provenance: vec![node],
-                limit: None,
-                detail: Some("python module import inside a callable is not sequenced".into()),
-            });
+            self.record_unsequenced_python_import(specifier, &module.path, span);
             return;
         }
         let node = self.span_node(span);
@@ -753,6 +1014,27 @@ impl PythonWalker<'_, '_> {
             depth,
         );
         self.nest.python_import_search.borrow_mut().take();
+    }
+
+    fn record_unsequenced_python_import(&mut self, specifier: &str, path: &str, span: TextRange) {
+        let node = self.span_node(span);
+        self.out_boundary(effinterp_proto::Boundary {
+            reason: BoundaryReason::PARTIAL_ANALYSIS,
+            class: BoundaryClass::Unmodeled,
+            scope: effinterp_proto::BoundaryScope::Invocation,
+            domains: super::DOMAINS
+                .iter()
+                .map(|domain| effinterp_proto::Domain::new(*domain))
+                .collect(),
+            affected_resource: Some(fs_path_resource(path)),
+            callee: Some(CalleeReference {
+                module: specifier.to_string(),
+                symbol: "__module_init__".to_string(),
+            }),
+            provenance: vec![node],
+            limit: None,
+            detail: Some("python module import inside a callable is not sequenced".into()),
+        });
     }
 
     fn record_python_import_boundary(

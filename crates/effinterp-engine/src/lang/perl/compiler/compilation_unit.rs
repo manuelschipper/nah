@@ -136,10 +136,22 @@ impl PerlCompiler<'_, '_> {
                 PerlStatement::Simple([PerlToken::Name(keyword), rest @ ..])
                     if keyword == "use" =>
                 {
+                    if self.imports.require_search.is_some() {
+                        return Err(
+                            "Perl compile-time imports under custom module paths are not modeled"
+                                .into(),
+                        );
+                    }
                     use_statement(rest, &mut self.imports)?;
                 }
                 // `no` unimports at compile time; only pragmas are known inert.
                 PerlStatement::Simple([PerlToken::Name(keyword), rest @ ..]) if keyword == "no" => {
+                    if self.imports.require_search.is_some() {
+                        return Err(
+                            "Perl compile-time imports under custom module paths are not modeled"
+                                .into(),
+                        );
+                    }
                     if !matches!(rest, [PerlToken::Name(pragma)] if matches!(pragma.as_str(), "strict" | "warnings"))
                     {
                         return Err(
@@ -206,7 +218,12 @@ impl PerlCompiler<'_, '_> {
         {
             return Err(PerlFailure::AnalysisBytes);
         }
-        let (tokens, stop) = tokenize(source, self.max_bytes, &mut self.env)?;
+        let (tokens, stop) = tokenize(
+            source,
+            self.max_bytes,
+            self.imports.require_search.is_some(),
+            &mut self.env,
+        )?;
         self.depth += 1;
         let result = self.compile_perl_unit(&tokens);
         self.depth -= 1;
@@ -215,20 +232,46 @@ impl PerlCompiler<'_, '_> {
         stop.map_or(Ok(()), |detail| Err(detail.into()))
     }
 
-    /// A file load names its path directly. Its code can change any later fact.
+    /// A literal file or module load runs code that can change any later fact.
     pub(super) fn load_perl_file(
         &mut self,
         name: &str,
         operand: &[PerlToken],
     ) -> Result<(), PerlFailure> {
-        let path = perl_path_argument(Some(operand), &self.variables, self.budget)?;
-        if !["/", "./", "../"]
-            .iter()
-            .any(|prefix| path.starts_with(prefix))
+        let search = self.imports.require_search.is_some();
+        if name == "require"
+            && search
+            && let [PerlToken::Name(module)] = operand
+            && module.split("::").all(|part| {
+                part.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+                    && part.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+            })
         {
-            return Err(format!("Perl {name} searches @INC for its file").into());
+            self.pending.push(PerlPendingStep::SearchLoad {
+                specifier: module.clone(),
+                file: super::super::perl_module_file(module),
+                prefer_pmc: true,
+            });
+        } else {
+            let path = perl_path_argument(Some(operand), &self.variables, self.budget)?;
+            if ["/", "./", "../"]
+                .iter()
+                .any(|prefix| path.starts_with(prefix))
+            {
+                self.pending.push(PerlPendingStep::Load {
+                    path,
+                    prefer_pmc: name == "require",
+                });
+            } else if search {
+                self.pending.push(PerlPendingStep::SearchLoad {
+                    specifier: path.clone(),
+                    file: path,
+                    prefer_pmc: name == "require",
+                });
+            } else {
+                return Err(format!("Perl {name} searches @INC for its file").into());
+            }
         }
-        self.pending.push(PerlPendingStep::Load(path));
         self.refusals
             .insert(format!("Perl file loaded by {name} is not analyzed"));
         self.halted = true;
