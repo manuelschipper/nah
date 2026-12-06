@@ -1,15 +1,17 @@
 //! Following classified JavaScript module loads during the effect walk.
 
 use oxc_ast::ast::{
-    ExportAllDeclaration, ExportNamedDeclaration, Expression, ImportDeclaration, ImportExpression,
-    TSImportEqualsDeclaration,
+    ExportAllDeclaration, ExportNamedDeclaration, Expression, ImportAttributeKey,
+    ImportDeclaration, ImportExpression, TSImportEqualsDeclaration, WithClause,
 };
 use oxc_ast_visit::{Visit, walk};
 
 use crate::control_flow::{ControlExit, SiteFacts};
 use crate::js::control;
+use crate::js::expression_values::unparen;
 use crate::js::is_node_builtin_module;
 use crate::js::literal_members;
+use crate::js::model::runtime_bindings::JsRuntime;
 use crate::js::module_load;
 use crate::js::walker::JsWalker;
 use crate::nest::dependency_sources::DependencyLoad;
@@ -24,14 +26,16 @@ impl<'a> JsWalker<'_, 'a> {
         let fallback = match kind {
             DependencyLoad::Static => "<unresolved static module>",
             DependencyLoad::Require => "<dynamic require specifier>",
-            DependencyLoad::DynamicImport => "<dynamic import specifier>",
+            DependencyLoad::DataImport | DependencyLoad::DynamicImport => {
+                "<dynamic import specifier>"
+            }
         };
         let specifier = specifier.unwrap_or(fallback);
         if is_node_builtin_module(specifier) {
             return;
         }
         self.nest
-            .follow_dependency(self.builder, specifier, "js", kind);
+            .follow_js_dependency(self.builder, specifier, kind);
     }
 
     /// Record a dependency gap for a stored loader even when no later call is classified.
@@ -61,10 +65,47 @@ impl<'a> JsWalker<'_, 'a> {
             })
     }
 
-    fn record_static_load(&mut self, span: oxc_span::Span, specifier: &str) {
-        self.follow_module(Some(specifier), DependencyLoad::Static);
+    fn follow_js_import(&mut self, specifier: &str, kind: DependencyLoad, format: JsImportFormat) {
+        let extension = std::path::Path::new(specifier)
+            .extension()
+            .and_then(|ext| ext.to_str());
+        match format {
+            JsImportFormat::Data => self.follow_module(Some(specifier), DependencyLoad::DataImport),
+            JsImportFormat::Default if extension == Some("json") => {
+                self.follow_module(Some(specifier), DependencyLoad::DataImport);
+            }
+            JsImportFormat::Default
+                if self.runtime != JsRuntime::Node
+                    || matches!(
+                        extension,
+                        None | Some("js" | "mjs" | "cjs" | "ts" | "mts" | "cts" | "wasm")
+                    )
+                    || (self.builder.launching_command() == Some("tsx")
+                        && matches!(extension, Some("jsx" | "tsx"))) =>
+            {
+                self.follow_module(Some(specifier), kind);
+            }
+            _ if self.nest.follows_js_dependencies(self.builder) => {
+                self.nest
+                    .record_js_dependency_request(self.builder, specifier);
+            }
+            _ => {}
+        }
+    }
+
+    fn record_static_load(
+        &mut self,
+        span: oxc_span::Span,
+        specifier: &str,
+        format: JsImportFormat,
+        type_only: bool,
+    ) {
+        let runtime_load = !type_only || !self.builder.current_execution_is_launched_source();
+        if runtime_load {
+            self.follow_js_import(specifier, DependencyLoad::Static, format);
+        }
         let mut facts = SiteFacts::known(Vec::new());
-        if !is_node_builtin_module(specifier) {
+        if runtime_load && !is_node_builtin_module(specifier) {
             facts.exit = Some(ControlExit::Import {
                 module: specifier.to_string(),
             });
@@ -75,21 +116,41 @@ impl<'a> JsWalker<'_, 'a> {
 
     /// A static import registers its module before walking the declaration.
     pub(super) fn walk_js_import_declaration(&mut self, it: &ImportDeclaration<'a>) {
-        self.record_static_load(it.span, module_load::static_import(it));
+        let format = if it.phase.is_some() {
+            JsImportFormat::Data
+        } else {
+            static_import_format(it.with_clause.as_deref())
+        };
+        self.record_static_load(
+            it.span,
+            module_load::static_import(it),
+            format,
+            it.import_kind.is_type(),
+        );
         walk::walk_import_declaration(self, it);
     }
 
     /// A named export loads a module only when it has a source specifier.
     pub(super) fn walk_js_export_named_declaration(&mut self, it: &ExportNamedDeclaration<'a>) {
         if let Some(specifier) = module_load::static_export_named(it) {
-            self.record_static_load(it.span, specifier);
+            self.record_static_load(
+                it.span,
+                specifier,
+                static_import_format(it.with_clause.as_deref()),
+                it.export_kind.is_type(),
+            );
         }
         walk::walk_export_named_declaration(self, it);
     }
 
     /// A star re-export registers its source module as a static load.
     pub(super) fn walk_js_export_all_declaration(&mut self, it: &ExportAllDeclaration<'a>) {
-        self.record_static_load(it.span, module_load::static_export_all(it));
+        self.record_static_load(
+            it.span,
+            module_load::static_export_all(it),
+            static_import_format(it.with_clause.as_deref()),
+            it.export_kind.is_type(),
+        );
         walk::walk_export_all_declaration(self, it);
     }
 
@@ -99,9 +160,13 @@ impl<'a> JsWalker<'_, 'a> {
         it: &TSImportEqualsDeclaration<'a>,
     ) {
         if let Some(specifier) = module_load::import_equals_specifier(it) {
-            self.follow_module(Some(specifier), DependencyLoad::Require);
+            let runtime_load =
+                !it.import_kind.is_type() || !self.builder.current_execution_is_launched_source();
+            if runtime_load {
+                self.follow_module(Some(specifier), DependencyLoad::Require);
+            }
             let mut facts = SiteFacts::known(Vec::new());
-            if !is_node_builtin_module(specifier) {
+            if runtime_load && !is_node_builtin_module(specifier) {
                 facts.exit = Some(ControlExit::Import {
                     module: specifier.to_string(),
                 });
@@ -127,7 +192,23 @@ impl<'a> JsWalker<'_, 'a> {
             self.visit_expression(options);
         }
         if let Some(specifier) = specifier.as_deref() {
-            self.follow_module(Some(specifier), DependencyLoad::DynamicImport);
+            let format = if it.phase.is_some() {
+                JsImportFormat::Data
+            } else if let Some(options) = &it.options {
+                literal_members::object_property(options, "with")
+                    .or_else(|| literal_members::object_property(options, "assert"))
+                    .and_then(|attrs| literal_members::object_property(attrs, "type"))
+                    .and_then(|value| match unparen(value) {
+                        Expression::StringLiteral(value) => {
+                            Some(import_attribute_format(value.value.as_str()))
+                        }
+                        _ => None,
+                    })
+                    .unwrap_or(JsImportFormat::Unresolved)
+            } else {
+                JsImportFormat::Default
+            };
+            self.follow_js_import(specifier, DependencyLoad::DynamicImport, format);
         } else if self.nest.follows_js_dependencies(self.builder)
             && !self
                 .bindings
@@ -142,5 +223,39 @@ impl<'a> JsWalker<'_, 'a> {
         {
             self.opaque(it.span, "dynamic import target");
         }
+    }
+}
+
+/// Import attributes establish a data format independently of the filename.
+/// An unknown format cannot establish an executable source selection.
+#[derive(Clone, Copy)]
+enum JsImportFormat {
+    Default,
+    Data,
+    Unresolved,
+}
+
+fn import_attribute_format(value: &str) -> JsImportFormat {
+    match value {
+        "json" | "text" => JsImportFormat::Data,
+        _ => JsImportFormat::Unresolved,
+    }
+}
+
+fn static_import_format(clause: Option<&WithClause<'_>>) -> JsImportFormat {
+    match clause
+        .map(|clause| clause.with_entries.as_slice())
+        .unwrap_or_default()
+    {
+        [] => JsImportFormat::Default,
+        [attribute]
+            if match &attribute.key {
+                ImportAttributeKey::Identifier(key) => key.name.as_str() == "type",
+                ImportAttributeKey::StringLiteral(key) => key.value.as_str() == "type",
+            } =>
+        {
+            import_attribute_format(attribute.value.value.as_str())
+        }
+        _ => JsImportFormat::Unresolved,
     }
 }

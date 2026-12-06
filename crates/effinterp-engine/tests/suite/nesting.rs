@@ -239,6 +239,149 @@ fn selected_module_search_records_unobserved_written_code() {
 }
 
 #[test]
+fn runtime_module_selection_distinguishes_code_and_data() {
+    // All shells and files are analyzed statically; the resolver supplies inert
+    // source. Assert the written file's program-input read, not a verdict or
+    // an incidental code execution effect belonging to the inline program.
+    for (file, launch, files, selected_code) in [
+        ("p.mjs", r#"node -e 'import("./p.mjs")'"#, vec![], true),
+        (
+            "p.mjs",
+            r#"node --input-type=module -e 'import "./p.mjs"'"#,
+            vec![],
+            true,
+        ),
+        (
+            "p.js",
+            r#"node --input-type=module -e 'import "./p"'"#,
+            vec![],
+            false,
+        ),
+        (
+            "p.js",
+            r#"node --input-type=module -e 'try { require("./p.js") } catch (error) {}'"#,
+            vec![],
+            false,
+        ),
+        ("p.json", r#"node -e 'require("./p.json")'"#, vec![], false),
+        (
+            "p.csv",
+            r#"node --input-type=module -e 'import "./p.csv"'"#,
+            vec![],
+            false,
+        ),
+        ("p.rb", r#"ruby -I. -e 'require "p"'"#, vec![], true),
+        (
+            "p.txt",
+            r#"node --experimental-import-text --input-type=module -e 'import text from "./p.txt" with {type: "text"}'"#,
+            vec![],
+            false,
+        ),
+        (
+            "p.txt",
+            r#"node --experimental-import-text --input-type=module -e 'import("./p.txt", {with: {type: "text"}})'"#,
+            vec![],
+            false,
+        ),
+        ("p.rb", r#"ruby -e 'require "./p"'"#, vec![], true),
+        ("p.rb", r#"ruby -e 'load "./p.rb"'"#, vec![], true),
+        ("p.rb", r#"ruby -I. -rp -e 1"#, vec![], true),
+        (
+            "p.rb",
+            r#"ruby -Iearly -I. -rp -e 1"#,
+            vec![("w/early/p.rb", "VALUE = 1")],
+            false,
+        ),
+        (
+            "p",
+            r#"ruby -e 'require "./p"'"#,
+            vec![("w/p.rb", "VALUE = 1")],
+            false,
+        ),
+        (
+            "p.rb",
+            "ruby -I. -rp -c main.rb",
+            vec![("w/main.rb", "1")],
+            false,
+        ),
+        (
+            "app/p.rb",
+            "ruby app/main.rb",
+            vec![("w/app/main.rb", "if true; require_relative 'p'; end")],
+            true,
+        ),
+        (
+            "app/p.rb",
+            "ruby app/main.rb",
+            vec![("w/app/main.rb", "if false; require_relative 'p'; end")],
+            false,
+        ),
+        ("p.php", r#"php -r 'include "./p.php";'"#, vec![], true),
+        (
+            "p.php",
+            r#"php -d include_path=. -r 'require "p.php";'"#,
+            vec![],
+            true,
+        ),
+        (
+            "app/p.php",
+            "php -d include_path=. app/main.php",
+            vec![
+                ("w/app/main.php", "<?php include 'p.php';"),
+                ("w/p.php", "<?php echo 1;"),
+            ],
+            false,
+        ),
+    ] {
+        let resolver = MapResolver(
+            files
+                .into_iter()
+                .map(|(path, source)| (path.into(), source.into()))
+                .collect(),
+        );
+        let plan = Engine::new()
+            .with_causality_detail(true)
+            .with_resolver(Box::new(resolver))
+            .analyze(&Subject::Shell {
+                source: format!("curl -o {file} https://fixture.invalid/module && {launch}"),
+                cwd: Some("/w".into()),
+                context: Default::default(),
+            })
+            .unwrap();
+        validate_plan(&plan).unwrap();
+        let selected_read = plan.effects.iter().find(|effect| {
+            effect.operation.as_str() == "filesystem.read"
+                && matches!(&effect.resource, ResourceExpr::Concrete { identity: effinterp_proto::ResourceIdentity::FsPath { path } } if path == &format!("/w/{file}"))
+                && effect.attributes.get("access_purpose") == Some(&effinterp_proto::AttrValue::String("program_input".into()))
+        });
+        assert_eq!(selected_read.is_some(), selected_code, "{file}: {launch}");
+        if file.ends_with(".json") || file.ends_with(".txt") {
+            assert!(
+                plan.effects.iter().any(|effect| {
+                    effect.operation.as_str() == "filesystem.read"
+                        && matches!(&effect.resource, ResourceExpr::Concrete {
+                        identity: effinterp_proto::ResourceIdentity::FsPath { path }
+                    } if path == &format!("/w/{file}"))
+                }),
+                "{file}: no data module read"
+            );
+        }
+
+        if let Some(read) = selected_read {
+            assert!(
+                plan.effects.iter().any(|effect| {
+                    effect.operation.as_str() == "process.code_execution"
+                        && effect.provenance == read.provenance
+                        && effect.attributes.get("source")
+                            == Some(&effinterp_proto::AttrValue::String("file".into()))
+                }),
+                "{file}: {launch} has no file-sourced execution"
+            );
+        }
+    }
+}
+
+#[test]
 fn sh_c_nests_shell_source() {
     let plan = Engine::new()
         .with_causality_detail(true)
@@ -5783,6 +5926,8 @@ fn path_dependencies_are_followed_for_each_script_launch() {
 fn path_dependencies_follow_extensions_once_and_inherit_launch_arguments() {
     // A trampoline must reach its effect with the original operand, without
     // re-executing modules in a require cycle or probing bare package names.
+    // ESM names its path as written. Ruby's explicit relative require uses
+    // runtime cwd, while require_relative uses the declaring file.
     for (interpreter, script, entry, dependency, body) in [
         (
             "node",
@@ -5794,7 +5939,7 @@ fn path_dependencies_follow_extensions_once_and_inherit_launch_arguments() {
         (
             "node",
             "bin/tool",
-            "import '../lib/cli';",
+            "import '../lib/cli.cjs';",
             "lib/cli.cjs",
             "require('../bin/tool'); const { spawn } = require('child_process'); spawn('git', ['fetch', process.argv[2]]);",
         ),
@@ -5838,7 +5983,7 @@ fn path_dependencies_follow_extensions_once_and_inherit_launch_arguments() {
         (
             "ruby",
             "bin/tool.rb",
-            "require '../lib/cli'",
+            "require './lib/cli'",
             "lib/cli.rb",
             "require_relative '../bin/tool'\nspawn('git', 'fetch', ARGV[0])",
         ),

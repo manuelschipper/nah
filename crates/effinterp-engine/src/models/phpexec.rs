@@ -27,6 +27,47 @@ pub(crate) fn apply(
     model_node: ProvenanceRef,
     invocation: &LauncherInvocation,
 ) {
+    let mut include_paths = None;
+    for option in &invocation.options {
+        if !matches!(option.name.as_str(), "-d" | "--define") {
+            continue;
+        }
+        match option
+            .value
+            .as_ref()
+            .and_then(|value| value.word.as_literal())
+        {
+            Some(setting) => {
+                if let Some((name, value)) = setting.split_once('=')
+                    && name.trim().eq_ignore_ascii_case("include_path")
+                {
+                    let separator =
+                        if builder.path_platform() == effinterp_proto::PathPlatform::Windows {
+                            ';'
+                        } else {
+                            ':'
+                        };
+                    let value = value.trim().trim_matches(['\'', '"']);
+                    include_paths = (!value.contains('$') && !value.contains("://"))
+                        .then(|| value.split(separator).map(str::to_string).collect());
+                } else if setting.trim().eq_ignore_ascii_case("include_path") {
+                    include_paths = None;
+                }
+            }
+            None => include_paths = None,
+        }
+    }
+    let prior = ctx.nest.php_include_paths.replace(include_paths);
+    apply_php(builder, ctx, model_node, invocation);
+    ctx.nest.php_include_paths.replace(prior);
+}
+
+fn apply_php(
+    builder: &mut PlanBuilder,
+    ctx: &InvocationCtx,
+    model_node: ProvenanceRef,
+    invocation: &LauncherInvocation,
+) {
     php_prepend_input(builder, ctx, model_node);
     let source_index = invocation
         .script

@@ -7,29 +7,25 @@
 //! into a file. Only an extensionless CommonJS `require` follows Node's own
 //! order: the extensionless search (`follow_extensionless_require`),
 //! `package.json` `main` (`js_package_candidates`), and what Node does with a
-//! `.json` or `.node` file (`RequireFormat`). Every other search is the
-//! fixed suffix list in `follow_dependency`, which is not a runtime's
-//! resolver: an extensionless static `import` also tries `.js`, `.cjs`,
-//! `.mjs`, `.ts` and `/index.js`, files Node's ES module resolver would
-//! refuse because it requires the extension. Bare package names are never
-//! searched for: they are recorded as untraversed dependencies.
+//! `.json` or `.node` file (`RequireFormat`). Node ESM uses the spelled path;
+//! other runtimes retain the modeled suffix search for static imports.
+//! Ruby searches explicit feature paths or an established prefix of its load path.
 
 use effinterp_proto::{ExecutionEdgeKind, ResourceExpr, Subject};
 
-use super::{Nest, SourceResolution, SourceSearchObservation, Transition, translate_mount};
+use super::{
+    Nest, SourceCandidate, SourceResolution, SourceSearchObservation, Transition, translate_mount,
+};
 use crate::builder::PlanBuilder;
 use crate::{SourceNamespace, SourcePurpose, SourceRefusal};
 
-/// How a source loads a dependency. It decides which suffixes the search for
-/// an extensionless path tries: a JavaScript `Require` follows Node's
-/// CommonJS order, a `DynamicImport` adds none, and a `Static` import, which
-/// is also Ruby's `require`, tries the engine's fixed suffix list for the
-/// language (`.rb` for Ruby). A path with an extension is tried as written.
+/// JavaScript module lookup and whether the selected file supplies code.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DependencyLoad {
     Static,
     Require,
     DynamicImport,
+    DataImport,
 }
 
 impl Nest<'_> {
@@ -43,63 +39,106 @@ impl Nest<'_> {
     }
 
     /// Follow explicit dependency paths. Bare names need runtime search.
-    pub(crate) fn follow_dependency(
+    pub(crate) fn follow_js_dependency(
         &self,
         builder: &mut PlanBuilder,
         specifier: &str,
-        language: &str,
         load: DependencyLoad,
     ) {
-        let follows = if language == "js" {
-            self.follows_js_dependencies(builder)
-        } else {
-            builder.current_execution_is_launched_source()
-        };
-        if !follows {
+        if !self.follows_js_dependencies(builder) {
             return;
         }
-        let is_path = crate::dependency_calls::is_path_specifier(specifier);
-        if self.resolver.is_none() || self.source_resolution_disabled.get() || !is_path {
+        if self.source_resolution_disabled.get()
+            || !crate::dependency_calls::is_path_specifier(specifier)
+        {
             self.record_untraversed_dependency(builder, specifier);
             return;
         }
         let extensionless = std::path::Path::new(specifier).extension().is_none();
-        if language == "js" && load == DependencyLoad::Require && extensionless {
+        if load == DependencyLoad::Require && extensionless {
             self.follow_extensionless_require(builder, specifier);
             return;
         }
         let mut paths = vec![specifier.to_string()];
-        if load != DependencyLoad::DynamicImport && extensionless {
-            for suffix in match language {
-                "js" => &[".js", ".cjs", ".mjs", ".ts", "/index.js"][..],
-                "ruby" => &[".rb"][..],
-                _ => &[],
-            } {
+        let node = builder.launching_command().is_none_or(|command| {
+            matches!(
+                crate::models::folded_program(command).as_deref(),
+                Some("node" | "nodejs")
+            )
+        });
+        if load == DependencyLoad::Static && extensionless && !node {
+            for suffix in [".js", ".cjs", ".mjs", ".ts", "/index.js"] {
                 paths.push(format!("{specifier}{suffix}"));
             }
         }
         let Some(candidates) = self.dependency_candidates(builder, &paths) else {
             return;
         };
-        let input = self.source_input(
-            builder,
-            specifier,
-            SourcePurpose::DependencySource,
-            effinterp_proto::ExecutionContent::Unobserved {
-                reason: effinterp_proto::ExecutionInputReason::ResolverUnavailable,
-            },
-            &builder.current_execution_component(),
-        );
-        let (resolved, _) = self.resolve_execution_search(
-            builder,
-            candidates,
-            SourcePurpose::DependencySource,
-            input,
-            true,
-        );
-        if let SourceResolution::Source { origin, source } = resolved {
-            self.nest_dependency_source(builder, language, specifier, origin, source);
+        if load == DependencyLoad::DataImport
+            || (load == DependencyLoad::Require && specifier.ends_with(".json"))
+        {
+            if let Some((_, path)) = candidates.first() {
+                builder.module_input_effects(path, None, None);
+            }
+            return;
         }
+        if load == DependencyLoad::Require && specifier.ends_with(".node") {
+            self.record_untraversed_dependency(builder, specifier);
+            return;
+        }
+        self.code_search(builder, "js", specifier, candidates, true);
+    }
+
+    /// Follow a Ruby feature selected by the runtime cwd, requiring file, or
+    /// established load-path prefix. A missing bare feature may be installed elsewhere.
+    pub(crate) fn follow_ruby_dependency(
+        &self,
+        builder: &mut PlanBuilder,
+        specifier: &str,
+        method: &str,
+    ) {
+        if !builder.current_execution_is_launched_source() {
+            return;
+        }
+        let relative = method == "require_relative";
+        if relative && builder.current_source_origin().is_none() {
+            return;
+        }
+        let feature = if method == "load" {
+            specifier.to_string()
+        } else {
+            crate::lang::ruby::ruby_require_feature_path(specifier)
+        };
+        let explicit = relative
+            || feature.starts_with('/')
+            || feature.starts_with("./")
+            || feature.starts_with("../");
+        let base = if relative {
+            self.current_source_cwd()
+        } else {
+            self.current_runtime_cwd()
+        };
+        let paths = if explicit {
+            crate::paths::join_source_path(base.as_deref(), &feature)
+                .into_iter()
+                .collect()
+        } else {
+            self.ruby_include_roots
+                .borrow()
+                .iter()
+                .map_while(|root| {
+                    crate::paths::join_source_path(base.as_deref(), &format!("{root}/{feature}"))
+                })
+                .collect::<Vec<_>>()
+        };
+        if paths.is_empty() {
+            self.record_untraversed_dependency(builder, specifier);
+            return;
+        }
+        let Some(candidates) = self.realm_candidates(builder, paths) else {
+            return;
+        };
+        self.code_search(builder, "ruby", specifier, candidates, true);
     }
 
     /// Dependency paths joined onto the requiring file's directory, in the
@@ -223,7 +262,7 @@ impl Nest<'_> {
         if !self.require_search(builder, specifier, entry.clone()) {
             // Nothing in the directory: record the miss on its first
             // candidate, the declared `main` or `index.js`.
-            self.code_search(builder, specifier, vec![entry[0].1.clone()], true);
+            self.code_search(builder, "js", specifier, vec![entry[0].1.clone()], true);
         }
     }
 
@@ -245,32 +284,45 @@ impl Nest<'_> {
                 continue;
             }
             if !code.is_empty()
-                && self.code_search(builder, specifier, std::mem::take(&mut code), false)
+                && self.code_search(builder, "js", specifier, std::mem::take(&mut code), false)
             {
                 return true;
             }
-            match self.observe_source_search(
+            match self.resolve_source_candidate(
                 builder,
-                std::slice::from_ref(&candidate),
+                &candidate.1,
+                candidate.0,
                 SourcePurpose::DependencySource,
             ) {
-                SourceSearchObservation::Missing => {}
-                SourceSearchObservation::Found { .. } if data => return true,
+                SourceCandidate::Refused(SourceRefusal::Unavailable(
+                    crate::UnavailableReason::Missing | crate::UnavailableReason::NotAFile,
+                )) => {}
+                SourceCandidate::Source(_) | SourceCandidate::Written { .. } if data => {
+                    builder.module_input_effects(&candidate.1, None, None);
+                    return true;
+                }
+                SourceCandidate::Refused(SourceRefusal::Unavailable(
+                    crate::UnavailableReason::Stale,
+                )) if data && self.has_named_source_write(builder, &candidate.1) => {
+                    builder.module_input_effects(&candidate.1, None, None);
+                    return true;
+                }
                 _ => {
                     self.record_untraversed_dependency(builder, specifier);
                     return true;
                 }
             }
         }
-        !code.is_empty() && self.code_search(builder, specifier, code, false)
+        !code.is_empty() && self.code_search(builder, "js", specifier, code, false)
     }
 
-    /// One ordered search of JavaScript files, following the one it selects.
+    /// One ordered search of code files, following the one it selects.
     /// `true` unless every path was missing. A miss records a boundary only
     /// when `record_missing` is set.
     fn code_search(
         &self,
         builder: &mut PlanBuilder,
+        language: &str,
         specifier: &str,
         paths: Vec<(SourceNamespace, String)>,
         record_missing: bool,
@@ -280,7 +332,7 @@ impl Nest<'_> {
             specifier,
             SourcePurpose::DependencySource,
             effinterp_proto::ExecutionContent::Unobserved {
-                reason: effinterp_proto::ExecutionInputReason::Missing,
+                reason: effinterp_proto::ExecutionInputReason::ResolverUnavailable,
             },
             &builder.current_execution_component(),
         );
@@ -292,7 +344,7 @@ impl Nest<'_> {
             record_missing,
         );
         if let SourceResolution::Source { origin, source } = resolved {
-            self.nest_dependency_source(builder, "js", specifier, origin, source);
+            self.nest_dependency_source(builder, language, specifier, origin, source);
         }
         !exhausted
     }
@@ -391,6 +443,13 @@ impl Nest<'_> {
 
     pub(crate) fn record_dependency_request(&self, builder: &mut PlanBuilder, specifier: &str) {
         if builder.current_execution_is_launched_source() {
+            self.record_untraversed_dependency(builder, specifier);
+        }
+    }
+
+    /// A JS format or loader gap also belongs to a standalone JS invocation.
+    pub(crate) fn record_js_dependency_request(&self, builder: &mut PlanBuilder, specifier: &str) {
+        if self.follows_js_dependencies(builder) {
             self.record_untraversed_dependency(builder, specifier);
         }
     }

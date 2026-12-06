@@ -190,6 +190,18 @@ impl<'a, 'b> PhpWalker<'a, 'b> {
         // call is never a PHP builtin. PHP function names are case-insensitive.
         let builtin = fname.to_ascii_lowercase();
         if !fname.contains('\\')
+            && (matches!(
+                builtin.as_str(),
+                "set_include_path" | "restore_include_path"
+            ) || (builtin == "ini_set"
+                && args
+                    .first()
+                    .and_then(|arg| literal_string(*arg, self.src))
+                    .is_none_or(|key| key.eq_ignore_ascii_case("include_path"))))
+        {
+            self.nest.php_include_paths.borrow_mut().take();
+        }
+        if !fname.contains('\\')
             && let Some(()) = self.model_php_builtin(&builtin, &args, n, env)
         {
             // These run callables or code the model does not follow.

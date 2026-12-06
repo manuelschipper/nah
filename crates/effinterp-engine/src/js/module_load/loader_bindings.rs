@@ -23,6 +23,7 @@ pub(super) fn collect_loader_bindings(
     program: &oxc_ast::ast::Program<'_>,
     semantic: &oxc_semantic::Semantic<'_>,
     require_shadowed: bool,
+    commonjs_globals: bool,
     global_require_spans: &HashSet<u32>,
     source_cwd: Option<String>,
 ) -> (JsLoaderBindings, Vec<(u32, u32)>) {
@@ -42,7 +43,11 @@ pub(super) fn collect_loader_bindings(
         module_uncertain: HashSet::new(),
         reflect: global_reference_spans(semantic, "Reflect"),
         promise: global_reference_spans(semantic, "Promise"),
-        filenames: global_reference_spans(semantic, "__filename"),
+        filenames: if commonjs_globals {
+            global_reference_spans(semantic, "__filename")
+        } else {
+            HashSet::new()
+        },
         source_cwd,
         bases: HashMap::new(),
         paths: HashMap::new(),
@@ -50,10 +55,12 @@ pub(super) fn collect_loader_bindings(
         seen: HashSet::new(),
     };
     let (module_spans, module_written) = unresolved_references(semantic, "module");
-    if module_written {
-        bindings.module_uncertain = module_spans;
-    } else {
-        bindings.module_objects = module_spans;
+    if commonjs_globals {
+        if module_written {
+            bindings.module_uncertain = module_spans;
+        } else {
+            bindings.module_objects = module_spans;
+        }
     }
     seed_loader_imports(program, semantic, &mut bindings);
 

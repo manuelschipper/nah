@@ -61,18 +61,27 @@ pub(super) fn walk_js_program<'a>(
     let runtime = JsRuntime::launched_by(builder.launching_command());
     // `deno eval` runs its code as an ES module, which has no `require`;
     // a Deno file may still be CommonJS.
-    let require_shadowed = (runtime == JsRuntime::Deno
-        && nest
-            .script_origins
-            .borrow()
-            .last()
-            .is_none_or(Option::is_none))
+    let inline = nest
+        .script_origins
+        .borrow()
+        .last()
+        .is_none_or(Option::is_none);
+    let node_module = nest.node_inline_module.get()
+        && builder.launching_command().is_some_and(|command| {
+            matches!(
+                crate::models::folded_program(command).as_deref(),
+                Some("node" | "nodejs")
+            )
+        });
+    let commonjs_globals = !(inline && (runtime == JsRuntime::Deno || node_module));
+    let require_shadowed = !commonjs_globals
         || scoping.get_root_binding("require".into()).is_some()
         || builder.js_eval_require_shadowed();
     let module_loads = module_load::collect_js_module_loads(
         program,
         &semantic,
         require_shadowed,
+        commonjs_globals,
         &global_require_spans,
         nest.current_source_cwd(),
     );

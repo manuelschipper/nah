@@ -44,6 +44,7 @@ impl LoadSites {
             program,
             semantic,
             require_shadowed,
+            true,
             &module_load::global_require_spans(semantic),
             None,
         );

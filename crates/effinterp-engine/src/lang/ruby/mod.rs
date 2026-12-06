@@ -19,6 +19,7 @@ mod guard_regions;
 mod load_path;
 mod model;
 mod module_load;
+pub(crate) use module_load::ruby_require_feature_path;
 mod receiver_types;
 mod resource_bindings;
 mod spawn_resources;

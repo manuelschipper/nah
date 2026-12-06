@@ -13,7 +13,7 @@
 //!
 //! Where production reads it: the effect walk
 //! (`JsWalker::follow_module` in `ast_visit/module_dependencies.rs`)
-//! follows each named module through `Nest::follow_dependency`
+//! follows each named module through `Nest::follow_js_dependency`
 //! (`crate::nest::dependency_sources`), which finds the file by a modeled
 //! path search whose limits it states; a repository module summary
 //! (`summary_load_sites::LoadSites`) records each named module as an import
@@ -171,7 +171,8 @@ impl JsModuleLoads {
 }
 
 /// Classify every loader use in one program. `require_shadowed` says the
-/// global `require` is not the runtime's loader; `source_cwd` is the
+/// global `require` is not the runtime's loader; `commonjs_globals` says
+/// the runtime supplies the enclosing module and filename. `source_cwd` is the
 /// enclosing file's directory, against which a `require.resolve` of a
 /// relative specifier is made absolute. Without an absolute one, that result
 /// is not named.
@@ -179,6 +180,7 @@ pub(super) fn collect_js_module_loads(
     program: &oxc_ast::ast::Program<'_>,
     semantic: &oxc_semantic::Semantic<'_>,
     require_shadowed: bool,
+    commonjs_globals: bool,
     global_require_spans: &HashSet<u32>,
     source_cwd: Option<String>,
 ) -> JsModuleLoads {
@@ -186,6 +188,7 @@ pub(super) fn collect_js_module_loads(
         program,
         semantic,
         require_shadowed,
+        commonjs_globals,
         global_require_spans,
         source_cwd,
     );

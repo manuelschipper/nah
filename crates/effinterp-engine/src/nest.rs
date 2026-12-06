@@ -856,6 +856,12 @@ pub(crate) struct Nest<'a> {
     /// Import search roots for the next nested Python program. Set around
     /// exactly one Python transition and taken by that program's walk.
     pub python_import_search: RefCell<Option<crate::python::PythonImportSearch>>,
+    /// Explicit Node eval/stdin ESM mode, scoped to its launcher.
+    pub node_inline_module: Cell<bool>,
+    /// Established prefix of the Ruby launch's load path, in runtime order.
+    pub ruby_include_roots: RefCell<Vec<String>>,
+    /// PHP's ordered include_path when supplied explicitly for this launch.
+    pub php_include_paths: RefCell<Option<Vec<String>>>,
     /// Caller bindings for the next decoded Python exec in this interpreter.
     pub python_exec_imports: RefCell<Option<crate::python::PythonExecNamespace>>,
     /// The startup policy Python lends to its in-process pytest model.

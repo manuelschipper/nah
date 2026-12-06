@@ -353,6 +353,10 @@ fn apply_parsed(
         })
         .filter(|_| !parsed.enabled("--interactive") || no_file)
     {
+        let previous = ctx
+            .nest
+            .node_inline_module
+            .replace(explicit_inline_module(parsed));
         inline_program(
             builder,
             ctx,
@@ -361,6 +365,7 @@ fn apply_parsed(
             ctx.argv[parsed.operand..].iter(),
             parsed.enabled_by("--print", &["-pe"]),
         );
+        ctx.nest.node_inline_module.set(previous);
     } else if let Some(script) = script.filter(|_| !no_file) {
         if parsed.enabled("--entry-url") {
             if let Some(path) = script.as_literal().and_then(entry_url_path) {
@@ -399,6 +404,10 @@ fn apply_parsed(
     } else if parsed.rejection.is_none() && !parsed.enabled_by("--watch", &["--watch-path"]) {
         let index = script.map(|_| parsed.operand);
         let args = (parsed.operand + usize::from(index.is_some())).min(ctx.argv.len());
+        let previous = ctx
+            .nest
+            .node_inline_module
+            .replace(explicit_inline_module(parsed));
         stdin_program(
             builder,
             ctx,
@@ -406,7 +415,15 @@ fn apply_parsed(
             Some((index, args)),
             "node program is read from stdin",
         );
+        ctx.nest.node_inline_module.set(previous);
     }
+}
+
+fn explicit_inline_module(parsed: &Parsed) -> bool {
+    parsed
+        .value("--input-type")
+        .and_then(|input| input.word.as_literal())
+        .is_some_and(|mode| matches!(mode, "module" | "module-typescript"))
 }
 
 fn environment_selector() -> ExecutionSelector {

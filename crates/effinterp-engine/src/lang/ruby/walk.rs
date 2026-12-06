@@ -39,7 +39,7 @@ use super::model::{
     RubyModelScope, RubyModeledSend, model_ruby_send, ruby_callback_candidate_limit_boundary,
     ruby_dynamic_code_boundary, ruby_modeled_effect,
 };
-use super::module_load::ruby_require_bindings;
+
 use super::receiver_types::apply_ruby_receiver_assignment;
 use super::resource_bindings::{
     constructor_instance, guarded_ruby_children, note_decoded_local, note_remote_body,
@@ -69,18 +69,6 @@ pub(super) fn walk_ruby(
     let cwd_node = input.cwd_node;
     let scope = input.scope;
     let depth = input.depth;
-    if builder.current_execution_is_launched_source() {
-        for import in ruby_require_bindings(root, nest.resolver.is_some()) {
-            if crate::classify_ruby_require(&import.module).is_none() {
-                nest.follow_dependency(
-                    builder,
-                    &import.module,
-                    "ruby",
-                    crate::nest::dependency_sources::DependencyLoad::Static,
-                );
-            }
-        }
-    }
     let mut ctx = RubyFileContext::collect(input.source, root, nest.limits.max_source_bytes);
     // Launch values describe entry state; source-level mutation invalidates them.
     let mut argv = builder.current_execution_argv();
@@ -739,6 +727,10 @@ impl RubyWalker<'_> {
     }
 
     fn send_modeled(&mut self, s: &Send) -> RubySendControl {
+        if matches!(s.recv.as_deref(), Some(Node::Gvar(global)) if matches!(global.name.as_str(), "$LOAD_PATH" | "$:"))
+        {
+            self.nest.ruby_include_roots.borrow_mut().clear();
+        }
         let scope = RubyModelScope {
             env: &self.env,
             cwd: self.cwd,
@@ -827,24 +819,33 @@ impl RubyWalker<'_> {
                 self.builder.boundary(boundary);
                 RubySendControl::Unknown
             }
-            // A require this launch followed by path is composed, not opaque.
-            RubyModeledSend::Boundary(_)
-                if ruby_require_bindings(&Node::Send(s.clone()), true)
-                    .first()
-                    .is_some_and(|import| {
-                        self.nest.dependency_calls.is_followed(
-                            &crate::dependency_calls::DependencyRequestKey {
-                                source_cwd: self.nest.current_source_cwd(),
-                                language: "ruby",
-                                specifier: import.module.clone(),
-                            },
-                            self.builder.current_dependency_launch(),
-                        )
-                    }) =>
-            {
-                RubySendControl::Unknown
-            }
             RubyModeledSend::Boundary(mut b) => {
+                if s.recv.is_none()
+                    && matches!(
+                        s.method_name.as_str(),
+                        "require" | "require_relative" | "load"
+                    )
+                    && let Some(Node::Str(literal)) = s.args.first()
+                {
+                    let mut specifier = literal.value.to_string_lossy();
+                    if s.method_name == "require_relative"
+                        && !crate::dependency_calls::is_path_specifier(&specifier)
+                    {
+                        specifier = format!("./{specifier}");
+                    }
+                    self.nest
+                        .follow_ruby_dependency(self.builder, &specifier, &s.method_name);
+                    if self.nest.dependency_calls.is_followed(
+                        &crate::dependency_calls::DependencyRequestKey {
+                            source_cwd: self.nest.current_source_cwd(),
+                            language: "ruby",
+                            specifier,
+                        },
+                        self.builder.current_dependency_launch(),
+                    ) {
+                        return RubySendControl::Unknown;
+                    }
+                }
                 b.provenance.push(self.span(begin, end));
                 self.builder.boundary(b);
                 RubySendControl::Unknown

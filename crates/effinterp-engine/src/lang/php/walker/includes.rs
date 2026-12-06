@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use effinterp_proto::{BoundaryClass, BoundaryReason, ResourceExpr, ResourceIdentity, Subject};
 use tree_sitter::Node;
 
-use crate::nest::{SourceResolution, Transition};
+use crate::nest::{SourceCandidate, SourceResolution, Transition};
 use crate::paths::{join_file, parent_dir};
 use crate::{SourcePurpose, SourceRefusal};
 
@@ -72,7 +72,7 @@ impl<'a, 'b> PhpWalker<'a, 'b> {
             );
             return;
         };
-        let Some(path) = join_file(self.source_cwd, &spec).map(|p| anchored(&p)) else {
+        let Some(path) = self.php_include_path(&spec) else {
             self.opaque(
                 BoundaryReason::UNRESOLVED_INCLUDE,
                 BoundaryClass::Unresolved,
@@ -182,6 +182,67 @@ impl<'a, 'b> PhpWalker<'a, 'b> {
         );
         self.inc.stack.pop();
         frame.end(self.builder);
+    }
+
+    /// Explicit paths ignore include_path. For configured searches, a missing
+    /// path permits the next entry, but an unknown earlier entry does not.
+    fn php_include_path(&self, specifier: &str) -> Option<String> {
+        if specifier.starts_with("./")
+            || specifier.starts_with("../")
+            || effinterp_proto::is_absolute_path(specifier, self.builder.path_platform())
+        {
+            return join_file(self.runtime_cwd, specifier).map(|path| anchored(&path));
+        }
+        let include_paths = self.nest.php_include_paths.borrow();
+        let Some(include_paths) = include_paths.as_ref() else {
+            // Retain caller-local observed traversal, but unknown runtime
+            // roots cannot establish a newly written file as their winner.
+            return join_file(self.source_cwd, specifier)
+                .map(|path| anchored(&path))
+                .filter(|path| {
+                    matches!(
+                        self.builder.written_source(path, |resource, path| {
+                            self.nest.source_mutation_may_alias(resource, path)
+                        }),
+                        crate::builder::WrittenSource::Host
+                    )
+                });
+        };
+        if !self.builder.is_host_realm() {
+            return None;
+        }
+        let roots = include_paths
+            .iter()
+            .map(|entry| join_file(self.runtime_cwd, entry))
+            .chain(
+                [self.source_cwd, self.runtime_cwd]
+                    .into_iter()
+                    .map(|root| root.map(str::to_string)),
+            );
+        let mut seen = std::collections::HashSet::new();
+        for root in roots {
+            let (namespace, path) = crate::paths::join_source_path(Some(&root?), specifier)?;
+            let path = anchored(&path);
+            if !seen.insert(path.clone()) {
+                continue;
+            }
+            match self.nest.resolve_source_candidate(
+                self.builder,
+                &path,
+                namespace,
+                SourcePurpose::DependencySource,
+            ) {
+                SourceCandidate::Source(_) | SourceCandidate::Written { .. } => return Some(path),
+                SourceCandidate::Refused(SourceRefusal::Unavailable(
+                    crate::UnavailableReason::Missing | crate::UnavailableReason::NotAFile,
+                )) => continue,
+                SourceCandidate::Refused(SourceRefusal::Unavailable(
+                    crate::UnavailableReason::Stale,
+                )) if self.nest.has_named_source_write(self.builder, &path) => return Some(path),
+                _ => return None,
+            }
+        }
+        None
     }
 
     /// Statically evaluate an include-path expression: string literals, `.`

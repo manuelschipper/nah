@@ -1,6 +1,6 @@
 {
   "schema": "effinterp/model/v1",
-  "identity": "blake3:cd5c14cf715bb781c9f3607051cbec64c7e066bfe18c85a556903237e247c87f",
+  "identity": "blake3:8d1636790be698b38db54422a7f8ddc0099e2d35484de38f3e57c5e2b7bdc513",
   "provenance": {
     "author": "migrated_handwritten",
     "sources": [
@@ -93,7 +93,13 @@
           },
           {
             "names": [
-              "-I",
+              "-I"
+            ],
+            "class": "value",
+            "attachment": "either"
+          },
+          {
+            "names": [
               "-E",
               "--encoding"
             ],

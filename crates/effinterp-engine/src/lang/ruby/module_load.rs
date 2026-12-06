@@ -130,3 +130,15 @@ pub(super) fn ruby_module_load_boundary(s: &Send) -> Option<Boundary> {
         detail: Some(format!("{method} {module}")),
     })
 }
+
+/// Ruby require resolves feature names, not arbitrary extensionless data.
+/// Native extension search is not modeled.
+pub(crate) fn ruby_require_feature_path(specifier: &str) -> String {
+    match std::path::Path::new(specifier)
+        .extension()
+        .and_then(|ext| ext.to_str())
+    {
+        Some("rb" | "so" | "o" | "bundle") => specifier.to_string(),
+        _ => format!("{specifier}.rb"),
+    }
+}

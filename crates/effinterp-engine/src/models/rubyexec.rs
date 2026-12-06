@@ -13,11 +13,12 @@ use crate::SourcePurpose;
 use crate::builder::PlanBuilder;
 use crate::models::common::{
     RuntimeSourceLanguage, arg_node, code_execution, opaque_source, operand_effect,
-    runtime_selected_source, runtime_unobserved_input, syntax_check_operand,
+    runtime_searched_source, runtime_selected_source, runtime_unobserved_input,
+    syntax_check_operand,
 };
 use crate::models::registry::launcher::LauncherInvocation;
 use crate::models::{InvocationCtx, source_refusal_detail};
-use crate::nest::SourceResolution;
+use crate::nest::{SourceCandidate, SourceResolution};
 use crate::word::Word;
 
 pub(crate) fn apply(
@@ -26,7 +27,20 @@ pub(crate) fn apply(
     model_node: ProvenanceRef,
     invocation: &LauncherInvocation,
 ) {
-    ruby_preload_inputs(builder, ctx, model_node, invocation);
+    let prior = ctx
+        .nest
+        .ruby_include_roots
+        .replace(ruby_include_roots(builder, ctx, invocation));
+    apply_ruby(builder, ctx, model_node, invocation);
+    ctx.nest.ruby_include_roots.replace(prior);
+}
+
+fn apply_ruby(
+    builder: &mut PlanBuilder,
+    ctx: &InvocationCtx,
+    model_node: ProvenanceRef,
+    invocation: &LauncherInvocation,
+) {
     let is_irb = ctx.argv[0]
         .as_literal()
         .and_then(|command| command.rsplit('/').next())
@@ -105,6 +119,15 @@ pub(crate) fn apply(
         model_stack: ctx.model_stack.clone(),
     };
 
+    if let Some(check) = preceding
+        .iter()
+        .find(|option| matches!(option.name.as_str(), "-c" | "--dump=syntax"))
+    {
+        syntax_check_operand(builder, &current_ctx, model_node, check.index as usize + 1);
+        return;
+    }
+    ruby_preload_inputs(builder, ctx, model_node, invocation);
+
     if let Some(option) = source_option {
         let Some(source) = option.value.as_ref() else {
             return;
@@ -138,13 +161,6 @@ pub(crate) fn apply(
                 "ruby script source is not part of the invocation",
             );
         }
-        return;
-    }
-    if let Some(check) = preceding
-        .iter()
-        .find(|option| matches!(option.name.as_str(), "-c" | "--dump=syntax"))
-    {
-        syntax_check_operand(builder, &current_ctx, model_node, check.index as usize + 1);
         return;
     }
     if let Some(script) = invocation.script.as_ref() {
@@ -260,16 +276,71 @@ fn nest_script(
     }
 }
 
+fn rubyopt_disabled(ctx: &InvocationCtx) -> bool {
+    ctx.argv.iter().filter_map(Word::as_literal).any(|option| {
+        matches!(
+            option,
+            "--disable=rubyopt" | "--disable=all" | "--disable-rubyopt"
+        )
+    })
+}
+
+/// -I roots precede installed features. Stop at the first root whose
+/// spelling, base, or precedence cannot be established.
+fn ruby_include_roots(
+    builder: &PlanBuilder,
+    ctx: &InvocationCtx,
+    invocation: &LauncherInvocation,
+) -> Vec<String> {
+    if !rubyopt_disabled(ctx)
+        && ctx.environment_value("RUBYOPT").is_some_and(|value| {
+            !matches!(value, ResourceExpr::Literal { value }
+            if value.split_ascii_whitespace().all(|option|
+                matches!(option, "-w" | "-W" | "-W0" | "-W1" | "-W2")))
+        })
+    {
+        return Vec::new();
+    }
+    let separator = if builder.path_platform() == effinterp_proto::PathPlatform::Windows {
+        ';'
+    } else {
+        ':'
+    };
+    let mut roots = Vec::new();
+    for option in invocation
+        .options
+        .iter()
+        .filter(|option| option.name == "-I")
+    {
+        let Some(path) = option
+            .value
+            .as_ref()
+            .and_then(|argument| argument.word.as_literal())
+        else {
+            break;
+        };
+        for entry in path.split(separator).filter(|entry| !entry.is_empty()) {
+            if entry.starts_with('~')
+                || (invocation.cwd.is_some() && !crate::paths::is_absolute(entry))
+            {
+                return roots;
+            }
+            if crate::paths::join_source_path(ctx.runtime_cwd, entry).is_none() {
+                return roots;
+            }
+            roots.push(entry.to_string());
+        }
+    }
+    roots
+}
+
 fn ruby_preload_inputs(
     builder: &mut PlanBuilder,
     ctx: &InvocationCtx<'_>,
     model_node: ProvenanceRef,
     invocation: &LauncherInvocation,
 ) {
-    let rubyopt_disabled = ctx.argv.iter().filter_map(Word::as_literal).any(|option| {
-        option == "--disable=rubyopt" || option == "--disable=all" || option == "--disable-rubyopt"
-    });
-    if !rubyopt_disabled {
+    if !rubyopt_disabled(ctx) {
         match ctx.environment_value("RUBYOPT") {
             Some(ResourceExpr::Literal { value }) => {
                 let words = value.split_ascii_whitespace().collect::<Vec<_>>();
@@ -324,15 +395,15 @@ fn ruby_preload_inputs(
             .as_ref()
             .and_then(|value| value.word.as_literal())
         {
-            ruby_preload(
-                builder,
-                ctx,
-                model_node,
-                request,
-                ExecutionSelector::RuntimeOption {
-                    option: "-r".to_string(),
-                },
-            );
+            let selector = ExecutionSelector::RuntimeOption {
+                option: "-r".to_string(),
+            };
+            if !crate::dependency_calls::is_path_specifier(request)
+                && ruby_preload_search(builder, ctx, model_node, request, &selector)
+            {
+                continue;
+            }
+            ruby_preload(builder, ctx, model_node, request, selector);
         }
     }
 }
@@ -344,12 +415,8 @@ fn ruby_preload(
     request: &str,
     selector: ExecutionSelector,
 ) {
-    if request.starts_with('.') || request.starts_with('/') {
-        let request = if std::path::Path::new(request).extension().is_some() {
-            request.to_string()
-        } else {
-            format!("{request}.rb")
-        };
+    if crate::dependency_calls::is_path_specifier(request) {
+        let request = crate::lang::ruby::ruby_require_feature_path(request);
         runtime_selected_source(
             builder,
             ctx,
@@ -371,6 +438,65 @@ fn ruby_preload(
             ExecutionInputReason::ResolverUnavailable,
         );
     }
+}
+
+/// Only a first established feature can become a preload selection. Probe
+/// in order first so the common runtime search never attributes a later write
+/// to an unknown earlier root.
+fn ruby_preload_search(
+    builder: &mut PlanBuilder,
+    ctx: &InvocationCtx,
+    model_node: ProvenanceRef,
+    request: &str,
+    selector: &ExecutionSelector,
+) -> bool {
+    if !builder.is_host_realm() {
+        return false;
+    }
+    let feature = crate::lang::ruby::ruby_require_feature_path(request);
+    let roots = ctx.nest.ruby_include_roots.borrow().clone();
+    let mut candidates = Vec::new();
+    for root in roots {
+        let candidate = format!("{root}/{feature}");
+        let Some((namespace, path)) = crate::paths::join_source_path(ctx.runtime_cwd, &candidate)
+        else {
+            return false;
+        };
+        candidates.push(candidate);
+        match ctx.nest.resolve_source_candidate(
+            builder,
+            &path,
+            namespace,
+            SourcePurpose::InvocationInput,
+        ) {
+            SourceCandidate::Refused(crate::SourceRefusal::Unavailable(
+                crate::UnavailableReason::Missing | crate::UnavailableReason::NotAFile,
+            )) => continue,
+            SourceCandidate::Source(_) | SourceCandidate::Written { .. } => {}
+            SourceCandidate::Refused(crate::SourceRefusal::Unavailable(
+                crate::UnavailableReason::Stale,
+            )) if ctx.nest.has_named_source_write(builder, &path) => {}
+            _ => return false,
+        }
+        runtime_searched_source(
+            builder,
+            ctx,
+            model_node,
+            request,
+            candidates,
+            ExecutionInputRole::UnexpectedSelected,
+            ExecutionPhase::Preload,
+            selector.clone(),
+            if feature.ends_with(".rb") {
+                RuntimeSourceLanguage::Source("ruby")
+            } else {
+                RuntimeSourceLanguage::Opaque
+            },
+            false,
+        );
+        return true;
+    }
+    false
 }
 
 fn change_ruby_cwd(
