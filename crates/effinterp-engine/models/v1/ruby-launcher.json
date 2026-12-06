@@ -1,9 +1,13 @@
 {
   "schema": "effinterp/model/v1",
-  "identity": "blake3:bcb530172ffbcd9fa972170c0e75ab00cc5a3c61cdc8340f078075a761f3464a",
+  "identity": "blake3:fdf927683e559f63fca438a2095f0cb05ce14c99a99e31935eef034960378735",
   "provenance": {
     "author": "migrated_handwritten",
     "sources": [
+      {
+        "uri": "git:2670f99a6c313e4eaa128752c2b114f17cbcc7c2:crates/effinterp-engine/src/models/rubyexec.rs",
+        "digest": "blake3:e78d722f84d0353bd2e6d5302dcbd63eeb972f6e6681f283b26f9bf06abdd2a2"
+      },
       {
         "uri": "git:57902bb2e2c326a6604c436409ba667798527a22:crates/effinterp-engine/src/models/rubyexec.rs",
         "digest": "blake3:6cccb642461a3b1e2dc035055dd3e0d6b81c6eee6153805d9b3f2ead0d0aa028"
