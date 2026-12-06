@@ -7,4 +7,5 @@ mod support;
 
 mod guard_queries;
 mod reducer;
+mod reducer_properties;
 mod structural;
