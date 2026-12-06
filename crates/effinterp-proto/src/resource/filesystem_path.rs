@@ -44,7 +44,9 @@ pub fn fold_fs_join(parts: &[ResourceExpr], platform: PathPlatform) -> Option<St
     Some(normalize_path(&joined, platform))
 }
 
-/// Lexically normalize a path without filesystem or symlink access.
+/// Lexically normalize a path without filesystem or symlink access. Windows
+/// paths retain a trailing separator when removing it would change a directory
+/// name that ends in dots or spaces.
 pub fn normalize_path(path: &str, platform: PathPlatform) -> String {
     match platform {
         // A recursive selection matches every path a walk lists, and those
@@ -52,19 +54,30 @@ pub fn normalize_path(path: &str, platform: PathPlatform) -> String {
         PathPlatform::Posix if normal_posix_path(path) => path.to_owned(),
         PathPlatform::Posix => normalize_slash_path(path, path.starts_with('/'), ""),
         PathPlatform::Windows => {
-            let path = trim_windows_segments(&windows_local_path(path).replace('\\', "/"));
-            if let Some(rest) = path.strip_prefix("//") {
-                return normalize_slash_path(rest, true, "//");
+            let path = trim_windows_segments(&path.replace('\\', "/"));
+            let path = windows_local_path(&path).replace('\\', "/");
+            let mut normalized = if let Some(rest) = path.strip_prefix("//") {
+                normalize_slash_path(rest, true, "//")
+            } else {
+                let mut drive_path = path.as_str();
+                while let Some(rest) = drive_path.strip_prefix("./") {
+                    drive_path = rest;
+                }
+                if let Some(path) = normalize_windows_drive(drive_path) {
+                    path
+                } else {
+                    let path = normalize_slash_path(&path, path.starts_with('/'), "");
+                    normalize_windows_drive(&path).unwrap_or(path)
+                }
+            };
+            // Collapsing a separator, `.` or `..` can expose a directory whose
+            // name ends in dots or spaces. Preserve a separator so it remains
+            // an intermediate component on the next normalization pass.
+            let last = normalized.rsplit('/').next().unwrap_or_default();
+            if trim_windows_component(last, true) != last {
+                normalized.push('/');
             }
-            let mut drive_path = path.as_str();
-            while let Some(rest) = drive_path.strip_prefix("./") {
-                drive_path = rest;
-            }
-            if let Some(path) = normalize_windows_drive(drive_path) {
-                return path;
-            }
-            let path = normalize_slash_path(&path, path.starts_with('/'), "");
-            normalize_windows_drive(&path).unwrap_or(path)
+            normalized
         }
     }
 }
@@ -117,31 +130,32 @@ pub fn windows_local_path(path: &str) -> std::borrow::Cow<'_, str> {
     std::borrow::Cow::Owned(local)
 }
 
-/// Win32 drops a single trailing period from every segment, and every
-/// trailing period and space from the last one, so `C:/Users/test.` and
-/// `C:/Users/test ` are both `C:/Users/test`.
 fn trim_windows_segments(path: &str) -> String {
     let last = path.split('/').count() - 1;
     path.split('/')
         .enumerate()
-        .map(|(index, segment)| {
-            let trimmed = if index == last {
-                segment.trim_end_matches(['.', ' '])
-            } else if segment.ends_with("..") {
-                segment
-            } else {
-                segment.strip_suffix('.').unwrap_or(segment)
-            };
-            // `.` and `..` are relative segments, and `C:.` is the current
-            // directory of drive C, not names with a trailing period.
-            if trimmed.is_empty() || trimmed.ends_with(':') {
-                segment
-            } else {
-                trimmed
-            }
-        })
+        .map(|(index, component)| trim_windows_component(component, index == last))
         .collect::<Vec<_>>()
         .join("/")
+}
+
+/// Win32 removes a lone trailing period from an intermediate name, but trims
+/// trailing periods and spaces from the last name.
+fn trim_windows_component(component: &str, last: bool) -> &str {
+    let trimmed = if last {
+        component.trim_end_matches(['.', ' '])
+    } else if component.ends_with("..") {
+        component
+    } else {
+        component.strip_suffix('.').unwrap_or(component)
+    };
+    // `.` and `..` are relative segments, and `C:.` is the current
+    // directory of drive C, not names with a trailing period.
+    if trimmed.is_empty() || trimmed.ends_with(':') {
+        component
+    } else {
+        trimmed
+    }
 }
 
 fn normalize_windows_drive(path: &str) -> Option<String> {
@@ -168,10 +182,14 @@ fn normal_posix_path(path: &str) -> bool {
 
 fn normalize_slash_path(path: &str, absolute: bool, prefix: &str) -> String {
     let mut segments: Vec<&str> = Vec::new();
+    // The server and share form the UNC root, not traversable directories.
+    let root_depth = if prefix == "//" { 2 } else { 0 };
     for segment in path.split('/') {
         match segment {
             "" | "." => {}
-            ".." if segments.last().is_some_and(|segment| *segment != "..") => {
+            ".." if segments.len() > root_depth
+                && segments.last().is_some_and(|segment| *segment != "..") =>
+            {
                 segments.pop();
             }
             ".." if !absolute => segments.push(segment),

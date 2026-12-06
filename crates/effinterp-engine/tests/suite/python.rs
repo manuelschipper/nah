@@ -1185,6 +1185,33 @@ fn pathlib_path_transformers_feed_effect_receivers() {
 }
 
 #[test]
+fn pathlib_parent_consumes_windows_directory_components() {
+    for (path, parent, expected) in [
+        ("C:/docs/meeting../", "parent", "C:/docs/agenda.txt"),
+        ("C:/docs/meeting /", "parent", "C:/docs/agenda.txt"),
+        ("C:/docs/meeting/", "parent", "C:/docs/agenda.txt"),
+        ("C:/docs../meeting /", "parent", "C:/docs../agenda.txt"),
+        ("C:/docs../meeting /", "parents[1]", "C:/agenda.txt"),
+        ("C:/meeting../", "parent", "C:/agenda.txt"),
+    ] {
+        let plan = Engine::new()
+            .analyze(&Subject::Source {
+                dialect: None,
+                language: "python".into(),
+                source: format!(
+                    "from pathlib import Path\nopen(Path({path:?}).{parent} / 'agenda.txt').read()"
+                ),
+                cwd: Some("C:/work".to_string()),
+                context: Default::default(),
+            })
+            .unwrap();
+        validate_plan(&plan).unwrap();
+        let read = one_effect(&plan, "filesystem.read");
+        assert_eq!(render(&read.resource), expected, "{path:?}.{parent}");
+    }
+}
+
+#[test]
 fn tracked_path_expanduser_preserves_the_tilde_origin() {
     let plan = py(concat!(
         "from pathlib import Path\n",

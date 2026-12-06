@@ -66,6 +66,45 @@ const KEY_HOME_PATHS: &[&str] = &[
 /// Home configurations that can also hold ordinary settings.
 const CREDENTIAL_CONFIG_HOME_PATHS: &[&str] = &[".npmrc", ".kube/config"];
 
+/// Other sensitive home paths.
+const OTHER_HOME_PATHS: &[&str] = &[
+    ".gnupg",
+    ".cargo",
+    ".gem",
+    ".aws",
+    ".azure",
+    ".config/gcloud",
+    ".config/gh",
+    ".config/glab-cli",
+    ".config/containers",
+    ".docker",
+    ".kube",
+    ".config/az",
+    ".config/heroku",
+    ".terraform.d/credentials.tfrc.json",
+    ".terraformrc",
+    "AppData/Roaming/gcloud",
+    "AppData/Roaming/GitHub CLI",
+    ".nah",
+    ".config/systemd/user",
+    ".claude/settings.json",
+    ".claude/settings.local.json",
+    ".pi/agent/settings.json",
+    ".bashrc",
+    ".bash_profile",
+    ".bash_aliases",
+    ".bash_login",
+    ".bash_logout",
+    ".profile",
+    ".zshrc",
+    ".zshenv",
+    ".zprofile",
+    ".zlogin",
+    ".zlogout",
+    ".bashrc.d",
+    ".zshrc.d",
+];
+
 /// Credentials outside any home directory.
 const SYSTEM_CREDENTIAL_PATHS: &[&str] = &[
     "/etc/shadow",
@@ -166,43 +205,6 @@ fn path_sensitivity(
     {
         return Sensitivity::OtherSensitive;
     }
-    const OTHER_HOME_PATHS: &[&str] = &[
-        ".gnupg",
-        ".cargo",
-        ".gem",
-        ".aws",
-        ".azure",
-        ".config/gcloud",
-        ".config/gh",
-        ".config/glab-cli",
-        ".config/containers",
-        ".docker",
-        ".kube",
-        ".config/az",
-        ".config/heroku",
-        ".terraform.d/credentials.tfrc.json",
-        ".terraformrc",
-        "AppData/Roaming/gcloud",
-        "AppData/Roaming/GitHub CLI",
-        ".nah",
-        ".config/systemd/user",
-        ".claude/settings.json",
-        ".claude/settings.local.json",
-        ".pi/agent/settings.json",
-        ".bashrc",
-        ".bash_profile",
-        ".bash_aliases",
-        ".bash_login",
-        ".bash_logout",
-        ".profile",
-        ".zshrc",
-        ".zshenv",
-        ".zprofile",
-        ".zlogin",
-        ".zlogout",
-        ".bashrc.d",
-        ".zshrc.d",
-    ];
     const OTHER_SYSTEM_PATHS: &[&str] = &[
         "/etc/docker",
         "/var/run/docker.sock",
@@ -222,7 +224,10 @@ fn path_sensitivity(
     .flatten()
     .map(|path| Spelling {
         path: fold_path_spelling(path, identity),
-        home_relative: relative_home_path(path, home.map(AbsolutePath::as_str), identity),
+        // Patterns can select entries by prefix, so only concrete paths
+        // may skip the home rules.
+        home_relative: relative_home_path(path, home.map(AbsolutePath::as_str), identity)
+            .filter(|relative| pattern || names_home_entry(relative, identity)),
         basename: basename(path, identity),
     })
     .collect::<Vec<_>>();
@@ -395,6 +400,60 @@ fn basename(path: &str, identity: PathIdentity) -> String {
     fold_path_spelling(&path[start..], identity)
 }
 
+const HOME_RULE_PATHS: &[&[&str]] = &[
+    KEY_MATERIAL_HOME_PATHS,
+    KEY_HOME_PATHS,
+    CREDENTIAL_CONFIG_HOME_PATHS,
+    OTHER_HOME_PATHS,
+    &[".ssh", ".gnupg", ".config/solana"],
+];
+
+// Reject unrelated initials without walking the catalogues. Derive the
+// table at compile time so a new home rule cannot require a second edit.
+const HOME_ENTRY_INITIALS: [bool; 256] = {
+    let mut initials = [false; 256];
+    let mut list = 0;
+    while list < HOME_RULE_PATHS.len() {
+        let mut entry = 0;
+        while entry < HOME_RULE_PATHS[list].len() {
+            let first = HOME_RULE_PATHS[list][entry].as_bytes()[0];
+            initials[first.to_ascii_lowercase() as usize] = true;
+            entry += 1;
+        }
+        list += 1;
+    }
+    initials
+};
+
+/// Whether the first component of a folded home-relative path is named by
+/// a home rule. Include the paths of the bespoke classifiers alongside
+/// the catalogue entries.
+fn names_home_entry(relative: &str, identity: PathIdentity) -> bool {
+    if !relative
+        .as_bytes()
+        .first()
+        .is_some_and(|initial| HOME_ENTRY_INITIALS[initial.to_ascii_lowercase() as usize])
+    {
+        return false;
+    }
+    let first = relative.split('/').next().unwrap_or(relative).as_bytes();
+    HOME_RULE_PATHS
+        .iter()
+        .flat_map(|list| list.iter())
+        .any(|entry| {
+            let entry = entry.as_bytes();
+            let Some(head) = entry.get(..first.len()) else {
+                return false;
+            };
+            let same = if identity.folds_case() {
+                head.eq_ignore_ascii_case(first)
+            } else {
+                head == first
+            };
+            same && entry.get(first.len()).is_none_or(|next| *next == b'/')
+        })
+}
+
 /// Whether `path`, which lies at `home_relative` under a home directory,
 /// selects one of the home `entries`.
 ///
@@ -411,6 +470,10 @@ fn matches_home_path(
     pattern: bool,
 ) -> bool {
     let glob = path.contains('*');
+    // A wildcard home can reach an entry without a literal home-relative path.
+    if home_relative.is_none() && (!glob || home.is_none()) {
+        return false;
+    }
     let first = home_relative
         .map(|relative| relative.as_bytes())
         .map(|relative| {
@@ -708,6 +771,45 @@ fn matches_home_glob(path: &str, home: &str, suffix: &str, identity: PathIdentit
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn home_entry_prefilter_matches_whole_first_components() {
+        // Missing a first component would lose a home sensitivity label in
+        // recursive reads, even if the rule itself still exists.
+        for platform in [Platform::Linux, Platform::Macos, Platform::Windows] {
+            for folds_case in [None, Some(false), Some(true)] {
+                let identity = PathIdentity::new(platform, folds_case);
+                for entry in KEY_MATERIAL_HOME_PATHS
+                    .iter()
+                    .chain(KEY_HOME_PATHS)
+                    .chain(CREDENTIAL_CONFIG_HOME_PATHS)
+                    .chain(OTHER_HOME_PATHS)
+                    .chain(&[".ssh", ".gnupg", ".config/solana"])
+                {
+                    let entry = fold_home_spelling(entry, identity);
+                    assert!(names_home_entry(&entry, identity), "{entry}");
+                    assert!(names_home_entry(&format!("{entry}/child"), identity));
+                }
+                for unrelated in [
+                    ".bashr",
+                    ".bashrc.",
+                    ".bashrc.different/profile",
+                    ".ssh-other/notes",
+                    "project/.ssh",
+                    "",
+                    "工程/file.txt",
+                ] {
+                    assert!(!names_home_entry(unrelated, identity), "{unrelated}");
+                }
+                assert_eq!(
+                    names_home_entry("appdata/Local", identity),
+                    identity.folds_case()
+                );
+                assert!(names_home_entry(".bashrc", identity));
+                assert!(names_home_entry(".bashrc.d/profile", identity));
+            }
+        }
+    }
 
     #[test]
     fn windows_sensitive_basenames_are_case_insensitive() {
