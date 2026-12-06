@@ -187,6 +187,42 @@ impl<'a, 'b> PhpWalker<'a, 'b> {
         frame.end(self.builder);
     }
 
+    /// Retain the new include path only when a reached builtin sets its
+    /// literal value unconditionally within this PHP launch. Restores,
+    /// dynamic arguments and conditional mutations leave the path unknown.
+    pub(super) fn update_php_include_path(&mut self, builtin: &str, args: &[Node<'a>]) {
+        let value = match builtin {
+            "set_include_path" => args.first().copied(),
+            "restore_include_path" => None,
+            "ini_set" | "ini_alter" | "ini_restore" => {
+                let key = args.first().and_then(|arg| literal_string(*arg, self.src));
+                if key
+                    .as_deref()
+                    .is_some_and(|key| !key.eq_ignore_ascii_case("include_path"))
+                {
+                    return;
+                }
+                if builtin != "ini_restore" && key.is_some() {
+                    args.get(1).copied()
+                } else {
+                    None
+                }
+            }
+            _ => return,
+        };
+        let paths = value
+            .filter(|_| {
+                self.builder
+                    .condition_since(self.inc.launch_condition_depth)
+                    .is_none()
+            })
+            .and_then(|arg| literal_string(arg, self.src))
+            .and_then(|value| {
+                crate::lang::php::php_include_path_entries(&value, self.builder.path_platform())
+            });
+        self.nest.php_include_paths.replace(paths);
+    }
+
     /// Explicit paths ignore include_path. For configured searches, a missing
     /// path permits the next entry, but an unknown earlier entry does not.
     fn php_include_path(&mut self, specifier: &str, once: bool) -> Option<String> {

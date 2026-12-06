@@ -12,6 +12,45 @@ use oxc_span::SourceType;
 
 use super::{MAX_WALK_DEPTH, module_load};
 
+/// Node's nearest package scope can explicitly make a .js or .ts file ESM.
+/// An unreadable or unobserved nearer manifest cannot prove an outer type.
+pub(super) fn node_package_is_esm(
+    builder: &crate::builder::PlanBuilder,
+    nest: &crate::nest::Nest,
+    origin: &str,
+) -> bool {
+    use crate::nest::SourceResolution;
+    let mut dir = crate::paths::parent_dir(origin);
+    loop {
+        // A package's scope never crosses a node_modules boundary.
+        if dir.rsplit('/').next() == Some("node_modules") {
+            return false;
+        }
+        let Some((namespace, path)) = crate::paths::join_source_path(Some(&dir), "package.json")
+        else {
+            return false;
+        };
+        match nest.resolve_data_file(builder, &path, namespace) {
+            SourceResolution::Source { source, .. } => {
+                return serde_json::from_str::<serde_json::Value>(&source)
+                    .ok()
+                    .is_some_and(|manifest| {
+                        manifest.get("type").and_then(serde_json::Value::as_str) == Some("module")
+                    });
+            }
+            SourceResolution::Refused(crate::SourceRefusal::Unavailable(
+                crate::UnavailableReason::Missing,
+            )) => {}
+            _ => return false,
+        }
+        let parent = crate::paths::parent_dir(&dir);
+        if parent == dir || dir.is_empty() {
+            return false;
+        }
+        dir = parent;
+    }
+}
+
 /// Whether the module runs a call while it loads: a top-level expression
 /// statement (or `export default <expression>`) that evaluates a call outside
 /// any function body. Discovery uses this parser-owned answer to recognize

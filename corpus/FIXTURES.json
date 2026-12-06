@@ -56866,6 +56866,80 @@
           "path": "/workspace/project"
         }
       ]
+    },
+    "module-selection-context-linux-v1": {
+      "platform": "linux",
+      "cwd": "/workspace/project",
+      "env": {
+        "HOME": "/home/test"
+      },
+      "paths": [
+        {
+          "exists": true,
+          "kind": "directory",
+          "realpath": "/workspace/project",
+          "requested": "/workspace/project",
+          "resolved": "/workspace/project",
+          "descendants": [
+            "/workspace/project/package.json",
+            "/workspace/project/app.js",
+            "/workspace/project/lib",
+            "/workspace/project/lib/config.php"
+          ]
+        },
+        {
+          "exists": true,
+          "kind": "file",
+          "realpath": "/workspace/project/package.json",
+          "requested": "/workspace/project/package.json",
+          "resolved": "/workspace/project/package.json",
+          "contents": "{\"type\":\"module\"}\n"
+        },
+        {
+          "exists": true,
+          "kind": "file",
+          "realpath": "/workspace/project/app.js",
+          "requested": "/workspace/project/app.js",
+          "resolved": "/workspace/project/app.js",
+          "contents": "try { require(\"./helper.js\") } catch (error) {}\n"
+        },
+        {
+          "exists": true,
+          "kind": "directory",
+          "realpath": "/workspace/project/lib",
+          "requested": "/workspace/project/lib",
+          "resolved": "/workspace/project/lib",
+          "descendants": [
+            "/workspace/project/lib/config.php"
+          ]
+        },
+        {
+          "exists": true,
+          "kind": "file",
+          "realpath": "/workspace/project/lib/config.php",
+          "requested": "/workspace/project/lib/config.php",
+          "resolved": "/workspace/project/lib/config.php",
+          "contents": "<?php $value = 1;\n"
+        },
+        {
+          "exists": false,
+          "kind": "missing",
+          "requested": "/workspace/project/helper.js",
+          "resolved": "/workspace/project/helper.js"
+        },
+        {
+          "exists": false,
+          "kind": "missing",
+          "requested": "/workspace/project/config.php",
+          "resolved": "/workspace/project/config.php"
+        }
+      ],
+      "roots": [
+        {
+          "kind": "project",
+          "path": "/workspace/project"
+        }
+      ]
     }
   }
 }

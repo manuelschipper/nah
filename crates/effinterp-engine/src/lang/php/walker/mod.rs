@@ -79,6 +79,9 @@ pub(super) fn walk_php_file(
         );
         return WalkOutcome::default();
     }
+    if root_file {
+        inc.launch_condition_depth = builder.condition_depth();
+    }
     let functions = collect_php_functions(root, source);
     let declared_callables = root_file.then(|| declared_php_callable_names(root, source));
     let ctx = collect_php_file_context(root, source);
@@ -158,6 +161,8 @@ pub(super) fn walk_php_file(
 /// A constant defined by a wrapper can resolve paths in the files it includes.
 #[derive(Default)]
 pub(crate) struct PhpSourceState {
+    /// Conditions outside this PHP launch do not make its own setters conditional.
+    launch_condition_depth: usize,
     included: HashSet<String>,
     stack: Vec<String>,
     consts: HashMap<String, String>,

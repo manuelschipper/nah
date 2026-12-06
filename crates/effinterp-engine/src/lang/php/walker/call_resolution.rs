@@ -189,17 +189,8 @@ impl<'a, 'b> PhpWalker<'a, 'b> {
         // Effect builtins are unqualified (`unlink`, `getenv`). A namespaced
         // call is never a PHP builtin. PHP function names are case-insensitive.
         let builtin = fname.to_ascii_lowercase();
-        if !fname.contains('\\')
-            && (matches!(
-                builtin.as_str(),
-                "set_include_path" | "restore_include_path"
-            ) || (matches!(builtin.as_str(), "ini_set" | "ini_alter" | "ini_restore")
-                && args
-                    .first()
-                    .and_then(|arg| literal_string(*arg, self.src))
-                    .is_none_or(|key| key.eq_ignore_ascii_case("include_path"))))
-        {
-            self.nest.php_include_paths.borrow_mut().take();
+        if !fname.contains('\\') {
+            self.update_php_include_path(&builtin, &args);
         }
         if !fname.contains('\\')
             && let Some(()) = self.model_php_builtin(&builtin, &args, n, env)

@@ -41,15 +41,9 @@ pub(crate) fn apply(
                 if let Some((name, value)) = setting.split_once('=')
                     && name.trim().eq_ignore_ascii_case("include_path")
                 {
-                    let separator =
-                        if builder.path_platform() == effinterp_proto::PathPlatform::Windows {
-                            ';'
-                        } else {
-                            ':'
-                        };
                     let value = value.trim().trim_matches(['\'', '"']);
-                    include_paths = (!value.contains('$') && !value.contains("://"))
-                        .then(|| value.split(separator).map(str::to_string).collect());
+                    include_paths =
+                        crate::lang::php::php_include_path_entries(value, builder.path_platform());
                 } else if setting.trim().eq_ignore_ascii_case("include_path") {
                     include_paths = None;
                 }

@@ -36,6 +36,21 @@ fn parse(source: &str) -> Option<tree_sitter::Tree> {
     parser.parse(source, None)
 }
 
+/// A literal PHP include path is an ordered platform-separated directory list.
+/// Variable-dependent or stream-wrapper paths have unestablished search semantics.
+pub(crate) fn php_include_path_entries(
+    value: &str,
+    platform: effinterp_proto::PathPlatform,
+) -> Option<Vec<String>> {
+    let separator = if platform == effinterp_proto::PathPlatform::Windows {
+        ';'
+    } else {
+        ':'
+    };
+    (!value.contains('$') && !value.contains("://"))
+        .then(|| value.split(separator).map(str::to_string).collect())
+}
+
 pub(crate) struct PhpFrontend<'a> {
     inc: std::cell::RefCell<&'a mut PhpSourceState>,
     root_file: bool,

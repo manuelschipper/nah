@@ -263,6 +263,48 @@ fn runtime_module_selection_distinguishes_code_and_data() {
             vec![],
             false,
         ),
+        // Explicit package type controls the globals of a file-backed
+        // launch, including inherited and overridden package scopes.
+        (
+            "p.js",
+            "node app.js",
+            vec![
+                ("w/app.js", "try { require('./p.js') } catch (error) {}"),
+                ("w/package.json", r#"{"type":"module"}"#),
+            ],
+            false,
+        ),
+        (
+            "p.js",
+            "node app.js",
+            vec![
+                ("w/app.js", "require('./p.js')"),
+                ("w/package.json", r#"{"type":"commonjs"}"#),
+            ],
+            true,
+        ),
+        (
+            "p.js",
+            "node app/main.js",
+            vec![
+                (
+                    "w/app/main.js",
+                    "try { require('../p.js') } catch (error) {}",
+                ),
+                ("w/package.json", r#"{"type":"module"}"#),
+            ],
+            false,
+        ),
+        (
+            "p.js",
+            "node app/main.js",
+            vec![
+                ("w/app/main.js", "require('../p.js')"),
+                ("w/app/package.json", r#"{"type":"commonjs"}"#),
+                ("w/package.json", r#"{"type":"module"}"#),
+            ],
+            true,
+        ),
         ("p.json", r#"node -e 'require("./p.json")'"#, vec![], false),
         (
             "p.csv",
@@ -317,6 +359,32 @@ fn runtime_module_selection_distinguishes_code_and_data() {
             false,
         ),
         ("p.php", r#"php -r 'include "./p.php";'"#, vec![], true),
+        // A reached literal setter has the same ordered search as -d.
+        // A conditional setter cannot establish an earlier winner.
+        (
+            "p.php",
+            r#"php -r 'set_include_path("lib"); include "p.php";'"#,
+            vec![("w/lib/p.php", "<?php echo 1;")],
+            false,
+        ),
+        (
+            "p.php",
+            r#"php -r 'ini_set("include_path", "lib"); require "p.php";'"#,
+            vec![("w/lib/p.php", "<?php echo 1;")],
+            false,
+        ),
+        (
+            "p.php",
+            r#"php -r 'set_include_path("."); include "p.php";'"#,
+            vec![],
+            true,
+        ),
+        (
+            "p.php",
+            r#"php -r 'if ($unknown) { set_include_path("lib"); } include "p.php";'"#,
+            vec![("w/lib/p.php", "<?php echo 1;")],
+            true,
+        ),
         (
             "p.php",
             r#"php -d include_path=. -r 'require "p.php";'"#,
@@ -2938,9 +3006,17 @@ fn package_scripts_do_not_resolve_helper_files_and_make_recipes_do() {
             requests.get(usize::from(!recipe)),
             Some(&(manifest.to_string(), SourcePurpose::InvocationInput))
         );
+        // The direct program still resolves after the package-script
+        // refusal; its CommonJS globals also demand its package scope.
+        assert_eq!(
+            requests
+                .iter()
+                .rfind(|(_, purpose)| *purpose == SourcePurpose::LaunchedScript),
+            Some(&("direct.js".to_string(), SourcePurpose::LaunchedScript))
+        );
         assert_eq!(
             requests.last(),
-            Some(&("direct.js".to_string(), SourcePurpose::LaunchedScript))
+            Some(&("package.json".to_string(), SourcePurpose::InvocationInput))
         );
         assert_eq!(
             requests.iter().any(|(path, _)| path.starts_with("helper.")),
@@ -2955,7 +3031,7 @@ fn package_scripts_do_not_resolve_helper_files_and_make_recipes_do() {
             }));
             continue;
         }
-        assert_eq!(requests.len(), 3, "{requests:?}");
+        assert_eq!(requests.len(), 4, "{requests:?}");
         assert!(
             plan.boundaries
                 .iter()
