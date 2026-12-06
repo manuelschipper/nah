@@ -2536,6 +2536,16 @@ fn interpreter_source_shape_controls_flow_wiring() {
         "process.code_execution"
     ));
 
+    let data = shell(
+        "curl -o data.json example.invalid; echo count $(python3 -c 'import json; print(len(json.load(open(\"data.json\"))))')",
+    );
+    assert!(reaches(&data, "network.download", "filesystem.read"));
+    assert!(!reaches(
+        &data,
+        "network.download",
+        "process.code_execution"
+    ));
+
     let nested = shell("bash -c 'curl example.com | python3'");
     assert_eq!(code_source(&nested, "python3"), Some("stdin"));
     assert!(reaches(

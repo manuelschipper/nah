@@ -110,9 +110,19 @@ pub(super) fn register_pipeline_stages(
             if !*unquoted || producers.is_empty() {
                 continue;
             }
+            // A substitution supplies this invocation's argument, not an
+            // identically numbered argument of the command producing it.
+            let owner = spec
+                .execution
+                .unwrap_or_else(|| builder.current_execution());
             bindings.extend(
                 (spec.effect_start..spec.effect_end)
-                    .filter(|effect| builder.effect_has_argument(*effect as usize, argument as u32))
+                    .filter(|effect| {
+                        let effect = *effect as usize;
+                        builder.effect_execution(effect) == Some(owner)
+                            && builder.effect_has_argument(effect, argument as u32)
+                            || builder.effect_has_forwarded_argument(effect, argument as u32, owner)
+                    })
                     .map(|effect| {
                         port_binding(
                             BindEnd::Port(Port::Arg(argument as u32)),
