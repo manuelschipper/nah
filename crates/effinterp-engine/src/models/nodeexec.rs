@@ -1728,7 +1728,7 @@ fn written_earlier(builder: &PlanBuilder, ctx: &InvocationCtx, index: usize) -> 
             ctx.nest.source_mutation_may_alias(resource, path)
         }),
         crate::builder::WrittenSource::JsonFields(_)
-            | crate::builder::WrittenSource::Stale
+            | crate::builder::WrittenSource::Stale { .. }
             | crate::builder::WrittenSource::Ambiguous
     )
 }

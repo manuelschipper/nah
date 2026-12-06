@@ -605,7 +605,7 @@ fn certified_path_search(
             | WrittenSource::Conditional { .. } => false,
             WrittenSource::JsonFields(_)
             | WrittenSource::BackgroundPid(..)
-            | WrittenSource::Stale
+            | WrittenSource::Stale { .. }
             | WrittenSource::Ambiguous => true,
         };
         if changed {
@@ -871,7 +871,7 @@ fn certified_path_search(
                 replaced,
                 WrittenSource::JsonFields(_)
                     | WrittenSource::BackgroundPid(..)
-                    | WrittenSource::Stale
+                    | WrittenSource::Stale { .. }
                     | WrittenSource::Ambiguous
             );
             continue;

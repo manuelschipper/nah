@@ -441,7 +441,7 @@ impl PlanBuilder {
             }
             WrittenSource::JsonFields(_)
             | WrittenSource::BackgroundPid(..)
-            | WrittenSource::Stale
+            | WrittenSource::Stale { .. }
             | WrittenSource::Ambiguous
             | WrittenSource::Conditional { .. } => {}
         }

@@ -164,6 +164,81 @@ fn a_file_no_launcher_route_can_read_still_reaches_a_code_sink() {
 }
 
 #[test]
+fn selected_module_search_records_unobserved_written_code() {
+    // The module search can establish the file that will run even though
+    // the bytes from the preceding write are unobserved. The earlier search
+    // candidate, when present, must still win.
+    for (files, selected) in [
+        (HashMap::new(), "/w/p.js"),
+        (
+            HashMap::from([("w/p".into(), "module.exports = 1;".into())]),
+            "/w/p",
+        ),
+    ] {
+        let plan = Engine::new()
+            .with_causality_detail(true)
+            .with_resolver(Box::new(MapResolver(files)))
+            .analyze(&Subject::Shell {
+                source:
+                    r#"curl -o p.js https://fixture.invalid/module && node -e 'require("./p")'"#
+                        .into(),
+                cwd: Some("/w".into()),
+                context: Default::default(),
+            })
+            .unwrap();
+        validate_plan(&plan).unwrap();
+        let input = plan
+            .execution_graph
+            .nodes
+            .iter()
+            .find(|node| {
+                node.input.as_ref().is_some_and(|input| {
+                    input.role == effinterp_proto::ExecutionInputRole::DependencyRequest
+                }) && node.selected_source_path() == Some(selected)
+            })
+            .expect("module search winner");
+        let read = plan
+            .effects
+            .iter()
+            .find(|effect| {
+                effect.operation.as_str() == "filesystem.read"
+                    && effect.resource
+                        == (ResourceExpr::Concrete {
+                            identity: effinterp_proto::ResourceIdentity::FsPath {
+                                path: selected.into(),
+                            },
+                        })
+            })
+            .expect("selected module read");
+        assert!(plan.effects.iter().any(|effect| {
+            effect.operation.as_str() == "process.code_execution"
+                && effect.provenance == read.provenance
+                && effect.attributes.get("source")
+                    == Some(&effinterp_proto::AttrValue::String("file".into()))
+        }));
+        assert_eq!(
+            matches!(
+                input.input.as_ref().unwrap().content,
+                effinterp_proto::ExecutionContent::Unobserved {
+                    reason: effinterp_proto::ExecutionInputReason::Stale,
+                }
+            ),
+            selected.ends_with(".js")
+        );
+        assert_eq!(
+            plan.effects
+                .iter()
+                .filter(|effect| effect.operation.as_str() == "filesystem.read"
+                    && matches!(&effect.resource, ResourceExpr::Concrete {
+                        identity: effinterp_proto::ResourceIdentity::FsPath { path },
+                    } if path == "/w/p.js"))
+                .count(),
+            usize::from(selected.ends_with(".js"))
+        );
+    }
+}
+
+#[test]
 fn sh_c_nests_shell_source() {
     let plan = Engine::new()
         .with_causality_detail(true)

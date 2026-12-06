@@ -38,7 +38,10 @@ pub(crate) enum WrittenSource {
         condition: Condition,
     },
     /// A mutation may have replaced the file with bytes the walk cannot name.
-    Stale,
+    Stale {
+        /// The last ordered mutation wrote the exact file, not a containing directory or unknown alias.
+        named_write: bool,
+    },
     /// Concurrent or widened mutations prevent qualifying the source bytes.
     Ambiguous,
 }
@@ -355,7 +358,7 @@ impl PlanBuilder {
         if self.source_mutation_redirected(&write.resource, index, &source_may_alias)
             && !matches!(&write.resource, ResourceExpr::Concrete { identity: ResourceIdentity::FsPath { path: written } } if same_written_path(written, path))
         {
-            return WrittenSource::Stale;
+            return WrittenSource::Stale { named_write: false };
         }
         let fields = write.effect.and_then(|slot| {
             let attributes = &self.effects[slot as usize].attributes;
@@ -462,7 +465,18 @@ impl PlanBuilder {
             (Some(_), _, _) | (_, Some(_), _) if matches!(&write.resource, ResourceExpr::Concrete { identity: ResourceIdentity::FsPath { path: written } } if same_written_path(written, path)) => {
                 WrittenSource::Ambiguous
             }
-            _ => WrittenSource::Stale,
+            _ => WrittenSource::Stale {
+                named_write: matches!(&write.resource, ResourceExpr::Concrete {
+                    identity: ResourceIdentity::FsPath { path: written },
+                } if same_written_path(written, path))
+                    && write
+                        .conditions
+                        .as_ref()
+                        .is_some_and(|conditions| self.conditions_held(conditions))
+                    && write.effect.is_some_and(|slot| {
+                        self.effects[slot as usize].operation.as_str() == "filesystem.write"
+                    }),
+            },
         }
     }
 

@@ -169,9 +169,32 @@ impl Nest<'_> {
             evidence: Vec::new(),
             input: Some(input),
         };
+        let unobserved_module = node.input.as_ref().and_then(|input| {
+            let path = node.selected_source_path()?;
+            (input.role == effinterp_proto::ExecutionInputRole::DependencyRequest
+                && input.assurance == effinterp_proto::ExecutionAssurance::Exact
+                && matches!(
+                    input.content,
+                    effinterp_proto::ExecutionContent::Unobserved {
+                        reason: effinterp_proto::ExecutionInputReason::Stale,
+                    }
+                )
+                && self.has_named_source_write(builder, path))
+            .then(|| {
+                let data =
+                    builder.current_source_language() == Some("js") && path.ends_with(".json");
+                (
+                    path.to_string(),
+                    (!data).then(|| input.requester_component.clone()),
+                )
+            })
+        });
         builder.selected_input_effects(&node);
         if let Some(node) = builder.execution_node(node) {
             builder.execution_edge(node, kind, false, &[]);
+            if let Some((path, component)) = unobserved_module {
+                builder.module_input_effects(&path, component.as_deref(), Some(node));
+            }
         }
         if domains.is_none() {
             degrade_nested(builder);

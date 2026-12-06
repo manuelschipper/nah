@@ -8,6 +8,56 @@ use effinterp_proto::{
 use super::PlanBuilder;
 
 impl PlanBuilder {
+    /// A selected module file is read even when its bytes are unobserved.
+    /// An executable module supplies code to the runtime, unlike a data module.
+    pub(crate) fn module_input_effects(
+        &mut self,
+        path: &str,
+        component: Option<&str>,
+        selection: Option<ExecutionNodeRef>,
+    ) {
+        use effinterp_proto::{Modality, Operation, ProvenanceKind};
+        let evidence = selection
+            .map(|selection| self.node(ProvenanceKind::Execution { node: selection.0 }, &[]));
+        let provenance = vec![self.node(
+            ProvenanceKind::ModelApplication {
+                model: "module/file-input@v0".into(),
+            },
+            evidence.as_slice(),
+        )];
+        let mut effect = Effect {
+            request_assurance: effinterp_proto::RequestAssurance::Conservative,
+            id: Default::default(),
+            operation: Operation::new("filesystem.read"),
+            resource: crate::value::fs_path_resource(path),
+            attributes: if component.is_some() {
+                crate::models::common::program_input_attrs()
+            } else {
+                BTreeMap::new()
+            },
+            modality: Modality::May,
+            realm: self.current_realm(),
+            condition: None,
+            execution: self.current_execution(),
+            provenance,
+        };
+        let read = self.effect(effect.clone());
+        let Some(component) = component else {
+            return;
+        };
+        effect.operation = Operation::new("process.code_execution");
+        effect.resource = ResourceExpr::Concrete {
+            identity: crate::paths::executable_identity(component, None),
+        };
+        effect.attributes = BTreeMap::from([("source".into(), AttrValue::String("file".into()))]);
+        let execution = self.effect(effect);
+        if let (Some(read), Some(execution)) = (read, execution) {
+            self.transfer_binding(crate::resource_transfer::TransferBinding::new(
+                read, execution,
+            ));
+        }
+    }
+
     /// Emit program-input effects only for selected files with observed or predicted content.
     pub(crate) fn selected_input_effects(&mut self, node: &ExecutionNode) {
         use effinterp_proto::{ExecutionContent, Modality, Operation};
@@ -23,6 +73,13 @@ impl PlanBuilder {
         let Some(path) = node.selected_source_path() else {
             return;
         };
+        if input.role == effinterp_proto::ExecutionInputRole::DependencyRequest
+            && self.current_source_language() == Some("js")
+            && path.ends_with(".json")
+        {
+            self.module_input_effects(path, None, None);
+            return;
+        }
         let read = ResourceExpr::Concrete {
             identity: ResourceIdentity::FsPath {
                 path: path.to_string(),

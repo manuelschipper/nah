@@ -287,7 +287,25 @@ impl Nest<'_> {
                 )) => {}
                 SourceCandidate::Refused(refusal) => {
                     note_unread_executed_input(builder, purpose, refusal);
-                    input.assurance = ExecutionAssurance::Widened;
+                    // The earlier candidates missed. A named write can establish
+                    // the file that wins the dependency search even though its
+                    // new bytes are not available to the analyzer.
+                    if purpose == SourcePurpose::DependencySource
+                        && matches!(
+                            refusal,
+                            SourceRefusal::Unavailable(crate::UnavailableReason::Stale)
+                        )
+                        && self.has_named_source_write(builder, path)
+                    {
+                        input.selected = Some(resources[index].clone());
+                        input.selection = ExecutionSelection::Search {
+                            candidates: resources,
+                            selected: Some(index as u32),
+                        };
+                        select(index, &mut input);
+                    } else {
+                        input.assurance = ExecutionAssurance::Widened;
+                    }
                     input.content = ExecutionContent::Unobserved {
                         reason: source_refusal_reason(refusal),
                     };
@@ -345,6 +363,17 @@ impl Nest<'_> {
             }
         }
         SourceSearchObservation::Missing
+    }
+
+    /// Whether a definite, ordered write names this source but leaves its bytes
+    /// unknown. Alias uncertainty, a deletion, and a conditional write do not
+    /// establish a search winner.
+    pub(crate) fn has_named_source_write(&self, builder: &PlanBuilder, path: &str) -> bool {
+        matches!(
+            builder.written_source(path, |resource, path| self
+                .source_mutation_may_alias(resource, path)),
+            crate::builder::WrittenSource::Stale { named_write: true }
+        )
     }
 
     pub(crate) fn source_mutation_may_alias(&self, resource: &ResourceExpr, path: &str) -> bool {
@@ -540,7 +569,7 @@ impl Nest<'_> {
             }
             crate::builder::WrittenSource::BackgroundPid(..)
             | crate::builder::WrittenSource::JsonFields(_)
-            | crate::builder::WrittenSource::Stale => {
+            | crate::builder::WrittenSource::Stale { .. } => {
                 return SourceCandidate::Refused(SourceRefusal::Unavailable(
                     crate::UnavailableReason::Stale,
                 ));

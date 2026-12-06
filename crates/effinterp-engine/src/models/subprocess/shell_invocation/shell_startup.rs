@@ -530,9 +530,9 @@ fn written_shell_startup(
         return;
     }
     let mut fragments = match written {
-        WrittenSource::Ambiguous | WrittenSource::Stale | WrittenSource::Conditional { .. } => {
-            builder.written_source_fragments(&path)
-        }
+        WrittenSource::Ambiguous
+        | WrittenSource::Stale { .. }
+        | WrittenSource::Conditional { .. } => builder.written_source_fragments(&path),
         _ => Vec::new(),
     };
     let selected = runtime_selected_source(
