@@ -237,9 +237,26 @@ a{{color:#A5321E}}
 #    (see README.md). A missing artifact only warns; the page hides the
 #    playground if engine loading fails or browser support is unavailable.
 WASM = f"{HERE}/wasm/target/wasm32-wasip1/release/nah_home_wasm.wasm"
+DEPLOY_WASM = f"{OUT_DIR}/nah.wasm"
 if os.path.exists(WASM):
-    shutil.copy(WASM, f"{OUT_DIR}/nah.wasm")
-    wasm_note = f"nah.wasm {os.path.getsize(WASM)} bytes"
+    # Keep the full engine, but optimize for the Pages per-file size limit.
+    # These are the WebAssembly features emitted by Rust for wasm32-wasip1.
+    subprocess.run([
+        "npx", "--yes", "-p", "binaryen@123.0.0", "wasm-opt",
+        "--enable-bulk-memory", "--enable-multivalue",
+        "--enable-mutable-globals", "--enable-nontrapping-float-to-int",
+        "--enable-reference-types", "--enable-sign-ext", "-Oz",
+        WASM, "-o", DEPLOY_WASM,
+    ], cwd=HERE, check=True)
+if os.path.exists(DEPLOY_WASM):
+    wasm_size = os.path.getsize(DEPLOY_WASM)
+    pages_limit = 25 * 1024 * 1024
+    if wasm_size > pages_limit:
+        sys.exit(
+            f"dist/nah.wasm is {wasm_size} bytes, exceeding the Cloudflare Pages "
+            f"25 MiB limit ({pages_limit} bytes). Shrink the engine before deploying."
+        )
+    wasm_note = f"nah.wasm {wasm_size} bytes"
 else:
     wasm_note = "NO nah.wasm (build homepage/wasm first)"
 

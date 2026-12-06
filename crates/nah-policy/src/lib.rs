@@ -43,6 +43,32 @@ pub enum EnforcementMode {
     AllPaused,
 }
 
+/// The verdict of `reduce_policy_decision`, from the facts it branches on.
+///
+/// A permanent self block holds in every mode. With everything paused nothing
+/// else blocks. A critical self block holds only while self-protection runs
+/// (`Normal`). Otherwise a call blocks exactly when a shipped rule that is on
+/// matched it.
+pub(crate) fn verdict_core(
+    has_permanent: bool,
+    has_critical: bool,
+    has_on_shipped_match: bool,
+    mode: EnforcementMode,
+) -> Verdict {
+    if has_permanent {
+        Verdict::Block
+    } else if mode == EnforcementMode::AllPaused {
+        Verdict::Delegate
+    } else if (has_critical && mode == EnforcementMode::Normal) || has_on_shipped_match {
+        Verdict::Block
+    } else {
+        Verdict::Delegate
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs;
+
 /// Reduces shipped policy and self-protection.
 ///
 /// Shipped guards and self-protection meet only at this reducer. Incomplete analysis is evidence, not a block: a call blocks
@@ -113,7 +139,8 @@ pub fn reduce_policy_decision(
         );
     }
     if mode == EnforcementMode::AllPaused {
-        return DecisionCore::new_with_coverage(coverage, Verdict::Delegate, vec![]);
+        let verdict = verdict_core(false, false, false, mode);
+        return DecisionCore::new_with_coverage(coverage, verdict, vec![]);
     }
     let critical = critical();
     if let Some(&lead) = critical.first() {
@@ -142,11 +169,7 @@ pub fn reduce_policy_decision(
     }
 
     let contributions = shipped_contributions(shipped, matches, settings)?;
-    let verdict = if !contributions.is_empty() {
-        Verdict::Block
-    } else {
-        Verdict::Delegate
-    };
+    let verdict = verdict_core(false, false, !contributions.is_empty(), mode);
 
     DecisionCore::new_with_coverage(coverage, verdict, contributions)
 }
