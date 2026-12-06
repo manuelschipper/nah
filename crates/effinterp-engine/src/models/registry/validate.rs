@@ -6,11 +6,11 @@ use effinterp_model_schema::{
     ApiRouteSegmentKind, AttributeDeclaration, BehaviorDeclaration, BindingEndDeclaration,
     CallableTargetDeclaration, CommandDeclaration, Declaration, DeclarationDocument,
     EffectRuleDeclaration, EffectSourceDeclaration, FixtureDeclaration,
-    LauncherAttachmentDeclaration, LauncherOptionClassDeclaration, LibraryApiDeclaration,
-    LifecycleDeclaration, LifecycleLanguage, LiteralShapeDeclaration, MODEL_SCHEMA_V1,
-    NestedSourceFrom, OperandSelection, PlatformPredicate, RealmDeclaration, ResourceDeclaration,
-    RuleConditionDeclaration, SigEvidence, SigRole, SubcommandDeclaration, ValueDeclaration,
-    document_content_identity,
+    LauncherAttachmentDeclaration, LauncherFrontendDeclaration, LauncherOptionClassDeclaration,
+    LibraryApiDeclaration, LifecycleDeclaration, LifecycleLanguage, LiteralShapeDeclaration,
+    MODEL_SCHEMA_V1, NestedSourceFrom, OperandSelection, PlatformPredicate, RealmDeclaration,
+    ResourceDeclaration, RuleConditionDeclaration, SigEvidence, SigRole, SubcommandDeclaration,
+    ValueDeclaration, document_content_identity,
 };
 use effinterp_proto::{BoundaryClass, BoundaryReason, Operation, ResourceFamily};
 
@@ -202,6 +202,16 @@ pub(super) fn validate_command(declaration: &CommandDeclaration) -> Result<(), R
                         format!("invalid or duplicate launcher option {name:?}"),
                     ));
                 }
+            }
+            let rubyopt_lookup = matches!(
+                option.class,
+                LauncherOptionClassDeclaration::RubyoptDisable
+                    | LauncherOptionClassDeclaration::RubyoptWarning
+            );
+            if rubyopt_lookup != (option.attachment == LauncherAttachmentDeclaration::LookupOnly)
+                || rubyopt_lookup && launcher.frontend != LauncherFrontendDeclaration::Ruby
+            {
+                return Err(invalid(id, "RUBYOPT roles are lookup-only Ruby options"));
             }
             if option.class == LauncherOptionClassDeclaration::EndOfOptions
                 && option.attachment != LauncherAttachmentDeclaration::Separate

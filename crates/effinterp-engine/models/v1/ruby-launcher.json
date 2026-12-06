@@ -1,6 +1,6 @@
 {
   "schema": "effinterp/model/v1",
-  "identity": "blake3:8d1636790be698b38db54422a7f8ddc0099e2d35484de38f3e57c5e2b7bdc513",
+  "identity": "blake3:bcb530172ffbcd9fa972170c0e75ab00cc5a3c61cdc8340f078075a761f3464a",
   "provenance": {
     "author": "migrated_handwritten",
     "sources": [
@@ -125,8 +125,28 @@
               "-c",
               "--dump=syntax"
             ],
-            "class": "inert",
+            "class": "syntax_check",
             "attachment": "separate"
+          },
+          {
+            "names": [
+              "--disable=rubyopt",
+              "--disable=all",
+              "--disable-rubyopt"
+            ],
+            "class": "rubyopt_disable",
+            "attachment": "lookup_only"
+          },
+          {
+            "names": [
+              "-w",
+              "-W",
+              "-W0",
+              "-W1",
+              "-W2"
+            ],
+            "class": "rubyopt_warning",
+            "attachment": "lookup_only"
           },
           {
             "names": [

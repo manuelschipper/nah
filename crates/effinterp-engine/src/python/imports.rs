@@ -136,6 +136,14 @@ impl PytestMode {
     }
 }
 
+/// The runtime's finder attributes whose mutation invalidates search evidence.
+fn is_import_finder_attribute(name: &str) -> bool {
+    matches!(
+        name,
+        "sys.path" | "sys.meta_path" | "sys.path_hooks" | "sys.path_importer_cache"
+    )
+}
+
 impl PythonImportSearch {
     pub(crate) fn new(
         roots: Vec<String>,
@@ -640,7 +648,7 @@ impl PythonWalker<'_, '_> {
                     search.resolution_unestablished = true;
                 }
             }
-            "sys.path" | "sys.meta_path" | "sys.path_hooks" | "sys.path_importer_cache" => {
+            _ if is_import_finder_attribute(&name) => {
                 search.resolution_unestablished = true;
             }
             _ => {
@@ -702,12 +710,8 @@ impl PythonWalker<'_, '_> {
             {
                 // A tail addition cannot replace an established earlier file.
             }
-            "sys.path"
-            | "sys.meta_path"
-            | "sys.path_hooks"
-            | "sys.path_importer_cache"
-            | "sys.modules"
-                if matches!(
+            _ if (is_import_finder_attribute(receiver) || receiver == "sys.modules")
+                && matches!(
                     method,
                     "insert"
                         | "append"

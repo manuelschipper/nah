@@ -4,6 +4,7 @@ use super::lexical_path::{
     PathIdentity, join_lexical_path, lexically_contains, same_path, slash_path_spelling,
 };
 use super::pattern;
+use crate::ctx::Platform;
 
 /// Reports whether a requested word reaches the HOME root itself.
 pub fn selects_home(
@@ -64,17 +65,41 @@ pub fn selects_home(
             })
 }
 
-/// The standard personal folders directly under home, by their default names
-/// on macOS, Linux (XDG) and Windows. `Downloads` is left out: clearing it is
-/// routine.
-const HOME_FOLDERS: [&str; 6] = [
-    "Desktop",
-    "Documents",
-    "Movies",
-    "Music",
-    "Pictures",
-    "Videos",
+const ALL_PLATFORMS: &[Platform] = &[Platform::Macos, Platform::Linux, Platform::Windows];
+
+/// Protected personal folder names, tagged with the platforms on which they
+/// are conventionally present. Protection itself uses the union on every
+/// platform. Routine folders such as Downloads are not protected.
+const HOME_FOLDERS: &[(&str, &[Platform])] = &[
+    ("Desktop", ALL_PLATFORMS),
+    ("Documents", ALL_PLATFORMS),
+    ("Movies", &[Platform::Macos]),
+    ("Music", ALL_PLATFORMS),
+    ("Pictures", ALL_PLATFORMS),
+    ("Videos", &[Platform::Linux, Platform::Windows]),
 ];
+
+/// Conventional home folder names for a stand-in home on this platform,
+/// including routine folders not covered by personal-folder protection.
+pub fn conventional_home_folders(platform: Platform) -> impl Iterator<Item = &'static str> {
+    let routine: &[&str] = match platform {
+        Platform::Macos => &["Library", "Public"],
+        Platform::Linux => &["Public", "Templates"],
+        Platform::Windows => &[
+            "AppData",
+            "Contacts",
+            "Favorites",
+            "Links",
+            "Saved Games",
+            "Searches",
+        ],
+    };
+    HOME_FOLDERS
+        .iter()
+        .filter_map(move |(name, platforms)| platforms.contains(&platform).then_some(*name))
+        .chain(std::iter::once("Downloads"))
+        .chain(routine.iter().copied())
+}
 
 /// Reports whether a requested word reaches a standard personal folder itself,
 /// or every entry of one, by the rules [`selects_home`] applies to home. A
@@ -87,7 +112,7 @@ pub fn selects_home_folder(
     pattern: bool,
 ) -> bool {
     let identity = identity.into();
-    HOME_FOLDERS.iter().any(|folder| {
+    HOME_FOLDERS.iter().any(|(folder, _)| {
         let folder = join_lexical_path(home, folder, identity.platform());
         selects_home(requested, &folder, identity, pattern)
             && !selects_named_descendants(requested, &folder, identity, pattern)
@@ -111,7 +136,7 @@ pub fn home_folders_reached_through_links(
     let identity = identity.into();
     HOME_FOLDERS
         .iter()
-        .map(|folder| join_lexical_path(home, folder, identity.platform()))
+        .map(|(folder, _)| join_lexical_path(home, folder, identity.platform()))
         .filter(|folder| {
             selects_home(requested, folder, identity, true)
                 && selects_named_descendants(requested, folder, identity, true)

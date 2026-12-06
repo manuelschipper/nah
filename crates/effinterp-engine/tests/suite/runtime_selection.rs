@@ -1089,14 +1089,35 @@ fn interpreter_runtime_selectors_analyze_one_source_and_stop_at_its_dependency()
         RuntimeResolver::new(&[("/w/preload.rb", ruby)]),
     );
     assert_no_unexpected_phase(&control, ExecutionPhase::Preload);
-    let disabled = analyze(
-        exec(
-            &["ruby", "--disable=rubyopt", "app.rb"],
-            &[("RUBYOPT", "-r./preload.rb")],
-        ),
-        RuntimeResolver::new(&[("/w/preload.rb", ruby)]),
-    );
-    assert_no_unexpected_phase(&disabled, ExecutionPhase::Preload);
+    for option in ["--disable=rubyopt", "--disable=all", "--disable-rubyopt"] {
+        let disabled = analyze(
+            exec(
+                &["ruby", option, "app.rb"],
+                &[("RUBYOPT", "-r./preload.rb")],
+            ),
+            RuntimeResolver::new(&[("/w/preload.rb", ruby)]),
+        );
+        assert_no_unexpected_phase(&disabled, ExecutionPhase::Preload);
+    }
+    // Warning-only RUBYOPT must leave the explicit include roots established.
+    for warnings in ["-w", "-W", "-W0", "-W1", "-W2", "-w -W1"] {
+        let plan = analyze(
+            exec(
+                &["ruby", "-Ilib", "-e", "require 'fixture'"],
+                &[("RUBYOPT", warnings)],
+            ),
+            RuntimeResolver::new(&[("/w/lib/fixture.rb", "VALUE = 1")]),
+        );
+        assert!(
+            plan.execution_graph.nodes.iter().any(|node| {
+                node.selected_source_path() == Some("/w/lib/fixture.rb")
+                    && node.input.as_ref().is_some_and(|input| {
+                        matches!(input.content, ExecutionContent::Observed { .. })
+                    })
+            }),
+            "{warnings}"
+        );
+    }
 
     let php = "<?php require './payload.php'; unlink('/selected-effect');";
     let plan = analyze(

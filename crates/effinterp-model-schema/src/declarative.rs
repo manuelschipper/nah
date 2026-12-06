@@ -312,12 +312,16 @@ pub enum LauncherOptionClassDeclaration {
     Preload,
     Chdir,
     EndOfOptions,
+    SyntaxCheck,
+    RubyoptDisable,
+    RubyoptWarning,
     Inert,
     Unreviewed,
 }
 
 /// Where a launcher option takes its value: the next word, attached, the
-/// tail of a short-option cluster, or either.
+/// tail of a short-option cluster, or either. Lookup-only options are
+/// catalogued for frontend checks but do not participate in argv parsing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LauncherAttachmentDeclaration {
@@ -325,6 +329,7 @@ pub enum LauncherAttachmentDeclaration {
     Attached,
     ClusteredTail,
     Either,
+    LookupOnly,
 }
 
 /// A positional role a launcher accepts after its options.

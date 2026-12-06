@@ -19,6 +19,7 @@ crates/effinterp-engine/src/flow/fifo_transfers.rs 1 0
 crates/effinterp-engine/src/flow/resource_transitions.rs 1 0
 crates/effinterp-engine/src/js/aggregate_mutations.rs 2 0
 crates/effinterp-engine/src/js/ast_visit/call_evaluation.rs 1 0
+crates/effinterp-engine/src/js/ast_visit/module_dependencies.rs 1 0
 crates/effinterp-engine/src/js/bindings.rs 0 1
 crates/effinterp-engine/src/js/call_body.rs 2 0
 crates/effinterp-engine/src/js/callback_dispatch.rs 0 1
@@ -82,7 +83,7 @@ crates/effinterp-engine/src/lang/powershell/web_requests.rs 0 1
 crates/effinterp-engine/src/lang/r.rs 2 0
 crates/effinterp-engine/src/lang/ruby/control.rs 1 0
 crates/effinterp-engine/src/lang/ruby/file_context.rs 6 0
-crates/effinterp-engine/src/lang/ruby/load_path.rs 1 0
+crates/effinterp-engine/src/lang/ruby/load_path.rs 2 0
 crates/effinterp-engine/src/lang/ruby/mod.rs 1 0
 crates/effinterp-engine/src/lang/ruby/model.rs 3 0
 crates/effinterp-engine/src/lang/ruby/model/call_edges.rs 1 0
@@ -90,6 +91,7 @@ crates/effinterp-engine/src/lang/ruby/model/environment_calls.rs 1 0
 crates/effinterp-engine/src/lang/ruby/model/filesystem_calls.rs 8 0
 crates/effinterp-engine/src/lang/ruby/model/process_spawn.rs 1 0
 crates/effinterp-engine/src/lang/ruby/model/resource_values.rs 2 0
+crates/effinterp-engine/src/lang/ruby/module_load.rs 1 0
 crates/effinterp-engine/src/lang/ruby/receiver_types.rs 1 0
 crates/effinterp-engine/src/lang/ruby/walk/output_flow.rs 2 0
 crates/effinterp-engine/src/lang/rust/call_resolution.rs 1 2
@@ -324,7 +326,7 @@ crates/effinterp-engine/src/python/deferred_calls.rs 3 0
 crates/effinterp-engine/src/python/definitions.rs 1 0
 crates/effinterp-engine/src/python/file_handles.rs 5 0
 crates/effinterp-engine/src/python/import_bindings.rs 0 5
-crates/effinterp-engine/src/python/imports.rs 2 0
+crates/effinterp-engine/src/python/imports.rs 5 0
 crates/effinterp-engine/src/python/ipython.rs 3 0
 crates/effinterp-engine/src/python/model.rs 11 0
 crates/effinterp-engine/src/python/model/ctypes_libc.rs 1 0
