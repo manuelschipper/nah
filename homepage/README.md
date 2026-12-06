@@ -15,7 +15,7 @@ documentation, news, crawler files, install script, og card, and WASM engine.
   `issues.txt` for offline builds, splices
   `nah-tui.cast`, derives the favicons and the og card from the
   hand-lettered word mask embedded in the fragment, renders the compiled
-  CLI's built-in guard catalog at `/docs/guards/`, and copies the wasm engine
+  CLI's built-in guard catalog at `/docs/guards/`, and optimizes the wasm engine
   when it has been built.
 - `record-tui.py` — re-records the TUI demo into `nah-tui.cast` by
   driving `target/release/nah tui` through a PTY with a sandboxed HOME.
@@ -94,7 +94,20 @@ RUSTUP_HOME=$HOME/toolchains/rustup \
 PATH=$HOME/toolchains/cargo-wasm/bin:$PATH \
 CC_wasm32_wasip1=$HOME/toolchains/wasi-sdk/bin/clang \
 AR_wasm32_wasip1=$HOME/toolchains/wasi-sdk/bin/llvm-ar \
-cargo build --release --lib --target wasm32-wasip1
+cargo build --release --lib --target wasm32-wasip1 --locked
+```
+
+Run `python3 build.py` from `homepage/` to produce `dist/nah.wasm`. It
+requires Node.js and npm's `npx` when the wasm artifact exists: it runs pinned
+Binaryen 123.0.0's `wasm-opt -Oz` with the Rust target's WebAssembly features.
+The original Cargo artifact is unchanged. The site build fails if the
+deployable engine exceeds Cloudflare Pages' 25 MiB per-file limit.
+
+Compare the original and optimized engines through the page's own WASI
+loader on a deterministic sample of corpus commands, with a fixed test clock:
+
+```
+node wasm/check-wasm-decisions.mjs
 ```
 
 The native harness runs the same pipeline as the browser, with a fixed
@@ -102,6 +115,7 @@ synthetic Linux machine and shipped rule defaults. Use it to check the
 playground's core verdict and reason:
 
 ```
+cd wasm
 cargo build --release --bin harness
 ./target/release/harness < commands.txt   # one command per line
 ```

@@ -182,6 +182,22 @@ fn mysql_execute_and_two_part_name() {
 }
 
 #[test]
+fn mysql_unicode_literals_preserve_read_effects() {
+    let ascii = analyze(&exec(&[
+        "mysql",
+        "-e",
+        "SELECT * FROM users WHERE name = 'A'",
+    ]));
+    assert!(has(&ascii, "database.read", ".users"));
+    for literal in ["É", "漢", "🦀"] {
+        let sql = format!("SELECT * FROM users WHERE name = '{literal}'");
+        let plan = analyze(&exec(&["mysql", "-e", &sql]));
+        assert_eq!(effects(&plan), effects(&ascii));
+        assert_eq!(plan.coverage, ascii.coverage);
+    }
+}
+
+#[test]
 fn sqlite_touches_db_file_and_runs_sql() {
     let plan = analyze(&exec(&["sqlite3", "data.db", "DELETE FROM logs"]));
     assert!(has(&plan, "filesystem.read", "/w/data.db"));

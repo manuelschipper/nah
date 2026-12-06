@@ -304,14 +304,17 @@ pub(super) fn client_segments(
             continue;
         }
         let at_line_start = std::mem::replace(&mut line_start, false);
+        // Lexical positions are byte-indexed, but the command scan slices
+        // text, so it must advance by a whole UTF-8 character.
+        let width = text[i..].chars().next().unwrap().len_utf8();
         let eol = text[i..].find('\n').map_or(text.len(), |n| i + n);
         let Some(needs_idle) = command_start(meta, &text[i..eol], at_line_start) else {
-            i += 1;
+            i += width;
             continue;
         };
         let position = lexed[i - base];
         if !position.code || needs_idle && position.pending {
-            i += 1;
+            i += width;
             continue;
         }
         let (segments, end) = match meta {
