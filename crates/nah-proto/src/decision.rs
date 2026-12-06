@@ -100,15 +100,21 @@ impl DecisionCore {
     }
 
     /// A self-protection block under `rules`, the first leading with
-    /// `reason`, that also keeps the shipped guards in `contributions`. The
-    /// other self rules and then the guards are named after the lead.
+    /// `reason`, that also keeps the shipped guards in `contributions`.
+    /// The caller supplies the policy's verdict, which must be Block.
+    ///
+    /// The other self rules and then the guards are named after the lead.
     /// Attributions are the guards, in attribution order.
     pub fn structural_block_keeping(
         coverage: Coverage,
+        verdict: Verdict,
         rules: &[&str],
         reason: &str,
         mut contributions: Vec<GuardContribution>,
     ) -> Result<Self, DecisionError> {
+        if verdict != Verdict::Block {
+            return Err(DecisionError::InconsistentReason);
+        }
         contributions.sort_by(|left, right| left.guard.cmp(&right.guard));
         if contributions
             .windows(2)
@@ -127,7 +133,7 @@ impl DecisionCore {
             )
             .collect::<Vec<_>>();
         Ok(Self {
-            verdict: Verdict::Block,
+            verdict,
             reason: headline(Some(lead), &text(reason)?, &others),
             policy_attributions: contributions
                 .into_iter()

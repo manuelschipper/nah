@@ -1059,31 +1059,13 @@ pub(crate) fn decide_live_for_runtime(
     result
 }
 
-/// Whether an evaluation that delegated is turned into a block: only under
-/// the `Block` failure policy, while nothing is paused, and only when the
-/// evaluation failed or refused.
-fn fails_closed(
-    policy: FailurePolicy,
-    all_paused: bool,
-    verdict: nah_proto::decision::Verdict,
-    has_failure_or_refusal: bool,
-) -> bool {
-    policy == FailurePolicy::Block
-        && !all_paused
-        && verdict == nah_proto::decision::Verdict::Delegate
-        && has_failure_or_refusal
-}
-
-#[cfg(kani)]
-mod kani_proofs;
-
 fn apply_failure_policy(
     result: &mut DecisionResult,
     failure_policy: FailurePolicy,
     all_paused: bool,
 ) -> bool {
-    if fails_closed(
-        failure_policy,
+    if nah_policy::fails_closed(
+        failure_policy == FailurePolicy::Block,
         all_paused,
         result.core().verdict(),
         !result.failures().is_empty() || !result.refusals().is_empty(),
