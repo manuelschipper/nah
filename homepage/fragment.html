@@ -1105,6 +1105,8 @@ function dropTry(){
         crypto.getRandomValues(new Uint8Array(memory.buffer, ptr, len));
         return 0;
       },
+      // No preopened directories. WASI libc ends its scan on EBADF, not ENOSYS.
+      fd_prestat_get: function(){ return 8; },
       fd_write: function(){ return 8; },
       proc_exit: function(code){ throw new Error("wasm exit " + code); }
     }, { get: function(target, name){ return target[name] || nosys; } });
