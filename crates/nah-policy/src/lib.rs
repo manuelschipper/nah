@@ -43,6 +43,43 @@ pub enum EnforcementMode {
     AllPaused,
 }
 
+/// The verdict of `reduce_policy_decision`, from the facts it branches on.
+///
+/// A permanent self block holds in every mode. With everything paused nothing
+/// else blocks. A critical self block holds only while self-protection runs
+/// (`Normal`). Otherwise a call blocks exactly when a shipped rule that is on
+/// matched it.
+pub(crate) fn verdict_core(
+    has_permanent: bool,
+    has_critical: bool,
+    has_on_shipped_match: bool,
+    mode: EnforcementMode,
+) -> Verdict {
+    if has_permanent {
+        Verdict::Block
+    } else if mode == EnforcementMode::AllPaused {
+        Verdict::Delegate
+    } else if (has_critical && mode == EnforcementMode::Normal) || has_on_shipped_match {
+        Verdict::Block
+    } else {
+        Verdict::Delegate
+    }
+}
+
+/// Whether fail-closed changes a delegated verdict to a block: the setting
+/// must be on, evaluation must have failed or refused, and no all nap may run.
+pub fn fails_closed(
+    block_on_failure: bool,
+    all_paused: bool,
+    verdict: Verdict,
+    has_failure_or_refusal: bool,
+) -> bool {
+    block_on_failure && !all_paused && verdict == Verdict::Delegate && has_failure_or_refusal
+}
+
+#[cfg(kani)]
+mod kani_proofs;
+
 /// Reduces shipped policy and self-protection.
 ///
 /// Shipped guards and self-protection meet only at this reducer. Incomplete analysis is evidence, not a block: a call blocks
@@ -69,86 +106,48 @@ pub fn reduce_policy_decision(
     // Every self rule that blocks is named; the first leads. A self rule at
     // `Critical` is named beside a `Permanent` one only while
     // self-protection runs.
-    let critical = || match mode {
+    let mut blocks = structural::permanent_blocks(evidence);
+    let has_permanent = !blocks.is_empty();
+    let critical = match mode {
         EnforcementMode::Normal => structural::critical_blocks(evidence),
         _ => Vec::new(),
     };
-    let ids = |blocks: &[structural::SelfBlock]| {
-        blocks
+    let has_critical = !critical.is_empty();
+    for block in critical {
+        if !blocks.iter().any(|seen| seen.rule == block.rule) {
+            blocks.push(block);
+        }
+    }
+    // Shipped rules that match keep their independent protection, unless
+    // a nap of everything paused them.
+    let contributions = match mode {
+        EnforcementMode::AllPaused => vec![],
+        _ => shipped_contributions(shipped, matches, settings)?,
+    };
+    let verdict = verdict_core(has_permanent, has_critical, !contributions.is_empty(), mode);
+    if let Some(&lead) = blocks.first() {
+        let tier = if has_permanent { Permanent } else { Critical };
+        let reason = lead.reason.map_or_else(
+            || {
+                structural::reason(
+                    lead.rule,
+                    tier,
+                    !contributions.is_empty(),
+                    mode,
+                    rules_paused,
+                    operator_command,
+                )
+            },
+            str::to_owned,
+        );
+        let ids = blocks
             .iter()
             .map(|block| block.rule.id())
-            .collect::<Vec<_>>()
-    };
-    let mut permanent = structural::permanent_blocks(evidence);
-    if let Some(&lead) = permanent.first() {
-        for block in critical() {
-            if !permanent.iter().any(|seen| seen.rule == block.rule) {
-                permanent.push(block);
-            }
-        }
-        // Shipped rules that match the same call are named too, unless a
-        // nap of everything paused them.
-        let contributions = match mode {
-            EnforcementMode::AllPaused => vec![],
-            _ => shipped_contributions(shipped, matches, settings)?,
-        };
-        let reason = lead.reason.map_or_else(
-            || {
-                structural::reason(
-                    lead.rule,
-                    Permanent,
-                    !contributions.is_empty(),
-                    mode,
-                    rules_paused,
-                    operator_command,
-                )
-            },
-            str::to_owned,
-        );
-        return DecisionCore::structural_block_keeping(
-            coverage,
-            &ids(&permanent),
-            &reason,
-            contributions,
-        );
-    }
-    if mode == EnforcementMode::AllPaused {
-        return DecisionCore::new_with_coverage(coverage, Verdict::Delegate, vec![]);
-    }
-    let critical = critical();
-    if let Some(&lead) = critical.first() {
-        // Shipped rules that match the same call keep their independent
-        // protection, so they are named after the self rules.
-        let contributions = shipped_contributions(shipped, matches, settings)?;
-        let reason = lead.reason.map_or_else(
-            || {
-                structural::reason(
-                    lead.rule,
-                    Critical,
-                    !contributions.is_empty(),
-                    mode,
-                    rules_paused,
-                    operator_command,
-                )
-            },
-            str::to_owned,
-        );
-        return DecisionCore::structural_block_keeping(
-            coverage,
-            &ids(&critical),
-            &reason,
-            contributions,
-        );
-    }
-
-    let contributions = shipped_contributions(shipped, matches, settings)?;
-    let verdict = if !contributions.is_empty() {
-        Verdict::Block
+            .collect::<Vec<_>>();
+        DecisionCore::structural_block_keeping(coverage, verdict, &ids, &reason, contributions)
     } else {
-        Verdict::Delegate
-    };
-
-    DecisionCore::new_with_coverage(coverage, verdict, contributions)
+        DecisionCore::new_with_coverage(coverage, verdict, contributions)
+    }
 }
 
 /// One contribution per rule that is on and has a matched part, named by the

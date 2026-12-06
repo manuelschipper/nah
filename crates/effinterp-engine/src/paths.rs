@@ -664,11 +664,19 @@ pub(crate) fn join_source_path(
 }
 
 /// The directory of a path within its namespace: `/a/b` -> `/a`, `a/b` -> `a`,
-/// a bare name -> "" (the namespace root).
+/// a bare name -> "" (the namespace root). A canonical Windows path retains
+/// its anchor and any separator needed to preserve the parent's name.
 pub(crate) fn parent_dir(path: &str) -> String {
-    match path.rsplit_once('/') {
+    if path_platform(Some(path)) == PathPlatform::Windows || path.starts_with("//") {
+        // The Windows normalizer consumes the directory component even if it
+        // has a retained separator, and stops at a drive or UNC share root.
+        return effinterp_proto::normalize_path(&format!("{path}/.."), PathPlatform::Windows);
+    }
+    let trimmed = path.trim_end_matches('/');
+    match trimmed.rsplit_once('/') {
         Some(("", _)) => "/".to_string(),
         Some((dir, _)) => dir.to_string(),
+        None if trimmed.is_empty() && path.starts_with('/') => "/".to_string(),
         None => String::new(),
     }
 }
@@ -1164,6 +1172,20 @@ mod tests {
         assert_eq!(normalize_path("/a/./b//c/../d"), "/a/b/d");
         assert_eq!(normalize_path("/../x"), "/x");
         assert_eq!(normalize_path("/"), "/");
+    }
+
+    #[test]
+    fn windows_parent_preserves_directory_identity_and_root() {
+        for (path, expected) in [
+            ("C:/docs../meeting /", "C:/docs../"),
+            ("C:/docs../", "C:/"),
+            ("C:/", "C:/"),
+            ("//srv/share/docs../meeting /", "//srv/share/docs../"),
+            ("//srv/share/docs../", "//srv/share"),
+            ("//srv/share", "//srv/share"),
+        ] {
+            assert_eq!(parent_dir(path), expected, "{path:?}");
+        }
     }
 
     #[test]

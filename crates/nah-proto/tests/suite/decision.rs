@@ -78,6 +78,16 @@ fn decision_reducer_rejects_delegate_attributions_and_duplicates() {
     let guard = GuardAttribution::shipped("guard").unwrap();
 
     assert_eq!(
+        DecisionCore::structural_block_keeping(
+            Coverage::Full,
+            Verdict::Delegate,
+            &["self/nah-config-change"],
+            "protected state",
+            vec![],
+        ),
+        Err(DecisionError::InconsistentReason)
+    );
+    assert_eq!(
         DecisionCore::new_with_coverage(
             Coverage::Full,
             Verdict::Delegate,

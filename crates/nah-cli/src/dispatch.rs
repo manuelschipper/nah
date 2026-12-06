@@ -1069,11 +1069,12 @@ fn apply_failure_policy(
     failure_policy: FailurePolicy,
     all_paused: bool,
 ) -> bool {
-    if failure_policy == FailurePolicy::Block
-        && !all_paused
-        && result.core().verdict() == nah_proto::decision::Verdict::Delegate
-        && (!result.failures().is_empty() || !result.refusals().is_empty())
-    {
+    if nah_policy::fails_closed(
+        failure_policy == FailurePolicy::Block,
+        all_paused,
+        result.core().verdict(),
+        !result.failures().is_empty() || !result.refusals().is_empty(),
+    ) {
         let core = nah_proto::decision::DecisionCore::structural_block_with_coverage(
             result.core().coverage(),
             None,

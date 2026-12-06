@@ -80,6 +80,18 @@ jobs:
           kpi --test suite latency::captured_git_force_push_p99_is_within_budget -- --exact --ignored --nocapture
           kpi --lib pipeline::performance_tests::performance_kpis -- --exact --ignored --nocapture
 
+  kani:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - name: Prove policy verdicts
+        uses: model-checking/kani-github-action@v1.1
+        with:
+          kani-version: '0.68.0'
+          args: '-p nah-policy -p nah-cli --lib'
+
   windows:
     runs-on: windows-latest
     env:
