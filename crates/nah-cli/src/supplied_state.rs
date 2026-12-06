@@ -247,7 +247,12 @@ impl ObservationFixture {
         &self,
         home: &AbsolutePath,
     ) -> Result<crate::DeclaredSourceObservations, String> {
-        fixture_source_observations(&self.paths, &self.cwd, home, self.platform)
+        let sources = fixture_source_observations(&self.paths, &self.cwd, home, self.platform)?;
+        Ok(if self.stand_in {
+            sources.with_unobserved_undeclared_sources()
+        } else {
+            sources
+        })
     }
 
     /// Initial metadata for the engine, independent of source-byte admission.

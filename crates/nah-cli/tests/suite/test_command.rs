@@ -736,6 +736,24 @@ fn test_platform_never_loads_live_guard_state_or_observes_real_files() {
         !String::from_utf8_lossy(&output.stderr).contains("built-ins.json"),
         "{output:?}"
     );
+    // The human block renderer must also use the supplied posture.
+    let block = nah(
+        &home,
+        &home,
+        &[
+            "test",
+            "--platform",
+            "windows",
+            "--tool",
+            "PowerShell",
+            "--args-json",
+            r#"{"command":"Remove-Item -Recurse -Force C:\\Users\\me\\Documents"}"#,
+        ],
+        None,
+    );
+    assert!(block.status.success(), "{block:?}");
+    assert!(String::from_utf8_lossy(&block.stdout).starts_with("verdict: block\n"));
+    assert!(!String::from_utf8_lossy(&block.stderr).contains("built-ins.json"));
     assert!(!home.join(".nah/audit.jsonl").exists());
     assert!(!home.join(".nah/sessions").exists());
 }
@@ -885,6 +903,51 @@ fn test_platform_reports_only_declared_home_facts() {
             .iter()
             .any(|effect| effect["operation"] == "filesystem.read"
                 && effect["resource"]["expr"] == "unresolved"),
+        "{value}"
+    );
+}
+
+// An undeclared source may change a caller's variable. The earlier literal
+// remains a possible target, but cannot be the only target of a later read.
+#[test]
+fn test_platform_unobserved_source_keeps_bindings_uncertain() {
+    let temp = tempfile::tempdir().unwrap();
+    let output = nah(
+        temp.path(),
+        temp.path(),
+        &[
+            "test",
+            "--json",
+            "--platform",
+            "linux",
+            r#"folder=/home/me/Documents; . /home/me/settings.sh; ls "$folder""#,
+        ],
+        None,
+    );
+    assert!(output.status.success(), "{output:?}");
+    let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(value["decision"]["coverage"], "partial");
+    assert_eq!(value["failures"], serde_json::json!([]));
+    assert!(
+        value["plan"]["effects"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|effect| effect["operation"] == "filesystem.read"
+                && effect["resource"]["expr"] == "unresolved"),
+        "{value}"
+    );
+    assert!(
+        value["plan"]["boundaries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|boundary| {
+                boundary["reason"] == "unresolved_source"
+                    && boundary["detail"]
+                        .as_str()
+                        .is_some_and(|detail| detail.ends_with(": ambiguous"))
+            }),
         "{value}"
     );
 }

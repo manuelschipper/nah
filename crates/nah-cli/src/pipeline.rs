@@ -10,6 +10,7 @@ use nah_proto::tool::ToolCallInput;
 use crate::code_input::CodeInput;
 use crate::live_state::LiveState;
 use crate::nap::NapMode;
+use crate::operator_hint::OperatorHint;
 
 mod analysis_refusal;
 mod call_input;
@@ -229,6 +230,7 @@ pub(crate) fn decide_live_with_self_protection(
         &self_protection,
         mode,
         rules_paused,
+        &|words| crate::operator_hint::operator_hint().command(words),
         budget,
         None,
         |request| {
@@ -312,6 +314,7 @@ where
         self_protection,
         mode,
         false,
+        &|words| OperatorHint::Bare.command(words),
         budget,
         sources,
         observe,
@@ -328,6 +331,7 @@ fn decide_with_evidence_budget<F>(
     self_protection: &SelfProtectionProjection,
     mode: nah_policy::EnforcementMode,
     rules_paused: bool,
+    operator_command: &dyn Fn(&[&str]) -> String,
     budget: nah_effinterp::EvidenceBudget,
     sources: Option<&dyn nah_effinterp::SourceProvider>,
     mut observe: F,
@@ -348,6 +352,7 @@ where
         self_protection,
         mode,
         rules_paused,
+        operator_command,
         &budget,
         sources,
         &mut observe,
@@ -362,6 +367,7 @@ where
         self_protection,
         mode,
         rules_paused,
+        operator_command,
         &budget,
         sources,
         &mut observe,
@@ -384,6 +390,7 @@ pub(crate) fn decide_with_expired_budget(
         &SelfProtectionProjection::default(),
         mode,
         false,
+        &|words| OperatorHint::Bare.command(words),
         budget,
         None,
         |_| panic!("an expired budget must not request observations"),
@@ -467,6 +474,7 @@ where
         protection,
         mode,
         false,
+        &|words| OperatorHint::Bare.command(words),
         nah_effinterp::EvidenceBudget::after(REPLAY_EVIDENCE_BUDGET)
             .with_observations(observations),
         Some(sources),

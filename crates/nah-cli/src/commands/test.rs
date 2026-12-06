@@ -89,11 +89,19 @@ pub(crate) fn test_command(args: &TestArgs) -> Result<(String, Vec<String>), Tes
         .map_or("none", |provenance| provenance.producer.as_str());
     // A block shows the message the agent would be given.
     let reason = match result.core().verdict() {
-        nah_proto::decision::Verdict::Block => crate::hook_adapter::block_message(
+        Verdict::Block if args.platform.is_some() => {
+            crate::hook_adapter::block_message_with_posture(
+                result.core().reason(),
+                result.core().policy_attributions(),
+                Ok(None),
+                &crate::operator_hint::OperatorHint::Bare,
+            )
+        }
+        Verdict::Block => crate::hook_adapter::block_message(
             result.core().reason(),
             result.core().policy_attributions(),
         ),
-        nah_proto::decision::Verdict::Delegate => result.core().reason().to_owned(),
+        Verdict::Delegate => result.core().reason().to_owned(),
     };
     let mut output = String::new();
     writeln!(

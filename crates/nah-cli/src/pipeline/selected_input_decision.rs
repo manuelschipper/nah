@@ -27,6 +27,7 @@ pub(super) fn decide_selected_input<F>(
     self_protection: &SelfProtectionProjection,
     mode: nah_policy::EnforcementMode,
     rules_paused: bool,
+    operator_command: &dyn Fn(&[&str]) -> String,
     budget: &nah_effinterp::EvidenceBudget,
     sources: Option<&dyn nah_effinterp::SourceProvider>,
     observe: &mut F,
@@ -175,7 +176,7 @@ where
         settings,
         mode,
         rules_paused,
-        &|words| crate::operator_hint::operator_hint().command(words),
+        operator_command,
     ) {
         Ok(core) => core,
         Err(_) => {

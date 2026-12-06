@@ -426,7 +426,22 @@ pub(crate) const PREFIX: &str = "nah · ";
 /// here, the message ends by saying so: a block is where the operator looks
 /// when a nap seems to have no effect.
 pub(crate) fn block_message(reason: &str, attributions: &[GuardAttribution]) -> String {
-    let nap = current_nap();
+    block_message_with_posture(
+        reason,
+        attributions,
+        current_nap(),
+        &crate::operator_hint::operator_hint(),
+    )
+}
+
+/// Render a block using the caller's nap and operator command spelling,
+/// without reading any machine or user state.
+pub(crate) fn block_message_with_posture(
+    reason: &str,
+    attributions: &[GuardAttribution],
+    nap: Result<Option<crate::nap::NapMode>, crate::nap::NapError>,
+    hint: &OperatorHint,
+) -> String {
     let mode = nap.as_ref().ok().and_then(Option::as_ref);
     let knowledge = |name: &str| {
         guard_knowledge::guard_knowledge()
@@ -463,8 +478,7 @@ pub(crate) fn block_message(reason: &str, attributions: &[GuardAttribution]) -> 
         ),
         (None, None) => (String::new(), "Ask the operator, who"),
     };
-    let hint = crate::operator_hint::operator_hint();
-    let mut follow = next_step(reason, attributions, mode, operator, &hint);
+    let mut follow = next_step(reason, attributions, mode, operator, hint);
     // The stop step already sends the agent to the operator.
     if stop.is_some() && follow == ASK_THE_OPERATOR {
         follow.clear();
@@ -714,7 +728,8 @@ mod tests {
     use serde_json::json;
 
     use super::{
-        IntegrationUnavailable, block_message, next_step, normalize_call, powershell_code,
+        IntegrationUnavailable, block_message, block_message_with_posture, next_step,
+        normalize_call, powershell_code,
     };
     use crate::code_input::CodeInput;
     use crate::guard_knowledge::{guard_record, knowledge_for_rule};
@@ -783,6 +798,17 @@ mod tests {
                 .collect::<Vec<_>>();
             assert_eq!(root, expected_root);
         }
+        // The renderer reports the supplied posture, including an incompatible
+        // nap only when the caller supplies that error. No nap file is needed.
+        let awake = block_message_with_posture(reason, &blocking, Ok(None), &OperatorHint::Bare);
+        let incompatible = block_message_with_posture(
+            reason,
+            &blocking,
+            Err(crate::nap::NapError::UnsupportedVersion),
+            &OperatorHint::Bare,
+        );
+        assert!(incompatible.starts_with(&awake));
+        assert!(incompatible.len() > awake.len());
     }
 
     /// An injection rule or a self rule that blocks tells the agent to stop,
