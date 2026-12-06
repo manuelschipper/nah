@@ -444,7 +444,7 @@ where
     )
 }
 
-/// `decide_replay_with_protection` for a call of a replayed session.
+/// `decide_replay_with_protection` for a normalized call in a supplied world.
 /// A code tool call carries its `code`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn decide_supplied<F>(

@@ -20,6 +20,7 @@ fn symlink_fixture() -> ObservationFixture {
         rm_implementation: None,
         shell_stdin: None,
         users: BTreeMap::new(),
+        stand_in: false,
         process_identity: None,
         paths: vec![PathFixture {
             requested: "link".into(),
@@ -372,4 +373,45 @@ fn conflicting_aliases_are_rejected() {
         fixture.validate(),
         Err("conflicting path fixture alias `/repo/link`".into())
     );
+}
+
+// A declared folder is not a proof that its contents are absent. Otherwise a
+// stand-in could incorrectly excuse a destructive selection of unknown files.
+#[test]
+fn stand_in_directory_contents_remain_unobserved() {
+    let ctx = super::super::ContextFixture::factory(Platform::Linux)
+        .context()
+        .unwrap();
+    let fixture = ObservationFixture::stand_in(&ctx, "/workspace/project".into());
+    let path = "/home/me/Documents";
+    let budget = crate::ObservationBudget {
+        remaining_requests: 63,
+        remaining_bytes: 4096,
+        expired: false,
+    };
+    assert_eq!(
+        fixture.observations().observe(
+            &effinterp_proto::ObservationQuery::Listing {
+                path: path.into(),
+                depth: None,
+            },
+            budget,
+        ),
+        effinterp_proto::ObservationOutcome::Refused(
+            effinterp_proto::ObservationRefusal::Unobserved,
+        )
+    );
+    let observed = fixture
+        .observe_fixture_path("path", path, true, SymlinkTraversal::All, false, |path| {
+            AbsolutePath::new(Platform::Linux, path).map_err(|error| error.to_string())
+        })
+        .unwrap();
+    let Observed::Ok { value } = observed else {
+        panic!("a declared directory has canonical identity");
+    };
+    assert_eq!(value.kind(), PathKind::Directory);
+    let descendants = value.descendants().unwrap();
+    assert!(!descendants.complete());
+    assert!(!descendants.names_every_link());
+    assert!(descendants.unlisted_entries());
 }

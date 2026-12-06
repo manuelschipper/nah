@@ -4,7 +4,7 @@
 use std::io::{Read, Write};
 use std::path::Path;
 
-use nah_proto::ctx::SchemaVersion;
+use nah_proto::ctx::{Platform, SchemaVersion};
 use nah_proto::tool::ToolCallInput;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
@@ -14,7 +14,7 @@ use crate::{
         runtime_field_names_covered, tool_input_non_empty_string, tool_input_optional_bool,
         tool_input_string,
     },
-    hook_adapter,
+    hook_adapter, live_state,
     runtime::{FailurePolicy, HookWiring, Runtime},
 };
 
@@ -38,11 +38,11 @@ pub(crate) fn run<R: Read, W: Write, E: Write>(
     let event = serde_json::from_reader::<_, hook_adapter::PluginEvent<OpenCodeHookInput>>(stdin)
         .map(|event| {
             event.call_to_decide(Runtime::OpenCode, |call| {
-                normalize_opencode_hook_input(call).ok()
+                normalize_opencode_hook_input(call, live_state::host_platform()).ok()
             })
         });
     let request = match event {
-        Ok(Some(call)) => normalize_opencode_hook_input(call),
+        Ok(Some(call)) => normalize_opencode_hook_input(call, live_state::host_platform()),
         Ok(None) => return 0,
         Err(error) => Err(error.to_string()),
     };
@@ -95,16 +95,23 @@ pub(crate) fn normalize_call(
     tool_name: &str,
     tool_input: Value,
     cwd: &str,
+    platform: Platform,
 ) -> Result<ToolCallInput, String> {
-    normalize_opencode_hook_input(OpenCodeHookInput {
-        tool_name: tool_name.into(),
-        tool_input,
-        cwd: cwd.into(),
-        session_id: None,
-    })
+    normalize_opencode_hook_input(
+        OpenCodeHookInput {
+            tool_name: tool_name.into(),
+            tool_input,
+            cwd: cwd.into(),
+            session_id: None,
+        },
+        platform,
+    )
 }
 
-fn normalize_opencode_hook_input(input: OpenCodeHookInput) -> Result<ToolCallInput, String> {
+fn normalize_opencode_hook_input(
+    input: OpenCodeHookInput,
+    platform: Platform,
+) -> Result<ToolCallInput, String> {
     let original_input = input.tool_input.clone();
     let lowered = input
         .tool_input
@@ -121,15 +128,37 @@ fn normalize_opencode_hook_input(input: OpenCodeHookInput) -> Result<ToolCallInp
     };
     // A shell command runs in its workdir, resolved against the session directory.
     let cwd = match (input.tool_name.as_str(), original_input.get("workdir")) {
-        ("shell", Some(Value::String(workdir))) if !workdir.is_empty() => Path::new(&input.cwd)
-            .join(workdir)
-            .to_string_lossy()
-            .into_owned(),
+        ("shell", Some(Value::String(workdir))) if !workdir.is_empty() => {
+            shell_workdir(&input.cwd, workdir, platform)
+        }
         _ => input.cwd,
     };
     ToolCallInput::new(SchemaVersion::V1, tool, tool_input, cwd, input.session_id)
         .map(|input| input.with_original_input(original_input, normalization_complete))
         .map_err(|error| error.to_string())
+}
+
+/// Resolve a shell workdir using the selected platform's path semantics.
+fn shell_workdir(cwd: &str, workdir: &str, platform: Platform) -> String {
+    if platform == live_state::host_platform() {
+        return Path::new(cwd).join(workdir).to_string_lossy().into_owned();
+    }
+    if platform == Platform::Windows {
+        let separator = |c| matches!(c, '/' | '\\');
+        if workdir.as_bytes().get(1) == Some(&b':')
+            || workdir.starts_with(separator) && workdir[1..].starts_with(separator)
+        {
+            return workdir.to_owned();
+        }
+        if workdir.starts_with(separator) {
+            // The stand-in Windows cwd is on a drive; a rooted workdir
+            // without its own drive keeps that drive.
+            return format!("{}{}", &cwd[..2], workdir);
+        }
+    } else if workdir.starts_with('/') {
+        return workdir.to_owned();
+    }
+    nah_proto::labels::join_lexical_path(cwd, workdir, platform)
 }
 
 fn lower_opencode_tool<'a>(
@@ -214,12 +243,15 @@ mod tests {
     use super::*;
 
     fn normalized(tool_name: &str, tool_input: Value) -> ToolCallInput {
-        normalize_opencode_hook_input(OpenCodeHookInput {
-            tool_name: tool_name.into(),
-            tool_input,
-            cwd: "/repo".into(),
-            session_id: Some("session-1".into()),
-        })
+        normalize_opencode_hook_input(
+            OpenCodeHookInput {
+                tool_name: tool_name.into(),
+                tool_input,
+                cwd: "/repo".into(),
+                session_id: Some("session-1".into()),
+            },
+            live_state::host_platform(),
+        )
         .unwrap()
     }
 
@@ -325,12 +357,15 @@ mod tests {
             ("glob", json!({"pattern":"*","path":7})),
             ("grep", json!({"pattern":7})),
         ] {
-            let call = normalize_opencode_hook_input(OpenCodeHookInput {
-                tool_name: name.into(),
-                tool_input: input.clone(),
-                cwd: "/repo".into(),
-                session_id: None,
-            })
+            let call = normalize_opencode_hook_input(
+                OpenCodeHookInput {
+                    tool_name: name.into(),
+                    tool_input: input.clone(),
+                    cwd: "/repo".into(),
+                    session_id: None,
+                },
+                live_state::host_platform(),
+            )
             .unwrap();
             assert_eq!(call.tool(), name);
             assert_eq!(call.input(), &input);

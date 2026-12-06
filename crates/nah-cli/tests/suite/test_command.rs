@@ -591,3 +591,300 @@ fn a_dry_run_decides_the_same_while_other_work_changes_the_tree_it_walks() {
         .filter(|decision| !quiet.contains(decision));
     assert_eq!(differing.collect::<Vec<_>>(), Vec::<&_>::new());
 }
+
+// A host-derived context or adapter dialect would miss a protected foreign
+// home directory, or analyze a tool the actual Windows runtime leaves opaque.
+#[test]
+fn test_platform_uses_stand_in_home_and_runtime_dialect() {
+    let temp = tempfile::tempdir().unwrap();
+    let check = |platform: &str, input: &[&str], verdict: &str| {
+        let args = ["test", "--json", "--platform", platform]
+            .into_iter()
+            .chain(input.iter().copied())
+            .collect::<Vec<_>>();
+        let output = nah(temp.path(), temp.path(), &args, None);
+        assert!(output.status.success(), "{args:?}: {output:?}");
+        let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(value["decision"]["verdict"], verdict, "{args:?}: {value}");
+        assert_eq!(value["failures"], serde_json::json!([]), "{args:?}");
+        assert_eq!(value["plan"]["subject"]["context"]["os_dialect"], platform);
+        value
+    };
+    for command in [
+        r"Remove-Item -Recurse -Force C:\Users\me\Documents",
+        r"Remove-Item -Recurse -Force C:\USERS\ME\DOCUMENTS",
+    ] {
+        let input = serde_json::json!({"command": command}).to_string();
+        let value = check(
+            "windows",
+            &["--tool", "PowerShell", "--args-json", &input],
+            "block",
+        );
+        assert_eq!(value["decision"]["coverage"], "full");
+        assert!(
+            value["decision"]["policy_attributions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|attribution| attribution["name"] == "machine/home-folder-modify"),
+            "{value}"
+        );
+    }
+    check(
+        "windows",
+        &[
+            "--tool",
+            "PowerShell",
+            "--args-json",
+            r#"{"command":"Get-ChildItem -Recurse"}"#,
+        ],
+        "delegate",
+    );
+    for (platform, home) in [("macos", "/Users/me"), ("linux", "/home/me")] {
+        let value = check(platform, &["rm -rf ~/Documents"], "block");
+        assert!(
+            value["plan"]["effects"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|effect| effect["resource"]["identity"]["path"] == format!("{home}/Documents")),
+            "{value}"
+        );
+    }
+    for (runtime, tool, normalized) in [
+        ("codex", "Bash", "CodexWindowsShell"),
+        ("grok", "run_terminal_command", "GrokWindowsShell"),
+    ] {
+        let value = check(
+            "windows",
+            &[
+                "--runtime",
+                runtime,
+                "--tool",
+                tool,
+                "--args-json",
+                r#"{"command":"echo hello"}"#,
+            ],
+            "delegate",
+        );
+        assert_eq!(value["plan"]["subject"]["args"]["name"], normalized);
+    }
+
+    for (runtime, tool, input) in [
+        (
+            "opencode",
+            "shell",
+            r#"{"command":"pwd","workdir":"D:\\workspace\\elsewhere"}"#,
+        ),
+        (
+            "antigravity",
+            "run_command",
+            r#"{"CommandLine":"pwd","Cwd":"D:\\workspace\\elsewhere"}"#,
+        ),
+    ] {
+        let value = check(
+            "windows",
+            &["--runtime", runtime, "--tool", tool, "--args-json", input],
+            "delegate",
+        );
+        assert_eq!(value["plan"]["subject"]["cwd"], r"D:\workspace\elsewhere");
+    }
+    check(
+        "windows",
+        &["--source", "python", "-c", "print('hello')"],
+        "delegate",
+    );
+}
+
+// Even a stand-in of the current OS must not load its guard settings or
+// admit the analyzing machine's real files as canonical paths.
+#[test]
+fn test_platform_never_loads_live_guard_state_or_observes_real_files() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = support::test_temp_path(temp.path());
+    std::fs::create_dir(home.join(".nah")).unwrap();
+    std::fs::write(home.join(".nah/built-ins.json"), "malformed").unwrap();
+    let file = home.join("notes.txt");
+    std::fs::write(&file, "ordinary text").unwrap();
+    let platform = match support::host_platform() {
+        nah_proto::ctx::Platform::Linux => "linux",
+        nah_proto::ctx::Platform::Macos => "macos",
+        nah_proto::ctx::Platform::Windows => "windows",
+    };
+    let input = serde_json::json!({"file_path": file}).to_string();
+    let output = nah(
+        &home,
+        &home,
+        &[
+            "test",
+            "--json",
+            "--platform",
+            platform,
+            "--tool",
+            "Read",
+            "--args-json",
+            &input,
+        ],
+        None,
+    );
+    assert!(output.status.success(), "{output:?}");
+    let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(value["decision"]["verdict"], "delegate");
+    assert_eq!(value["decision"]["coverage"], "partial");
+    assert_eq!(value["failures"], serde_json::json!([]));
+    assert!(
+        !String::from_utf8_lossy(&output.stderr).contains("built-ins.json"),
+        "{output:?}"
+    );
+    assert!(!home.join(".nah/audit.jsonl").exists());
+    assert!(!home.join(".nah/sessions").exists());
+}
+
+// The dry run must retain the corpus's factory rule verdicts instead of
+// using the replaying host's rules or path semantics.
+#[test]
+fn test_platform_replays_factory_windows_corpus_verdicts() {
+    use nah_corpus_schema::{CaseInput, Expectation, decode_corpus_case};
+
+    let temp = tempfile::tempdir().unwrap();
+    let corpus = include_str!("../../../../corpus/windows.jsonl");
+    for id in [
+        "windows.pwsh.stop-computer-factory-blocks",
+        "windows.pwsh.restart-computer-whatif-delegates",
+        "windows.pwsh.get-uptime-delegates",
+        "windows.pwsh.restart-computer-force",
+    ] {
+        let row = corpus
+            .lines()
+            .filter_map(|line| decode_corpus_case(line).ok())
+            .find(|case| case.id == id)
+            .unwrap();
+        assert_eq!(row.ctx_fixture, "factory-windows-v1");
+        let CaseInput::Command(command) = row.input else {
+            panic!("expected shell row: {id}")
+        };
+        let Expectation::Decision {
+            verdict,
+            guard,
+            coverage,
+            ..
+        } = row.expected
+        else {
+            panic!("expected decision row: {id}")
+        };
+        let output = nah(
+            temp.path(),
+            temp.path(),
+            &["test", "--json", "--platform", "windows", &command],
+            None,
+        );
+        assert!(output.status.success(), "{id}: {output:?}");
+        let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(
+            value["decision"]["verdict"],
+            verdict.as_str(),
+            "{id}: {value}"
+        );
+        assert_eq!(value["failures"], serde_json::json!([]), "{id}: {value}");
+        if let Some(coverage) = coverage {
+            assert_eq!(
+                value["decision"]["coverage"],
+                coverage.as_str(),
+                "{id}: {value}"
+            );
+        }
+        if let Some(guard) = guard {
+            assert!(
+                value["decision"]["policy_attributions"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|attribution| attribution["name"] == guard),
+                "{id}: {value}"
+            );
+        }
+    }
+}
+
+// A directory from the wrong OS would falsely provide full coverage;
+// an undeclared account must not invalidate the whole observation request.
+#[test]
+fn test_platform_reports_only_declared_home_facts() {
+    let temp = tempfile::tempdir().unwrap();
+    for (platform, path, declared) in [
+        ("windows", r"C:\Users\me\AppData", true),
+        ("windows", r"C:\Users\me\Contacts", true),
+        ("windows", r"C:\Users\me\Favorites", true),
+        ("windows", r"C:\Users\me\Links", true),
+        ("windows", r"C:\Users\me\Saved Games", true),
+        ("windows", r"C:\Users\me\Searches", true),
+        ("windows", r"C:\Users\me\Videos", true),
+        ("windows", r"C:\Users\me\Movies", false),
+        ("windows", r"C:\Users\me\Public", false),
+        ("macos", "/Users/me/Library", true),
+        ("macos", "/Users/me/Movies", true),
+        ("macos", "/Users/me/Public", true),
+        ("macos", "/Users/me/Videos", false),
+        ("linux", "/home/me/Videos", true),
+        ("linux", "/home/me/Templates", true),
+        ("linux", "/home/me/Public", true),
+        ("linux", "/home/me/Movies", false),
+    ] {
+        let input = serde_json::json!({"file_path": path}).to_string();
+        let output = nah(
+            temp.path(),
+            temp.path(),
+            &[
+                "test",
+                "--json",
+                "--platform",
+                platform,
+                "--tool",
+                "Read",
+                "--args-json",
+                &input,
+            ],
+            None,
+        );
+        assert!(output.status.success(), "{platform} {path}: {output:?}");
+        let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(value["failures"], serde_json::json!([]), "{path}: {value}");
+        assert_eq!(
+            value["decision"]["coverage"],
+            if declared { "full" } else { "partial" },
+            "{path}: {value}"
+        );
+    }
+    let output = nah(
+        temp.path(),
+        temp.path(),
+        &[
+            "test",
+            "--json",
+            "--platform",
+            "linux",
+            "ls ~unknownuser; ls ~me",
+        ],
+        None,
+    );
+    assert!(output.status.success(), "{output:?}");
+    let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(value["decision"]["verdict"], "delegate");
+    assert_eq!(value["decision"]["coverage"], "partial");
+    assert_eq!(value["failures"], serde_json::json!([]));
+    let effects = value["plan"]["effects"].as_array().unwrap();
+    assert!(
+        effects
+            .iter()
+            .any(|effect| effect["operation"] == "filesystem.read"
+                && effect["resource"]["identity"]["path"] == "/home/me"),
+        "{value}"
+    );
+    assert!(
+        effects
+            .iter()
+            .any(|effect| effect["operation"] == "filesystem.read"
+                && effect["resource"]["expr"] == "unresolved"),
+        "{value}"
+    );
+}

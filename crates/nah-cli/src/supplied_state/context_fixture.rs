@@ -58,6 +58,24 @@ enum NamedPosture {
 }
 
 impl ContextFixture {
+    /// A stand-in host with factory guard defaults and no installed integrations.
+    pub(crate) fn factory(platform: Platform) -> Self {
+        Self {
+            platform,
+            home: match platform {
+                Platform::Macos => "/Users/me",
+                Platform::Linux => "/home/me",
+                Platform::Windows => r"C:\Users\me",
+            }
+            .into(),
+            guard_settings: GuardPosture::Named(NamedPosture::FactoryDefaults),
+            enforcement: EnforcementPosture::Normal,
+            protected_paths: vec![],
+            installed_executables: vec![],
+            managed_runtimes: vec![],
+        }
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         if let Some(unknown) = self.managed_runtimes.iter().find(|name| {
             !crate::managed_mode::MANAGED_RUNTIMES

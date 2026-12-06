@@ -68,7 +68,7 @@ pub(crate) fn run<R: Read, W: Write, E: Write>(
     let request = input
         .and_then(serde_json::from_value::<AntigravityHookInput>)
         .map_err(|error| error.to_string())
-        .and_then(normalize_antigravity_hook_input);
+        .and_then(|input| normalize_antigravity_hook_input(input, live_state::host_platform()));
     let output = match request {
         Ok(request) => {
             match hook_adapter::decide_input(
@@ -160,7 +160,7 @@ fn post_call(event: &Value) {
     let failed = event["error"]
         .as_str()
         .is_some_and(|error| !error.is_empty());
-    if let Ok(request) = normalize_antigravity_hook_input(input) {
+    if let Ok(request) = normalize_antigravity_hook_input(input, live_state::host_platform()) {
         let finished = hook_adapter::finished_call(&request, failed, Some(call));
         crate::session_memory::post_call::settle(&finished, Runtime::Antigravity, HookWiring::User);
     }
@@ -172,21 +172,27 @@ pub(crate) fn normalize_call(
     tool_name: &str,
     tool_input: Value,
     cwd: &str,
+    platform: Platform,
 ) -> Result<ToolCallInput, String> {
-    normalize_antigravity_hook_input(AntigravityHookInput {
-        tool_call: AntigravityToolCall {
-            name: tool_name.into(),
-            args: tool_input,
+    normalize_antigravity_hook_input(
+        AntigravityHookInput {
+            tool_call: AntigravityToolCall {
+                name: tool_name.into(),
+                args: tool_input,
+            },
+            conversation_id: "nah-test".into(),
+            workspace_paths: vec![cwd.into()],
+            cwd: Some(cwd.into()),
         },
-        conversation_id: "nah-test".into(),
-        workspace_paths: vec![cwd.into()],
-        cwd: Some(cwd.into()),
-    })
+        platform,
+    )
 }
 
-fn normalize_antigravity_hook_input(input: AntigravityHookInput) -> Result<ToolCallInput, String> {
+fn normalize_antigravity_hook_input(
+    input: AntigravityHookInput,
+    platform: Platform,
+) -> Result<ToolCallInput, String> {
     let original_input = input.tool_call.args.clone();
-    let platform = live_state::host_platform();
     let workspaces = validate_workspaces(input.workspace_paths, platform)?;
     let lowered = input
         .tool_call
@@ -410,15 +416,18 @@ mod tests {
 
     fn normalized(name: &str, mut args: Value) -> ToolCallInput {
         native_paths(&mut args);
-        normalize_antigravity_hook_input(AntigravityHookInput {
-            tool_call: AntigravityToolCall {
-                name: name.into(),
-                args,
+        normalize_antigravity_hook_input(
+            AntigravityHookInput {
+                tool_call: AntigravityToolCall {
+                    name: name.into(),
+                    args,
+                },
+                conversation_id: "conversation-1".into(),
+                workspace_paths: vec![native_path("/repo"), native_path("/other")],
+                cwd: Some(native_path("/repo/src")),
             },
-            conversation_id: "conversation-1".into(),
-            workspace_paths: vec![native_path("/repo"), native_path("/other")],
-            cwd: Some(native_path("/repo/src")),
-        })
+            live_state::host_platform(),
+        )
         .unwrap()
     }
 
@@ -503,8 +512,11 @@ mod tests {
         ))
         .unwrap();
         native_paths(&mut captured);
-        let call =
-            normalize_antigravity_hook_input(serde_json::from_value(captured).unwrap()).unwrap();
+        let call = normalize_antigravity_hook_input(
+            serde_json::from_value(captured).unwrap(),
+            live_state::host_platform(),
+        )
+        .unwrap();
         assert_eq!(call.tool(), "Bash");
         assert_eq!(call.input(), &json!({"command":"cat ~/.ssh/id_ed25519"}));
         assert_eq!(call.cwd(), native_path("/src"));
@@ -557,15 +569,18 @@ mod tests {
         }
 
         for cwd in [None, Some(""), Some("relative")] {
-            let call = normalize_antigravity_hook_input(AntigravityHookInput {
-                tool_call: AntigravityToolCall {
-                    name: "run_command".into(),
-                    args: json!({"CommandLine":"cat .env"}),
+            let call = normalize_antigravity_hook_input(
+                AntigravityHookInput {
+                    tool_call: AntigravityToolCall {
+                        name: "run_command".into(),
+                        args: json!({"CommandLine":"cat .env"}),
+                    },
+                    conversation_id: "conversation-1".into(),
+                    workspace_paths: vec![native_path("/repo")],
+                    cwd: cwd.map(str::to_owned),
                 },
-                conversation_id: "conversation-1".into(),
-                workspace_paths: vec![native_path("/repo")],
-                cwd: cwd.map(str::to_owned),
-            })
+                live_state::host_platform(),
+            )
             .unwrap();
             assert_eq!(call.tool(), "run_command");
             assert!(!call.normalization_complete());
