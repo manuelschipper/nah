@@ -1,15 +1,15 @@
 use effinterp_proto::{
-    CoverageLevel, Domain, ExecutionInputRole, ExecutionPhase, ExecutionSelector, ProvenanceRef,
-    RequestAssurance, ResourceExpr,
+    CoverageLevel, Domain, ExecutionContent, ExecutionInputReason, ExecutionInputRole,
+    ExecutionPhase, ExecutionSelector, ProvenanceRef, RequestAssurance, ResourceExpr,
 };
 
-use super::{PerlFailure, PerlImports, analyze, perl_boundary};
+use super::{
+    PerlFailure, PerlImports, PerlRequireSearch, analyze_perl_source, perl_boundary,
+    perl_module_file, record_perl_module_search,
+};
 use crate::SourcePurpose;
 use crate::builder::{KNOWN_DOMAINS, PlanBuilder};
-use crate::models::common::{
-    RuntimeSourceLanguage, boundary, code_execution, operand_effect, program_input_attrs,
-    runtime_searched_source,
-};
+use crate::models::common::{boundary, code_execution, operand_effect, program_input_attrs};
 use crate::models::{CommandModel, InvocationCtx};
 use crate::nest::SourceResolution;
 
@@ -49,7 +49,7 @@ impl CommandModel for Perl {
         ) {
             return;
         }
-        let launch = match Launch::parse(ctx) {
+        let mut launch = match Launch::parse(ctx) {
             Ok(launch) => launch,
             Err(PerlFailure::SourceBytes) => {
                 builder.note_saturated_at("max_source_bytes", None);
@@ -92,15 +92,41 @@ impl CommandModel for Perl {
                 &detail,
             );
         }
-        load_modules(builder, ctx, node, &launch);
+        load_modules(builder, ctx, &launch);
         // Startup options and library paths can replace builtin/import ownership.
         if let Some(name) = ["PERL5OPT", "PERL5LIB", "PERLLIB"].into_iter().find(|name| {
             ctx.environment_value(name).is_some_and(|value| {
                 !matches!(value, effinterp_proto::ResourceExpr::Literal { value } if value.is_empty())
             })
         }) {
-            perl_boundary(builder, node, &format!("Perl {name} startup selection is not modeled"));
-            return;
+            let boundary = format!("Perl {name} startup selection is not modeled");
+            if name == "PERL5OPT"
+                || launch.unsupported.is_some()
+                || launch.modules.iter().any(|(module, _)| *module != "lib")
+                || !matches!(ctx.environment_value(name), Some(ResourceExpr::Literal { .. }))
+            {
+                perl_boundary(builder, node, &boundary);
+                return;
+            }
+            launch.search_boundary = Some(boundary);
+        }
+        if let Some(boundary) = launch.search_boundary.take() {
+            let directories = launch
+                .libraries
+                .iter()
+                .rev()
+                .copied()
+                .map(str::to_string)
+                .chain(inherited_module_directories(ctx, &launch))
+                .collect::<Vec<_>>();
+            if launch.modules.iter().any(|(module, _)| *module != "lib") || directories.is_empty() {
+                launch.unsupported.get_or_insert(boundary);
+            } else {
+                launch.imports.require_search = Some(PerlRequireSearch {
+                    directories,
+                    boundary,
+                });
+            }
         }
         // The configuration preamble replaces the implicit script, while
         // explicit -e/-E code still supplies a program.
@@ -139,11 +165,12 @@ impl CommandModel for Perl {
                     &launch,
                     launch.operands + usize::from(script.is_some()),
                 );
-                analyze(
+                analyze_perl_source(
                     builder,
                     ctx.nest,
                     source,
                     ctx.cwd,
+                    ctx.runtime_cwd,
                     Some(source_node),
                     &launch.imports,
                     ctx.depth,
@@ -192,11 +219,12 @@ impl CommandModel for Perl {
                     },
                     &[node, argument],
                 );
-                analyze(
+                analyze_perl_source(
                     builder,
                     ctx.nest,
                     &source,
                     ctx.cwd,
+                    ctx.runtime_cwd,
                     Some(source_node),
                     &launch.imports,
                     ctx.depth,
@@ -261,11 +289,12 @@ impl CommandModel for Perl {
             .join("\n");
         input_operands(builder, ctx, node, &launch, launch.operands);
         if launch.literal_substitution().is_none() {
-            analyze(
+            analyze_perl_source(
                 builder,
                 ctx.nest,
                 &source,
                 ctx.cwd,
+                ctx.runtime_cwd,
                 Some(source_node),
                 &launch.imports,
                 ctx.depth,
@@ -283,48 +312,68 @@ impl CommandModel for Perl {
 /// source is not read as Perl, so it is recorded as code the launch runs. A
 /// module found in none of them comes from the installed directories, which
 /// this search does not cover.
-fn load_modules(
-    builder: &mut PlanBuilder,
-    ctx: &InvocationCtx,
-    node: ProvenanceRef,
-    launch: &Launch<'_>,
-) {
-    // Perl reads PERLLIB only when PERL5LIB is not set.
+fn load_modules(builder: &mut PlanBuilder, ctx: &InvocationCtx, launch: &Launch<'_>) {
+    // An unknown startup option can install earlier search directories.
+    if launch.unknown_include
+        || ctx.environment_value("PERL5OPT").is_some_and(
+            |value| !matches!(value, ResourceExpr::Literal { value } if value.is_empty()),
+        )
+    {
+        return;
+    }
+    let inherited = inherited_module_directories(ctx, launch);
+    for (module, libraries) in &launch.modules {
+        let directories = launch.libraries[..*libraries]
+            .iter()
+            .rev()
+            .copied()
+            .chain(inherited.iter().map(String::as_str));
+        let mut input = ctx.nest.source_input(
+            builder,
+            module,
+            SourcePurpose::DependencySource,
+            ExecutionContent::Unobserved {
+                reason: ExecutionInputReason::ResolverUnavailable,
+            },
+            &builder.current_execution_component(),
+        );
+        input.role = ExecutionInputRole::UnexpectedSelected;
+        input.phase = ExecutionPhase::Preload;
+        input.selector = ExecutionSelector::RuntimeOption {
+            option: "-M".into(),
+        };
+        record_perl_module_search(
+            builder,
+            ctx.nest,
+            ctx.runtime_cwd,
+            module,
+            &perl_module_file(module),
+            directories,
+            input,
+        );
+    }
+}
+
+/// Explicit include directories precede inherited Perl library paths.
+/// PERLLIB is used only when PERL5LIB is unset.
+fn inherited_module_directories(ctx: &InvocationCtx<'_>, launch: &Launch<'_>) -> Vec<String> {
     let library = ["PERL5LIB", "PERLLIB"]
         .into_iter()
         .find_map(|name| ctx.environment_value(name));
-    let mut inherited = launch.include.clone();
-    if let Some(ResourceExpr::Literal { value }) = &library {
-        inherited.extend(value.split(':').filter(|directory| !directory.is_empty()));
-    }
-    for (module, libraries) in &launch.modules {
-        let directories: Vec<_> = launch.libraries[..*libraries]
-            .iter()
-            .rev()
-            .chain(&inherited)
-            .collect();
-        if directories.is_empty() {
-            continue;
-        }
-        let file = format!("{}.pm", module.replace("::", "/"));
-        runtime_searched_source(
-            builder,
-            ctx,
-            node,
-            module,
-            directories
-                .iter()
-                .map(|directory| format!("{directory}/{file}"))
-                .collect(),
-            ExecutionInputRole::UnexpectedSelected,
-            ExecutionPhase::Preload,
-            ExecutionSelector::RuntimeOption {
-                option: "-M".into(),
-            },
-            RuntimeSourceLanguage::Opaque,
-            false,
+    let mut inherited = launch
+        .include
+        .iter()
+        .map(|directory| (*directory).to_string())
+        .collect::<Vec<_>>();
+    if let Some(ResourceExpr::Literal { value }) = library {
+        inherited.extend(
+            value
+                .split(':')
+                .filter(|directory| !directory.is_empty())
+                .map(str::to_string),
         );
     }
+    inherited
 }
 
 /// The files the implicit `-n`/`-p` input loop reads and `-i` rewrites in
@@ -454,6 +503,7 @@ struct Launch<'a> {
     configuration: bool,
     compile_only: bool,
     unsupported: Option<String>,
+    search_boundary: Option<String>,
     operands: usize,
     in_place: Option<&'a str>,
     loop_input: bool,
@@ -461,6 +511,7 @@ struct Launch<'a> {
     imports: PerlImports,
     /// `-I` directories, in order.
     include: Vec<&'a str>,
+    unknown_include: bool,
     /// Directories `-Mlib=DIR` and `-M'lib DIR'` add, in order.
     libraries: Vec<&'a str>,
     /// Modules named by `-M` and `-m`, in order, each with how many of
@@ -487,6 +538,7 @@ impl<'a> Launch<'a> {
             && self.print_input
             && self.in_place.is_some()
             && self.modules.is_empty()
+            && self.imports.require_search.is_none()
             && !source.contains(['$', '@']))
         .then(|| crate::models::literal_substitution::parse(source))
         .flatten()
@@ -592,7 +644,7 @@ impl<'a> Launch<'a> {
                         }
                     }
                     'I' => {
-                        launch.unsupported =
+                        launch.search_boundary =
                             Some("Perl -I module search path is not modeled".into());
                         let mut directory = Some(&word[offset + 2..]);
                         if word[offset + 2..].is_empty() {
@@ -601,6 +653,10 @@ impl<'a> Launch<'a> {
                                 return Err("Perl -I directory is missing".into());
                             }
                             directory = ctx.argv[i].as_literal();
+                        }
+                        if directory.is_none_or(str::is_empty) {
+                            launch.unknown_include = true;
+                            launch.unsupported = launch.search_boundary.clone();
                         }
                         launch.include.extend(directory);
                         break;
@@ -651,18 +707,28 @@ impl<'a> Launch<'a> {
                             // Only plain directory names are read. One
                             // list is stored last first, because the search
                             // reads `libraries` backwards.
+                            let mut literal_lib =
+                                name == "lib" && !value.starts_with('-') && flag == 'M';
                             if name == "lib" && !value.starts_with('-') {
-                                launch.libraries.extend(
-                                    list.split([',', ' '])
-                                        .rev()
-                                        .map(|directory| directory.trim_matches(['"', '\'']))
-                                        .filter(|directory| {
-                                            !directory.is_empty()
-                                                && !directory.contains(['$', '@', '(', ')', '`'])
-                                        }),
-                                );
+                                for directory in list
+                                    .split([',', ' '])
+                                    .rev()
+                                    .map(|directory| directory.trim_matches(['"', '\'']))
+                                {
+                                    if directory.is_empty()
+                                        || directory.contains(['$', '@', '(', ')', '`'])
+                                    {
+                                        literal_lib = false;
+                                        launch.unknown_include = true;
+                                    } else {
+                                        launch.libraries.push(directory);
+                                    }
+                                }
                             }
-                            if let Err(detail) = launch.imports.add(value, flag == 'M') {
+                            if literal_lib {
+                                launch.search_boundary =
+                                    Some("Perl module import \"lib\" is not modeled".into());
+                            } else if let Err(detail) = launch.imports.add(value, flag == 'M') {
                                 launch.unsupported = Some(detail);
                             }
                         }

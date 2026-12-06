@@ -3494,6 +3494,269 @@ fn dependency_input<'a>(
         .unwrap_or_else(|| panic!("missing dependency input {specifier}"))
 }
 
+fn analyze_with_unknown_runtime_cwd(subject: Subject) -> effinterp_proto::Plan {
+    // Engine::analyze treats an absent shell cwd as a repository root; an
+    // explicitly absent runtime namespace is different.
+    let plan = Engine::new()
+        .with_causality_detail(true)
+        .with_resolver(Box::new(RuntimeResolver::new(&[])))
+        .analyze_with_cwds(&subject, None, None)
+        .unwrap();
+    effinterp_proto::validate_plan(&plan).unwrap();
+    plan
+}
+
+/// A written module must have exact selection evidence and a read supplying
+/// code execution, not merely a path mentioned by an unobserved import.
+fn assert_written_module_code(plan: &effinterp_proto::Plan, path: &str, expected: bool) {
+    let selected = plan.execution_graph.nodes.iter().any(|node| {
+        node.selected_source_path() == Some(path)
+            && node.input.as_ref().is_some_and(|input| {
+                input.assurance == ExecutionAssurance::Exact
+                    && input.content
+                        == ExecutionContent::Unobserved {
+                            reason: effinterp_proto::ExecutionInputReason::Stale,
+                        }
+            })
+    });
+    assert_eq!(
+        selected, expected,
+        "{path}: {:?}",
+        plan.execution_graph.nodes
+    );
+    let code_read = plan.effects.iter().any(|read| {
+        read.operation.as_str() == "filesystem.read"
+            && effinterp_proto::display_resource(&read.resource) == format!("fs:{path}")
+            && read.attributes.get("access_purpose")
+                == Some(&effinterp_proto::AttrValue::String("program_input".into()))
+            && plan.effects.iter().any(|execution| {
+                execution.operation.as_str() == "process.code_execution"
+                    && execution.provenance == read.provenance
+                    && execution.attributes.get("source")
+                        == Some(&effinterp_proto::AttrValue::String("file".into()))
+            })
+    });
+    assert_eq!(code_read, expected, "{path}: {:?}", plan.effects);
+}
+
+#[test]
+fn python_written_module_requires_an_established_import_winner() {
+    // The write has a definite name but unknown bytes. Only import forms
+    // that actually select that file may give its bytes to the interpreter.
+    for (path, code, files, expected) in [
+        ("helper.py", "import helper", &[][..], true),
+        ("helper.py", "from helper import value", &[][..], true),
+        (
+            "helper.py",
+            "import importlib; importlib.import_module(\"helper\")",
+            &[][..],
+            true,
+        ),
+        ("helper.py", "__import__(\"helper\")", &[][..], true),
+        (
+            "helper.py",
+            "import builtins; builtins.__import__(\"helper\")",
+            &[][..],
+            true,
+        ),
+        (
+            "settings/helper.py",
+            "import settings.helper",
+            &[("/w/settings/__init__.py", "pass")][..],
+            true,
+        ),
+        (
+            "settings/helper.py",
+            "from settings import helper",
+            &[("/w/settings/__init__.py", "pass")][..],
+            true,
+        ),
+        (
+            "settings/helper.py",
+            "from settings.helper import value",
+            &[("/w/settings/__init__.py", "pass")][..],
+            true,
+        ),
+        (
+            "settings/helper.py",
+            "from settings import helper",
+            &[][..],
+            true,
+        ),
+        (
+            "settings/helper.py",
+            "from settings import helper",
+            &[("/w/settings/__init__.py", "helper = 1")][..],
+            false,
+        ),
+        (
+            "settings/helper.py",
+            "from settings import helper",
+            &[("/w/settings/__init__.py", "def __getattr__(name): return 1")][..],
+            false,
+        ),
+        (
+            "helper.py",
+            "import helper",
+            &[("/w/helper/__init__.py", "pass")][..],
+            false,
+        ),
+        (
+            "helper.py",
+            "import helper",
+            &[("/w/helper.so", "native")][..],
+            false,
+        ),
+        ("helper.py", "def unused(): import helper", &[][..], false),
+        ("helper.py", "if False: import helper", &[][..], false),
+        ("pathlib.py", "import pathlib", &[][..], false),
+    ] {
+        let plan = analyze(
+            Subject::Shell {
+                source: format!("echo \"$MODULE_BYTES\" > {path} && python3 -S -c '{code}'"),
+                cwd: Some("/w".into()),
+                context: Default::default(),
+            },
+            RuntimeResolver::new(files),
+        );
+        assert_written_module_code(&plan, &format!("/w/{path}"), expected);
+    }
+
+    // An unresolved earlier candidate or native suffix prevents an exact
+    // selection; a known root that loses to an earlier file does too.
+    for resolver in [
+        {
+            let mut resolver = RuntimeResolver::new(&[]);
+            resolver.refused = Some((
+                "/w/helper/__init__.so".into(),
+                UnavailableReason::PermissionDenied,
+            ));
+            resolver
+        },
+        {
+            let mut resolver = RuntimeResolver::new(&[]);
+            resolver.python_suffixes = None;
+            resolver
+        },
+        RuntimeResolver::new(&[("/w/helper.py", "pass")]),
+    ] {
+        let plan = analyze(
+            Subject::Shell {
+                source: "echo \"$MODULE_BYTES\" > /lib/helper.py && PYTHONPATH=/lib python3 -S -c 'import helper'".into(),
+                cwd: Some("/w".into()),
+                context: Default::default(),
+            },
+            resolver,
+        );
+        assert_written_module_code(&plan, "/lib/helper.py", false);
+    }
+
+    let written_first = analyze(
+        Subject::Shell {
+            source: "echo \"$MODULE_BYTES\" > helper.py && PYTHONPATH=/lib python3 -S -c 'import helper'".into(),
+            cwd: Some("/w".into()),
+            context: Default::default(),
+        },
+        RuntimeResolver::new(&[("/lib/helper.py", "pass")]),
+    );
+    assert_written_module_code(&written_first, "/w/helper.py", true);
+    assert!(
+        !written_first
+            .execution_graph
+            .nodes
+            .iter()
+            .any(|node| { node.selected_source_path() == Some("/lib/helper.py") })
+    );
+
+    let unknown_cwd = analyze_with_unknown_runtime_cwd(Subject::Shell {
+        source: "echo \"$MODULE_BYTES\" > /lib/helper.py && PYTHONPATH=/lib python3 -S -c 'import helper'".into(),
+        cwd: None,
+        context: Default::default(),
+    });
+    assert_written_module_code(&unknown_cwd, "/lib/helper.py", false);
+
+    // A later launch gets its own import search, not the former file's
+    // cached source from a preceding launch.
+    let replaced = analyze(
+        Subject::Shell {
+            source: "python3 -S -c 'import helper'; echo \"$MODULE_BYTES\" > helper.py && python3 -S -c 'import helper'".into(),
+            cwd: Some("/w".into()),
+            context: Default::default(),
+        },
+        RuntimeResolver::new(&[("/w/helper.py", "pass")]),
+    );
+    assert_written_module_code(&replaced, "/w/helper.py", true);
+}
+
+#[test]
+fn perl_written_module_selection_follows_the_launch_search() {
+    for (launcher, expected) in [
+        ("perl -I. -e 'require Sample'", true),
+        ("perl -I. -e 'require \"Sample.pm\"'", true),
+        ("perl -I. -e 'do \"Sample.pm\"'", true),
+        ("perl -e 'require \"./Sample.pm\"'", true),
+        ("perl -e 'do \"./Sample.pm\"'", true),
+        ("perl -I. -MSample -e 1", true),
+        ("perl -I/w -I. -MSample -e 1", false),
+        ("perl -I/w -I. -e 'require Sample'", false),
+        ("perl -I. -e 'sub unused { require Sample; }'", false),
+    ] {
+        let plan = analyze(
+            Subject::Shell {
+                source: format!("cd sub && echo \"$MODULE_BYTES\" > Sample.pm && {launcher}"),
+                cwd: Some("/w".into()),
+                context: Default::default(),
+            },
+            RuntimeResolver::new(&[("/w/Sample.pm", "1;")]),
+        );
+        assert_written_module_code(&plan, "/w/sub/Sample.pm", expected);
+    }
+
+    for launcher in [
+        "perl -I. -e 'require Sample::Tools'",
+        "perl -I. -MSample::Tools -e 1",
+    ] {
+        let plan = analyze(
+            Subject::Shell {
+                source: format!("echo \"$MODULE_BYTES\" > Sample/Tools.pm && {launcher}"),
+                cwd: Some("/w".into()),
+                context: Default::default(),
+            },
+            RuntimeResolver::new(&[]),
+        );
+        assert_written_module_code(&plan, "/w/Sample/Tools.pm", true);
+    }
+
+    for (launcher, expected) in [
+        ("perl -Irelative -I/w -MSample -e 1", false),
+        ("perl -Irelative -I/w -e 'require Sample'", false),
+        ("perl -I/w -Irelative -MSample -e 1", true),
+        ("perl -I/w -Irelative -e 'require Sample'", true),
+    ] {
+        let plan = analyze_with_unknown_runtime_cwd(Subject::Shell {
+            source: format!("echo \"$MODULE_BYTES\" > /w/Sample.pm && {launcher}"),
+            cwd: None,
+            context: Default::default(),
+        });
+        assert_written_module_code(&plan, "/w/Sample.pm", expected);
+    }
+
+    // A harmless observed module is still selected at the launch's cwd,
+    // not the shell's original cwd.
+    let plan = analyze(
+        Subject::Shell {
+            source: "cd sub && perl -I. -e 'require Sample'".into(),
+            cwd: Some("/w".into()),
+            context: Default::default(),
+        },
+        RuntimeResolver::new(&[("/w/Sample.pm", "1;"), ("/w/sub/Sample.pm", "2;")]),
+    );
+    assert_eq!(
+        dependency_input(&plan, "Sample").0,
+        Some("/w/sub/Sample.pm")
+    );
+}
+
 struct SharedResolver(Arc<Mutex<RuntimeResolver>>);
 
 impl SourceResolver for SharedResolver {

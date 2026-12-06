@@ -113,10 +113,16 @@ impl PythonWalker<'_, '_> {
             "eval" | "exec" => self.model_eval_or_exec(&name, call, span),
             "runpy.run_path" => self.model_run_path(&name, call, span),
             // A literal module name is an ordinary import, not dynamic code.
-            "__import__"
+            "__import__" | "builtins.__import__" | "importlib.import_module"
                 if call.keywords.is_empty()
                     && call.args.len() == 1
-                    && call.args.first().and_then(str_literal).is_some() => {}
+                    && call.args.first().and_then(str_literal).is_some() =>
+            {
+                let module = str_literal(&call.args[0]).expect("literal import name");
+                if !module.starts_with('.') {
+                    self.import_python_module(&module, &[], span);
+                }
+            }
             // Compiling literal source runs nothing; running the code object
             // is the `exec`/`eval` that receives it.
             "compile" if literal_compile_source(call).is_some() => {}

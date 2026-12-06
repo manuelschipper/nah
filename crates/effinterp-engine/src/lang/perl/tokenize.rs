@@ -61,6 +61,7 @@ fn compile_time_word(text: &str) -> bool {
 pub(super) fn tokenize(
     source: &str,
     max_bytes: usize,
+    bareword_require: bool,
     env: &mut impl FnMut(&str) -> Option<String>,
 ) -> Result<(Vec<PerlToken>, Option<String>), PerlFailure> {
     if source.starts_with("#!") {
@@ -191,9 +192,13 @@ pub(super) fn tokenize(
                 .find(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != ':')
                 .unwrap_or(rest.len());
             let name = &rest[..end];
-            // `require "FILE"` loads a file when the statement runs; a
-            // bareword module can change what the program means.
-            let loads_file = name == "require" && rest[end..].trim_start().starts_with(['"', '\'']);
+            // A bareword require loads a module at run time, through the
+            // launcher search. Without that search, keep the existing refusal.
+            let argument = rest[end..].trim_start();
+            let loads_file = name == "require"
+                && (argument.starts_with(['"', '\''])
+                    || bareword_require
+                        && argument.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_'));
             if !loads_file
                 && matches!(
                     name,

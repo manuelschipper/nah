@@ -1105,16 +1105,16 @@ fn python_import_search(
     launch_root: Option<&str>,
 ) -> PythonImportSearch {
     let mut roots = Vec::new();
-    if !controls.safe_path
-        && let Some(cwd) = launch_root
-    {
-        roots.push(cwd.to_string());
+    if !controls.safe_path {
+        // A relative entry with no runtime cwd cannot be observed. Keep it
+        // in order rather than claiming a later PYTHONPATH file wins.
+        roots.push(launch_root.unwrap_or(".").to_string());
     }
     if !controls.isolated
         && !controls.ignore_environment
         && let Some(ResourceExpr::Literal { value }) = ctx.environment_value("PYTHONPATH")
     {
-        roots.extend(python_path_entries(&value, ctx.runtime_cwd));
+        roots.extend(python_path_entries(&value, ctx.runtime_cwd.or(Some("."))));
     }
     PythonImportSearch::new(roots, ctx.argv[0].as_literal().map(str::to_string), None)
 }

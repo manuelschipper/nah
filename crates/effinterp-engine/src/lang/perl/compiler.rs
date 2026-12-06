@@ -92,6 +92,11 @@ pub(super) enum PerlPendingStep {
     /// `do FILE` or `require FILE`: the file at this path is read and run as
     /// Perl.
     Load(String),
+    /// A file selected through the established @INC search at run time.
+    SearchLoad {
+        specifier: String,
+        file: String,
+    },
 }
 
 /// The program's steps and transfers, and why each refused statement was refused.
