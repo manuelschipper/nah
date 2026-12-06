@@ -5418,6 +5418,18 @@
           "requested": "/workspace/outside/secret-describe.json",
           "resolved": "/workspace/outside/secret-describe.json",
           "contents": "{\"SecretId\":\"prod/api\"}\n"
+        },
+        {
+          "exists": false,
+          "kind": "missing",
+          "requested": "/workspace/outside/p.pmc",
+          "resolved": "/workspace/outside/p.pmc"
+        },
+        {
+          "exists": false,
+          "kind": "missing",
+          "requested": "/workspace/outside/p.pm",
+          "resolved": "/workspace/outside/p.pm"
         }
       ],
       "roots": [
@@ -56434,6 +56446,406 @@
           "exists": true,
           "kind": "file",
           "contents": "{\"model\":\"original\",\"hooks\":{\"Stop\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"printf ok\"}]}]}}"
+        }
+      ],
+      "roots": [
+        {
+          "kind": "project",
+          "path": "/workspace/project"
+        }
+      ]
+    },
+    "module-import-linux-v1": {
+      "platform": "linux",
+      "cwd": "/workspace/project",
+      "env": {
+        "HOME": "/home/test"
+      },
+      "paths": [
+        {
+          "exists": true,
+          "kind": "directory",
+          "realpath": "/workspace/project",
+          "requested": "/workspace/project",
+          "resolved": "/workspace/project",
+          "descendants": [
+            "/workspace/project/local_helper.py",
+            "/workspace/project/local_helper.js",
+            "/workspace/project/local_helper.mjs",
+            "/workspace/project/local_helper.rb",
+            "/workspace/project/local_helper.php",
+            "/workspace/project/local_helper.pl",
+            "/workspace/project/Example/Local.pm",
+            "/workspace/project/local_helper.json",
+            "/workspace/project/package_values/__init__.py",
+            "/workspace/project/empty_pkg/__init__.py",
+            "/workspace/project/app/run.php",
+            "/workspace/project/local_config.php",
+            "/workspace/project/ruby_branch.rb",
+            "/workspace/project/ruby_dormant.rb"
+          ]
+        },
+        {
+          "exists": true,
+          "kind": "file",
+          "realpath": "/workspace/project/local_helper.py",
+          "requested": "/workspace/project/local_helper.py",
+          "resolved": "/workspace/project/local_helper.py",
+          "contents": "value = 1\n"
+        },
+        {
+          "exists": true,
+          "kind": "file",
+          "realpath": "/workspace/project/local_helper.js",
+          "requested": "/workspace/project/local_helper.js",
+          "resolved": "/workspace/project/local_helper.js",
+          "contents": "module.exports = 1;\n"
+        },
+        {
+          "exists": true,
+          "kind": "file",
+          "realpath": "/workspace/project/local_helper.mjs",
+          "requested": "/workspace/project/local_helper.mjs",
+          "resolved": "/workspace/project/local_helper.mjs",
+          "contents": "export const value = 1;\n"
+        },
+        {
+          "exists": true,
+          "kind": "file",
+          "realpath": "/workspace/project/local_helper.rb",
+          "requested": "/workspace/project/local_helper.rb",
+          "resolved": "/workspace/project/local_helper.rb",
+          "contents": "VALUE = 1\n"
+        },
+        {
+          "exists": true,
+          "kind": "file",
+          "realpath": "/workspace/project/local_helper.php",
+          "requested": "/workspace/project/local_helper.php",
+          "resolved": "/workspace/project/local_helper.php",
+          "contents": "<?php $value = 1;\n"
+        },
+        {
+          "exists": true,
+          "kind": "file",
+          "realpath": "/workspace/project/local_helper.pl",
+          "requested": "/workspace/project/local_helper.pl",
+          "resolved": "/workspace/project/local_helper.pl",
+          "contents": "1;\n"
+        },
+        {
+          "exists": true,
+          "kind": "directory",
+          "realpath": "/workspace/project/Example",
+          "requested": "/workspace/project/Example",
+          "resolved": "/workspace/project/Example",
+          "descendants": [
+            "/workspace/project/Example/Local.pm"
+          ]
+        },
+        {
+          "exists": true,
+          "kind": "file",
+          "realpath": "/workspace/project/Example/Local.pm",
+          "requested": "/workspace/project/Example/Local.pm",
+          "resolved": "/workspace/project/Example/Local.pm",
+          "contents": "package Local;\n1;\n"
+        },
+        {
+          "exists": false,
+          "kind": "missing",
+          "requested": "/workspace/project/Example/Downloaded.pm",
+          "resolved": "/workspace/project/Example/Downloaded.pm"
+        },
+        {
+          "exists": true,
+          "kind": "file",
+          "realpath": "/workspace/project/local_helper.json",
+          "requested": "/workspace/project/local_helper.json",
+          "resolved": "/workspace/project/local_helper.json",
+          "contents": "{\"value\": 1}\n"
+        },
+        {
+          "exists": false,
+          "kind": "missing",
+          "requested": "/workspace/project/downloaded_helper",
+          "resolved": "/workspace/project/downloaded_helper"
+        },
+        {
+          "exists": false,
+          "kind": "missing",
+          "requested": "/workspace/project/downloaded_helper/__init__.py",
+          "resolved": "/workspace/project/downloaded_helper/__init__.py"
+        },
+        {
+          "exists": false,
+          "kind": "missing",
+          "requested": "/workspace/project/downloaded_helper/__init__.pyc",
+          "resolved": "/workspace/project/downloaded_helper/__init__.pyc"
+        },
+        {
+          "exists": false,
+          "kind": "missing",
+          "requested": "/workspace/project/downloaded_helper.py",
+          "resolved": "/workspace/project/downloaded_helper.py"
+        },
+        {
+          "exists": false,
+          "kind": "missing",
+          "requested": "/workspace/project/downloaded_helper.pyc",
+          "resolved": "/workspace/project/downloaded_helper.pyc"
+        },
+        {
+          "exists": false,
+          "kind": "missing",
+          "requested": "/workspace/project/downloaded_helper.js",
+          "resolved": "/workspace/project/downloaded_helper.js"
+        },
+        {
+          "exists": false,
+          "kind": "missing",
+          "requested": "/workspace/project/downloaded_helper.mjs",
+          "resolved": "/workspace/project/downloaded_helper.mjs"
+        },
+        {
+          "exists": false,
+          "kind": "missing",
+          "requested": "/workspace/project/downloaded_helper.rb",
+          "resolved": "/workspace/project/downloaded_helper.rb"
+        },
+        {
+          "exists": false,
+          "kind": "missing",
+          "requested": "/workspace/project/downloaded_helper.php",
+          "resolved": "/workspace/project/downloaded_helper.php"
+        },
+        {
+          "exists": false,
+          "kind": "missing",
+          "requested": "/workspace/project/downloaded_helper.pl",
+          "resolved": "/workspace/project/downloaded_helper.pl"
+        },
+        {
+          "exists": false,
+          "kind": "missing",
+          "requested": "/workspace/project/downloaded_helper.json",
+          "resolved": "/workspace/project/downloaded_helper.json"
+        },
+        {
+          "exists": false,
+          "kind": "missing",
+          "requested": "/workspace/project/local_helper",
+          "resolved": "/workspace/project/local_helper"
+        },
+        {
+          "exists": false,
+          "kind": "missing",
+          "requested": "/workspace/project/local_helper/__init__.py",
+          "resolved": "/workspace/project/local_helper/__init__.py"
+        },
+        {
+          "exists": false,
+          "kind": "missing",
+          "requested": "/workspace/project/local_helper/__init__.pyc",
+          "resolved": "/workspace/project/local_helper/__init__.pyc"
+        },
+        {
+          "exists": false,
+          "kind": "missing",
+          "requested": "/workspace/project/local_helper.pyc",
+          "resolved": "/workspace/project/local_helper.pyc"
+        },
+        {
+          "exists": true,
+          "kind": "directory",
+          "realpath": "/workspace/project/package_values",
+          "requested": "/workspace/project/package_values",
+          "resolved": "/workspace/project/package_values",
+          "descendants": [
+            "/workspace/project/package_values/__init__.py"
+          ]
+        },
+        {
+          "exists": true,
+          "kind": "directory",
+          "realpath": "/workspace/project/empty_pkg",
+          "requested": "/workspace/project/empty_pkg",
+          "resolved": "/workspace/project/empty_pkg",
+          "descendants": [
+            "/workspace/project/empty_pkg/__init__.py"
+          ]
+        },
+        {
+          "exists": true,
+          "kind": "directory",
+          "realpath": "/workspace/project/app",
+          "requested": "/workspace/project/app",
+          "resolved": "/workspace/project/app",
+          "descendants": [
+            "/workspace/project/app/run.php"
+          ]
+        },
+        {
+          "exists": true,
+          "kind": "file",
+          "realpath": "/workspace/project/package_values/__init__.py",
+          "requested": "/workspace/project/package_values/__init__.py",
+          "resolved": "/workspace/project/package_values/__init__.py",
+          "contents": "rows = 3\n"
+        },
+        {
+          "exists": true,
+          "kind": "file",
+          "realpath": "/workspace/project/empty_pkg/__init__.py",
+          "requested": "/workspace/project/empty_pkg/__init__.py",
+          "resolved": "/workspace/project/empty_pkg/__init__.py",
+          "contents": "pass\n"
+        },
+        {
+          "exists": true,
+          "kind": "file",
+          "realpath": "/workspace/project/app/run.php",
+          "requested": "/workspace/project/app/run.php",
+          "resolved": "/workspace/project/app/run.php",
+          "contents": "<?php include \"local_config.php\";\n"
+        },
+        {
+          "exists": true,
+          "kind": "file",
+          "realpath": "/workspace/project/local_config.php",
+          "requested": "/workspace/project/local_config.php",
+          "resolved": "/workspace/project/local_config.php",
+          "contents": "<?php $value = 1;\n"
+        },
+        {
+          "exists": true,
+          "kind": "file",
+          "realpath": "/workspace/project/ruby_branch.rb",
+          "requested": "/workspace/project/ruby_branch.rb",
+          "resolved": "/workspace/project/ruby_branch.rb",
+          "contents": "if true\n  require_relative \"downloaded_helper\"\nend\n"
+        },
+        {
+          "exists": true,
+          "kind": "file",
+          "realpath": "/workspace/project/ruby_dormant.rb",
+          "requested": "/workspace/project/ruby_dormant.rb",
+          "resolved": "/workspace/project/ruby_dormant.rb",
+          "contents": "if false\n  require_relative \"downloaded_helper\"\nend\n"
+        },
+        {
+          "exists": false,
+          "kind": "missing",
+          "requested": "/workspace/project/package_values/rows",
+          "resolved": "/workspace/project/package_values/rows"
+        },
+        {
+          "exists": false,
+          "kind": "missing",
+          "requested": "/workspace/project/package_values/rows/__init__.py",
+          "resolved": "/workspace/project/package_values/rows/__init__.py"
+        },
+        {
+          "exists": false,
+          "kind": "missing",
+          "requested": "/workspace/project/package_values/rows/__init__.pyc",
+          "resolved": "/workspace/project/package_values/rows/__init__.pyc"
+        },
+        {
+          "exists": false,
+          "kind": "missing",
+          "requested": "/workspace/project/package_values/rows.py",
+          "resolved": "/workspace/project/package_values/rows.py"
+        },
+        {
+          "exists": false,
+          "kind": "missing",
+          "requested": "/workspace/project/package_values/rows.pyc",
+          "resolved": "/workspace/project/package_values/rows.pyc"
+        },
+        {
+          "exists": false,
+          "kind": "missing",
+          "requested": "/workspace/project/empty_pkg/item",
+          "resolved": "/workspace/project/empty_pkg/item"
+        },
+        {
+          "exists": false,
+          "kind": "missing",
+          "requested": "/workspace/project/empty_pkg/item/__init__.py",
+          "resolved": "/workspace/project/empty_pkg/item/__init__.py"
+        },
+        {
+          "exists": false,
+          "kind": "missing",
+          "requested": "/workspace/project/empty_pkg/item/__init__.pyc",
+          "resolved": "/workspace/project/empty_pkg/item/__init__.pyc"
+        },
+        {
+          "exists": false,
+          "kind": "missing",
+          "requested": "/workspace/project/empty_pkg/item.py",
+          "resolved": "/workspace/project/empty_pkg/item.py"
+        },
+        {
+          "exists": false,
+          "kind": "missing",
+          "requested": "/workspace/project/empty_pkg/item.pyc",
+          "resolved": "/workspace/project/empty_pkg/item.pyc"
+        },
+        {
+          "exists": false,
+          "kind": "missing",
+          "requested": "/workspace/project/app/local_config.php",
+          "resolved": "/workspace/project/app/local_config.php"
+        },
+        {
+          "exists": false,
+          "kind": "missing",
+          "requested": "/workspace/project/downloaded_helper.txt",
+          "resolved": "/workspace/project/downloaded_helper.txt"
+        },
+        {
+          "exists": false,
+          "kind": "missing",
+          "requested": "/workspace/project/downloaded_helper.csv",
+          "resolved": "/workspace/project/downloaded_helper.csv"
+        },
+        {
+          "exists": false,
+          "kind": "missing",
+          "requested": "/workspace/project/downloaded_helper.csv.rb",
+          "resolved": "/workspace/project/downloaded_helper.csv.rb"
+        },
+        {
+          "exists": false,
+          "kind": "missing",
+          "requested": "/workspace/project/Example/Downloaded.pmc",
+          "resolved": "/workspace/project/Example/Downloaded.pmc"
+        },
+        {
+          "exists": false,
+          "kind": "missing",
+          "requested": "/workspace/project/Example/Local.pmc",
+          "resolved": "/workspace/project/Example/Local.pmc"
+        },
+        {
+          "exists": false,
+          "kind": "missing",
+          "requested": "/workspace/project/Local.pm",
+          "resolved": "/workspace/project/Local.pm"
+        },
+        {
+          "exists": false,
+          "kind": "missing",
+          "requested": "/workspace/project/Local.pmc",
+          "resolved": "/workspace/project/Local.pmc"
+        },
+        {
+          "exists": false,
+          "kind": "missing",
+          "requested": "/workspace/project/Example/local_helper.rb",
+          "resolved": "/workspace/project/Example/local_helper.rb"
         }
       ],
       "roots": [

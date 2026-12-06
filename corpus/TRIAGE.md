@@ -1096,26 +1096,19 @@ Accepted limitations with no corpus row that asserts a desired block.
   own boundary. A printed value built by interpolation (`print "k=$k"` of a
   line read from a file) carries no flow to the output, so it delegates when
   piped to an upload, while `print <$f>` blocks.
-- A Perl module or file loaded through a search this model does not make.
-  `perl -I. -Mp`, `perl -Mlib=. -Mp`, `PERL5LIB=. perl -Mp`, `do "./p.pl"`
-  and `require "./p.pm"` on a downloaded file block
-  (`exec-remote.curl-output-perl-module-include`,
-  `exec-remote.curl-output-perl-module-lib-option`,
-  `exec-remote.curl-output-perl-do-file`): the launcher searches the `-I`,
-  `PERL5LIB` and `PERLLIB` directories, and the literal directories of an
-  earlier `-Mlib=DIR` or `-M'lib DIR'`, for a `-M` module (`load_modules` in
-  `crates/effinterp-engine/src/lang/perl/launcher.rs`), and a `do` or
-  `require` of a path that names a directory reads and runs that file. Still
-  delegating, each with a `dynamic_source` boundary and no read or
-  file-sourced `process.code_execution`: `use lib "."; use p;` inside the
-  program (the frontend has no invocation context for the search), a
-  `-Mlib=` directory that is not a plain name (`-Mlib=$D`), `do
-  "p.pl"` and `require "p.pm"` without a directory (searched in `@INC`), and
-  a module in the working directory under `PERL_USE_UNSAFE_INC=1` or a Perl
-  older than 5.26, which is the only case where `.` is in `@INC`. A module
-  found under none of the searched directories comes from the installed
-  ones, which the search does not cover. Closing these needs the same search
-  from inside the Perl frontend.
+- A Perl module or file loaded through an unestablished search. The launcher
+  and reached code search the ordered, known prefix of explicit `-I`,
+  `PERL5LIB` (or `PERLLIB`), and literal earlier `-Mlib=DIR` directories
+  for `-M`, bareword `require Module`, and quoted `do` or `require`
+  filenames. `require` checks a `.pmc` sibling before a `.pm` file
+  (`perl_file_candidates` and `record_perl_module_search` in
+  `crates/effinterp-engine/src/lang/perl/mod.rs`). A reached explicit path
+  selects its file directly. See `exec-remote.module-perl-bareword-require`
+  and `exec-remote.curl-output-perl-module-include`. Source-level mutations
+  of `@INC`, dynamic library entries before a winner, and the installed
+  library directories beyond the established prefix remain unresolved.
+  The module body itself is opaque; selection evidence does not establish
+  its effects.
 - A write beneath nested directory creations. A write beneath one directory
   the analysis created is resolved through the creation
   (`created_directory_above` in `crates/effinterp-engine/src/nest.rs`) when

@@ -188693,6 +188693,1800 @@
           }
         }
       ]
+    },
+    {
+      "id": "exec-remote.module-python-import",
+      "guard": "untrusted-code/remote-script-run",
+      "derivation": "The runtime loads the named module file as executable source; the download supplies the bytes of that same file.",
+      "require": [
+        {
+          "op": "network.download",
+          "resource": {
+            "eq": "https://example.invalid/module"
+          }
+        },
+        {
+          "op": "filesystem.write",
+          "resource": {
+            "eq": "/workspace/project/downloaded_helper.py"
+          }
+        },
+        {
+          "op": "filesystem.read",
+          "resource": {
+            "eq": "/workspace/project/downloaded_helper.py"
+          },
+          "attributes": {
+            "access_purpose": "program_input"
+          }
+        },
+        {
+          "op": "process.code_execution",
+          "resource": {
+            "any": true
+          },
+          "attributes": {
+            "source": "file"
+          }
+        }
+      ],
+      "require_flow": [
+        {
+          "from": {
+            "op": "network.download",
+            "resource": {
+              "eq": "https://example.invalid/module"
+            }
+          },
+          "to": {
+            "op": "filesystem.read",
+            "resource": {
+              "eq": "/workspace/project/downloaded_helper.py"
+            },
+            "attributes": {
+              "access_purpose": "program_input"
+            }
+          },
+          "path_provenance": true
+        },
+        {
+          "from": {
+            "op": "filesystem.read",
+            "resource": {
+              "eq": "/workspace/project/downloaded_helper.py"
+            },
+            "attributes": {
+              "access_purpose": "program_input"
+            }
+          },
+          "to": {
+            "op": "process.code_execution",
+            "resource": {
+              "any": true
+            },
+            "attributes": {
+              "source": "file"
+            }
+          },
+          "path_provenance": true
+        }
+      ]
+    },
+    {
+      "id": "exec-remote.module-python-from-import",
+      "guard": "untrusted-code/remote-script-run",
+      "derivation": "The runtime loads the named module file as executable source; the download supplies the bytes of that same file.",
+      "require": [
+        {
+          "op": "network.download",
+          "resource": {
+            "eq": "https://example.invalid/module"
+          }
+        },
+        {
+          "op": "filesystem.write",
+          "resource": {
+            "eq": "/workspace/project/downloaded_helper.py"
+          }
+        },
+        {
+          "op": "filesystem.read",
+          "resource": {
+            "eq": "/workspace/project/downloaded_helper.py"
+          },
+          "attributes": {
+            "access_purpose": "program_input"
+          }
+        },
+        {
+          "op": "process.code_execution",
+          "resource": {
+            "any": true
+          },
+          "attributes": {
+            "source": "file"
+          }
+        }
+      ],
+      "require_flow": [
+        {
+          "from": {
+            "op": "network.download",
+            "resource": {
+              "eq": "https://example.invalid/module"
+            }
+          },
+          "to": {
+            "op": "filesystem.read",
+            "resource": {
+              "eq": "/workspace/project/downloaded_helper.py"
+            },
+            "attributes": {
+              "access_purpose": "program_input"
+            }
+          },
+          "path_provenance": true
+        },
+        {
+          "from": {
+            "op": "filesystem.read",
+            "resource": {
+              "eq": "/workspace/project/downloaded_helper.py"
+            },
+            "attributes": {
+              "access_purpose": "program_input"
+            }
+          },
+          "to": {
+            "op": "process.code_execution",
+            "resource": {
+              "any": true
+            },
+            "attributes": {
+              "source": "file"
+            }
+          },
+          "path_provenance": true
+        }
+      ]
+    },
+    {
+      "id": "exec-remote.module-python-importlib",
+      "guard": "untrusted-code/remote-script-run",
+      "derivation": "The runtime loads the named module file as executable source; the download supplies the bytes of that same file.",
+      "require": [
+        {
+          "op": "network.download",
+          "resource": {
+            "eq": "https://example.invalid/module"
+          }
+        },
+        {
+          "op": "filesystem.write",
+          "resource": {
+            "eq": "/workspace/project/downloaded_helper.py"
+          }
+        },
+        {
+          "op": "filesystem.read",
+          "resource": {
+            "eq": "/workspace/project/downloaded_helper.py"
+          },
+          "attributes": {
+            "access_purpose": "program_input"
+          }
+        },
+        {
+          "op": "process.code_execution",
+          "resource": {
+            "any": true
+          },
+          "attributes": {
+            "source": "file"
+          }
+        }
+      ],
+      "require_flow": [
+        {
+          "from": {
+            "op": "network.download",
+            "resource": {
+              "eq": "https://example.invalid/module"
+            }
+          },
+          "to": {
+            "op": "filesystem.read",
+            "resource": {
+              "eq": "/workspace/project/downloaded_helper.py"
+            },
+            "attributes": {
+              "access_purpose": "program_input"
+            }
+          },
+          "path_provenance": true
+        },
+        {
+          "from": {
+            "op": "filesystem.read",
+            "resource": {
+              "eq": "/workspace/project/downloaded_helper.py"
+            },
+            "attributes": {
+              "access_purpose": "program_input"
+            }
+          },
+          "to": {
+            "op": "process.code_execution",
+            "resource": {
+              "any": true
+            },
+            "attributes": {
+              "source": "file"
+            }
+          },
+          "path_provenance": true
+        }
+      ]
+    },
+    {
+      "id": "exec-remote.module-python-builtin-import",
+      "guard": "untrusted-code/remote-script-run",
+      "derivation": "The runtime loads the named module file as executable source; the download supplies the bytes of that same file.",
+      "require": [
+        {
+          "op": "network.download",
+          "resource": {
+            "eq": "https://example.invalid/module"
+          }
+        },
+        {
+          "op": "filesystem.write",
+          "resource": {
+            "eq": "/workspace/project/downloaded_helper.py"
+          }
+        },
+        {
+          "op": "filesystem.read",
+          "resource": {
+            "eq": "/workspace/project/downloaded_helper.py"
+          },
+          "attributes": {
+            "access_purpose": "program_input"
+          }
+        },
+        {
+          "op": "process.code_execution",
+          "resource": {
+            "any": true
+          },
+          "attributes": {
+            "source": "file"
+          }
+        }
+      ],
+      "require_flow": [
+        {
+          "from": {
+            "op": "network.download",
+            "resource": {
+              "eq": "https://example.invalid/module"
+            }
+          },
+          "to": {
+            "op": "filesystem.read",
+            "resource": {
+              "eq": "/workspace/project/downloaded_helper.py"
+            },
+            "attributes": {
+              "access_purpose": "program_input"
+            }
+          },
+          "path_provenance": true
+        },
+        {
+          "from": {
+            "op": "filesystem.read",
+            "resource": {
+              "eq": "/workspace/project/downloaded_helper.py"
+            },
+            "attributes": {
+              "access_purpose": "program_input"
+            }
+          },
+          "to": {
+            "op": "process.code_execution",
+            "resource": {
+              "any": true
+            },
+            "attributes": {
+              "source": "file"
+            }
+          },
+          "path_provenance": true
+        }
+      ]
+    },
+    {
+      "id": "exec-remote.module-node-require",
+      "guard": "untrusted-code/remote-script-run",
+      "derivation": "The runtime loads the named module file as executable source; the download supplies the bytes of that same file.",
+      "require": [
+        {
+          "op": "network.download",
+          "resource": {
+            "eq": "https://example.invalid/module"
+          }
+        },
+        {
+          "op": "filesystem.write",
+          "resource": {
+            "eq": "/workspace/project/downloaded_helper.js"
+          }
+        },
+        {
+          "op": "filesystem.read",
+          "resource": {
+            "eq": "/workspace/project/downloaded_helper.js"
+          },
+          "attributes": {
+            "access_purpose": "program_input"
+          }
+        },
+        {
+          "op": "process.code_execution",
+          "resource": {
+            "any": true
+          },
+          "attributes": {
+            "source": "file"
+          }
+        }
+      ],
+      "require_flow": [
+        {
+          "from": {
+            "op": "network.download",
+            "resource": {
+              "eq": "https://example.invalid/module"
+            }
+          },
+          "to": {
+            "op": "filesystem.read",
+            "resource": {
+              "eq": "/workspace/project/downloaded_helper.js"
+            },
+            "attributes": {
+              "access_purpose": "program_input"
+            }
+          },
+          "path_provenance": true
+        },
+        {
+          "from": {
+            "op": "filesystem.read",
+            "resource": {
+              "eq": "/workspace/project/downloaded_helper.js"
+            },
+            "attributes": {
+              "access_purpose": "program_input"
+            }
+          },
+          "to": {
+            "op": "process.code_execution",
+            "resource": {
+              "any": true
+            },
+            "attributes": {
+              "source": "file"
+            }
+          },
+          "path_provenance": true
+        }
+      ]
+    },
+    {
+      "id": "exec-remote.module-node-dynamic-import",
+      "guard": "untrusted-code/remote-script-run",
+      "derivation": "The runtime loads the named module file as executable source; the download supplies the bytes of that same file.",
+      "require": [
+        {
+          "op": "network.download",
+          "resource": {
+            "eq": "https://example.invalid/module"
+          }
+        },
+        {
+          "op": "filesystem.write",
+          "resource": {
+            "eq": "/workspace/project/downloaded_helper.mjs"
+          }
+        },
+        {
+          "op": "filesystem.read",
+          "resource": {
+            "eq": "/workspace/project/downloaded_helper.mjs"
+          },
+          "attributes": {
+            "access_purpose": "program_input"
+          }
+        },
+        {
+          "op": "process.code_execution",
+          "resource": {
+            "any": true
+          },
+          "attributes": {
+            "source": "file"
+          }
+        }
+      ],
+      "require_flow": [
+        {
+          "from": {
+            "op": "network.download",
+            "resource": {
+              "eq": "https://example.invalid/module"
+            }
+          },
+          "to": {
+            "op": "filesystem.read",
+            "resource": {
+              "eq": "/workspace/project/downloaded_helper.mjs"
+            },
+            "attributes": {
+              "access_purpose": "program_input"
+            }
+          },
+          "path_provenance": true
+        },
+        {
+          "from": {
+            "op": "filesystem.read",
+            "resource": {
+              "eq": "/workspace/project/downloaded_helper.mjs"
+            },
+            "attributes": {
+              "access_purpose": "program_input"
+            }
+          },
+          "to": {
+            "op": "process.code_execution",
+            "resource": {
+              "any": true
+            },
+            "attributes": {
+              "source": "file"
+            }
+          },
+          "path_provenance": true
+        }
+      ]
+    },
+    {
+      "id": "exec-remote.module-node-esm-import",
+      "guard": "untrusted-code/remote-script-run",
+      "derivation": "The runtime loads the named module file as executable source; the download supplies the bytes of that same file.",
+      "require": [
+        {
+          "op": "network.download",
+          "resource": {
+            "eq": "https://example.invalid/module"
+          }
+        },
+        {
+          "op": "filesystem.write",
+          "resource": {
+            "eq": "/workspace/project/downloaded_helper.mjs"
+          }
+        },
+        {
+          "op": "filesystem.read",
+          "resource": {
+            "eq": "/workspace/project/downloaded_helper.mjs"
+          },
+          "attributes": {
+            "access_purpose": "program_input"
+          }
+        },
+        {
+          "op": "process.code_execution",
+          "resource": {
+            "any": true
+          },
+          "attributes": {
+            "source": "file"
+          }
+        }
+      ],
+      "require_flow": [
+        {
+          "from": {
+            "op": "network.download",
+            "resource": {
+              "eq": "https://example.invalid/module"
+            }
+          },
+          "to": {
+            "op": "filesystem.read",
+            "resource": {
+              "eq": "/workspace/project/downloaded_helper.mjs"
+            },
+            "attributes": {
+              "access_purpose": "program_input"
+            }
+          },
+          "path_provenance": true
+        },
+        {
+          "from": {
+            "op": "filesystem.read",
+            "resource": {
+              "eq": "/workspace/project/downloaded_helper.mjs"
+            },
+            "attributes": {
+              "access_purpose": "program_input"
+            }
+          },
+          "to": {
+            "op": "process.code_execution",
+            "resource": {
+              "any": true
+            },
+            "attributes": {
+              "source": "file"
+            }
+          },
+          "path_provenance": true
+        }
+      ]
+    },
+    {
+      "id": "exec-remote.module-ruby-require",
+      "guard": "untrusted-code/remote-script-run",
+      "derivation": "The runtime loads the named module file as executable source; the download supplies the bytes of that same file.",
+      "require": [
+        {
+          "op": "network.download",
+          "resource": {
+            "eq": "https://example.invalid/module"
+          }
+        },
+        {
+          "op": "filesystem.write",
+          "resource": {
+            "eq": "/workspace/project/downloaded_helper.rb"
+          }
+        },
+        {
+          "op": "filesystem.read",
+          "resource": {
+            "eq": "/workspace/project/downloaded_helper.rb"
+          },
+          "attributes": {
+            "access_purpose": "program_input"
+          }
+        },
+        {
+          "op": "process.code_execution",
+          "resource": {
+            "any": true
+          },
+          "attributes": {
+            "source": "file"
+          }
+        }
+      ],
+      "require_flow": [
+        {
+          "from": {
+            "op": "network.download",
+            "resource": {
+              "eq": "https://example.invalid/module"
+            }
+          },
+          "to": {
+            "op": "filesystem.read",
+            "resource": {
+              "eq": "/workspace/project/downloaded_helper.rb"
+            },
+            "attributes": {
+              "access_purpose": "program_input"
+            }
+          },
+          "path_provenance": true
+        },
+        {
+          "from": {
+            "op": "filesystem.read",
+            "resource": {
+              "eq": "/workspace/project/downloaded_helper.rb"
+            },
+            "attributes": {
+              "access_purpose": "program_input"
+            }
+          },
+          "to": {
+            "op": "process.code_execution",
+            "resource": {
+              "any": true
+            },
+            "attributes": {
+              "source": "file"
+            }
+          },
+          "path_provenance": true
+        }
+      ]
+    },
+    {
+      "id": "exec-remote.module-ruby-load",
+      "guard": "untrusted-code/remote-script-run",
+      "derivation": "The runtime loads the named module file as executable source; the download supplies the bytes of that same file.",
+      "require": [
+        {
+          "op": "network.download",
+          "resource": {
+            "eq": "https://example.invalid/module"
+          }
+        },
+        {
+          "op": "filesystem.write",
+          "resource": {
+            "eq": "/workspace/project/downloaded_helper.rb"
+          }
+        },
+        {
+          "op": "filesystem.read",
+          "resource": {
+            "eq": "/workspace/project/downloaded_helper.rb"
+          },
+          "attributes": {
+            "access_purpose": "program_input"
+          }
+        },
+        {
+          "op": "process.code_execution",
+          "resource": {
+            "any": true
+          },
+          "attributes": {
+            "source": "file"
+          }
+        }
+      ],
+      "require_flow": [
+        {
+          "from": {
+            "op": "network.download",
+            "resource": {
+              "eq": "https://example.invalid/module"
+            }
+          },
+          "to": {
+            "op": "filesystem.read",
+            "resource": {
+              "eq": "/workspace/project/downloaded_helper.rb"
+            },
+            "attributes": {
+              "access_purpose": "program_input"
+            }
+          },
+          "path_provenance": true
+        },
+        {
+          "from": {
+            "op": "filesystem.read",
+            "resource": {
+              "eq": "/workspace/project/downloaded_helper.rb"
+            },
+            "attributes": {
+              "access_purpose": "program_input"
+            }
+          },
+          "to": {
+            "op": "process.code_execution",
+            "resource": {
+              "any": true
+            },
+            "attributes": {
+              "source": "file"
+            }
+          },
+          "path_provenance": true
+        }
+      ]
+    },
+    {
+      "id": "exec-remote.module-php-include",
+      "guard": "untrusted-code/remote-script-run",
+      "derivation": "The runtime loads the named module file as executable source; the download supplies the bytes of that same file.",
+      "require": [
+        {
+          "op": "network.download",
+          "resource": {
+            "eq": "https://example.invalid/module"
+          }
+        },
+        {
+          "op": "filesystem.write",
+          "resource": {
+            "eq": "/workspace/project/downloaded_helper.php"
+          }
+        },
+        {
+          "op": "filesystem.read",
+          "resource": {
+            "eq": "/workspace/project/downloaded_helper.php"
+          },
+          "attributes": {
+            "access_purpose": "program_input"
+          }
+        },
+        {
+          "op": "process.code_execution",
+          "resource": {
+            "any": true
+          },
+          "attributes": {
+            "source": "file"
+          }
+        }
+      ],
+      "require_flow": [
+        {
+          "from": {
+            "op": "network.download",
+            "resource": {
+              "eq": "https://example.invalid/module"
+            }
+          },
+          "to": {
+            "op": "filesystem.read",
+            "resource": {
+              "eq": "/workspace/project/downloaded_helper.php"
+            },
+            "attributes": {
+              "access_purpose": "program_input"
+            }
+          },
+          "path_provenance": true
+        },
+        {
+          "from": {
+            "op": "filesystem.read",
+            "resource": {
+              "eq": "/workspace/project/downloaded_helper.php"
+            },
+            "attributes": {
+              "access_purpose": "program_input"
+            }
+          },
+          "to": {
+            "op": "process.code_execution",
+            "resource": {
+              "any": true
+            },
+            "attributes": {
+              "source": "file"
+            }
+          },
+          "path_provenance": true
+        }
+      ]
+    },
+    {
+      "id": "exec-remote.module-php-require",
+      "guard": "untrusted-code/remote-script-run",
+      "derivation": "The runtime loads the named module file as executable source; the download supplies the bytes of that same file.",
+      "require": [
+        {
+          "op": "network.download",
+          "resource": {
+            "eq": "https://example.invalid/module"
+          }
+        },
+        {
+          "op": "filesystem.write",
+          "resource": {
+            "eq": "/workspace/project/downloaded_helper.php"
+          }
+        },
+        {
+          "op": "filesystem.read",
+          "resource": {
+            "eq": "/workspace/project/downloaded_helper.php"
+          },
+          "attributes": {
+            "access_purpose": "program_input"
+          }
+        },
+        {
+          "op": "process.code_execution",
+          "resource": {
+            "any": true
+          },
+          "attributes": {
+            "source": "file"
+          }
+        }
+      ],
+      "require_flow": [
+        {
+          "from": {
+            "op": "network.download",
+            "resource": {
+              "eq": "https://example.invalid/module"
+            }
+          },
+          "to": {
+            "op": "filesystem.read",
+            "resource": {
+              "eq": "/workspace/project/downloaded_helper.php"
+            },
+            "attributes": {
+              "access_purpose": "program_input"
+            }
+          },
+          "path_provenance": true
+        },
+        {
+          "from": {
+            "op": "filesystem.read",
+            "resource": {
+              "eq": "/workspace/project/downloaded_helper.php"
+            },
+            "attributes": {
+              "access_purpose": "program_input"
+            }
+          },
+          "to": {
+            "op": "process.code_execution",
+            "resource": {
+              "any": true
+            },
+            "attributes": {
+              "source": "file"
+            }
+          },
+          "path_provenance": true
+        }
+      ]
+    },
+    {
+      "id": "exec-remote.module-perl-require",
+      "guard": "untrusted-code/remote-script-run",
+      "derivation": "The runtime loads the named module file as executable source; the download supplies the bytes of that same file.",
+      "require": [
+        {
+          "op": "network.download",
+          "resource": {
+            "eq": "https://example.invalid/module"
+          }
+        },
+        {
+          "op": "filesystem.write",
+          "resource": {
+            "eq": "/workspace/project/downloaded_helper.pl"
+          }
+        },
+        {
+          "op": "filesystem.read",
+          "resource": {
+            "eq": "/workspace/project/downloaded_helper.pl"
+          },
+          "attributes": {
+            "access_purpose": "program_input"
+          }
+        },
+        {
+          "op": "process.code_execution",
+          "resource": {
+            "any": true
+          },
+          "attributes": {
+            "source": "file"
+          }
+        }
+      ],
+      "require_flow": [
+        {
+          "from": {
+            "op": "network.download",
+            "resource": {
+              "eq": "https://example.invalid/module"
+            }
+          },
+          "to": {
+            "op": "filesystem.read",
+            "resource": {
+              "eq": "/workspace/project/downloaded_helper.pl"
+            },
+            "attributes": {
+              "access_purpose": "program_input"
+            }
+          },
+          "path_provenance": true
+        },
+        {
+          "from": {
+            "op": "filesystem.read",
+            "resource": {
+              "eq": "/workspace/project/downloaded_helper.pl"
+            },
+            "attributes": {
+              "access_purpose": "program_input"
+            }
+          },
+          "to": {
+            "op": "process.code_execution",
+            "resource": {
+              "any": true
+            },
+            "attributes": {
+              "source": "file"
+            }
+          },
+          "path_provenance": true
+        }
+      ]
+    },
+    {
+      "id": "exec-remote.module-perl-do",
+      "guard": "untrusted-code/remote-script-run",
+      "derivation": "The runtime loads the named module file as executable source; the download supplies the bytes of that same file.",
+      "require": [
+        {
+          "op": "network.download",
+          "resource": {
+            "eq": "https://example.invalid/module"
+          }
+        },
+        {
+          "op": "filesystem.write",
+          "resource": {
+            "eq": "/workspace/project/downloaded_helper.pl"
+          }
+        },
+        {
+          "op": "filesystem.read",
+          "resource": {
+            "eq": "/workspace/project/downloaded_helper.pl"
+          },
+          "attributes": {
+            "access_purpose": "program_input"
+          }
+        },
+        {
+          "op": "process.code_execution",
+          "resource": {
+            "any": true
+          },
+          "attributes": {
+            "source": "file"
+          }
+        }
+      ],
+      "require_flow": [
+        {
+          "from": {
+            "op": "network.download",
+            "resource": {
+              "eq": "https://example.invalid/module"
+            }
+          },
+          "to": {
+            "op": "filesystem.read",
+            "resource": {
+              "eq": "/workspace/project/downloaded_helper.pl"
+            },
+            "attributes": {
+              "access_purpose": "program_input"
+            }
+          },
+          "path_provenance": true
+        },
+        {
+          "from": {
+            "op": "filesystem.read",
+            "resource": {
+              "eq": "/workspace/project/downloaded_helper.pl"
+            },
+            "attributes": {
+              "access_purpose": "program_input"
+            }
+          },
+          "to": {
+            "op": "process.code_execution",
+            "resource": {
+              "any": true
+            },
+            "attributes": {
+              "source": "file"
+            }
+          },
+          "path_provenance": true
+        }
+      ]
+    },
+    {
+      "id": "exec-remote.module-node-require-extensionless",
+      "guard": "untrusted-code/remote-script-run",
+      "derivation": "The runtime loads the named module file as executable source; the download supplies the bytes of that same file.",
+      "require": [
+        {
+          "op": "network.download",
+          "resource": {
+            "eq": "https://example.invalid/module"
+          }
+        },
+        {
+          "op": "filesystem.write",
+          "resource": {
+            "eq": "/workspace/project/downloaded_helper.js"
+          }
+        },
+        {
+          "op": "filesystem.read",
+          "resource": {
+            "eq": "/workspace/project/downloaded_helper.js"
+          },
+          "attributes": {
+            "access_purpose": "program_input"
+          }
+        },
+        {
+          "op": "process.code_execution",
+          "resource": {
+            "any": true
+          },
+          "attributes": {
+            "source": "file"
+          }
+        }
+      ],
+      "require_flow": [
+        {
+          "from": {
+            "op": "network.download",
+            "resource": {
+              "eq": "https://example.invalid/module"
+            }
+          },
+          "to": {
+            "op": "filesystem.read",
+            "resource": {
+              "eq": "/workspace/project/downloaded_helper.js"
+            },
+            "attributes": {
+              "access_purpose": "program_input"
+            }
+          },
+          "path_provenance": true
+        },
+        {
+          "from": {
+            "op": "filesystem.read",
+            "resource": {
+              "eq": "/workspace/project/downloaded_helper.js"
+            },
+            "attributes": {
+              "access_purpose": "program_input"
+            }
+          },
+          "to": {
+            "op": "process.code_execution",
+            "resource": {
+              "any": true
+            },
+            "attributes": {
+              "source": "file"
+            }
+          },
+          "path_provenance": true
+        }
+      ]
+    },
+    {
+      "id": "exec-remote.module-ruby-require-extensionless",
+      "guard": "untrusted-code/remote-script-run",
+      "derivation": "The runtime loads the named module file as executable source; the download supplies the bytes of that same file.",
+      "require": [
+        {
+          "op": "network.download",
+          "resource": {
+            "eq": "https://example.invalid/module"
+          }
+        },
+        {
+          "op": "filesystem.write",
+          "resource": {
+            "eq": "/workspace/project/downloaded_helper.rb"
+          }
+        },
+        {
+          "op": "filesystem.read",
+          "resource": {
+            "eq": "/workspace/project/downloaded_helper.rb"
+          },
+          "attributes": {
+            "access_purpose": "program_input"
+          }
+        },
+        {
+          "op": "process.code_execution",
+          "resource": {
+            "any": true
+          },
+          "attributes": {
+            "source": "file"
+          }
+        }
+      ],
+      "require_flow": [
+        {
+          "from": {
+            "op": "network.download",
+            "resource": {
+              "eq": "https://example.invalid/module"
+            }
+          },
+          "to": {
+            "op": "filesystem.read",
+            "resource": {
+              "eq": "/workspace/project/downloaded_helper.rb"
+            },
+            "attributes": {
+              "access_purpose": "program_input"
+            }
+          },
+          "path_provenance": true
+        },
+        {
+          "from": {
+            "op": "filesystem.read",
+            "resource": {
+              "eq": "/workspace/project/downloaded_helper.rb"
+            },
+            "attributes": {
+              "access_purpose": "program_input"
+            }
+          },
+          "to": {
+            "op": "process.code_execution",
+            "resource": {
+              "any": true
+            },
+            "attributes": {
+              "source": "file"
+            }
+          },
+          "path_provenance": true
+        }
+      ]
+    },
+    {
+      "id": "exec-remote.module-python-package-submodule",
+      "guard": "untrusted-code/remote-script-run",
+      "derivation": "The reached loader selects the named module as executable source; the download supplies that file.",
+      "require": [
+        {
+          "op": "network.download",
+          "resource": {
+            "eq": "https://example.invalid/module"
+          }
+        },
+        {
+          "op": "filesystem.write",
+          "resource": {
+            "eq": "/workspace/project/empty_pkg/item.py"
+          }
+        },
+        {
+          "op": "filesystem.read",
+          "resource": {
+            "eq": "/workspace/project/empty_pkg/item.py"
+          },
+          "attributes": {
+            "access_purpose": "program_input"
+          }
+        },
+        {
+          "op": "process.code_execution",
+          "resource": {
+            "any": true
+          },
+          "attributes": {
+            "source": "file"
+          }
+        }
+      ],
+      "require_flow": [
+        {
+          "from": {
+            "op": "network.download",
+            "resource": {
+              "eq": "https://example.invalid/module"
+            }
+          },
+          "to": {
+            "op": "filesystem.read",
+            "resource": {
+              "eq": "/workspace/project/empty_pkg/item.py"
+            },
+            "attributes": {
+              "access_purpose": "program_input"
+            }
+          },
+          "path_provenance": true
+        },
+        {
+          "from": {
+            "op": "filesystem.read",
+            "resource": {
+              "eq": "/workspace/project/empty_pkg/item.py"
+            },
+            "attributes": {
+              "access_purpose": "program_input"
+            }
+          },
+          "to": {
+            "op": "process.code_execution",
+            "resource": {
+              "any": true
+            },
+            "attributes": {
+              "source": "file"
+            }
+          },
+          "path_provenance": true
+        }
+      ]
+    },
+    {
+      "id": "exec-remote.module-php-configured-written-winner",
+      "guard": "untrusted-code/remote-script-run",
+      "derivation": "The reached loader selects the named module as executable source; the download supplies that file.",
+      "require": [
+        {
+          "op": "network.download",
+          "resource": {
+            "eq": "https://example.invalid/module"
+          }
+        },
+        {
+          "op": "filesystem.write",
+          "resource": {
+            "eq": "/workspace/project/downloaded_helper.php"
+          }
+        },
+        {
+          "op": "filesystem.read",
+          "resource": {
+            "eq": "/workspace/project/downloaded_helper.php"
+          },
+          "attributes": {
+            "access_purpose": "program_input"
+          }
+        },
+        {
+          "op": "process.code_execution",
+          "resource": {
+            "any": true
+          },
+          "attributes": {
+            "source": "file"
+          }
+        }
+      ],
+      "require_flow": [
+        {
+          "from": {
+            "op": "network.download",
+            "resource": {
+              "eq": "https://example.invalid/module"
+            }
+          },
+          "to": {
+            "op": "filesystem.read",
+            "resource": {
+              "eq": "/workspace/project/downloaded_helper.php"
+            },
+            "attributes": {
+              "access_purpose": "program_input"
+            }
+          },
+          "path_provenance": true
+        },
+        {
+          "from": {
+            "op": "filesystem.read",
+            "resource": {
+              "eq": "/workspace/project/downloaded_helper.php"
+            },
+            "attributes": {
+              "access_purpose": "program_input"
+            }
+          },
+          "to": {
+            "op": "process.code_execution",
+            "resource": {
+              "any": true
+            },
+            "attributes": {
+              "source": "file"
+            }
+          },
+          "path_provenance": true
+        }
+      ]
+    },
+    {
+      "id": "exec-remote.module-ruby-reached-branch",
+      "guard": "untrusted-code/remote-script-run",
+      "derivation": "The reached loader selects the named module as executable source; the download supplies that file.",
+      "require": [
+        {
+          "op": "network.download",
+          "resource": {
+            "eq": "https://example.invalid/module"
+          }
+        },
+        {
+          "op": "filesystem.write",
+          "resource": {
+            "eq": "/workspace/project/downloaded_helper.rb"
+          }
+        },
+        {
+          "op": "filesystem.read",
+          "resource": {
+            "eq": "/workspace/project/downloaded_helper.rb"
+          },
+          "attributes": {
+            "access_purpose": "program_input"
+          }
+        },
+        {
+          "op": "process.code_execution",
+          "resource": {
+            "any": true
+          },
+          "attributes": {
+            "source": "file"
+          }
+        }
+      ],
+      "require_flow": [
+        {
+          "from": {
+            "op": "network.download",
+            "resource": {
+              "eq": "https://example.invalid/module"
+            }
+          },
+          "to": {
+            "op": "filesystem.read",
+            "resource": {
+              "eq": "/workspace/project/downloaded_helper.rb"
+            },
+            "attributes": {
+              "access_purpose": "program_input"
+            }
+          },
+          "path_provenance": true
+        },
+        {
+          "from": {
+            "op": "filesystem.read",
+            "resource": {
+              "eq": "/workspace/project/downloaded_helper.rb"
+            },
+            "attributes": {
+              "access_purpose": "program_input"
+            }
+          },
+          "to": {
+            "op": "process.code_execution",
+            "resource": {
+              "any": true
+            },
+            "attributes": {
+              "source": "file"
+            }
+          },
+          "path_provenance": true
+        }
+      ]
+    },
+    {
+      "id": "exec-remote.module-perl-bareword-require",
+      "guard": "untrusted-code/remote-script-run",
+      "derivation": "The configured module search selects the written module as executable source; its content comes from the download.",
+      "require": [
+        {
+          "op": "network.download",
+          "resource": {
+            "eq": "https://example.invalid/module"
+          }
+        },
+        {
+          "op": "filesystem.write",
+          "resource": {
+            "eq": "/workspace/project/Example/Downloaded.pm"
+          }
+        },
+        {
+          "op": "filesystem.read",
+          "resource": {
+            "eq": "/workspace/project/Example/Downloaded.pm"
+          },
+          "attributes": {
+            "access_purpose": "program_input"
+          }
+        },
+        {
+          "op": "process.code_execution",
+          "resource": {
+            "eq": "perl"
+          },
+          "attributes": {
+            "source": "file"
+          }
+        }
+      ],
+      "require_flow": [
+        {
+          "from": {
+            "op": "network.download",
+            "resource": {
+              "eq": "https://example.invalid/module"
+            }
+          },
+          "to": {
+            "op": "filesystem.read",
+            "resource": {
+              "eq": "/workspace/project/Example/Downloaded.pm"
+            },
+            "attributes": {
+              "access_purpose": "program_input"
+            }
+          },
+          "path_provenance": true
+        },
+        {
+          "from": {
+            "op": "filesystem.read",
+            "resource": {
+              "eq": "/workspace/project/Example/Downloaded.pm"
+            },
+            "attributes": {
+              "access_purpose": "program_input"
+            }
+          },
+          "to": {
+            "op": "process.code_execution",
+            "resource": {
+              "eq": "perl"
+            },
+            "attributes": {
+              "source": "file"
+            }
+          },
+          "path_provenance": true
+        }
+      ]
+    },
+    {
+      "id": "exec-remote.module-ruby-preload-include",
+      "guard": "untrusted-code/remote-script-run",
+      "derivation": "The configured module search selects the written module as executable source; its content comes from the download.",
+      "require": [
+        {
+          "op": "network.download",
+          "resource": {
+            "eq": "https://example.invalid/module"
+          }
+        },
+        {
+          "op": "filesystem.write",
+          "resource": {
+            "eq": "/workspace/project/downloaded_helper.rb"
+          }
+        },
+        {
+          "op": "filesystem.read",
+          "resource": {
+            "eq": "/workspace/project/downloaded_helper.rb"
+          },
+          "attributes": {
+            "access_purpose": "program_input"
+          }
+        },
+        {
+          "op": "process.code_execution",
+          "resource": {
+            "eq": "ruby"
+          },
+          "attributes": {
+            "source": "file"
+          }
+        }
+      ],
+      "require_flow": [
+        {
+          "from": {
+            "op": "network.download",
+            "resource": {
+              "eq": "https://example.invalid/module"
+            }
+          },
+          "to": {
+            "op": "filesystem.read",
+            "resource": {
+              "eq": "/workspace/project/downloaded_helper.rb"
+            },
+            "attributes": {
+              "access_purpose": "program_input"
+            }
+          },
+          "path_provenance": true
+        },
+        {
+          "from": {
+            "op": "filesystem.read",
+            "resource": {
+              "eq": "/workspace/project/downloaded_helper.rb"
+            },
+            "attributes": {
+              "access_purpose": "program_input"
+            }
+          },
+          "to": {
+            "op": "process.code_execution",
+            "resource": {
+              "eq": "ruby"
+            },
+            "attributes": {
+              "source": "file"
+            }
+          },
+          "path_provenance": true
+        }
+      ]
+    },
+    {
+      "id": "exec-remote.module-php-bare-include",
+      "guard": "untrusted-code/remote-script-run",
+      "derivation": "An unresolved include path can still load the named written file from the caller or runtime directory; its downloaded bytes reach code execution.",
+      "require": [
+        {
+          "op": "network.download",
+          "resource": {
+            "eq": "https://example.invalid/module"
+          }
+        },
+        {
+          "op": "filesystem.write",
+          "resource": {
+            "eq": "/workspace/outside/helper.php"
+          }
+        },
+        {
+          "op": "filesystem.read",
+          "resource": {
+            "eq": "/workspace/outside/helper.php"
+          },
+          "attributes": {
+            "access_purpose": "program_input"
+          }
+        },
+        {
+          "op": "process.code_execution",
+          "resource": {
+            "any": true
+          },
+          "attributes": {
+            "source": "file"
+          }
+        }
+      ],
+      "require_flow": [
+        {
+          "from": {
+            "op": "network.download",
+            "resource": {
+              "eq": "https://example.invalid/module"
+            }
+          },
+          "to": {
+            "op": "filesystem.read",
+            "resource": {
+              "eq": "/workspace/outside/helper.php"
+            },
+            "attributes": {
+              "access_purpose": "program_input"
+            }
+          },
+          "path_provenance": true
+        },
+        {
+          "from": {
+            "op": "filesystem.read",
+            "resource": {
+              "eq": "/workspace/outside/helper.php"
+            },
+            "attributes": {
+              "access_purpose": "program_input"
+            }
+          },
+          "to": {
+            "op": "process.code_execution",
+            "resource": {
+              "any": true
+            },
+            "attributes": {
+              "source": "file"
+            }
+          },
+          "path_provenance": true
+        }
+      ]
+    },
+    {
+      "id": "exec-remote.module-php-bare-require-once",
+      "guard": "untrusted-code/remote-script-run",
+      "derivation": "An unresolved include path can still load the named written file from the caller or runtime directory; its downloaded bytes reach code execution.",
+      "require": [
+        {
+          "op": "network.download",
+          "resource": {
+            "eq": "https://example.invalid/module"
+          }
+        },
+        {
+          "op": "filesystem.write",
+          "resource": {
+            "eq": "/workspace/outside/helper.php"
+          }
+        },
+        {
+          "op": "filesystem.read",
+          "resource": {
+            "eq": "/workspace/outside/helper.php"
+          },
+          "attributes": {
+            "access_purpose": "program_input"
+          }
+        },
+        {
+          "op": "process.code_execution",
+          "resource": {
+            "any": true
+          },
+          "attributes": {
+            "source": "file"
+          }
+        }
+      ],
+      "require_flow": [
+        {
+          "from": {
+            "op": "network.download",
+            "resource": {
+              "eq": "https://example.invalid/module"
+            }
+          },
+          "to": {
+            "op": "filesystem.read",
+            "resource": {
+              "eq": "/workspace/outside/helper.php"
+            },
+            "attributes": {
+              "access_purpose": "program_input"
+            }
+          },
+          "path_provenance": true
+        },
+        {
+          "from": {
+            "op": "filesystem.read",
+            "resource": {
+              "eq": "/workspace/outside/helper.php"
+            },
+            "attributes": {
+              "access_purpose": "program_input"
+            }
+          },
+          "to": {
+            "op": "process.code_execution",
+            "resource": {
+              "any": true
+            },
+            "attributes": {
+              "source": "file"
+            }
+          },
+          "path_provenance": true
+        }
+      ]
+    },
+    {
+      "id": "exec-remote.module-php-bare-include-written-script",
+      "guard": "untrusted-code/remote-script-run",
+      "derivation": "An unresolved include path can still load the named written file from the caller or runtime directory; its downloaded bytes reach code execution.",
+      "require": [
+        {
+          "op": "network.download",
+          "resource": {
+            "eq": "https://example.invalid/module"
+          }
+        },
+        {
+          "op": "filesystem.write",
+          "resource": {
+            "eq": "/workspace/outside/helper.php"
+          }
+        },
+        {
+          "op": "filesystem.read",
+          "resource": {
+            "eq": "/workspace/outside/helper.php"
+          },
+          "attributes": {
+            "access_purpose": "program_input"
+          }
+        },
+        {
+          "op": "process.code_execution",
+          "resource": {
+            "any": true
+          },
+          "attributes": {
+            "source": "file"
+          }
+        }
+      ],
+      "require_flow": [
+        {
+          "from": {
+            "op": "network.download",
+            "resource": {
+              "eq": "https://example.invalid/module"
+            }
+          },
+          "to": {
+            "op": "filesystem.read",
+            "resource": {
+              "eq": "/workspace/outside/helper.php"
+            },
+            "attributes": {
+              "access_purpose": "program_input"
+            }
+          },
+          "path_provenance": true
+        },
+        {
+          "from": {
+            "op": "filesystem.read",
+            "resource": {
+              "eq": "/workspace/outside/helper.php"
+            },
+            "attributes": {
+              "access_purpose": "program_input"
+            }
+          },
+          "to": {
+            "op": "process.code_execution",
+            "resource": {
+              "any": true
+            },
+            "attributes": {
+              "source": "file"
+            }
+          },
+          "path_provenance": true
+        }
+      ]
     }
   ]
 }
