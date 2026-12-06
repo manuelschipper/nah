@@ -382,6 +382,128 @@ fn runtime_module_selection_distinguishes_code_and_data() {
 }
 
 #[test]
+fn php_unknown_include_path_keeps_named_writes_as_possible_code() {
+    use effinterp_proto::{
+        CausalReason, ExecutionAssurance, ExecutionContent, ExecutionInputReason,
+        ExecutionInputRole, ExecutionSelection, OccurrenceKind,
+    };
+
+    // With unobserved include_path, the known fallback directories remain
+    // possible source inputs, not proven winners. Both dropping the read
+    // and upgrading the possible selection to exact would misjudge the call.
+    for (file, launch, files) in [
+        ("helper.php", r#"php -r 'include "helper.php";'"#, vec![]),
+        (
+            "helper.php",
+            r#"php -r 'require_once "helper.php";'"#,
+            vec![],
+        ),
+        (
+            "helper.php",
+            r#"printf '<?php include "helper.php";' > run.php && php run.php"#,
+            vec![],
+        ),
+        (
+            "app/helper.php",
+            "php app/run.php",
+            vec![("w/app/run.php", "<?php include 'helper.php';")],
+        ),
+        (
+            "helper.php",
+            "php app/run.php",
+            vec![("w/app/run.php", "<?php include 'helper.php';")],
+        ),
+    ] {
+        let plan = Engine::new()
+            .with_causality_detail(true)
+            .with_resolver(Box::new(MapResolver(
+                files
+                    .into_iter()
+                    .map(|(path, source)| (path.into(), source.into()))
+                    .collect(),
+            )))
+            .analyze(&Subject::Shell {
+                source: format!("curl -s https://fixture.invalid/module -o {file} && {launch}"),
+                cwd: Some("/w".into()),
+                context: Default::default(),
+            })
+            .unwrap();
+        validate_plan(&plan).unwrap();
+        let path = format!("/w/{file}");
+        let input = plan
+            .execution_graph
+            .nodes
+            .iter()
+            .find_map(|node| {
+                let input = node.input.as_ref()?;
+                (input.role == ExecutionInputRole::DependencyRequest
+                    && node.selected_source_path() == Some(path.as_str()))
+                .then_some(input)
+            })
+            .unwrap_or_else(|| panic!("{launch}: missing possible include {path}"));
+        assert_eq!(input.assurance, ExecutionAssurance::Alternatives);
+        assert!(matches!(
+            input.selection,
+            ExecutionSelection::Search { selected: None, .. }
+        ));
+        assert_eq!(
+            input.content,
+            ExecutionContent::Unobserved {
+                reason: ExecutionInputReason::Stale
+            }
+        );
+
+        let read = plan
+            .effects
+            .iter()
+            .find(|effect| {
+                effect.operation.as_str() == "filesystem.read"
+                    && matches!(&effect.resource, ResourceExpr::Concrete {
+                    identity: effinterp_proto::ResourceIdentity::FsPath { path: read_path }
+                } if read_path == &path)
+                    && effect.attributes.get("access_purpose")
+                        == Some(&effinterp_proto::AttrValue::String("program_input".into()))
+            })
+            .expect("possible file-code read");
+        let graph = plan.causality.graph.as_ref().unwrap();
+        let mut reached: BTreeSet<_> = graph
+            .nodes
+            .iter()
+            .filter(|node| {
+                matches!(&node.occurrence, OccurrenceKind::ResourceInteraction { operation, .. }
+                if operation.as_str() == "network.download")
+            })
+            .map(|node| node.id.clone())
+            .collect();
+        loop {
+            let before = reached.len();
+            for edge in &graph.edges {
+                if reached.contains(&edge.from)
+                    && matches!(
+                        edge.reason,
+                        CausalReason::ResourceTransfer
+                            | CausalReason::ResourceTransition
+                            | CausalReason::ValueDependency
+                            | CausalReason::Alias
+                    )
+                {
+                    reached.insert(edge.to.clone());
+                }
+            }
+            if reached.len() == before {
+                break;
+            }
+        }
+        assert!(graph.nodes.iter().any(|node| {
+            reached.contains(&node.id) && node.provenance == read.provenance
+                && matches!(&node.occurrence, OccurrenceKind::ResourceInteraction { operation, attributes, .. }
+                    if operation.as_str() == "process.code_execution"
+                        && attributes.get("source") == Some(&effinterp_proto::AttrValue::String("file".into())))
+        }), "{launch}: no downloaded-byte flow to the possible include");
+    }
+}
+
+#[test]
 fn runtime_module_selection_preserves_observed_dependencies() {
     // Compare actual loader contexts, not the spelling of a source request.
     // A wrong winner either drops a local module or attributes its bytes to

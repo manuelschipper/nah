@@ -2,7 +2,10 @@
 
 use std::collections::HashMap;
 
-use effinterp_proto::{BoundaryClass, BoundaryReason, ResourceExpr, ResourceIdentity, Subject};
+use effinterp_proto::{
+    BoundaryClass, BoundaryReason, ExecutionAssurance, ExecutionContent, ExecutionInputReason,
+    ExecutionSelection, ResourceExpr, ResourceIdentity, Subject,
+};
 use tree_sitter::Node;
 
 use crate::nest::{SourceCandidate, SourceResolution, Transition};
@@ -72,7 +75,7 @@ impl<'a, 'b> PhpWalker<'a, 'b> {
             );
             return;
         };
-        let Some(path) = self.php_include_path(&spec) else {
+        let Some(path) = self.php_include_path(&spec, once) else {
             self.opaque(
                 BoundaryReason::UNRESOLVED_INCLUDE,
                 BoundaryClass::Unresolved,
@@ -186,7 +189,7 @@ impl<'a, 'b> PhpWalker<'a, 'b> {
 
     /// Explicit paths ignore include_path. For configured searches, a missing
     /// path permits the next entry, but an unknown earlier entry does not.
-    fn php_include_path(&self, specifier: &str) -> Option<String> {
+    fn php_include_path(&mut self, specifier: &str, once: bool) -> Option<String> {
         if specifier.starts_with("./")
             || specifier.starts_with("../")
             || effinterp_proto::is_absolute_path(specifier, self.builder.path_platform())
@@ -195,8 +198,14 @@ impl<'a, 'b> PhpWalker<'a, 'b> {
         }
         let include_paths = self.nest.php_include_paths.borrow();
         let Some(include_paths) = include_paths.as_ref() else {
-            // Retain caller-local observed traversal, but unknown runtime
-            // roots cannot establish a newly written file as their winner.
+            drop(include_paths);
+            // An unknown include_path can still reach a named write in
+            // either fallback directory. Keep that possible code input
+            // without asserting that it wins the search.
+            if self.record_possible_php_includes(specifier, once) {
+                return None;
+            }
+            // Otherwise retain the caller-local observed traversal.
             return join_file(self.source_cwd, specifier)
                 .map(|path| anchored(&path))
                 .filter(|path| {
@@ -243,6 +252,55 @@ impl<'a, 'b> PhpWalker<'a, 'b> {
             }
         }
         None
+    }
+
+    /// Retain stale, definitely named writes as possible PHP code inputs
+    /// when the include_path before the two runtime fallback roots is unknown.
+    fn record_possible_php_includes(&mut self, specifier: &str, once: bool) -> bool {
+        let mut paths = Vec::new();
+        for base in [self.source_cwd, self.runtime_cwd] {
+            if let Some(path) = join_file(base, specifier).map(|path| anchored(&path))
+                && !paths.contains(&path)
+            {
+                paths.push(path);
+            }
+        }
+        let mut candidates = vec![crate::value::unresolved_resource("filesystem")];
+        candidates.extend(
+            paths
+                .iter()
+                .map(|path| crate::value::fs_path_resource(path)),
+        );
+        let mut recorded = false;
+        for path in paths {
+            if (once && self.inc.included.contains(&path))
+                || !self.nest.has_named_source_write(self.builder, &path)
+            {
+                continue;
+            }
+            let mut input = self.nest.source_input(
+                self.builder,
+                specifier,
+                SourcePurpose::DependencySource,
+                ExecutionContent::Unobserved {
+                    reason: ExecutionInputReason::Stale,
+                },
+                "php",
+            );
+            input.assurance = ExecutionAssurance::Alternatives;
+            input.selected = Some(crate::value::fs_path_resource(&path));
+            input.selection = ExecutionSelection::Search {
+                candidates: candidates.clone(),
+                selected: None,
+            };
+            let selection = self.builder.next_execution();
+            self.nest.record_input_boundary(self.builder, &path, input);
+            let selection = self.builder.execution_at(selection).map(|_| selection);
+            self.builder
+                .module_input_effects(&path, Some("php"), selection);
+            recorded = true;
+        }
+        recorded
     }
 
     /// Statically evaluate an include-path expression: string literals, `.`
