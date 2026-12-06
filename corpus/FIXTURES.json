@@ -5430,6 +5430,18 @@
           "kind": "missing",
           "requested": "/workspace/outside/p.pm",
           "resolved": "/workspace/outside/p.pm"
+        },
+        {
+          "exists": false,
+          "kind": "missing",
+          "requested": "/workspace/outside/helper.php",
+          "resolved": "/workspace/outside/helper.php"
+        },
+        {
+          "exists": false,
+          "kind": "missing",
+          "requested": "/workspace/outside/run.php",
+          "resolved": "/workspace/outside/run.php"
         }
       ],
       "roots": [

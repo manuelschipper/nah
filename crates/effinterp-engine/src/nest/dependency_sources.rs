@@ -52,7 +52,7 @@ impl Nest<'_> {
             || self.source_resolution_disabled.get()
             || !crate::dependency_calls::is_path_specifier(specifier)
         {
-            self.record_untraversed_dependency(builder, specifier);
+            self.record_untraversed_dependency(builder, specifier, true);
             return;
         }
         let extensionless = std::path::Path::new(specifier).extension().is_none();
@@ -84,7 +84,7 @@ impl Nest<'_> {
             return;
         }
         if load == DependencyLoad::Require && specifier.ends_with(".node") {
-            self.record_untraversed_dependency(builder, specifier);
+            self.record_untraversed_dependency(builder, specifier, true);
             return;
         }
         self.code_search(builder, "js", specifier, candidates, true);
@@ -145,7 +145,7 @@ impl Nest<'_> {
         };
         if paths.is_empty() {
             if record_missing {
-                self.record_untraversed_dependency(builder, specifier);
+                self.record_untraversed_dependency(builder, specifier, true);
             }
             return;
         }
@@ -257,7 +257,7 @@ impl Nest<'_> {
                 self.observe_source_search(builder, &other, SourcePurpose::DependencySource),
                 SourceSearchObservation::Missing
             ) {
-                self.record_untraversed_dependency(builder, specifier);
+                self.record_untraversed_dependency(builder, specifier, true);
                 return;
             }
         }
@@ -270,7 +270,7 @@ impl Nest<'_> {
             return;
         }
         let Ok(entry) = self.js_package_candidates(builder, specifier) else {
-            self.record_untraversed_dependency(builder, specifier);
+            self.record_untraversed_dependency(builder, specifier, true);
             return;
         };
         if !self.require_search(builder, specifier, entry.clone()) {
@@ -322,7 +322,7 @@ impl Nest<'_> {
                     return true;
                 }
                 _ => {
-                    self.record_untraversed_dependency(builder, specifier);
+                    self.record_untraversed_dependency(builder, specifier, true);
                     return true;
                 }
             }
@@ -457,18 +457,24 @@ impl Nest<'_> {
 
     pub(crate) fn record_dependency_request(&self, builder: &mut PlanBuilder, specifier: &str) {
         if builder.current_execution_is_launched_source() {
-            self.record_untraversed_dependency(builder, specifier);
+            self.record_untraversed_dependency(builder, specifier, true);
         }
     }
 
-    /// A JS format or loader gap also belongs to a standalone JS invocation.
-    pub(crate) fn record_js_dependency_request(&self, builder: &mut PlanBuilder, specifier: &str) {
+    /// A JS module with an unestablished format cannot establish a code input,
+    /// even when its specifier names a literal file.
+    pub(crate) fn record_js_format_gap(&self, builder: &mut PlanBuilder, specifier: &str) {
         if self.follows_js_dependencies(builder) {
-            self.record_untraversed_dependency(builder, specifier);
+            self.record_untraversed_dependency(builder, specifier, false);
         }
     }
 
-    fn record_untraversed_dependency(&self, builder: &mut PlanBuilder, specifier: &str) {
+    fn record_untraversed_dependency(
+        &self,
+        builder: &mut PlanBuilder,
+        specifier: &str,
+        known_format: bool,
+    ) {
         if builder.dependency_request_recorded(specifier) {
             return;
         }
@@ -483,7 +489,7 @@ impl Nest<'_> {
         );
         // Package names require runtime search. Only a literal path request
         // with an explicit extension identifies a candidate without opening it.
-        input.selected = if self.node_loader_unestablished(builder) {
+        input.selected = if !known_format || self.node_loader_unestablished(builder) {
             input.assurance = effinterp_proto::ExecutionAssurance::Widened;
             None
         } else if specifier.starts_with('/')

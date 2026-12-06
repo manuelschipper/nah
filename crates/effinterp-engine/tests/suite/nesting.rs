@@ -355,6 +355,20 @@ fn runtime_module_selection_distinguishes_code_and_data() {
                 && effect.attributes.get("access_purpose") == Some(&effinterp_proto::AttrValue::String("program_input".into()))
         });
         assert_eq!(selected_read.is_some(), selected_code, "{file}: {launch}");
+        // Session memory treats a selected execution input as a launch, even
+        // without a program-input read. Data and unestablished formats must
+        // not claim that the written file runs.
+        if !selected_code {
+            let written = format!("/w/{file}");
+            assert!(
+                !plan
+                    .execution_graph
+                    .nodes
+                    .iter()
+                    .any(|node| { node.selected_source_path() == Some(written.as_str()) }),
+                "{file}: {launch} falsely selected the written file as code"
+            );
+        }
         if file.ends_with(".json") || file.ends_with(".txt") {
             assert!(
                 plan.effects.iter().any(|effect| {

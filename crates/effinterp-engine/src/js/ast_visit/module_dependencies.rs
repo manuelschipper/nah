@@ -86,8 +86,7 @@ impl<'a> JsWalker<'_, 'a> {
                 self.follow_module(Some(specifier), kind);
             }
             _ if self.nest.follows_js_dependencies(self.builder) => {
-                self.nest
-                    .record_js_dependency_request(self.builder, specifier);
+                self.nest.record_js_format_gap(self.builder, specifier);
             }
             _ => {}
         }
