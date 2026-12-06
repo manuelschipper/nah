@@ -44,9 +44,14 @@ impl ReplayDecisionContext<'_> {
         all_paused: bool,
         retained_pid_files: impl Iterator<Item = &'a String>,
     ) -> Result<(Value, DecisionResult), String> {
-        let (inputs, code) =
-            crate::commands::runtime_tool_call(runtime, tool, arguments.clone(), &state.cwd)
-                .map_err(|error| format!("{} rejects a tool call: {error}", runtime.cli_name()))?;
+        let (inputs, code) = crate::commands::runtime_tool_call(
+            runtime,
+            tool,
+            arguments.clone(),
+            &state.cwd,
+            crate::live_state::host_platform(),
+        )
+        .map_err(|error| format!("{} rejects a tool call: {error}", runtime.cli_name()))?;
         // Every adapter lowers a call to one input.
         let input = inputs
             .into_iter()

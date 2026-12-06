@@ -236,6 +236,11 @@ fn run_with<R: BufRead, W: Write, E: Write>(
 /// refusal repeats as the `sudo` command to run. `nah wake` decides for
 /// itself, since an agent account may wake its own hooks.
 fn authorize_command(command: &Command, arguments: &[String]) -> Result<(), String> {
+    // A stand-in dry run never changes authority state. Its authorization
+    // is independent of the analyzing machine's managed install.
+    if matches!(command, Command::Test(args) if args.platform.is_some()) {
+        return Ok(());
+    }
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     let _ = arguments;
     match machine_mode().as_ref() {

@@ -69,6 +69,7 @@ pub(in crate::supplied_state) fn fixture_source_observations(
 pub(in crate::supplied_state) struct FixtureFileObservations {
     pub(in crate::supplied_state) platform: Platform,
     pub(in crate::supplied_state) paths: Vec<PathFixture>,
+    pub(in crate::supplied_state) stand_in: bool,
 }
 
 impl crate::ObservationResolver for FixtureFileObservations {
@@ -98,7 +99,7 @@ impl crate::ObservationResolver for FixtureFileObservations {
                 .into_iter()
                 .any(|declared| {
                     declared == path
-                        || self.platform == Platform::Windows
+                        || (self.stand_in || self.platform == Platform::Windows)
                             && entry.folds_case != Some(false)
                             && same_path(declared, path, self.platform)
                 })

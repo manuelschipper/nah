@@ -143,14 +143,14 @@ pub(crate) enum Command {
     /// the `--runtime` agent sends it; or `--source` with code, sent as the
     /// runtime whose hook analyzes that language would send it. Shell text
     /// becomes a canonical Bash call. `--tool` uses runtime normalization.
-    /// The dry run uses shared analysis and runtime self-protection without
+    /// The live dry run uses shared analysis and runtime self-protection without
     /// the installed hook's failure-policy conversion. For code tools that the
     /// hook identifies outside the tool input (OpenClaw code mode): `--tool`
     /// rejects them as a usage error; dry-run their code with `--source`.
-    /// Session memory decides the call as the first call of a session, and
-    /// a `session:` line names its rule when it blocks; the user's session
-    /// ledgers are neither read nor written. Writes no audit record. The
-    /// human view shows verdict,
+    /// Unless `--platform` selects a stand-in host, session memory decides
+    /// the call as the first call of a session; a `session:` line names its
+    /// rule when it blocks. The user's session ledgers are neither read nor
+    /// written. Writes no audit record. The human view shows verdict,
     /// coverage, guard attributions, evaluation failures, and the effects,
     /// boundaries, and coverage the engine found. `--json` also exposes the
     /// engine plan.
@@ -298,6 +298,12 @@ pub(crate) struct TestArgs {
     #[arg(long)]
     pub(crate) json: bool,
 
+    /// Decide at factory defaults on a stand-in host, user me. Only its home
+    /// and standard personal folders are declared; nothing is observed on disk.
+    /// Uses a synthetic working directory and no live guard or session state.
+    #[arg(long, value_enum, conflicts_with = "session")]
+    pub(crate) platform: Option<TestPlatform>,
+
     /// Shell command to inspect.
     pub(crate) command: Option<String>,
 
@@ -343,6 +349,24 @@ pub(crate) struct TestArgs {
     /// Replay a recorded session file and print its facts export.
     #[arg(long, value_name = "FILE", conflicts_with = "runtime")]
     pub(crate) session: Option<PathBuf>,
+}
+
+/// The platform of a stand-in dry run.
+#[derive(Clone, Copy, Debug, ValueEnum)]
+pub(crate) enum TestPlatform {
+    Macos,
+    Linux,
+    Windows,
+}
+
+impl From<TestPlatform> for nah_proto::ctx::Platform {
+    fn from(platform: TestPlatform) -> Self {
+        match platform {
+            TestPlatform::Macos => Self::Macos,
+            TestPlatform::Linux => Self::Linux,
+            TestPlatform::Windows => Self::Windows,
+        }
+    }
 }
 
 /// A code language the hooks analyze.

@@ -252,6 +252,7 @@ fn late_observation_deadline_preserves_completed_guard_exemptions() {
             &nah_proto::runtime_protection::SelfProtectionProjection::default(),
             nah_policy::EnforcementMode::Normal,
             false,
+            &|words| crate::operator_hint::OperatorHint::Bare.command(words),
             nah_effinterp::EvidenceBudget::with_deadline(deadline),
             None,
             move |request| {
@@ -342,6 +343,7 @@ fn an_incomplete_evaluation_warns_only_on_guarded_evidence() {
             &nah_proto::runtime_protection::SelfProtectionProjection::default(),
             mode,
             false,
+            &|words| crate::operator_hint::OperatorHint::Bare.command(words),
             nah_effinterp::EvidenceBudget::with_deadline(deadline),
             None,
             move |request| {

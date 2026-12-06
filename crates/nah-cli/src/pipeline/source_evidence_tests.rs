@@ -460,6 +460,7 @@ fn make_redirect_timeout_delegates() {
             &Default::default(),
             nah_policy::EnforcementMode::Normal,
             false,
+            &|words| crate::operator_hint::OperatorHint::Bare.command(words),
             budget().with_observations(std::sync::Arc::new(RefuseLogPath(limit))),
             None,
             |request| {

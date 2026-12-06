@@ -8,7 +8,7 @@
 | `nah <command> --help` | See exact command syntax |
 | `nah --version` | Print the installed CLI version |
 | `nah docs [topic]` | List or read built-in documentation |
-| `nah test [--json] <command>` | Evaluate without executing; `--tool` and `--source` take tool calls and code; JSON adds the engine plan |
+| `nah test [--platform OS] <command>` | Dry-run; stand-in OS uses factory defaults, no live facts; `--tool`, `--source`; `--json` adds plan |
 | `nah guards` | List the guards with their live status |
 | `nah docs guards` | Render built-in behavior and examples, plus the live guard catalog |
 | `nah docs guards <guard\|guard/rule>` | Print one guard or rule in full |

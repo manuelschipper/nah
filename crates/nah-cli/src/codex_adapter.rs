@@ -130,11 +130,9 @@ pub(crate) fn normalize_call(
     tool_name: &str,
     tool_input: Value,
     cwd: &str,
+    platform: Platform,
 ) -> Result<ToolCallInput, String> {
-    let tool_name = if codex_unsupported_shell(
-        &json!({"tool_name": tool_name}),
-        live_state::host_platform(),
-    ) {
+    let tool_name = if codex_unsupported_shell(&json!({"tool_name": tool_name}), platform) {
         "CodexWindowsShell"
     } else {
         tool_name

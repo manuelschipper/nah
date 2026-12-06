@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **Cross-platform dry runs** — `nah test --platform macos|linux|windows` decides with factory guard defaults and a synthetic home, without observing files on the live host.
+
 ## nah 2.0.0 — Dec 5, 2026
 
 - **Rules you switch one by one** — The 48 configurable 1.x guards become 60 rules in eight guards, plus self-protection. `nah rule on|off <guard/rule>` flips one rule, `nah guard on|off <guard>` a whole guard, and `nah guards strict` / `nah guards reset` all of them. In `nah tui` each guard folds to one row and a rule says why it is on, off or napping. nah imports your 1.x choices once, and `nah guards` names any that need review.

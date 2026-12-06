@@ -406,9 +406,7 @@ impl SourceResolver for HostSourceObservations {
     }
 }
 
-/// What a caller declares about one path a source request may name. A path the
-/// caller does not declare does not exist, exactly as an unobserved host path
-/// does not.
+/// What a caller declares about one path a source request may name.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum DeclaredSource {
     /// Exactly the bytes to serve for this path.
@@ -426,16 +424,19 @@ pub enum DeclaredSource {
 /// Serves the sources a caller declared, under the admission rule
 /// `HostSourceObservations` applies and without touching a filesystem.
 ///
-/// It exists so a replayed decision cannot reach the analysing host's disk: an
-/// undeclared path is missing, and a declared path outside the admitted work
-/// tree escapes it just as a real path outside that root does. A replay therefore never
-/// observes more than the invocation it replays could.
+/// It exists so a replayed decision cannot reach the analysing host's disk: a
+/// recorded fixture treats an undeclared path as missing. A stand-in host
+/// ([Self::with_unobserved_undeclared_sources]) knows only what it declares.
+/// A declared path outside the admitted work tree escapes it just as a real
+/// path outside that root does.
 pub struct DeclaredSourceObservations {
     root: AbsolutePath,
     platform: Platform,
     admitted_root: String,
     home: AbsolutePath,
     declared: BTreeMap<String, DeclaredSource>,
+    /// A stand-in provides no evidence of absence for undeclared paths.
+    undeclared_sources_unobserved: bool,
     /// Entry identities a caller declared for one directory, keyed by that
     /// directory's absolute path. A directory absent here was never listed, so
     /// its entries stay unobserved rather than empty.
@@ -518,6 +519,7 @@ impl DeclaredSourceObservations {
             admitted_root,
             home,
             declared,
+            undeclared_sources_unobserved: false,
             listings,
             realpaths,
             served: Mutex::new(BTreeMap::new()),
@@ -525,6 +527,21 @@ impl DeclaredSourceObservations {
             observations: Mutex::new(Vec::new()),
             archive_snapshots: None,
             retained_pid_files: BTreeSet::new(),
+        }
+    }
+
+    /// Treat undeclared sources and directory inventories as unobserved,
+    /// not as proof of absence, for a stand-in host.
+    pub fn with_unobserved_undeclared_sources(mut self) -> Self {
+        self.undeclared_sources_unobserved = true;
+        self
+    }
+
+    fn undeclared_source_reason(&self) -> UnavailableReason {
+        if self.undeclared_sources_unobserved {
+            UnavailableReason::Ambiguous
+        } else {
+            UnavailableReason::Missing
         }
     }
 
@@ -551,9 +568,9 @@ impl DeclaredSourceObservations {
     }
 
     /// Resolve `demanded` the way a host read does: a relative path joins the
-    /// root, an undeclared path does not exist, and a declared path outside
-    /// the admitted work tree escapes it unless it is a named runtime record,
-    /// a direct hook configuration input, or the script a launch runs.
+    /// root, an undeclared path follows the declared world's absence policy,
+    /// and a declared path outside the admitted work tree escapes it unless it
+    /// is a named runtime record, a direct hook configuration input, or a launched script.
     fn admit(
         &self,
         demanded: &str,
@@ -561,8 +578,11 @@ impl DeclaredSourceObservations {
     ) -> Result<(String, &DeclaredSource), UnavailableReason> {
         let path = self
             .resolve_spelling(demanded)
-            .ok_or(UnavailableReason::Missing)?;
-        let declared = self.declared.get(&path).ok_or(UnavailableReason::Missing)?;
+            .ok_or_else(|| self.undeclared_source_reason())?;
+        let declared = self
+            .declared
+            .get(&path)
+            .ok_or_else(|| self.undeclared_source_reason())?;
         let admitted = admission.admits_declared(
             &self.admitted_root,
             &path,
@@ -597,10 +617,14 @@ impl DeclaredSourceObservations {
     }
 
     /// The identity `path` reaches: that of its nearest declared spelling,
-    /// with the names beneath it kept. `None` when a `..` is left to resolve
-    /// against something undeclared.
+    /// with the names beneath it kept in a recorded fixture. A stand-in only
+    /// knows the exact identities it declares, never the paths between them.
     fn identity(&self, path: &str) -> Option<String> {
         let path = self.resolve_spelling(path)?;
+        if self.undeclared_sources_unobserved {
+            // An undeclared descendant could traverse an unknown link.
+            return self.realpaths.get(&path).cloned();
+        }
         if self.platform == Platform::Windows {
             for ancestor in windows_ancestors(&path) {
                 if let Some(real) = self.realpaths.get(ancestor) {
@@ -681,7 +705,7 @@ impl DeclaredSourceObservations {
         };
         let directory = declared_path_key(&directory, self.platform);
         let Some(entries) = self.listings.get(&directory) else {
-            self.record_unavailable(demanded, UnavailableReason::Missing.as_str());
+            self.record_unavailable(demanded, self.undeclared_source_reason().as_str());
             return None;
         };
         // A declared directory outside the root escapes it just as a real one does.
@@ -842,10 +866,13 @@ impl SourceResolver for DeclaredSourceObservations {
             Some(entries) => !entries.iter().any(|entry| {
                 native_extension_candidate(entry.rsplit('/').next().unwrap_or_default(), stem)
             }),
-            None => !self
-                .declared
-                .keys()
-                .any(|path| declared_contains(&directory, path, self.platform)),
+            None => {
+                !self.undeclared_sources_unobserved
+                    && !self
+                        .declared
+                        .keys()
+                        .any(|path| declared_contains(&directory, path, self.platform))
+            }
         }
     }
 }
@@ -1536,6 +1563,17 @@ mod tests {
         assert!(!absent("/workspace/project/pkg/mod"));
         // A listing outside the root escapes it, as a host listing does.
         assert!(!absent("/outside/helper"));
+
+        let sources = sources.with_unobserved_undeclared_sources();
+        assert!(
+            sources
+                .identity("/workspace/project/helper/__init__.py")
+                .is_none()
+        );
+        assert!(sources.python_native_candidates_absent(request("/workspace/project/helper")));
+        assert!(
+            !sources.python_native_candidates_absent(request("/workspace/project/helper/__init__"))
+        );
     }
 
     #[cfg(unix)]

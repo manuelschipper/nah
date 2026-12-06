@@ -159,12 +159,12 @@ impl ObservationFixture {
         skip_ignored: bool,
         absolute: impl Fn(&str) -> Result<AbsolutePath, String>,
     ) -> Result<Observed<PathObservation>, String> {
-        let Some(path) = self
-            .paths
-            .iter()
-            .find(|path| path.requested == requested || path.resolved == requested)
-        else {
-            if key.starts_with(nah_effinterp::INSTALLED_PROGRAM_KEY_PREFIX) {
+        let Some(path) = self.paths.iter().find(|path| {
+            path.requested == requested
+                || path.resolved == requested
+                || self.stand_in && same_path(&path.resolved, requested, self.platform)
+        }) else {
+            if self.stand_in || key.starts_with(nah_effinterp::INSTALLED_PROGRAM_KEY_PREFIX) {
                 return Ok(Observed::Error {
                     error: ObservationFailure::Unavailable,
                 });
@@ -231,9 +231,9 @@ impl ObservationFixture {
                     .collect::<Result<Vec<_>, _>>()?,
             )
             .map_err(|error| error.to_string())?;
-            // A fixture declares every link below the path, so a
-            // walk that follows them all names every link.
-            let snapshot = if unfollowed.is_empty() {
+            // A recorded fixture declares the links below the path;
+            // stand-in directories declare no inventory of links.
+            let snapshot = if !self.stand_in && unfollowed.is_empty() {
                 snapshot.with_every_link_named()
             } else {
                 snapshot
@@ -307,6 +307,29 @@ pub(super) fn validate_fixture_paths(
 }
 
 impl PathFixture {
+    /// Stand-in directories have a canonical identity but no known contents.
+    pub(super) fn stand_in_home_directory(path: String, platform: Platform) -> Self {
+        Self {
+            requested: path.clone(),
+            resolved: path.clone(),
+            realpath: Some(path),
+            kind: PathKind::Directory,
+            target_kind: None,
+            link_text: None,
+            exists: true,
+            folds_case: Some(matches!(platform, Platform::Macos | Platform::Windows)),
+            contents: None,
+            oversize: false,
+            descendants: None,
+            descendants_incomplete: true,
+            links: vec![],
+            descendants_unlisted: true,
+            executable: None,
+            modified_ns: None,
+            followed: None,
+        }
+    }
+
     /// A complete inventory excludes walks that followed links or left entries unlisted.
     pub(super) fn complete_inventory(&self) -> Option<(&str, &[String])> {
         match (self.kind, self.target_kind) {

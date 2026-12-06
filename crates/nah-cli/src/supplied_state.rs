@@ -4,7 +4,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use nah_proto::ctx::{AbsolutePath, Platform, SchemaVersion};
+use nah_proto::ctx::{AbsolutePath, Ctx, Platform, SchemaVersion};
 use nah_proto::effinterp_proto;
 use nah_proto::observation::{
     Observation, ObservationFact, ObservationFailure, ObservationQuery, ObservationRequest,
@@ -66,6 +66,10 @@ pub struct ObservationFixture {
     /// cannot be answered.
     #[serde(default)]
     users: BTreeMap<String, Option<String>>,
+    /// Arbitrary stand-in calls can ask for facts outside the synthetic
+    /// inventory; corpus fixtures still require explicit path and user answers.
+    #[serde(skip)]
+    stand_in: bool,
     #[serde(default)]
     process_identity: Option<effinterp_proto::ProcessIdentity>,
     paths: Vec<PathFixture>,
@@ -141,6 +145,64 @@ struct RootFixture {
 }
 
 impl ObservationFixture {
+    /// Declares only a stand-in home and conventional desktop home directories.
+    /// The contents of those directories are unknown, not empty.
+    pub(crate) fn stand_in(ctx: &Ctx, cwd: String) -> Self {
+        let home = ctx.home().as_str();
+        let platform = ctx.platform();
+        let home_variable = if platform == Platform::Windows {
+            "USERPROFILE"
+        } else {
+            "HOME"
+        };
+        let platform_folders: &[&str] = match platform {
+            Platform::Macos => &["Library", "Movies", "Public"],
+            Platform::Linux => &["Public", "Templates", "Videos"],
+            Platform::Windows => &[
+                "AppData",
+                "Contacts",
+                "Favorites",
+                "Links",
+                "Saved Games",
+                "Searches",
+                "Videos",
+            ],
+        };
+        let folders = ["Desktop", "Documents", "Downloads", "Music", "Pictures"]
+            .into_iter()
+            .chain(platform_folders.iter().copied())
+            .map(|folder| nah_proto::labels::join_lexical_path(home, folder, platform));
+        let paths = std::iter::once(home.to_owned())
+            .chain(folders)
+            .map(|path| PathFixture::stand_in_home_directory(path, platform))
+            .collect();
+        Self {
+            platform,
+            cwd,
+            project_dirs: vec![],
+            env: BTreeMap::from([(home_variable.into(), Some(home.into()))]),
+            cache_query_path_only: false,
+            shell_aliases: None,
+            shell_stdin: None,
+            rm_implementation: None,
+            github_cli_hosts: BTreeSet::new(),
+            users: BTreeMap::from([("me".into(), Some(home.into()))]),
+            stand_in: true,
+            process_identity: None,
+            paths,
+            roots: vec![],
+            git_state: vec![],
+            git_hooks: None,
+            installed_packages: vec![],
+            archives: vec![],
+            git_reads: vec![],
+            committed_files: vec![],
+            ignored_entries: vec![],
+            processes: None,
+            crontab: None,
+        }
+    }
+
     pub const fn platform(&self) -> Platform {
         self.platform
     }
@@ -185,7 +247,12 @@ impl ObservationFixture {
         &self,
         home: &AbsolutePath,
     ) -> Result<crate::DeclaredSourceObservations, String> {
-        fixture_source_observations(&self.paths, &self.cwd, home, self.platform)
+        let sources = fixture_source_observations(&self.paths, &self.cwd, home, self.platform)?;
+        Ok(if self.stand_in {
+            sources.with_unobserved_undeclared_sources()
+        } else {
+            sources
+        })
     }
 
     /// Initial metadata for the engine, independent of source-byte admission.
@@ -194,6 +261,7 @@ impl ObservationFixture {
         std::sync::Arc::new(FixtureFileObservations {
             platform: self.platform,
             paths: self.paths.clone(),
+            stand_in: self.stand_in,
         })
     }
 
@@ -242,17 +310,19 @@ impl ObservationFixture {
                     hosts: self.fixture_github_cli_hosts(),
                 },
                 ObservationQuery::UserHome { name, .. } => ObservationValue::UserHome {
-                    observed: Observed::Ok {
-                        value: match self
-                            .users
-                            .get(name)
-                            .ok_or_else(|| format!("fixture has no user `{name}`"))?
-                        {
-                            Some(home) => UserHomeObservation::Home {
+                    observed: match self.users.get(name) {
+                        Some(Some(home)) => Observed::Ok {
+                            value: UserHomeObservation::Home {
                                 path: absolute(home)?,
                             },
-                            None => UserHomeObservation::NoSuchUser,
                         },
+                        Some(None) => Observed::Ok {
+                            value: UserHomeObservation::NoSuchUser,
+                        },
+                        None if self.stand_in => Observed::Error {
+                            error: ObservationFailure::Unavailable,
+                        },
+                        None => return Err(format!("fixture has no user `{name}`")),
                     },
                 },
                 ObservationQuery::ProcessIdentity { .. } => ObservationValue::ProcessIdentity {

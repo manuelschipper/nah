@@ -3,7 +3,7 @@
 use std::fmt::Write;
 
 use nah_proto::action::Coverage;
-use nah_proto::ctx::{AbsolutePath, SchemaVersion};
+use nah_proto::ctx::{AbsolutePath, Platform, SchemaVersion};
 use nah_proto::decision::Verdict;
 use nah_proto::tool::ToolCallInput;
 use serde_json::Value;
@@ -13,9 +13,11 @@ use crate::args::{TestArgs, TestSourceLanguage};
 use crate::code_input::{self, CodeInput, CodeIntake};
 use crate::dispatch::decide_live_for_runtime;
 use crate::nap::NapMode;
+use crate::pipeline::{DecisionResult, decide_supplied};
 use crate::records::verdict_name;
 use crate::runtime::Runtime;
 use crate::session_memory;
+use crate::supplied_state::{ContextFixture, ObservationFixture};
 use crate::{
     antigravity_adapter, codex_adapter, grok_adapter, hermes_adapter, hook_adapter, live_state,
     openclaw_adapter, opencode_adapter, pi_adapter,
@@ -40,55 +42,17 @@ pub(crate) fn test_command(args: &TestArgs) -> Result<(String, Vec<String>), Tes
             .map_err(|error| format!("session file {} is unreadable: {error}", path.display()))?;
         return Ok((crate::session_replay::replay(&text)?, Vec::new()));
     }
-    let cwd = std::env::current_dir()
-        .ok()
-        .and_then(|path| path.to_str().map(str::to_owned))
-        .ok_or_else(|| "current directory is unavailable".to_owned())?;
-    let (runtime, inputs, code) = test_tool_call(args, cwd)?;
-    let state = live_state::load().map_err(|error| format!("context failed: {error}"))?;
-    // A runtime's batch lowers to one call per operation and its hook blocks
-    // on the first that blocks, so that call's decision is the one shown.
-    // The hook applies session memory to every call it follows, the first of
-    // a session too, so the dry run decides the call as that first call,
-    // against a ledger of its own that it drops.
-    let scratch = tempfile::tempdir().map_err(|error| format!("no scratch folder: {error}"))?;
-    let platform = live_state::host_platform();
-    let ledgers = AbsolutePath::new(platform, scratch.path().to_string_lossy())
-        .map_err(|error| error.to_string())?;
-    let all_paused = state
-        .nap
-        .as_ref()
-        .is_some_and(|active| active.mode() == &NapMode::All);
-    let mut result = None;
-    let mut session_rule = None;
-    for input in &inputs {
-        let mut decided = decide_live_for_runtime(input, code.as_ref(), &state, Some(runtime));
-        if runtime.follows_this_call() {
-            session_rule = session_memory::apply_live(
-                input,
-                runtime,
-                &state,
-                &ledgers,
-                &mut decided,
-                all_paused,
-                crate::pipeline::session_memory_deadline(),
-            )
-            .rule;
-        }
-        let blocked = decided.core().verdict() == Verdict::Block;
-        result = Some(decided);
-        if blocked {
-            break;
-        }
-    }
-    let result = result.expect("a tool call lowers to at least one call");
+    let (result, session_rule, import_reports) = if let Some(platform) = args.platform {
+        (decide_stand_in(args, platform.into())?, None, Vec::new())
+    } else {
+        decide_live_test(args)?
+    };
     let plan = result.effinterp().map(|analysis| analysis.plan());
-    // `nah test` prints the import but does not audit it. The pending file
-    // stays for the next decision, which is the one record of the notice.
+    // The pending import stays for the next audited decision.
     let mut warnings = result.warnings().to_vec();
-    for report in &state.import_reports {
-        if !warnings.contains(report) {
-            warnings.push(report.clone());
+    for report in import_reports {
+        if !warnings.contains(&report) {
+            warnings.push(report);
         }
     }
     if args.json {
@@ -125,11 +89,19 @@ pub(crate) fn test_command(args: &TestArgs) -> Result<(String, Vec<String>), Tes
         .map_or("none", |provenance| provenance.producer.as_str());
     // A block shows the message the agent would be given.
     let reason = match result.core().verdict() {
-        nah_proto::decision::Verdict::Block => crate::hook_adapter::block_message(
+        Verdict::Block if args.platform.is_some() => {
+            crate::hook_adapter::block_message_with_posture(
+                result.core().reason(),
+                result.core().policy_attributions(),
+                Ok(None),
+                &crate::operator_hint::OperatorHint::Bare,
+            )
+        }
+        Verdict::Block => crate::hook_adapter::block_message(
             result.core().reason(),
             result.core().policy_attributions(),
         ),
-        nah_proto::decision::Verdict::Delegate => result.core().reason().to_owned(),
+        Verdict::Delegate => result.core().reason().to_owned(),
     };
     let mut output = String::new();
     writeln!(
@@ -168,6 +140,93 @@ pub(crate) fn test_command(args: &TestArgs) -> Result<(String, Vec<String>), Tes
     Ok((output, warnings))
 }
 
+/// Stand-in decisions use the corpus's supplied context and observations,
+/// never live guard state, runtime protection or session ledgers.
+fn decide_stand_in(args: &TestArgs, platform: Platform) -> Result<DecisionResult, TestError> {
+    let fixture = ContextFixture::factory(platform);
+    let ctx = fixture.context()?;
+    let protection = fixture.self_protection()?;
+    let cwd = match platform {
+        Platform::Windows => r"C:\workspace\project",
+        Platform::Macos | Platform::Linux => "/workspace/project",
+    };
+    let (runtime, inputs, code) = test_tool_call(args, cwd.into(), platform)?;
+    let mut result = None;
+    for input in inputs {
+        let observations = ObservationFixture::stand_in(&ctx, input.cwd().into());
+        let input = input.with_shell(
+            runtime.command_shell(platform == Platform::Windows, |name| {
+                observations.declared_env(name).flatten().map(str::to_owned)
+            }),
+        );
+        let sources = observations.sources(ctx.home())?;
+        let decided = decide_supplied(
+            &input,
+            code.as_ref(),
+            &ctx,
+            &protection,
+            fixture.enforcement(),
+            &sources,
+            observations.observations(),
+            |request| observations.observation(request),
+        );
+        let blocked = decided.core().verdict() == Verdict::Block;
+        result = Some(decided);
+        if blocked {
+            break;
+        }
+    }
+    Ok(result.expect("a tool call lowers to at least one call"))
+}
+
+fn decide_live_test(
+    args: &TestArgs,
+) -> Result<(DecisionResult, Option<&'static str>, Vec<String>), TestError> {
+    let cwd = std::env::current_dir()
+        .ok()
+        .and_then(|path| path.to_str().map(str::to_owned))
+        .ok_or_else(|| "current directory is unavailable".to_owned())?;
+    let (runtime, inputs, code) = test_tool_call(args, cwd, live_state::host_platform())?;
+    let state = live_state::load().map_err(|error| format!("context failed: {error}"))?;
+    // A runtime's batch lowers to one call per operation and its hook blocks
+    // on the first that blocks, so that call's decision is the one shown.
+    // The hook applies session memory to every call it follows, the first of
+    // a session too, so the dry run decides the call as that first call,
+    // against a ledger of its own that it drops.
+    let scratch = tempfile::tempdir().map_err(|error| format!("no scratch folder: {error}"))?;
+    let platform = live_state::host_platform();
+    let ledgers = AbsolutePath::new(platform, scratch.path().to_string_lossy())
+        .map_err(|error| error.to_string())?;
+    let all_paused = state
+        .nap
+        .as_ref()
+        .is_some_and(|active| active.mode() == &NapMode::All);
+    let mut result = None;
+    let mut session_rule = None;
+    for input in &inputs {
+        let mut decided = decide_live_for_runtime(input, code.as_ref(), &state, Some(runtime));
+        if runtime.follows_this_call() {
+            session_rule = session_memory::apply_live(
+                input,
+                runtime,
+                &state,
+                &ledgers,
+                &mut decided,
+                all_paused,
+                crate::pipeline::session_memory_deadline(),
+            )
+            .rule;
+        }
+        let blocked = decided.core().verdict() == Verdict::Block;
+        result = Some(decided);
+        if blocked {
+            break;
+        }
+    }
+    let result = result.expect("a tool call lowers to at least one call");
+    Ok((result, session_rule, state.import_reports))
+}
+
 /// The runtime whose hook this input stands for, and the tool calls that hook
 /// would hand the pipeline: the shell command as `Bash`, the agent's tool call
 /// through the runtime adapter's own normalization, or code under the tool
@@ -175,6 +234,7 @@ pub(crate) fn test_command(args: &TestArgs) -> Result<(String, Vec<String>), Tes
 fn test_tool_call(
     args: &TestArgs,
     cwd: String,
+    platform: Platform,
 ) -> Result<(Runtime, Vec<ToolCallInput>, Option<CodeInput>), TestError> {
     let runtime = args.runtime.unwrap_or(Runtime::Claude);
     if let Some(command) = &args.command {
@@ -204,7 +264,7 @@ fn test_tool_call(
                 runtime.cli_name()
             )));
         }
-        let (input, code) = runtime_tool_call(runtime, tool, arguments, &cwd)
+        let (input, code) = runtime_tool_call(runtime, tool, arguments, &cwd, platform)
             .map_err(|error| format!("{} rejects this tool call: {error}", runtime.cli_name()))?;
         return Ok((runtime, input, code));
     }
@@ -264,12 +324,13 @@ pub(crate) fn runtime_tool_call(
     tool: &str,
     arguments: Value,
     cwd: &str,
+    platform: Platform,
 ) -> Result<(Vec<ToolCallInput>, Option<CodeInput>), String> {
     let without_code = |input: ToolCallInput| (vec![input], None);
     let with_code = |(input, code): (ToolCallInput, Option<CodeInput>)| (vec![input], code);
     match runtime {
         Runtime::Antigravity => {
-            antigravity_adapter::normalize_call(tool, arguments, cwd).map(without_code)
+            antigravity_adapter::normalize_call(tool, arguments, cwd, platform).map(without_code)
         }
         Runtime::Claude => {
             hook_adapter::normalize_call(runtime, tool.into(), arguments, cwd.into(), None).map(
@@ -279,12 +340,16 @@ pub(crate) fn runtime_tool_call(
                 },
             )
         }
-        Runtime::Codex => codex_adapter::normalize_call(tool, arguments, cwd).map(without_code),
-        Runtime::Grok => grok_adapter::normalize_call(tool, arguments, cwd).map(without_code),
+        Runtime::Codex => {
+            codex_adapter::normalize_call(tool, arguments, cwd, platform).map(without_code)
+        }
+        Runtime::Grok => {
+            grok_adapter::normalize_call(tool, arguments, cwd, platform).map(without_code)
+        }
         Runtime::Hermes => hermes_adapter::normalize_call(tool, arguments, cwd).map(with_code),
         Runtime::OpenClaw => openclaw_adapter::normalize_call(tool, arguments, cwd).map(with_code),
         Runtime::OpenCode => {
-            opencode_adapter::normalize_call(tool, arguments, cwd).map(without_code)
+            opencode_adapter::normalize_call(tool, arguments, cwd, platform).map(without_code)
         }
         Runtime::Pi => pi_adapter::normalize_call(tool, arguments, cwd).map(without_code),
     }

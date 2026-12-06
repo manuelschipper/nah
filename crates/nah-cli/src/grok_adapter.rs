@@ -326,6 +326,7 @@ pub(crate) fn normalize_call(
     tool_name: &str,
     tool_input: Value,
     cwd: &str,
+    platform: Platform,
 ) -> Result<ToolCallInput, String> {
     normalize_grok_call(
         GrokToolEvent {
@@ -337,7 +338,7 @@ pub(crate) fn normalize_call(
             call: None,
             truncated: false,
         },
-        live_state::host_platform(),
+        platform,
     )
 }
 
