@@ -250,6 +250,7 @@ impl PerlCompiler<'_, '_> {
             self.pending.push(PerlPendingStep::SearchLoad {
                 specifier: module.clone(),
                 file: super::super::perl_module_file(module),
+                prefer_pmc: true,
             });
         } else {
             let path = perl_path_argument(Some(operand), &self.variables, self.budget)?;
@@ -257,11 +258,15 @@ impl PerlCompiler<'_, '_> {
                 .iter()
                 .any(|prefix| path.starts_with(prefix))
             {
-                self.pending.push(PerlPendingStep::Load(path));
+                self.pending.push(PerlPendingStep::Load {
+                    path,
+                    prefer_pmc: name == "require",
+                });
             } else if search {
                 self.pending.push(PerlPendingStep::SearchLoad {
                     specifier: path.clone(),
                     file: path,
+                    prefer_pmc: name == "require",
                 });
             } else {
                 return Err(format!("Perl {name} searches @INC for its file").into());

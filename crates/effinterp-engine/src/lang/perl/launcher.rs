@@ -5,7 +5,7 @@ use effinterp_proto::{
 
 use super::{
     PerlFailure, PerlImports, PerlRequireSearch, analyze_perl_source, perl_boundary,
-    perl_module_file, record_perl_module_search,
+    perl_module_candidates, perl_module_file, record_perl_module_search,
 };
 use crate::SourcePurpose;
 use crate::builder::{KNOWN_DOMAINS, PlanBuilder};
@@ -116,10 +116,13 @@ impl CommandModel for Perl {
                 .iter()
                 .rev()
                 .copied()
-                .map(str::to_string)
+                .map(|directory| Some(directory.to_string()))
                 .chain(inherited_module_directories(ctx, &launch))
                 .collect::<Vec<_>>();
-            if launch.modules.iter().any(|(module, _)| *module != "lib") || directories.is_empty() {
+            if launch.unknown_libraries
+                || launch.modules.iter().any(|(module, _)| *module != "lib")
+                || directories.is_empty()
+            {
                 launch.unsupported.get_or_insert(boundary);
             } else {
                 launch.imports.require_search = Some(PerlRequireSearch {
@@ -314,7 +317,7 @@ impl CommandModel for Perl {
 /// this search does not cover.
 fn load_modules(builder: &mut PlanBuilder, ctx: &InvocationCtx, launch: &Launch<'_>) {
     // An unknown startup option can install earlier search directories.
-    if launch.unknown_include
+    if launch.unknown_libraries
         || ctx.environment_value("PERL5OPT").is_some_and(
             |value| !matches!(value, ResourceExpr::Literal { value } if value.is_empty()),
         )
@@ -327,7 +330,8 @@ fn load_modules(builder: &mut PlanBuilder, ctx: &InvocationCtx, launch: &Launch<
             .iter()
             .rev()
             .copied()
-            .chain(inherited.iter().map(String::as_str));
+            .map(Some)
+            .chain(inherited.iter().map(Option::as_deref));
         let mut input = ctx.nest.source_input(
             builder,
             module,
@@ -345,10 +349,13 @@ fn load_modules(builder: &mut PlanBuilder, ctx: &InvocationCtx, launch: &Launch<
         record_perl_module_search(
             builder,
             ctx.nest,
-            ctx.runtime_cwd,
             module,
-            &perl_module_file(module),
-            directories,
+            perl_module_candidates(
+                ctx.runtime_cwd,
+                &perl_module_file(module),
+                true,
+                directories,
+            ),
             input,
         );
     }
@@ -356,22 +363,27 @@ fn load_modules(builder: &mut PlanBuilder, ctx: &InvocationCtx, launch: &Launch<
 
 /// Explicit include directories precede inherited Perl library paths.
 /// PERLLIB is used only when PERL5LIB is unset.
-fn inherited_module_directories(ctx: &InvocationCtx<'_>, launch: &Launch<'_>) -> Vec<String> {
+fn inherited_module_directories(
+    ctx: &InvocationCtx<'_>,
+    launch: &Launch<'_>,
+) -> Vec<Option<String>> {
     let library = ["PERL5LIB", "PERLLIB"]
         .into_iter()
         .find_map(|name| ctx.environment_value(name));
     let mut inherited = launch
         .include
         .iter()
-        .map(|directory| (*directory).to_string())
+        .map(|directory| directory.map(str::to_string))
         .collect::<Vec<_>>();
     if let Some(ResourceExpr::Literal { value }) = library {
         inherited.extend(
             value
                 .split(':')
                 .filter(|directory| !directory.is_empty())
-                .map(str::to_string),
+                .map(|directory| Some(directory.to_string())),
         );
+    } else if library.is_some() {
+        inherited.push(None);
     }
     inherited
 }
@@ -510,8 +522,8 @@ struct Launch<'a> {
     print_input: bool,
     imports: PerlImports,
     /// `-I` directories, in order.
-    include: Vec<&'a str>,
-    unknown_include: bool,
+    include: Vec<Option<&'a str>>,
+    unknown_libraries: bool,
     /// Directories `-Mlib=DIR` and `-M'lib DIR'` add, in order.
     libraries: Vec<&'a str>,
     /// Modules named by `-M` and `-m`, in order, each with how many of
@@ -654,11 +666,9 @@ impl<'a> Launch<'a> {
                             }
                             directory = ctx.argv[i].as_literal();
                         }
-                        if directory.is_none_or(str::is_empty) {
-                            launch.unknown_include = true;
-                            launch.unsupported = launch.search_boundary.clone();
-                        }
-                        launch.include.extend(directory);
+                        launch
+                            .include
+                            .push(directory.filter(|directory| !directory.is_empty()));
                         break;
                     }
                     'p' | 'n' => {
@@ -719,7 +729,7 @@ impl<'a> Launch<'a> {
                                         || directory.contains(['$', '@', '(', ')', '`'])
                                     {
                                         literal_lib = false;
-                                        launch.unknown_include = true;
+                                        launch.unknown_libraries = true;
                                     } else {
                                         launch.libraries.push(directory);
                                     }

@@ -48,28 +48,47 @@ pub(crate) struct PerlImports {
 
 #[derive(Clone)]
 struct PerlRequireSearch {
-    directories: Vec<String>,
+    directories: Vec<Option<String>>,
     boundary: String,
 }
 
-/// Resolve a literal Perl load only through the established prefix of @INC.
-/// An unknown cwd cannot be skipped to select a later absolute directory.
+/// Known @INC entries form an ordered prefix. An unknown directory or cwd
+/// cannot be skipped to select a later file.
+fn perl_module_candidates(
+    cwd: Option<&str>,
+    file: &str,
+    prefer_pmc: bool,
+    directories: impl Iterator<Item = Option<impl AsRef<str>>>,
+) -> Vec<(crate::SourceNamespace, String)> {
+    directories
+        .map_while(|directory| {
+            crate::paths::join_source_path(cwd, &format!("{}/{file}", directory?.as_ref()))
+        })
+        .flat_map(|candidate| perl_file_candidates(candidate, prefer_pmc))
+        .collect()
+}
+
+/// require and -M try the precompiled sibling before a .pm in each directory.
+/// A do file expression reads its named file directly.
+fn perl_file_candidates(
+    candidate: (crate::SourceNamespace, String),
+    prefer_pmc: bool,
+) -> impl Iterator<Item = (crate::SourceNamespace, String)> {
+    let cache = (prefer_pmc && candidate.1.ends_with(".pm"))
+        .then(|| (candidate.0, format!("{}c", candidate.1)));
+    cache.into_iter().chain(std::iter::once(candidate))
+}
+
+/// Resolve a literal Perl load only through the established search prefix.
 fn record_perl_module_search(
     builder: &mut PlanBuilder,
     nest: &Nest,
-    cwd: Option<&str>,
     request: &str,
-    file: &str,
-    directories: impl Iterator<Item = impl AsRef<str>>,
+    mut candidates: Vec<(crate::SourceNamespace, String)>,
     input: ExecutionInput,
 ) {
     let mut seen = BTreeSet::new();
-    let candidates = directories
-        .map_while(|directory| {
-            crate::paths::join_source_path(cwd, &format!("{}/{file}", directory.as_ref()))
-        })
-        .filter(|(_, path)| seen.insert(path.clone()))
-        .collect::<Vec<_>>();
+    candidates.retain(|(_, path)| seen.insert(path.clone()));
     if candidates.is_empty() {
         return;
     }
@@ -393,7 +412,7 @@ fn analyze_perl_source(
     // Custom module directories can change builtin and import ownership. Only
     // extend the existing analysis to a reached literal file or module load.
     if let Some(search) = &imports.require_search
-        && !matches!(&parsed, Ok((steps, _, _)) if steps.iter().any(|step| matches!(step, PerlPendingStep::Load(_) | PerlPendingStep::SearchLoad { .. })))
+        && !matches!(&parsed, Ok((steps, _, _)) if steps.iter().any(|step| matches!(step, PerlPendingStep::Load { .. } | PerlPendingStep::SearchLoad { .. })))
     {
         perl_boundary(builder, node, &search.boundary);
         return;
@@ -481,7 +500,33 @@ fn analyze_perl_source(
                         }));
                         continue;
                     }
-                    PerlPendingStep::Load(path) => {
+                    PerlPendingStep::Load { path, prefer_pmc } => {
+                        // A direct .pm require still has a possible .pmc
+                        // winner, even though it does not consult @INC.
+                        if prefer_pmc
+                            && path.ends_with(".pm")
+                            && let Some(candidate) =
+                                crate::paths::join_source_path(runtime_cwd, &path)
+                        {
+                            let input = nest.source_input(
+                                builder,
+                                &path,
+                                SourcePurpose::DependencySource,
+                                ExecutionContent::Unobserved {
+                                    reason: ExecutionInputReason::ResolverUnavailable,
+                                },
+                                &builder.current_execution_component(),
+                            );
+                            record_perl_module_search(
+                                builder,
+                                nest,
+                                &path,
+                                perl_file_candidates(candidate, true).collect(),
+                                input,
+                            );
+                            slots.push(None);
+                            continue;
+                        }
                         // An explicit file load selects this written source
                         // without consulting @INC.
                         if let Some((_, selected)) =
@@ -550,7 +595,11 @@ fn analyze_perl_source(
                         slots.push(None);
                         continue;
                     }
-                    PerlPendingStep::SearchLoad { specifier, file } => {
+                    PerlPendingStep::SearchLoad {
+                        specifier,
+                        file,
+                        prefer_pmc,
+                    } => {
                         let search = imports
                             .require_search
                             .as_ref()
@@ -567,10 +616,13 @@ fn analyze_perl_source(
                         record_perl_module_search(
                             builder,
                             nest,
-                            runtime_cwd,
                             &specifier,
-                            &file,
-                            search.directories.iter(),
+                            perl_module_candidates(
+                                runtime_cwd,
+                                &file,
+                                prefer_pmc,
+                                search.directories.iter().map(Option::as_deref),
+                            ),
                             input,
                         );
                         slots.push(None);

@@ -35,6 +35,7 @@ impl PythonWalker<'_, '_> {
             return;
         };
         let call = bound.as_ref();
+        self.record_import_resolution_call(call);
         let capture = self.capture.is_some();
         let since = self.builder.control_registered();
         let effects = self.control_effects_len();

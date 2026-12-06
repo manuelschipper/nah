@@ -100,6 +100,8 @@ impl PythonWalker<'_, '_> {
         let entry_deferred_vars = self.deferred_vars.clone();
         let entry_cwd = (self.cwd.clone(), self.chdir.clone());
         let mut cwd_states = Vec::new();
+        let entry_import_search = self.import_search.clone();
+        let mut joined_import_search: Option<super::imports::PythonImportSearch> = None;
         let mut touched: Vec<String> = Vec::new();
         let mut var_states = Vec::new();
         let mut path_var_states = Vec::new();
@@ -140,6 +142,7 @@ impl PythonWalker<'_, '_> {
             self.deferred_containers = entry_deferred_containers.clone();
             self.deferred_vars = entry_deferred_vars.clone();
             (self.cwd, self.chdir) = entry_cwd.clone();
+            self.import_search = entry_import_search.clone();
             if let Some(name) = rebound_path {
                 self.invalidate_rebound_name(name);
             }
@@ -208,7 +211,15 @@ impl PythonWalker<'_, '_> {
             deferred_container_states.push(self.deferred_containers.clone());
             deferred_var_states.push(self.deferred_vars.clone());
             cwd_states.push((self.cwd.clone(), self.chdir.clone()));
+            if let Some(search) = self.import_search.take() {
+                if let Some(joined) = &mut joined_import_search {
+                    joined.merge_runtime_resolution(search);
+                } else {
+                    joined_import_search = Some(search);
+                }
+            }
         }
+        self.import_search = joined_import_search.or(entry_import_search);
         self.logging.end_branches(
             logging_branches,
             guard.is_some_and(|guard| guard.kind == effinterp_proto::ConditionKind::Loop),

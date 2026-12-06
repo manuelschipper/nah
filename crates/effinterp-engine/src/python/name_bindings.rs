@@ -291,6 +291,7 @@ impl PythonWalker<'_, '_> {
     pub(super) fn walk_assignment_target(&mut self, target: &Expr) {
         let mut targets = vec![target];
         while let Some(target) = targets.pop() {
+            self.record_import_resolution_write(target);
             match target {
                 Expr::Name(name) => self.note_call_binding_access(name.id.as_str()),
                 Expr::Attribute(attribute) => {

@@ -134,6 +134,42 @@ impl PythonWalker<'_, '_> {
         self.walk_depth -= 1;
     }
 
+    fn runtime_type_checking_test(&self, test: &Expr, preceding: &[Stmt]) -> bool {
+        if self.imports.resolve_callee(test).as_deref() != Some("typing.TYPE_CHECKING") {
+            return false;
+        }
+        let Some(written) = super::ast_expressions::callee_written(test) else {
+            return false;
+        };
+        let root = written.split('.').next().expect("written name");
+        let binds_root = |stmt: &&Stmt| {
+            super::name_bindings::bound_body_names(std::slice::from_ref(*stmt)).contains(root)
+        };
+        // Seeding call summaries can see imports in unexecuted branches.
+        // Require a prior direct binding, not just a canonical spelling.
+        let binding = preceding.iter().rev().find(binds_root).or_else(|| {
+            self.module_body
+                .iter()
+                .rev()
+                .filter(|stmt| stmt.range().end() <= test.range().start())
+                .find(binds_root)
+        });
+        match binding {
+            Some(Stmt::Import(import)) => import.names.iter().any(|alias| {
+                alias.name.as_str() == "typing"
+                    && alias.asname.as_deref().unwrap_or("typing") == root
+            }),
+            Some(Stmt::ImportFrom(import)) => {
+                super::import_bindings::import_from_module(import) == "typing"
+                    && import.names.iter().any(|alias| {
+                        alias.name.as_str() == "TYPE_CHECKING"
+                            && alias.asname.as_deref().unwrap_or("TYPE_CHECKING") == root
+                    })
+            }
+            _ => false,
+        }
+    }
+
     fn walk_stmt_inner(&mut self, stmt: &Stmt, preceding: &[Stmt]) {
         match stmt {
             Stmt::Import(import) => self.walk_python_import(import),
@@ -429,6 +465,11 @@ impl PythonWalker<'_, '_> {
                     && !self.builder.current_execution_is_dependency() =>
             {
                 self.walk_body(&s.body);
+            }
+            // The runtime typing constant is false; a lookalike or
+            // rebound name does not establish a type-checking-only block.
+            Stmt::If(s) if self.runtime_type_checking_test(&s.test, preceding) => {
+                self.walk_body(&s.orelse);
             }
             // A constant test selects one arm; the other never runs.
             Stmt::If(s) if control::truthy(&s.test).is_some() => {

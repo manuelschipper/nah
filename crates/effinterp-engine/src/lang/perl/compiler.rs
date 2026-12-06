@@ -91,11 +91,15 @@ pub(super) enum PerlPendingStep {
     EnvironmentOutput(Vec<String>),
     /// `do FILE` or `require FILE`: the file at this path is read and run as
     /// Perl.
-    Load(String),
+    Load {
+        path: String,
+        prefer_pmc: bool,
+    },
     /// A file selected through the established @INC search at run time.
     SearchLoad {
         specifier: String,
         file: String,
+        prefer_pmc: bool,
     },
 }
 

@@ -3609,6 +3609,60 @@ fn python_written_module_requires_an_established_import_winner() {
         ),
         ("helper.py", "def unused(): import helper", &[][..], false),
         ("helper.py", "if False: import helper", &[][..], false),
+        (
+            "helper.py",
+            "from typing import TYPE_CHECKING\nif TYPE_CHECKING: import helper",
+            &[][..],
+            false,
+        ),
+        (
+            "helper.py",
+            "import typing as t\nif t.TYPE_CHECKING: import helper",
+            &[][..],
+            false,
+        ),
+        (
+            "helper.py",
+            "from typing import TYPE_CHECKING as checking\nif checking: import helper",
+            &[][..],
+            false,
+        ),
+        (
+            "helper.py",
+            "from typing import TYPE_CHECKING\nTYPE_CHECKING = True\nif TYPE_CHECKING: import helper",
+            &[][..],
+            true,
+        ),
+        (
+            "settings/helper.py",
+            "import settings as s; s.helper = 1; from settings import helper",
+            &[("/w/settings/__init__.py", "pass")][..],
+            false,
+        ),
+        (
+            "settings/helper.py",
+            "import settings\nif input():\n settings.helper = 1\nelse:\n from settings import helper",
+            &[("/w/settings/__init__.py", "pass")][..],
+            true,
+        ),
+        (
+            "settings/__name__.py",
+            "from settings import __name__",
+            &[("/w/settings/__init__.py", "pass")][..],
+            false,
+        ),
+        (
+            "helper.py",
+            "import sys; sys.path.append(\"vendor\"); import helper",
+            &[][..],
+            true,
+        ),
+        (
+            "helper.py",
+            "import sys\nif input():\n sys.path.insert(0, \"vendor\")\nelse:\n import helper",
+            &[][..],
+            true,
+        ),
         ("pathlib.py", "import pathlib", &[][..], false),
     ] {
         let plan = analyze(
@@ -3667,6 +3721,35 @@ fn python_written_module_requires_an_established_import_winner() {
             .iter()
             .any(|node| { node.selected_source_path() == Some("/lib/helper.py") })
     );
+
+    // The runtime's new first path selects the inert observed module.
+    let reordered = analyze(
+        Subject::Shell {
+            source: r#"echo "$MODULE_BYTES" > helper.py && python3 -S -c 'import sys; sys.path.insert(0, "vendor"); import helper'"#.into(),
+            cwd: Some("/w".into()),
+            context: Default::default(),
+        },
+        RuntimeResolver::new(&[("/w/vendor/helper.py", "pass")]),
+    );
+    assert_written_module_code(&reordered, "/w/helper.py", false);
+    assert_eq!(
+        dependency_input(&reordered, "helper").0,
+        Some("/w/vendor/helper.py")
+    );
+
+    // A changed module-cache entry cannot establish a file selection from
+    // the launch's original search roots.
+    let cache_changed = analyze(
+        Subject::Shell {
+            source: r#"echo "$MODULE_BYTES" > helper.py && python3 -S -c 'import sys; import local; sys.modules["helper"] = local; import helper'"#.into(),
+            cwd: Some("/w".into()),
+            context: Default::default(),
+        },
+        RuntimeResolver::new(&[("/w/local.py", "pass")]),
+    );
+    assert_written_module_code(&cache_changed, "/w/helper.py", false);
+    let (_, input) = dependency_input(&cache_changed, "helper");
+    assert_eq!(input.assurance, ExecutionAssurance::Widened);
 
     let unknown_cwd = analyze_with_unknown_runtime_cwd(Subject::Shell {
         source: "echo \"$MODULE_BYTES\" > /lib/helper.py && PYTHONPATH=/lib python3 -S -c 'import helper'".into(),
@@ -3739,6 +3822,61 @@ fn perl_written_module_selection_follows_the_launch_search() {
             context: Default::default(),
         });
         assert_written_module_code(&plan, "/w/Sample.pm", expected);
+    }
+
+    // A later computed include directory cannot defeat a known first
+    // winner; an earlier unknown directory prevents exact selection.
+    for (directories, expected) in [
+        (r#"-Ifirst -I "$UNKNOWN_DIR""#, true),
+        (r#"-I "$UNKNOWN_DIR" -Ifirst"#, false),
+    ] {
+        for load in ["-MSample -e 1", "-e 'require Sample'"] {
+            let plan = analyze(
+                Subject::Shell {
+                    source: format!("perl {directories} {load}"),
+                    cwd: Some("/w".into()),
+                    context: Default::default(),
+                },
+                RuntimeResolver::new(&[("/w/first/Sample.pm", "1;")]),
+            );
+            assert_eq!(
+                plan.execution_graph.nodes.iter().any(|node| {
+                    node.selected_source_path() == Some("/w/first/Sample.pm")
+                        && node
+                            .input
+                            .as_ref()
+                            .is_some_and(|input| input.assurance == ExecutionAssurance::Exact)
+                }),
+                expected,
+            );
+        }
+    }
+
+    // The precompiled sibling precedes a .pm for require and -M, but not do.
+    for (launcher, requires_pmc) in [
+        ("perl -I. -e 'require Sample'", true),
+        (r#"perl -I. -e 'require "Sample.pm"'"#, true),
+        (r#"perl -e 'require "./Sample.pm"'"#, true),
+        ("perl -I. -MSample -e 1", true),
+        (r#"perl -I. -e 'do "Sample.pm"'"#, false),
+        (r#"perl -e 'do "./Sample.pm"'"#, false),
+    ] {
+        let plan = analyze(
+            Subject::Shell {
+                source: format!(r#"echo "$MODULE_BYTES" > Sample.pm && {launcher}"#),
+                cwd: Some("/w".into()),
+                context: Default::default(),
+            },
+            RuntimeResolver::new(&[("/w/Sample.pmc", "1;")]),
+        );
+        assert_written_module_code(&plan, "/w/Sample.pm", !requires_pmc);
+        assert_eq!(
+            plan.execution_graph
+                .nodes
+                .iter()
+                .any(|node| { node.selected_source_path() == Some("/w/Sample.pmc") }),
+            requires_pmc
+        );
     }
 
     // A harmless observed module is still selected at the launch's cwd,
