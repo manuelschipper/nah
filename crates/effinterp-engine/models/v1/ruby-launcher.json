@@ -1,9 +1,13 @@
 {
   "schema": "effinterp/model/v1",
-  "identity": "blake3:8d1636790be698b38db54422a7f8ddc0099e2d35484de38f3e57c5e2b7bdc513",
+  "identity": "blake3:fdf927683e559f63fca438a2095f0cb05ce14c99a99e31935eef034960378735",
   "provenance": {
     "author": "migrated_handwritten",
     "sources": [
+      {
+        "uri": "git:2670f99a6c313e4eaa128752c2b114f17cbcc7c2:crates/effinterp-engine/src/models/rubyexec.rs",
+        "digest": "blake3:e78d722f84d0353bd2e6d5302dcbd63eeb972f6e6681f283b26f9bf06abdd2a2"
+      },
       {
         "uri": "git:57902bb2e2c326a6604c436409ba667798527a22:crates/effinterp-engine/src/models/rubyexec.rs",
         "digest": "blake3:6cccb642461a3b1e2dc035055dd3e0d6b81c6eee6153805d9b3f2ead0d0aa028"
@@ -125,8 +129,28 @@
               "-c",
               "--dump=syntax"
             ],
-            "class": "inert",
+            "class": "syntax_check",
             "attachment": "separate"
+          },
+          {
+            "names": [
+              "--disable=rubyopt",
+              "--disable=all",
+              "--disable-rubyopt"
+            ],
+            "class": "rubyopt_disable",
+            "attachment": "lookup_only"
+          },
+          {
+            "names": [
+              "-w",
+              "-W",
+              "-W0",
+              "-W1",
+              "-W2"
+            ],
+            "class": "rubyopt_warning",
+            "attachment": "lookup_only"
           },
           {
             "names": [

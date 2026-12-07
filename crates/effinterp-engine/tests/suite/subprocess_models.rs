@@ -2842,7 +2842,12 @@ fn node_attached_value_and_boolean_flags_keep_inline_source() {
         "--enable-source-maps",
         "--trace-warnings",
     ] {
-        let plan = analyze(&["node", flag, "-e", source]);
+        let inline_source = if flag == "--input-type=module" {
+            "import {rmSync} from 'fs'; rmSync('/tmp/x', {recursive: true})"
+        } else {
+            source
+        };
+        let plan = analyze(&["node", flag, "-e", inline_source]);
         assert!(
             plan.effects.iter().any(|effect| {
                 effect.operation.0 == "process.code_execution"
@@ -2855,6 +2860,8 @@ fn node_attached_value_and_boolean_flags_keep_inline_source() {
             && matches!(&effect.resource, ResourceExpr::Concrete { identity: ResourceIdentity::FsPath { path } } if path == "/tmp/x")), "{flag}");
         assert!(!boundary(&plan, "unrecognized_arguments"), "{flag}");
     }
+    let module_require = analyze(&["node", "--input-type=module", "-e", source]);
+    assert!(!has_op_on(&module_require, "filesystem.delete", "/tmp/x"));
     let unknown = analyze(&["node", "--bogus-flag", "-e", source]);
     assert!(boundary(&unknown, "unrecognized_arguments"));
     assert!(has_op_on(&unknown, "filesystem.delete", "/tmp/x"));

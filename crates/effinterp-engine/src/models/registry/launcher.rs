@@ -236,7 +236,11 @@ pub(crate) fn parse(grammar: &LauncherGrammarDeclaration, argv: &[Word]) -> Laun
                         word: argv[option_index].clone(),
                     }));
             }
-            LauncherOptionClassDeclaration::Value | LauncherOptionClassDeclaration::Inert => {}
+            LauncherOptionClassDeclaration::Value
+            | LauncherOptionClassDeclaration::SyntaxCheck
+            | LauncherOptionClassDeclaration::Inert
+            | LauncherOptionClassDeclaration::RubyoptDisable
+            | LauncherOptionClassDeclaration::RubyoptWarning => {}
         }
         invocation.options.push(option);
         index += 1;
@@ -270,9 +274,10 @@ pub(in crate::models) fn ipython_option(word: &Word) -> bool {
 
 fn ipython_takes_value(rule: &LauncherOptionDeclaration) -> bool {
     // Traitlets uses an optional value for options that are both flags and aliases.
-    takes_value(rule.class)
-        || rule.class == LauncherOptionClassDeclaration::Inert
-            && rule.attachment == LauncherAttachmentDeclaration::Either
+    rule.attachment != LauncherAttachmentDeclaration::LookupOnly
+        && (takes_value(rule.class)
+            || rule.class == LauncherOptionClassDeclaration::Inert
+                && rule.attachment == LauncherAttachmentDeclaration::Either)
 }
 
 pub(crate) fn apply(
@@ -306,7 +311,7 @@ pub(crate) fn apply(
             super::super::nodeexec::apply(builder, ctx, model_node, &invocation)
         }
         LauncherFrontendDeclaration::Ruby => {
-            super::super::rubyexec::apply(builder, ctx, model_node, &invocation)
+            super::super::rubyexec::apply(builder, ctx, model_node, &invocation, grammar)
         }
         LauncherFrontendDeclaration::Php => {
             super::super::phpexec::apply(builder, ctx, model_node, &invocation)
@@ -372,7 +377,7 @@ fn exact_option<'a>(
         rule.names
             .iter()
             .find(|name| name.as_str() == literal)
-            .filter(|_| rule.attachment != LauncherAttachmentDeclaration::Attached)
+            .filter(|_| accepts_separate(rule.attachment))
             .map(|name| (rule, name.clone(), None))
     })
 }

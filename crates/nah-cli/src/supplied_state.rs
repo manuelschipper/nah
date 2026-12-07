@@ -155,22 +155,7 @@ impl ObservationFixture {
         } else {
             "HOME"
         };
-        let platform_folders: &[&str] = match platform {
-            Platform::Macos => &["Library", "Movies", "Public"],
-            Platform::Linux => &["Public", "Templates", "Videos"],
-            Platform::Windows => &[
-                "AppData",
-                "Contacts",
-                "Favorites",
-                "Links",
-                "Saved Games",
-                "Searches",
-                "Videos",
-            ],
-        };
-        let folders = ["Desktop", "Documents", "Downloads", "Music", "Pictures"]
-            .into_iter()
-            .chain(platform_folders.iter().copied())
+        let folders = nah_proto::labels::home_selection::conventional_home_folders(platform)
             .map(|folder| nah_proto::labels::join_lexical_path(home, folder, platform));
         let paths = std::iter::once(home.to_owned())
             .chain(folders)

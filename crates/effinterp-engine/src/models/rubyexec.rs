@@ -4,6 +4,7 @@
 
 use std::collections::BTreeMap;
 
+use effinterp_model_schema::{LauncherGrammarDeclaration, LauncherOptionClassDeclaration};
 use effinterp_proto::{
     ExecutionInputReason, ExecutionInputRole, ExecutionPhase, ExecutionSelector, ProvenanceRef,
     ResourceExpr, Subject,
@@ -26,12 +27,17 @@ pub(crate) fn apply(
     ctx: &InvocationCtx,
     model_node: ProvenanceRef,
     invocation: &LauncherInvocation,
+    grammar: &LauncherGrammarDeclaration,
 ) {
-    let prior = ctx
-        .nest
-        .ruby_include_roots
-        .replace(ruby_include_roots(builder, ctx, invocation));
-    apply_ruby(builder, ctx, model_node, invocation);
+    let rubyopt_disabled = rubyopt_disabled(ctx, grammar);
+    let prior = ctx.nest.ruby_include_roots.replace(ruby_include_roots(
+        builder,
+        ctx,
+        invocation,
+        grammar,
+        rubyopt_disabled,
+    ));
+    apply_ruby(builder, ctx, model_node, invocation, rubyopt_disabled);
     ctx.nest.ruby_include_roots.replace(prior);
 }
 
@@ -40,14 +46,16 @@ fn apply_ruby(
     ctx: &InvocationCtx,
     model_node: ProvenanceRef,
     invocation: &LauncherInvocation,
+    rubyopt_disabled: bool,
 ) {
     let is_irb = ctx.argv[0]
         .as_literal()
         .and_then(|command| command.rsplit('/').next())
         == Some("irb");
-    let source_option = invocation.options.iter().find(|option| {
-        option.class == effinterp_model_schema::LauncherOptionClassDeclaration::InlineSource
-    });
+    let source_option = invocation
+        .options
+        .iter()
+        .find(|option| option.class == LauncherOptionClassDeclaration::InlineSource);
     let source_index = source_option
         .map(|option| option.index)
         .or_else(|| invocation.script.as_ref().map(|script| script.index))
@@ -82,7 +90,7 @@ fn apply_ruby(
         if option.name == "--verbose" && !is_irb {
             stdin_is_code = false;
         }
-        if option.class == effinterp_model_schema::LauncherOptionClassDeclaration::Chdir {
+        if option.class == LauncherOptionClassDeclaration::Chdir {
             let Some(directory) = option.value.as_ref() else {
                 return;
             };
@@ -95,8 +103,7 @@ fn apply_ruby(
         }
         if matches!(
             option.class,
-            effinterp_model_schema::LauncherOptionClassDeclaration::Value
-                | effinterp_model_schema::LauncherOptionClassDeclaration::Preload
+            LauncherOptionClassDeclaration::Value | LauncherOptionClassDeclaration::Preload
         ) && option.value.is_none()
         {
             return;
@@ -121,12 +128,18 @@ fn apply_ruby(
 
     if let Some(check) = preceding
         .iter()
-        .find(|option| matches!(option.name.as_str(), "-c" | "--dump=syntax"))
+        .find(|option| option.class == LauncherOptionClassDeclaration::SyntaxCheck)
     {
         syntax_check_operand(builder, &current_ctx, model_node, check.index as usize + 1);
         return;
     }
-    ruby_preload_inputs(builder, &current_ctx, model_node, invocation);
+    ruby_preload_inputs(
+        builder,
+        &current_ctx,
+        model_node,
+        invocation,
+        rubyopt_disabled,
+    );
 
     if let Some(option) = source_option {
         let Some(source) = option.value.as_ref() else {
@@ -276,11 +289,22 @@ fn nest_script(
     }
 }
 
-fn rubyopt_disabled(ctx: &InvocationCtx) -> bool {
+fn ruby_option_has_class(
+    grammar: &LauncherGrammarDeclaration,
+    name: &str,
+    class: LauncherOptionClassDeclaration,
+) -> bool {
+    grammar.options.iter().any(|option| {
+        option.class == class && option.names.iter().any(|candidate| candidate == name)
+    })
+}
+
+fn rubyopt_disabled(ctx: &InvocationCtx, grammar: &LauncherGrammarDeclaration) -> bool {
     ctx.argv.iter().filter_map(Word::as_literal).any(|option| {
-        matches!(
+        ruby_option_has_class(
+            grammar,
             option,
-            "--disable=rubyopt" | "--disable=all" | "--disable-rubyopt"
+            LauncherOptionClassDeclaration::RubyoptDisable,
         )
     })
 }
@@ -291,12 +315,14 @@ fn ruby_include_roots(
     builder: &PlanBuilder,
     ctx: &InvocationCtx,
     invocation: &LauncherInvocation,
+    grammar: &LauncherGrammarDeclaration,
+    rubyopt_disabled: bool,
 ) -> Vec<String> {
-    if !rubyopt_disabled(ctx)
+    if !rubyopt_disabled
         && ctx.environment_value("RUBYOPT").is_some_and(|value| {
             !matches!(value, ResourceExpr::Literal { value }
             if value.split_ascii_whitespace().all(|option|
-                matches!(option, "-w" | "-W" | "-W0" | "-W1" | "-W2")))
+                ruby_option_has_class(grammar, option, LauncherOptionClassDeclaration::RubyoptWarning)))
         })
     {
         return Vec::new();
@@ -339,8 +365,9 @@ fn ruby_preload_inputs(
     ctx: &InvocationCtx<'_>,
     model_node: ProvenanceRef,
     invocation: &LauncherInvocation,
+    rubyopt_disabled: bool,
 ) {
-    if !rubyopt_disabled(ctx) {
+    if !rubyopt_disabled {
         match ctx.environment_value("RUBYOPT") {
             Some(ResourceExpr::Literal { value }) => {
                 let words = value.split_ascii_whitespace().collect::<Vec<_>>();
@@ -387,9 +414,11 @@ fn ruby_preload_inputs(
             None => {}
         }
     }
-    for option in invocation.options.iter().filter(|option| {
-        option.class == effinterp_model_schema::LauncherOptionClassDeclaration::Preload
-    }) {
+    for option in invocation
+        .options
+        .iter()
+        .filter(|option| option.class == LauncherOptionClassDeclaration::Preload)
+    {
         if let Some(request) = option
             .value
             .as_ref()
