@@ -15,6 +15,7 @@ you need.
 - [Agent runtimes](runtimes.md) — supported integrations and their boundaries.
 - [Threat model](threat-model.md) — adversary, assumptions, and defense in depth.
 - [Security boundaries](security.md) — what nah does and does not enforce.
+- [Nap state file](nap-state.md) — the format of `nap.json`, for tools that read a nap.
 - [Architecture](architecture.md) — contributor-oriented code navigation.
 - [Changelog](../CHANGELOG.md) — user-visible changes.
 
