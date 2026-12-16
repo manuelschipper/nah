@@ -24,6 +24,7 @@ pub(crate) mod retired_runtime;
 mod runtime;
 mod shell_word;
 mod shipped_guard;
+mod status;
 mod tamper_evidence_setting;
 mod test;
 
@@ -81,6 +82,7 @@ pub(crate) use shipped_guard::{
     default_name, list_shipped_guards, reset_shipped_rules, set_shipped_rules,
     shipped_guard_entries,
 };
+pub(crate) use status::status;
 pub(crate) use tamper_evidence_setting::{
     rotate_tamper_evidence_records, set_tamper_evidence, show_tamper_evidence,
 };
