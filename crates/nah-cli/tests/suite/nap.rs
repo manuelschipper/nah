@@ -201,6 +201,66 @@ fn unsigned_nap_state_fails_awake_without_minting_a_key() {
     assert!(!home.join(".nah/nap.key").exists());
 }
 
+fn status(home: &Path, json_output: bool) -> String {
+    let mut command = support::nah_command();
+    command.arg("status");
+    if json_output {
+        command.arg("--json");
+    }
+    let output = command
+        .env("HOME", home)
+        .env("USERPROFILE", home)
+        .env_remove("XDG_CONFIG_HOME")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    String::from_utf8(output.stdout).unwrap()
+}
+
+/// `nah status` reports the nap the hooks enforce, and reads unverified
+/// state as awake, as they do, without a terminal.
+#[test]
+fn status_reports_the_enforced_nap_without_a_terminal() {
+    let home_temp = tempfile::tempdir().unwrap();
+    let home = support::test_temp_path(home_temp.path());
+    let home = home.as_path();
+    let awake: serde_json::Value = serde_json::from_str(&status(home, true)).unwrap();
+    assert_eq!(
+        awake,
+        json!({"schema": "nah/status/v1", "nap": null, "nap_error": null})
+    );
+    assert_eq!(status(home, false), "nah is awake\n");
+    let project = repo(home);
+    let (decision, _) = decide(home, &project, "nah status --json");
+    assert_eq!(decision.verdict(), Verdict::Delegate);
+
+    let timestamp = now();
+    write_authenticated_nap(
+        home,
+        json!({"guards": ["work/stash-clear"]}),
+        timestamp,
+        timestamp + 600,
+    );
+    let napping: serde_json::Value = serde_json::from_str(&status(home, true)).unwrap();
+    assert_eq!(
+        napping["nap"]["mode"],
+        json!({"guards": ["work/stash-clear"]})
+    );
+    assert_eq!(napping["nap"]["expires_at"], json!(timestamp + 600));
+    assert!(napping["nap"]["remaining"].as_u64().unwrap() <= 600);
+    assert!(
+        status(home, false).starts_with("nah work/stash-clear is napping, "),
+        "{}",
+        status(home, false)
+    );
+
+    write_unsigned_nap(home, "all", timestamp, timestamp + 600);
+    let forged: serde_json::Value = serde_json::from_str(&status(home, true)).unwrap();
+    assert_eq!(forged["nap"], json!(null));
+    assert_eq!(forged["nap_error"], json!("invalid-nap-state"));
+}
+
 #[test]
 fn tampered_authenticated_state_fails_awake() {
     let home_temp = tempfile::tempdir().unwrap();

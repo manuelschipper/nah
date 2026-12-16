@@ -51,7 +51,7 @@ const TOPICS: &[Topic] = &[
         "cli",
         "See the human and machine command surfaces.",
         "../../../docs/cli.md",
-        5_120
+        5_376
     ),
     topic!(
         "configuration",

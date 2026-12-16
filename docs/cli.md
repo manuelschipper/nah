@@ -46,6 +46,7 @@ rested on. See [session input and facts fields](session-facts.md).
 | `nah nap all` | Pause all non-permanent enforcement globally for 10 minutes |
 | `nah nap <guard\|guard/rule>...` | Pause only those globally for 10 minutes; self-protection and the rest continue |
 | `nah wake` | End the active nap immediately |
+| `nah status [--json]` | Show the nap the hooks enforce and its time left; agents may run it |
 | `nah tamper-evidence [on\|off]` | Show or switch tamper evidence (`nah docs configuration`) |
 
 Use `nah hook --help` for runtime names and `nah docs runtimes` before

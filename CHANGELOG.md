@@ -3,6 +3,7 @@
 ## Unreleased
 
 - **Cross-platform dry runs** — `nah test --platform macos|linux|windows` decides with factory guard defaults and a synthetic home, without observing files on the live host.
+- **`nah status`** — Shows the nap the hooks enforce and its time left, or that nah is awake; `--json` prints one `nah/status/v1` object for tools that wrap nah's hook. Agents may run it.
 
 ## nah 2.0.0 — Dec 5, 2026
 

@@ -113,6 +113,10 @@ fn run_with<R: BufRead, W: Write, E: Write>(
         Command::Decide(_) => run_decide(stdin, stdout, stderr),
         Command::Nap(nap) => run_interactive_nap(nap, args, stdin, stdout, stderr),
         Command::Wake => wake(args, stdout, stderr),
+        Command::Status(status) => {
+            let _ = write!(stdout, "{}", crate::commands::status(status.json));
+            0
+        }
         Command::Test(args) => emit_test(test_command(&args), stdout, stderr),
         Command::Guards { action: None } => emit_catalog(false, stdout, stderr),
         Command::Guards {

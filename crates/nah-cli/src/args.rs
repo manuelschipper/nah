@@ -131,6 +131,14 @@ pub(crate) enum Command {
     /// account, and pauses only the agent accounts it names.
     Nap(NapArgs),
 
+    /// Show the nap the hooks of this account enforce.
+    ///
+    /// Read-only, so an agent may run it. Prints the paused scope and the
+    /// time left, or `nah is awake`. Nap state that does not verify reads as
+    /// awake, as the hooks read it, and is named. `--json` prints one
+    /// `nah/status/v1` object.
+    Status(StatusArgs),
+
     /// End the current global nap immediately.
     ///
     /// On a managed install, an agent account ends the nap for its own hooks;
@@ -555,6 +563,13 @@ pub(crate) struct HookRunArgs {
 }
 
 #[derive(Debug, Args)]
+pub(crate) struct StatusArgs {
+    /// Emit one `nah/status/v1` JSON object.
+    #[arg(long)]
+    pub(crate) json: bool,
+}
+
+#[derive(Debug, Args)]
 pub(crate) struct IdArgs {
     /// Decision identifier.
     pub(crate) id: String,
@@ -627,6 +642,8 @@ mod tests {
             vec!["nah", "nap", "all"],
             vec!["nah", "nap", "work", "machine/system-halt"],
             vec!["nah", "wake"],
+            vec!["nah", "status"],
+            vec!["nah", "status", "--json"],
             vec!["nah", "test", "--json", "git status"],
             vec!["nah", "test", "--tool", "Write", "--args-json", "{}"],
             vec!["nah", "test", "--tool", "Write", "--args-file", "call.json"],
