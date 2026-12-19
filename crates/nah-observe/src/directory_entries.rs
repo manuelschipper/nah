@@ -80,7 +80,9 @@ pub(crate) fn read_directory(
 ) -> io::Result<Listed> {
     let listed = read_directory_entries(directory, remaining, expired, until);
     #[cfg(test)]
-    removals::remove_after_read_of(directory);
+    if listed.is_ok() {
+        removals::remove_after_read_of(directory);
+    }
     listed
 }
 
@@ -544,7 +546,8 @@ pub(crate) mod removals {
     static REMOVALS: Mutex<Vec<(PathBuf, PathBuf)>> = Mutex::new(Vec::new());
 
     /// Removes `entry`, a file or a whole directory, once a walk has read
-    /// `directory`.
+    /// `directory`. A read that fails, as of a directory already removed,
+    /// removes nothing.
     pub(crate) fn remove_after_read(directory: &Path, entry: &Path) {
         REMOVALS
             .lock()

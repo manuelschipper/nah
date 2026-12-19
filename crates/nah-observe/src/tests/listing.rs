@@ -86,6 +86,11 @@ fn a_listing_leaves_out_entries_removed_while_it_walks() {
     let cwd = AbsolutePath::new(Platform::Linux, root.to_str().unwrap()).unwrap();
 
     let listing = observe_listing(&cwd, ".", None, &Default::default()).unwrap();
+    assert_ne!(
+        root.join("a").exists(),
+        root.join("b").exists(),
+        "one of the two directories vanished"
+    );
     let kept = if root.join("a").exists() { "a" } else { "b" };
     assert_eq!(
         listing.entries,
