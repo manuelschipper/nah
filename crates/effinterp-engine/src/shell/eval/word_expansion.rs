@@ -4,8 +4,8 @@
 use std::borrow::Cow;
 
 use effinterp_proto::{
-    Boundary, BoundaryClass, BoundaryReason, Domain, Port, ProvenanceRef, ResourceExpr,
-    ResourceIdentity,
+    Boundary, BoundaryClass, BoundaryReason, Domain, ExecutionNodeRef, Port, ProvenanceRef,
+    ResourceExpr, ResourceIdentity,
 };
 
 use crate::builder::{KNOWN_DOMAINS, PlanBuilder};
@@ -213,10 +213,11 @@ impl Shell<'_> {
                         )
                 };
                 let mut pathname_facts_after_fields = false;
+                let definite_args = env.positional.as_ref().and_then(|args| args.definite());
                 let mut choices: Vec<Vec<Converted>> = match tok.segs.as_slice() {
                     [] => vec![Vec::new()],
-                    [Seg::AllArgs { .. }] if env.positional.is_some() => {
-                        vec![env.positional.clone().unwrap()]
+                    [Seg::AllArgs { .. }] if definite_args.is_some() => {
+                        vec![definite_args.unwrap().to_vec()]
                     }
                     [Seg::ArrayAll { name, .. }] => self
                         .array_splice_candidates(builder, env, name, variants.len())
@@ -245,7 +246,11 @@ impl Shell<'_> {
                                     pending_assigns: Vec::new(),
                                     word: {
                                         let mut parts = vec![WordPart::Literal(field.clone())];
-                                        expand_unquoted_globs(&mut parts, false);
+                                        expand_unquoted_globs(
+                                            &mut parts,
+                                            false,
+                                            self.nest.path_platform,
+                                        );
                                         Word::new(parts)
                                     },
                                     raw: field,
@@ -552,6 +557,49 @@ impl Shell<'_> {
         resolve_transforms: bool,
         pathname_facts: bool,
     ) -> Converted {
+        self.convert_word_recording_capture(
+            builder,
+            env,
+            tok,
+            expand_variable_patterns,
+            resolve_transforms,
+            pathname_facts,
+            None,
+        )
+    }
+
+    /// Read a lone function capture before field splitting, retaining the
+    /// capture's execution and stdout producer even if no fields can be bound.
+    pub(in crate::shell) fn capture_function_list_word(
+        &self,
+        builder: &mut PlanBuilder,
+        env: &mut ShellEnv,
+        tok: &WordTok,
+    ) -> (Converted, Option<ExecutionNodeRef>) {
+        let mut execution = None;
+        let converted = self.convert_word_recording_capture(
+            builder,
+            env,
+            tok,
+            false,
+            false,
+            false,
+            Some(&mut execution),
+        );
+        (converted, execution)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn convert_word_recording_capture(
+        &self,
+        builder: &mut PlanBuilder,
+        env: &mut ShellEnv,
+        tok: &WordTok,
+        expand_variable_patterns: bool,
+        resolve_transforms: bool,
+        pathname_facts: bool,
+        mut function_list_capture: Option<&mut Option<ExecutionNodeRef>>,
+    ) -> Converted {
         let mut opaque_token;
         let tok = if self.nest.resolver.is_none()
             && tok
@@ -686,7 +734,7 @@ impl Shell<'_> {
                                 tok.span,
                             );
                         }
-                        expand_unquoted_globs(&mut expansion.parts, false);
+                        expand_unquoted_globs(&mut expansion.parts, false, self.nest.path_platform);
                         conversion.unquoted_expansions.push(
                             conversion.parts.len()..conversion.parts.len() + expansion.parts.len(),
                         );
@@ -740,7 +788,7 @@ impl Shell<'_> {
                                 BoundaryClass::Unsupported, "field splitting in an unquoted script source", tok.span);
                             expansion = vec![WordPart::Unknown];
                         }
-                        expand_unquoted_globs(&mut expansion, false);
+                        expand_unquoted_globs(&mut expansion, false, self.nest.path_platform);
                         conversion
                             .unquoted_expansions
                             .push(conversion.parts.len()..conversion.parts.len() + expansion.len());
@@ -749,8 +797,11 @@ impl Shell<'_> {
                 }
                 Seg::Positional { index, quoted } => {
                     let arg = match *index {
-                        0 => env.argv0.as_deref().map(Some),
-                        i => env.positional.as_ref().map(|pos| pos.get(i as usize - 1)),
+                        0 => env.argv0.as_deref().map(|arg| Some(Cow::Borrowed(arg))),
+                        i => env
+                            .positional
+                            .as_ref()
+                            .map(|pos| pos.argument(i as usize - 1)),
                     };
                     match arg {
                         Some(Some(arg)) => {
@@ -775,7 +826,11 @@ impl Shell<'_> {
                                         tok.span,
                                     );
                                 }
-                                expand_unquoted_globs(&mut expansion, false);
+                                expand_unquoted_globs(
+                                    &mut expansion,
+                                    false,
+                                    self.nest.path_platform,
+                                );
                                 conversion.unquoted_expansions.push(
                                     conversion.parts.len()
                                         ..conversion.parts.len() + expansion.len(),
@@ -804,26 +859,48 @@ impl Shell<'_> {
                 }
                 // Lone splices were expanded before conversion. Mixed words
                 // retain one value here and mark multiple elements unsupported below.
-                Seg::AllArgs { .. } => match &env.positional {
-                    Some(pos) => {
-                        for (i, arg) in pos.iter().enumerate() {
-                            if i > 0 {
-                                conversion.parts.push(WordPart::Literal(" ".to_string()));
+                Seg::AllArgs { .. } => {
+                    match env.positional.as_ref().and_then(|args| args.definite()) {
+                        Some(pos) => {
+                            for (i, arg) in pos.iter().enumerate() {
+                                if i > 0 {
+                                    conversion.parts.push(WordPart::Literal(" ".to_string()));
+                                }
+                                conversion.assign_nodes.extend(&arg.assign_nodes);
+                                conversion.producers.extend(arg.producers.iter().cloned());
+                                conversion.parts.extend(arg.word.parts.iter().cloned());
                             }
-                            conversion.assign_nodes.extend(&arg.assign_nodes);
-                            conversion.producers.extend(arg.producers.iter().cloned());
-                            conversion.parts.extend(arg.word.parts.iter().cloned());
+                        }
+                        None => {
+                            if env.positional.is_some() {
+                                self.opaque_boundary(
+                                    builder,
+                                    BoundaryReason::UNSUPPORTED_SHELL_SYNTAX,
+                                    BoundaryClass::Unsupported,
+                                    "ambiguous positional argument splice",
+                                    tok.span,
+                                );
+                            }
+                            conversion.parts.push(WordPart::Unknown);
                         }
                     }
-                    None => conversion.parts.push(WordPart::Unknown),
-                },
+                }
                 Seg::ArrayAll { name, .. } => {
                     self.expand_array_elements(builder, env, name, &mut conversion);
                 }
                 Seg::ArrayIndex {
-                    name, subscript, ..
+                    name,
+                    subscript,
+                    quoted,
                 } => {
-                    self.expand_array_element(builder, env, name, subscript, &mut conversion);
+                    self.expand_array_element(
+                        builder,
+                        env,
+                        name,
+                        subscript,
+                        *quoted,
+                        &mut conversion,
+                    );
                 }
                 // Only reachable outside assignment position, where an array
                 // literal is not meaningful.
@@ -922,13 +999,17 @@ impl Shell<'_> {
                                         [Seg::CommandSub { quoted: false, .. }]
                                     )
                         });
-                    // A function's output the value reader could not
-                    // establish reaches the word as the capture's stdout,
-                    // whatever the body's commands bound into it.
+                    // A list reader may lose fields even when the capture
+                    // recovered its output, so keep the exact stdout producer
+                    // available to the loop before it decides what it can bind.
+                    if let Some(record) = function_list_capture.as_deref_mut() {
+                        *record = execution;
+                    }
                     if let Some(execution) = execution
-                        && captured.is_none()
                         && !produced
-                        && builder.execution_function_output_unestablished(execution)
+                        && (function_list_capture.is_some()
+                            || captured.is_none()
+                                && builder.execution_function_output_unestablished(execution))
                     {
                         let node = self.span_node(builder, *span);
                         let stage = builder.pending_flow_stage(FlowStage {
@@ -961,8 +1042,8 @@ impl Shell<'_> {
                         fresh_path = Some(false);
                     }
                     observed_file_capture |= matches!(captured, Some(ResourceExpr::Literal { .. }))
-                        && source.trim_start().starts_with("cat")
-                        && crate::shell::captured_file::captured_file_path(env, source).is_some();
+                        && crate::shell::captured_file::command_substitution_file_path(env, source)
+                            .is_some();
                     // A PATH lookup, or a tool that locates the program a name
                     // selects, also supplies a literal executable candidate
                     // when this variable is subsequently used as a command head,
@@ -1017,9 +1098,13 @@ impl Shell<'_> {
                             match single {
                                 Some((name, expression)) => {
                                     conversion.pending_assigns.push(PendingAssign {
-                                        value: self
+                                        word: self
                                             .evaluate_arithmetic(env, &expression)
-                                            .map(|value| value.to_string()),
+                                            .map(|value| value.to_string())
+                                            .map_or_else(
+                                                || Word::new(vec![WordPart::Unknown]),
+                                                Word::literal,
+                                            ),
                                         name,
                                         span: *span,
                                     })
@@ -1029,7 +1114,7 @@ impl Shell<'_> {
                                         .into_iter()
                                         .map(|name| PendingAssign {
                                             name,
-                                            value: None,
+                                            word: Word::new(vec![WordPart::Unknown]),
                                             span: *span,
                                         }),
                                 ),
@@ -1087,7 +1172,11 @@ impl Shell<'_> {
             if expand_variable_patterns && matches!(seg, Seg::AllArgs { .. } | Seg::ArrayAll { .. })
             {
                 let count = match seg {
-                    Seg::AllArgs { .. } => env.positional.as_ref().map(Vec::len),
+                    Seg::AllArgs { .. } => env
+                        .positional
+                        .as_ref()
+                        .and_then(|args| args.definite())
+                        .map(<[_]>::len),
                     Seg::ArrayAll { name, .. } => env
                         .arrays
                         .get(name)
@@ -1122,7 +1211,11 @@ impl Shell<'_> {
                             tok.span,
                         );
                     }
-                    expand_unquoted_globs(&mut conversion.parts[start..], false);
+                    expand_unquoted_globs(
+                        &mut conversion.parts[start..],
+                        false,
+                        self.nest.path_platform,
+                    );
                     conversion
                         .unquoted_expansions
                         .push(start..conversion.parts.len());
@@ -1135,7 +1228,7 @@ impl Shell<'_> {
             .any(|part| matches!(part, WordPart::Glob(_)))
         {
             for range in conversion.unquoted_expansions {
-                expand_unquoted_globs(&mut conversion.parts[range], true);
+                expand_unquoted_globs(&mut conversion.parts[range], true, self.nest.path_platform);
             }
         }
         let WordConversion {
@@ -1144,7 +1237,7 @@ impl Shell<'_> {
             mut assign_nodes,
             alts,
             unresolved_default_override,
-            producers,
+            mut producers,
             ..
         } = conversion;
         let shell_file = shell_file.and_then(|(range, binding, quoted, single_field)| {
@@ -1200,6 +1293,14 @@ impl Shell<'_> {
         let raw = word.as_literal().map(str::to_string).unwrap_or_else(|| {
             self.source[tok.span.start as usize..tok.span.end as usize].to_string()
         });
+        producers.extend(
+            self.nest
+                .source_value_producers_in_range(tok.span.start as usize..tok.span.end as usize)
+                .into_iter()
+                .map(|value| value.producer),
+        );
+        producers.sort();
+        producers.dedup();
         // The value classified for concealment is the whole word, or the
         // right-hand side when this word is a `NAME=` assignment (`export
         // X=$(rev <<< mr)` reaches `convert_word` as the whole word, `X=...` scalar
@@ -1411,6 +1512,7 @@ fn expand_word_unions(
         if !charge_alternative() {
             return None;
         }
+        let model_argument_choice = alternative.model_argument_choice;
         let mut alternative_parts = parts[..index].to_vec();
         alternative_parts.extend(alternative.parts.iter().cloned());
         alternative_parts.extend(parts[index + 1..].iter().cloned());
@@ -1420,10 +1522,13 @@ fn expand_word_unions(
             [WordPart::Union(nested)] => nested.as_slice(),
             _ => std::slice::from_ref(&alternative),
         };
-        if expanded.len().saturating_add(nested.len()) > max_cardinality {
+        for mut word in nested.iter().cloned() {
+            word.model_argument_choice |= model_argument_choice;
+            Word::push_alternative(&mut expanded, word);
+        }
+        if expanded.len() > max_cardinality {
             return None;
         }
-        expanded.extend_from_slice(nested);
     }
     Some(Word::new(vec![WordPart::Union(expanded)]))
 }

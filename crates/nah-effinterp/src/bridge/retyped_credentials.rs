@@ -11,6 +11,9 @@
 
 use effinterp_proto::{Plan, Subject, ToolCall};
 use nah_proto::observation::{Observation, ObservationValue};
+use nah_proto::tool::ToolCallInput;
+
+use super::input_selection::request_text_beyond_call;
 
 /// Shorter values occur in ordinary text by chance.
 const MIN_VALUE_CHARS: usize = 16;
@@ -171,9 +174,14 @@ const WITHHELD_SCAN_BYTE_BUDGET: usize = 4 * 1024 * 1024;
 /// every other tool argument. An edit's old text and a patch's context and
 /// removed lines are the file's own, and removing a credential from a file
 /// exposes nothing new. A native call whose content the plan withheld is
-/// read as given, up to `WITHHELD_SCAN_BYTE_BUDGET`.
-fn stated_text<'a>(plan: &'a Plan, withheld: Option<&'a ToolCall>) -> Vec<&'a str> {
-    match &plan.subject {
+/// read as given, up to `WITHHELD_SCAN_BYTE_BUDGET`. Text the request carries
+/// beyond its typed call ([`request_text_beyond_call`]) counts too.
+fn stated_text<'a>(
+    plan: &'a Plan,
+    root: &'a ToolCallInput,
+    withheld: Option<&'a ToolCall>,
+) -> Vec<&'a str> {
+    let mut text: Vec<&str> = match &plan.subject {
         Subject::Shell { source, .. }
         | Subject::Sql { source, .. }
         | Subject::Source { source, .. } => vec![source],
@@ -194,7 +202,9 @@ fn stated_text<'a>(plan: &'a Plan, withheld: Option<&'a ToolCall>) -> Vec<&'a st
             }
             None => call_text(call),
         },
-    }
+    };
+    text.extend(request_text_beyond_call(root));
+    text
 }
 
 /// Whether a native call's withheld content runs past what the scan reads.
@@ -209,7 +219,11 @@ pub(super) fn withheld_past_scan_budget(withheld: &ToolCall) -> bool {
 /// [`stated_text`] of a tool call.
 fn call_text(call: &ToolCall) -> Vec<&str> {
     match call {
-        ToolCall::FileWrite(args) => vec![&args.path, &args.content],
+        ToolCall::FileWrite(args) => [Some(&args.path), args.content.as_ref()]
+            .into_iter()
+            .flatten()
+            .map(String::as_str)
+            .collect(),
         ToolCall::FileEdit(args) => vec![&args.path, &args.new],
         ToolCall::FileEditBatch(args) => [args.path.as_str()]
             .into_iter()
@@ -221,9 +235,9 @@ fn call_text(call: &ToolCall) -> Vec<&str> {
             text
         }
         ToolCall::FileRead(args) => vec![&args.path],
-        ToolCall::FileTransfer(args) => vec![&args.path],
         ToolCall::FileDelete(args) => vec![&args.path],
         ToolCall::FsList(args) => vec![&args.path],
+        ToolCall::NetFetch(args) => args.urls.iter().map(String::as_str).collect(),
         ToolCall::FsGlob(args) => [&args.pattern]
             .into_iter()
             .chain(&args.root)
@@ -273,8 +287,8 @@ fn json_strings<'a>(value: &'a serde_json::Value, text: &mut Vec<&'a str>) {
 
 /// Whether the call states text long enough to hold a credential value, so
 /// the credential-shaped variables are worth observing.
-pub(super) fn states_text(plan: &Plan, withheld: Option<&ToolCall>) -> bool {
-    stated_text(plan, withheld)
+pub(super) fn states_text(plan: &Plan, root: &ToolCallInput, withheld: Option<&ToolCall>) -> bool {
+    stated_text(plan, root, withheld)
         .into_iter()
         .any(|text| text.chars().count() >= MIN_VALUE_CHARS)
 }
@@ -284,6 +298,7 @@ pub(super) fn states_text(plan: &Plan, withheld: Option<&ToolCall>) -> bool {
 /// observation found.
 pub(super) fn retypes_credential(
     plan: &Plan,
+    root: &ToolCallInput,
     withheld: Option<&ToolCall>,
     observation: &Observation,
 ) -> bool {
@@ -297,7 +312,7 @@ pub(super) fn retypes_credential(
         .flatten()
         .filter(|value| value.chars().count() >= MIN_VALUE_CHARS)
         .collect::<Vec<_>>();
-    stated_text(plan, withheld)
+    stated_text(plan, root, withheld)
         .into_iter()
         .any(|text| holds_token(text) || values.iter().any(|value| text.contains(value.as_str())))
 }

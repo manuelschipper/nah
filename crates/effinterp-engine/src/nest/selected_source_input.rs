@@ -78,6 +78,43 @@ impl Nest<'_> {
             })
     }
 
+    /// Record `path` as a possible written module: a candidate of a module
+    /// search whose winner is unknown, which a write of this call names, on
+    /// every path or only on some. The write may be the file the search
+    /// selects, so it is a possible code input (`Alternatives`) of `input`'s
+    /// requester; which candidate wins stays the search's own gap.
+    /// `candidates` is the search in order. False, recording nothing, unless
+    /// such a write names `path`.
+    pub(crate) fn record_possible_written_module(
+        &self,
+        builder: &mut PlanBuilder,
+        path: &str,
+        candidates: Vec<effinterp_proto::ResourceExpr>,
+        mut input: effinterp_proto::ExecutionInput,
+    ) -> bool {
+        use effinterp_proto::{
+            ExecutionAssurance, ExecutionContent, ExecutionInputReason, ExecutionSelection,
+        };
+        if !self.may_hold_named_source_write(builder, path) {
+            return false;
+        }
+        input.assurance = ExecutionAssurance::Alternatives;
+        input.selected = Some(crate::value::fs_path_resource(path));
+        input.selection = ExecutionSelection::Search {
+            candidates,
+            selected: None,
+        };
+        input.content = ExecutionContent::Unobserved {
+            reason: ExecutionInputReason::Stale,
+        };
+        let component = input.requester_component.clone();
+        let selection = builder.next_execution();
+        self.record_input_boundary(builder, path, input);
+        let selection = builder.execution_at(selection).map(|_| selection);
+        builder.module_input_effects(path, Some(&component), selection);
+        true
+    }
+
     pub(crate) fn record_source_boundary(
         &self,
         builder: &mut PlanBuilder,
@@ -165,6 +202,7 @@ impl Nest<'_> {
             mounts: Vec::new(),
             source_span: None,
             realm: builder.current_realm(),
+            process_table: builder.current_process_table(),
             assurance: input.assurance,
             evidence: Vec::new(),
             input: Some(input),

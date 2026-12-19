@@ -30,7 +30,7 @@
         "kind": "fact_assertions",
         "name": "p18b/devtools/inert@v1",
         "path": "../../tests/fixtures/model_tranche/inert.json",
-        "digest": "blake3:270dde78e1c7ad965e549845d9e2614ef0184224da6e68dea10aea3390fe6241"
+        "digest": "blake3:2392d6c4e8f18ca4c0670c60a9f55da4cdb08a474d79ee987c82f9bbbd989fa2"
       }
     ],
     "negative_tests": [

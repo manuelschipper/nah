@@ -16,6 +16,10 @@ use super::causal_plan_index::CausalPlanIndex;
 enum Input {
     Header(u32),
     Stdin,
+    /// The request itself: a frontend bound the variable's read straight to
+    /// it as its one authentication header (`authentication_bound`), as a
+    /// PowerShell `-Headers` hashtable does.
+    Bound,
 }
 
 /// Every credential route must stay private or reach an established authentication input.
@@ -27,21 +31,10 @@ pub(super) fn only_private_credential_use(
 ) -> bool {
     let plan = index.plan;
     let effect = &plan.effects[source];
-    let ResourceExpr::Concrete {
-        identity: ResourceIdentity::CredentialStore {
-            provider, store, ..
-        },
-    } = &effect.resource
-    else {
+    let Some(recipient) = credential_recipient(plan, host, effect) else {
         return false;
     };
-    if effect.operation.as_str() != "credential.read_request"
-        || text(effect, "output") != Some("stdout")
-        || !matches!(
-            provider.as_str(),
-            "gcloud-auth" | "aws-sts" | "az-account" | "gh" | "1password"
-        )
-        || !effect.realm.is_host()
+    if !effect.realm.is_host()
         || !host.model_identity_established(source)
         // An invocation gap can hide another use of a shell value.
         || plan.boundaries.iter().any(|boundary| {
@@ -57,46 +50,32 @@ pub(super) fn only_private_credential_use(
         .effects
         .iter()
         .any(|effect| effect.operation.as_str() == "environment.write");
-
-    let gcloud_identity =
-        provider == "gcloud-auth" && text(effect, "credential_kind") == Some("identity_token");
-    let audience = text(effect, "audience_host").filter(|_| gcloud_identity);
-    // Without a named host, gh prints the token of its default host. That is
-    // github.com whenever its hosts file lists github.com.
-    let gh_host = store
-        .as_deref()
-        .or_else(|| {
-            (effect.attributes.get("default_host") == Some(&AttrValue::Bool(true))
-                && host.github_cli_configures_host("github.com"))
-            .then_some("github.com")
-        })
-        .filter(|_| provider == "gh");
-    let gh_enterprise =
-        gh_host.filter(|name| !public_github_host(name) && host.github_cli_configures_host(name));
-    let scoped_header = (audience.is_some() || gh_enterprise.is_some())
-        && plan
-            .execution_graph
-            .edges
-            .iter()
-            .any(|edge| edge.to == effect.execution && host.shell_capture_use(edge.from, true));
-    let sinks: BTreeMap<_, _> = plan
+    let certified = plan
         .effects
         .iter()
         .enumerate()
         .filter_map(|(i, effect)| {
-            let input = authentication_input(
-                effect,
-                provider,
-                gh_host.filter(|name| public_github_host(name)),
-                gh_enterprise.filter(|_| scoped_header),
-                gcloud_identity,
-                audience,
-                scoped_header,
-            )?;
-            (effect.realm.is_host() && host.model_identity_established(i))
-                .then_some((effect.execution, (effect, input)))
+            let input = authentication_input(effect, &recipient)?;
+            // An excuse relies on the recipient being the program its model
+            // names, which a named launch (`"$d/curl"`) does not establish.
+            (effect.realm.is_host()
+                && host.model_identity_established(i)
+                && index.effect_program_identified(i))
+            .then_some((effect.execution, (i, input)))
         })
-        .collect();
+        .collect::<Vec<_>>();
+    // Every certified request of an execution is a sink: HTTPie states both
+    // a request and an upload for one call, each carrying the header.
+    let sink_effects = certified
+        .iter()
+        .map(|(execution, (i, _))| (*execution, *i))
+        .collect::<BTreeSet<_>>();
+    let bound_sinks = certified
+        .iter()
+        .filter(|(_, (_, input))| matches!(input, Input::Bound))
+        .map(|(_, (i, _))| *i)
+        .collect::<BTreeSet<_>>();
+    let sinks: BTreeMap<_, _> = certified.into_iter().collect();
     let mut headers = BTreeMap::new();
     for (&execution, &(_, input)) in &sinks {
         if let Input::Header(argument) = input {
@@ -106,10 +85,7 @@ pub(super) fn only_private_credential_use(
             }
         }
     }
-    let Some(graph) = &plan.causality.graph else {
-        return false;
-    };
-    let Some(origin) = graph.nodes.iter().find(|node| occurrence_is(node, effect)) else {
+    let Some(origin) = index.effect_interaction(source) else {
         return false;
     };
     let mut accepted = false;
@@ -148,9 +124,13 @@ pub(super) fn only_private_credential_use(
             return false;
         }
         if let Some(via) = via
-            && let Some((sink, kind)) = sinks.get(&via)
+            && let Some((_, kind)) = sinks.get(&via)
         {
-            if occurrence_is(node, sink) {
+            if node
+                .occurrence
+                .interaction_effect()
+                .is_some_and(|effect| sink_effects.contains(&(via, effect.index())))
+            {
                 // The response is a new value. It does not carry the
                 // request's credential merely because the request precedes it.
                 accepted = true;
@@ -181,6 +161,13 @@ pub(super) fn only_private_credential_use(
             accepted = true;
             continue;
         }
+        if input.is_none() && recipient.expanded_variable && nested_shell_code_argument(index, node)
+        {
+            // The code text of `bash -c "..."` is not a use of the value:
+            // the engine attaches it to each word of that code that holds
+            // its bytes, and those uses are walked on their own.
+            continue;
+        }
         if input.is_none()
             && node.id != origin.id
             && !matches!(
@@ -189,6 +176,11 @@ pub(super) fn only_private_credential_use(
                     port: Port::Stdout | Port::Stdin
                 }
             )
+            // The shell's expansion of the variable, on its way to the
+            // arguments that hold it.
+            && !(recipient.expanded_variable
+                && node.execution == origin.execution
+                && matches!(node.occurrence, OccurrenceKind::Port { port: Port::Value }))
         {
             return false;
         }
@@ -200,6 +192,23 @@ pub(super) fn only_private_credential_use(
             let Some(next) = index.causal_node(&edge.to) else {
                 return false;
             };
+            // Marking the read sent leaves its edges conservative, as the
+            // expanded value's edge below.
+            if node.id == origin.id
+                && next
+                    .occurrence
+                    .interaction_effect()
+                    .is_some_and(|effect| bound_sinks.contains(&effect.index()))
+            {
+                // The read's bytes reach the request whose one authentication
+                // header holds them; its response is a new value.
+                if has_environment_write {
+                    return false;
+                }
+                accepted = true;
+                carried = true;
+                continue;
+            }
             if let Some(execution) = input {
                 if launch_of_header_consumer(node, next, execution) {
                     continue;
@@ -207,7 +216,10 @@ pub(super) fn only_private_credential_use(
                 if next.execution != Some(execution) {
                     return false;
                 }
-            } else if edge.assurance != CausalAssurance::Exact {
+            } else if edge.assurance != CausalAssurance::Exact
+                && !(recipient.expanded_variable && node.id == origin.id)
+            {
+                // A variable's read reaches its expanded value conservatively.
                 return false;
             }
             pending.push((next, input));
@@ -227,6 +239,109 @@ pub(super) fn only_private_credential_use(
         }
     }
     accepted
+}
+
+/// Who may receive a credential's bytes as authentication, and how the
+/// walk reaches them from the read.
+#[derive(Clone, Copy)]
+struct CredentialRecipient<'a> {
+    provider: &'a str,
+    public_github: Option<&'a str>,
+    enterprise_github: Option<&'a str>,
+    gcloud_identity: bool,
+    audience: Option<&'a str>,
+    scoped_header: bool,
+    /// A credential variable read: its value reaches the request through
+    /// the shell's expansion of it.
+    expanded_variable: bool,
+}
+
+/// The recipient of a credential CLI's printed token, or of a credential
+/// variable the engine saw sent in a request (`sent_in_request`). Any other
+/// source has none.
+fn credential_recipient<'a>(
+    plan: &'a Plan,
+    host: &dyn GuardHostFacts,
+    effect: &'a Effect,
+) -> Option<CredentialRecipient<'a>> {
+    match &effect.resource {
+        ResourceExpr::Concrete {
+            identity: ResourceIdentity::EnvironmentVariable { name },
+        } if effect.operation.as_str() == "environment.read"
+            && effect.attributes.get("sent_in_request") == Some(&AttrValue::Bool(true))
+            && !effect.attributes.contains_key("output") =>
+        {
+            let provider = variable_provider(name)?;
+            Some(CredentialRecipient {
+                provider,
+                public_github: (provider == "gh").then_some("github.com"),
+                enterprise_github: None,
+                gcloud_identity: false,
+                audience: None,
+                scoped_header: false,
+                expanded_variable: true,
+            })
+        }
+        ResourceExpr::Concrete {
+            identity:
+                ResourceIdentity::CredentialStore {
+                    provider, store, ..
+                },
+        } if effect.operation.as_str() == "credential.read_request"
+            && text(effect, "output") == Some("stdout")
+            && matches!(
+                provider.as_str(),
+                "gcloud-auth" | "aws-sts" | "az-account" | "gh" | "1password"
+            ) =>
+        {
+            let gcloud_identity = provider == "gcloud-auth"
+                && text(effect, "credential_kind") == Some("identity_token");
+            let audience = text(effect, "audience_host").filter(|_| gcloud_identity);
+            // Without a named host, gh prints the token of its default host.
+            // That is github.com whenever its hosts file lists github.com.
+            let gh_host = store
+                .as_deref()
+                .or_else(|| {
+                    (effect.attributes.get("default_host") == Some(&AttrValue::Bool(true))
+                        && host.github_cli_configures_host("github.com"))
+                    .then_some("github.com")
+                })
+                .filter(|_| provider == "gh");
+            let gh_enterprise = gh_host
+                .filter(|name| !public_github_host(name) && host.github_cli_configures_host(name));
+            let scoped_header = (audience.is_some() || gh_enterprise.is_some())
+                && plan.execution_graph.edges.iter().any(|edge| {
+                    edge.to == effect.execution && host.shell_capture_use(edge.from, true)
+                });
+            Some(CredentialRecipient {
+                provider,
+                public_github: gh_host.filter(|name| public_github_host(name)),
+                enterprise_github: gh_enterprise.filter(|_| scoped_header),
+                gcloud_identity,
+                audience,
+                scoped_header,
+                expanded_variable: false,
+            })
+        }
+        _ => None,
+    }
+}
+
+/// The provider whose own API a catalogued credential variable
+/// authenticates to, as `provider_host` and `public_github_host` name its
+/// hosts. A variable with no single public provider (`VAULT_TOKEN`,
+/// `DATABASE_URL`, a GitHub Enterprise token) has none: every request that
+/// sends it is an upload.
+fn variable_provider(name: &str) -> Option<&'static str> {
+    match name {
+        "GITHUB_TOKEN" | "GH_TOKEN" => Some("gh"),
+        "GITLAB_TOKEN" => Some("gitlab"),
+        "OPENAI_API_KEY" => Some("openai"),
+        "ANTHROPIC_API_KEY" => Some("anthropic"),
+        "NPM_TOKEN" => Some("npm"),
+        "AWS_SESSION_TOKEN" => Some("aws-sts"),
+        _ => None,
+    }
 }
 
 fn carries_value(reason: CausalReason) -> bool {
@@ -283,6 +398,53 @@ fn timeout_header(
     })
 }
 
+/// Whether `node` is the argument a Bourne shell launch runs as its code
+/// (`bash -c CODE`) and nothing else consumes: the launch, its program text
+/// and its code execution. The shell frontend carries each value expanded
+/// into that text to the words parsed from it, so a value reaches its uses
+/// there and not through the argument.
+fn nested_shell_code_argument(index: &CausalPlanIndex<'_>, node: &OccurrenceNode) -> bool {
+    let (Some(execution), OccurrenceKind::Port { port: Port::Arg(_) }) =
+        (node.execution, &node.occurrence)
+    else {
+        return false;
+    };
+    execution_runs_model(index.plan, execution, "posix/shell@v0")
+        && index
+            .outgoing_edges(&node.id)
+            .filter(|edge| carries_value(edge.reason))
+            .all(|edge| {
+                index.causal_node(&edge.to).is_some_and(|next| {
+                    next.execution == Some(execution)
+                        && match &next.occurrence {
+                            OccurrenceKind::Port { port: Port::Code } => true,
+                            OccurrenceKind::ResourceInteraction { operation, .. } => matches!(
+                                operation.as_str(),
+                                "process.exec" | "process.code_execution"
+                            ),
+                            _ => false,
+                        }
+                })
+            })
+}
+
+/// Whether the command model `model` was applied to `execution`'s launch:
+/// its model application names an argument of that execution.
+fn execution_runs_model(plan: &Plan, execution: ExecutionNodeRef, model: &str) -> bool {
+    plan.provenance.iter().any(|node| {
+        matches!(&node.kind, ProvenanceKind::ModelApplication { model: applied } if applied == model)
+            && node.antecedents.iter().any(|argument| {
+                plan.provenance[argument.0 as usize]
+                    .antecedents
+                    .iter()
+                    .any(|owner| {
+                        matches!(plan.provenance[owner.0 as usize].kind,
+                            ProvenanceKind::Execution { node } if node == execution.0)
+                    })
+            })
+    })
+}
+
 fn separate_cloud_command(plan: &Plan, boundary: &Boundary, source: ExecutionNodeRef) -> bool {
     if boundary.reason != BoundaryReason::PARTIAL_ANALYSIS
         && boundary.reason != BoundaryReason::UNMODELED_SUBCOMMAND
@@ -320,16 +482,6 @@ fn separate_cloud_command(plan: &Plan, boundary: &Boundary, source: ExecutionNod
             .all(|arg| matches!(arg, ResourceExpr::Literal { .. }))
 }
 
-fn occurrence_is(node: &OccurrenceNode, effect: &Effect) -> bool {
-    node.execution == Some(effect.execution)
-        && node.realm == effect.realm
-        && node.condition == effect.condition
-        && node.modality == effect.modality
-        && node.provenance == effect.provenance
-        && matches!(&node.occurrence, OccurrenceKind::ResourceInteraction { operation, resource, attributes }
-            if operation == &effect.operation && resource == &effect.resource && attributes == &effect.attributes)
-}
-
 fn text<'a>(effect: &'a Effect, name: &str) -> Option<&'a str> {
     match effect.attributes.get(name)? {
         AttrValue::String(value) => Some(value),
@@ -337,15 +489,16 @@ fn text<'a>(effect: &'a Effect, name: &str) -> Option<&'a str> {
     }
 }
 
-fn authentication_input(
-    effect: &Effect,
-    provider: &str,
-    public_github: Option<&str>,
-    enterprise_github: Option<&str>,
-    gcloud_identity: bool,
-    audience: Option<&str>,
-    scoped_header: bool,
-) -> Option<Input> {
+fn authentication_input(effect: &Effect, recipient: &CredentialRecipient<'_>) -> Option<Input> {
+    let CredentialRecipient {
+        provider,
+        public_github,
+        enterprise_github,
+        gcloud_identity,
+        audience,
+        scoped_header,
+        ..
+    } = *recipient;
     let ResourceExpr::Concrete {
         identity: ResourceIdentity::NetworkEndpoint {
             host, scheme, port, ..
@@ -379,22 +532,30 @@ fn authentication_input(
     {
         return Some(Input::Stdin);
     }
-    if matches!(
+    if !(matches!(
         effect.operation.as_str(),
-        "network.request" | "network.upload"
+        "network.request" | "network.upload" | "network.download"
     ) && (provider_endpoint
         || audience.map_or(cloud_run, |audience| {
             scoped_header && host.eq_ignore_ascii_case(audience)
         }))
-        && let Some(AttrValue::Int(argument)) = effect.attributes.get("authentication_argument")
         && (text(effect, "authentication_header") == Some("bearer")
             || provider == "gh" && text(effect, "authentication_header") == Some("token")
             || provider == "aws-sts"
-                && text(effect, "authentication_header") == Some("aws_session_token"))
+                && text(effect, "authentication_header") == Some("aws_session_token")
+            || provider == "anthropic" && text(effect, "authentication_header") == Some("api_key")))
     {
-        return u32::try_from(*argument).ok().map(Input::Header);
+        return None;
     }
-    None
+    match effect.attributes.get("authentication_argument") {
+        Some(AttrValue::Int(argument)) => u32::try_from(*argument).ok().map(Input::Header),
+        _ if recipient.expanded_variable
+            && effect.attributes.get("authentication_bound") == Some(&AttrValue::Bool(true)) =>
+        {
+            Some(Input::Bound)
+        }
+        _ => None,
+    }
 }
 
 fn public_github_host(host: &str) -> bool {
@@ -416,6 +577,10 @@ fn provider_host(provider: &str, host: &str) -> bool {
             .into_iter()
             .any(within),
         "aws-sts" => within("amazonaws.com"),
+        "gitlab" => host == "gitlab.com",
+        "openai" => host == "api.openai.com",
+        "anthropic" => host == "api.anthropic.com",
+        "npm" => host == "registry.npmjs.org",
         "az-account" => {
             within("azurecr.io")
                 || matches!(

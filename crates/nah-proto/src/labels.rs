@@ -26,7 +26,9 @@ pub mod temporary_root;
 use serde::{Deserialize, Serialize};
 
 use crate::ctx::{AbsolutePath, Platform};
-pub use build_output::{build_output_directory, build_output_file, git_build_output_directory};
+pub use build_output::{
+    build_output_ancestor, build_output_directory, build_output_file, git_build_output_directory,
+};
 use lexical_path::{
     PathIdentity, fold_path_spelling, installed_binary_paths, lexically_normalized, same_path,
 };
@@ -51,6 +53,10 @@ pub enum Sensitivity {
     /// Private key or recovery material nothing can reissue: SSH and GnuPG
     /// private keys, GnuPG revocation certificates, keychains.
     KeyMaterial,
+    /// The secret key Nah signs its own state with (`~/.nah/nap.key`).
+    /// Whoever reads it can forge a nap, so `self/nah-key-read` keeps it from
+    /// the agent.
+    NahSigningKey,
     OtherSensitive,
 }
 
@@ -103,22 +109,40 @@ impl NahLabel {
 }
 
 /// The `self` rule a self-protection block falls under, chosen from the
-/// evidence that triggered it: Nah's own state and binary, the agent
-/// runtime's hook and permission wiring, or a launch of an agent that would
-/// run without Nah's hook.
+/// evidence that triggered it: a change of Nah's own state and binary, a read
+/// of the key Nah signs its state with, a change of the agent runtime's hook
+/// and permission wiring, or a launch of an agent that would run without
+/// Nah's hook.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum SelfRule {
     NahConfigChange,
+    NahKeyRead,
     AgentConfigChange,
     UnguardedAgentLaunch,
 }
 
 impl SelfRule {
+    /// Every `self` rule, as `nah guards --json` lists them.
+    pub const ALL: [Self; 4] = [
+        Self::NahConfigChange,
+        Self::NahKeyRead,
+        Self::AgentConfigChange,
+        Self::UnguardedAgentLaunch,
+    ];
+
+    /// Whether a nap that covers self-protection pauses this rule. Reading
+    /// the signing key during a nap would let the reader extend it, so no nap
+    /// covers that rule.
+    pub const fn pauses_during_nap(self) -> bool {
+        !matches!(self, Self::NahKeyRead)
+    }
+
     /// The rule ID a block message names.
     pub const fn id(self) -> &'static str {
         match self {
             Self::NahConfigChange => "self/nah-config-change",
+            Self::NahKeyRead => "self/nah-key-read",
             Self::AgentConfigChange => "self/agent-config-change",
             Self::UnguardedAgentLaunch => "self/unguarded-agent-launch",
         }
@@ -133,27 +157,29 @@ pub enum HostIntegrityClass {
     AuthIdentity,
 }
 
-/// The trusted-model-path rule for a filesystem effect: its execution's first
-/// `process.exec` runs an absolute-path executable outside the standard
+/// The trusted-model-path rule for an effect of any domain: its execution's
+/// first `process.exec` runs an absolute-path executable outside the standard
 /// executable directories. A model selected by basename does not establish
 /// that an arbitrary absolute-path executable implements that basename's
-/// filesystem API; only an executable in a standard executable directory is
+/// API, whether it states a file write, a Git discard or an authenticated
+/// request; only an executable in a standard executable directory is
 /// trusted to be the tool its name says.
-/// Danger check: reads only the identity of the effect's own execution.
-pub fn filesystem_model_untrusted(
+/// Excuse check: an untrusted path keeps every danger its model's effects
+/// raise and withholds only the proofs that clear them, so no danger depends
+/// on whether the path is a standard directory. Reads only the identity of
+/// the effect's own execution.
+pub fn model_path_untrusted(
     plan: &effinterp_proto::Plan,
     effect: &effinterp_proto::Effect,
     platform: Platform,
 ) -> bool {
-    effect.operation.domain() == "filesystem"
-        && plan
-            .effects
-            .iter()
-            .find(|candidate| {
-                candidate.operation.as_str() == "process.exec"
-                    && candidate.execution == effect.execution
-            })
-            .is_some_and(|process| model_executable_untrusted(plan, process, platform))
+    plan.effects
+        .iter()
+        .find(|candidate| {
+            candidate.operation.as_str() == "process.exec"
+                && candidate.execution == effect.execution
+        })
+        .is_some_and(|process| model_executable_untrusted(plan, process, platform))
 }
 
 /// Whether a `process.exec` runs a slash-spelled executable path the
@@ -204,7 +230,7 @@ fn model_executable_untrusted(
     // existed, and a guard that matched there keeps matching.
     if directories
         .iter()
-        .any(|directory| system_bin_directory(directory, trust_identity))
+        .any(|directory| spells_system_program_directory(directory, trust_identity))
     {
         return false;
     }
@@ -212,24 +238,10 @@ fn model_executable_untrusted(
     // eligibility of a bare tar for the stable Homebrew GNU tar entry point.
     !(directories
         .iter()
-        .any(|directory| standard_executable_directory(directory, trust_identity))
+        .any(|directory| spells_standard_program_directory(directory, trust_identity))
         || platform == Platform::Macos
-            && entry.is_some_and(|entry| homebrew_gnu_tar_entry(entry, path)))
+            && entry.is_some_and(|entry| effinterp_proto::homebrew_gnu_tar_entry(entry, path)))
         || selection_climbs_named_component(plan, process.execution)
-}
-
-/// Whether `selected` is the stable Homebrew GNU tar PATH entry `entry`, or
-/// the formula's Cellar `gtar` that entry links to.
-fn homebrew_gnu_tar_entry(entry: &str, selected: &str) -> bool {
-    let Some(prefix) = effinterp_proto::homebrew_gnu_tar_prefix(entry) else {
-        return false;
-    };
-    selected == entry
-        || selected
-            .strip_prefix(prefix)
-            .and_then(|path| path.strip_prefix("/Cellar/gnu-tar/"))
-            .and_then(|path| path.strip_suffix("/bin/gtar"))
-            .is_some_and(|version| !version.is_empty() && !version.contains('/'))
 }
 
 /// The PATH entry a bare-name launch selected as `selected`: the winning
@@ -337,59 +349,90 @@ fn climbs_named_component(spelling: &str) -> bool {
     })
 }
 
-/// The POSIX system bin directories, the trusted-model-path rule's original
-/// list.
-fn system_bin_directory(directory: &str, identity: PathIdentity) -> bool {
-    ["/bin", "/sbin", "/usr/bin", "/usr/sbin"]
-        .iter()
-        .any(|known| same_path(known, directory, identity))
+/// `directory` as the program directory list compares it: `/` separators,
+/// with no trailing separator past the root.
+fn program_directory_spelling(directory: &str, identity: PathIdentity) -> String {
+    let slashed = lexical_path::slash_path_spelling(directory, identity.platform());
+    let trimmed = slashed.trim_end_matches('/');
+    if trimmed.is_empty() && slashed.starts_with('/') {
+        "/".to_owned()
+    } else {
+        trimmed.to_owned()
+    }
 }
 
-/// Whether `directory` is a standard executable directory on `platform`: one
-/// where a program is trusted to be the tool its name says. This is the single
-/// list for the filesystem guards' trusted-model-path rule. On macOS it adds Homebrew's `bin` and `sbin` and
-/// the `libexec/gnubin` directories its coreutils and findutils formulae
-/// install GNU tools under their plain names, at the stable `opt` link of
-/// both Homebrew prefixes (`/opt/homebrew`, and `/usr/local` on Intel).
-pub fn standard_executable_directory(directory: &str, identity: impl Into<PathIdentity>) -> bool {
+/// Whether `directory`, spelled as `identity` reads paths, is a POSIX system
+/// program directory (`effinterp_proto::system_program_directory`).
+fn spells_system_program_directory(directory: &str, identity: PathIdentity) -> bool {
+    effinterp_proto::system_program_directory(
+        &program_directory_spelling(directory, identity),
+        identity.folds_case(),
+    )
+}
+
+/// Whether `directory`, spelled as `identity` reads paths, is a standard
+/// program directory on its platform: the one list the engine also reads
+/// (`effinterp_proto::standard_program_directory`), where a program is
+/// trusted to be the tool its name says, so its effects may be excused.
+pub fn spells_standard_program_directory(
+    directory: &str,
+    identity: impl Into<PathIdentity>,
+) -> bool {
     let identity = identity.into();
-    let platform = identity.platform();
-    let directory = fold_path_spelling(directory, identity);
-    let directory = directory.as_str();
-    match platform {
-        Platform::Linux | Platform::Macos => {
-            system_bin_directory(directory, identity)
-                || matches!(directory, "/usr/local/bin" | "/usr/local/sbin")
-                || platform == Platform::Macos
-                    && matches!(
-                        directory,
-                        "/opt/homebrew/bin"
-                            | "/opt/homebrew/sbin"
-                            | "/opt/homebrew/opt/coreutils/libexec/gnubin"
-                            | "/opt/homebrew/opt/findutils/libexec/gnubin"
-                            | "/usr/local/opt/coreutils/libexec/gnubin"
-                            | "/usr/local/opt/findutils/libexec/gnubin"
-                    )
-        }
-        Platform::Windows => ["C:/Windows", "C:/Windows/System32"]
-            .iter()
-            .any(|known| same_path(directory, known, identity)),
-    }
+    let dialect = match identity.platform() {
+        Platform::Linux => effinterp_proto::OsDialect::Linux,
+        Platform::Macos => effinterp_proto::OsDialect::Macos,
+        Platform::Windows => effinterp_proto::OsDialect::Windows,
+    };
+    effinterp_proto::standard_program_directory(
+        &program_directory_spelling(directory, identity),
+        dialect,
+        identity.folds_case(),
+    )
+}
+
+/// Whether a single argument word requests terminal help or version output.
+pub(crate) fn is_terminal_information_word(word: &str) -> bool {
+    matches!(word, "-h" | "--help" | "-V" | "--version")
 }
 
 pub fn runtime_terminal_information(words: &[String]) -> bool {
     words
         .iter()
         .take_while(|word| word.as_str() != "--")
-        .any(|word| matches!(word.as_str(), "-h" | "--help" | "-V" | "--version"))
+        .any(|word| is_terminal_information_word(word.as_str()))
 }
 
-/// Whether a Cargo package selector names Nah's package, optionally versioned.
+/// Whether a package selector names Nah by its final component, including
+/// versions, tap, bucket and npm scope names, and publisher-qualified IDs.
 pub fn nah_package_spec(value: &str) -> bool {
-    matches!(
-        value.split_once('@').map_or(value, |(name, _)| name),
-        "nah" | "nah-cli"
-    )
+    // A leading @ belongs to an npm scope. A later @ starts the version.
+    let name = value
+        .char_indices()
+        .skip(1)
+        .find_map(|(index, character)| (character == '@').then_some(&value[..index]))
+        .unwrap_or(value);
+    let identifier = |name: &str| {
+        !name.is_empty()
+            && !matches!(name, "." | "..")
+            && name
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+    };
+    let name = if let Some((qualifier, package)) = name.rsplit_once('/') {
+        let qualifier = qualifier.strip_prefix('@').unwrap_or(qualifier);
+        if !qualifier.split('/').all(identifier) {
+            return false;
+        }
+        package
+    } else {
+        name
+    };
+    let name = match name.rsplit_once('.') {
+        Some((publisher, name)) if publisher.split('.').all(identifier) => name,
+        _ => name,
+    };
+    name.eq_ignore_ascii_case("nah") || name.eq_ignore_ascii_case("nah-cli")
 }
 
 /// Whether a Cargo `--path` source directory is Nah's own crate.

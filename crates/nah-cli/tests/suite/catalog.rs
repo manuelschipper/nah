@@ -17,11 +17,11 @@ fn decide(home: &std::path::Path, cwd: &std::path::Path, command: &str) -> serde
 }
 
 fn rules(decision: &serde_json::Value) -> Vec<&str> {
-    decision["policy_attributions"]
+    decision["rules"]
         .as_array()
         .unwrap()
         .iter()
-        .map(|guard| guard["name"].as_str().unwrap())
+        .map(|rule| rule["id"].as_str().unwrap())
         .collect()
 }
 
@@ -40,7 +40,50 @@ fn shipped_catalog_lists_docs_and_persists_guard_settings() {
     let guards = nah(&home, &project, &["guards"], None);
     assert!(guards.status.success(), "{guards:?}");
     let guards = String::from_utf8(guards.stdout).unwrap();
-    assert_eq!(guards, include_str!("../golden/guards.txt"));
+    let shipped = nah_policy::ShippedGuards::new();
+    fn listed_rules<'a>(section: &'a str, prefix: &str) -> std::collections::BTreeSet<&'a str> {
+        section
+            .lines()
+            .filter_map(|line| line.strip_prefix(prefix))
+            .filter_map(|rest| rest.split_whitespace().next())
+            .collect()
+    }
+    let (protected, not_protected) = guards
+        .split_once("\nNot protected ")
+        .expect("factory default listing splits Protected from Not protected");
+    assert!(protected.starts_with("Protected ("), "{guards}");
+    assert!(
+        protected.contains("self: no permanent switch\n"),
+        "{guards}"
+    );
+    let protected_rules = listed_rules(protected, "- [x] ");
+    let unprotected_rules = listed_rules(not_protected, "- [ ] ");
+    for record in nah_cli::guard_knowledge() {
+        let rule = record.name;
+        if shipped.on_by_default(rule) {
+            assert!(
+                protected_rules.contains(rule),
+                "missing on-by-default {rule} in Protected:\n{guards}"
+            );
+            assert!(
+                !unprotected_rules.contains(rule),
+                "on-by-default {rule} listed under Not protected:\n{guards}"
+            );
+        } else {
+            assert!(
+                !protected_rules.contains(rule),
+                "off-by-default {rule} listed under Protected:\n{guards}"
+            );
+            assert!(
+                unprotected_rules.contains(rule),
+                "missing off-by-default {rule} in Not protected:\n{guards}"
+            );
+            assert!(
+                not_protected.contains(record.summary.trim()),
+                "missing rule summary for {rule} in Not protected:\n{guards}"
+            );
+        }
+    }
 
     let docs = nah(&home, &project, &["docs", "guards"], None);
     assert!(docs.status.success(), "{docs:?}");
@@ -66,6 +109,11 @@ fn shipped_catalog_lists_docs_and_persists_guard_settings() {
         (
             "remote-code/repo-delete",
             "gh repo delete owner/project --yes",
+        ),
+        ("remote-code/package-publish", "cargo publish"),
+        (
+            "infrastructure/cloud-resources-destroy",
+            "terraform destroy",
         ),
         ("work/changes-discard", "git restore ."),
     ] {
@@ -149,10 +197,47 @@ fn shipped_catalog_lists_docs_and_persists_guard_settings() {
         "delegate"
     );
     let guards = String::from_utf8(nah(&home, &project, &["guards"], None).stdout).unwrap();
-    assert!(guards.contains("work: 12 of 13 rules on\n"), "{guards}");
+    let (protected, not_protected) = guards
+        .split_once("\nNot protected ")
+        .expect("mixed settings keep Protected and Not protected sections");
+    let protected_rules = listed_rules(protected, "- [x] ");
+    let unprotected_rules = listed_rules(not_protected, "- [ ] ");
+    assert!(protected.contains("work: 12 of 13 rules on\n"), "{guards}");
     assert!(
-        guards.contains("- [ ] work/changes-discard (changed)\n"),
+        not_protected.contains("- [ ] work/changes-discard (changed)\n"),
         "{guards}"
+    );
+    assert!(
+        !protected_rules.contains("work/changes-discard"),
+        "{guards}"
+    );
+    for rule in shipped
+        .rule_ids()
+        .iter()
+        .copied()
+        .filter(|rule| rule.starts_with("work/") && !shipped.on_by_default(rule))
+    {
+        assert!(
+            protected.contains(&format!("- [x] {rule} (changed)\n")),
+            "turned-on {rule} missing from Protected:\n{guards}"
+        );
+        assert!(
+            !unprotected_rules.contains(rule),
+            "turned-on {rule} still in Not protected:\n{guards}"
+        );
+    }
+
+    assert!(
+        nah(&home, &project, &["guards", "strict"], None)
+            .status
+            .success()
+    );
+    let strict_guards = String::from_utf8(nah(&home, &project, &["guards"], None).stdout).unwrap();
+    assert!(!strict_guards.contains("Not protected"), "{strict_guards}");
+    assert!(
+        nah(&home, &project, &["guards", "reset"], None)
+            .status
+            .success()
     );
 
     let removed = nah(&home, &project, &["guards", "--docs"], None);
@@ -310,6 +395,7 @@ fn custom_guards_nah_1x_ran_are_named_as_stopped() {
     let temp = tempfile::tempdir().unwrap();
     let home = support::test_temp_path(temp.path());
     let project = support::repo_with_work(&home);
+    let baseline = String::from_utf8(nah(&home, &project, &["guards"], None).stdout).unwrap();
     std::fs::create_dir(home.join(".nah")).unwrap();
     // The shape nah 1.x writes: a project guard's `trusted_root` is `root:`
     // and the project's absolute path.
@@ -337,10 +423,7 @@ fn custom_guards_nah_1x_ran_are_named_as_stopped() {
     assert!(listed.status.success(), "{listed:?}");
     let listed = String::from_utf8(listed.stdout).unwrap();
     // The notice closes the catalog.
-    assert!(
-        listed.starts_with(include_str!("../golden/guards.txt")),
-        "{listed}"
-    );
+    assert!(listed.starts_with(&baseline), "{listed}");
     let installed = nah(&home, &project, &["hook", "claude", "install"], None);
     assert!(installed.status.success(), "{installed:?}");
     for output in [listed, String::from_utf8(installed.stderr).unwrap()] {
@@ -360,10 +443,7 @@ fn custom_guards_nah_1x_ran_are_named_as_stopped() {
 
     std::fs::remove_file(&activations).unwrap();
     let listed = nah(&home, &project, &["guards"], None);
-    assert_eq!(
-        String::from_utf8(listed.stdout).unwrap(),
-        include_str!("../golden/guards.txt")
-    );
+    assert_eq!(String::from_utf8(listed.stdout).unwrap(), baseline);
 }
 
 /// Nah does not enforce project files: a `.nah/project.toml` that names a
@@ -520,12 +600,6 @@ fn a_split_rule_ships_off_beside_the_rule_it_came_from() {
             "gh repo delete owner/project --yes",
         ),
         (
-            "remote-code/package-publish",
-            "cargo publish",
-            "remote-code/package-unpublish",
-            "npm unpublish left-pad",
-        ),
-        (
             "machine/system-services-stop",
             service_stop,
             "machine/system-halt",
@@ -554,13 +628,177 @@ fn a_split_rule_ships_off_beside_the_rule_it_came_from() {
         assert_eq!(rules(&decide(temp.path(), &project, on)), [parent], "{on}");
         for raise in [vec!["guards", "strict"], vec!["rule", "on", rule]] {
             assert!(nah(temp.path(), &project, &raise, None).status.success());
-            assert_eq!(
-                rules(&decide(temp.path(), &project, off)),
-                [rule],
-                "{raise:?}: {off}"
-            );
+            let decision = decide(temp.path(), &project, off);
+            let mut matched = rules(&decision);
+            // Strict also turns on `remote-code/push`, which blocks every push.
+            if raise[0] == "guards" {
+                matched.retain(|matched| *matched != "remote-code/push");
+            }
+            assert_eq!(matched, [rule], "{raise:?}: {off}");
             let reset = nah(temp.path(), &project, &["guards", "reset"], None);
             assert!(reset.status.success());
         }
+    }
+}
+
+/// Applying an intent preset turns on exactly its members and never turns any
+/// rule off; presets combine additively; `nah guards` and `nah guards preset`
+/// show exact switches before and after applying, and unknown presets fail.
+#[test]
+fn intent_presets_turn_on_exact_members_combine_and_never_turn_rules_off() {
+    use std::collections::BTreeMap;
+
+    let temp = tempfile::tempdir().unwrap();
+    let home = support::test_temp_path(temp.path());
+    let project = repo(&home);
+
+    let presets = nah_cli::guard_presets();
+    let preset_ids = presets
+        .iter()
+        .map(|preset| preset.id.as_str())
+        .collect::<Vec<_>>();
+    let (local_git, other_presets) = presets.split_first().unwrap();
+
+    // `nah guards preset` lists all presets, their rules, and one-line reasons.
+    let listed = nah(&home, &project, &["guards", "preset"], None);
+    assert!(listed.status.success(), "{listed:?}");
+    let listed_text = String::from_utf8(listed.stdout).unwrap();
+    let listed_ids = listed_text
+        .lines()
+        .filter(|line| !line.starts_with(char::is_whitespace))
+        .filter_map(|line| line.split_once(" — ").map(|(id, _)| id))
+        .collect::<Vec<_>>();
+    assert_eq!(listed_ids, preset_ids);
+    for preset in presets {
+        for member in &preset.rules {
+            let prefix = format!("  [ ] {} — ", member.rule);
+            assert!(
+                listed_text.lines().any(|line| line
+                    .strip_prefix(&prefix)
+                    .is_some_and(|reason| !reason.trim().is_empty())),
+                "missing off switch or reason for {}:\n{listed_text}",
+                member.rule
+            );
+        }
+    }
+
+    // `nah guards` shows every preset member as off before applying.
+    let before = String::from_utf8(nah(&home, &project, &["guards"], None).stdout).unwrap();
+    for member in presets.iter().flat_map(|preset| &preset.rules) {
+        assert!(
+            before.contains(&format!("  [ ] {}\n", member.rule)),
+            "expected off switch for {} before applying:\n{before}",
+            member.rule
+        );
+    }
+
+    // Pre-existing choices (one unrelated off-by-default rule turned on, one
+    // default-on rule turned off) must survive applying presets untouched.
+    let unrelated_on = "machine/permissions-weaken";
+    let manually_off = "work/changes-discard";
+    assert!(
+        nah(&home, &project, &["rule", "on", unrelated_on], None)
+            .status
+            .success()
+    );
+    assert!(
+        nah(&home, &project, &["rule", "off", manually_off], None)
+            .status
+            .success()
+    );
+
+    // Apply `local-git` and verify exact saved switches and printed report.
+    let apply = nah(&home, &project, &["guards", "preset", &local_git.id], None);
+    assert!(apply.status.success(), "{apply:?}");
+    let apply_out = String::from_utf8(apply.stdout).unwrap();
+    for member in &local_git.rules {
+        assert!(
+            apply_out.contains(&format!("- [x] {} (turned on)\n", member.rule)),
+            "{apply_out}"
+        );
+    }
+
+    let parse_rules = |home: &std::path::Path| -> BTreeMap<String, String> {
+        let value: serde_json::Value = serde_json::from_str(&saved(home)).unwrap();
+        value["rules"]
+            .as_object()
+            .unwrap()
+            .iter()
+            .map(|(k, v)| (k.clone(), v.as_str().unwrap().to_owned()))
+            .collect()
+    };
+
+    let mut expected = BTreeMap::from([
+        (unrelated_on.to_owned(), "on".to_owned()),
+        (manually_off.to_owned(), "off".to_owned()),
+    ]);
+    for member in &local_git.rules {
+        expected.insert(member.rule.clone(), "on".to_owned());
+    }
+    assert_eq!(parse_rules(&home), expected);
+
+    // `nah guards` shows `local-git` on and the other presets still off.
+    let after_local_git =
+        String::from_utf8(nah(&home, &project, &["guards"], None).stdout).unwrap();
+    for member in &local_git.rules {
+        assert!(
+            after_local_git.contains(&format!("  [x] {}\n", member.rule)),
+            "expected on switch for {} after applying local-git:\n{after_local_git}",
+            member.rule
+        );
+    }
+    for member in other_presets.iter().flat_map(|preset| &preset.rules) {
+        assert!(
+            after_local_git.contains(&format!("  [ ] {}\n", member.rule)),
+            "expected off switch for {} after applying local-git:\n{after_local_git}",
+            member.rule
+        );
+    }
+
+    // Re-applying a preset reports every member already on and changes nothing.
+    let reapply = nah(&home, &project, &["guards", "preset", &local_git.id], None);
+    assert!(reapply.status.success(), "{reapply:?}");
+    let reapply_out = String::from_utf8(reapply.stdout).unwrap();
+    for member in &local_git.rules {
+        assert!(
+            reapply_out.contains(&format!("- [x] {} (already on)\n", member.rule)),
+            "{reapply_out}"
+        );
+    }
+    assert_eq!(parse_rules(&home), expected);
+
+    // Each remaining preset adds its own members and preserves earlier choices.
+    for preset in other_presets {
+        let out = nah(&home, &project, &["guards", "preset", &preset.id], None);
+        assert!(out.status.success(), "{}: {out:?}", preset.id);
+        for member in &preset.rules {
+            expected.insert(member.rule.clone(), "on".to_owned());
+        }
+        assert_eq!(parse_rules(&home), expected, "{}", preset.id);
+    }
+
+    // `nah docs guards` includes the generated presets section.
+    let docs = String::from_utf8(nah(&home, &project, &["docs", "guards"], None).stdout).unwrap();
+    let (_, preset_docs) = docs.split_once("\n# Presets\n").unwrap();
+    let documented_ids = preset_docs
+        .lines()
+        .filter_map(|line| line.strip_prefix("## "))
+        .filter_map(|line| line.split_once(" — ").map(|(id, _)| id))
+        .collect::<Vec<_>>();
+    assert_eq!(documented_ids, preset_ids);
+    for preset in presets {
+        assert!(
+            preset_docs.contains(&format!("nah guards preset {}", preset.id)),
+            "{preset_docs}"
+        );
+    }
+
+    // Former preset IDs are unknown and the error names the available presets.
+    for id in ["work", "production", "untrusted-repos"] {
+        let unknown = nah(&home, &project, &["guards", "preset", id], None);
+        assert_eq!(unknown.status.code(), Some(2), "{unknown:?}");
+        let stderr = String::from_utf8(unknown.stderr).unwrap();
+        assert!(stderr.contains(&format!("`{id}`")), "{stderr}");
+        assert!(stderr.contains(&preset_ids.join(", ")), "{stderr}");
     }
 }

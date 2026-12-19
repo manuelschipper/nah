@@ -85,8 +85,9 @@ impl Frontend for JavaFrontend {
         file: &str,
         scope: crate::ScopeKey,
         _value_limits: crate::ValueLimits,
+        nesting: &crate::nesting_budget::NestingBudget,
     ) -> crate::module_summary::ModuleSummary {
-        summarize_ast(source, ast, file, scope)
+        summarize_ast(source, ast, file, scope, nesting)
     }
 }
 

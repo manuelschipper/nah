@@ -14,6 +14,24 @@ use super::command_model_assertions::{
 };
 
 #[test]
+fn winget_help_preserves_argument_boundaries() {
+    for tail in [&["--help=1"][..], &["--fixture-option", "--help"][..]] {
+        let argv = ["winget", "list"]
+            .into_iter()
+            .chain(tail.iter().copied())
+            .collect::<Vec<_>>();
+        let plan = analyze(&argv, Some("/work"));
+        assert!(
+            plan.boundaries.iter().any(|boundary| boundary.reason
+                == effinterp_proto::BoundaryReason::UNRECOGNIZED_ARGUMENTS),
+            "{argv:?}",
+        );
+    }
+    let help = analyze(&["winget", "list", "--help"], Some("/work"));
+    assert!(help.boundaries.is_empty());
+}
+
+#[test]
 fn pulumi_destroy_preserves_controls_aliases_and_selection() {
     for args in [
         vec![

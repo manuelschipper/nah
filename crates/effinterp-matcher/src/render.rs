@@ -137,6 +137,7 @@ pub fn rendered_resource(expr: &ResourceExpr) -> String {
             | ResourceIdentity::BlockDevice { .. }
             | ResourceIdentity::CredentialStore { .. }
             | ResourceIdentity::HostSystem { .. }
+            | ResourceIdentity::RegistryKey { .. }
             | ResourceIdentity::UserHome { .. }
             | ResourceIdentity::KubernetesResource { .. }
             | ResourceIdentity::ManagedInfrastructure { .. } => {

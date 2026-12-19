@@ -1,9 +1,13 @@
 {
+  "cause": null,
   "coverage": "full",
   "duration_us": 0,
+  "failures": [],
   "id": "<decision-id>",
+  "nap": null,
   "policy_attributions": [],
   "reason": "no guard blocked this call",
+  "rules": [],
   "schema": "nah/decide/v1",
   "v": 1,
   "verdict": "delegate"

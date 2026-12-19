@@ -105,6 +105,7 @@ fn render(expr: &ResourceExpr) -> String {
             | ResourceIdentity::BlockDevice { .. }
             | ResourceIdentity::CredentialStore { .. }
             | ResourceIdentity::HostSystem {}
+            | ResourceIdentity::RegistryKey { .. }
             | ResourceIdentity::KubernetesResource { .. }
             | ResourceIdentity::ManagedInfrastructure { .. } => {
                 effinterp_proto::display_identity(identity)
@@ -135,4 +136,27 @@ pub(super) fn attr(plan: &Plan, op: &str, key: &str) -> Option<AttrValue> {
         .iter()
         .find(|e| e.operation.0 == op)
         .and_then(|e| e.attributes.get(key).cloned())
+}
+
+/// Whether an effect carries an unestablished program identity: the model
+/// ran by name, without the program established, and every excuse that
+/// needs the program itself refuses the effect.
+pub(super) fn carries_unestablished_identity(plan: &Plan, effect: &Effect) -> bool {
+    let mut pending = effect.provenance.clone();
+    let mut seen = std::collections::BTreeSet::new();
+    while let Some(reference) = pending.pop() {
+        if !seen.insert(reference.0) {
+            continue;
+        }
+        let Some(node) = plan.provenance.get(reference.0 as usize) else {
+            continue;
+        };
+        if matches!(&node.kind, effinterp_proto::ProvenanceKind::ModelApplication { model }
+            if model == effinterp_engine::UNESTABLISHED_IDENTITY_MODEL)
+        {
+            return true;
+        }
+        pending.extend(node.antecedents.iter().copied());
+    }
+    false
 }

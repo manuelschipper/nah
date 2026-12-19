@@ -6,7 +6,7 @@ use std::fmt::Write;
 
 use nah_proto::effinterp_proto::{
     self, AttrValue, ExecutionRealm, HostContext, Modality, OsDialect, Plan, ProvenanceKind,
-    Subject,
+    Subject, ToolPathExpansion,
 };
 
 /// A short realm prefix (e.g. `container:postgres`) for a non-host effect,
@@ -126,6 +126,7 @@ pub(crate) fn render_engine_plan(plan: &Plan) -> String {
         | Subject::ToolCall { context, .. } => !HostContext {
             os_dialect: OsDialect::Unknown,
             shell_arguments_empty: false,
+            tool_path_expansion: ToolPathExpansion::Literal,
             ..context.clone()
         }
         .is_empty(),

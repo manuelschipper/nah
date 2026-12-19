@@ -42,10 +42,14 @@ status reports current wiring. Upgrade to 2.x (`@opencode/cli`, which installs
 
 ## Behavior
 
-Shell, read, write, edit, patch, glob, and grep calls use the shared policy. A
+Shell, read, write, edit, patch, glob, grep and webfetch calls use the shared
+policy. A
 shell call's `workdir` is resolved against its session directory. A glob with
 `hidden: true` is analyzed but reported incomplete, because nah treats a
 leading `*` as skipping hidden entries; `--fail-closed` therefore blocks it.
+A Code Mode `execute` script is analyzed as JavaScript with Bun's globals,
+after its input blocks are removed; the text of an input block stays unknown.
+Each `tools.*` call it makes is decided as a call of its own.
 Other built-in, MCP, and custom tools remain opaque to nah and delegate. Blocks
 throw a nah-branded error before OpenCode's permission check.
 Every other call delegates to OpenCode's native `allow`/`ask`/`deny` flow.

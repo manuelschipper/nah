@@ -8,7 +8,9 @@ use crate::builder::PlanBuilder;
 use crate::flow::{
     ARGUMENT_OBSERVATION, BindEnd, Flow, FlowReason, FlowRef, FlowStage, PortBinding,
 };
-use crate::models::{CurlTrace, curl_flow_info, wget_flow_info};
+use crate::models::{
+    CurlTrace, SentArguments, curl_flow_info, http_client_sent_arguments, wget_flow_info,
+};
 use crate::nest::argument_word;
 use crate::shell::lex::ShellSpan;
 use crate::shell::{Converted, Shell};
@@ -290,10 +292,42 @@ impl Shell<'_> {
 pub(in crate::shell) struct RequestInvocation {
     pub(in crate::shell) execution: Option<ExecutionNodeRef>,
     pub(in crate::shell) trace: Option<CurlTrace>,
+    /// The arguments whose own text the request sends whole.
+    pub(in crate::shell) sent: Vec<u32>,
+    /// The URL arguments whose fragment stays on this machine.
+    pub(in crate::shell) sent_before: Vec<SentUrlPrefix>,
+    /// Whether the request sends its standard input.
+    pub(in crate::shell) sends_stdin: bool,
     body: Vec<u32>,
     headers: Vec<u32>,
     config: Vec<u32>,
     output: Vec<u32>,
+}
+
+/// A URL argument a request sends only up to its fragment.
+pub(in crate::shell) struct SentUrlPrefix {
+    /// The argument's position in the request execution's own argv, whose
+    /// value ranges the launch recorded.
+    pub(in crate::shell) argument: u32,
+    /// The byte offset of the fragment's `#`: bytes before it are sent.
+    pub(in crate::shell) before: usize,
+    /// The outer command's argument that carries it, when there is one.
+    pub(in crate::shell) outer: Option<u32>,
+}
+
+/// The whole arguments and the URL prefixes of a request's sent words, for
+/// an invocation whose argv is the outer command's own.
+fn sent_in_outer_argv(sent: SentArguments) -> (Vec<u32>, Vec<SentUrlPrefix>) {
+    let prefixes = sent
+        .before
+        .into_iter()
+        .map(|(argument, before)| SentUrlPrefix {
+            argument,
+            before,
+            outer: Some(argument),
+        })
+        .collect();
+    (sent.whole, prefixes)
 }
 
 fn request_flow_name(literal: &str) -> Option<&'static str> {
@@ -310,10 +344,36 @@ fn request_invocation(
     execution: Option<ExecutionNodeRef>,
 ) -> Option<RequestInvocation> {
     Some(match name {
-        "wget" => {
-            let info = wget_flow_info(words, builder.wget_option_order(execution))?;
+        // HTTPie's request items are not the curl and wget body and header
+        // operands the producer wiring binds; only what it sends is read.
+        "httpie" => {
+            let (sent, sent_before) = sent_in_outer_argv(
+                http_client_sent_arguments(words, builder.os_dialect()).unwrap_or_default(),
+            );
             RequestInvocation {
                 execution,
+                sent,
+                sent_before,
+                sends_stdin: false,
+                body: Vec::new(),
+                headers: Vec::new(),
+                config: Vec::new(),
+                output: Vec::new(),
+                trace: None,
+            }
+        }
+        "wget" => {
+            let info = wget_flow_info(
+                words,
+                builder.wget_option_order(execution),
+                builder.os_dialect(),
+            )?;
+            let (sent, sent_before) = sent_in_outer_argv(info.sent_arguments);
+            RequestInvocation {
+                execution,
+                sent,
+                sent_before,
+                sends_stdin: info.stdin_upload,
                 body: info.body_value_arguments,
                 headers: info.header_arguments,
                 config: info.config_arguments,
@@ -323,8 +383,13 @@ fn request_invocation(
         }
         _ => {
             let info = curl_flow_info(words);
+            let (sent, sent_before) = sent_in_outer_argv(info.sent_arguments);
             RequestInvocation {
                 execution,
+                sent,
+                sent_before,
+                sends_stdin: info.stdin_upload
+                    || info.transfers.iter().any(|transfer| transfer.upload_stdin),
                 body: info.body_value_arguments,
                 headers: info.header_arguments,
                 config: info.config_arguments,
@@ -388,13 +453,17 @@ pub(in crate::shell) fn request_invocations(
         let Some(mut request) = request_invocation(builder, name, &words, Some(child)) else {
             continue;
         };
-        if request.trace.is_some()
+        if name == "curl"
             && let Some(node) = builder.execution_at(child)
         {
-            // Trace eligibility depends on the actual value shape. The
+            // Trace and sent text depend on the actual value shape. The
             // displayed argv can spell a symbolic file selector as text.
             let words: Vec<_> = node.argv.iter().map(argument_word).collect();
-            request.trace = curl_flow_info(&words).trace;
+            let info = curl_flow_info(&words);
+            (request.sent, request.sent_before) = sent_in_outer_argv(info.sent_arguments);
+            if request.trace.is_some() {
+                request.trace = info.trace;
+            }
         }
         let map = |indices: Vec<u32>| {
             indices
@@ -405,7 +474,13 @@ pub(in crate::shell) fn request_invocations(
         if let Some(trace) = &mut request.trace {
             trace.arguments = map(std::mem::take(&mut trace.arguments));
         }
+        // A prefix keeps its position in the child's argv, whose launch
+        // recorded the value ranges; the outer argument is its fallback.
+        for prefix in &mut request.sent_before {
+            prefix.outer = builder.forwarded_argument_root(effect, prefix.argument, outer);
+        }
         requests.push(RequestInvocation {
+            sent: map(std::mem::take(&mut request.sent)),
             body: map(request.body),
             headers: map(request.headers),
             config: map(request.config),

@@ -1,6 +1,8 @@
 use std::collections::BTreeMap;
 
-use nah_proto::effinterp_proto::{CausalEdge, OccurrenceId, OccurrenceNode, Plan};
+use nah_proto::effinterp_proto::{
+    CausalEdge, EffectInteractions, OccurrenceId, OccurrenceNode, Plan,
+};
 
 /// Causal graph lookups keep the positions of nodes and edges in the original plan.
 pub(super) struct CausalPlanIndex<'a> {
@@ -9,6 +11,9 @@ pub(super) struct CausalPlanIndex<'a> {
     /// a repeated id resolves to its last node.
     nodes: BTreeMap<&'a OccurrenceId, (usize, &'a OccurrenceNode)>,
     outgoing: BTreeMap<&'a OccurrenceId, Vec<(usize, &'a CausalEdge)>>,
+    interactions: EffectInteractions<'a>,
+    /// [`nah_proto::effinterp_proto::ExecutionGraph::identified_selections`].
+    identified: Vec<bool>,
 }
 
 impl<'a> CausalPlanIndex<'a> {
@@ -31,7 +36,24 @@ impl<'a> CausalPlanIndex<'a> {
             plan,
             nodes,
             outgoing,
+            interactions: EffectInteractions::of_plan(plan),
+            identified: plan.execution_graph.identified_selections(),
         }
+    }
+
+    /// Whether the program that requests the effect at `effect` is
+    /// established: its execution and every launch above it are exact. An
+    /// excuse holds only for such an effect; a named launch may be any
+    /// program of its name.
+    pub(super) fn effect_program_identified(&self, effect: usize) -> bool {
+        self.identified
+            .get(self.plan.effects[effect].execution.0 as usize)
+            == Some(&true)
+    }
+
+    /// The resource interaction the plan names as the effect's at `effect`.
+    pub(super) fn effect_interaction(&self, effect: usize) -> Option<&'a OccurrenceNode> {
+        self.interactions.node(effect)
     }
 
     /// Returns outgoing edges in plan order.

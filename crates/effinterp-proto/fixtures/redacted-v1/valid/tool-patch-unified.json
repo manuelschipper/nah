@@ -81,6 +81,7 @@
             "execution": 0,
             "id": "occurrence:blake3:d7cf959944d1b9e4ce7a0608f9329be4dad48cd0850a6ed8ae48b271262e9f52",
             "kind": "resource_interaction",
+            "effect": 0,
             "modality": "may",
             "operation": "filesystem.write",
             "order": 1,
@@ -156,7 +157,7 @@
         "name": "text"
       }
     ],
-    "schema": "effinterp/plan-redacted/v1",
+    "schema": "effinterp/plan-redacted/v2",
     "subject": {
       "digest": "blake3:0624e91341fb7fac2108ef498a84a018678a7125ec23ae562d123f96d41880ea",
       "kind": "tool_call",
@@ -242,6 +243,7 @@
               "max": 1,
               "min": 0
             },
+            "effect": 0,
             "execution": 0,
             "id": "occurrence:blake3:d7cf959944d1b9e4ce7a0608f9329be4dad48cd0850a6ed8ae48b271262e9f52",
             "kind": "resource_interaction",
@@ -324,7 +326,7 @@
         "name": "text"
       }
     ],
-    "schema": "effinterp/plan/v1",
+    "schema": "effinterp/plan/v2",
     "subject": {
       "args": {
         "format": "unified",

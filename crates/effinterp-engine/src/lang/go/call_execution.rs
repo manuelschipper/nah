@@ -50,6 +50,9 @@ impl GoWalker<'_, '_> {
             self.partial_nodes();
             return;
         }
+        let Ok(_frame) = self.enter_nesting_frame() else {
+            return;
+        };
         self.walk_depth += 1;
         let control_since = self.control_registered();
         let control_saved = std::mem::take(&mut self.control_applications);

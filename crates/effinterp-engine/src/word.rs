@@ -6,15 +6,40 @@ use effinterp_proto::{ResourceExpr, ResourceIdentity};
 /// the shell frontend produces words whose expansions could not be resolved
 /// statically. Adjacent literal parts are merged on construction, so a fully
 /// literal word always has exactly one part.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct Word {
     pub parts: Vec<WordPart>,
+    /// One of the finite readings a modeled external command may need as
+    /// a literal argument. This dispatch evidence does not change the value.
+    pub(crate) model_argument_choice: bool,
     /// A modeled shell value can retain its ordinary word parts while also
     /// identifying the file selected by repeated expansions.
     pub(crate) shell_file: Option<Box<ShellFile>>,
     /// An apparent literal that depended on a missing input expanding to empty.
     pub(crate) depends_on_absence: bool,
+    /// A word that is, or may be one alternative of, blank text (empty or
+    /// whitespace) the call did not spell: a variable the host shows unset
+    /// or empty, a default such as `${X:-}`, a capture or an argument. The
+    /// agent's shell may hold other text there, so a model must not read it
+    /// as no code (`Word::blank_text`).
+    pub(crate) blank_unestablished: bool,
+    /// An expansion right after this word that the call did not spell
+    /// expanded to no field here (`sh -c $X`), so the program the agent's
+    /// shell starts may receive one more word after this one.
+    pub(crate) followed_by_vanished: bool,
 }
+
+impl PartialEq for Word {
+    fn eq(&self, other: &Self) -> bool {
+        self.parts == other.parts
+            && self.shell_file == other.shell_file
+            && self.depends_on_absence == other.depends_on_absence
+            && self.blank_unestablished == other.blank_unestablished
+            && self.followed_by_vanished == other.followed_by_vanished
+    }
+}
+
+impl Eq for Word {}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ShellFile {
@@ -46,11 +71,34 @@ pub enum WordPart {
 }
 
 impl Word {
+    /// Record one value in a union, keeping the dispatch evidence of equal values.
+    pub(crate) fn push_alternative(alternatives: &mut Vec<Self>, word: Self) {
+        if let Some(existing) = alternatives.iter_mut().find(|existing| **existing == word) {
+            existing.merge_model_argument_evidence(&word);
+        } else {
+            alternatives.push(word);
+        }
+    }
+
+    fn merge_model_argument_evidence(&mut self, equivalent: &Self) {
+        self.model_argument_choice |= equivalent.model_argument_choice;
+        for (part, other) in self.parts.iter_mut().zip(&equivalent.parts) {
+            if let (WordPart::Union(words), WordPart::Union(others)) = (part, other) {
+                for (word, other) in words.iter_mut().zip(others) {
+                    word.merge_model_argument_evidence(other);
+                }
+            }
+        }
+    }
+
     pub fn literal(text: impl Into<String>) -> Self {
         Self {
             parts: vec![WordPart::Literal(text.into())],
+            model_argument_choice: false,
             shell_file: None,
             depends_on_absence: false,
+            blank_unestablished: false,
+            followed_by_vanished: false,
         }
     }
 
@@ -64,8 +112,21 @@ impl Word {
         }
         Self {
             parts: merged,
+            model_argument_choice: false,
             shell_file: None,
             depends_on_absence: false,
+            blank_unestablished: false,
+            followed_by_vanished: false,
+        }
+    }
+
+    /// Whether the word is blank literal text (empty or whitespace), or a
+    /// union of which some alternative is.
+    pub(crate) fn blank_text(&self) -> bool {
+        let blank = |word: &Word| word.as_literal().is_some_and(|text| text.trim().is_empty());
+        match self.parts.as_slice() {
+            [WordPart::Union(alternatives)] => alternatives.iter().any(blank),
+            _ => blank(self),
         }
     }
 
@@ -136,6 +197,30 @@ impl Word {
             };
         }
         Some(Cow::Borrowed(self))
+    }
+
+    /// The complete words this word is exactly one of, when it contains a
+    /// finite choice: a `Union` of words, or a captured value that is a union
+    /// (`"$(pick)/rm"` when `pick` prints `/bin` or `/usr/bin`), at any depth
+    /// and in any number of parts, each combination spelled out. A captured
+    /// literal becomes literal text; a member the value cannot spell, such
+    /// as an unknown output, stays the value it is in its own alternative.
+    /// `None` when the word holds no choice or has more than `max`
+    /// combinations. Alternatives keep their first-spelled order, once each.
+    pub(crate) fn finite_alternatives(&self, max: usize) -> Option<Vec<Self>> {
+        let mut chosen = false;
+        let spellings = word_part_choices(&self.parts, max, &mut chosen)?;
+        if !chosen {
+            return None;
+        }
+        let mut alternatives: Vec<Self> = Vec::new();
+        for parts in spellings {
+            let word = Self::new(parts);
+            if !alternatives.contains(&word) {
+                alternatives.push(word);
+            }
+        }
+        Some(alternatives)
     }
 
     /// The word's leading literal text, empty when the word starts with a
@@ -211,7 +296,92 @@ impl Word {
             parts.insert(0, WordPart::Literal(first_value.to_string()));
         }
         let mut value = Self::new(parts);
+        value.model_argument_choice = self.model_argument_choice;
         value.depends_on_absence = self.depends_on_absence;
         Some((name, value))
+    }
+}
+
+/// Every spelling of `parts`, one part list each, or `None` past `max`.
+/// `chosen` records whether any part was a choice.
+fn word_part_choices(
+    parts: &[WordPart],
+    max: usize,
+    chosen: &mut bool,
+) -> Option<Vec<Vec<WordPart>>> {
+    let mut spellings = vec![Vec::new()];
+    for part in parts {
+        let choices = match part {
+            WordPart::Union(words) => {
+                *chosen = true;
+                let mut choices = Vec::new();
+                for word in words {
+                    choices.extend(word_part_choices(&word.parts, max, chosen)?);
+                    if choices.len() > max {
+                        return None;
+                    }
+                }
+                choices
+            }
+            WordPart::Value(value) => resource_part_choices(value, max, chosen)?,
+            part => vec![vec![part.clone()]],
+        };
+        spellings = followed_by_each(&spellings, &choices, max)?;
+    }
+    Some(spellings)
+}
+
+/// Each spelling followed by each choice, or `None` past `max` spellings.
+fn followed_by_each(
+    spellings: &[Vec<WordPart>],
+    choices: &[Vec<WordPart>],
+    max: usize,
+) -> Option<Vec<Vec<WordPart>>> {
+    if spellings.len().saturating_mul(choices.len()) > max {
+        return None;
+    }
+    Some(
+        spellings
+            .iter()
+            .flat_map(|prefix| {
+                choices.iter().map(move |choice| {
+                    let mut spelling = prefix.clone();
+                    spelling.extend(choice.iter().cloned());
+                    spelling
+                })
+            })
+            .collect(),
+    )
+}
+
+/// The word parts a captured value spells: its text when literal, each
+/// member of a union, and the parts of a join in order.
+fn resource_part_choices(
+    value: &ResourceExpr,
+    max: usize,
+    chosen: &mut bool,
+) -> Option<Vec<Vec<WordPart>>> {
+    match value {
+        ResourceExpr::Literal { value } => Some(vec![vec![WordPart::Literal(value.clone())]]),
+        ResourceExpr::Union { alternatives } => {
+            *chosen = true;
+            let mut choices = Vec::new();
+            for alternative in alternatives {
+                choices.extend(resource_part_choices(alternative, max, chosen)?);
+                if choices.len() > max {
+                    return None;
+                }
+            }
+            Some(choices)
+        }
+        ResourceExpr::Join { parts } => {
+            let mut spellings = vec![Vec::new()];
+            for part in parts {
+                let choices = resource_part_choices(part, max, chosen)?;
+                spellings = followed_by_each(&spellings, &choices, max)?;
+            }
+            Some(spellings)
+        }
+        value => Some(vec![vec![WordPart::Value(value.clone())]]),
     }
 }

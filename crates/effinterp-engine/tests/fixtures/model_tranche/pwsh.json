@@ -83,9 +83,6 @@
             "assertion": {
               "boundary": {
                 "class": "unresolved",
-                "detail": {
-                  "equals": "interpreter file source is not recoverable"
-                },
                 "domains": {
                   "all_of": [
                     "environment",
@@ -95,7 +92,7 @@
                   ]
                 },
                 "provenance": "nonempty",
-                "reason": "dynamic_source"
+                "reason": "unrecoverable_source"
               }
             },
             "schema_version": 2
@@ -110,13 +107,57 @@
         }
       ],
       "coverage": {
-        "environment": {
+        "artifact": {
           "level": "partial",
           "gaps": [
             0
           ]
         },
+        "cloud": {
+          "level": "partial",
+          "gaps": [
+            0
+          ]
+        },
+        "container": {
+          "level": "partial",
+          "gaps": [
+            0
+          ]
+        },
+        "credential": {
+          "level": "partial",
+          "gaps": [
+            0
+          ]
+        },
+        "database": {
+          "level": "partial",
+          "gaps": [
+            0
+          ]
+        },
+        "environment": {
+          "level": "partial",
+          "gaps": [
+            0,
+            1
+          ]
+        },
         "filesystem": {
+          "level": "partial",
+          "gaps": [
+            0,
+            1
+          ]
+        },
+        "git": {
+          "level": "partial",
+          "gaps": [
+            0
+          ]
+        },
+        "messaging": {
           "level": "partial",
           "gaps": [
             0
@@ -125,10 +166,18 @@
         "network": {
           "level": "partial",
           "gaps": [
-            0
+            0,
+            1
           ]
         },
         "process": {
+          "level": "partial",
+          "gaps": [
+            0,
+            1
+          ]
+        },
+        "system": {
           "level": "partial",
           "gaps": [
             0
@@ -525,6 +574,35 @@
             "schema_version": 2
           },
           "modality": "may"
+        },
+        {
+          "query": {
+            "assertion": {
+              "effect": {
+                "closure": {
+                  "domain_full_or_boundary_free": {
+                    "domain": "filesystem"
+                  }
+                },
+                "selector": {
+                  "attributes": [
+                    {
+                      "name": "recursive",
+                      "test": {
+                        "equals": false
+                      }
+                    }
+                  ],
+                  "operation": {
+                    "exact": "filesystem.delete"
+                  },
+                  "resource": "any"
+                }
+              }
+            },
+            "schema_version": 2
+          },
+          "modality": "may"
         }
       ],
       "required_boundaries": [
@@ -573,6 +651,30 @@
             "system",
             "credential"
           ]
+        },
+        {
+          "query": {
+            "assertion": {
+              "boundary": {
+                "class": "unresolved",
+                "detail": {
+                  "equals": "PowerShell Remove-Item path is a variable whose value the call does not establish"
+                },
+                "domains": {
+                  "all_of": [
+                    "filesystem"
+                  ]
+                },
+                "provenance": "nonempty",
+                "reason": "unmodeled_dynamic"
+              }
+            },
+            "schema_version": 2
+          },
+          "class": "unresolved",
+          "domains": [
+            "filesystem"
+          ]
         }
       ],
       "coverage": {
@@ -615,7 +717,8 @@
         "filesystem": {
           "level": "partial",
           "gaps": [
-            0
+            0,
+            1
           ]
         },
         "git": {
@@ -643,6 +746,108 @@
           ]
         },
         "system": {
+          "level": "partial",
+          "gaps": [
+            0
+          ]
+        }
+      }
+    },
+    {
+      "subject": {
+        "kind": "exec",
+        "argv": [
+          "pwsh"
+        ],
+        "cwd": "/work"
+      },
+      "required_effects": [
+        {
+          "query": {
+            "assertion": {
+              "effect": {
+                "closure": {
+                  "domain_full_or_boundary_free": {
+                    "domain": "process"
+                  }
+                },
+                "selector": {
+                  "attributes": [
+                    {
+                      "name": "source",
+                      "test": {
+                        "equals": "stdin"
+                      }
+                    }
+                  ],
+                  "operation": {
+                    "exact": "process.code_execution"
+                  },
+                  "resource": {
+                    "rendered": {
+                      "projection": "resource",
+                      "text": {
+                        "equals": "pwsh"
+                      }
+                    }
+                  }
+                }
+              }
+            },
+            "schema_version": 2
+          },
+          "modality": "may"
+        }
+      ],
+      "required_boundaries": [
+        {
+          "query": {
+            "assertion": {
+              "boundary": {
+                "class": "unresolved",
+                "domains": {
+                  "all_of": [
+                    "environment",
+                    "filesystem",
+                    "network",
+                    "process"
+                  ]
+                },
+                "provenance": "nonempty",
+                "reason": "dynamic_source"
+              }
+            },
+            "schema_version": 2
+          },
+          "class": "unresolved",
+          "domains": [
+            "environment",
+            "filesystem",
+            "network",
+            "process"
+          ]
+        }
+      ],
+      "coverage": {
+        "environment": {
+          "level": "partial",
+          "gaps": [
+            0
+          ]
+        },
+        "filesystem": {
+          "level": "partial",
+          "gaps": [
+            0
+          ]
+        },
+        "network": {
+          "level": "partial",
+          "gaps": [
+            0
+          ]
+        },
+        "process": {
           "level": "partial",
           "gaps": [
             0

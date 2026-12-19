@@ -11,7 +11,9 @@ use super::{Qualification, causal_plan_index::CausalPlanIndex};
 /// over the same path in its worktree. Queries cannot state it: it joins the
 /// read's `object`, `revision` and `path` attributes into one expected host
 /// path and follows the read's stdout through the causal graph to an exact
-/// write of that path, which no flow endpoint can name.
+/// write of that path, which no flow endpoint can name. The write may spell
+/// that path as the host does: on Windows with either separator and in any
+/// case (`same_path`).
 pub(super) fn direct_path_restoration_qualifies(
     index: &CausalPlanIndex<'_>,
     host: &dyn GuardHostFacts,
@@ -121,8 +123,13 @@ pub(super) fn direct_path_restoration_qualifies(
                             identity: ResourceIdentity::FsPath { path },
                         },
                     attributes,
+                    ..
                 } if operation.as_str() == "filesystem.write"
-                    && path == &expected
+                    && nah_proto::labels::lexical_path::same_path(
+                        path,
+                        &expected,
+                        host.platform(),
+                    )
                     && !(route.through_stage
                         && attributes.get("append") == Some(&AttrValue::Bool(true))) =>
                 {

@@ -1,6 +1,5 @@
 use nah_effinterp::SelectedInput;
 use nah_proto::ctx::Ctx;
-use nah_proto::guard_host::ShippedGuardMatches;
 use nah_proto::observation::{Observation, ObservationRequest};
 use nah_proto::runtime_protection::SelfProtectionProjection;
 
@@ -61,33 +60,80 @@ where
             })
     };
     let mut host = nah_effinterp::ObservedHost::default();
+    let mut previous_cut_walk: Option<nah_effinterp::WalkedEvidence<'_>> = None;
+    let first_round_budget = budget.first_round();
     for round in 0..MAX_ENVIRONMENT_ROUNDS {
-        let mut plan = if round == 0 {
-            nah_effinterp::plan_evidence(input, ctx, host, &budget.first_round(), sources)?
+        let round_budget = if round == 0 {
+            &first_round_budget
         } else {
-            nah_effinterp::plan_evidence(input, ctx, host, budget, sources)?
+            budget
         };
-        *failed_plan = None;
-        // Bind the environment from its own queries first. A round whose host
-        // still changes only re-plans, so it never pays for the full request's
-        // path observations and descendant walks. What it read of the
-        // temporary directory adds that directory's path to the full request,
-        // and roots that hold the cwd in no Git project add a delete's
-        // repository markers.
-        let environment_observation = match plan.environment_request() {
-            Some(request) => match observe(&request) {
-                Ok(observation) => {
-                    plan.observe_temporary_directory_path(&observation, ctx.platform());
-                    plan.observe_repository_markers(&observation, ctx.platform());
-                    Some(observation)
+        // Walk the subject without running `PlanBuilder::finish()`,
+        // `build_causality()`, or `validate_plan()`. Bind the environment from
+        // its own queries first so a round whose host still changes is
+        // discarded before spending finalization budget.
+        let walked = match nah_effinterp::walk_evidence(input, ctx, host, round_budget, sources) {
+            Ok(walked) => {
+                previous_cut_walk = None;
+                *failed_plan = None;
+                walked
+            }
+            Err(refusal) => {
+                if let Some(previous) = previous_cut_walk.take()
+                    && let Ok(plan) = previous.finish_plan()
+                {
+                    *failed_plan = Some(plan);
                 }
+                return Err(refusal);
+            }
+        };
+        let environment_observation = match walked.environment_request() {
+            Some(request) => match observe(&request) {
+                Ok(observation) => Some(observation),
                 Err(error) => {
-                    *failed_plan = Some(plan.plan().clone());
+                    if let Ok(plan) = walked.finish_plan() {
+                        *failed_plan = Some(plan);
+                    }
                     return Err(observation_failed(error));
                 }
             },
             None => None,
         };
+        let environment = match &environment_observation {
+            Some(observation) => match walked.observed_environment(observation) {
+                Ok(environment) => environment,
+                Err(refusal) => {
+                    if let Ok(plan) = walked.finish_plan() {
+                        *failed_plan = Some(plan);
+                    }
+                    return Err(refusal);
+                }
+            },
+            None => nah_effinterp::ObservedHost::default(),
+        };
+        // Once the observed host binds this walk, an expired deadline stops
+        // re-planning but never evaluation: structural protection and the
+        // shipped guards still read the effects the engine established, and
+        // the expiry becomes an evaluation refusal on the evidence.
+        let expired = deadline("observation");
+        if &environment != walked.host() {
+            if let Some(refusal) = expired.or_else(|| deadline("environment-binding")) {
+                if let Ok(plan) = walked.finish_plan() {
+                    *failed_plan = Some(plan);
+                }
+                return Err(refusal);
+            }
+            if !walked.command_walk_cuts().is_empty() {
+                previous_cut_walk = Some(walked);
+            }
+            host = environment;
+            continue;
+        }
+        let mut plan = walked.finish()?;
+        if let Some(observation) = &environment_observation {
+            plan.observe_temporary_directory_path(observation, ctx.platform());
+            plan.observe_repository_markers(observation, ctx.platform());
+        }
         let mut retain = |plan: &nah_proto::effinterp_proto::Plan, refusal| {
             *failed_plan = Some(plan.clone());
             refusal
@@ -161,26 +207,6 @@ where
                 component: "effinterp",
                 code: "written-content-withheld",
             });
-        let environment = match environment_observation {
-            Some(observation) => nah_effinterp::observed_environment(&plan, &observation)
-                .map_err(|refusal| retain(plan.plan(), refusal))?,
-            None => nah_effinterp::ObservedHost::default(),
-        };
-        // Once the observed host binds this plan, an expired deadline stops
-        // re-planning but never evaluation: structural protection and the
-        // shipped guards still read the effects the engine established, and
-        // the expiry becomes an evaluation refusal on the evidence.
-        let expired = deadline("observation");
-        if &environment != plan.host() {
-            if let Some(refusal) = expired.or_else(|| deadline("environment-binding")) {
-                return Err(retain(plan.plan(), refusal));
-            }
-            if !plan.plan().analysis.command_walk_cuts.is_empty() {
-                *failed_plan = Some(plan.plan().clone());
-            }
-            host = environment;
-            continue;
-        }
         let observation = plan
             .observe_with(ctx, self_protection, &mut *observe)
             .map_err(observation_failed)
@@ -246,24 +272,27 @@ where
                 input,
                 SelectedInput::Startup { code, .. } if code.self_protection_only()
             );
-            let guard_matches = if self_only {
-                ShippedGuardMatches::default()
-            } else {
-                crate::catalog::shipped_guards()
-                    .evaluate_within(
-                        projection.plan(),
-                        &projection.labels(),
-                        &projection.host_facts(),
-                        budget.guard_work(),
-                    )
-                    .map_err(|_| nah_effinterp::AdapterRefusal {
-                        kind: nah_effinterp::RefusalKind::InvalidGraph,
-                        root_tool: input.input().tool().to_owned(),
-                        component: "effinterp",
-                        code: "evidence-graph",
-                    })
-                    .map_err(|refusal| retain(plan.plan(), refusal))?
-            };
+            let shipped = crate::catalog::shipped_guards();
+            let guard_matches = {
+                let (guarded, labels, host, limits) = (
+                    projection.plan(),
+                    projection.labels(),
+                    projection.host_facts(),
+                    budget.guard_work(),
+                );
+                if self_only {
+                    shipped.evaluate_self_guards_within(guarded, &labels, &host, limits)
+                } else {
+                    shipped.evaluate_within(guarded, &labels, &host, limits)
+                }
+            }
+            .map_err(|_| nah_effinterp::AdapterRefusal {
+                kind: nah_effinterp::RefusalKind::InvalidGraph,
+                root_tool: input.input().tool().to_owned(),
+                component: "effinterp",
+                code: "evidence-graph",
+            })
+            .map_err(|refusal| retain(plan.plan(), refusal))?;
             let plan_snapshot = projection.plan().clone();
             let discard_loses_nothing = {
                 use nah_proto::guard_host::{DiscardLoss, GuardHostFacts};
@@ -307,6 +336,11 @@ where
                 written_startup,
             });
         }
+    }
+    if let Some(previous) = previous_cut_walk.take()
+        && let Ok(plan) = previous.finish_plan()
+    {
+        *failed_plan = Some(plan);
     }
     Err(nah_effinterp::AdapterRefusal {
         kind: nah_effinterp::RefusalKind::EnvironmentDrift,

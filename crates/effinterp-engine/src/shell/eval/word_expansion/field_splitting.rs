@@ -9,6 +9,7 @@ use crate::shell::shell_env::ShellEnv;
 use crate::shell::{CapturedName, Converted, Shell, parse};
 use crate::word::{Word, WordPart};
 
+use super::super::printed_pattern::{contains_printed_pattern, split_printed_pattern_fields};
 use super::super::simple_command::captured_program_name;
 use super::MAX_ARGV_VARIANTS;
 use super::pathname_expansion::{expand_unquoted_globs, has_pathname_pattern_syntax};
@@ -308,7 +309,7 @@ fn substitution_output_fields(
 /// An unquoted backslash from output is unknown wherever the field may be a
 /// pattern: beside quoted text Bash 3.2 and 5 read it differently, and it can
 /// make the field a pattern when no other pattern character is unquoted.
-fn word_from_split_field(runs: &[(String, bool)]) -> Word {
+pub(in crate::shell::eval) fn word_from_split_field(runs: &[(String, bool)]) -> Word {
     let chars = runs
         .iter()
         .flat_map(|(text, quoted)| text.chars().map(move |character| (character, *quoted)))
@@ -491,8 +492,12 @@ fn split_expanded_fields(pieces: &[WordPiece], ifs: &str) -> (Vec<FieldRuns>, bo
     (fields, split)
 }
 
-/// Use the default IFS unless the script may have changed it. A changed, unknown value gives `None`.
+/// Use the default IFS when `IFS` is unset or unchanged by the script.
+/// A changed, unknown value gives `None`.
 pub(in crate::shell) fn effective_ifs(env: &ShellEnv) -> Option<String> {
+    if env.unset.contains("IFS") {
+        return Some(" \t\n".into());
+    }
     match env.vars.get("IFS") {
         Some(entry) if entry.script_may_set => entry.value.clone(),
         _ => Some(" \t\n".into()),
@@ -609,7 +614,7 @@ impl Shell<'_> {
                     span,
                 );
             }
-            expand_unquoted_globs(&mut converted.word.parts, false);
+            expand_unquoted_globs(&mut converted.word.parts, false, self.nest.path_platform);
         }
     }
 
@@ -633,7 +638,7 @@ impl Shell<'_> {
             return vec![vec![converted]];
         }
         // Conditional assignments retain literal candidates in `may`;
-        // loop values retain them in the word union.
+        // loop values and parameter defaults retain them in the word union.
         let mut candidates = match tok.segs.as_slice() {
             [Seg::Env { name, .. }] => match converted.word.parts.as_slice() {
                 [WordPart::Union(alternatives)] => alternatives.clone(),
@@ -644,6 +649,10 @@ impl Shell<'_> {
                     .unwrap_or_default(),
                 _ => Vec::new(),
             },
+            [Seg::Param { .. }] => match converted.word.parts.as_slice() {
+                [WordPart::Union(alternatives)] => alternatives.clone(),
+                _ => Vec::new(),
+            },
             _ => Vec::new(),
         };
         if converted.unresolved_default_override && !candidates.is_empty() {
@@ -652,7 +661,7 @@ impl Shell<'_> {
         let alternatives = if candidates.iter().any(|word| {
             word.as_literal().is_some_and(|text| {
                 text.is_empty() || text.chars().any(|character| ifs.contains(character))
-            })
+            }) || matches!(word.parts.as_slice(), [WordPart::Value(value)] if contains_printed_pattern(value))
         }) {
             candidates.as_slice()
         } else {
@@ -669,7 +678,11 @@ impl Shell<'_> {
                                 .into_iter()
                                 .map(|field| {
                                     let mut parts = vec![WordPart::Literal(field.clone())];
-                                    expand_unquoted_globs(&mut parts, false);
+                                    expand_unquoted_globs(
+                                        &mut parts,
+                                        false,
+                                        self.nest.path_platform,
+                                    );
                                     (field, Word::new(parts))
                                 })
                                 .collect()
@@ -691,12 +704,39 @@ impl Shell<'_> {
                         })
                         .collect(),
                     None => {
+                        if ifs == " \t\n"
+                            && let [WordPart::Value(value)] = word.parts.as_slice()
+                            && let Some(fields) =
+                                split_printed_pattern_fields(value, env.cwd.as_deref())
+                        {
+                            return fields
+                                .into_iter()
+                                .map(|field| Converted {
+                                    pending_assigns: converted.pending_assigns.clone(),
+                                    raw: field.render_raw(),
+                                    word: field,
+                                    span: converted.span,
+                                    assign_nodes: converted.assign_nodes.clone(),
+                                    alts: Vec::new(),
+                                    unresolved_default_override: false,
+                                    producers: converted.producers.clone(),
+                                    unquoted_substitution: converted.unquoted_substitution,
+                                    captured_name: CapturedName::Visible,
+                                    quoted_substitution: converted.quoted_substitution,
+                                    expanded_writes: converted.expanded_writes,
+                                })
+                                .collect();
+                        }
                         let mut alternative = converted.clone();
                         alternative.word = word.clone();
                         if alternatives.len() > 1 {
                             alternative.alts.clear();
                         }
-                        expand_unquoted_globs(&mut alternative.word.parts, false);
+                        expand_unquoted_globs(
+                            &mut alternative.word.parts,
+                            false,
+                            self.nest.path_platform,
+                        );
                         vec![alternative]
                     }
                 },
@@ -840,6 +880,36 @@ pub(super) fn split_substitution_argv_fields(
                     })
                     .collect(),
             ]
+        }
+        // A lone unquoted capture of `echo`/`printf` printing pathname-expansion
+        // pattern(s) splits under the default IFS into those patterns/literals,
+        // reaching what the direct globs reach. Non-default IFS fails closed.
+        None if matches!(tok.segs.as_slice(), [Seg::CommandSub { quoted: false, .. }])
+            && matches!(converted.word.parts.as_slice(), [WordPart::Value(value)] if contains_printed_pattern(value)) =>
+        {
+            if !default_ifs {
+                converted.word = Word::new(vec![WordPart::Unknown]);
+                return vec![vec![converted]];
+            }
+            let [WordPart::Value(value)] = converted.word.parts.as_slice() else {
+                unreachable!()
+            };
+            match split_printed_pattern_fields(value, env.cwd.as_deref()) {
+                Some(fields) => vec![
+                    fields
+                        .into_iter()
+                        .map(|field| Converted {
+                            raw: field.render_raw(),
+                            word: field,
+                            ..converted.clone()
+                        })
+                        .collect(),
+                ],
+                None => {
+                    converted.word = Word::new(vec![WordPart::Unknown]);
+                    vec![vec![converted]]
+                }
+            }
         }
         None => {
             // Unquoted output the split cannot read stays

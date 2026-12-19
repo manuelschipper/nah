@@ -112,6 +112,10 @@ impl ParsedInvocation {
                     .filter(|flag| self.flag_matches(flag, flags))
                     .map(|flag| flag.index as usize)
                     .collect(),
+                AttributeDeclaration::PositionalLiterals { name } => self
+                    .positional_literals(name)
+                    .map(|(index, _)| index as usize)
+                    .collect(),
                 AttributeDeclaration::ConstantBool { .. }
                 | AttributeDeclaration::ConstantInt { .. }
                 | AttributeDeclaration::ConstantString { .. }

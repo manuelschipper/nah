@@ -13,12 +13,18 @@ use effinterp_proto::{
     Subject,
 };
 
+use super::command_model_assertions::carries_unestablished_identity;
+
 #[derive(Clone)]
 struct RuntimeResolver {
     sources: HashMap<String, (Vec<u8>, bool)>,
     requests: Arc<Mutex<Vec<String>>>,
     missing: UnavailableReason,
     refused: Option<(String, UnavailableReason)>,
+    /// A source a PATH search may not read (`Escapes` for an executable
+    /// input), as the host's admission answers for a script outside the
+    /// project, while an explicit launch of its path still reads it.
+    escapes_path_search: Option<String>,
     python_suffixes: Option<Vec<String>>,
     project_root: Option<String>,
     /// An unresolved mutation may reach any source, as the host observers
@@ -36,6 +42,7 @@ impl RuntimeResolver {
             requests: Default::default(),
             missing: UnavailableReason::Missing,
             refused: None,
+            escapes_path_search: None,
             python_suffixes: Some(vec![".so".to_string()]),
             project_root: None,
             unresolved_mutations_alias: false,
@@ -49,6 +56,11 @@ impl RuntimeResolver {
 
     fn bytes(mut self, path: &str, bytes: &[u8]) -> Self {
         self.sources.get_mut(path).unwrap().0 = bytes.to_vec();
+        self
+    }
+
+    fn escaping_path_search(mut self, path: &str) -> Self {
+        self.escapes_path_search = Some(path.to_string());
         self
     }
 
@@ -78,6 +90,11 @@ impl SourceResolver for RuntimeResolver {
             && path == request.path
         {
             return SourceResponse::Refused(SourceRefusal::Unavailable(*reason));
+        }
+        if request.purpose == SourcePurpose::ExecutableInput
+            && self.escapes_path_search.as_deref() == Some(request.path)
+        {
+            return SourceResponse::Refused(SourceRefusal::Unavailable(UnavailableReason::Escapes));
         }
         self.sources.get(request.path).map_or_else(
             || SourceResponse::Refused(SourceRefusal::Unavailable(self.missing)),
@@ -1582,11 +1599,18 @@ fn shell_path_native_and_jvm_selections_are_structural() {
         })
         .unwrap();
     effinterp_proto::validate_plan(&assigned).unwrap();
+    // The assigned PATH leaves curl unobserved, which does not refute it: its
+    // request stands, carrying the unresolved identity.
+    let requests = assigned
+        .effects
+        .iter()
+        .filter(|effect| effect.operation.as_str() == "network.request")
+        .collect::<Vec<_>>();
+    assert!(!requests.is_empty());
     assert!(
-        !assigned
-            .effects
+        requests
             .iter()
-            .any(|effect| effect.operation.as_str() == "network.request")
+            .all(|effect| carries_unestablished_identity(&assigned, effect))
     );
     assert!(
         assigned
@@ -1614,17 +1638,26 @@ fn shell_path_native_and_jvm_selections_are_structural() {
             })
             .unwrap();
         effinterp_proto::validate_plan(&plan).unwrap();
-        // A PATH the call sets to a folder Nah cannot read leaves the
-        // basename model out. One Nah cannot read at all says nothing of
-        // which program runs: the command is judged by the name it spells.
-        let unread = source.contains("$UNKNOWN");
-        assert_eq!(
-            plan.effects.iter().all(|effect| matches!(
-                effect.operation.as_str(),
-                "environment.read" | "process.code_execution" | "process.exec"
-            )),
-            !unread,
-            "basename model selection under PATH: {source}"
+        // The command is judged by the name it spells either way. A PATH the
+        // call sets to a folder Nah cannot read, or one Nah cannot read at
+        // all, leaves the program unestablished, so each modeled effect
+        // carries that identity.
+        let modeled = plan
+            .effects
+            .iter()
+            .filter(|effect| {
+                !matches!(
+                    effect.operation.as_str(),
+                    "environment.read" | "process.code_execution" | "process.exec"
+                )
+            })
+            .collect::<Vec<_>>();
+        assert!(!modeled.is_empty(), "basename model under PATH: {source}");
+        assert!(
+            modeled
+                .iter()
+                .all(|effect| carries_unestablished_identity(&plan, effect)),
+            "unestablished identity under PATH: {source}"
         );
         let path_input = plan.execution_graph.nodes.iter().find_map(|node| {
             node.input
@@ -1685,6 +1718,8 @@ fn shell_path_native_and_jvm_selections_are_structural() {
             })
             .unwrap();
         effinterp_proto::validate_plan(&plan).unwrap();
+        // A destroy the prefixed eval runs itself is the unresolved launch
+        // `/tmp` leaves; only the later command's counts here.
         assert_eq!(
             plan.effects
                 .iter()
@@ -1694,6 +1729,7 @@ fn shell_path_native_and_jvm_selections_are_structural() {
                             effect.attributes.get("whole_stack"),
                             Some(effinterp_proto::AttrValue::Bool(true))
                         )
+                        && !carries_unestablished_identity(&plan, effect)
                 })
                 .count(),
             deletes,
@@ -1785,11 +1821,18 @@ fn shell_path_native_and_jvm_selections_are_structural() {
             .iter()
             .any(|effect| effect.operation.as_str() == "process.exec")
     );
+    // An exported PATH that leaves rm unobserved keeps its delete, with
+    // the unresolved identity.
+    let deletes = exported
+        .effects
+        .iter()
+        .filter(|effect| effect.operation.as_str() == "filesystem.delete")
+        .collect::<Vec<_>>();
+    assert!(!deletes.is_empty());
     assert!(
-        !exported
-            .effects
+        deletes
             .iter()
-            .any(|effect| effect.operation.as_str() == "filesystem.delete")
+            .all(|effect| carries_unestablished_identity(&exported, effect))
     );
     for source in [
         "PATH=\"$FOO\" /bin/rm -rf /data",
@@ -2023,6 +2066,127 @@ fn folded_spelling_selects_the_invoked_file_not_the_unsuffixed_sibling() {
             .iter()
             .any(|node| node.selected_source_path() == Some("/w/python3.exe"))
     );
+}
+
+// Model lookup and a model's own dispatch read one program name
+// (`utility_name`): a Windows program named by its path, with either
+// separator, `.exe` or another case, is judged as its bare name is, as is an
+// established Linux system path. One row per model family whose dispatch once
+// ended in `unreachable!()`; a mismatch crashed the analysis.
+#[test]
+fn program_paths_are_judged_as_their_bare_names() {
+    use effinterp_proto::{OsDialect, Plan, display_resource, validate_plan};
+    let analyze = |argv: &[&str], os_dialect: OsDialect| {
+        let cwd = if os_dialect == OsDialect::Windows {
+            "C:\\w"
+        } else {
+            "/w"
+        };
+        let plan = Engine::new()
+            .analyze(&Subject::Exec {
+                argv: argv.iter().map(|word| word.to_string()).collect(),
+                cwd: Some(cwd.into()),
+                context: HostContext {
+                    os_dialect,
+                    ..Default::default()
+                },
+            })
+            .unwrap();
+        validate_plan(&plan).unwrap();
+        plan
+    };
+    // The model's effects, which a guard reads. The process effect names the
+    // launched file, and a path's identity leaves other boundaries than a
+    // PATH search, which both rightly differ.
+    let judged = |plan: &Plan| {
+        plan.effects
+            .iter()
+            .filter(|effect| effect.operation.domain() != "process")
+            .map(|effect| {
+                (
+                    effect.operation.0.clone(),
+                    display_resource(&effect.resource),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    for (os_dialect, spelled, bare, operation) in [
+        (
+            OsDialect::Windows,
+            &["C:\\Windows\\System32\\shutdown.exe", "/s"][..],
+            &["shutdown", "/s"][..],
+            "system.power",
+        ),
+        (
+            OsDialect::Windows,
+            &["C:/Windows/System32/SHUTDOWN.EXE", "/s"],
+            &["shutdown", "/s"],
+            "system.power",
+        ),
+        (
+            OsDialect::Windows,
+            &["C:\\tools\\date.exe", "-s", "now"],
+            &["date", "-s", "now"],
+            "system.clock_set",
+        ),
+        (
+            OsDialect::Windows,
+            &["C:\\tools\\hwclock.exe", "--systohc"],
+            &["hwclock", "--systohc"],
+            "system.clock_set",
+        ),
+        (
+            OsDialect::Windows,
+            &["C:\\Program Files\\x\\crontab.exe", "-r"],
+            &["crontab", "-r"],
+            "system.scheduled_job_delete",
+        ),
+        (
+            OsDialect::Linux,
+            &["/usr/sbin/shutdown", "-h", "now"],
+            &["shutdown", "-h", "now"],
+            "system.power",
+        ),
+        (
+            OsDialect::Windows,
+            &["C:\\tools\\docker.exe", "rm", "web"],
+            &["docker", "rm", "web"],
+            "container.remove",
+        ),
+        (
+            OsDialect::Windows,
+            &["C:\\tools\\rclone.exe", "delete", "remote:old"],
+            &["rclone", "delete", "remote:old"],
+            "cloud.object.delete",
+        ),
+        (
+            OsDialect::Windows,
+            &[
+                "C:\\Python\\python.exe",
+                "-c",
+                "import os; os.remove('victim')",
+            ],
+            &["python", "-c", "import os; os.remove('victim')"],
+            "filesystem.delete",
+        ),
+    ] {
+        let plan = analyze(spelled, os_dialect);
+        assert!(
+            plan.effects
+                .iter()
+                .any(|effect| effect.operation.as_str() == operation)
+                && plan
+                    .boundaries
+                    .iter()
+                    .all(|boundary| boundary.reason != BoundaryReason::UNMODELED_COMMAND),
+            "{spelled:?}: {plan:?}"
+        );
+        assert_eq!(
+            judged(&plan),
+            judged(&analyze(bare, os_dialect)),
+            "{spelled:?}"
+        );
+    }
 }
 
 // A folded Bun spelling selects the Bun package-manager model, reads the
@@ -3560,6 +3724,85 @@ fn assert_written_module_code(plan: &effinterp_proto::Plan, path: &str, expected
     assert_eq!(code_read, expected, "{path}: {:?}", plan.effects);
 }
 
+/// The written module is a possible code input, never an exact selection.
+fn assert_possible_written_module_code(plan: &effinterp_proto::Plan, path: &str) {
+    assert!(
+        plan.execution_graph.nodes.iter().any(|node| {
+            node.selected_source_path() == Some(path)
+                && node
+                    .input
+                    .as_ref()
+                    .is_some_and(|input| input.assurance == ExecutionAssurance::Alternatives)
+        }),
+        "{path}: {:?}",
+        plan.execution_graph.nodes
+    );
+    assert!(!plan.execution_graph.nodes.iter().any(|node| {
+        node.selected_source_path() == Some(path)
+            && node
+                .input
+                .as_ref()
+                .is_some_and(|input| input.assurance == ExecutionAssurance::Exact)
+    }));
+    assert!(plan.effects.iter().any(|read| {
+        read.operation.as_str() == "filesystem.read"
+            && effinterp_proto::display_resource(&read.resource) == format!("fs:{path}")
+            && plan.effects.iter().any(|execution| {
+                execution.operation.as_str() == "process.code_execution"
+                    && execution.provenance == read.provenance
+            })
+    }));
+}
+
+#[test]
+fn unknown_module_search_keeps_every_possible_written_module() {
+    // No search root is observed, so no module search has an established
+    // winner. Every candidate a write names stays a possible input, in
+    // search order, conditional writes included, up to the first written on
+    // every path; a repeated root is searched once and leaves the plan valid.
+    let writes = r#"test -n "$A" && echo "$MODULE_BYTES" > a/helper.EXT; test -n "$B" && echo "$MODULE_BYTES" > b/helper.EXT; echo "$MODULE_BYTES" > c/helper.EXT; echo "$MODULE_BYTES" > d/helper.EXT"#;
+    for (ext, launch) in [
+        ("rb", "RUBYLIB=b:a:/w/b:c:d RUBYOPT=-rhelper ruby -Ib -e 1"),
+        (
+            "rb",
+            r#"RUBYLIB=b:a:/w/b:c:d ruby -I./b -e 'require "helper"'"#,
+        ),
+        ("py", "PYTHONPATH=b:a:/w/b:c:d python3 -S -m helper"),
+        ("py", "PYTHONPATH=b:a:b:c:d python3 -S -c 'import helper'"),
+    ] {
+        let mut resolver = RuntimeResolver::new(&[]);
+        resolver.missing = UnavailableReason::Ambiguous;
+        let plan = analyze(
+            Subject::Shell {
+                source: format!("{}; {launch}", writes.replace("EXT", ext)),
+                cwd: Some("/w".into()),
+                context: Default::default(),
+            },
+            resolver,
+        );
+        let possible = |directory: &str| {
+            let path = format!("/w/{directory}/helper.{ext}");
+            plan.execution_graph.nodes.iter().any(|node| {
+                node.selected_source_path() == Some(path.as_str())
+                    && node.input.as_ref().is_some_and(|input| {
+                        input.assurance == ExecutionAssurance::Alternatives
+                            && matches!(
+                                input.selection,
+                                ExecutionSelection::Search { selected: None, .. }
+                            )
+                    })
+            })
+        };
+        for directory in ["b", "a", "c"] {
+            assert!(
+                possible(directory),
+                "{launch}: {directory} is a possible module"
+            );
+        }
+        assert!(!possible("d"), "{launch}: c's file wins before d");
+    }
+}
+
 #[test]
 fn python_written_module_requires_an_established_import_winner() {
     // The write has a definite name but unknown bytes. Only import forms
@@ -3698,22 +3941,29 @@ fn python_written_module_requires_an_established_import_winner() {
     }
 
     // An unresolved earlier candidate or native suffix prevents an exact
-    // selection; a known root that loses to an earlier file does too.
-    for resolver in [
-        {
-            let mut resolver = RuntimeResolver::new(&[]);
-            resolver.refused = Some((
-                "/w/helper/__init__.so".into(),
-                UnavailableReason::PermissionDenied,
-            ));
-            resolver
-        },
-        {
-            let mut resolver = RuntimeResolver::new(&[]);
-            resolver.python_suffixes = None;
-            resolver
-        },
-        RuntimeResolver::new(&[("/w/helper.py", "pass")]),
+    // selection, but the written module may still be the one that runs. A
+    // known root that loses to an earlier file never runs it.
+    for (resolver, possible) in [
+        (
+            {
+                let mut resolver = RuntimeResolver::new(&[]);
+                resolver.refused = Some((
+                    "/w/helper/__init__.so".into(),
+                    UnavailableReason::PermissionDenied,
+                ));
+                resolver
+            },
+            true,
+        ),
+        (
+            {
+                let mut resolver = RuntimeResolver::new(&[]);
+                resolver.python_suffixes = None;
+                resolver
+            },
+            true,
+        ),
+        (RuntimeResolver::new(&[("/w/helper.py", "pass")]), false),
     ] {
         let plan = analyze(
             Subject::Shell {
@@ -3723,7 +3973,11 @@ fn python_written_module_requires_an_established_import_winner() {
             },
             resolver,
         );
-        assert_written_module_code(&plan, "/lib/helper.py", false);
+        if possible {
+            assert_possible_written_module_code(&plan, "/lib/helper.py");
+        } else {
+            assert_written_module_code(&plan, "/lib/helper.py", false);
+        }
     }
 
     let written_first = analyze(
@@ -3772,12 +4026,14 @@ fn python_written_module_requires_an_established_import_winner() {
     let (_, input) = dependency_input(&cache_changed, "helper");
     assert_eq!(input.assurance, ExecutionAssurance::Widened);
 
+    // The unknown working directory comes first on sys.path and may hold
+    // another helper, so the written one is only a possible winner.
     let unknown_cwd = analyze_with_unknown_runtime_cwd(Subject::Shell {
         source: "echo \"$MODULE_BYTES\" > /lib/helper.py && PYTHONPATH=/lib python3 -S -c 'import helper'".into(),
         cwd: None,
         context: Default::default(),
     });
-    assert_written_module_code(&unknown_cwd, "/lib/helper.py", false);
+    assert_possible_written_module_code(&unknown_cwd, "/lib/helper.py");
 
     // A later launch gets its own import search, not the former file's
     // cached source from a preceding launch.
@@ -5379,6 +5635,19 @@ fn invoked_scripts_compose_path_dependencies_and_written_sources() {
             plan.boundaries
         );
     }
+    let moved_link =
+        shell("printf 'rm -rf /predicted\\n' > evil.sh; ln -s evil.sh tmp; mv -T tmp h; sh h");
+    assert!(
+        deleted(&moved_link)
+            .iter()
+            .any(|effect| effect == "fs:/predicted")
+    );
+    assert!(predicted(&moved_link, "/w/evil.sh", "rm -rf /predicted\n"));
+    assert!(
+        moved_link.boundaries.is_empty(),
+        "{:?}",
+        moved_link.boundaries
+    );
     // An earlier version is unreachable when every arm replaces its bytes.
     let overwritten = shell(
         "printf 'rm -rf /must-not-run' > /tmp/gen.sh; if test -e /a; then printf 'echo one' > /tmp/gen.sh; else printf 'echo two' > /tmp/gen.sh; fi; sh /tmp/gen.sh",
@@ -5630,6 +5899,437 @@ impl effinterp_engine::ObservationResolver for HostPaths {
 }
 
 #[test]
+fn a_doubted_path_candidate_keeps_its_model_and_reads_its_script_as_the_search_does() {
+    use effinterp_proto::{
+        Fact, ObservationOutcome, PathFact, PathKind, PathTarget, ResourceIdentity,
+    };
+    let executable = |path: &str| {
+        ObservationOutcome::Path(PathFact {
+            entry: path.to_string(),
+            kind: PathKind::File,
+            followed: Fact::Known(PathTarget {
+                path: path.to_string(),
+                kind: Fact::Known(PathKind::File),
+            }),
+            link_text: None,
+            executable: Some(true),
+            folds_case: None,
+        })
+    };
+    // The host's admission refuses a PATH search any source outside the
+    // project (`Escapes`), binaries included, while an explicit launch of a
+    // path may read a script anywhere.
+    let analyze = |source: &str, env: &[(&str, &str)], program: &str, script: &str| {
+        let plan = Engine::new()
+            .with_causality_detail(true)
+            .with_resolver(Box::new(
+                RuntimeResolver::new(&[(program, script)])
+                    .executable(program)
+                    .escaping_path_search(program),
+            ))
+            .analyze_with_observations(
+                &Subject::Shell {
+                    source: source.to_string(),
+                    cwd: Some("/w".to_string()),
+                    context: HostContext {
+                        env: env
+                            .iter()
+                            .map(|(name, value)| (name.to_string(), value.to_string()))
+                            .collect(),
+                        ..Default::default()
+                    },
+                },
+                None,
+                None,
+                Some(Arc::new(HostPaths(BTreeMap::from([(
+                    program.to_string(),
+                    executable(program),
+                )])))),
+            )
+            .unwrap();
+        effinterp_proto::validate_plan(&plan).unwrap();
+        plan
+    };
+    let launched_by = |plan: &effinterp_proto::Plan, effect: &effinterp_proto::Effect| match &plan
+        .execution_graph
+        .nodes[effect.execution.0 as usize]
+        .subject
+    {
+        Subject::Exec { argv, .. } => argv.first().cloned(),
+        _ => None,
+    };
+    let names = |effect: &effinterp_proto::Effect, wanted: &str| {
+        matches!(&effect.resource, ResourceExpr::Concrete {
+            identity: ResourceIdentity::FsPath { path },
+        } if path == wanted)
+    };
+
+    // A Linuxbrew prefix outside the trusted program directories. A mode
+    // change leaves the `brew` candidate doubted, so a possible launch
+    // relaunches it by its path to run the brew model there. The script at
+    // that path is read as the search reads it, as a certified lookup of it
+    // is, so it is never walked: walking it on every possible launch made
+    // the rbenv installer cost about six times its analysis.
+    const PREFIX: &str = "/home/linuxbrew/.linuxbrew";
+    const BREW: &str = "/home/linuxbrew/.linuxbrew/bin/brew";
+    let plan = analyze(
+        &format!("chmod +x {BREW}; brew upgrade rbenv"),
+        &[
+            ("PATH", &format!("{PREFIX}/bin:/usr/bin:/bin")),
+            ("HOMEBREW_PREFIX", PREFIX),
+        ],
+        BREW,
+        "#!/bin/bash\necho walked-brew-script\n",
+    );
+    assert!(
+        plan.boundaries
+            .iter()
+            .any(|boundary| boundary.detail.as_deref().is_some_and(
+                |detail| detail.contains(&format!("{BREW}: changed before the lookup"))
+            )),
+        "the lookup doubts the candidate: {:?}",
+        plan.boundaries
+    );
+    assert!(
+        !plan
+            .execution_graph
+            .nodes
+            .iter()
+            .any(|node| matches!(&node.subject,
+            Subject::Shell { source, .. } if source.contains("walked-brew-script"))),
+        "the script at the doubted candidate is walked"
+    );
+    assert!(
+        plan.effects
+            .iter()
+            .any(|effect| effect.operation.as_str() == "filesystem.write"
+                && names(effect, PREFIX)
+                && launched_by(&plan, effect).as_deref() == Some(BREW)),
+        "the relaunch at the candidate's path keeps the brew model: {:?}",
+        plan.effects
+    );
+
+    // The same relaunch of a binary the search may not read keeps its model:
+    // a mode change leaves `rm` doubted, and its delete still reaches the
+    // rules.
+    let plan = analyze(
+        "chmod +x /bin/rm; PATH=/bin rm -rf /w/victim-dir",
+        &[("PATH", "/usr/bin:/bin")],
+        "/bin/rm",
+        "\u{0}binary",
+    );
+    assert!(
+        plan.effects
+            .iter()
+            .any(|effect| effect.operation.as_str() == "filesystem.delete"
+                && names(effect, "/w/victim-dir")),
+        "the doubted rm keeps its delete: {:?}",
+        plan.effects
+    );
+
+    // A mode change in the branch arm the lookup's own arm excludes never
+    // ran before it: the candidate stays certified.
+    let plan = analyze(
+        "if [ -n \"$X\" ]; then chmod +x /w/bin/tool; else tool; fi",
+        &[("PATH", "/w/bin:/usr/bin:/bin")],
+        "/w/bin/tool",
+        "\u{0}binary",
+    );
+    assert!(
+        !plan.boundaries.iter().any(|boundary| boundary
+            .detail
+            .as_deref()
+            .is_some_and(|detail| detail.contains("/w/bin/tool: changed before the lookup"))),
+        "a chmod in the excluded arm doubts the lookup: {:?}",
+        plan.boundaries
+    );
+}
+
+#[test]
+fn a_modeled_name_launched_after_an_earlier_step_replaced_its_bytes_records_the_stale_gap() {
+    use effinterp_proto::{ExecutionInputReason, ExecutionNodeRef, ResourceIdentity};
+    let analyze = |source: &str, env: &[(&str, &str)], scripts: &[(&str, &str)]| {
+        let plan = Engine::new()
+            .with_causality_detail(true)
+            .with_resolver(Box::new(RuntimeResolver::new(scripts)))
+            .analyze(&Subject::Shell {
+                source: source.to_string(),
+                cwd: Some("/w".to_string()),
+                context: HostContext {
+                    env: env
+                        .iter()
+                        .map(|(name, value)| (name.to_string(), value.to_string()))
+                        .collect(),
+                    ..Default::default()
+                },
+            })
+            .unwrap();
+        effinterp_proto::validate_plan(&plan).unwrap();
+        plan
+    };
+    let launch = |plan: &effinterp_proto::Plan, wanted: &[&str]| {
+        let index = plan
+            .execution_graph
+            .nodes
+            .iter()
+            .position(|node| {
+                matches!(&node.subject,
+                Subject::Exec { argv, .. } if argv == wanted)
+            })
+            .unwrap_or_else(|| panic!("no launch of {wanted:?}: {:?}", plan.execution_graph));
+        ExecutionNodeRef(index as u32)
+    };
+    // The execution input a launch requested, with the gap it recorded.
+    let stale_input = |plan: &effinterp_proto::Plan, launch: ExecutionNodeRef| {
+        plan.execution_graph.nodes.iter().find_map(|node| {
+            let input = node.input.as_ref()?;
+            (input.requester == launch
+                && input.content
+                    == (ExecutionContent::Unobserved {
+                        reason: ExecutionInputReason::Stale,
+                    }))
+            .then_some(node.boundary?.0 as usize)
+        })
+    };
+    let walked = |plan: &effinterp_proto::Plan, launch: ExecutionNodeRef| {
+        plan.execution_graph.nodes.iter().any(|node| {
+            node.input
+                .as_ref()
+                .is_some_and(|input| input.requester == launch)
+                && matches!(&node.subject,
+                    Subject::Shell { source, .. } if source.contains("stand-in"))
+        })
+    };
+
+    // A Homebrew prefix outside the trusted program directories: the first
+    // launch runs the script there beside the brew model, whose write over
+    // the prefix may replace it. The second launch runs bytes Nah has not
+    // read. That gap doubts which program the path runs, so it refuses
+    // excuses while the brew model's own effects keep their dangers.
+    const BREW: &str = "/w/pfx/bin/brew";
+    let scripts = [(BREW, "#!/bin/sh\necho stand-in\n")];
+    let source = format!("{BREW} update; {BREW} install x");
+    let plan = analyze(&source, &[("HOMEBREW_PREFIX", "/w/pfx")], &scripts);
+    let (first, second) = (
+        launch(&plan, &[BREW, "update"]),
+        launch(&plan, &[BREW, "install", "x"]),
+    );
+    assert!(walked(&plan, first), "{:?}", plan.execution_graph);
+    assert!(!walked(&plan, second), "{:?}", plan.execution_graph);
+    let gap = stale_input(&plan, second)
+        .unwrap_or_else(|| panic!("no stale input: {:?}", plan.execution_graph));
+    assert!(plan.effects.iter().any(|effect| effect.execution == second
+        && effect.operation.as_str() == "filesystem.write"
+        && plan.boundary_doubts_execution(gap, effect.execution)
+        && plan.boundary_doubts_program_of(gap, effect.execution)
+        && matches!(&effect.resource, ResourceExpr::Concrete {
+            identity: ResourceIdentity::FsPath { path },
+        } if path == "/w/pfx")));
+
+    // When brew's prefix is elsewhere, the script is unchanged and walked.
+    let plan = analyze(&source, &[("HOMEBREW_PREFIX", "/w/other")], &scripts);
+    let second = launch(&plan, &[BREW, "install", "x"]);
+    assert!(walked(&plan, second), "{:?}", plan.execution_graph);
+    assert_eq!(stale_input(&plan, second), None);
+
+    // Pruning worktree metadata leaves the working files as observed.
+    let plan = analyze(
+        "git worktree prune; /w/tools/git status",
+        &[],
+        &[("/w/tools/git", "#!/bin/sh\necho stand-in\n")],
+    );
+    let after_prune = launch(&plan, &["/w/tools/git", "status"]);
+    assert!(walked(&plan, after_prune), "{:?}", plan.execution_graph);
+    assert_eq!(stale_input(&plan, after_prune), None);
+
+    // Other writers over the folder: an extraction, a remote sync, a tree
+    // copy.
+    for writer in [
+        "tar xf a.tar -C /w/tools",
+        "rsync -a remote:dir/ /w/tools/",
+        "cp -R /w/vendor/. /w/tools/",
+    ] {
+        let plan = analyze(
+            &format!("{writer}; /w/tools/git status"),
+            &[],
+            &[("/w/tools/git", "#!/bin/sh\necho stand-in\n")],
+        );
+        let launch = launch(&plan, &["/w/tools/git", "status"]);
+        assert!(
+            !walked(&plan, launch),
+            "{writer}: {:?}",
+            plan.execution_graph
+        );
+        assert!(
+            stale_input(&plan, launch).is_some(),
+            "{writer}: {:?}",
+            plan.execution_graph
+        );
+    }
+
+    // A copy into the folder a created link names is the file the launch
+    // runs: its script is walked.
+    let plan = analyze(
+        "cp /w/payload /w/real/git; ln -s /w/real /w/tools_link; /w/tools_link/git status",
+        &[],
+        &[("/w/payload", "#!/bin/sh\necho stand-in\n")],
+    );
+    let copied = launch(&plan, &["/w/tools_link/git", "status"]);
+    assert!(walked(&plan, copied), "{:?}", plan.execution_graph);
+
+    // Written bytes that are no script Nah reads leave the launch's program
+    // unread: an unsupported-source gap, which doubts that program.
+    let plan = analyze(
+        "printf '#!/usr/bin/perl\\nprint 1;\\n' > /w/real/git; ln -s /w/real /w/tools_link; /w/tools_link/git status",
+        &[],
+        &[],
+    );
+    let unread = launch(&plan, &["/w/tools_link/git", "status"]);
+    let gap = plan
+        .execution_graph
+        .nodes
+        .iter()
+        .find_map(|node| {
+            let input = node.input.as_ref()?;
+            (input.requester == unread).then_some(node.boundary?.0 as usize)
+        })
+        .unwrap_or_else(|| panic!("no unsupported source: {:?}", plan.execution_graph));
+    assert_eq!(
+        plan.boundaries[gap].reason,
+        BoundaryReason::UNSUPPORTED_SOURCE
+    );
+    assert!(plan.boundary_doubts_program_of(gap, unread));
+
+    // For a bound directory, an extraction may replace the program of a
+    // modeled name. The program input is a filesystem resource even when an
+    // unread earlier command leaves the expansion's value unknown.
+    let plan = analyze(
+        r#"unknowntool; d=$(mktemp -d); tar xf a.tar -C "$d"; "$d/mv" build /tmp/out"#,
+        &[],
+        &[],
+    );
+    let bound_launch = plan
+        .execution_graph
+        .nodes
+        .iter()
+        .find_map(|node| {
+            let input = node.input.as_ref()?;
+            input
+                .selected
+                .as_ref()
+                .is_some_and(effinterp_proto::ResourceExpr::is_bound_shell_path)
+                .then_some(input.requester)
+        })
+        .expect("bound program input");
+    let gap = stale_input(&plan, bound_launch).expect("stale bound program");
+    assert!(plan.boundary_doubts_program_of(gap, bound_launch));
+    assert!(plan.effects.iter().any(|effect| {
+        effect.execution == bound_launch && effect.operation.as_str() == "filesystem.move"
+    }));
+}
+
+#[test]
+fn working_directory_alternatives_share_one_path_search() {
+    use effinterp_proto::{
+        Fact, ObservationOutcome, ObservationQuery, PathFact, PathKind, PathTarget, ProvenanceKind,
+        ResourceIdentity,
+    };
+    let executable = |path: &str| {
+        ObservationOutcome::Path(PathFact {
+            entry: path.to_string(),
+            kind: PathKind::File,
+            followed: Fact::Known(PathTarget {
+                path: path.to_string(),
+                kind: Fact::Known(PathKind::File),
+            }),
+            link_text: None,
+            executable: Some(true),
+            folds_case: None,
+        })
+    };
+    let missing = |path: &str| {
+        ObservationOutcome::Path(PathFact {
+            entry: path.to_string(),
+            kind: PathKind::Missing,
+            followed: Fact::Unavailable(effinterp_proto::ObservationRefusal::Unobserved),
+            link_text: None,
+            executable: None,
+            folds_case: None,
+        })
+    };
+    let plan = Engine::new()
+        .with_causality_detail(true)
+        .analyze_with_observations(
+            &Subject::Shell {
+                source: "cd /w/a || cd /w/b\ntouch made\n".to_string(),
+                cwd: Some("/w".to_string()),
+                context: HostContext {
+                    env: BTreeMap::from([("PATH".to_string(), "/usr/bin:/bin".to_string())]),
+                    ..Default::default()
+                },
+            },
+            None,
+            None,
+            Some(Arc::new(HostPaths(BTreeMap::from([
+                ("/usr/bin/touch".to_string(), missing("/usr/bin/touch")),
+                ("/bin/touch".to_string(), executable("/bin/touch")),
+            ])))),
+        )
+        .unwrap();
+    effinterp_proto::validate_plan(&plan).unwrap();
+    // `cd /w/a || cd /w/b` leaves three working directories, and `touch`
+    // runs once in each. Its candidates are absolute and nothing between the
+    // alternatives writes them, so the PATH search runs once: each
+    // alternative cites the same host observations.
+    let searched = |path: &str| {
+        plan.provenance
+            .iter()
+            .filter(|node| {
+                matches!(&node.kind, ProvenanceKind::HostObservation {
+                    query: ObservationQuery::Path { path: observed }, ..
+                } if observed == path)
+            })
+            .count()
+    };
+    assert_eq!((searched("/usr/bin/touch"), searched("/bin/touch")), (1, 1));
+    // Every alternative keeps its own reading, certified at the program the
+    // search found.
+    let launches: std::collections::BTreeSet<_> = plan
+        .effects
+        .iter()
+        .filter_map(|effect| match &effect.resource {
+            ResourceExpr::Concrete {
+                identity: ResourceIdentity::Process { path, cwd, .. },
+            } if effect.operation.as_str() == "process.exec" => {
+                let cwd = match cwd.as_deref() {
+                    Some(ResourceExpr::Concrete {
+                        identity: ResourceIdentity::FsPath { path },
+                    }) => Some(path.as_str()),
+                    _ => None,
+                };
+                Some((path.as_deref(), cwd))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        launches,
+        ["/w", "/w/a", "/w/b"]
+            .into_iter()
+            .map(|cwd| (Some("/bin/touch"), Some(cwd)))
+            .collect()
+    );
+    for made in ["/w/made", "/w/a/made", "/w/b/made"] {
+        assert!(
+            plan.effects.iter().any(|effect| matches!(&effect.resource,
+                ResourceExpr::Concrete { identity: ResourceIdentity::FsPath { path } } if path == made)),
+            "the alternative's write of {made} is kept: {:?}",
+            plan.effects
+        );
+    }
+}
+
+#[test]
 fn a_path_search_certified_into_the_system_directories_selects_apple_find() {
     use effinterp_proto::{Fact, ObservationOutcome, PathFact, PathKind, PathTarget};
     let missing = |path: &str| {
@@ -5875,6 +6575,189 @@ fn a_host_observed_path_search_certifies_the_executable_it_selects() {
             ..Default::default()
         },
     };
+    // A seq range is finite only where the named executable is observed
+    // and follows to the system program, including absolute spellings.
+    for (decoy, system, known_bare, known_absolute) in [
+        (
+            missing("/w/tools/seq"),
+            Some(file("/usr/bin/seq", "/usr/bin/seq", true)),
+            true,
+            true,
+        ),
+        (
+            file("/w/tools/seq", "/w/tools/seq", true),
+            Some(file("/usr/bin/seq", "/usr/bin/seq", true)),
+            false,
+            true,
+        ),
+        (
+            missing("/w/tools/seq"),
+            Some(file("/usr/bin/seq", "/w/other/seq", true)),
+            false,
+            false,
+        ),
+        (
+            missing("/w/tools/seq"),
+            Some(file("/usr/bin/seq", "/usr/bin/seq", false)),
+            false,
+            false,
+        ),
+        (
+            missing("/w/tools/seq"),
+            Some(missing("/usr/bin/seq")),
+            false,
+            false,
+        ),
+        (
+            missing("/w/tools/seq"),
+            Some(ObservationOutcome::Path(PathFact {
+                entry: "/usr/bin/seq".into(),
+                kind: PathKind::File,
+                followed: Fact::Unavailable(effinterp_proto::ObservationRefusal::Unobserved),
+                link_text: None,
+                executable: Some(true),
+                folds_case: None,
+            })),
+            false,
+            false,
+        ),
+        (missing("/w/tools/seq"), None, false, false),
+    ] {
+        for (program, known) in [("seq", known_bare), ("/usr/bin/seq", known_absolute)] {
+            let mut facts = vec![("/w/tools/seq", decoy.clone())];
+            facts.extend(system.clone().map(|fact| ("/usr/bin/seq", fact)));
+            let plan = analyze(
+                shell(
+                    &format!(
+                        r#"i=initial; for i in $({program} 1 3); do /bin/rm "/w/item$i"; done; /bin/cat "/w/after-$i""#
+                    ),
+                    "/w/tools:/usr/bin",
+                ),
+                facts,
+                &[],
+            );
+            let deletes = deleted(&plan);
+            for number in 1..=3 {
+                assert_eq!(
+                    deletes.contains(&format!("fs:/w/item{number}")),
+                    known,
+                    "{program}: {deletes:?}"
+                );
+            }
+            // The last numeric value cannot become certain after a loop
+            // whose producer is missing, shadowed or unobserved.
+            let reads = plan
+                .effects
+                .iter()
+                .filter(|effect| effect.operation.as_str() == "filesystem.read")
+                .collect::<Vec<_>>();
+            assert!(
+                !reads.is_empty(),
+                "{program}: the post-loop read disappeared"
+            );
+            assert_eq!(
+                reads.iter().any(|effect| {
+                    matches!(&effect.resource, ResourceExpr::Concrete {
+                            identity: ResourceIdentity::FsPath { path }
+                        } if path == "/w/after-3")
+                }),
+                known,
+                "{program}: {:?}",
+                plan.effects
+            );
+        }
+    }
+    // Check range grammar against a positively observed executable, so an
+    // unread identity cannot make unsupported-argument cases pass vacuously.
+    for (range, expected) in [
+        ("/usr/bin/seq 3", vec![1, 2, 3]),
+        ("/usr/bin/seq 3 5", vec![3, 4, 5]),
+        ("/usr/bin/seq 1 2 5", vec![1, 3, 5]),
+        ("/usr/bin/seq 0 2", vec![0, 1, 2]),
+        ("/usr/bin/seq 5 -2 1", vec![1, 3, 5]),
+    ] {
+        let plan = analyze(
+            shell(
+                &format!(r#"for i in $({range}); do /bin/rm "/w/item$i"; done"#),
+                "/usr/bin",
+            ),
+            vec![("/usr/bin/seq", file("/usr/bin/seq", "/usr/bin/seq", true))],
+            &[],
+        );
+        assert_eq!(
+            deleted(&plan),
+            expected
+                .into_iter()
+                .map(|i| format!("fs:/w/item{i}"))
+                .collect::<Vec<_>>(),
+            "{range}"
+        );
+    }
+    for (prefix, command) in [
+        ("n=3; ", "/usr/bin/seq 1 \"$n\""),
+        ("", "/usr/bin/seq -f %g 1 3"),
+        ("", "/usr/bin/seq -s / 1 3"),
+        ("", "/usr/bin/seq -w 1 3"),
+        ("", "/usr/bin/seq 1.0 3"),
+        ("", "/usr/bin/seq 1 0 3"),
+        ("", "/usr/bin/seq 1000000 1000002"),
+        ("", "/usr/bin/seq 1 1000"),
+        ("export LD_PRELOAD=/w/unobserved.so; ", "/usr/bin/seq 1 3"),
+        (
+            "shopt -s expand_aliases; alias seq='echo other'; ",
+            "seq 1 3",
+        ),
+        ("", "/w/tools/seq 1 3"),
+        ("PATH=/w/tools:/usr/bin; ", "seq 1 3"),
+    ] {
+        let plan = analyze(
+            shell(
+                &format!(r#"{prefix}for i in $({command}); do /bin/rm "/w/item$i"; done"#),
+                "/usr/bin",
+            ),
+            vec![
+                ("/usr/bin/seq", file("/usr/bin/seq", "/usr/bin/seq", true)),
+                ("/w/tools/seq", file("/w/tools/seq", "/w/tools/seq", true)),
+            ],
+            &[],
+        );
+        let deletes = deleted(&plan);
+        assert!(
+            !deletes.iter().any(|path| path
+                .strip_prefix("fs:/w/item")
+                .is_some_and(|suffix| suffix.parse::<i64>().is_ok())),
+            "{prefix}{command}: {deletes:?}"
+        );
+    }
+    // A function with the model's name still supplies its own fields, even
+    // when the system executable is positively observed.
+    let plan = analyze(
+        shell(
+            r#"seq() { echo other; }; for i in $(seq 1 3); do /bin/rm "/w/item$i"; done"#,
+            "/usr/bin",
+        ),
+        vec![("/usr/bin/seq", file("/usr/bin/seq", "/usr/bin/seq", true))],
+        &[],
+    );
+    assert_eq!(deleted(&plan), ["fs:/w/itemother"]);
+    // The written script inherits the observed PATH even when its process
+    // effect does not itself state the selected seq path.
+    let plan = analyze(
+        shell(
+            "/bin/cat > /w/seq-loop.sh <<'EOF'\nfor i in $(seq 3 5); do /bin/rm \"/w/item$i\"; done\nEOF\n/bin/sh /w/seq-loop.sh",
+            "/usr/bin",
+        ),
+        vec![
+            ("/usr/bin/seq", file("/usr/bin/seq", "/usr/bin/seq", true)),
+            ("/w/seq-loop.sh", missing("/w/seq-loop.sh")),
+        ],
+        &[],
+    );
+    assert_eq!(
+        deleted(&plan),
+        ["fs:/w/item3", "fs:/w/item4", "fs:/w/item5"]
+    );
+
     // The launched executable's path, and the observations its certificate
     // names in order.
     let launch = |plan: &effinterp_proto::Plan, name: &str| {
@@ -5966,22 +6849,16 @@ fn a_host_observed_path_search_certifies_the_executable_it_selects() {
         )
     );
 
-    // An earlier candidate that is not an executable file, one the host did
-    // not answer, and one this plan wrote, created, moved or deleted before the
-    // launch leave the identity unresolved with a named boundary. The search
-    // goes on past each, so the installed program a later entry holds still
-    // launches, uncertified. The mutating commands are named by path so their
-    // own launch needs no search.
+    // A non-executable, unobserved, moved or deleted earlier candidate leaves
+    // a named boundary. The search still reaches the installed program in the
+    // later directory and leaves its launch uncertified. The mutating commands
+    // use absolute paths so their own launches need no search.
     for (source, decoy) in [
         (
             "nah rule off work/project-delete",
             Some(file("/decoy/nah", "/decoy/nah", false)),
         ),
         ("nah rule off work/project-delete", None),
-        (
-            "/bin/ln -s /elsewhere /decoy/nah; nah rule off work/project-delete",
-            Some(missing("/decoy/nah")),
-        ),
         (
             "/bin/mv /decoy /elsewhere; nah rule off work/project-delete",
             Some(missing("/decoy/nah")),
@@ -6007,6 +6884,25 @@ fn a_host_observed_path_search_certifies_the_executable_it_selects() {
             plan.boundaries
         );
     }
+
+    // The created link can run before the installed program if its
+    // unobserved target is executable.
+    let plan = analyze(
+        shell(
+            "/bin/ln -s /elsewhere /decoy/nah; nah rule off work/project-delete",
+            "/decoy:/installed",
+        ),
+        vec![("/decoy/nah", missing("/decoy/nah")), installed()],
+        &[],
+    );
+    assert_eq!(launch(&plan, "nah"), (None, None));
+    assert!(
+        unresolved(&plan)
+            .iter()
+            .any(|detail| detail.contains("/decoy/nah")),
+        "{:?}",
+        plan.boundaries
+    );
 
     // An unanswered earlier entry, or one that cannot execute (a file
     // without execute permission or a directory), can hide a real system
@@ -6373,6 +7269,29 @@ fn a_host_observed_path_search_certifies_the_executable_it_selects() {
                 .any(|node| node.selected_source_path() == Some("/decoy/nah"))
         );
     }
+
+    // The same mode belongs to the file a created PATH link names. A link
+    // does not make a newly written, non-executable target runnable.
+    let plan = analyze(
+        shell(
+            "printf x > /w/repair.sh; /bin/ln -s /w/repair.sh /decoy/nah; nah rule off work/project-delete",
+            "/decoy:/installed",
+        ),
+        vec![
+            ("/w/repair.sh", missing("/w/repair.sh")),
+            ("/decoy/nah", missing("/decoy/nah")),
+            installed(),
+        ],
+        &[],
+    );
+    assert_eq!(launch(&plan, "nah").0.as_deref(), Some("/opt/nah/bin/nah"));
+    assert!(
+        !plan
+            .execution_graph
+            .nodes
+            .iter()
+            .any(|node| node.selected_source_path() == Some("/w/repair.sh"))
+    );
 
     // Placing an entry in a PATH directory leaves its siblings searchable.
     // A move can do this even when the source did not exist on the host.

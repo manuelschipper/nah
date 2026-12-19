@@ -56,6 +56,10 @@ pub(super) struct TarArguments {
     pub(super) directories: Vec<(u32, Word, bool)>,
     pub(super) operands: Vec<TarMemberOperand>,
     pub(super) member_cwd: Option<ResourceExpr>,
+    /// The [`effinterp_proto::unwalked_spelling`] of the folder members land
+    /// in (the last `-C`, else the working directory), where the host left
+    /// its `..` walk unanswered or the working directory is unknown.
+    pub(super) member_cwd_unwalked: Option<String>,
     pub(super) member_lists: Vec<TarMemberList>,
     pub(super) list_settings: TarListSettings,
     pub(super) exclude_lists: Vec<(u32, Word)>,
@@ -75,6 +79,9 @@ pub(super) struct TarArguments {
     pub(super) preserve_permissions: bool,
     pub(super) interactive: bool,
     pub(super) may_unlink_existing: bool,
+    /// A compression option (`-z`, `-j`, `-J`, `--zstd`, ...) or a
+    /// compressor program (`-I`): reading the archive decompresses it.
+    pub(super) decompresses: bool,
     pub(super) absolute_names: bool,
     pub(super) unknown: Vec<(u32, String)>,
     pub(super) rejected: Vec<(u32, String)>,
@@ -121,6 +128,9 @@ pub(super) fn read_tar_arguments(
         dialect,
         force_local: bsd,
         member_cwd: ctx.cwd_resource(),
+        // With no -C, members land in the working directory, whose spelling
+        // a later relative path from it shares where its path is unknown.
+        member_cwd_unwalked: crate::models::common::unknown_cwd_spelling(builder, ctx, "."),
         recursion: true,
         matching_known: true,
         selection_known: true,
@@ -187,7 +197,7 @@ pub(super) fn read_tar_arguments(
                     tar_option_boundary(builder, ctx, model_node, index, detail);
                     break;
                 }
-                parsed.change_directory(value.unwrap(), false);
+                parsed.change_directory((builder, ctx, model_node), value.unwrap(), false);
             } else {
                 parsed.add_operand(index, word);
             }

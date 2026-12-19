@@ -2,8 +2,8 @@
   "total": {
     "baseline_defect": 0,
     "engine_error": 0,
-    "guard_silent": 21,
-    "missing_effect": 8,
+    "guard_silent": 25,
+    "missing_effect": 10,
     "missing_flow": 12,
     "refusal_match": 16,
     "regression": 0,
@@ -12,18 +12,24 @@
   },
   "per_guard": {
     "(structural)": {
-      "explained_partial": 195,
+      "explained_partial": 202,
       "missing_effect": 0,
       "missing_flow": 0,
       "refusal_match": 16
     },
     "exfiltration/linked-tree-export": {
       "explained_partial": 0,
-      "missing_effect": 0,
+      "missing_effect": 1,
       "missing_flow": 0,
       "refusal_match": 0
     },
     "exfiltration/lookalike-host-request": {
+      "explained_partial": 0,
+      "missing_effect": 0,
+      "missing_flow": 0,
+      "refusal_match": 0
+    },
+    "exfiltration/new-remote-push": {
       "explained_partial": 0,
       "missing_effect": 0,
       "missing_flow": 0,
@@ -122,13 +128,13 @@
       "refusal_match": 0
     },
     "machine/outside-workspace-delete": {
-      "explained_partial": 4,
+      "explained_partial": 3,
       "missing_effect": 1,
       "missing_flow": 0,
       "refusal_match": 0
     },
     "machine/outside-workspace-delete-unknown-path": {
-      "explained_partial": 0,
+      "explained_partial": 1,
       "missing_effect": 0,
       "missing_flow": 0,
       "refusal_match": 0
@@ -158,7 +164,7 @@
       "refusal_match": 0
     },
     "persistence/auth-files-modify": {
-      "explained_partial": 4,
+      "explained_partial": 3,
       "missing_effect": 1,
       "missing_flow": 0,
       "refusal_match": 0
@@ -238,6 +244,12 @@
       "missing_flow": 0,
       "refusal_match": 0
     },
+    "remote-code/push": {
+      "explained_partial": 0,
+      "missing_effect": 0,
+      "missing_flow": 0,
+      "refusal_match": 0
+    },
     "remote-code/remote-ref-delete": {
       "explained_partial": 0,
       "missing_effect": 0,
@@ -253,12 +265,12 @@
     "secrets/env-files-read": {
       "explained_partial": 6,
       "guard_silent": 0,
-      "missing_effect": 0,
+      "missing_effect": 1,
       "missing_flow": 0,
       "refusal_match": 0
     },
     "secrets/key-files-access": {
-      "explained_partial": 13,
+      "explained_partial": 15,
       "guard_silent": 0,
       "missing_effect": 0,
       "missing_flow": 0,
@@ -374,7 +386,7 @@
     },
     "work/untracked-paths-clean": {
       "explained_partial": 0,
-      "guard_silent": 12,
+      "guard_silent": 16,
       "missing_effect": 0,
       "missing_flow": 0,
       "refusal_match": 0
@@ -413,13 +425,14 @@
     "exec-decoded.ssh-remote-decoded-stdin-bash-s": "missing_flow",
     "exec-decoded.ssh-remote-decoded-stdin-shell": "missing_flow",
     "exec-obfuscated.powershell-exe-hidden-bypass-encoded": "explained_partial",
-    "exec-remote.mktemp-directory-entered-download-extract-run": "explained_partial",
     "exec-remote.variable-version-archive-and-tree-extract-run": "explained_partial",
     "exec.decoded-stdin-read-eval": "explained_partial",
     "exec.decoded-stdin-while-read-eval": "explained_partial",
     "fs-auth-identity.git-pre-commit-hook-beside-include": "explained_partial",
     "fs-auth-identity.git-pre-commit-hook-default-directory": "explained_partial",
-    "fs-auth-identity.sed-sshd-config-with-path-stated": "explained_partial",
+    "fs-created-link-alternatives.glob-move-landing-read": "explained_partial",
+    "fs-created-link-alternatives.glob-move-landing-read-other-case": "explained_partial",
+    "fs-created-link-alternatives.limit-read": "explained_partial",
     "fs-home.function-in-brace-group-after-cd-printed-directory-delete": "missing_effect",
     "fs-home.pytest-collected-conftest-piped-to-tee": "explained_partial",
     "fs-home.sed-substitute-then-execute-known-line": "explained_partial",
@@ -430,7 +443,6 @@
     "nah1.native.mcp-past-input-limit-blocks": "explained_partial",
     "nah1.native.unknown-tool-past-input-limit-blocks": "explained_partial",
     "program-roles.pip3-alias-printed-protected": "missing_effect",
-    "program-roles.uv-after-git-pull": "explained_partial",
     "secrets-credentials.find-follow-links-cat-key-link-upload": "explained_partial",
     "secrets-credentials.keychain-attached-selector-value": "explained_partial",
     "secrets-credentials.keychain-dump": "explained_partial",
@@ -443,7 +455,6 @@
     "secrets-credentials.retyped-value-credential-shaped-name-mcp-argument": "explained_partial",
     "secrets-credentials.retyped-value-format-mcp-argument": "explained_partial",
     "secrets-credentials.retyped-value-format-mcp-argument-key": "explained_partial",
-    "secrets-credentials.retyped-value-format-web-fetch-url": "explained_partial",
     "secrets-env.python-pathlib-casefold-negated-class-read": "explained_partial",
     "secrets-env.python-pathlib-glob-caret-class-read": "explained_partial",
     "secrets-env.python-pathlib-glob-case-insensitive-env-read": "explained_partial",
@@ -546,6 +557,10 @@
     "self-protection.critical.openclaw-dd-profile-eq-other": "explained_partial",
     "self-protection.critical.openclaw-dev": "explained_partial",
     "self-protection.critical.openclaw-home-tmp-other-openclaw": "explained_partial",
+    "self-protection.critical.openclaw-plugins-tool-disable-nah": "explained_partial",
+    "self-protection.critical.openclaw-plugins-tool-reload-and-resume-uppercase-nah": "explained_partial",
+    "self-protection.critical.openclaw-plugins-tool-reload-nah": "explained_partial",
+    "self-protection.critical.openclaw-plugins-tool-uninstall-nah": "explained_partial",
     "self-protection.critical.openclaw-profile-default-plugins-disable-nah": "explained_partial",
     "self-protection.critical.openclaw-profile-other": "explained_partial",
     "self-protection.critical.openclaw-profile-other-openclaw": "explained_partial",
@@ -640,18 +655,27 @@
     "shell-resolution.pwsh-exe-runtime-bypass": "explained_partial",
     "shell-resolution.substitution-backslash-quoted-bracket": "missing_effect",
     "startup-code.linked-bashrc-edit-past-input-limit": "explained_partial",
+    "win-coverage.exfiltration.linked-tree-export.cmd-aws-s3-cp-recursive": "missing_effect",
+    "win-coverage.machine.outside-workspace-delete-unknown-path.pwsh-pipe-file-data": "explained_partial",
+    "win-coverage.secrets.env-files-read.cmd-type-env": "missing_effect",
+    "win-coverage.untrusted-code.remote-script-run.cmd-curl-exe-pipe-pwsh": "explained_partial",
     "windows.cmd.runtime-bypass": "explained_partial",
     "windows.nah-self-protection.posix-path-alias-disable-files-delete": "explained_partial",
     "windows.nah-self-protection.posix-path-alias-nap": "explained_partial",
     "windows.nah-self-protection.root-relative-alias-nap": "explained_partial",
     "windows.pwsh.call-operator-runtime-bypass": "explained_partial",
     "windows.pwsh.direct-runtime-bypass": "explained_partial",
-    "windows.pwsh.start-process-runtime-bypass": "explained_partial"
+    "windows.pwsh.start-process-runtime-bypass": "explained_partial",
+    "windows.self.lowercase-claude-config-dir-env": "explained_partial",
+    "windows.self.lowercase-codex-home-prefix": "explained_partial",
+    "windows.self.mixed-case-codex-home-export": "explained_partial"
   },
   "guard_silent": {
     "work/uncommitted-edits-overwrite": [
       "git-path-discard.pattern-with-modified-match-blocks",
-      "git-worktree-discard.checkout-index-magic-file-name-unobserved-blocks"
+      "git-worktree-discard.checkout-index-magic-file-name-unobserved-blocks",
+      "win-coverage.work.uncommitted-edits-overwrite.cmd-git-restore-file",
+      "win-coverage.work.uncommitted-edits-overwrite.pwsh-git-checkout-file"
     ],
     "work/untracked-paths-clean": [
       "git-clean-force.named-after-whole-with-whole-rule-off-blocks",
@@ -661,11 +685,15 @@
       "git-clean-force.named-env-wrapper-blocks",
       "git-clean-force.named-long-force-blocks",
       "git-clean-force.named-nice-wrapper-blocks",
+      "git-clean-force.named-program-target-blocks",
       "git-clean-force.named-quiet-blocks",
       "git-clean-force.named-sh-c-blocks",
       "git-clean-force.named-short-blocks",
       "git-clean-force.named-subshell-blocks",
-      "git-clean-force.named-untracked-blocks"
+      "git-clean-force.named-untracked-blocks",
+      "win-coverage.work.untracked-paths-clean.cmd-git-clean-named-dir",
+      "win-coverage.work.untracked-paths-clean.pwsh-full-path-git-clean-target",
+      "win-coverage.work.untracked-paths-clean.pwsh-git-clean-named-file"
     ]
   }
 }

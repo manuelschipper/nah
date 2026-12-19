@@ -9,10 +9,11 @@ use super::{POWER, host_system, set_system_change_attrs, text_attr};
 // Switches and value parameters both power cmdlets bind in PowerShell 7,
 // including the common parameters.
 const POWER_SWITCHES: &[&str] = &["force", "confirm", "verbose", "debug"];
-const POWER_VALUE_PARAMETERS: &[&str] = &[
-    "computername",
-    "credential",
-    "wsmanauthentication",
+const POWER_VALUE_PARAMETERS: &[&str] = &["computername", "credential", "wsmanauthentication"];
+
+/// The common parameters every cmdlet binds that take a value. `-Verbose`,
+/// `-Debug` and `-Confirm` are the common switches.
+pub(super) const COMMON_VALUE_PARAMETERS: &[&str] = &[
     "erroraction",
     "warningaction",
     "informationaction",
@@ -222,7 +223,7 @@ pub(crate) fn powershell_power(
 }
 
 /// A quoted word or signed number binds as a value, not a parameter.
-fn named_parameter(word: &PsWord) -> Option<(&str, Option<&str>)> {
+pub(super) fn named_parameter(word: &PsWord) -> Option<(&str, Option<&str>)> {
     let parameter = word.text.strip_prefix('-')?;
     if parameter.is_empty()
         || word.leading_quote
@@ -250,12 +251,23 @@ fn power_parameter(name: &str, restart: bool) -> Option<&'static str> {
         .iter()
         .chain(POWER_SWITCHES)
         .chain(POWER_VALUE_PARAMETERS)
+        .chain(COMMON_VALUE_PARAMETERS)
         .chain(restart_parameters)
         .copied();
+    bound_parameter(&name, parameters)
+}
+
+/// The parameter a lowercase `name` binds among `parameters`: its exact
+/// match, or the one it is a prefix of, as PowerShell's binder accepts an
+/// unambiguous abbreviation.
+pub(super) fn bound_parameter(
+    name: &str,
+    parameters: impl Iterator<Item = &'static str> + Clone,
+) -> Option<&'static str> {
     if let Some(exact) = parameters.clone().find(|candidate| *candidate == name) {
         return Some(exact);
     }
-    let mut prefixed = parameters.filter(|candidate| candidate.starts_with(&name));
+    let mut prefixed = parameters.filter(|candidate| candidate.starts_with(name));
     let first = prefixed.next()?;
     prefixed.next().is_none().then_some(first)
 }

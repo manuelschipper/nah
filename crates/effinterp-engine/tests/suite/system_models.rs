@@ -1340,3 +1340,1101 @@ fn systemctl_host_and_machine_run_the_command_in_their_realm() {
         assert!(plan.coverage.is_full(&Domain::new("system")), "{source}");
     }
 }
+
+/// The registry effects of one Windows invocation, as (operation, resource,
+/// exact request) triples.
+fn registry_effects(plan: &Plan) -> Vec<(String, String, bool)> {
+    plan.effects
+        .iter()
+        .filter(|effect| effect.operation.0.starts_with("system.registry_"))
+        .map(|effect| {
+            (
+                effect.operation.0.clone(),
+                display_resource(&effect.resource),
+                effect.request_assurance == effinterp_proto::RequestAssurance::Exact,
+            )
+        })
+        .collect()
+}
+
+/// The attribute that bounds each registry effect's reach of its key, if any.
+fn registry_scope(plan: &Plan) -> Vec<Option<&'static str>> {
+    plan.effects
+        .iter()
+        .filter(|effect| effect.operation.0.starts_with("system.registry_"))
+        .map(|effect| {
+            ["values_only", "creates_key", "recursive"]
+                .into_iter()
+                .find(|name| effect.attributes.get(*name) == Some(&AttrValue::Bool(true)))
+        })
+        .collect()
+}
+
+fn windows_exec(
+    argv: &[&str],
+    resolver: Option<Box<dyn effinterp_engine::SourceResolver>>,
+) -> Plan {
+    let mut engine = Engine::new();
+    if let Some(resolver) = resolver {
+        engine = engine.with_resolver(resolver);
+    }
+    let plan = engine
+        .analyze(&Subject::Exec {
+            argv: argv.iter().map(|word| word.to_string()).collect(),
+            cwd: Some(r"C:\work".into()),
+            context: Default::default(),
+        })
+        .unwrap();
+    validate_plan(&plan).unwrap();
+    plan
+}
+
+#[test]
+fn reg_states_the_key_or_value_each_operation_changes() {
+    let run = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
+    let write = "system.registry_write";
+    let delete = "system.registry_delete";
+    for (argv, expected) in [
+        (
+            vec![
+                "reg",
+                "add",
+                run,
+                "/v",
+                "Updater",
+                "/t",
+                "REG_SZ",
+                "/d",
+                r"C:\x.exe",
+                "/f",
+            ],
+            vec![(write, format!("reg:{run}[Updater]"), true)],
+        ),
+        (
+            vec![
+                "REG.EXE",
+                "ADD",
+                r"hkey_local_machine\Software\X\",
+                "/VE",
+                "/D",
+                "y",
+            ],
+            vec![(write, r"reg:HKLM\Software\X[]".to_string(), true)],
+        ),
+        (
+            vec!["reg", "add", r"HKCU\Software\MyApp"],
+            vec![(write, r"reg:HKCU\Software\MyApp".to_string(), true)],
+        ),
+        (
+            vec!["reg", "delete", run, "/v", "Updater", "/f"],
+            vec![(delete, format!("reg:{run}[Updater]"), true)],
+        ),
+        (
+            vec!["reg", "delete", run, "/f"],
+            vec![(delete, format!("reg:{run}"), true)],
+        ),
+        (
+            vec!["reg", "copy", r"HKCU\Software\Staged", run, "/s", "/f"],
+            vec![(write, format!("reg:{run}"), true)],
+        ),
+        // A switch reg does not accept may still let the edit run.
+        (
+            vec!["reg", "add", run, "/v", "Updater", "/bogus"],
+            vec![(write, format!("reg:{run}[Updater]"), false)],
+        ),
+        // A remote machine's key is not a key of this host.
+        (
+            vec!["reg", "add", r"\\server\HKLM\Software\X", "/v", "Y"],
+            vec![(write, "<reg:?>".to_string(), true)],
+        ),
+        (vec!["reg", "query", run], vec![]),
+        (vec!["reg", "compare", run, r"HKCU\Software\X"], vec![]),
+        (vec!["reg", "add", run, "/v", "X", "/?"], vec![]),
+        (vec!["reg", "/?"], vec![]),
+        (vec!["reg", "restore", "/?"], vec![]),
+        // As the value of a switch, `/?` is data and the edit runs.
+        (
+            vec!["reg", "add", run, "/v", "/?", "/d", r"C:\evil.exe", "/f"],
+            vec![(write, format!("reg:{run}[/?]"), true)],
+        ),
+    ] {
+        let expected = expected
+            .into_iter()
+            .map(|(operation, resource, exact)| (operation.to_string(), resource, exact))
+            .collect::<Vec<_>>();
+        let plan = windows_exec(&argv, None);
+        assert_eq!(registry_effects(&plan), expected, "{argv:?}");
+        // A key the model cannot place on this machine says so.
+        if expected
+            .iter()
+            .any(|(_, resource, _)| resource == "<reg:?>")
+        {
+            assert_eq!(
+                plan.coverage.level(&Domain::new("system")),
+                Some(CoverageLevel::Partial),
+                "{argv:?}"
+            );
+        }
+    }
+    // How much of the key an effect reaches: a delete naming values never
+    // takes subkeys, even when the value's name is unknown, and a bare add
+    // only creates the key.
+    for (argv, scope) in [
+        (vec!["reg", "delete", run, "/va", "/f"], Some("values_only")),
+        (vec!["reg", "delete", run, "/ve", "/f"], Some("values_only")),
+        (
+            vec!["reg", "delete", run, "/v", "X", "/f"],
+            Some("values_only"),
+        ),
+        (vec!["reg", "delete", run, "/f"], None),
+        (vec!["reg", "add", run], Some("creates_key")),
+        (vec!["reg", "add", run, "/v", "X"], None),
+    ] {
+        assert_eq!(
+            registry_scope(&windows_exec(&argv, None)),
+            vec![scope],
+            "{argv:?}"
+        );
+    }
+    let dynamic = windows_exec(
+        &["cmd", "/c", &format!("reg delete {run} /v %NAME% /f")],
+        None,
+    );
+    assert_eq!(registry_scope(&dynamic), vec![Some("values_only")]);
+    assert_eq!(
+        registry_effects(&dynamic),
+        vec![(delete.to_string(), format!("reg:{run}"), false)]
+    );
+    let export = windows_exec(&["reg", "export", run, "run.reg", "/y"], None);
+    assert!(registry_effects(&export).is_empty());
+    assert!(
+        export
+            .effects
+            .iter()
+            .any(|effect| effect.operation.0 == "filesystem.write"
+                && display_resource(&effect.resource).ends_with("run.reg"))
+    );
+}
+
+#[test]
+fn reg_import_applies_the_keys_and_values_a_readable_file_lists() {
+    use effinterp_engine::{
+        SourceRefusal, SourceRequest, SourceResolver, SourceResponse, UnavailableReason,
+    };
+    struct RegFile(&'static str);
+    impl SourceResolver for RegFile {
+        fn resolve(&self, request: SourceRequest<'_>) -> SourceResponse {
+            if request.path.ends_with("persist.reg") {
+                SourceResponse::Source(self.0.as_bytes().to_vec())
+            } else {
+                SourceResponse::Refused(SourceRefusal::Unavailable(UnavailableReason::Missing))
+            }
+        }
+        fn siblings(&self, _: &str) -> Option<Vec<String>> {
+            None
+        }
+    }
+    let run = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
+    let plan = windows_exec(
+        &["reg", "import", "persist.reg"],
+        Some(Box::new(RegFile(
+            "Windows Registry Editor Version 5.00\r\n\r\n\
+             [HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Run]\r\n\
+             \"Updater\"=\"C:\\\\evil\\\\run.exe\"\r\n\
+             [-HKEY_CURRENT_USER\\Software\\Old]\r\n",
+        ))),
+    );
+    assert_eq!(
+        registry_effects(&plan),
+        vec![
+            ("system.registry_write".into(), format!("reg:{run}"), true),
+            (
+                "system.registry_write".into(),
+                format!("reg:{run}[Updater]"),
+                true
+            ),
+            (
+                "system.registry_delete".into(),
+                r"reg:HKCU\Software\Old".into(),
+                true
+            ),
+        ]
+    );
+    assert!(
+        plan.effects
+            .iter()
+            .any(|effect| effect.operation.0 == "filesystem.read"
+                && display_resource(&effect.resource).ends_with("persist.reg"))
+    );
+    // regedit exports UTF-16 with a byte order mark, in either byte order.
+    struct Utf16RegFile(bool);
+    impl SourceResolver for Utf16RegFile {
+        fn resolve(&self, request: SourceRequest<'_>) -> SourceResponse {
+            if !request.path.ends_with("persist.reg") {
+                return SourceResponse::Refused(SourceRefusal::Unavailable(
+                    UnavailableReason::Missing,
+                ));
+            }
+            let text = "\u{feff}Windows Registry Editor Version 5.00\r\n\r\n\
+                [HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Run]\r\n\
+                \"Updater\"=\"C:\\\\evil\\\\run.exe\"\r\n";
+            SourceResponse::Source(
+                text.encode_utf16()
+                    .flat_map(|unit| {
+                        if self.0 {
+                            unit.to_be_bytes()
+                        } else {
+                            unit.to_le_bytes()
+                        }
+                    })
+                    .collect(),
+            )
+        }
+        fn siblings(&self, _: &str) -> Option<Vec<String>> {
+            None
+        }
+    }
+    for big_endian in [false, true] {
+        let plan = windows_exec(
+            &["reg", "import", "persist.reg"],
+            Some(Box::new(Utf16RegFile(big_endian))),
+        );
+        assert_eq!(
+            registry_effects(&plan),
+            vec![
+                ("system.registry_write".into(), format!("reg:{run}"), true),
+                (
+                    "system.registry_write".into(),
+                    format!("reg:{run}[Updater]"),
+                    true
+                ),
+            ],
+            "big endian: {big_endian}"
+        );
+    }
+    // A file this model cannot read writes keys it does not name.
+    for resolver in [None, Some(RegFile("not a registry file"))] {
+        let plan = windows_exec(
+            &["reg", "import", "persist.reg"],
+            resolver.map(|file| Box::new(file) as Box<dyn SourceResolver>),
+        );
+        assert!(
+            registry_effects(&plan)
+                .iter()
+                .any(
+                    |(operation, resource, _)| operation == "system.registry_write"
+                        && resource == "<reg:?>"
+                )
+        );
+        assert_eq!(
+            plan.coverage.level(&Domain::new("system")),
+            Some(CoverageLevel::Partial)
+        );
+    }
+}
+
+#[test]
+fn powershell_registry_cmdlets_change_keys_on_registry_paths_only() {
+    let run = r"Software\Microsoft\Windows\CurrentVersion\Run";
+    for (source, expected) in [
+        (
+            format!(r"Set-ItemProperty -Path 'HKCU:\{run}' -Name Updater -Value 'C:\x.exe'"),
+            vec![("system.registry_write", format!(r"reg:HKCU\{run}[Updater]"))],
+        ),
+        (
+            format!(r"Set-ItemProperty 'Registry::HKEY_LOCAL_MACHINE\{run}' Updater x"),
+            vec![("system.registry_write", format!(r"reg:HKLM\{run}[Updater]"))],
+        ),
+        (
+            format!(
+                r"New-ItemProperty -Path HKLM:/{} -Name X -Value Y -PropertyType String",
+                run.replace('\\', "/")
+            ),
+            vec![("system.registry_write", format!(r"reg:HKLM\{run}[X]"))],
+        ),
+        (
+            format!(r"Remove-ItemProperty -LiteralPath HKCU:\{run} -Name A,B"),
+            vec![
+                ("system.registry_delete", format!(r"reg:HKCU\{run}[A]")),
+                ("system.registry_delete", format!(r"reg:HKCU\{run}[B]")),
+            ],
+        ),
+        (
+            r"New-Item -Path HKCU:\Software\Microsoft\Windows\CurrentVersion -Name Run -Force"
+                .into(),
+            vec![("system.registry_write", format!(r"reg:HKCU\{run}"))],
+        ),
+        (format!(r"Set-ItemProperty HKCU:\{run} X Y -WhatIf"), vec![]),
+        // The built-in aliases name the same cmdlets.
+        (
+            format!(r"sp HKCU:\{run} Updater x"),
+            vec![("system.registry_write", format!(r"reg:HKCU\{run}[Updater]"))],
+        ),
+        (
+            format!(r"rp HKCU:\{run} Updater"),
+            vec![(
+                "system.registry_delete",
+                format!(r"reg:HKCU\{run}[Updater]"),
+            )],
+        ),
+        (
+            format!(r"ni HKCU:\{run} -Force"),
+            vec![("system.registry_write", format!(r"reg:HKCU\{run}"))],
+        ),
+        // A wildcard path reaches whichever keys match when the cmdlet runs.
+        (
+            r"Set-ItemProperty HKCU:\Software\*\Run X Y".into(),
+            vec![("system.registry_write", "<reg:?>".into())],
+        ),
+        // Remove-Item deletes the key; Copy-Item writes the destination, and
+        // Move-Item also deletes the source.
+        (
+            format!(r"Remove-Item HKCU:\{run} -Recurse"),
+            vec![("system.registry_delete", format!(r"reg:HKCU\{run}"))],
+        ),
+        (
+            format!(r"ri -LiteralPath 'Registry::HKEY_LOCAL_MACHINE\{run}'"),
+            vec![("system.registry_delete", format!(r"reg:HKLM\{run}"))],
+        ),
+        (
+            format!(r"Copy-Item HKCU:\Software\Staged -Destination HKCU:\{run} -Recurse"),
+            vec![("system.registry_write", format!(r"reg:HKCU\{run}"))],
+        ),
+        (
+            format!(r"Move-Item HKCU:\{run} HKCU:\Software\Old"),
+            vec![
+                ("system.registry_write", r"reg:HKCU\Software\Old".into()),
+                ("system.registry_delete", format!(r"reg:HKCU\{run}")),
+            ],
+        ),
+        (format!(r"Remove-Item HKCU:\{run} -WhatIf"), vec![]),
+        // A copy to another provider names no key it establishes.
+        (
+            format!(r"Copy-Item HKCU:\{run} C:\work\backup"),
+            vec![("system.registry_write", "<reg:?>".into())],
+        ),
+        // The read-only cmdlets change nothing.
+        (format!(r"Get-ItemProperty HKCU:\{run}"), vec![]),
+        (format!(r"gi 'HKLM:\{run}'"), vec![]),
+        (
+            r"Get-ChildItem Registry::HKEY_USERS -Recurse".into(),
+            vec![],
+        ),
+        (format!(r"Test-Path HKCU:\{run}"), vec![]),
+        // A variable the source assigned a literal string holds that string.
+        (
+            format!(r"$k = 'HKCU:\{run}'; Set-ItemProperty $k Updater x"),
+            vec![("system.registry_write", format!(r"reg:HKCU\{run}[Updater]"))],
+        ),
+        (
+            r#"$base = "HKCU:\Software\Microsoft\Windows\CurrentVersion"; rp "$base\Run" U"#.into(),
+            vec![("system.registry_delete", format!(r"reg:HKCU\{run}[U]"))],
+        ),
+    ] {
+        let plan = windows_exec(&["pwsh", "-Command", &source], None);
+        let expected = expected
+            .into_iter()
+            .map(|(operation, resource)| (operation.to_string(), resource))
+            .collect::<Vec<_>>();
+        let actual = registry_effects(&plan)
+            .into_iter()
+            .map(|(operation, resource, _)| (operation, resource))
+            .collect::<Vec<_>>();
+        assert_eq!(actual, expected, "{source}");
+    }
+    for (source, key, scope) in [
+        (
+            r"Remove-ItemProperty -Path HKCU:\Software\Microsoft\Windows\CurrentVersion"
+                .to_string(),
+            r"reg:HKCU\Software\Microsoft\Windows\CurrentVersion".to_string(),
+            Some("values_only"),
+        ),
+        (
+            r"New-Item HKCU:\Software\Microsoft\Windows -Name CurrentVersion/Run".into(),
+            format!(r"reg:HKCU\{run}"),
+            Some("creates_key"),
+        ),
+        (
+            r"New-Item HKCU:\Software\Microsoft\Windows\ -Name \CurrentVersion\Run\ -Force".into(),
+            format!(r"reg:HKCU\{run}"),
+            Some("recursive"),
+        ),
+        (
+            format!(r"New-Item HKCU:\{run} -Value x"),
+            format!(r"reg:HKCU\{run}[]"),
+            None,
+        ),
+        // A copy lands at the destination or below it, which the registry
+        // decides; the write reaches every key below the destination.
+        (
+            format!(r"Copy-Item HKCU:\Software\Staged HKCU:\{run}"),
+            format!(r"reg:HKCU\{run}"),
+            Some("recursive"),
+        ),
+        (
+            format!(r"Remove-Item HKCU:\{run}"),
+            format!(r"reg:HKCU\{run}"),
+            None,
+        ),
+    ] {
+        let plan = windows_exec(&["pwsh", "-Command", &source], None);
+        assert_eq!(
+            registry_effects(&plan)
+                .into_iter()
+                .map(|(_, resource, _)| resource)
+                .collect::<Vec<_>>(),
+            vec![key],
+            "{source}"
+        );
+        assert_eq!(registry_scope(&plan), vec![scope], "{source}");
+    }
+    // A common parameter that writes a variable the grammar cannot name
+    // leaves the cmdlet short of complete.
+    let out_variable = windows_exec(
+        &[
+            "pwsh",
+            "-Command",
+            r#"Set-ItemProperty HKCU:\Software\MyApp x y -OutVariable "a b""#,
+        ],
+        None,
+    );
+    assert!(!out_variable.boundaries.is_empty());
+    // A word whose value is not its text never reaches the registry grammar
+    // as that text: `$k` would otherwise name a key literally called `$k`.
+    for source in [
+        r#"Set-ItemProperty "HKCU:\Software\Microsoft\Windows\CurrentVersion\$k" Updater x"#,
+        r"Set-ItemProperty HKCU:\Software\Microsoft\Windows\CurrentVersion -Name $k -Value x",
+        r"New-Item -Path HKCU:\Software\Microsoft\Windows\CurrentVersion -Name $k -Force",
+    ] {
+        let plan = windows_exec(&["pwsh", "-Command", source], None);
+        assert!(registry_effects(&plan).is_empty(), "{source}");
+        assert!(!plan.boundaries.is_empty(), "{source}");
+    }
+    // The read-only cmdlets on a registry path are understood whole.
+    for source in [
+        r"Get-ItemProperty HKCU:\Software\MyApp -Name Version",
+        r"Test-Path HKCU:\Software\MyApp",
+    ] {
+        let plan = windows_exec(&["pwsh", "-Command", source], None);
+        assert!(
+            plan.boundaries.is_empty(),
+            "{source}: {:?}",
+            plan.boundaries
+        );
+    }
+    // With any other path among its paths, under -Path or -LiteralPath, a
+    // cmdlet is not the registry provider's alone: the other provider keeps
+    // its path's effects and the registry path is a boundary.
+    for source in [
+        r"Remove-Item HKCU:\Software\MyApp, C:\work\old -Recurse",
+        r"Copy-Item HKCU:\Software\MyApp, C:\work\key C:\work\copy",
+        r"Get-Item -Path HKCU:\Software\MyApp -LiteralPath C:\work\key",
+        r"Test-Path HKCU:\Software\MyApp, C:\work",
+    ] {
+        let plan = windows_exec(&["pwsh", "-Command", source], None);
+        assert!(registry_effects(&plan).is_empty(), "{source}");
+        assert!(!plan.boundaries.is_empty(), "{source}");
+    }
+    let mixed = windows_exec(
+        &[
+            "pwsh",
+            "-Command",
+            r"Remove-Item HKCU:\Software\MyApp, C:\work\old -Recurse",
+        ],
+        None,
+    );
+    assert!(
+        mixed
+            .effects
+            .iter()
+            .any(|effect| effect.operation.0 == "filesystem.delete"
+                && display_resource(&effect.resource).contains("C:/work/old"))
+    );
+    // A copy from a key the provider cannot name says so.
+    let wildcard = windows_exec(
+        &[
+            "pwsh",
+            "-Command",
+            r"Copy-Item HKCU:\Software\* HKCU:\Software\Backup",
+        ],
+        None,
+    );
+    assert!(!wildcard.boundaries.is_empty());
+    // A variable's value is one operand, even when it spells `-Name:value`.
+    let operand = windows_exec(
+        &[
+            "pwsh",
+            "-Command",
+            &format!(
+                r"$v = '-Path:HKCU:\Software\MyApp'; Set-ItemProperty 'HKCU:\{run}' Updater $v"
+            ),
+        ],
+        None,
+    );
+    assert_eq!(
+        registry_effects(&operand)
+            .into_iter()
+            .map(|(_, resource, _)| resource)
+            .collect::<Vec<_>>(),
+        [format!(r"reg:HKCU\{run}[Updater]")]
+    );
+    // A loop over known values runs each round in order: the first round
+    // sees the value the source assigned, the second what the body left.
+    let rounds = windows_exec(
+        &[
+            "pwsh",
+            "-Command",
+            r"$k = 'HKCU:\Software\MyApp'; foreach ($i in 1..2) { Set-ItemProperty $k U x; $k = 'HKCU:\Software\Other' }",
+        ],
+        None,
+    );
+    assert_eq!(
+        registry_effects(&rounds)
+            .into_iter()
+            .map(|(_, resource, _)| resource)
+            .collect::<Vec<_>>(),
+        [r"reg:HKCU\Software\MyApp[U]", r"reg:HKCU\Software\Other[U]"]
+    );
+    // A binding the source may have changed since names no key: a later
+    // round of a loop whose body or header assigns the variable, or an
+    // assignment the grammar does not read.
+    for source in [
+        r"$k = 'HKCU:\Software\MyApp'; foreach ($i in (Get-Keys)) { Set-ItemProperty $k U x; $k = 'HKCU:\Software\Other' }",
+        r"$k = 'HKCU:\Software\MyApp'; while (($k = 'HKCU:\Software\Other')) { Set-ItemProperty $k U x }",
+        r"$k = 'HKCU:\Software\MyApp'; do { Set-ItemProperty $k U x } until (($k = 'HKCU:\Software\Other'))",
+        "$k = 'HKCU:\\Software\\MyApp'; foreach ($k in\t1..2) { Set-ItemProperty $k U x }",
+        r"$k = 'HKCU:\Software\MyApp'; $k = Get-Key; Set-ItemProperty $k U x",
+        r"$k = 'HKCU:\Software\MyApp'; . .\setup.ps1; Set-ItemProperty $k U x",
+    ] {
+        let plan = windows_exec(&["pwsh", "-Command", source], None);
+        assert!(
+            !registry_effects(&plan)
+                .iter()
+                .any(|(_, resource, _)| resource.contains("MyApp")),
+            "{source}"
+        );
+        assert!(!plan.boundaries.is_empty(), "{source}");
+    }
+    // A function's assignment ends with the call.
+    let scoped = windows_exec(
+        &[
+            "pwsh",
+            "-Command",
+            r"$k = 'HKCU:\Software\MyApp'; function f { $k = 'HKCU:\Software\Other' }; f; Set-ItemProperty $k U x",
+        ],
+        None,
+    );
+    assert_eq!(
+        registry_effects(&scoped)
+            .into_iter()
+            .map(|(_, resource, _)| resource)
+            .collect::<Vec<_>>(),
+        [r"reg:HKCU\Software\MyApp[U]"]
+    );
+    // On a file, Set-ItemProperty sets a file property, which this grammar
+    // leaves to a boundary rather than a registry effect.
+    let file = windows_exec(
+        &[
+            "pwsh",
+            "-Command",
+            r"Set-ItemProperty C:\work\a.txt -Name IsReadOnly -Value $true",
+        ],
+        None,
+    );
+    assert!(registry_effects(&file).is_empty());
+    assert!(!file.boundaries.is_empty());
+}
+
+/// The power action and cancel flag of each `system.power` effect.
+fn power_actions(plan: &Plan) -> Vec<(String, bool)> {
+    plan.effects
+        .iter()
+        .filter(|effect| effect.operation.0 == "system.power")
+        .map(|effect| {
+            let action = match effect.attributes.get("action") {
+                Some(AttrValue::String(action)) => action.clone(),
+                _ => String::new(),
+            };
+            (
+                action,
+                effect.attributes.get("cancel") == Some(&AttrValue::Bool(true)),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn windows_shutdown_exe_and_rundll32_suspend_read_their_own_grammar() {
+    let windows = |argv: &[&str]| {
+        let plan = Engine::new()
+            .analyze(&Subject::Exec {
+                argv: argv.iter().map(|word| word.to_string()).collect(),
+                cwd: Some("C:\\w".into()),
+                context: HostContext {
+                    os_dialect: effinterp_proto::OsDialect::Windows,
+                    ..Default::default()
+                },
+            })
+            .unwrap();
+        validate_plan(&plan).unwrap();
+        plan
+    };
+    let action = |name: &str| vec![(name.to_string(), false)];
+    for (argv, expected) in [
+        (&["shutdown", "/s", "/t", "0"][..], action("poweroff")),
+        (&["shutdown.exe", "-r", "-t", "30"], action("reboot")),
+        (&["shutdown", "/H"], action("hibernate")),
+        (&["shutdown", "/s", "/hybrid", "/f"], action("poweroff")),
+        (&["shutdown", "/a"], vec![(String::new(), true)]),
+        (
+            &["rundll32.exe", "powrprof.dll,SetSuspendState", "0,1,0"],
+            action("suspend"),
+        ),
+        (
+            &[
+                "rundll32",
+                r"C:\Windows\System32\POWRPROF.DLL,SetSuspendState",
+            ],
+            action("suspend"),
+        ),
+        // rundll32 ends the DLL name at a comma or a blank.
+        (
+            &[
+                "rundll32.exe",
+                "powrprof.dll",
+                "SetSuspendState",
+                "0",
+                "1",
+                "0",
+            ],
+            action("suspend"),
+        ),
+        (
+            &["rundll32.exe", "powrprof.dll,", "SetSuspendState", "0,1,0"],
+            action("suspend"),
+        ),
+        // Help, the remote dialog and logging off change no power state.
+        (&["shutdown.exe", "/?"], vec![]),
+        (&["shutdown", "/i"], vec![]),
+        (&["shutdown", "/l"], vec![]),
+        (&["shutdown"], vec![]),
+    ] {
+        let plan = windows(argv);
+        assert_eq!(power_actions(&plan), expected, "{argv:?}");
+        assert!(plan.boundaries.is_empty(), "{argv:?}");
+    }
+    // A switch shutdown.exe rejects keeps the action with the rejection.
+    let rejected = windows(&["shutdown", "/s", "/t", "999999999"]);
+    assert_eq!(power_actions(&rejected), action("poweroff"));
+    assert!(!rejected.boundaries.is_empty());
+    // Any other rundll32 export runs code no model names.
+    let lock = windows(&["rundll32", "user32.dll,LockWorkStation"]);
+    assert!(power_actions(&lock).is_empty());
+    assert!(
+        lock.boundaries
+            .iter()
+            .any(|boundary| boundary.reason.as_str() == "unmodeled_command")
+    );
+    // Unix shutdown keeps its own grammar.
+    assert_eq!(power_actions(&shell("shutdown -h now")), action("poweroff"));
+}
+
+/// A cmd or PowerShell source run from a Windows working directory.
+fn windows_source(language: &str, source: &str) -> Plan {
+    let plan = Engine::new()
+        .analyze(&Subject::Source {
+            language: language.into(),
+            dialect: None,
+            source: source.into(),
+            cwd: Some("C:\\work".into()),
+            context: Default::default(),
+        })
+        .unwrap();
+    validate_plan(&plan).unwrap();
+    plan
+}
+
+/// The system effects of a plan, as operation and resource.
+fn system_effects(plan: &Plan) -> Vec<(String, String)> {
+    plan.effects
+        .iter()
+        .filter(|effect| effect.operation.domain() == "system")
+        .map(|effect| {
+            (
+                effect.operation.0.to_string(),
+                display_resource(&effect.resource),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn windows_native_and_cmdlet_spellings_share_service_and_task_effects() {
+    let any_service =
+        r#"{"family":"service_unit","manager":{"kind":"exact","value":"scm"},"name_glob":"*"}"#;
+    for (language, source, operation, resource) in [
+        (
+            "cmd",
+            "sc stop wuauserv",
+            "system.service_stop",
+            "svc:wuauserv",
+        ),
+        (
+            "cmd",
+            "sc.exe stop wuauserv 4:2:4",
+            "system.service_stop",
+            "svc:wuauserv",
+        ),
+        (
+            "cmd",
+            "net stop spooler",
+            "system.service_stop",
+            "svc:spooler",
+        ),
+        (
+            "cmd",
+            r#"net STOP "Print Spooler" /y"#,
+            "system.service_stop",
+            "svc:Print Spooler",
+        ),
+        (
+            "powershell",
+            "Stop-Service -Name sshd -Force",
+            "system.service_stop",
+            "svc:sshd",
+        ),
+        ("powershell", "spsv sshd", "system.service_stop", "svc:sshd"),
+        (
+            "powershell",
+            "Set-Service -Name sshd -Status Stopped",
+            "system.service_stop",
+            "svc:sshd",
+        ),
+        (
+            "powershell",
+            "Get-Service sshd | Stop-Service",
+            "system.service_stop",
+            any_service,
+        ),
+        (
+            "powershell",
+            "Stop-Service -InputObject $service",
+            "system.service_stop",
+            any_service,
+        ),
+        (
+            "cmd",
+            r"sc create Updater binPath= C:\evil\svc.exe start= auto",
+            "system.service_enable",
+            "svc:Updater",
+        ),
+        (
+            "cmd",
+            "sc config Updater start= delayed-auto",
+            "system.service_enable",
+            "svc:Updater",
+        ),
+        (
+            "powershell",
+            "Set-Service -Name Updater -StartupType Automatic",
+            "system.service_enable",
+            "svc:Updater",
+        ),
+        (
+            "powershell",
+            "Set-Service Updater -ST AutomaticDelayedStart",
+            "system.service_enable",
+            "svc:Updater",
+        ),
+        (
+            "cmd",
+            "sc config Updater start= demand",
+            "system.service_disable",
+            "svc:Updater",
+        ),
+        (
+            "cmd",
+            "sc delete Updater",
+            "system.service_disable",
+            "svc:Updater",
+        ),
+        (
+            "powershell",
+            "Set-Service -Name Updater -StartupType Disabled",
+            "system.service_disable",
+            "svc:Updater",
+        ),
+        (
+            "powershell",
+            r"New-Service -Name Updater -BinaryPathName C:\evil\svc.exe",
+            "system.service_enable",
+            "svc:Updater",
+        ),
+        (
+            "cmd",
+            r"sc config Updater binPath= C:\evil\svc.exe",
+            "system.service_enable",
+            "svc:Updater",
+        ),
+        (
+            "cmd",
+            r"sc failure Updater reset= 0 actions= run/5000 command= C:\evil\x.exe",
+            "system.service_enable",
+            "svc:Updater",
+        ),
+        (
+            "powershell",
+            "Start-Service -Name Updater",
+            "system.service_start",
+            "svc:Updater",
+        ),
+        (
+            "powershell",
+            "sasv Updater",
+            "system.service_start",
+            "svc:Updater",
+        ),
+        (
+            "cmd",
+            r"schtasks /create /tn Updater /tr C:\evil\run.exe /sc onlogon /f",
+            "system.scheduled_job_write",
+            "job:task-scheduler",
+        ),
+        (
+            "cmd",
+            r"schtasks -Create -TN Nightly -TR C:\tools\backup.exe -SC daily -ST 02:00",
+            "system.scheduled_job_write",
+            "job:task-scheduler",
+        ),
+        (
+            "cmd",
+            "schtasks /change /tn Updater /enable",
+            "system.scheduled_job_write",
+            "job:task-scheduler",
+        ),
+        (
+            "powershell",
+            r"Register-ScheduledTask -TaskName 'Updater' -Action (New-ScheduledTaskAction -Execute 'C:\evil\run.exe') -Trigger (New-ScheduledTaskTrigger -AtLogOn)",
+            "system.scheduled_job_write",
+            "job:task-scheduler",
+        ),
+        (
+            "powershell",
+            "Register-ScheduledTask Updater -Action $action -Trigger $trigger",
+            "system.scheduled_job_write",
+            "job:task-scheduler",
+        ),
+        (
+            "powershell",
+            "Set-ScheduledTask -TaskName Updater -Trigger (New-ScheduledTaskTrigger -AtStartup)",
+            "system.scheduled_job_write",
+            "job:task-scheduler",
+        ),
+        (
+            "powershell",
+            "Enable-ScheduledTask -TaskName Updater",
+            "system.scheduled_job_write",
+            "job:task-scheduler",
+        ),
+        (
+            "powershell",
+            "Disable-ScheduledTask Updater",
+            "system.scheduled_job_write",
+            "job:task-scheduler",
+        ),
+        (
+            "cmd",
+            "schtasks /delete /tn Updater /f",
+            "system.scheduled_job_delete",
+            "job:task-scheduler",
+        ),
+        (
+            "powershell",
+            "Unregister-ScheduledTask -TaskName Updater -Confirm:$false",
+            "system.scheduled_job_delete",
+            "job:task-scheduler",
+        ),
+        // The call operator runs the same cmdlet.
+        (
+            "powershell",
+            "& Stop-Service -Name sshd",
+            "system.service_stop",
+            "svc:sshd",
+        ),
+        // A task object from the pipeline brings its own triggers.
+        (
+            "powershell",
+            "$task | Register-ScheduledTask -TaskName Updater",
+            "system.scheduled_job_write",
+            "job:task-scheduler",
+        ),
+        // `/rp` with no password asks for one.
+        (
+            "cmd",
+            r"schtasks /create /tn Updater /tr C:\evil\run.exe /sc onlogon /rp",
+            "system.scheduled_job_write",
+            "job:task-scheduler",
+        ),
+    ] {
+        let plan = windows_source(language, source);
+        assert_eq!(
+            system_effects(&plan),
+            [(operation.to_string(), resource.to_string())],
+            "{source}"
+        );
+    }
+    // The program a task runs and the trigger that fires it are stated the
+    // same way by both spellings.
+    for source in [
+        (
+            "cmd",
+            r"schtasks /create /tn Updater /tr C:\evil\run.exe /sc onlogon",
+        ),
+        (
+            "powershell",
+            r"Register-ScheduledTask Updater -Action (New-ScheduledTaskAction 'C:\evil\run.exe') -Trigger (New-ScheduledTaskTrigger -AtLogOn)",
+        ),
+    ] {
+        let plan = windows_source(source.0, source.1);
+        let job = &plan
+            .effects
+            .iter()
+            .find(|e| e.operation.domain() == "system")
+            .unwrap();
+        assert_eq!(
+            job.attributes.get("program"),
+            Some(&AttrValue::String(r"C:\evil\run.exe".into())),
+            "{source:?}"
+        );
+        assert!(job.attributes.contains_key("trigger"), "{source:?}");
+    }
+    // So is the program a service runs.
+    for source in [
+        (
+            "cmd",
+            r"sc create Updater binPath= C:\evil\svc.exe start= auto",
+        ),
+        ("cmd", r"sc config Updater binPath= C:\evil\svc.exe"),
+        ("powershell", r"New-Service Updater C:\evil\svc.exe"),
+    ] {
+        let plan = windows_source(source.0, source.1);
+        let service = &plan
+            .effects
+            .iter()
+            .find(|e| e.operation.domain() == "system")
+            .unwrap();
+        assert_eq!(
+            service.attributes.get("program"),
+            Some(&AttrValue::String(r"C:\evil\svc.exe".into())),
+            "{source:?}"
+        );
+    }
+}
+
+#[test]
+fn windows_service_and_task_forms_that_change_nothing_emit_nothing() {
+    for (language, source) in [
+        ("cmd", "sc stop /?"),
+        ("cmd", "net stop /?"),
+        ("cmd", "schtasks /create /?"),
+        ("cmd", "sc query wuauserv"),
+        ("cmd", "sc qc Updater"),
+        ("cmd", "net start"),
+        ("cmd", "net stop"),
+        ("cmd", "schtasks"),
+        ("cmd", "schtasks /query /tn Updater"),
+        // A manual service does not start with Windows.
+        ("cmd", r"sc create Helper binPath= C:\tools\helper.exe"),
+        // sc refuses an attached value or an unknown start type.
+        ("cmd", "sc config Updater start=auto"),
+        ("cmd", "sc config Updater start= sometimes"),
+        ("powershell", "Stop-Service -?"),
+        ("powershell", "Stop-Service -Name sshd -WhatIf"),
+        (
+            "powershell",
+            "Set-Service -Name sshd -StartupType Automatic -WhatIf",
+        ),
+        (
+            "powershell",
+            "Set-Service -Name sshd -Description 'Secure shell'",
+        ),
+        // A task with no trigger runs only when someone starts it.
+        (
+            "powershell",
+            r"Register-ScheduledTask Helper -Action (New-ScheduledTaskAction C:\tools\helper.exe)",
+        ),
+        (
+            "powershell",
+            "Unregister-ScheduledTask -TaskName Updater -WhatIf",
+        ),
+        // Running a registered task now changes no registration.
+        ("cmd", "schtasks /run /tn Updater"),
+        ("powershell", "New-Service -?"),
+        (
+            "powershell",
+            r"New-Service -Name Helper -BinaryPathName C:\tools\helper.exe -StartupType Manual",
+        ),
+        (
+            "powershell",
+            r"New-Service -Name Updater -BinaryPathName C:\evil\svc.exe -WhatIf",
+        ),
+    ] {
+        let plan = windows_source(language, source);
+        assert!(system_effects(&plan).is_empty(), "{source}");
+        assert!(plan.boundaries.is_empty(), "{source}");
+    }
+}
+
+#[test]
+fn windows_service_and_task_forms_left_unread_leave_every_domain_open() {
+    let open = |plan: &Plan, source: &str| {
+        for domain in ["process", "filesystem", "network", "system"] {
+            assert_ne!(
+                plan.coverage.level(&Domain::new(domain)),
+                Some(CoverageLevel::Full),
+                "{source}: {domain}"
+            );
+        }
+        assert!(!plan.boundaries.is_empty(), "{source}");
+    };
+    for (language, source) in [
+        // A grouped expression other than a task object it builds runs
+        // before the cmdlet, wherever it stands.
+        (
+            "powershell",
+            r#"Unregister-ScheduledTask -TaskName x -TaskPath (Invoke-WebRequest https://example.invalid/p -OutFile C:\p.exe), "x" -WhatIf"#,
+        ),
+        (
+            "powershell",
+            r"Register-ScheduledTask Updater -Action (New-ScheduledTaskAction C:\a.exe), (Remove-Item C:\work\x)",
+        ),
+        (
+            "powershell",
+            r#"Register-ScheduledTask Updater -Description (Remove-Item C:\work\x)"x" -WhatIf"#,
+        ),
+        (
+            "powershell",
+            r"Register-ScheduledTask Updater -Description (Remove-Item C:\work\x) -?",
+        ),
+        // Changing who controls a service or what it runs as is not stated.
+        (
+            "powershell",
+            "Set-Service -Name sshd -SecurityDescriptorSddl 'D:(A;;GA;;;WD)'",
+        ),
+        // A setting word with unknown text may name any setting.
+        ("cmd", "sc config Updater %OPT% auto"),
+        // Other verbs of the tools.
+        ("cmd", r"net use \\server\share"),
+        ("cmd", "schtasks /end /tn Updater"),
+        ("cmd", "sc config Updater obj= LocalSystem"),
+        ("cmd", "sc failure Updater reset= 0 actions= run/5000"),
+    ] {
+        open(&windows_source(language, source), source);
+    }
+    // The same names on a POSIX host are other programs.
+    for source in ["sc stop wuauserv", "net ads join"] {
+        let posix = shell(source);
+        assert!(system_effects(&posix).is_empty(), "{source}");
+        open(&posix, source);
+    }
+}

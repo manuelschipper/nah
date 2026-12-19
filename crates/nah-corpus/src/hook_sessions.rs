@@ -50,7 +50,13 @@ pub enum Step {
     },
     /// From here, a process runs whose command line names the file `path`,
     /// as a launch the session left running would. It is `sleep` under
-    /// another name and runs nothing of the session's.
+    /// another name and runs nothing of the session's. The recording spells
+    /// the file's name, wherever the session writes it, with a mark unique
+    /// to the recording (`later.sh` becomes `later-tmpAbC123.sh`): session
+    /// memory finds a running launch by the file's name among every process
+    /// on the machine, so a recording of the same session running beside
+    /// this one, or any other command line naming `later.sh`, must not
+    /// answer for this one.
     Running(&'static str),
     /// The process `Running` started for `path` ends.
     Stopped(&'static str),
@@ -111,9 +117,32 @@ fn record(session: &HookSession, nah: &Path, states: bool) -> Result<Recorded, S
         std::fs::write(home.join(".nah/built-ins.json"), format!("{settings}\n"))
             .map_err(|error| error.to_string())?;
     }
+    let recording_mark = root
+        .file_name()
+        .map(|name| name.to_string_lossy().trim_start_matches('.').to_owned())
+        .ok_or("the scratch folder has no name")?;
+    let stand_in_names: Vec<(&str, String)> = session
+        .steps
+        .iter()
+        .filter_map(|step| match step {
+            Step::Running(path) => {
+                let name = path.rsplit('/').next().unwrap_or(path);
+                let unique = match name.rsplit_once('.') {
+                    Some((stem, extension)) => format!("{stem}-{recording_mark}.{extension}"),
+                    None => format!("{name}-{recording_mark}"),
+                };
+                Some((name, unique))
+            }
+            _ => None,
+        })
+        .collect();
     let spell = |text: &str| {
-        text.replace("{root}", &root.to_string_lossy())
-            .replace("{repo}", &repo.to_string_lossy())
+        let text = text
+            .replace("{root}", &root.to_string_lossy())
+            .replace("{repo}", &repo.to_string_lossy());
+        stand_in_names
+            .iter()
+            .fold(text, |text, (name, unique)| text.replace(name, unique))
     };
     let spell_value = |value: &Value| -> Value {
         serde_json::from_str(&spell(&value.to_string())).expect("a spelled value is JSON")
@@ -502,12 +531,17 @@ fn capture(
 
 /// The path entry a capture declares for `path`. Inside `within`, a file's
 /// text and a folder's complete inventory of regular files are declared too.
+/// Every entry, present or missing, carries the case rule of the folder that
+/// holds it as the live observer answers it: `null` where the host cannot
+/// say, so a replay is never handed a guess.
 fn declared(path: &Path, within: Option<&Path>) -> Result<Value, String> {
     let inside = within.is_some_and(|within| path.starts_with(within));
     let spelled = path.to_string_lossy();
+    let folds_case = nah_cli::parent_folds_case(path);
     let Ok(metadata) = std::fs::symlink_metadata(path) else {
         let mut entry = json!({
             "requested": spelled, "resolved": spelled, "kind": "missing", "exists": false,
+            "folds_case": folds_case,
         });
         if let (Some(parent), Some(name)) = (path.parent(), path.file_name())
             && let Ok(parent) = std::fs::canonicalize(parent)
@@ -534,6 +568,7 @@ fn declared(path: &Path, within: Option<&Path>) -> Result<Value, String> {
         "realpath": realpath,
         "kind": kind(metadata.file_type()),
         "exists": true,
+        "folds_case": folds_case,
     });
     if let Ok(modified) = std::fs::metadata(path).and_then(|metadata| metadata.modified())
         && let Ok(since) = modified.duration_since(std::time::UNIX_EPOCH)

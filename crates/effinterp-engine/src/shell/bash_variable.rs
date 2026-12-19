@@ -97,6 +97,8 @@ pub(super) fn startup_bash_variable(
         earlier_producers: Vec::new(),
         script_set: false,
         script_may_set: false,
+        may_be_unset: shell == BashShell::Possibly && inherited_unset,
+        spelled_by_call: false,
         captured_name: CapturedName::Visible,
         transparent_writes: Vec::new(),
     }

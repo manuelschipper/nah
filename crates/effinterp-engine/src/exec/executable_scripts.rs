@@ -8,7 +8,7 @@ use effinterp_proto::{
 
 use crate::SourcePurpose;
 use crate::builder::{KNOWN_DOMAINS, PlanBuilder};
-use crate::models::common::{code_execution, operand_effect, shell_launch_arguments};
+use crate::models::common::{code_execution, executed_file_read, shell_launch_arguments};
 use crate::models::{InvocationCtx, source_refusal_detail};
 use crate::nest::{SourceResolution, Transition};
 
@@ -27,7 +27,58 @@ pub(super) fn analyze_explicit_path_launch(
     ignores_execute_bit: bool,
     shell_text_executable: bool,
 ) {
+    let purpose = builder.budget().launched_source_purpose(path);
     let selector_node = path_launch_effects(builder, ctx, arg0);
+    for_created_launch_target(builder, ctx, path, |builder, path| {
+        analyze_explicit_launch_source(
+            builder,
+            ctx,
+            [arg0, selector_node],
+            path,
+            name,
+            purpose,
+            dialect,
+            ignores_execute_bit,
+            shell_text_executable,
+        );
+    });
+}
+
+/// Visit each file an explicit program path could open, with a disjoint
+/// condition for each source so their resulting writes stay independent.
+fn for_created_launch_target(
+    builder: &mut PlanBuilder,
+    ctx: &InvocationCtx<'_>,
+    path: &str,
+    mut analyze: impl FnMut(&mut PlanBuilder, &str),
+) {
+    let Some((crate::SourceNamespace::Host, absolute)) =
+        ctx.executable_source_location(builder, path)
+    else {
+        analyze(builder, path);
+        return;
+    };
+    let Some(alternatives) = builder.created_source_alternatives(&absolute) else {
+        analyze(builder, path);
+        return;
+    };
+    builder.for_created_source_target(&absolute, &alternatives, |builder, target| {
+        analyze(builder, target.unwrap_or(path));
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn analyze_explicit_launch_source(
+    builder: &mut PlanBuilder,
+    ctx: &InvocationCtx<'_>,
+    [arg0, selector_node]: [ProvenanceRef; 2],
+    path: &str,
+    name: &str,
+    purpose: SourcePurpose,
+    dialect: effinterp_proto::OsDialect,
+    ignores_execute_bit: bool,
+    shell_text_executable: bool,
+) {
     if execute_bit_denied(builder, ctx, path, dialect, ignores_execute_bit) {
         unmodeled(
             builder,
@@ -36,7 +87,7 @@ pub(super) fn analyze_explicit_path_launch(
         );
         return;
     }
-    match ctx.resolve_source_operand(builder, path, SourcePurpose::LaunchedExecutable) {
+    match ctx.resolve_source_operand(builder, path, purpose) {
         SourceResolution::Source { origin, source } => {
             if !nest_path_script(
                 builder,
@@ -90,8 +141,15 @@ pub(super) fn analyze_explicit_path_launch(
 }
 
 /// A path outside the system program directories can hold a wrapper with the
-/// same basename as a modeled tool. Analyze the script beside the model, or
-/// record its launch if it may have arrived in an earlier extraction.
+/// same basename as a modeled tool. Analyze the script beside the model, read
+/// as an explicit launch reads it, or as the PATH search does for a possible
+/// launch of a candidate (`Budget::launched_source_purpose`). A file an
+/// earlier step of the call rewrote, or may have extracted, runs the bytes
+/// that step left, which may be a script whatever the host holds now: its
+/// launch is recorded and resolved, so stated bytes are walked and unstated
+/// ones record the execution-input gap. That gap is doubt about which
+/// program the path runs (`Plan::boundary_doubts_program_of`): it refuses
+/// every excuse, while the model's own dangers stand.
 pub(super) fn analyze_model_path_script(
     builder: &mut PlanBuilder,
     ctx: &InvocationCtx<'_>,
@@ -101,55 +159,80 @@ pub(super) fn analyze_model_path_script(
     ignores_execute_bit: bool,
     shell_text_executable: bool,
 ) {
-    if crate::models::common::concrete_fs_path(&ctx.resolve_fs_word(&ctx.argv[0]))
-        .is_some_and(|path| builder.budget().may_be_extracted(&path))
-    {
-        path_launch_effects(builder, ctx, arg0);
-    } else if !execute_bit_denied(builder, ctx, path, dialect, ignores_execute_bit)
-        && readable_script(builder, ctx, path, shell_text_executable)
-    {
-        let selector_node = path_launch_effects(builder, ctx, arg0);
-        if let SourceResolution::Source { origin, source } =
-            ctx.resolve_source_operand(builder, path, SourcePurpose::LaunchedExecutable)
+    let purpose = builder.budget().launched_source_purpose(path);
+    // An extraction may also have set the execute bit the host lacks now.
+    let extracted = crate::models::common::concrete_fs_path(&ctx.resolve_fs_word(&ctx.argv[0]))
+        .is_some_and(|path| builder.budget().may_be_extracted(&path));
+    for_created_launch_target(builder, ctx, path, |builder, path| {
+        if !extracted
+            && (execute_bit_denied(builder, ctx, path, dialect, ignores_execute_bit)
+                || !readable_script(builder, ctx, path, purpose, shell_text_executable)
+                    && !rewritten_by_call(builder, ctx, path))
         {
-            nest_path_script(
+            return;
+        }
+        let selector_node = path_launch_effects(builder, ctx, arg0);
+        // Bytes that are no script Nah reads are the launch's program, still
+        // unread: they record the unsupported source as an explicit launch's
+        // do.
+        if let SourceResolution::Source { origin, source } =
+            ctx.resolve_source_operand(builder, path, purpose)
+            && !nest_path_script(
                 builder,
                 ctx,
                 [arg0, selector_node],
                 &origin,
                 &source,
                 shell_text_executable,
-            );
+            )
+        {
+            ctx.nest.record_unsupported_source(builder, &origin);
         }
-    }
+    });
 }
 
-/// The read and the code execution a launch by an explicit path performs,
-/// whether or not its bytes can be read; returns the selector node they cite.
-/// A launch path spelled with an unread expansion and a slash, such as
-/// `"$dir/tool/install.sh"`, runs the file the call wrote there: the same
-/// expansion's bound path ([`crate::paths::bound_shell_path`]), or a path
-/// under a directory the call extracted into. Its bytes are read and run as a
-/// file; what the script does stays unmodeled.
+/// Record the file read, launch and stale execution input when a prior write
+/// reaches the program through its bound shell path. A file written into
+/// that directory may supply the program even when its directory is unknown.
 pub(super) fn launch_bound_shell_script(
     builder: &mut PlanBuilder,
     ctx: &InvocationCtx<'_>,
     arg0: ProvenanceRef,
 ) {
-    let head = &ctx.argv[0];
-    let spells_path = head
-        .parts
-        .iter()
-        .any(|part| matches!(part, crate::word::WordPart::Literal(text) if text.contains('/')));
-    if spells_path
-        && head.as_literal().is_none()
-        && crate::paths::bound_shell_path(head, ctx.cwd_resource.as_ref())
-            .is_some_and(|path| builder.has_bound_shell_write(&path))
-    {
-        path_launch_effects(builder, ctx, arg0);
-    }
+    let Some(path) = launched_bound_path(ctx).filter(|path| builder.has_bound_shell_write(path))
+    else {
+        return;
+    };
+    path_launch_effects(builder, ctx, arg0);
+    let component = builder.current_execution_component();
+    let mut input = ctx.nest.source_input(
+        builder,
+        &component,
+        SourcePurpose::LaunchedExecutable,
+        effinterp_proto::ExecutionContent::Unobserved {
+            reason: effinterp_proto::ExecutionInputReason::Stale,
+        },
+        &component,
+    );
+    input.selected = Some(path);
+    ctx.nest.record_input_boundary(builder, &component, input);
 }
 
+/// The bound shell path of the program a launch spells with an unread
+/// expansion and a slash (`"$d/git"`): the identity the call's writes of
+/// that file, or into its folder, carry.
+pub(super) fn launched_bound_path(ctx: &InvocationCtx<'_>) -> Option<ResourceExpr> {
+    let head = &ctx.argv[0];
+    let spells_path = head.parts.iter().any(
+        |part| matches!(part, crate::word::WordPart::Literal(text) if text.contains(['/', '\\'])),
+    );
+    if !spells_path || head.as_literal().is_some() {
+        return None;
+    }
+    crate::paths::bound_shell_path(head, ctx.cwd_resource.as_ref())
+}
+
+/// Record the program file read and code execution under one selector.
 fn path_launch_effects(
     builder: &mut PlanBuilder,
     ctx: &InvocationCtx<'_>,
@@ -161,13 +244,12 @@ fn path_launch_effects(
         },
         &[arg0],
     );
-    operand_effect(
+    executed_file_read(
         builder,
         ctx,
         selector_node,
         0,
         &ctx.argv[0],
-        "filesystem.read",
         Default::default(),
     );
     code_execution(
@@ -223,18 +305,28 @@ fn readable_script(
     builder: &PlanBuilder,
     ctx: &InvocationCtx<'_>,
     path: &str,
+    purpose: SourcePurpose,
     shell_text_executable: bool,
 ) -> bool {
     let Some(candidate) = ctx.executable_source_location(builder, path) else {
         return false;
     };
     matches!(
-        ctx.nest.observe_source_search(builder, &[candidate], SourcePurpose::LaunchedExecutable),
+        ctx.nest.observe_source_search(builder, &[candidate], purpose),
         crate::nest::SourceSearchObservation::Found { bytes, .. }
             if std::str::from_utf8(&bytes).is_ok_and(|source| {
                 executable_subject(source, ctx.cwd, shell_text_executable).is_some()
             })
     )
+}
+
+/// Whether an earlier step of the call decides the bytes a launch of `path`
+/// runs ([`crate::nest::Nest::source_rewritten_by_call`]).
+fn rewritten_by_call(builder: &PlanBuilder, ctx: &InvocationCtx<'_>, path: &str) -> bool {
+    ctx.executable_source_location(builder, path)
+        .is_some_and(|(namespace, path)| {
+            ctx.nest.source_rewritten_by_call(builder, &path, namespace)
+        })
 }
 
 /// Analyze the script a launch by its explicit path runs, from `source` read
@@ -375,10 +467,10 @@ pub(crate) fn windows_executable_subject(
     cwd: Option<&str>,
     shell_text_executable: bool,
 ) -> Option<(Subject, ExecutionEdgeKind, String)> {
-    let spelling = origin.to_ascii_lowercase();
-    let language = if spelling.ends_with(".cmd") || spelling.ends_with(".bat") {
+    let name = origin.rsplit(['/', '\\']).next().unwrap_or(origin);
+    let language = if crate::models::windows_batch_stem(name).is_some() {
         "cmd"
-    } else if spelling.ends_with(".ps1") {
+    } else if name.to_ascii_lowercase().ends_with(".ps1") {
         "powershell"
     } else {
         return executable_subject(source, cwd, shell_text_executable);

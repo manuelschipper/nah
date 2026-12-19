@@ -38,6 +38,9 @@ A `block` names the deciding rule or reason. A `delegate` returns control to
 the runtime. Some evaluation refusals and failed analyses with guarded
 evidence can also block. See [Concepts](concepts.md).
 
+Not every rule ships on; run `nah guards` to see which protections are off by
+default and currently not enforced.
+
 ## Connect one coding agent
 
 Choose a supported runtime:

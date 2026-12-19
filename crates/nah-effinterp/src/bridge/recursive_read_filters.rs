@@ -64,6 +64,61 @@ pub(super) fn excludes_component(names: &[&str], component: &str) -> bool {
     })
 }
 
+/// Whether any filter `effect` states leaves out the file at `path`, below
+/// the folder `root` it reads.
+pub(super) fn read_filters_leave_out(
+    effect: &effinterp_proto::Effect,
+    root: &nah_proto::observation::PathObservation,
+    path: &nah_proto::ctx::AbsolutePath,
+) -> bool {
+    let entries = std::slice::from_ref(path);
+    skipped_by_excluded_names(effect, root, path)
+        || !skipped_by_path_filters(effect, root, entries).is_empty()
+        || skipped_by_archive_filters(effect, root, entries)
+            .next()
+            .is_some()
+        || !skipped_by_search_filters(effect, root, entries).is_empty()
+        || file_skipped_by_name_globs(effect, path.as_str())
+}
+
+/// Whether a recursive grep leaves the file at `path` unopened by its name,
+/// from the ordered `include:GLOB` and `exclude:GLOB` entries its model states
+/// as `file_name_globs`. GNU grep opens a file when the last glob matching its
+/// base name includes it, or when none matches and the first glob excludes.
+/// BSD grep also matches a glob against the whole path and opens an unmatched
+/// file only where no glob includes, so an inclusion counts when it matches
+/// either. The globs name files alone: grep enters a directory whatever they
+/// say. A glob this cannot read for both tools leaves nothing out.
+pub(super) fn file_skipped_by_name_globs(effect: &effinterp_proto::Effect, path: &str) -> bool {
+    let Some(effinterp_proto::AttrValue::List(globs)) = effect.attributes.get("file_name_globs")
+    else {
+        return false;
+    };
+    let Some(globs) = globs
+        .iter()
+        .map(|glob| match glob {
+            effinterp_proto::AttrValue::String(glob) => glob
+                .split_once(':')
+                .map(|(role, glob)| (role == "include", glob))
+                .filter(|(_, glob)| !glob.contains(['/', '\\', '['])),
+            _ => None,
+        })
+        .collect::<Option<Vec<_>>>()
+    else {
+        return false;
+    };
+    let name = path.rsplit('/').next().unwrap_or(path);
+    let decided = globs
+        .iter()
+        .rev()
+        .find(|(includes, glob)| fnmatch(glob, name) || *includes && fnmatch(glob, path));
+    match decided.or(globs.first()) {
+        Some((includes, _)) if decided.is_some() => !includes,
+        Some((first_includes, _)) => *first_includes,
+        None => false,
+    }
+}
+
 /// The observed descendants a recursive read skips under the path filters
 /// its model states: `excluded_paths` (aws s3 `--exclude`) and
 /// `included_paths` (az `--pattern`), JSON lists of fnmatch globs matched

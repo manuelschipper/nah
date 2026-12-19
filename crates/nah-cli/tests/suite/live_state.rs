@@ -9,7 +9,7 @@ use std::path::Path;
 use nah_cli::decide_with;
 use nah_proto::action::Coverage;
 use nah_proto::ctx::SchemaVersion;
-use nah_proto::decision::{DecisionOutput, Verdict};
+use nah_proto::decision::Verdict;
 use nah_proto::effects::{FilesystemOperation, Knowledge, Reach};
 use nah_proto::labels::PathScope;
 use nah_proto::tool::ToolCallInput;
@@ -473,7 +473,7 @@ fn git_environment_and_config_cannot_expand_project_roots() {
         .write_all(payload.to_string().as_bytes())
         .unwrap();
     let output = child.wait_with_output().unwrap();
-    let decision: DecisionOutput = serde_json::from_slice(&output.stdout).unwrap();
+    let decision: support::DecideReply = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(decision.verdict(), Verdict::Delegate);
 
     git(

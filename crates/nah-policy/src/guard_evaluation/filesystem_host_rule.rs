@@ -18,9 +18,9 @@ pub(super) fn filesystem_host_rule_holds(
     if rule.feasible_condition && host.condition_reach(effect_index) == Reach::No {
         return false;
     }
-    if effect.operation.domain() == "filesystem" && !host.model_identity_established(effect_index) {
-        return false;
-    }
+    // A danger check: the program's name raises its model's effects wherever
+    // its path points, so an unestablished model identity does not withhold
+    // them. Only the excuses that clear an effect require it.
     // A clause with no reach requirement is decided by its query alone: a
     // chmod mode that grants world-write grants it whichever file receives it.
     let Some(reach) = &rule.reach else {
@@ -48,6 +48,7 @@ pub(super) fn filesystem_host_rule_holds(
                 recursive: reached.recursive,
                 device: reached.device,
                 linked_readings: reached.linked_readings.as_deref(),
+                matched_entries_taken_whole: reached.matched_entries_taken_whole,
             },
             host,
         )

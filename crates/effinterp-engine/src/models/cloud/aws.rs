@@ -48,7 +48,7 @@ impl CommandModel for AwsCommandModel {
             .and_then(Word::as_literal)
         {
             Some("secretsmanager" | "ssm") => credential::credential_read_output_bindings(false),
-            _ => object_store_stdin_upload(argv),
+            _ => object_store_stdin_upload("aws", argv),
         }
     }
     fn apply(&self, builder: &mut PlanBuilder, ctx: &InvocationCtx, model_node: ProvenanceRef) {
@@ -71,7 +71,7 @@ impl CommandModel for AwsCommandModel {
                 service,
                 Some("ec2" | "rds" | "s3api" | "secretsmanager" | "ssm" | "cloudformation")
             ) || matches!(CloudAuth::find("aws", ctx.argv), Some(CloudAuth::AwsSts))
-                || cloud_resource_delete(ctx.argv).is_some())
+                || cloud_resource_delete(ctx.argv, ctx.os_dialect(builder)).is_some())
         {
             environment_boundary(
                 builder,
@@ -155,12 +155,13 @@ impl CommandModel for AwsCommandModel {
             builder,
             ctx,
             model_node,
-            credential_covered.unwrap_or_else(|| cloud_resource_delete_resolved(argv)),
+            credential_covered
+                .unwrap_or_else(|| cloud_resource_delete_resolved(argv, ctx.os_dialect(builder))),
         );
         if credential_covered.is_some() {
             return;
         }
-        if let Some(delete) = cloud_resource_delete(argv) {
+        if let Some(delete) = cloud_resource_delete(argv, ctx.os_dialect(builder)) {
             cloud_resource_delete_effect(builder, ctx, model_node, &delete);
             return;
         }

@@ -5,6 +5,7 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{List, ListItem, ListState};
 
+use crate::catalog::on_by_default;
 use crate::commands::{GuardEntry, GuardTarget, default_name};
 use crate::guard_knowledge::{guard_record, knowledge_for_rule};
 use crate::tui::app::{App, NapStatus, RuleReason};
@@ -32,9 +33,15 @@ pub(super) fn render_guards(
     let mut state = ListState::default()
         .with_selected(Some(app.guard_index))
         .with_offset(list_offset(app, &rows, visible));
+    let (off, total) = app.rules_off();
+    let list_title = if off > 0 {
+        format!(" Guards ({off} of {total} off) ")
+    } else {
+        " Guards ".to_owned()
+    };
     frame.render_stateful_widget(
         List::new(items)
-            .block(list_pane_block(" Guards ", padding))
+            .block(list_pane_block(list_title, padding))
             .highlight_style(SELECTED_ROW_STYLE)
             .highlight_symbol("> "),
         list_area,
@@ -118,28 +125,43 @@ fn guard_item(app: &App, entry: &GuardEntry, width: usize) -> ListItem<'static> 
         }
         GuardTarget::Rule { rule } => {
             let name = rule.split_once('/').map_or(rule.as_str(), |(_, name)| name);
-            let marker = if napping {
+            let on = app.rule_on(rule);
+            let paused = on && napping;
+            let off = !on;
+            let marker = if paused {
                 Span::styled(format!("{NAPPING}{staged}"), pending)
             } else {
                 Span::styled(
-                    format!("{}{staged}", marker(app.rule_on(rule))),
+                    format!("{}{staged}", marker(on)),
                     if app.is_pending(entry) {
                         pending
+                    } else if off {
+                        dim
                     } else {
                         Style::default()
                     },
                 )
             };
-            let tag = app.rule_reason(rule).map(|reason| match reason {
-                RuleReason::Napping => Span::styled(nap_tag(app), pending),
-                RuleReason::SetOn => Span::raw("set on"),
-                RuleReason::SetOff => Span::raw("set off"),
-            });
-            tagged(
-                vec![Span::raw("  "), marker, Span::raw(name.to_owned())],
-                tag,
-                width,
-            )
+            let tag = if paused {
+                Some(Span::styled(nap_tag(app), pending))
+            } else if off {
+                if on_by_default(rule) {
+                    Some(Span::raw("set off"))
+                } else {
+                    Some(Span::styled("off", dim))
+                }
+            } else {
+                match app.rule_reason(rule) {
+                    Some(RuleReason::SetOn) => Some(Span::raw("set on")),
+                    _ => None,
+                }
+            };
+            let label = if off {
+                Span::styled(name.to_owned(), dim)
+            } else {
+                Span::raw(name.to_owned())
+            };
+            tagged(vec![Span::raw("  "), marker, label], tag, width)
         }
     };
     ListItem::new(line)
@@ -184,8 +206,9 @@ fn reason_counts(app: &App, guard: Guard) -> Vec<(RuleReason, usize)> {
         .collect()
 }
 
-/// What a folded guard says about its rules away from their defaults, so a
-/// switched rule or a nap is never out of sight.
+/// What a folded guard says about its rules away from their defaults, or how
+/// many of its rules ship off, so unprotected rules and naps are never out of
+/// sight.
 fn guard_summary(app: &App, guard: Guard) -> Option<Span<'static>> {
     let nap = Style::new().fg(Color::Yellow);
     let rules = app.rules_of(guard).count();
@@ -196,7 +219,14 @@ fn guard_summary(app: &App, guard: Guard) -> Option<Span<'static>> {
         return Some(Span::styled(nap_tag(app), nap));
     }
     let text = match counts.as_slice() {
-        [] => return None,
+        [] => {
+            let (on, total) = app.rules_on(guard);
+            let off = total.saturating_sub(on);
+            if off == 0 {
+                return None;
+            }
+            format!("{off} off")
+        }
         [(reason, count)] => format!(
             "{count} {}",
             match reason {
@@ -247,21 +277,25 @@ fn reason_words(app: &App, reason: RuleReason) -> String {
     }
 }
 
-/// The marker and the words for whether `rule` runs and why.
+/// The marker and the words for whether `rule` runs and why. A rule that is
+/// off under the staged settings stays off even when a nap covers its guard.
 fn rule_status(app: &App, rule: &str) -> (&'static str, String) {
+    if !app.rule_on(rule) {
+        let words = if on_by_default(rule) {
+            "set off by you"
+        } else {
+            "off by default"
+        };
+        return (marker(false), words.to_owned());
+    }
     let reason = app.rule_reason(rule);
     let marker = if reason == Some(RuleReason::Napping) {
         NAPPING
     } else {
-        marker(app.rule_on(rule))
+        marker(true)
     };
     let words = reason.map_or_else(
-        || {
-            format!(
-                "{} by default",
-                if app.rule_on(rule) { "on" } else { "off" }
-            )
-        },
+        || "on by default".to_owned(),
         |reason| reason_words(app, reason),
     );
     (marker, words)
@@ -276,13 +310,13 @@ fn more(command: &str) -> Line<'static> {
 }
 
 /// A guard's details title: how many of its rules block calls now, and how
-/// many a nap pauses. A paused rule is not counted on, though its staged
-/// switch, which the list row counts, still is.
+/// many configured-on rules a nap pauses. A paused rule is not counted on,
+/// though its staged switch, which the list row counts, still is.
 fn guard_title(app: &App, guard: Guard) -> String {
     let rules = app.rules_of(guard).collect::<Vec<_>>();
     let napping = rules
         .iter()
-        .filter(|rule| app.rule_reason(rule) == Some(RuleReason::Napping))
+        .filter(|rule| app.rule_on(rule) && app.rule_reason(rule) == Some(RuleReason::Napping))
         .count();
     let on = rules
         .iter()
@@ -312,24 +346,71 @@ fn guard_details(app: &App, entry: &GuardEntry) -> (String, Text<'static>) {
             };
             let rules = app.rules_of(*guard).collect::<Vec<_>>();
             if !rules.is_empty() {
-                lines.push(Line::from(""));
-                lines.push(Line::styled("RULES", bold));
                 let name = |rule: &str| {
                     rule.split_once('/')
                         .map_or(rule, |(_, name)| name)
                         .to_owned()
                 };
-                let width = rules
+                let protected = rules
                     .iter()
+                    .copied()
+                    .filter(|rule| {
+                        app.rule_on(rule) && app.rule_reason(rule) != Some(RuleReason::Napping)
+                    })
+                    .collect::<Vec<_>>();
+                let napping = rules
+                    .iter()
+                    .copied()
+                    .filter(|rule| {
+                        app.rule_on(rule) && app.rule_reason(rule) == Some(RuleReason::Napping)
+                    })
+                    .collect::<Vec<_>>();
+                let not_protected = rules
+                    .iter()
+                    .copied()
+                    .filter(|rule| !app.rule_on(rule))
+                    .collect::<Vec<_>>();
+                let width = protected
+                    .iter()
+                    .chain(napping.iter())
                     .map(|rule| name(rule).len())
                     .max()
                     .unwrap_or_default();
-                for rule in rules {
-                    let (marker, words) = rule_status(app, rule);
-                    lines.push(Line::from(format!(
-                        "{marker} {:<width$}  {words}",
-                        name(rule)
-                    )));
+                if !protected.is_empty() {
+                    lines.push(Line::from(""));
+                    lines.push(Line::styled("PROTECTED", bold));
+                    for rule in protected {
+                        let (marker, words) = rule_status(app, rule);
+                        lines.push(Line::from(format!(
+                            "{marker} {:<width$}  {words}",
+                            name(rule)
+                        )));
+                    }
+                }
+                if !napping.is_empty() {
+                    lines.push(Line::from(""));
+                    lines.push(Line::styled("NAPPING", bold));
+                    for rule in napping {
+                        let (marker, words) = rule_status(app, rule);
+                        lines.push(Line::from(format!(
+                            "{marker} {:<width$}  {words}",
+                            name(rule)
+                        )));
+                    }
+                }
+                if !not_protected.is_empty() {
+                    let dim = Style::new().add_modifier(Modifier::DIM);
+                    lines.push(Line::from(""));
+                    lines.push(Line::styled("NOT PROTECTED", bold));
+                    for rule in not_protected {
+                        let (marker, words) = rule_status(app, rule);
+                        let summary = knowledge_for_rule(rule).summary.trim();
+                        lines.push(Line::from(vec![
+                            Span::styled(format!("{marker} {}  ", name(rule)), dim),
+                            Span::styled(words, dim),
+                        ]));
+                        lines.push(Line::from(format!("    {summary}")));
+                    }
                 }
             }
             lines.push(Line::from(""));
@@ -337,16 +418,25 @@ fn guard_details(app: &App, entry: &GuardEntry) -> (String, Text<'static>) {
         }
         GuardTarget::Rule { rule } => {
             let (marker, words) = rule_status(app, rule);
-            lines.push(Line::styled(format!("{marker} {words}"), bold));
-            if app.rule_reason(rule) == Some(RuleReason::Napping) {
+            let on = app.rule_on(rule);
+            let paused = on && app.rule_reason(rule) == Some(RuleReason::Napping);
+            let heading = if paused {
+                format!("{marker} {words}")
+            } else if on {
+                format!("{marker} Protected ({words})")
+            } else {
+                format!("{marker} Not protected ({words})")
+            };
+            lines.push(Line::styled(heading, bold));
+            if paused {
                 lines.push(Line::from("A nap pauses it; w ends the nap."));
             }
-            match app.rule_reason(rule) {
-                Some(_) => lines.push(Line::from(format!("Default: {}", default_name(rule)))),
-                None if knowledge_for_rule(rule).nap_only => lines.push(Line::from(
+            if on != on_by_default(rule) || paused {
+                lines.push(Line::from(format!("Default: {}", default_name(rule))));
+            } else if knowledge_for_rule(rule).nap_only {
+                lines.push(Line::from(
                     "For a one-off exception, ask the operator for a nap.",
-                )),
-                None => {}
+                ));
             }
         }
     }
@@ -386,6 +476,7 @@ pub(super) fn guard_keys(app: &App) -> Vec<KeyAction> {
                 },
             ),
             KeyAction::new("\u{2190}/\u{2192}", "fold"),
+            KeyAction::new("p", "presets"),
             KeyAction::new("d", "defaults"),
         ],
         Some(GuardTarget::Rule { rule }) => vec![
@@ -397,11 +488,13 @@ pub(super) fn guard_keys(app: &App) -> Vec<KeyAction> {
                     "turn on"
                 },
             ),
+            KeyAction::new("p", "presets"),
             KeyAction::new("d", "default"),
             KeyAction::new("\u{2190}", "fold"),
         ],
         Some(GuardTarget::Guard { .. }) | None => vec![
             KeyAction::new("\u{2190}/\u{2192}", "fold"),
+            KeyAction::new("p", "presets"),
             KeyAction::new("D", "defaults"),
             KeyAction::new("S", "strict"),
         ],

@@ -1,7 +1,8 @@
 use super::{
-    REDACTED_SCHEMA_V1, RedactedExecutionSelection, RedactedOccurrenceKind, RedactedPlan,
+    REDACTED_SCHEMA_V2, RedactedExecutionSelection, RedactedOccurrenceKind, RedactedPlan,
     RedactedProvenanceKind, RedactedSubjectKind, RedactedValidationError,
 };
+use crate::effect_interactions::{InteractionOwnerViolation, interaction_owner_violations};
 use crate::{
     CausalCardinality, CausalReason, Condition, Modality, ProvenanceRef, RequestAssurance,
 };
@@ -19,7 +20,7 @@ pub(super) fn check_redacted_plan_references(
             });
         }
     };
-    require(view.schema == REDACTED_SCHEMA_V1, "schema");
+    require(view.schema == REDACTED_SCHEMA_V2, "schema");
     let executions = &view.execution_graph.nodes;
     for cut in &view.analysis.command_walk_cuts {
         require(
@@ -239,5 +240,61 @@ pub(super) fn check_redacted_plan_references(
             require(condition_valid(&edge.condition), "causal_edge.condition");
             require(refs_valid(&edge.provenance), "causal_edge.provenance");
         }
+        check_redacted_interaction_owners(view, graph, errors);
+    }
+}
+
+/// The redacted graph keeps the effect–interaction relation of its source:
+/// each interaction names one effect and agrees with its redacted fields, no
+/// effect has two, and a graph without a node-limit loss gives every effect one.
+fn check_redacted_interaction_owners(
+    view: &RedactedPlan,
+    graph: &super::RedactedCausalityGraph,
+    errors: &mut Vec<RedactedValidationError>,
+) {
+    let complete = !crate::declares_causal_node_limit_loss(
+        graph.nodes.len(),
+        graph.nodes.iter().map(|node| match &node.occurrence {
+            RedactedOccurrenceKind::Boundary { limit, .. } => limit.as_deref(),
+            _ => None,
+        }),
+        &view.analysis.limits,
+    );
+    let owners = graph
+        .nodes
+        .iter()
+        .enumerate()
+        .filter_map(|(position, node)| {
+            let RedactedOccurrenceKind::ResourceInteraction {
+                effect,
+                operation,
+                resource,
+                attributes,
+            } = &node.occurrence
+            else {
+                return None;
+            };
+            let agrees = view.effects.get(effect.index()).is_some_and(|owner| {
+                node.execution == Some(owner.execution)
+                    && node.realm == owner.realm
+                    && node.modality == owner.modality
+                    && node.condition == owner.condition
+                    && node.provenance == owner.provenance
+                    && *operation == owner.operation
+                    && *resource == owner.resource
+                    && *attributes == owner.attributes
+            });
+            Some((position, *effect, agrees))
+        });
+    for violation in interaction_owner_violations(view.effects.len(), owners, complete) {
+        errors.push(RedactedValidationError {
+            context: match violation {
+                InteractionOwnerViolation::Dangling { .. } => "occurrence.effect",
+                InteractionOwnerViolation::Duplicate { .. } => "occurrence.effect_duplicate",
+                InteractionOwnerViolation::Mismatch { .. } => "occurrence.effect_mismatch",
+                InteractionOwnerViolation::Missing { .. } => "effect.interaction",
+            }
+            .into(),
+        });
     }
 }

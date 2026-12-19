@@ -3,16 +3,20 @@
 use effinterp_matcher::{Assertion, RealmPredicate, ResourcePredicate, SelectionShape};
 use nah_proto::ctx::Guard;
 use nah_proto::effects::Domain;
-use nah_proto::effinterp_proto::{AttrValue, ExecutionAssurance};
+use nah_proto::effinterp_proto::{
+    AttrValue, Effect, ExecutionAssurance, RequestAssurance, ResourceExpr, ResourceIdentity,
+};
 use nah_proto::labels::HostIntegrityClass;
+use nah_proto::labels::host_integrity::{RegistryReach, startup_registry_entry};
 
 use super::filesystem_queries::{
     attribute_absent_or_not_equal, effect_assertion_in_realm, eligible_filesystem_clause,
-    filesystem_effect_in_realm, filesystem_guard_clause, host_filesystem_effect,
+    established_request_or_execution, filesystem_effect_in_realm, filesystem_guard_clause,
+    host_filesystem_effect,
 };
 use super::host_integrity::host_integrity_mutation_part;
 use super::host_path_reach::{PathRule, ReachEndpoint};
-use crate::guard_evaluation::QueryQualifier;
+use crate::guard_evaluation::{Qualification, QueryQualifier};
 use crate::registry::GuardDefinition;
 use crate::shared_queries::{resource_family, resource_selection};
 
@@ -83,7 +87,7 @@ pub(super) fn startup_service_change() -> GuardDefinition {
                                     },
                                     vec![],
                                     None,
-                                    Some(ExecutionAssurance::Exact),
+                                    Some(ExecutionAssurance::Named),
                                 )
                             })
                             .collect(),
@@ -139,5 +143,58 @@ pub(super) fn startup_item_add() -> GuardDefinition {
         .qualifiers
         .push(QueryQualifier::UnsafeAutorunCommand);
     guard.clauses.push(autorun);
+    // A registry Run value is a startup item as a Startup folder entry is: a
+    // write or delete of a logon autorun key on this host.
+    let mut registry = eligible_filesystem_clause(Assertion::Any {
+        assertions: ["system.registry_write", "system.registry_delete"]
+            .into_iter()
+            .flat_map(|operation| {
+                established_request_or_execution(|request: Option<RequestAssurance>, execution| {
+                    effect_assertion_in_realm(
+                        RealmPredicate::Host,
+                        operation,
+                        resource_family("reg"),
+                        vec![],
+                        request,
+                        execution,
+                    )
+                })
+            })
+            .collect(),
+    });
+    registry
+        .qualifiers
+        .push(QueryQualifier::StartupRegistryEntry);
+    guard.clauses.push(registry);
     guard
+}
+
+/// Whether a registry effect writes or deletes a logon autorun key or value
+/// (`startup_registry_entry`). The engine states how much of the key an
+/// effect on no named value reaches: a key delete takes every key below it
+/// unless it deletes only values (`values_only`), a `recursive` write
+/// replaces them, and a key creation (`creates_key`) writes no value. An
+/// unresolved key is not established as one.
+pub(crate) fn startup_registry_entry_qualifies(effect: &Effect) -> Qualification {
+    let ResourceExpr::Concrete {
+        identity: ResourceIdentity::RegistryKey { hive, key, value },
+    } = &effect.resource
+    else {
+        return Qualification::NoMatch;
+    };
+    let flag = |name: &str| effect.attributes.get(name) == Some(&AttrValue::Bool(true));
+    let reach = match value {
+        Some(value) => RegistryReach::Value(value),
+        None if flag("recursive") => RegistryReach::Subtree,
+        None if effect.operation.as_str() == "system.registry_delete" && !flag("values_only") => {
+            RegistryReach::Subtree
+        }
+        None if flag("creates_key") => RegistryReach::KeyOnly,
+        None => RegistryReach::AnyValue,
+    };
+    if startup_registry_entry(*hive, key, reach) {
+        Qualification::Match
+    } else {
+        Qualification::NoMatch
+    }
 }

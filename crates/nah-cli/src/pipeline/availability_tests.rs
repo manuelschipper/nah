@@ -310,102 +310,36 @@ fn late_observation_deadline_preserves_completed_guard_exemptions() {
     }
 }
 
-/// The deadline runs out at the first observation, before the walks of the
-/// project's folders begin, as it does on a large tree. What Nah evaluated of
-/// a recursive read of the project shows no operation an enabled rule
-/// judges, so the delegate does not warn; a recursive delete does, until its
-/// rules are off or an all-paused nap runs none.
+/// `nah decide` and `nah test --json` type every stop, so a tool never greps
+/// stderr for a deadline. Incomplete adapter input stops nothing: the engine
+/// still analyzes the call.
 #[test]
-fn an_incomplete_evaluation_warns_only_on_guarded_evidence() {
+fn check_failures_name_the_deadline_and_the_walk_cut() {
     let temp = tempfile::tempdir().unwrap();
-    let home = AbsolutePath::new(Platform::Linux, temp.path().to_str().unwrap()).unwrap();
-    let project = temp.path().join("project");
-    std::fs::create_dir_all(project.join("src")).unwrap();
-    std::fs::create_dir_all(project.join("node_modules/pkg")).unwrap();
-    std::fs::write(project.join("src/lib.txt"), "TODO\n").unwrap();
-    std::fs::write(project.join("node_modules/pkg/index.js"), "\n").unwrap();
-    let decide = |command: &str, settings, mode| {
-        let ctx = Ctx::new(Platform::Linux, home.clone(), settings).unwrap();
-        let input = ToolCallInput::new(
-            SchemaVersion::V1,
-            "Bash",
-            json!({"command":command}),
-            project.to_str().unwrap(),
-            None,
-        )
-        .unwrap();
-        let deadline = nah_effinterp::InvocationDeadline::after(Duration::from_secs(30));
-        let expire = deadline.clone();
-        let result = super::decide_with_evidence_budget(
-            &input,
-            None,
-            &ctx,
-            &nah_proto::runtime_protection::SelfProtectionProjection::default(),
-            mode,
-            false,
-            &|words| crate::operator_hint::OperatorHint::Bare.command(words),
-            nah_effinterp::EvidenceBudget::with_deadline(deadline),
-            None,
-            move |request| {
-                expire.expire();
-                nah_observe::DecisionObservation::until(Instant::now())
-                    .fulfill(request)
-                    .map_err(|error| error.to_string())
-            },
-        );
-        assert!(result.evaluation_failed(), "{command}");
-        assert_eq!(result.core().verdict(), Verdict::Delegate, "{command}");
-        result.warns_delegated_failure()
-    };
-    let normal = nah_policy::EnforcementMode::Normal;
-    for (command, warns) in [
-        ("grep -r TODO .", false),
-        ("rg TODO", false),
-        ("du -sh .", false),
-        ("rm -rf node_modules", true),
-        ("curl -o page.html https://example.invalid/", true),
-    ] {
-        let settings = nah_proto::ctx::GuardSettings::default();
-        assert_eq!(decide(command, settings, normal), warns, "{command}");
-    }
-    let delete = "rm -rf node_modules";
-    assert!(!decide(
-        delete,
-        crate::catalog::all_rules_disabled(),
-        normal
+    let (ctx, input) = context_and_input(temp.path());
+    let original = input.input().clone();
+    let input = input.with_original_input(original, false);
+    let mut result =
+        super::decide_with_expired_budget(&input, &ctx, nah_policy::EnforcementMode::Normal);
+    result.push_failure(super::EvaluationFailure::nah(
+        "effinterp-engine",
+        "command-walk-limit",
     ));
-    assert!(!decide(
-        delete,
-        nah_proto::ctx::GuardSettings::default(),
-        nah_policy::EnforcementMode::AllPaused,
-    ));
-
-    // Text a command walk left unread keeps the split-command advice with
-    // every rule off; only an all-paused nap, which runs nothing, drops it.
-    let mut limits = effinterp_engine::default_limits();
-    limits.insert("max_analysis_steps".into(), 0);
-    let cut = effinterp_engine::Engine::with_limits(limits)
-        .unwrap()
-        .analyze(&nah_proto::effinterp_proto::Subject::Shell {
-            source: "echo first; echo second".into(),
-            cwd: Some(project.to_str().unwrap().into()),
-            context: Default::default(),
-        })
-        .unwrap();
-    assert!(!cut.analysis.command_walk_cuts.is_empty());
-    let all_off = Ctx::new(
-        Platform::Linux,
-        home.clone(),
-        crate::catalog::all_rules_disabled(),
-    )
-    .unwrap();
-    for (mode, warns) in [
-        (normal, true),
-        (nah_policy::EnforcementMode::AllPaused, false),
-    ] {
-        assert_eq!(
-            super::guarded_evidence::shows_guarded_evidence(Some(&cut), None, &all_off, mode),
-            warns
-        );
-    }
+    let failures = result.check_failures();
+    assert_eq!(
+        failures
+            .iter()
+            .map(|failure| {
+                (
+                    failure.source.as_str(),
+                    failure.component.as_str(),
+                    failure.code.as_str(),
+                )
+            })
+            .collect::<Vec<_>>(),
+        [
+            ("nah", "effinterp-engine", "command-walk-limit"),
+            ("analysis", "effinterp-engine", "deadline-exceeded"),
+        ]
+    );
 }

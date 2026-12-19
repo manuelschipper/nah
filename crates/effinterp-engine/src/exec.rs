@@ -25,6 +25,7 @@ pub(crate) use command_boundaries::unmodeled;
 pub use executable_scripts::executable_subject;
 use executable_scripts::{
     analyze_explicit_path_launch, analyze_model_path_script, launch_bound_shell_script,
+    launched_bound_path,
 };
 pub(crate) use executable_scripts::{
     shebang_interpreter, shebang_subject, windows_executable_subject,
@@ -33,11 +34,15 @@ pub(crate) use launch_timing::deferred_launch;
 pub use launch_timing::{DEFERRED_LAUNCH_MODEL, DETACHED_LAUNCH_MODEL};
 use model_option_unions::branch_model_option_unions;
 use native_loader_inputs::native_loader_inputs;
-pub use path_search::{PATH_SEARCH_MODEL, UNRESOLVED_IDENTITY_MODEL};
+pub(crate) use path_search::SharedPathSearch;
+pub use path_search::{
+    PATH_SEARCH_MODEL, UNESTABLISHED_IDENTITY_MODEL, unestablished_identity_effects,
+};
 use path_search::{PathSelection, select_path_executable};
 pub(crate) use path_search::{WindowsSearchShell, host_configured_search_path};
-pub(crate) use program_identity::{dispatch_program_name, established_program};
-use program_identity::{identify_exec_process, platform_executable_name};
+use program_identity::launch_identity_doubted;
+pub(crate) use program_identity::{dispatch_program_name, established_program, fixed_program_name};
+use program_identity::{identify_exec_process, platform_executable_name, windows_batch_program};
 use rejected_words::read_without_rejected_words;
 pub(crate) use rejected_words::stage_reading_without;
 use terminal_delivery::terminal_carrier;
@@ -143,6 +148,7 @@ pub(crate) fn analyze_exec(
         }
     };
     let bare = argv[0].as_literal() == Some(name.as_str());
+    let windows_batch = windows_batch_program(&name, dialect);
     let platform_name = platform_executable_name(builder, &ctx, arg0, &name, bare, dialect);
     let renamed = platform_name.is_some();
     let name = platform_name.unwrap_or(name);
@@ -166,6 +172,7 @@ pub(crate) fn analyze_exec(
         certified,
         judged_by_name,
         limit_cut,
+        search_path_unreadable,
     } = select_path_executable(
         builder,
         &ctx,
@@ -186,29 +193,44 @@ pub(crate) fn analyze_exec(
         *path = Some(selected.path.clone());
     }
     native_loader_inputs(builder, &ctx, arg0);
-    // A case-folded or `.exe` spelling runs the catalog program: it selects the
-    // model and its interpretation, but never the host identity or evidence,
+    // A case-folded or Windows suffix spelling selects the catalog model and
+    // its interpretation, but never the host identity or evidence,
     // which the original argv above established from the real executable.
     let dispatch_name = crate::models::folded_program(&name).unwrap_or_else(|| name.clone());
     runtime_inputs(builder, &ctx, &dispatch_name, arg0);
     // A prior mutation of the selected path invalidates a model identified
     // only by its basename. Resolve the written program or retain its boundary.
+    // A launch through a bound path (`"$d/git"`) compares the bound file the
+    // call's writes name.
     let written_executable = argv[0]
         .as_literal()
         .filter(|path| path.contains(separators))
-        .is_some_and(|_| {
-            builder.executable_was_written(
-                &ctx.resolve_fs_word(&argv[0]),
-                dialect == effinterp_proto::OsDialect::Windows,
-            )
+        .map(|_| ctx.resolve_fs_word(&argv[0]))
+        .or_else(|| launched_bound_path(&ctx))
+        .is_some_and(|launched| {
+            builder
+                .executable_was_written(&launched, dialect == effinterp_proto::OsDialect::Windows)
         });
     // A PATH search that ends in a boundary leaves the executable's identity
-    // unestablished, not refuted: the spelled program most likely runs. A
-    // model that opts in still applies beside the search's own boundary.
+    // unestablished, not refuted: the spelled program most likely runs, so
+    // its model applies beside the search's own boundary. Its effects carry
+    // the unestablished identity (`UNESTABLISHED_IDENTITY_MODEL`), which
+    // raises their dangers and refuses every excuse that needs the program
+    // itself.
     let unresolved_identity = path_outcome == Some(RuntimeSourceOutcome::Boundary);
+    // A certified batch launcher can have its own execution in the plan and
+    // still suggest the catalog command that its spelled name forwards to.
+    let certified_batch = certified.as_ref().is_some_and(|selected| {
+        windows_batch_program(&selected.entry, dialect)
+            || windows_batch_program(&selected.path, dialect)
+    });
+    let batch_launcher = windows_batch || certified_batch;
+    let selected_batch_script =
+        windows_batch && certified_batch && path_outcome == Some(RuntimeSourceOutcome::Selected);
     if cache_query
         && dispatch_name == name
         && !written_executable
+        && !batch_launcher
         && argv_union_groups.is_none_or(|groups| groups.iter().all(Option::is_none))
     {
         use crate::models::cache_query::{CacheQueryInstallation, CacheQueryLookup};
@@ -249,9 +271,34 @@ pub(crate) fn analyze_exec(
         .flatten()
         .filter(|model| {
             model.accepts_argv(argv)
-                && (!model.requires_established_identity(&ctx) || established_program(&argv[0]))
-                && (path_outcome.is_none()
-                    || (unresolved_identity && model.applies_under_unresolved_identity(&ctx)))
+                && (!model.requires_established_identity(&ctx)
+                    || !batch_launcher && established_program(&argv[0], dialect))
+                && (path_outcome.is_none() || unresolved_identity || selected_batch_script)
+        });
+    // A program the launch does not establish runs the model by its name:
+    // the unestablished identity reaches the launch's own effect and each
+    // effect the model states, also those of any child it launches, where
+    // every excuse that needs the program itself, and the resource frontier,
+    // read it. An unresolved PATH search keeps a model's conservative
+    // bare-name effects unmarked where the model provides them.
+    let identity = model
+        .is_some_and(|model| {
+            batch_launcher
+                || launch_identity_doubted(
+                    &argv[0],
+                    dialect,
+                    certified.as_ref(),
+                    search_path_unreadable,
+                )
+                || unresolved_identity && !model.keeps_catalog_effects_under_unresolved_identity()
+        })
+        .then(|| {
+            builder.node(
+                ProvenanceKind::ModelApplication {
+                    model: UNESTABLISHED_IDENTITY_MODEL.to_string(),
+                },
+                &[arg0],
+            )
         });
     let mut process_effect = None;
     if model.is_none_or(|model| model.records_process()) {
@@ -271,11 +318,13 @@ pub(crate) fn analyze_exec(
             vec![arg0]
         };
         provenance.extend(certified.as_ref().map(|selected| selected.certificate));
+        provenance.extend(identity);
         if ctx.tracks_host_context_environment() {
             provenance.extend(ctx.cwd_node);
         }
         let mut attributes = std::collections::BTreeMap::new();
-        if !unresolved_identity
+        if !batch_launcher
+            && !unresolved_identity
             && !judged_by_name
             && model.is_some_and(|model| !model.may_print_environment())
         {
@@ -284,7 +333,7 @@ pub(crate) fn analyze_exec(
                 effinterp_proto::AttrValue::String("none".into()),
             );
         }
-        if scoped_cache_lookup {
+        if scoped_cache_lookup && !batch_launcher {
             attributes.insert(
                 "cache_query_path".into(),
                 effinterp_proto::AttrValue::Bool(true),
@@ -303,16 +352,32 @@ pub(crate) fn analyze_exec(
             provenance,
         });
     }
-    if terminal_carrier(builder, &ctx, &name, arg0) {
+    if !batch_launcher && terminal_carrier(builder, &ctx, &name, arg0) {
         return true;
     }
 
+    builder.record_launch_name(&name);
     match model {
         Some(model) => {
             builder.declare_coverage(Domain::new("process"), CoverageLevel::Full);
-            if let Some(path) = argv[0]
+            let explicit_path = argv[0]
                 .as_literal()
-                .filter(|path| path.contains(separators) && !established_program(&argv[0]))
+                .filter(|path| path.contains(separators));
+            if let Some(path) = explicit_path.filter(|_| windows_batch) {
+                // A name can suggest a launcher model while the actual batch
+                // file supplies its own execution inputs and effects.
+                analyze_explicit_path_launch(
+                    builder,
+                    &ctx,
+                    arg0,
+                    path,
+                    &name,
+                    dialect,
+                    ignores_execute_bit,
+                    shell_text_executable,
+                );
+            } else if let Some(path) =
+                explicit_path.filter(|_| !established_program(&argv[0], dialect))
             {
                 analyze_model_path_script(
                     builder,
@@ -323,19 +388,9 @@ pub(crate) fn analyze_exec(
                     ignores_execute_bit,
                     shell_text_executable,
                 );
+            } else {
+                launch_bound_shell_script(builder, &ctx, arg0);
             }
-            // Unless the model provides conservative bare-name effects, its
-            // unresolved identity reaches each effect's provenance and condition.
-            let conditional_identity =
-                unresolved_identity && !model.keeps_catalog_effects_under_unresolved_identity();
-            let identity = conditional_identity.then(|| {
-                builder.node(
-                    ProvenanceKind::ModelApplication {
-                        model: UNRESOLVED_IDENTITY_MODEL.to_string(),
-                    },
-                    &[arg0],
-                )
-            });
             let model_node = model_application_node(
                 builder,
                 model,
@@ -344,10 +399,10 @@ pub(crate) fn analyze_exec(
             let mut model_argv;
             if argv[0].as_literal().is_none() || renamed {
                 model_argv = argv.to_vec();
-                // A path whose basename lost `.exe` keeps its directory, so
-                // the model judges it as the same path spelled without one.
+                // A binary model can read the actual launch directory. A
+                // batch model describes the command the script may forward to.
                 model_argv[0] = Word::literal(match (argv[0].as_literal(), literal_basename) {
-                    (Some(path), Some(basename)) if !bare => {
+                    (Some(path), Some(basename)) if !bare && !windows_batch => {
                         format!("{}{name}", &path[..path.len() - basename.len()])
                     }
                     _ => name.clone(),
@@ -361,14 +416,15 @@ pub(crate) fn analyze_exec(
             }
             // A search judged by name (`PathSelection::judged_by_name`: an
             // unread step, an unreadable PATH entry or an unanswered entry
-            // left it in doubt) runs the model as the command typed alone,
-            // where PATH goes unsearched: its effects are as certain as they
-            // are there, and the doubt is the gap the search or the step
-            // recorded. A search an analysis limit cut keeps the choice
-            // open: its effects are possible, so none undoes an earlier step.
-            let conditional_launch = conditional_identity || limit_cut;
-            if conditional_launch {
-                // One arm of an unresolved choice of executable, named by the
+            // left it in doubt) or one that ended unresolved runs the model as
+            // the command typed alone, where PATH goes unsearched: its effects
+            // are as certain as they are there, and the doubt is the gap the
+            // search or the step recorded, with the unresolved identity on
+            // each effect's provenance. A search an analysis limit cut keeps
+            // the choice open: its effects are possible, so none undoes an
+            // earlier step.
+            if limit_cut {
+                // One arm of an open choice of executable, named by the
                 // launch's own words.
                 let launch = argv
                     .iter()
@@ -384,11 +440,7 @@ pub(crate) fn analyze_exec(
                     // Cut by a limit, some program of this name does run;
                     // which PATH entry holds it is the open branch, as for
                     // `path_search::possible_launch`.
-                    if limit_cut {
-                        effinterp_proto::ConditionKind::Branch
-                    } else {
-                        effinterp_proto::ConditionKind::UnresolvedExecution
-                    },
+                    effinterp_proto::ConditionKind::Branch,
                     0,
                     2,
                     false,
@@ -466,7 +518,7 @@ pub(crate) fn analyze_exec(
                     }
                 }
             }
-            if conditional_launch {
+            if limit_cut {
                 builder.pop_condition();
             }
             true
@@ -475,7 +527,10 @@ pub(crate) fn analyze_exec(
             if path_outcome == Some(RuntimeSourceOutcome::Selected) {
                 return false;
             }
-            let Some(path) = argv[0].as_literal().filter(|path| path.contains('/')) else {
+            let Some(path) = argv[0]
+                .as_literal()
+                .filter(|path| path.contains(separators))
+            else {
                 // `exec CMD ...` launched as a program (`env exec CMD`) rather
                 // than read by a shell. Stock systems ship no `exec` executable,
                 // so the launch either fails or reaches one on PATH; the plan

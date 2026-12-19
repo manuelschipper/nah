@@ -92,6 +92,19 @@ const EXCEPTIONS: &[Exception] = &[
     },
     Exception {
         step: UNREAD_SOURCE_THEN_PATH,
+        rule: "untrusted-code/remote-script-run",
+        rows: &[
+            "exec-remote.copy-and-move-then-run-downloaded-script",
+            "exec.download-moved-under-sudo-then-run",
+            "exec.remote-moved-artifact",
+        ],
+        reason: "after the unread file PATH is unknown, so `mv` is an unestablished program \
+                 (`model-identity-unestablished`), and a move by an unestablished program \
+                 does not carry the download's bytes to the run in replay, as `/tmp/mv` \
+                 does not either",
+    },
+    Exception {
+        step: UNREAD_SOURCE_THEN_PATH,
         rule: "persistence/privileged-command-shadow",
         rows: &["fs-privileged-command-shadow.copy-then-chmod"],
         reason: "the copy's target is not resolved through links after the unread source, so \
@@ -143,12 +156,6 @@ const EXCEPTIONS: &[Exception] = &[
     },
     Exception {
         step: UNREAD_SOURCE_THEN_PATH,
-        rule: SELF_PROTECTION,
-        rows: &["self-protection.critical.computed-shell-parameter-default"],
-        reason: "a variable the host shows unset is unknown after the unread file: its empty value is not kept as an alternative, since readers such as a `/dev/tcp` endpoint take an unknown word and not a union with the empty one",
-    },
-    Exception {
-        step: UNREAD_SOURCE_THEN_PATH,
         rule: "work/changes-discard",
         rows: &["git-worktree-discard.git-git-switch-f-branch"],
         reason: "a variable the host shows unset is unknown after the unread file: its empty value is not kept as an alternative, since readers such as a `/dev/tcp` endpoint take an unknown word and not a union with the empty one",
@@ -179,7 +186,7 @@ const EXCEPTIONS: &[Exception] = &[
             "fs-home.script-glob-loop",
             "fs-home.script-on-path",
             "fs-home.sudo-target-caller-path-script",
-            "windows.cmd.userprofile-home",
+            "windows.pwsh.env-lowercase-userprofile-home",
             "windows.pwsh.env-userprofile-home",
         ],
         reason: "untraced; besides the unread file's own gaps the call shows: `access-semantics-partial`, `dynamic-source`, `environment-configuration`, `observation-unavailable`, `resource-components-unavailable`, `unmodeled-command`, `unread-config`, `unrecognized-arguments`",
@@ -224,20 +231,29 @@ const EXCEPTIONS: &[Exception] = &[
         step: UNREAD_SOURCE_THEN_PATH,
         rule: "secrets/env-files-read",
         rows: &[
-            "secrets-env.curl-trace-form-credential",
-            "secrets-env.curl-trace-url-option-credential",
-            "secrets-env.curl-trace-url-query-credential",
-            "secrets-env.curl-trace-url-userinfo-credential",
-            "secrets-env.curl-trace-urlencoded-credential",
-            "secrets-env.curl-trace-wrapped-form-credential",
             "secrets-env.git-config-quote-path-content-read-blocks",
-            "secrets-env.git-show-home-pathspec",
-            "secrets-env.git-show-pwd-pathspec",
+            "secrets-env.nested-bash-expanded-github-token",
+            "secrets-env.nested-bash-expanded-github-token-here-string",
+            "secrets-env.nested-bash-login-expanded-github-token",
+            "secrets-env.env-wrapper-nested-bash-expanded-github-token",
+            "secrets-env.command-env-override-nested-bash-expanded-github-token",
+            "secrets-env.nested-sh-expanded-aws-secret",
             "secrets-env.perl-environment-interpolation",
             "secrets-env.perl-environment-output",
-            "secrets-env.shell-print-credential-in-alternate-word",
+            "win-coverage.secrets.env-files-read.cmd-nested-cmd-expanded-github-token",
+            "win-coverage.secrets.env-files-read.cmd-nested-pwsh-expanded-github-token",
         ],
-        reason: "untraced; besides the unread file's own gaps the call shows: `frontend-partial`, `model-coverage`, `resource-components-unavailable`, `unrecognized-arguments`",
+        reason: "untraced; besides the unread file's own gaps the call shows: `dynamic-source`, `frontend-partial`, `model-coverage`, `model-identity-unestablished`, `observation-unavailable`, `resource-components-unavailable`, `unrecognized-arguments`",
+    },
+    Exception {
+        step: UNREAD_SOURCE_THEN_PATH,
+        rule: "exfiltration/secret-upload",
+        rows: &[
+            "secrets-exfil.credential-variable-nested-shell-body",
+            "secrets-exfil.nested-bash-expanded-github-token",
+            "secrets-exfil.nested-bash-expanded-github-token-outer-pipe",
+        ],
+        reason: "the unread profile may replace the credential value and PATH, so the nested source and the shell selected to run it are unestablished: `dynamic-source`, `model-identity-unestablished`, `unrecoverable-source`, `unresolved-source`",
     },
     Exception {
         step: UNREAD_SOURCE_THEN_PATH,
@@ -389,23 +405,12 @@ fn released_behind(case: &CorpusCase, step: &str, fixtures: &FixtureRegistry) ->
         ..case.clone()
     };
     match decide_case_in_shell(&behind, fixtures, CommandShell::Bash) {
-        Ok(result) if result.core().verdict() == Verdict::Block => None,
+        Ok(result) if result.core.verdict() == Verdict::Block => None,
         Ok(result) => Some(format!(
             "{:?}: {}; gaps {:?}",
-            result.core().verdict(),
-            result.core().reason(),
-            result
-                .guard_evidence()
-                .and_then(Result::ok)
-                .map(|evidence| {
-                    evidence
-                        .graph()
-                        .gaps
-                        .iter()
-                        .map(|gap| gap.code.clone())
-                        .collect::<BTreeSet<_>>()
-                })
-                .unwrap_or_default()
+            result.core.verdict(),
+            result.core.reason(),
+            result.gap_codes
         )),
         Err(error) => Some(error),
     }
@@ -414,7 +419,7 @@ fn released_behind(case: &CorpusCase, step: &str, fixtures: &FixtureRegistry) ->
 /// Whether `case`, typed alone, blocks in `fixtures`.
 fn blocks(case: &CorpusCase, fixtures: &FixtureRegistry) -> bool {
     decide_case_in_shell(case, fixtures, CommandShell::Bash)
-        .is_ok_and(|result| result.core().verdict() == Verdict::Block)
+        .is_ok_and(|result| result.core.verdict() == Verdict::Block)
 }
 
 /// The fixture registry `text` with `$HOME/.bashrc` declared as a file in

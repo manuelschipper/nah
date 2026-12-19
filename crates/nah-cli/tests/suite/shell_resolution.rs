@@ -457,3 +457,129 @@ fn visible_lookup_and_source_mutations_are_guarded_end_to_end() {
         assert_eq!(result.core().verdict(), Verdict::Delegate, "{command}");
     }
 }
+
+#[test]
+fn hidden_character_blocks_name_each_character_and_where_it_lies() {
+    use nah_proto::labels::hidden_characters::{
+        HiddenCharacterFinding, HiddenCharacterPlace, HiddenCharacterPlaceKind,
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let repo = repo(temp.path());
+    std::fs::write(repo.join(".env"), "TOKEN=secret\n").unwrap();
+    let context = resolution_ctx(temp.path());
+    let place = |kind, count, line, column| HiddenCharacterPlace {
+        kind,
+        count,
+        line,
+        column,
+    };
+    let echo_argument = || HiddenCharacterPlaceKind::Argument {
+        command: Some("echo".into()),
+        position: 1,
+    };
+
+    for (tool, command, rules, (character, name), places) in [
+        (
+            "Bash",
+            "cat > notes.txt <<'EOF'\nhello\u{200B}world \u{200B}\nEOF",
+            &["untrusted-code/hidden-payload-run"][..],
+            ('\u{200B}', "ZERO WIDTH SPACE"),
+            vec![place(HiddenCharacterPlaceKind::HereDocument, 2, 2, 6)],
+        ),
+        (
+            "Bash",
+            "echo hi # note\rprintf done",
+            &["untrusted-code/hidden-payload-run"],
+            ('\r', "CARRIAGE RETURN"),
+            vec![place(HiddenCharacterPlaceKind::Comment, 1, 1, 15)],
+        ),
+        (
+            "Bash",
+            "echo data > report\u{202E}txt.sh",
+            &["untrusted-code/hidden-payload-run"],
+            ('\u{202E}', "RIGHT-TO-LEFT OVERRIDE"),
+            vec![place(HiddenCharacterPlaceKind::RedirectedFile, 1, 1, 19)],
+        ),
+        // The same argument of two commands is two places.
+        (
+            "Bash",
+            "echo a\u{200B}\necho b\u{200B}",
+            &["untrusted-code/hidden-payload-run"],
+            ('\u{200B}', "ZERO WIDTH SPACE"),
+            vec![
+                place(echo_argument(), 1, 1, 7),
+                place(echo_argument(), 1, 2, 7),
+            ],
+        ),
+        // Another rule leads the message; the hidden characters still show.
+        (
+            "Bash",
+            "cat .env # n\u{200B}ote",
+            &[
+                "secrets/env-files-read",
+                "untrusted-code/hidden-payload-run",
+            ],
+            ('\u{200B}', "ZERO WIDTH SPACE"),
+            vec![place(HiddenCharacterPlaceKind::Comment, 1, 1, 13)],
+        ),
+    ] {
+        let result = decide_with(
+            &call(tool, json!({ "command": command }), &repo),
+            &context,
+            support::fulfill_observation,
+        );
+        assert_eq!(result.core().verdict(), Verdict::Block, "{command:?}");
+        let names = result
+            .core()
+            .policy_attributions()
+            .iter()
+            .map(|attribution| attribution.name())
+            .collect::<Vec<_>>();
+        assert_eq!(names, rules, "{command:?}");
+        let evidence = result.guard_evidence().unwrap().unwrap();
+        assert_eq!(
+            evidence.graph().calls[0].hidden_characters,
+            [HiddenCharacterFinding {
+                character,
+                name: Some(name.into()),
+                count: places.iter().map(|place| place.count).sum(),
+                places: places.clone(),
+            }],
+            "{command:?}"
+        );
+        // The public reason shows the character in visible form, never raw,
+        // and where each place of it is.
+        let reason = result.core().reason();
+        assert!(
+            reason.contains(&format!("U+{:04X} {name}", character as u32)),
+            "{reason}"
+        );
+        assert!(!reason.contains(character), "{reason:?}");
+        for place in &places {
+            assert!(
+                reason.contains(&format!("line {}, column {}", place.line, place.column)),
+                "{reason}"
+            );
+        }
+    }
+
+    // Opaque code with no hidden character blocks under the same rule
+    // without naming any.
+    let result = decide_with(
+        &call(
+            "Bash",
+            json!({ "command": "TOOL=xrm; \"${TOOL#x}\" -rf ./victim-dir" }),
+            &repo,
+        ),
+        &context,
+        support::fulfill_observation,
+    );
+    assert_eq!(result.core().verdict(), Verdict::Block);
+    let evidence = result.guard_evidence().unwrap().unwrap();
+    assert!(evidence.graph().calls[0].hidden_characters.is_empty());
+    assert!(
+        !result.core().reason().contains("U+"),
+        "{}",
+        result.core().reason()
+    );
+}

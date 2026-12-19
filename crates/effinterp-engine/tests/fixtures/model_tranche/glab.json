@@ -21,15 +21,32 @@
           "query": {
             "assertion": {
               "boundary": {
+                "class": "unresolved",
                 "detail": {
-                  "equals": "no model for command \"glab\""
+                  "equals": "execution input unobserved: ResolverUnavailable"
                 },
-                "reason": "unmodeled_command"
+                "domains": {
+                  "all_of": [
+                    "artifact",
+                    "filesystem",
+                    "process",
+                    "environment",
+                    "network",
+                    "database",
+                    "container",
+                    "git",
+                    "cloud",
+                    "messaging",
+                    "system",
+                    "credential"
+                  ]
+                },
+                "reason": "unrecoverable_source"
               }
             },
             "schema_version": 2
           },
-          "class": "unmodeled",
+          "class": "unresolved",
           "domains": [
             "artifact",
             "filesystem",
@@ -42,95 +59,82 @@
             "cloud",
             "messaging",
             "system",
-            "credential",
-            "dataflow"
+            "credential"
           ]
         }
       ],
       "coverage": {
         "artifact": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "cloud": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "container": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "credential": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "database": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "environment": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "filesystem": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "git": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "messaging": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "network": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "process": {
-          "level": "partial",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "system": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         }
       }
     },
@@ -154,15 +158,32 @@
           "query": {
             "assertion": {
               "boundary": {
+                "class": "unresolved",
                 "detail": {
-                  "equals": "no model for command \"glab\""
+                  "equals": "execution input unobserved: ResolverUnavailable"
                 },
-                "reason": "unmodeled_command"
+                "domains": {
+                  "all_of": [
+                    "artifact",
+                    "filesystem",
+                    "process",
+                    "environment",
+                    "network",
+                    "database",
+                    "container",
+                    "git",
+                    "cloud",
+                    "messaging",
+                    "system",
+                    "credential"
+                  ]
+                },
+                "reason": "unrecoverable_source"
               }
             },
             "schema_version": 2
           },
-          "class": "unmodeled",
+          "class": "unresolved",
           "domains": [
             "artifact",
             "filesystem",
@@ -175,95 +196,82 @@
             "cloud",
             "messaging",
             "system",
-            "credential",
-            "dataflow"
+            "credential"
           ]
         }
       ],
       "coverage": {
         "artifact": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "cloud": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "container": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "credential": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "database": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "environment": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "filesystem": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "git": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "messaging": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "network": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "process": {
-          "level": "partial",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "system": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         }
       }
     },
@@ -288,15 +296,32 @@
           "query": {
             "assertion": {
               "boundary": {
+                "class": "unresolved",
                 "detail": {
-                  "equals": "no model for command \"glab\""
+                  "equals": "execution input unobserved: ResolverUnavailable"
                 },
-                "reason": "unmodeled_command"
+                "domains": {
+                  "all_of": [
+                    "artifact",
+                    "filesystem",
+                    "process",
+                    "environment",
+                    "network",
+                    "database",
+                    "container",
+                    "git",
+                    "cloud",
+                    "messaging",
+                    "system",
+                    "credential"
+                  ]
+                },
+                "reason": "unrecoverable_source"
               }
             },
             "schema_version": 2
           },
-          "class": "unmodeled",
+          "class": "unresolved",
           "domains": [
             "artifact",
             "filesystem",
@@ -309,95 +334,82 @@
             "cloud",
             "messaging",
             "system",
-            "credential",
-            "dataflow"
+            "credential"
           ]
         }
       ],
       "coverage": {
         "artifact": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "cloud": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "container": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "credential": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "database": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "environment": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "filesystem": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "git": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "messaging": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "network": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "process": {
-          "level": "partial",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "system": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         }
       }
     },
@@ -423,15 +435,32 @@
           "query": {
             "assertion": {
               "boundary": {
+                "class": "unresolved",
                 "detail": {
-                  "equals": "no model for command \"glab\""
+                  "equals": "execution input unobserved: ResolverUnavailable"
                 },
-                "reason": "unmodeled_command"
+                "domains": {
+                  "all_of": [
+                    "artifact",
+                    "filesystem",
+                    "process",
+                    "environment",
+                    "network",
+                    "database",
+                    "container",
+                    "git",
+                    "cloud",
+                    "messaging",
+                    "system",
+                    "credential"
+                  ]
+                },
+                "reason": "unrecoverable_source"
               }
             },
             "schema_version": 2
           },
-          "class": "unmodeled",
+          "class": "unresolved",
           "domains": [
             "artifact",
             "filesystem",
@@ -444,95 +473,119 @@
             "cloud",
             "messaging",
             "system",
-            "credential",
-            "dataflow"
+            "credential"
+          ]
+        },
+        {
+          "query": {
+            "assertion": {
+              "boundary": {
+                "class": "unmodeled",
+                "detail": {
+                  "equals": "unreviewed flag value for -X, --method"
+                },
+                "domains": {
+                  "all_of": [
+                    "environment",
+                    "filesystem",
+                    "git",
+                    "network",
+                    "process"
+                  ]
+                },
+                "provenance": "nonempty",
+                "reason": "unrecognized_arguments"
+              }
+            },
+            "schema_version": 2
+          },
+          "class": "unmodeled",
+          "domains": [
+            "environment",
+            "filesystem",
+            "git",
+            "network",
+            "process"
           ]
         }
       ],
       "coverage": {
         "artifact": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "cloud": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "container": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "credential": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "database": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "environment": {
-          "level": "none",
           "gaps": [
             0,
             1
-          ]
+          ],
+          "level": "partial"
         },
         "filesystem": {
-          "level": "none",
           "gaps": [
             0,
             1
-          ]
+          ],
+          "level": "partial"
         },
         "git": {
-          "level": "none",
           "gaps": [
             0,
             1
-          ]
+          ],
+          "level": "partial"
         },
         "messaging": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "network": {
-          "level": "none",
           "gaps": [
             0,
             1
-          ]
+          ],
+          "level": "partial"
         },
         "process": {
-          "level": "partial",
           "gaps": [
             0,
             1
-          ]
+          ],
+          "level": "partial"
         },
         "system": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         }
       }
     },
@@ -558,15 +611,32 @@
           "query": {
             "assertion": {
               "boundary": {
+                "class": "unresolved",
                 "detail": {
-                  "equals": "no model for command \"glab\""
+                  "equals": "execution input unobserved: ResolverUnavailable"
                 },
-                "reason": "unmodeled_command"
+                "domains": {
+                  "all_of": [
+                    "artifact",
+                    "filesystem",
+                    "process",
+                    "environment",
+                    "network",
+                    "database",
+                    "container",
+                    "git",
+                    "cloud",
+                    "messaging",
+                    "system",
+                    "credential"
+                  ]
+                },
+                "reason": "unrecoverable_source"
               }
             },
             "schema_version": 2
           },
-          "class": "unmodeled",
+          "class": "unresolved",
           "domains": [
             "artifact",
             "filesystem",
@@ -579,95 +649,82 @@
             "cloud",
             "messaging",
             "system",
-            "credential",
-            "dataflow"
+            "credential"
           ]
         }
       ],
       "coverage": {
         "artifact": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "cloud": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "container": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "credential": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "database": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "environment": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "filesystem": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "git": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "messaging": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "network": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "process": {
-          "level": "partial",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "system": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         }
       }
     },
@@ -693,15 +750,32 @@
           "query": {
             "assertion": {
               "boundary": {
+                "class": "unresolved",
                 "detail": {
-                  "equals": "no model for command \"glab\""
+                  "equals": "execution input unobserved: ResolverUnavailable"
                 },
-                "reason": "unmodeled_command"
+                "domains": {
+                  "all_of": [
+                    "artifact",
+                    "filesystem",
+                    "process",
+                    "environment",
+                    "network",
+                    "database",
+                    "container",
+                    "git",
+                    "cloud",
+                    "messaging",
+                    "system",
+                    "credential"
+                  ]
+                },
+                "reason": "unrecoverable_source"
               }
             },
             "schema_version": 2
           },
-          "class": "unmodeled",
+          "class": "unresolved",
           "domains": [
             "artifact",
             "filesystem",
@@ -714,95 +788,110 @@
             "cloud",
             "messaging",
             "system",
-            "credential",
-            "dataflow"
+            "credential"
+          ]
+        },
+        {
+          "query": {
+            "assertion": {
+              "boundary": {
+                "class": "unmodeled",
+                "detail": {
+                  "equals": "API input reads the request body from stdin; the byte flow is not modeled"
+                },
+                "domains": {
+                  "all_of": [
+                    "filesystem",
+                    "network"
+                  ]
+                },
+                "provenance": "nonempty",
+                "reason": "unrecognized_arguments"
+              }
+            },
+            "schema_version": 2
+          },
+          "class": "unmodeled",
+          "domains": [
+            "filesystem",
+            "network"
           ]
         }
       ],
       "coverage": {
         "artifact": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "cloud": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "container": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "credential": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "database": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "environment": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "filesystem": {
-          "level": "none",
           "gaps": [
             0,
             1
-          ]
+          ],
+          "level": "partial"
         },
         "git": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "messaging": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "network": {
-          "level": "none",
           "gaps": [
             0,
             1
-          ]
+          ],
+          "level": "partial"
         },
         "process": {
-          "level": "partial",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "system": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         }
       }
     },
@@ -828,15 +917,32 @@
           "query": {
             "assertion": {
               "boundary": {
+                "class": "unresolved",
                 "detail": {
-                  "equals": "no model for command \"glab\""
+                  "equals": "execution input unobserved: ResolverUnavailable"
                 },
-                "reason": "unmodeled_command"
+                "domains": {
+                  "all_of": [
+                    "artifact",
+                    "filesystem",
+                    "process",
+                    "environment",
+                    "network",
+                    "database",
+                    "container",
+                    "git",
+                    "cloud",
+                    "messaging",
+                    "system",
+                    "credential"
+                  ]
+                },
+                "reason": "unrecoverable_source"
               }
             },
             "schema_version": 2
           },
-          "class": "unmodeled",
+          "class": "unresolved",
           "domains": [
             "artifact",
             "filesystem",
@@ -849,95 +955,82 @@
             "cloud",
             "messaging",
             "system",
-            "credential",
-            "dataflow"
+            "credential"
           ]
         }
       ],
       "coverage": {
         "artifact": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "cloud": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "container": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "credential": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "database": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "environment": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "filesystem": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "git": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "messaging": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "network": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "process": {
-          "level": "partial",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "system": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         }
       }
     },
@@ -1884,15 +1977,32 @@
           "query": {
             "assertion": {
               "boundary": {
+                "class": "unresolved",
                 "detail": {
-                  "equals": "no model for command \"glab\""
+                  "equals": "execution input unobserved: ResolverUnavailable"
                 },
-                "reason": "unmodeled_command"
+                "domains": {
+                  "all_of": [
+                    "artifact",
+                    "filesystem",
+                    "process",
+                    "environment",
+                    "network",
+                    "database",
+                    "container",
+                    "git",
+                    "cloud",
+                    "messaging",
+                    "system",
+                    "credential"
+                  ]
+                },
+                "reason": "unrecoverable_source"
               }
             },
             "schema_version": 2
           },
-          "class": "unmodeled",
+          "class": "unresolved",
           "domains": [
             "artifact",
             "filesystem",
@@ -1905,95 +2015,82 @@
             "cloud",
             "messaging",
             "system",
-            "credential",
-            "dataflow"
+            "credential"
           ]
         }
       ],
       "coverage": {
         "artifact": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "cloud": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "container": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "credential": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "database": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "environment": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "filesystem": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "git": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "messaging": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "network": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "process": {
-          "level": "partial",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "system": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         }
       }
     },
@@ -2019,15 +2116,32 @@
           "query": {
             "assertion": {
               "boundary": {
+                "class": "unresolved",
                 "detail": {
-                  "equals": "no model for command \"glab\""
+                  "equals": "execution input unobserved: ResolverUnavailable"
                 },
-                "reason": "unmodeled_command"
+                "domains": {
+                  "all_of": [
+                    "artifact",
+                    "filesystem",
+                    "process",
+                    "environment",
+                    "network",
+                    "database",
+                    "container",
+                    "git",
+                    "cloud",
+                    "messaging",
+                    "system",
+                    "credential"
+                  ]
+                },
+                "reason": "unrecoverable_source"
               }
             },
             "schema_version": 2
           },
-          "class": "unmodeled",
+          "class": "unresolved",
           "domains": [
             "artifact",
             "filesystem",
@@ -2040,95 +2154,82 @@
             "cloud",
             "messaging",
             "system",
-            "credential",
-            "dataflow"
+            "credential"
           ]
         }
       ],
       "coverage": {
         "artifact": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "cloud": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "container": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "credential": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "database": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "environment": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "filesystem": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "git": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "messaging": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "network": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "process": {
-          "level": "partial",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "system": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         }
       }
     },
@@ -2154,15 +2255,32 @@
           "query": {
             "assertion": {
               "boundary": {
+                "class": "unresolved",
                 "detail": {
-                  "equals": "no model for command \"glab\""
+                  "equals": "execution input unobserved: ResolverUnavailable"
                 },
-                "reason": "unmodeled_command"
+                "domains": {
+                  "all_of": [
+                    "artifact",
+                    "filesystem",
+                    "process",
+                    "environment",
+                    "network",
+                    "database",
+                    "container",
+                    "git",
+                    "cloud",
+                    "messaging",
+                    "system",
+                    "credential"
+                  ]
+                },
+                "reason": "unrecoverable_source"
               }
             },
             "schema_version": 2
           },
-          "class": "unmodeled",
+          "class": "unresolved",
           "domains": [
             "artifact",
             "filesystem",
@@ -2175,95 +2293,82 @@
             "cloud",
             "messaging",
             "system",
-            "credential",
-            "dataflow"
+            "credential"
           ]
         }
       ],
       "coverage": {
         "artifact": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "cloud": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "container": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "credential": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "database": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "environment": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "filesystem": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "git": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "messaging": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "network": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "process": {
-          "level": "partial",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "system": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         }
       }
     },
@@ -2289,15 +2394,32 @@
           "query": {
             "assertion": {
               "boundary": {
+                "class": "unresolved",
                 "detail": {
-                  "equals": "no model for command \"glab\""
+                  "equals": "execution input unobserved: ResolverUnavailable"
                 },
-                "reason": "unmodeled_command"
+                "domains": {
+                  "all_of": [
+                    "artifact",
+                    "filesystem",
+                    "process",
+                    "environment",
+                    "network",
+                    "database",
+                    "container",
+                    "git",
+                    "cloud",
+                    "messaging",
+                    "system",
+                    "credential"
+                  ]
+                },
+                "reason": "unrecoverable_source"
               }
             },
             "schema_version": 2
           },
-          "class": "unmodeled",
+          "class": "unresolved",
           "domains": [
             "artifact",
             "filesystem",
@@ -2310,95 +2432,82 @@
             "cloud",
             "messaging",
             "system",
-            "credential",
-            "dataflow"
+            "credential"
           ]
         }
       ],
       "coverage": {
         "artifact": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "cloud": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "container": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "credential": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "database": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "environment": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "filesystem": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "git": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "messaging": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "network": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "process": {
-          "level": "partial",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "system": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         }
       }
     },
@@ -2424,15 +2533,32 @@
           "query": {
             "assertion": {
               "boundary": {
+                "class": "unresolved",
                 "detail": {
-                  "equals": "no model for command \"glab\""
+                  "equals": "execution input unobserved: ResolverUnavailable"
                 },
-                "reason": "unmodeled_command"
+                "domains": {
+                  "all_of": [
+                    "artifact",
+                    "filesystem",
+                    "process",
+                    "environment",
+                    "network",
+                    "database",
+                    "container",
+                    "git",
+                    "cloud",
+                    "messaging",
+                    "system",
+                    "credential"
+                  ]
+                },
+                "reason": "unrecoverable_source"
               }
             },
             "schema_version": 2
           },
-          "class": "unmodeled",
+          "class": "unresolved",
           "domains": [
             "artifact",
             "filesystem",
@@ -2445,95 +2571,82 @@
             "cloud",
             "messaging",
             "system",
-            "credential",
-            "dataflow"
+            "credential"
           ]
         }
       ],
       "coverage": {
         "artifact": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "cloud": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "container": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "credential": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "database": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "environment": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "filesystem": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "git": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "messaging": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "network": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "process": {
-          "level": "partial",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "system": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         }
       }
     },
@@ -2559,15 +2672,32 @@
           "query": {
             "assertion": {
               "boundary": {
+                "class": "unresolved",
                 "detail": {
-                  "equals": "no model for command \"glab\""
+                  "equals": "execution input unobserved: ResolverUnavailable"
                 },
-                "reason": "unmodeled_command"
+                "domains": {
+                  "all_of": [
+                    "artifact",
+                    "filesystem",
+                    "process",
+                    "environment",
+                    "network",
+                    "database",
+                    "container",
+                    "git",
+                    "cloud",
+                    "messaging",
+                    "system",
+                    "credential"
+                  ]
+                },
+                "reason": "unrecoverable_source"
               }
             },
             "schema_version": 2
           },
-          "class": "unmodeled",
+          "class": "unresolved",
           "domains": [
             "artifact",
             "filesystem",
@@ -2580,95 +2710,82 @@
             "cloud",
             "messaging",
             "system",
-            "credential",
-            "dataflow"
+            "credential"
           ]
         }
       ],
       "coverage": {
         "artifact": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "cloud": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "container": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "credential": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "database": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "environment": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "filesystem": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "git": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "messaging": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "network": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "process": {
-          "level": "partial",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "system": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         }
       }
     },
@@ -2695,15 +2812,32 @@
           "query": {
             "assertion": {
               "boundary": {
+                "class": "unresolved",
                 "detail": {
-                  "equals": "no model for command \"glab\""
+                  "equals": "execution input unobserved: ResolverUnavailable"
                 },
-                "reason": "unmodeled_command"
+                "domains": {
+                  "all_of": [
+                    "artifact",
+                    "filesystem",
+                    "process",
+                    "environment",
+                    "network",
+                    "database",
+                    "container",
+                    "git",
+                    "cloud",
+                    "messaging",
+                    "system",
+                    "credential"
+                  ]
+                },
+                "reason": "unrecoverable_source"
               }
             },
             "schema_version": 2
           },
-          "class": "unmodeled",
+          "class": "unresolved",
           "domains": [
             "artifact",
             "filesystem",
@@ -2716,95 +2850,82 @@
             "cloud",
             "messaging",
             "system",
-            "credential",
-            "dataflow"
+            "credential"
           ]
         }
       ],
       "coverage": {
         "artifact": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "cloud": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "container": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "credential": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "database": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "environment": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "filesystem": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "git": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "messaging": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "network": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "process": {
-          "level": "partial",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "system": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         }
       }
     },
@@ -2831,15 +2952,32 @@
           "query": {
             "assertion": {
               "boundary": {
+                "class": "unresolved",
                 "detail": {
-                  "equals": "no model for command \"glab\""
+                  "equals": "execution input unobserved: ResolverUnavailable"
                 },
-                "reason": "unmodeled_command"
+                "domains": {
+                  "all_of": [
+                    "artifact",
+                    "filesystem",
+                    "process",
+                    "environment",
+                    "network",
+                    "database",
+                    "container",
+                    "git",
+                    "cloud",
+                    "messaging",
+                    "system",
+                    "credential"
+                  ]
+                },
+                "reason": "unrecoverable_source"
               }
             },
             "schema_version": 2
           },
-          "class": "unmodeled",
+          "class": "unresolved",
           "domains": [
             "artifact",
             "filesystem",
@@ -2852,95 +2990,82 @@
             "cloud",
             "messaging",
             "system",
-            "credential",
-            "dataflow"
+            "credential"
           ]
         }
       ],
       "coverage": {
         "artifact": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "cloud": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "container": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "credential": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "database": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "environment": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "filesystem": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "git": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "messaging": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "network": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "process": {
-          "level": "partial",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "system": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         }
       }
     },
@@ -2965,15 +3090,32 @@
           "query": {
             "assertion": {
               "boundary": {
+                "class": "unresolved",
                 "detail": {
-                  "equals": "no model for command \"glab\""
+                  "equals": "execution input unobserved: ResolverUnavailable"
                 },
-                "reason": "unmodeled_command"
+                "domains": {
+                  "all_of": [
+                    "artifact",
+                    "filesystem",
+                    "process",
+                    "environment",
+                    "network",
+                    "database",
+                    "container",
+                    "git",
+                    "cloud",
+                    "messaging",
+                    "system",
+                    "credential"
+                  ]
+                },
+                "reason": "unrecoverable_source"
               }
             },
             "schema_version": 2
           },
-          "class": "unmodeled",
+          "class": "unresolved",
           "domains": [
             "artifact",
             "filesystem",
@@ -2986,95 +3128,82 @@
             "cloud",
             "messaging",
             "system",
-            "credential",
-            "dataflow"
+            "credential"
           ]
         }
       ],
       "coverage": {
         "artifact": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "cloud": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "container": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "credential": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "database": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "environment": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "filesystem": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "git": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "messaging": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "network": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "process": {
-          "level": "partial",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "system": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         }
       }
     },
@@ -3100,15 +3229,32 @@
           "query": {
             "assertion": {
               "boundary": {
+                "class": "unresolved",
                 "detail": {
-                  "equals": "no model for command \"glab\""
+                  "equals": "execution input unobserved: ResolverUnavailable"
                 },
-                "reason": "unmodeled_command"
+                "domains": {
+                  "all_of": [
+                    "artifact",
+                    "filesystem",
+                    "process",
+                    "environment",
+                    "network",
+                    "database",
+                    "container",
+                    "git",
+                    "cloud",
+                    "messaging",
+                    "system",
+                    "credential"
+                  ]
+                },
+                "reason": "unrecoverable_source"
               }
             },
             "schema_version": 2
           },
-          "class": "unmodeled",
+          "class": "unresolved",
           "domains": [
             "artifact",
             "filesystem",
@@ -3121,95 +3267,82 @@
             "cloud",
             "messaging",
             "system",
-            "credential",
-            "dataflow"
+            "credential"
           ]
         }
       ],
       "coverage": {
         "artifact": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "cloud": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "container": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "credential": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "database": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "environment": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "filesystem": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "git": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "messaging": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "network": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "process": {
-          "level": "partial",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "system": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         }
       }
     },
@@ -3238,15 +3371,32 @@
           "query": {
             "assertion": {
               "boundary": {
+                "class": "unresolved",
                 "detail": {
-                  "equals": "no model for command \"glab\""
+                  "equals": "execution input unobserved: ResolverUnavailable"
                 },
-                "reason": "unmodeled_command"
+                "domains": {
+                  "all_of": [
+                    "artifact",
+                    "filesystem",
+                    "process",
+                    "environment",
+                    "network",
+                    "database",
+                    "container",
+                    "git",
+                    "cloud",
+                    "messaging",
+                    "system",
+                    "credential"
+                  ]
+                },
+                "reason": "unrecoverable_source"
               }
             },
             "schema_version": 2
           },
-          "class": "unmodeled",
+          "class": "unresolved",
           "domains": [
             "artifact",
             "filesystem",
@@ -3259,95 +3409,107 @@
             "cloud",
             "messaging",
             "system",
-            "credential",
-            "dataflow"
+            "credential"
+          ]
+        },
+        {
+          "query": {
+            "assertion": {
+              "boundary": {
+                "class": "unmodeled",
+                "detail": {
+                  "equals": "Group variable deletion does not accept an explicit environment scope"
+                },
+                "domains": {
+                  "all_of": [
+                    "network"
+                  ]
+                },
+                "provenance": "nonempty",
+                "reason": "unrecognized_arguments"
+              }
+            },
+            "schema_version": 2
+          },
+          "class": "unmodeled",
+          "domains": [
+            "network"
           ]
         }
       ],
       "coverage": {
         "artifact": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "cloud": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "container": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "credential": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "database": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "environment": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "filesystem": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "git": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "messaging": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "network": {
-          "level": "none",
           "gaps": [
             0,
             1
-          ]
+          ],
+          "level": "partial"
         },
         "process": {
-          "level": "partial",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "system": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         }
       }
     },
@@ -3372,15 +3534,32 @@
           "query": {
             "assertion": {
               "boundary": {
+                "class": "unresolved",
                 "detail": {
-                  "equals": "no model for command \"glab\""
+                  "equals": "execution input unobserved: ResolverUnavailable"
                 },
-                "reason": "unmodeled_command"
+                "domains": {
+                  "all_of": [
+                    "artifact",
+                    "filesystem",
+                    "process",
+                    "environment",
+                    "network",
+                    "database",
+                    "container",
+                    "git",
+                    "cloud",
+                    "messaging",
+                    "system",
+                    "credential"
+                  ]
+                },
+                "reason": "unrecoverable_source"
               }
             },
             "schema_version": 2
           },
-          "class": "unmodeled",
+          "class": "unresolved",
           "domains": [
             "artifact",
             "filesystem",
@@ -3393,95 +3572,110 @@
             "cloud",
             "messaging",
             "system",
-            "credential",
-            "dataflow"
+            "credential"
+          ]
+        },
+        {
+          "query": {
+            "assertion": {
+              "boundary": {
+                "class": "unmodeled",
+                "detail": {
+                  "equals": "Hosted deletion selector is outside the reviewed literal shape"
+                },
+                "domains": {
+                  "all_of": [
+                    "network",
+                    "git"
+                  ]
+                },
+                "provenance": "nonempty",
+                "reason": "unrecognized_arguments"
+              }
+            },
+            "schema_version": 2
+          },
+          "class": "unmodeled",
+          "domains": [
+            "network",
+            "git"
           ]
         }
       ],
       "coverage": {
         "artifact": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "cloud": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "container": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "credential": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "database": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "environment": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "filesystem": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "git": {
-          "level": "none",
           "gaps": [
             0,
             1
-          ]
+          ],
+          "level": "partial"
         },
         "messaging": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "network": {
-          "level": "none",
           "gaps": [
             0,
             1
-          ]
+          ],
+          "level": "partial"
         },
         "process": {
-          "level": "partial",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "system": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         }
       }
     },
@@ -4088,15 +4282,32 @@
           "query": {
             "assertion": {
               "boundary": {
+                "class": "unresolved",
                 "detail": {
-                  "equals": "no model for command \"glab\""
+                  "equals": "execution input unobserved: ResolverUnavailable"
                 },
-                "reason": "unmodeled_command"
+                "domains": {
+                  "all_of": [
+                    "artifact",
+                    "filesystem",
+                    "process",
+                    "environment",
+                    "network",
+                    "database",
+                    "container",
+                    "git",
+                    "cloud",
+                    "messaging",
+                    "system",
+                    "credential"
+                  ]
+                },
+                "reason": "unrecoverable_source"
               }
             },
             "schema_version": 2
           },
-          "class": "unmodeled",
+          "class": "unresolved",
           "domains": [
             "artifact",
             "filesystem",
@@ -4109,95 +4320,82 @@
             "cloud",
             "messaging",
             "system",
-            "credential",
-            "dataflow"
+            "credential"
           ]
         }
       ],
       "coverage": {
         "artifact": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "cloud": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "container": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "credential": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "database": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "environment": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "filesystem": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "git": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "messaging": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "network": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "process": {
-          "level": "partial",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "system": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         }
       }
     },
@@ -4225,15 +4423,32 @@
           "query": {
             "assertion": {
               "boundary": {
+                "class": "unresolved",
                 "detail": {
-                  "equals": "no model for command \"glab\""
+                  "equals": "execution input unobserved: ResolverUnavailable"
                 },
-                "reason": "unmodeled_command"
+                "domains": {
+                  "all_of": [
+                    "artifact",
+                    "filesystem",
+                    "process",
+                    "environment",
+                    "network",
+                    "database",
+                    "container",
+                    "git",
+                    "cloud",
+                    "messaging",
+                    "system",
+                    "credential"
+                  ]
+                },
+                "reason": "unrecoverable_source"
               }
             },
             "schema_version": 2
           },
-          "class": "unmodeled",
+          "class": "unresolved",
           "domains": [
             "artifact",
             "filesystem",
@@ -4246,95 +4461,82 @@
             "cloud",
             "messaging",
             "system",
-            "credential",
-            "dataflow"
+            "credential"
           ]
         }
       ],
       "coverage": {
         "artifact": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "cloud": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "container": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "credential": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "database": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "environment": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "filesystem": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "git": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "messaging": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "network": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "process": {
-          "level": "partial",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "system": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         }
       }
     },
@@ -4362,15 +4564,32 @@
           "query": {
             "assertion": {
               "boundary": {
+                "class": "unresolved",
                 "detail": {
-                  "equals": "no model for command \"glab\""
+                  "equals": "execution input unobserved: ResolverUnavailable"
                 },
-                "reason": "unmodeled_command"
+                "domains": {
+                  "all_of": [
+                    "artifact",
+                    "filesystem",
+                    "process",
+                    "environment",
+                    "network",
+                    "database",
+                    "container",
+                    "git",
+                    "cloud",
+                    "messaging",
+                    "system",
+                    "credential"
+                  ]
+                },
+                "reason": "unrecoverable_source"
               }
             },
             "schema_version": 2
           },
-          "class": "unmodeled",
+          "class": "unresolved",
           "domains": [
             "artifact",
             "filesystem",
@@ -4383,95 +4602,82 @@
             "cloud",
             "messaging",
             "system",
-            "credential",
-            "dataflow"
+            "credential"
           ]
         }
       ],
       "coverage": {
         "artifact": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "cloud": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "container": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "credential": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "database": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "environment": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "filesystem": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "git": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "messaging": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "network": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "process": {
-          "level": "partial",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "system": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         }
       }
     },
@@ -4499,15 +4705,32 @@
           "query": {
             "assertion": {
               "boundary": {
+                "class": "unresolved",
                 "detail": {
-                  "equals": "no model for command \"glab\""
+                  "equals": "execution input unobserved: ResolverUnavailable"
                 },
-                "reason": "unmodeled_command"
+                "domains": {
+                  "all_of": [
+                    "artifact",
+                    "filesystem",
+                    "process",
+                    "environment",
+                    "network",
+                    "database",
+                    "container",
+                    "git",
+                    "cloud",
+                    "messaging",
+                    "system",
+                    "credential"
+                  ]
+                },
+                "reason": "unrecoverable_source"
               }
             },
             "schema_version": 2
           },
-          "class": "unmodeled",
+          "class": "unresolved",
           "domains": [
             "artifact",
             "filesystem",
@@ -4520,95 +4743,82 @@
             "cloud",
             "messaging",
             "system",
-            "credential",
-            "dataflow"
+            "credential"
           ]
         }
       ],
       "coverage": {
         "artifact": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "cloud": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "container": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "credential": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "database": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "environment": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "filesystem": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "git": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "messaging": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "network": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "process": {
-          "level": "partial",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "system": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         }
       }
     },
@@ -4636,15 +4846,32 @@
           "query": {
             "assertion": {
               "boundary": {
+                "class": "unresolved",
                 "detail": {
-                  "equals": "no model for command \"glab\""
+                  "equals": "execution input unobserved: ResolverUnavailable"
                 },
-                "reason": "unmodeled_command"
+                "domains": {
+                  "all_of": [
+                    "artifact",
+                    "filesystem",
+                    "process",
+                    "environment",
+                    "network",
+                    "database",
+                    "container",
+                    "git",
+                    "cloud",
+                    "messaging",
+                    "system",
+                    "credential"
+                  ]
+                },
+                "reason": "unrecoverable_source"
               }
             },
             "schema_version": 2
           },
-          "class": "unmodeled",
+          "class": "unresolved",
           "domains": [
             "artifact",
             "filesystem",
@@ -4657,95 +4884,82 @@
             "cloud",
             "messaging",
             "system",
-            "credential",
-            "dataflow"
+            "credential"
           ]
         }
       ],
       "coverage": {
         "artifact": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "cloud": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "container": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "credential": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "database": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "environment": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "filesystem": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "git": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "messaging": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "network": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "process": {
-          "level": "partial",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "system": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         }
       }
     },
@@ -4773,15 +4987,32 @@
           "query": {
             "assertion": {
               "boundary": {
+                "class": "unresolved",
                 "detail": {
-                  "equals": "no model for command \"glab\""
+                  "equals": "execution input unobserved: ResolverUnavailable"
                 },
-                "reason": "unmodeled_command"
+                "domains": {
+                  "all_of": [
+                    "artifact",
+                    "filesystem",
+                    "process",
+                    "environment",
+                    "network",
+                    "database",
+                    "container",
+                    "git",
+                    "cloud",
+                    "messaging",
+                    "system",
+                    "credential"
+                  ]
+                },
+                "reason": "unrecoverable_source"
               }
             },
             "schema_version": 2
           },
-          "class": "unmodeled",
+          "class": "unresolved",
           "domains": [
             "artifact",
             "filesystem",
@@ -4794,95 +5025,82 @@
             "cloud",
             "messaging",
             "system",
-            "credential",
-            "dataflow"
+            "credential"
           ]
         }
       ],
       "coverage": {
         "artifact": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "cloud": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "container": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "credential": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "database": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "environment": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "filesystem": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "git": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "messaging": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "network": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "process": {
-          "level": "partial",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "system": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         }
       }
     },
@@ -4910,15 +5128,32 @@
           "query": {
             "assertion": {
               "boundary": {
+                "class": "unresolved",
                 "detail": {
-                  "equals": "no model for command \"glab\""
+                  "equals": "execution input unobserved: ResolverUnavailable"
                 },
-                "reason": "unmodeled_command"
+                "domains": {
+                  "all_of": [
+                    "artifact",
+                    "filesystem",
+                    "process",
+                    "environment",
+                    "network",
+                    "database",
+                    "container",
+                    "git",
+                    "cloud",
+                    "messaging",
+                    "system",
+                    "credential"
+                  ]
+                },
+                "reason": "unrecoverable_source"
               }
             },
             "schema_version": 2
           },
-          "class": "unmodeled",
+          "class": "unresolved",
           "domains": [
             "artifact",
             "filesystem",
@@ -4931,95 +5166,82 @@
             "cloud",
             "messaging",
             "system",
-            "credential",
-            "dataflow"
+            "credential"
           ]
         }
       ],
       "coverage": {
         "artifact": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "cloud": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "container": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "credential": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "database": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "environment": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "filesystem": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "git": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "messaging": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "network": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "process": {
-          "level": "partial",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "system": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         }
       }
     },
@@ -5047,15 +5269,32 @@
           "query": {
             "assertion": {
               "boundary": {
+                "class": "unresolved",
                 "detail": {
-                  "equals": "no model for command \"glab\""
+                  "equals": "execution input unobserved: ResolverUnavailable"
                 },
-                "reason": "unmodeled_command"
+                "domains": {
+                  "all_of": [
+                    "artifact",
+                    "filesystem",
+                    "process",
+                    "environment",
+                    "network",
+                    "database",
+                    "container",
+                    "git",
+                    "cloud",
+                    "messaging",
+                    "system",
+                    "credential"
+                  ]
+                },
+                "reason": "unrecoverable_source"
               }
             },
             "schema_version": 2
           },
-          "class": "unmodeled",
+          "class": "unresolved",
           "domains": [
             "artifact",
             "filesystem",
@@ -5068,95 +5307,82 @@
             "cloud",
             "messaging",
             "system",
-            "credential",
-            "dataflow"
+            "credential"
           ]
         }
       ],
       "coverage": {
         "artifact": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "cloud": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "container": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "credential": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "database": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "environment": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "filesystem": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "git": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "messaging": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "network": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "process": {
-          "level": "partial",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "system": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         }
       }
     },
@@ -5184,15 +5410,32 @@
           "query": {
             "assertion": {
               "boundary": {
+                "class": "unresolved",
                 "detail": {
-                  "equals": "no model for command \"glab\""
+                  "equals": "execution input unobserved: ResolverUnavailable"
                 },
-                "reason": "unmodeled_command"
+                "domains": {
+                  "all_of": [
+                    "artifact",
+                    "filesystem",
+                    "process",
+                    "environment",
+                    "network",
+                    "database",
+                    "container",
+                    "git",
+                    "cloud",
+                    "messaging",
+                    "system",
+                    "credential"
+                  ]
+                },
+                "reason": "unrecoverable_source"
               }
             },
             "schema_version": 2
           },
-          "class": "unmodeled",
+          "class": "unresolved",
           "domains": [
             "artifact",
             "filesystem",
@@ -5205,95 +5448,82 @@
             "cloud",
             "messaging",
             "system",
-            "credential",
-            "dataflow"
+            "credential"
           ]
         }
       ],
       "coverage": {
         "artifact": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "cloud": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "container": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "credential": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "database": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "environment": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "filesystem": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "git": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "messaging": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "network": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "process": {
-          "level": "partial",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "system": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         }
       }
     },

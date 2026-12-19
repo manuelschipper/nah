@@ -72,6 +72,7 @@ use crate::flow::ValueFlowStageWriter;
 use crate::lang::frontend::{Frontend, FrontendInput, ParseFailure, ParseOutcome, WalkOutcome};
 use crate::module_summary::ClassEntry;
 use crate::nest::Nest;
+use crate::nesting_budget::NESTING_BUDGET_STOP;
 use crate::summary::Summary;
 use crate::{ScopeKey, SemanticValue, ValueOrigin};
 
@@ -316,6 +317,7 @@ impl Frontend for PythonFrontend {
         file: &str,
         scope: crate::ScopeKey,
         _value_limits: crate::ValueLimits,
+        _nesting: &crate::nesting_budget::NestingBudget,
     ) -> crate::module_summary::ModuleSummary {
         summary::summarize_ast(source, ast, file, scope)
     }
@@ -795,6 +797,23 @@ impl PythonWalker<'_, '_> {
         }
         self.nodes_left -= 1;
         true
+    }
+
+    /// The nesting budget shared across execution levels has no room for
+    /// another statement frame: a nesting-limit refusal, recorded once.
+    fn nesting_budget_stop(&mut self) {
+        if std::mem::replace(&mut self.node_budget_hit, true) {
+            return;
+        }
+        self.builder.note_nesting_limit();
+        python_boundary(
+            self.builder,
+            self.scope,
+            BoundaryReason::PARTIAL_ANALYSIS,
+            BoundaryClass::Limit,
+            None,
+            Some(NESTING_BUDGET_STOP.to_string()),
+        );
     }
 
     fn partial_walk(&mut self) {

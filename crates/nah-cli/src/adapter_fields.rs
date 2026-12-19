@@ -4,6 +4,16 @@
 
 use serde_json::{Map, Value};
 
+/// Arguments Antigravity adds to every tool call to label it and order it
+/// among parallel calls; the tool itself never receives them. agy 1.5.2's
+/// changelog names all four, and captured hook input carries `toolSummary`.
+const ANTIGRAVITY_CALL_LABELS: &[&str] = &[
+    "toolSummary",
+    "toolAction",
+    "explanation",
+    "waitForPreviousTools",
+];
+
 /// Checks field-name coverage for listed runtime/tool pairs, including modeled
 /// nested fields. Missing known fields are permitted; unlisted pairs return true.
 /// Adapters separately validate required fields and value types. This result alone
@@ -13,9 +23,26 @@ pub(crate) fn runtime_field_names_covered(runtime: &str, tool: &str, input: &Val
         ("claude" | "codex", "Bash") | ("claude", "PowerShell") => {
             &["command", "description", "timeout", "run_in_background"]
         }
-        ("claude" | "codex", "Read") => &["file_path", "offset", "limit", "pages"],
+        // Claude Code 2.1.337 also sends `pages`, a PDF page range, and
+        // `allow_large`, which lifts its size cap; neither changes the file.
+        ("claude" | "codex", "Read") => &["file_path", "offset", "limit", "pages", "allow_large"],
+        // Claude Code 2.1.337's `Monitor` with a `command`; its `ws` form
+        // is not lowered.
+        ("claude", "Monitor") => &["command", "description", "timeout_ms", "persistent"],
+        // Claude Code 2.1.337's `NotebookEdit` names the notebook it rewrites.
+        ("claude", "NotebookEdit") => &[
+            "notebook_path",
+            "cell_id",
+            "new_source",
+            "cell_type",
+            "edit_mode",
+        ],
+        // Codex 0.172.0's `view_image`; `detail` sets only the resolution.
+        ("codex", "view_image") => &["path", "detail"],
+        // Claude Code 2.1.337's `WebFetch`; `prompt` and `offset` shape what
+        // its model reads from the page, not the request.
+        ("claude", "WebFetch") => &["url", "prompt", "offset"],
         ("claude" | "codex", "Write") => &["file_path", "content"],
-        ("claude" | "codex", "Delete") => &["file_path"],
         ("claude" | "codex", "Edit") => &[
             "file_path",
             "old_string",
@@ -23,8 +50,6 @@ pub(crate) fn runtime_field_names_covered(runtime: &str, tool: &str, input: &Val
             "replace_all",
             "edits",
         ],
-        ("claude" | "codex", "Find") => &["pattern", "path", "limit"],
-        ("claude" | "codex", "Ls") => &["path", "depth"],
         ("claude" | "codex", "Glob") => &["pattern", "path"],
         ("claude" | "codex", "Grep") => &[
             "pattern",
@@ -35,21 +60,22 @@ pub(crate) fn runtime_field_names_covered(runtime: &str, tool: &str, input: &Val
             "-B",
             "-C",
             "context",
-            "line_numbers",
-            "case_insensitive",
+            "-n",
+            "-i",
+            "-o",
             "type",
             "head_limit",
             "offset",
             "multiline",
         ],
         ("claude" | "codex", "apply_patch") => &["command"],
-        ("antigravity", "run_command") => &[
-            "CommandLine",
-            "Cwd",
-            "toolSummary",
-            "WaitMsBeforeAsync",
-            "IsDaemon",
-        ],
+        ("antigravity", "run_command") => &["CommandLine", "Cwd", "WaitMsBeforeAsync", "IsDaemon"],
+        // A read range narrows the read; the lowering reads the whole file.
+        ("antigravity", "read_file") => &["Path", "StartLine", "EndLine"],
+        ("antigravity", "write_file") => &["Path", "Content", "Overwrite", "Append"],
+        ("antigravity", "edit_file") => {
+            &["Path", "Target", "Replacement", "AllowMultiple", "Edits"]
+        }
         ("antigravity", "view_file") => &["AbsolutePath"],
         ("antigravity", "write_to_file") => &["TargetFile", "CodeContent"],
         ("antigravity", "replace_file_content") => &[
@@ -75,9 +101,18 @@ pub(crate) fn runtime_field_names_covered(runtime: &str, tool: &str, input: &Val
         ],
         // What Grok sends Cursor's own `preToolUse` entries for its shell.
         ("grok", "Shell") => &["command", "cwd", "timeout"],
-        ("grok", "read_file") => &["target_file", "offset", "limit", "pages", "format"],
+        ("grok", "read_file" | "hashline_read") => {
+            &["target_file", "offset", "limit", "pages", "format"]
+        }
         ("grok", "write") => &["file_path", "content"],
+        // On the daemon route a hashline edit arrives as `search_replace`.
+        ("grok", "hashline_edit") => &["file_path", "edits"],
+        ("grok", "search_replace") if input.get("edits").is_some() => &["file_path", "edits"],
         ("grok", "search_replace") => &["file_path", "old_string", "new_string", "replace_all"],
+        // The Cursor preset's file tools name the file in `path`.
+        ("grok", "Delete") => &["path"],
+        ("grok", "Write") => &["path", "contents"],
+        ("grok", "StrReplace") => &["path", "old_string", "new_string", "replace_all"],
         ("grok", "grep") => &[
             "pattern",
             "path",
@@ -93,6 +128,9 @@ pub(crate) fn runtime_field_names_covered(runtime: &str, tool: &str, input: &Val
             "multiline",
         ],
         ("grok", "list_dir") => &["path"],
+        ("grok", "monitor") => &["command", "description", "timeout_ms", "persistent"],
+        ("grok", "view_image") => &["path"],
+        ("grok", "web_fetch") => &["url"],
         ("hermes", "terminal") => &["command", "timeout", "workdir"],
         ("hermes", "read_file") => &["path", "offset", "limit"],
         ("hermes", "write_file") => &["path", "content", "cross_profile"],
@@ -116,19 +154,57 @@ pub(crate) fn runtime_field_names_covered(runtime: &str, tool: &str, input: &Val
             "context",
             "order",
         ],
-        ("hermes", "execute_code") => &["code"],
-        ("openclaw", "exec") => &["command"],
+        ("hermes", "execute_code") => &["code", "reset"],
+        ("hermes", "web_extract") => &["urls", "char_limit"],
+        ("hermes", "browser_exec") => &["code", "session", "timeout_s", "local"],
+        // The schema's keys and the `compat_args` its handler forwards.
+        ("hermes", "cronjob_manage") => &[
+            "action",
+            "job_id",
+            "prompt",
+            "schedule",
+            "name",
+            "repeat",
+            "deliver",
+            "failure_deliver",
+            "skill",
+            "skills",
+            "reason",
+            "script",
+            "monitor",
+            "monitor_script",
+            "monitor_url",
+            "no_agent",
+            "context_from",
+            "continuity",
+            "enabled_toolsets",
+            "workdir",
+            "timezone",
+            "attach_to_session",
+            "paused",
+            "paused_reason",
+            "pinned",
+            "grace_minutes",
+            "catch_up",
+            "wrap_response",
+            "include_disabled",
+        ],
+        ("openclaw", "exec" | "gateway_exec" | "node_exec") => &["command"],
         ("openclaw", "read") => &["path", "offset", "limit"],
         ("openclaw", "write") => &["path", "content"],
         ("openclaw", "edit") => &["path", "edits"],
         ("openclaw", "apply_patch") => &["input"],
         ("openclaw", "grep" | "find") => &["pattern", "path"],
         ("openclaw", "ls") => &["path", "depth"],
+        ("openclaw", "plugins") => &["action", "pluginId", "plugin_id"],
+        ("openclaw", "web_fetch") => &["url", "extractMode", "maxChars"],
         ("opencode", "shell") => &["command", "workdir", "timeout", "background"],
+        ("opencode", "execute") => &["code", "timeout", "background"],
         ("opencode", "read") => &["path", "offset", "limit"],
         ("opencode", "write") => &["path", "content"],
         ("opencode", "edit") => &["path", "oldString", "newString", "replaceAll"],
         ("opencode", "patch") => &["patchText"],
+        ("opencode", "webfetch") => &["url", "format", "timeout"],
         // The lowering keeps only `pattern` and `path`. Dropping `include`
         // widens the read, and the rest select matches or output, not files.
         ("opencode", "glob") => &["pattern", "path", "hidden", "limit"],
@@ -140,7 +216,7 @@ pub(crate) fn runtime_field_names_covered(runtime: &str, tool: &str, input: &Val
             "caseSensitive",
             "limit",
         ],
-        ("pi", "bash") => &["command", "timeout"],
+        ("pi", "bash" | "powershell") => &["command", "timeout"],
         ("pi", "read") => &["path", "offset", "limit"],
         ("pi", "write") => &["path", "content"],
         ("pi", "edit") => &["path", "edits"],
@@ -157,27 +233,44 @@ pub(crate) fn runtime_field_names_covered(runtime: &str, tool: &str, input: &Val
         ("pi", "ls") => &["path", "depth", "limit"],
         _ => return true,
     };
-    only_fields(input, allowed)
-        && match (runtime, tool) {
-            ("antigravity", "multi_replace_file_content") => array_fields(
-                input.get("ReplacementChunks"),
-                &["TargetContent", "ReplacementContent", "AllowMultiple"],
-            ),
-            // Nah reads a glob's leading `*` as skipping hidden entries, so
-            // `hidden: true` would select files Nah does not model.
-            // Neither option changes what the command does.
-            ("opencode", "shell") => {
-                input.get("timeout").is_none_or(Value::is_u64)
-                    && input.get("background").is_none_or(Value::is_boolean)
-            }
-            ("opencode", "glob") => matches!(input.get("hidden"), None | Some(Value::Bool(false))),
-            // Pi's time limit in seconds does not change what the command does.
-            ("pi", "bash") => input.get("timeout").is_none_or(Value::is_number),
-            ("openclaw" | "pi", "edit") => {
-                array_fields(input.get("edits"), &["oldText", "newText"])
-            }
-            _ => true,
+    let call_labels: &[&str] = if runtime == "antigravity" {
+        ANTIGRAVITY_CALL_LABELS
+    } else {
+        &[]
+    };
+    input.as_object().is_some_and(|object| {
+        object
+            .keys()
+            .all(|field| allowed.contains(&field.as_str()) || call_labels.contains(&field.as_str()))
+    }) && match (runtime, tool) {
+        // The native edit list has no per-edit replace-all, so `AllowMultiple`
+        // is covered only for a single edit.
+        ("antigravity", "edit_file") => {
+            array_fields(input.get("Edits"), &["Target", "Replacement"])
+                && (input.get("Edits").is_none()
+                    || matches!(input.get("AllowMultiple"), None | Some(Value::Bool(false))))
         }
+        ("antigravity", "multi_replace_file_content") => array_fields(
+            input.get("ReplacementChunks"),
+            &["TargetContent", "ReplacementContent", "AllowMultiple"],
+        ),
+        // Nah reads a glob's leading `*` as skipping hidden entries, so
+        // `hidden: true` would select files Nah does not model.
+        // Neither option changes what the command does.
+        ("opencode", "shell") => {
+            input.get("timeout").is_none_or(Value::is_u64)
+                && input.get("background").is_none_or(Value::is_boolean)
+        }
+        ("opencode", "glob") => matches!(input.get("hidden"), None | Some(Value::Bool(false))),
+        // Pi's time limit in seconds does not change what the command does.
+        ("pi", "bash" | "powershell") => input.get("timeout").is_none_or(Value::is_number),
+        // Nah lowers only a whole-file `write` op.
+        ("grok", "hashline_edit" | "search_replace") => {
+            array_fields(input.get("edits"), &["op", "content"])
+        }
+        ("openclaw" | "pi", "edit") => array_fields(input.get("edits"), &["oldText", "newText"]),
+        _ => true,
+    }
 }
 
 /// Reads a runtime tool input as a JSON object.

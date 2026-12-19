@@ -172,9 +172,23 @@ fn declared_beneath<'a>(
     directory: &str,
     declared: impl Iterator<Item = (bool, PathKind, &'a str)>,
 ) -> impl Iterator<Item = (&'a str, PathKind)> {
+    let bytes = directory.as_bytes();
+    let windows = bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
+    let directory = if windows {
+        directory.replace('\\', "/")
+    } else {
+        directory.to_owned()
+    };
     let prefix = format!("{}/", directory.trim_end_matches('/'));
     declared.filter_map(move |(exists, kind, path)| {
-        let below = path.strip_prefix(&prefix)?;
+        let folded;
+        let candidate = if windows {
+            folded = path.replace('\\', "/");
+            folded.as_str()
+        } else {
+            path
+        };
+        let below = candidate.strip_prefix(&prefix)?;
         (exists
             && kind != PathKind::Missing
             && below

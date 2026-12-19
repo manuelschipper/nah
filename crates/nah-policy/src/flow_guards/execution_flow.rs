@@ -2,6 +2,7 @@
 
 use effinterp_matcher::{
     Assertion, ByteFlowEdgeKind, ConditionPredicate, EffectRelationship, Endpoint, Query, Selector,
+    Traversal,
 };
 use nah_proto::effects::Domain;
 
@@ -72,6 +73,15 @@ pub(super) fn same_call_effect(binding: &str, selector: Selector) -> Assertion {
 /// `exec-obfuscated`'s, so its execution is not a sink here; the engine states
 /// one code execution per encoded invocation, which is what `sink` binds.
 pub(super) fn reaches_execution(condition: ConditionPredicate) -> Assertion {
+    reaches_execution_avoiding(condition, None)
+}
+
+/// [`reaches_execution`] along routes that never pass through an effect
+/// `avoiding` selects.
+pub(super) fn reaches_execution_avoiding(
+    condition: ConditionPredicate,
+    avoiding: Option<Selector>,
+) -> Assertion {
     let mut sink = execution_input();
     sink.condition = Some(condition);
     bind_flow_effect(
@@ -82,7 +92,7 @@ pub(super) fn reaches_execution(condition: ConditionPredicate) -> Assertion {
                 Assertion::Not {
                     assertion: Box::new(same_call_effect(SINK, encoded_execution())),
                 },
-                execution_byte_flow(),
+                execution_byte_flow(avoiding),
             ],
         },
     )
@@ -96,12 +106,12 @@ pub(super) fn reaches_project_execution() -> Assertion {
             "process.code_execution",
             vec![string_attr("source", "project")],
         )),
-        execution_byte_flow(),
+        execution_byte_flow(None),
     )
 }
 
-fn execution_byte_flow() -> Assertion {
-    byte_flow_assertion(
+fn execution_byte_flow(avoiding: Option<Selector>) -> Assertion {
+    let mut flow = byte_flow_assertion(
         Endpoint::EffectBinding {
             name: SOURCE.into(),
         },
@@ -113,5 +123,15 @@ fn execution_byte_flow() -> Assertion {
             ByteFlowEdgeKind::Alias,
             ByteFlowEdgeKind::StateTransition,
         ],
-    )
+    );
+    if let Assertion::Flow {
+        traversal: Traversal::ByteFlow {
+            avoiding: avoided, ..
+        },
+        ..
+    } = &mut flow
+    {
+        *avoided = avoiding.map(Box::new);
+    }
+    flow
 }

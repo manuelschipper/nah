@@ -58,7 +58,7 @@ pub(super) fn walk_js_program<'a>(
     let global_require_spans = module_load::global_require_spans(&semantic);
     let throws_reject = throws_reject(program, input.source);
     let _process_aliases = resolve::JsProcessAliases::enter(process_references.clone());
-    let runtime = JsRuntime::launched_by(builder.launching_command());
+    let runtime = JsRuntime::of_current_execution(builder, nest.context);
     // Node's explicit ES module files/package scopes and inline ESM have
     // no CommonJS globals. Deno eval is also ESM, although a file may be CommonJS.
     let inline = nest
@@ -115,6 +115,7 @@ pub(super) fn walk_js_program<'a>(
         ),
         require_shadowed,
         loaded_literals: module_loads.loaded_literals.clone(),
+        bound_require_spans: module_load::bound_require_spans(&semantic),
         global_process_spans: process_references
             .iter()
             .map(|(span, _)| *span)
@@ -135,6 +136,7 @@ pub(super) fn walk_js_program<'a>(
         ..Bindings::default()
     };
     bindings.visit_program(program);
+    resolve::bind_js_local_references(&semantic, &mut bindings);
     bindings.guards = js_guard_regions(program, input.source, throws_reject, &bindings);
     bindings.dynamic_imports = resolve::JsDynamicImportFacts::collect(program);
     let _literal_environment = resolve::JsLiteralEnvironmentScope::enter(

@@ -1,7 +1,7 @@
 use nah_proto::ctx::Platform;
 use nah_proto::effinterp_proto::{
-    Effect, ExecutionNodeRef, FsEntryKind, PathPlatform, Plan, ResourceExpr, ResourceIdentity,
-    ResourcePattern, Subject, fold_fs_join, is_absolute_path,
+    AttrValue, Effect, ExecutionNodeRef, FsEntryKind, PathPlatform, Plan, ResourceExpr,
+    ResourceIdentity, ResourcePattern, Subject, fold_fs_join, is_absolute_path,
 };
 use nah_proto::guard_host::GuardHostFacts;
 use nah_proto::labels::lexical_path::{PathIdentity, fold_path_spelling};
@@ -110,9 +110,12 @@ pub(super) fn unresolved_write_from_git_directory(
 /// (`dir/*`, where a moved or extracted entry lands) or subtree (`dir/**`, or
 /// a tool's environment such as `node_modules`), unless `dir` is a Git
 /// directory or lies under one's hooks or the configured hook directory,
-/// or the subtree reaches the call's repository (`reaches_repository_top`);
-/// and a path under the home or temp directory, or a `mktemp` name there,
-/// whose spelled rest provably avoids them; and a shell descriptor
+/// or the subtree reaches the call's repository (`reaches_repository_top`),
+/// and some of its entries (`dir/run-*.log`, `entries_parent`) on the same
+/// terms; a path under the home or temp directory, or a `mktemp` name
+/// there, whose spelled rest provably avoids them; a name the same
+/// execution created fresh, or a path below it (`at_or_below_fresh_name`);
+/// and a shell descriptor
 /// (`/dev/fd/<n>`), whose file its own redirect names. An archive's subtree
 /// can still plant a new repository, bare or nested, with hooks of its own;
 /// that is left to the rules on what downloads and archives bring in.
@@ -127,12 +130,15 @@ pub(super) fn may_name_code_path(
             pattern: ResourcePattern::FsPath { glob, narrowing },
         } => {
             let subtree = glob.strip_suffix("/**");
-            let root = subtree.or_else(|| glob.strip_suffix("/*")).unwrap_or(glob);
+            let root = subtree
+                .or_else(|| glob.strip_suffix("/*"))
+                .or_else(|| entries_parent(glob))
+                .unwrap_or(glob);
             // A selection that leaves regular files out (`find . -type d`)
             // writes no hook or config file in the subtree.
             let writes_files =
                 narrowing.kinds.is_empty() || narrowing.kinds.contains(&FsEntryKind::File);
-            root.contains(['*', '?', '[', '{', '(', '\\'])
+            root.contains(GLOB_METACHARACTERS)
                 || names_code_path(plan, host, root)
                 || names_code_path(plan, host, &format!("{root}/hooks"))
                 || in_hook_directory(host, root)
@@ -149,6 +155,17 @@ pub(super) fn may_name_code_path(
                 matches!(&plan.execution_graph.nodes[execution.0 as usize].subject,
                     Subject::Source { language, .. } if language == "python")
             });
+            if execution.is_some_and(|execution| {
+                at_or_below_fresh_name(
+                    plan,
+                    parts,
+                    execution,
+                    host.platform(),
+                    concrete_parts_are_segments,
+                )
+            }) {
+                return false;
+            }
             if let Some((prefix, can_extend_component)) =
                 joined_write_prefix(parts, host.platform(), concrete_parts_are_segments)
             {
@@ -216,6 +233,213 @@ pub(super) fn may_name_code_path(
         }
         _ => false,
     }
+}
+
+/// The folder whose entries a glob selects when its wildcards all lie in its
+/// last component (`dir/run-*.log`): a subset of what `dir/*` selects, so
+/// it is judged as `dir/*` is. A glob with a wildcard in a directory, or
+/// with `**`, selects through folders nah has not observed and gets none.
+fn entries_parent(glob: &str) -> Option<&str> {
+    let (parent, name) = glob.rsplit_once('/')?;
+    (!parent.is_empty()
+        && !parent.contains(GLOB_METACHARACTERS)
+        && !name.contains("**")
+        && name.contains(GLOB_METACHARACTERS))
+    .then_some(parent)
+}
+
+/// The characters that make a pattern component select more than its own
+/// spelling.
+const GLOB_METACHARACTERS: [char; 6] = ['*', '?', '[', '{', '(', '\\'];
+
+/// Whether a joined path names what `execution` created under a fresh name
+/// (`fresh_name`: `tempfile.mkdtemp`, `mkstemp`, `mktemp -d`), which no
+/// earlier file, hook or link held, or an entry below it. Git runs hooks
+/// and reads config only under names it fixes, which a generated name never
+/// is. The joined path must be the create's own resource, or begin with it
+/// and continue with spelled components that name no Git directory,
+/// `hooks` or `config` and do not climb out (`..`). Nothing else the same
+/// execution does may make the path lead elsewhere (`may_redirect`). A
+/// fresh name stands for every name its spelling may take, so two
+/// `mkdtemp` folders count as one.
+fn at_or_below_fresh_name(
+    plan: &Plan,
+    parts: &[ResourceExpr],
+    execution: ExecutionNodeRef,
+    platform: Platform,
+    concrete_parts_are_segments: bool,
+) -> bool {
+    let set =
+        |effect: &Effect, name: &str| effect.attributes.get(name) == Some(&AttrValue::Bool(true));
+    let Some((folder, entry)) = plan.effects.iter().find_map(|created| {
+        if created.operation.as_str() != "filesystem.create"
+            || created.execution != execution
+            || !set(created, "fresh_name")
+        {
+            return None;
+        }
+        let folder = match &created.resource {
+            ResourceExpr::Join { parts } => spelled(parts),
+            resource => vec![resource.clone()],
+        };
+        match placement(parts, &folder, platform, concrete_parts_are_segments) {
+            Placement::Below(entry) => Some((folder, entry)),
+            Placement::Elsewhere | Placement::Unknown => None,
+        }
+    }) else {
+        return false;
+    };
+    if entry.iter().any(|component| {
+        component == ".."
+            || component == "hooks"
+            || component == "config"
+            || component.ends_with(".git")
+    }) {
+        return false;
+    }
+    !plan.effects.iter().any(|effect| {
+        effect.realm.is_host()
+            && effect.execution == execution
+            && may_redirect(
+                effect,
+                &entry,
+                placement(
+                    match &effect.resource {
+                        ResourceExpr::Join { parts } => parts,
+                        resource => std::slice::from_ref(resource),
+                    },
+                    &folder,
+                    platform,
+                    concrete_parts_are_segments,
+                ),
+            )
+    })
+}
+
+/// Whether `effect` may make the entry spelled `entry` below a fresh name
+/// lead somewhere else, given where its own resource lies (`placed`). A move
+/// can carry a link anywhere, so any move counts. A symbolic link at or
+/// above the entry redirects it, and a create the plan does not mark as a
+/// folder may be a hard link (which reads as a plain create) at the entry
+/// itself. A copy that does not write content of its own, such as
+/// `shutil.copy` or a tree copy, may bring a link: one into a folder above
+/// the entry, or a recursive one whose destination is unknown, counts. A
+/// create or copy whose place below the fresh name is unknown counts.
+fn may_redirect(effect: &Effect, entry: &[String], placed: Placement) -> bool {
+    let set = |name: &str| effect.attributes.get(name) == Some(&AttrValue::Bool(true));
+    let above = |placed: &[String], proper: bool| {
+        entry.starts_with(placed) && (!proper || placed.len() < entry.len())
+    };
+    match effect.operation.as_str() {
+        "filesystem.move" => true,
+        "filesystem.create" if set("symlink") => match placed {
+            Placement::Below(placed) => above(&placed, false),
+            Placement::Elsewhere => false,
+            Placement::Unknown => true,
+        },
+        "filesystem.create" if set("fresh_name") || set("parents") || set("directory") => false,
+        "filesystem.create" => match placed {
+            Placement::Below(placed) => placed == entry,
+            Placement::Elsewhere => false,
+            Placement::Unknown => true,
+        },
+        "filesystem.write"
+            if set("recursive")
+                || effect.attributes.contains_key("disclosure")
+                    && !set("truncate")
+                    && !set("written_from_subject") =>
+        {
+            match placed {
+                Placement::Below(placed) => above(&placed, true),
+                Placement::Elsewhere => false,
+                Placement::Unknown => set("recursive"),
+            }
+        }
+        _ => false,
+    }
+}
+
+/// Where a joined resource lies relative to a fresh name's `folder` parts.
+enum Placement {
+    /// At the fresh name (no components) or below it, with the spelled,
+    /// lowercased components below it.
+    Below(Vec<String>),
+    /// A path spelled in full, which cannot hold a generated name.
+    Elsewhere,
+    /// A computed path that may lie anywhere.
+    Unknown,
+}
+
+fn placement(
+    parts: &[ResourceExpr],
+    folder: &[ResourceExpr],
+    platform: Platform,
+    concrete_parts_are_segments: bool,
+) -> Placement {
+    let parts = spelled(parts);
+    let Some(rest) = parts.strip_prefix(folder) else {
+        return if parts.iter().all(|part| {
+            matches!(
+                part,
+                ResourceExpr::Concrete {
+                    identity: ResourceIdentity::FsPath { .. }
+                } | ResourceExpr::Literal { .. }
+            )
+        }) {
+            Placement::Elsewhere
+        } else {
+            Placement::Unknown
+        };
+    };
+    entry_components(rest, platform, concrete_parts_are_segments)
+        .map_or(Placement::Unknown, Placement::Below)
+}
+
+/// The parts of a join without empty text, which an f-string puts around
+/// its values and which spells nothing.
+fn spelled(parts: &[ResourceExpr]) -> Vec<ResourceExpr> {
+    parts
+        .iter()
+        .filter(|part| !matches!(part, ResourceExpr::Literal { value } if value.is_empty()))
+        .cloned()
+        .collect()
+}
+
+/// The lowercased components the parts after a fresh name spell below it,
+/// or None when a part is computed or the text does not start a new
+/// component (it would rename the fresh name itself).
+fn entry_components(
+    rest: &[ResourceExpr],
+    platform: Platform,
+    concrete_parts_are_segments: bool,
+) -> Option<Vec<String>> {
+    let separator = |c| c == '/' || platform == Platform::Windows && c == '\\';
+    let mut text = String::new();
+    for part in rest {
+        match part {
+            // A Python path segment is a component of its own.
+            ResourceExpr::Concrete {
+                identity: ResourceIdentity::FsPath { path },
+            } if concrete_parts_are_segments => {
+                text.push('/');
+                text.push_str(path);
+            }
+            ResourceExpr::Concrete {
+                identity: ResourceIdentity::FsPath { path },
+            } => text.push_str(path),
+            ResourceExpr::Literal { value } => text.push_str(value),
+            _ => return None,
+        }
+    }
+    if !text.is_empty() && !text.starts_with(separator) {
+        return None;
+    }
+    Some(
+        text.split(separator)
+            .filter(|component| !component.is_empty() && *component != ".")
+            .map(str::to_ascii_lowercase)
+            .collect(),
+    )
 }
 
 /// The fixed prefix before a computed name. A spelled separator or path

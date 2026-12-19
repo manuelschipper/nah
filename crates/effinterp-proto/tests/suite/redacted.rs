@@ -5,6 +5,8 @@ use effinterp_proto::*;
 use serde_json::{Value, json};
 use std::{fs, path::PathBuf};
 
+use super::effect_edits::{copy_effects_into_interactions, restamp_edited_effects};
+
 fn fixtures(directory: &str) -> Vec<PathBuf> {
     let mut paths: Vec<_> = fs::read_dir(
         PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -104,7 +106,7 @@ fn validate_redacted_rejects() {
         "selections".into(),
         AttrValue::List(vec![AttrValue::String("/SECRET_PATH".into())]),
     );
-    plan.stamp_effect_ids().unwrap();
+    restamp_edited_effects(&mut plan);
     let view = redact_plan(&plan);
     validate_redacted(&view).unwrap();
     assert!(!canonical_json(&view).contains("SECRET_PATH"));
@@ -209,7 +211,7 @@ fn condition_source_evidence_is_always_digested() {
         .expect("causality detail required")
         .edges[0]
         .condition = Some(condition.clone());
-    plan.stamp_effect_ids().unwrap();
+    restamp_edited_effects(&mut plan);
     let view = redact_plan(&plan);
     validate_redacted(&view).unwrap();
     let redacted = view.effects[0].condition.as_ref().unwrap();
@@ -218,18 +220,7 @@ fn condition_source_evidence_is_always_digested() {
     let bytes = canonical_json(&view);
     assert!(!bytes.contains("SECRET_PREDICATE"));
     assert!(!bytes.contains("SECRET_PATH"));
-    plan.causality
-        .graph
-        .as_mut()
-        .expect("causality detail required")
-        .nodes
-        .clear();
-    plan.causality
-        .graph
-        .as_mut()
-        .expect("causality detail required")
-        .edges
-        .clear();
+    plan.causality.graph = None;
     let minimal = redact_plan(&plan);
     validate_redacted(&minimal).unwrap();
     assert_eq!(
@@ -293,6 +284,7 @@ fn infrastructure_and_source_input_redact_and_validate() {
     for identity in identities {
         let mut plan = plan();
         plan.effects[0].resource = ResourceExpr::Concrete { identity };
+        copy_effects_into_interactions(&mut plan);
         let content_digest = canonical_hash(&"private-content");
         plan.provenance.push(ProvenanceNode {
             kind: ProvenanceKind::SourceInput {

@@ -1,8 +1,10 @@
 {
   "decision": {
+    "cause": null,
     "coverage": "full",
     "policy_attributions": [],
     "reason": "no guard blocked this call",
+    "rules": [],
     "verdict": "delegate"
   },
   "failures": [],

@@ -187,199 +187,200 @@ fn cryptsetup_golden_pins_plan_protocol_serialization() {
     assert_eq!(
         actual.as_bytes(),
         include_bytes!("../fixtures/model_equivalence/cryptsetup.json"),
-        "this byte comparison pins effinterp/plan/v1 serialization, not model semantics"
+        "this byte comparison pins effinterp/plan/v2 serialization, not model semantics"
     );
 }
 
 // Plans from target 628908ab (before the scanner refactor) catch symbolic options
 // being discarded or resolved and separators shifting operands (QA-251-1/2).
-// Model provenance hashes are repinned when the bundled declaration document changes.
+// Model provenance hashes are repinned when the bundled declaration document
+// changes, and every hash when the plan schema version does.
 #[test]
 fn argument_scanning_preserves_canonical_plans() {
     let cases = [
         (
             r#"sudo -u"$U" rm -rf /x"#,
-            "530554e063e193add35677b919c3f23275c3c1fe1e7ac97c166fb7787ff234ae",
+            "f499655a796aaf368f7e7632decb00231637bd55cef9b47c61f72782dc0a1828",
         ),
         (
             r#"sudo --userx rm /x"#,
             // Bare target selection also records the unread sudoers policy.
-            "6ac1b3c9b1b07c87a45e0607d86d5790e810c3efdd6677865df37fc5063736a9",
+            "b255617b84b931e979bcdafc2cb06dc3c583e63f9924cf3858ed035d780ade85",
         ),
         (
             r#"nice --adjustmentx rm /x"#,
             // The unknown option is reported without changing the child argv.
-            "d9d83cf094ac867b27da8858108949859caed17293fbf763991bbba347aacb81",
+            "91d687249f6be291b370181988ddc7aef71519ff970ea54d59c9fa0290170ffe",
         ),
         (
             r#"rsync -- -a host:/b"#,
-            "2e126816e1398eb13eb933e95defd8e10c682c704acb9ff1bf5021f4138d575b",
+            "42e2660d48411eeda5b17c60f5e8c7c8900236c8e0f9ecb8558deb2e60622887",
         ),
         (
             r#"git checkout -f x -- --"#,
-            "017bd684d5653bce866eadb605e34500ed099c2732eb4b80e905c33e756643c2",
+            "485e76219f486a934d7f79915c4cb4664b13f23f01aceb78bc26310ac0af1230",
         ),
         (
             r#"git --"$F" rm x"#,
             // The unknown global prefix leaves a boundary without losing rm's selection.
-            "7d3ccbb58065bdce9f52072775aebed07ede84f154f9601186373f66af816848",
+            "1e5479d1e742d4a7ca9505f6c6438138b7b921a7c6f345b7eaec1151f924b6cf",
         ),
         (
             r#"doas --"$F" rm -rf /x"#,
-            "56a21a3add8c20acdfd34cb25ab911a16a29ce78413ff45bcb56aae96ad9ae7f",
+            "02873bc37ba8ee748c0321fe154a1e37085e7afe0028fcd5a4a7f366f0a67967",
         ),
         (
             r#"nice --"$F" rm /x"#,
-            "a7120fb287fd319b3553aca9a88c14b87e2cf417b60b542b8689cbaf3a3e8eaa",
+            "b0150bc80782ce30a2b1f3ce2339abd496f84ed5446abb99ec58750b9460802e",
         ),
         (
             r#"nohup --"$F" rm /x"#,
-            "6022e66705fbf0db7dad50151ebf32fdef1f7f8377bf422eb89f1de01a29bb23",
+            "45b5f598471621997941f310fb8e65c3e91a37d9244fff9b17688d3919b5b081",
         ),
         (
             r#"setsid --"$F" rm /x"#,
-            "b6304bd540d71762f08f2137031c232b5ca6669ba3922b105dd2319faf42596b",
+            "96c7a2624afb7ce2befe6bbcf384fce488475b99b6acafaab8bb11b784912d3d",
         ),
         (
             r#"stdbuf --"$F" rm /x"#,
-            "e4a67b4822cb159fd60b34d489f6013f89b6f51468d2254c6bf0f14e8c6de112",
+            "fac3e24ca38695f540f08195796ff41d1a58822201eea2a508e5109fc5fdf566",
         ),
         (
             r#"timeout --"$F" 3 rm /x"#,
-            "8776d915c876524b4a267ff348256c96058f0ae80250fe5c8ee56c950f587d58",
+            "932ea2c73fab3149fbd91ad22e3c23e321c0b20f818973a00d27905b94c3095f",
         ),
         (
             r#"env --"$F" rm /x"#,
-            "4be223a797262bcbabc3a0665010560b2df166fbcbe96fd132ce4418785e6a7c",
+            "d4a4f01f890142d9f95ef921868e0d88b6a3fcdbe3a05ff9d12dc94103bfa10b",
         ),
         (
             r#"sshpass --"$F" ssh host rm /x"#,
-            "d5219c82dfce75db5f67af16807e5be4074f381cb0bfe89da3452c97592d52eb",
+            "a3a9027065bca04c201aa24d465e996bed9581b54af69b1cd1e684e789a5ef83",
         ),
         (
             r#"runuser -c"$C" root rm /x"#,
-            "99c58538b7f17f2aa2ea0ef285327b763f3aa8ec51f426021fd9e3305d6be1f3",
+            "a102f3f2eb14f1dba9d6a07c77109f1e54dde23e14748ab5bd85f5c9685ef97d",
         ),
         (
             r#"runuser -u -c"$C" root rm /x"#,
-            "83a88bf62ca8cfaba4539b86b7571f9d59a2df89600b2ad3382aa787aa50a3d4",
+            "695839c6b2370d433b5bb407efc8d7fca07e4d0d4542edc07a3cc822703a71c2",
         ),
         (
             r#"runuser -fl root rm /x"#,
-            "47fc2726b2ea346ea45eb5e669440eeec9371de27986bfbe4cd5fcb6fbb12574",
+            "a8abf68f49da8b0cf7dd36b914a59dacf8a8f6e41de435d6ee279eee4198fd9d",
         ),
         (
             r#"su --user= root -c "rm /x""#,
-            "e5b14069a26f837bae781e6390ac374d79189b3baf0a670cb14ca5b620dc2a26",
+            "ec4e63cd7c3eb1730589a74f2b1b526e69088fa6dffbf9e16a1f51fbb7017362",
         ),
         (
             r#"docker exec - box rm /x"#,
-            "6ce84f516943b14c65a14836cfa76e52972d18abc0fdcd15668a6de9f3bc6a5e",
+            "5cc8e0ee3480540a05770dd5d8e335d12f00887788e67327a2e0e6425102d7ba",
         ),
         (
             r#"docker build - ."#,
-            "9c6f80c997ab2d5beb07ec38ec058941c49fe170bdbe8c878e1554656d1d0c2f",
+            "4a924dfe451ccc39cae93750ae8cfadb730af3011c623fa10895a1062ad8aa2a",
         ),
         (
             r#"docker run - alpine rm /x"#,
-            "d1e78c55a66a45b67baf74dbf7b09c6f7f87f248771f429858271f65903efca5",
+            "574b13ca95906b5ab737b7c80e785f62a36302e4da30949d0865ce8a57fad029",
         ),
         (
             r#"docker --"$F" run alpine rm /x"#,
-            "573d0ae3edc625f678d13e90c54be2a69de1a6d5a2129047c93578f8c0526c6d",
+            "ed51ffe8ab92aa8df47eef18aac5744301a50ee6ea301e7edd1173303eaa36fc",
         ),
         (
             r#"git push --"$F" origin main"#,
-            "89ffce7835b70762a4fdd6ff0fc4dde1ff400cfaacc3ef7a7c5959f3157c911e",
+            "3ead7e7017364477642497d6d4ae9db2d6bb432470153901ed68a7502e1f80f3",
         ),
         (
             r#"wipefs --"$F" -a /dev/x"#,
-            "4e4a319eabe6cbbdf1bc69382f4ab39d3cd591163a431f2f1abffe6b830ca6be",
+            "c3561fb7ed99ae5937d6c0a4901fd4d0ddf1f6285979f5fd605751b4176d0941",
         ),
         (
             r#"git rm x --"$F""#,
-            "4231966f2e17cb67b82a38ee8d33746bb59d0f0592777a755775e2cb31c968eb",
+            "d3b799f6c9d0f8e450931525c1c75b75c6e72967d880643ad5cdf0736b1dd856",
         ),
         (
             r#"rsync a host:/b -- --"#,
-            "b2853de22e1104dfafed369807e205d4e6e3b4c394bea2f53f9de6ebd4623895",
+            "00a4b04ad8d70c2f4f5d3e2ecc4a4dff46536ebfe0903d87a2e44b5260cb8b68",
         ),
         (
             r#"scp a host:/b -- --"#,
-            "c3ef2f7296c54e6b5dd87705d2e474ccff8839c54e31d82a59d5790040c614dd",
+            "dc71a18dfcc5d2ca3e9e392c08e888b1556f5a0cc1d2acb4a018cc45bd46e9dd",
         ),
         (
             r#"rsync --"$F" a host:/b"#,
-            "20d4afb10bec0fef44c4201b7930249435fbbec431ce508de6b7a0530b4d8970",
+            "3cc05f7a8620b9d5a3ff1563cfc5b2028a6859666089a0dd876df019090c12ea",
         ),
         (
             r#"scp --"$F" a host:/b"#,
-            "4dcab1cb3e8f5cac9321af94fc4b43657e72e4f442abd89bf8cb94d73e719932",
+            "6a0e51bb9168b8f25fe8379be57df6aa0f7a1f5b9a4cc764177643d0a58a5f15",
         ),
         (
             r#"aws -- -- s3 cp a s3://bucket/b"#,
-            "72c33215e59100e73ed94dc09fcfa57feb7582bd4cfdc50c1bb370ec243d88bd",
+            "130f597b18086972f48d53978e3340a1dedc35b78946f96d6a54ba89ec114755",
         ),
         (
             r#"gcloud -- -- storage cp a gs://bucket/b"#,
-            "91bc179bb0ed2dea9b8e4e1aa3a34a8e395ff3719272475767fa9b1e5cafda2a",
+            "fdb166818272fed9939e9b5aa9e79da30685a2a5378d14d20300e47ba64786a8",
         ),
         (
             r#"nats -- -- pub topic msg"#,
-            "7980fbb1d833ce76f7ef18cc634cd39f0c95f8133a7de6caf18cd81bd0b71c2b",
+            "54548104b78ed1b54b5d6e77a312238542cbbaac58747e10a8a72c7ebee4c6a8",
         ),
         (
             r#"rabbitmqadmin -- -- delete queue name=q"#,
-            "323d99af6ca623d03dcd5fb964327bd9c00fae035b63c6a1ee31a0a02f4229ca",
+            "4cf6038b7bb315f51f10235417a245ea364770d99e3c03cdf7b53386f5898888",
         ),
         (
             r#"redis-cli -- -- DEL k"#,
-            "fda753c67c57ced29fbdd9ceb716b660e83fdf21a4d052ed832e7aad6b86f007",
+            "fbaf1c3cc5f86a15e316964581fd80d4d00602e8069f425d3c1d82c89810a679",
         ),
         (
             r#"git reset -- --hard"#,
-            "d3ce45cea39f0376bf8fd3f7ffca9e8ca5ef6e1a0000a853b612c70135541484",
+            "b8e3c87a278dbfc543e328deadef502206abe1dcbadc8d43d6e99c2950f154cf",
         ),
         (
             r#"git - rm x"#,
             // The leading dash leaves the invocation uncertain, but rm still names x.
-            "c2dfbf6dfe98d9690d53c55932005df23a8b1c440c24a739fd8faec2cb36c3e1",
+            "e84dbe08858c44042b93caab9e6a787f26ba3c443d13b026d075ab7c27b4c786",
         ),
         (
             r#"psql -c --"$F" "DELETE FROM x""#,
-            "bed07eb4217d2f2f5c65d79a7e6bb2b26dbf1f9b78d6d76e59ce9675ccd66793",
+            "f019ae91ac7d9d4b0acf83f8e48c9639ec0b5297bbe572d1025c068c28931e9e",
         ),
         (
             r#"psql --command="$C" -c "DELETE FROM x""#,
-            "93abf155ca035d62fd71a8d1d121fafd99087b652f87060e69b482a498b9723b",
+            "f8e7b3a72768845571e946eb8ddc8cfa40833516b8a208b6043e20aeb68fae61",
         ),
         (
             r#"mysql -e --"$F" "DELETE FROM x""#,
-            "6d627c1485714f3383ced16e2984fcb4f5010865e148133d9f85608742449b1c",
+            "049878457c761abd2aef977e02569b32c5ef6092bcfedaee0bc5421486ba56d3",
         ),
         (
             r#"wipefs -za /dev/x"#,
-            "13f33ab475f5930e7f6deb90a063490fd2f44e084c1cdbbebc47d5880e3e513e",
+            "bb4ed3fe261503007ed9d24c9020524c453759f17ad1ffd27e737c2368a0f777",
         ),
         (
             r#"gzip -zk x"#,
-            "eaefb6c43e250cfafa17196732a0d1e215d27be8ecd180216e8a6d3ade844f7f",
+            "e65f2c45d2d51b35649a0dd061acbda720e67914f7c0982a93d4b9088cc05518",
         ),
         (
             r#"wipefs --all=x /dev/x"#,
-            "5ffcea7f74edb979ff0e023a4789b045f53b01a88a7716e3d88c5226bd9566ad",
+            "f40d58c05a3683847dd82b53ba679d56e28b7474b28064b05cccec874dabc2d7",
         ),
         (
             r#"gzip --stdout=x x"#,
-            "cfd6ca8f6257f84bbdde021254a2d2b7e52406d99a8026b1c7e4f886425c3b64",
+            "4fb2d4979675b6894d780a43c39269fb5742bee9ea6825fa8f02bfc6ffc7e5e6",
         ),
         (
             r#"git push -of origin main"#,
-            "f399a51abd360052ae25bfffea2757cd6ef81a70516ef8e83c922ec868747c13",
+            "473dbbc5fef02a4a9c1e1068dc8842bc677d5bbf1ccb462dccc0baa5f785a648",
         ),
         (
             r#"rsync a host:/b -- --rsync-path="rm /x""#,
-            "65ea4a9652737f7cae6cd66ff806472bd96f1e733a880f25613063bae7fbd822",
+            "c89b79e714e294254b4ff338d5f5efdcaaebd8406c3745029183f277fed55ac0",
         ),
     ];
     let engine = Engine::new();

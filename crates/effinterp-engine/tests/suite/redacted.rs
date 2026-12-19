@@ -23,7 +23,7 @@ fn subjects() -> Vec<(&'static str, Subject)> {
         ("tool-patch-unified", Subject::ToolCall { call: ToolCall::FilePatch(FilePatchArgs { format: PatchFormat::Unified, text: "--- a/private.txt\n+++ b/private.txt\n@@ -1 +1 @@\n-OLD_SECRET\n+NEW_SECRET\n".into() }), cwd: Some("/workspace/project".into()), context: HostContext::default() }),
         ("tool-edit-batch", Subject::ToolCall { call: ToolCall::FileEditBatch(FileEditBatchArgs { match_original: false, path: "/private/file".into(), edits: vec![FileEditEntry { old: "OLD_SECRET".into(), new: "NEW_SECRET".into(), replace_all: false }] }), cwd: Some("/workspace/project".into()), context: HostContext::default() }),
         ("tool-find", Subject::ToolCall { call: ToolCall::FsFind(FsFindArgs { pattern: "*.secret".into(), root: "/private".into(), limit: Some(10) }), cwd: Some("/workspace/project".into()), context: HostContext::default() }),
-        ("tool-transfer", Subject::ToolCall { call: ToolCall::FileTransfer(FileTransferArgs { path: "/private/upload.bin".into(), direction: TransferDirection::Upload }), cwd: Some("/workspace/project".into()), context: HostContext::default() }),
+        ("tool-fetch", Subject::ToolCall { call: ToolCall::NetFetch(NetFetchArgs { urls: vec!["https://secret.invalid/private?q=PRIVATE_QUERY".into(), "no host".into()] }), cwd: Some("/workspace/project".into()), context: HostContext::default() }),
         ("shell-kubernetes", shell("kubectl --server https://private-cluster --context private-context -n private-namespace delete deployment private-deployment")),
         ("shell-infrastructure", shell("terraform -chdir=/private/configuration destroy -target=aws_instance.private_address")),
         ("shell-container-drop", shell("docker exec c psql -c 'DROP TABLE users'")),
@@ -60,7 +60,7 @@ fn plans() -> Vec<Plan> {
                     serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap();
                 if value
                     .as_array()
-                    .is_some_and(|plans| plans.first().is_some_and(|p| p["schema"] == SCHEMA_V1))
+                    .is_some_and(|plans| plans.first().is_some_and(|p| p["schema"] == SCHEMA_V2))
                 {
                     // Golden plans predate the current protocol; analyze their subjects with
                     // the current engine instead of upgrading stored plan formats.

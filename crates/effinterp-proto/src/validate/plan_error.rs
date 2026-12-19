@@ -1,7 +1,7 @@
 use std::fmt;
 
 use super::subject::SubjectValidationError;
-use crate::SCHEMA_V1;
+use crate::SCHEMA_V2;
 
 /// A semantic invariant violated by a parsed plan. Table indices are zero-based.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -174,6 +174,26 @@ pub enum ValidationError {
     CausalOrder {
         context: String,
     },
+    /// A resource interaction names an effect index past the plan's effects.
+    CausalInteractionEffectDangling {
+        node: usize,
+        effect: u32,
+    },
+    /// A resource interaction names an effect an earlier interaction names.
+    CausalInteractionEffectDuplicate {
+        node: usize,
+        effect: u32,
+    },
+    /// A resource interaction's copied fields differ from its named effect's.
+    CausalInteractionEffectMismatch {
+        node: usize,
+        effect: u32,
+    },
+    /// An effect has no resource interaction in a graph that declares no
+    /// node-limit loss.
+    CausalInteractionMissing {
+        effect: usize,
+    },
 }
 
 impl fmt::Display for ValidationError {
@@ -189,7 +209,7 @@ impl fmt::Display for ValidationError {
             }
             Self::DuplicateEffectId { effect } => write!(f, "effects[{effect}] has a duplicate ID"),
             Self::WrongSchema { found } => {
-                write!(f, "schema is {found:?}, expected {SCHEMA_V1:?}")
+                write!(f, "schema is {found:?}, expected {SCHEMA_V2:?}")
             }
             Self::EmptyAnalysisField { field } => write!(f, "analysis.{field} is empty"),
             Self::InvalidCommandWalkCut => {
@@ -344,6 +364,21 @@ impl fmt::Display for ValidationError {
                 write!(f, "{context} has an invalid cardinality")
             }
             Self::CausalOrder { context } => write!(f, "{context} has a noncanonical order"),
+            Self::CausalInteractionEffectDangling { node, effect } => {
+                write!(f, "causality.nodes[{node}] names missing effect {effect}")
+            }
+            Self::CausalInteractionEffectDuplicate { node, effect } => write!(
+                f,
+                "causality.nodes[{node}] names effect {effect}, which an earlier interaction names"
+            ),
+            Self::CausalInteractionEffectMismatch { node, effect } => write!(
+                f,
+                "causality.nodes[{node}] differs from effects[{effect}], the effect it names"
+            ),
+            Self::CausalInteractionMissing { effect } => write!(
+                f,
+                "effects[{effect}] has no resource interaction in a causality graph without a node-limit loss"
+            ),
         }
     }
 }

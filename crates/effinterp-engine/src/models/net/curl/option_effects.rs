@@ -14,8 +14,8 @@ use crate::word::{Word, WordPart};
 
 use super::options::{Class, CurlArgs, CurlFlag, Handling, OptionSpec};
 use super::{
-    at_file_read, create_output_dirs, curl_config_boundary, http_transfer_endpoint_expr,
-    names_stdout,
+    at_file_read, create_output_dirs, curl_config_boundary, curl_file_is_stdin,
+    http_transfer_endpoint_expr, names_stdout,
 };
 
 pub(super) fn option_boundary(
@@ -96,7 +96,8 @@ pub(super) fn default_config_read(
 }
 
 /// A byte source introduced with @ is opened during argument parsing. A dash
-/// denotes stdin for these options.
+/// or a descriptor path denotes stdin for these options, which no file read
+/// states.
 pub(super) fn at_input(
     builder: &mut PlanBuilder,
     ctx: &InvocationCtx,
@@ -106,7 +107,10 @@ pub(super) fn at_input(
     offset: usize,
 ) {
     let file = strip_literal_prefix(value, offset);
-    if !matches!(file.as_literal(), Some("" | "-")) {
+    if file
+        .as_literal()
+        .is_none_or(|file| !file.is_empty() && !curl_file_is_stdin(file))
+    {
         content_read_effect(
             builder,
             ctx,
@@ -116,6 +120,60 @@ pub(super) fn at_input(
             program_input_attrs(),
         );
     }
+}
+
+/// How a value of a curl option names a file it reads with `@FILE`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum AtInputGrammar {
+    /// `-d @body`: the whole value after a leading `@`.
+    Data,
+    /// `--data-urlencode name@file`: after the first `@`, unless `name=`
+    /// or a `--url-query` `+` spells content instead.
+    UrlEncoded,
+    /// `-H @headers`: a leading `@`, else the value is inline.
+    WholeValue,
+    /// `--ech ecl:@list`.
+    Ech,
+    /// `--variable name@file`, unless `name=` comes first.
+    Variable,
+}
+
+/// The `@FILE` grammar of `option`, the one table of curl options whose
+/// values may read a file this way. `--form` has its own, in `form_input`.
+pub(super) fn at_input_grammar(option: &str) -> Option<AtInputGrammar> {
+    Some(match option {
+        "--data" | "--data-ascii" | "--data-binary" | "--json" => AtInputGrammar::Data,
+        "--data-urlencode" | "--url-query" => AtInputGrammar::UrlEncoded,
+        "--header" | "--proxy-header" | "--url" | "--write-out" => AtInputGrammar::WholeValue,
+        "--ech" => AtInputGrammar::Ech,
+        "--variable" => AtInputGrammar::Variable,
+        _ => return None,
+    })
+}
+
+/// Where the file name starts in a value of `option` that reads a file
+/// through its `@FILE` grammar ([`at_input_grammar`]), read from the
+/// value's literal start. The `--url` grammar also serves a URL operand.
+pub(super) fn at_input_offset(option: &str, prefix: &str) -> Option<usize> {
+    let marker = match at_input_grammar(option)? {
+        AtInputGrammar::Data | AtInputGrammar::WholeValue => 0,
+        AtInputGrammar::UrlEncoded => {
+            // The name=content form takes precedence over name@file.
+            if option == "--url-query" && prefix.starts_with('+') || prefix.contains('=') {
+                return None;
+            }
+            prefix.find('@')?
+        }
+        AtInputGrammar::Ech => {
+            const FILE_PREFIX: &str = "ecl:@";
+            return prefix
+                .get(..FILE_PREFIX.len())
+                .is_some_and(|head| head.eq_ignore_ascii_case(FILE_PREFIX))
+                .then_some(FILE_PREFIX.len());
+        }
+        AtInputGrammar::Variable => prefix.find(['@', '='])?,
+    };
+    (prefix.as_bytes().get(marker) == Some(&b'@')).then_some(marker + 1)
 }
 
 /// A finite choice of inline values cannot turn into a file operand.
@@ -140,13 +198,16 @@ pub(super) fn parse_time_option(
     let prefix = value.literal_prefix();
     match flag.option.name {
         "--form" => super::form_input::emit_form_reads(builder, ctx, model_node, flag, transfer),
-        "--data" | "--data-ascii" | "--data-binary" | "--data-urlencode" | "--json"
-        | "--url-query" => {
+        name if matches!(
+            at_input_grammar(name),
+            Some(AtInputGrammar::Data | AtInputGrammar::UrlEncoded)
+        ) =>
+        {
             at_file_read(builder, ctx, model_node, index, value, flag.option);
         }
-        "--header" | "--proxy-header" | "--url" | "--write-out" => {
-            if prefix.starts_with('@') {
-                at_input(builder, ctx, model_node, index, value, 1);
+        name if at_input_grammar(name) == Some(AtInputGrammar::WholeValue) => {
+            if let Some(offset) = at_input_offset(flag.option.name, prefix) {
+                at_input(builder, ctx, model_node, index, value, offset);
             } else if may_select_at_input(value) {
                 option_boundary(
                     builder,
@@ -160,11 +221,8 @@ pub(super) fn parse_time_option(
         }
         "--ech" => {
             const FILE_PREFIX: &str = "ecl:@";
-            if prefix
-                .get(..FILE_PREFIX.len())
-                .is_some_and(|head| head.eq_ignore_ascii_case(FILE_PREFIX))
-            {
-                at_input(builder, ctx, model_node, index, value, FILE_PREFIX.len());
+            if let Some(offset) = at_input_offset(flag.option.name, prefix) {
+                at_input(builder, ctx, model_node, index, value, offset);
             } else if value.as_literal().is_none()
                 && FILE_PREFIX
                     .get(..prefix.len())
@@ -181,9 +239,9 @@ pub(super) fn parse_time_option(
             }
         }
         "--variable" => {
-            if let Some(marker) = prefix.find(['@', '=']) {
-                if prefix.as_bytes()[marker] == b'@' {
-                    at_input(builder, ctx, model_node, index, value, marker + 1);
+            if prefix.contains(['@', '=']) {
+                if let Some(offset) = at_input_offset(flag.option.name, prefix) {
+                    at_input(builder, ctx, model_node, index, value, offset);
                 }
             } else if value.as_literal().is_none() {
                 option_boundary(

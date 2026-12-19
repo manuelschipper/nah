@@ -11,7 +11,7 @@
 //!
 //! Hook rows (`corpus/hook/*.jsonl`, [`HookCase`]) are a second form: instead
 //! of frozen fixtures, each names a repository to build and the runtime whose
-//! real hook decides its command. Only `nah-corpus` runs them; the readers of
+//! real hook decides its call. Only `nah-corpus` runs them; the readers of
 //! the frozen rows never see that folder.
 
 use std::collections::BTreeMap;
@@ -133,19 +133,31 @@ pub struct CorpusRow<C = CorpusCase> {
 /// The folder of `corpus/` that holds hook rows.
 pub const HOOK_ROWS: &str = "hook";
 
-/// One `corpus/hook/*.jsonl` row: `command`, sent as a Bash call to the
-/// real hook of `runtime` (`nah hook <runtime> run`) under a scratch HOME,
-/// with `env` added to the hook's environment and `work` set, from a work
-/// tree in `repository`.
+/// One `corpus/hook/*.jsonl` row: `call`, sent to the real hook of
+/// `runtime` (`nah hook <runtime> run`) under a scratch HOME, with `env`
+/// added to the hook's environment and `work` set, from a work tree in
+/// `repository`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct HookCase {
     pub id: String,
     pub runtime: HookRuntime,
     pub work: WorkSetting,
-    pub command: String,
+    pub call: HookCall,
     pub env: BTreeMap<String, String>,
     pub repository: RepositoryFixture,
     pub expected: HookExpectation,
+}
+
+/// What a hook row sends its runtime's hook: a shell command, as a call of
+/// the runtime's own shell tool, or a call of one of the runtime's tools by
+/// the name and input that runtime sends.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum HookCall {
+    Command(String),
+    Tool {
+        tool: String,
+        input: serde_json::Value,
+    },
 }
 
 /// The runtimes the hook corpus can drive.
@@ -156,6 +168,7 @@ pub enum HookRuntime {
     Codex,
     Grok,
     Opencode,
+    Openclaw,
     Pi,
     Hermes,
 }
@@ -168,6 +181,7 @@ impl HookRuntime {
             Self::Codex => "codex",
             Self::Grok => "grok",
             Self::Opencode => "opencode",
+            Self::Openclaw => "openclaw",
             Self::Pi => "pi",
             Self::Hermes => "hermes",
         }
@@ -313,7 +327,12 @@ struct RawHookCase {
     id: String,
     runtime: HookRuntime,
     work: WorkSetting,
-    command: String,
+    #[serde(default)]
+    command: Option<String>,
+    #[serde(default)]
+    tool: Option<String>,
+    #[serde(default)]
+    input: Option<serde_json::Value>,
     #[serde(default)]
     env: BTreeMap<String, String>,
     repository: RepositoryFixture,
@@ -428,9 +447,21 @@ pub fn decode_hook_case(line: &str) -> Result<HookCase, String> {
     if raw.v != 1 {
         return Err("case version `v` is not 1".into());
     }
-    if raw.id.is_empty() || raw.command.trim().is_empty() {
-        return Err("hook case has an empty `id` or `command`".into());
+    if raw.id.is_empty() {
+        return Err("hook case has an empty `id`".into());
     }
+    let call = match (raw.command, raw.tool, raw.input) {
+        (Some(command), None, None) if !command.trim().is_empty() => HookCall::Command(command),
+        (None, Some(tool), Some(input)) if !tool.is_empty() && input.is_object() => {
+            HookCall::Tool { tool, input }
+        }
+        _ => {
+            return Err(
+                "hook case must contain exactly one non-empty command or tool with an object input"
+                    .into(),
+            );
+        }
+    };
     let repository = &raw.repository;
     if let Some(path) = repository
         .committed
@@ -479,7 +510,7 @@ pub fn decode_hook_case(line: &str) -> Result<HookCase, String> {
         id: raw.id,
         runtime: raw.runtime,
         work: raw.work,
-        command: raw.command,
+        call,
         env: raw.env,
         repository: raw.repository,
         expected,
@@ -657,6 +688,34 @@ mod tests {
             })
         );
         assert!(decode_hook_case(&row("{}", blocked)).is_ok());
+        let tool_row = |call: &str| {
+            format!(
+                r#"{{"v":1,"id":"x","runtime":"grok","work":"defaults",{call},"repository":{{}},"expected":{delegate}}}"#
+            )
+        };
+        assert_eq!(
+            decode_hook_case(&tool_row(
+                r#""tool":"read_file","input":{"target_file":"a"}"#
+            ))
+            .unwrap()
+            .call,
+            HookCall::Tool {
+                tool: "read_file".into(),
+                input: serde_json::json!({"target_file":"a"}),
+            }
+        );
+        for call in [
+            r#""command":"ls","tool":"read_file","input":{}"#,
+            r#""tool":"read_file""#,
+            r#""tool":"read_file","input":[]"#,
+            r#""tool":"","input":{}"#,
+            r#""command":" ""#,
+        ] {
+            assert!(
+                decode_hook_case(&tool_row(call)).is_err(),
+                "accepted {call}"
+            );
+        }
         for (repository, expected) in [
             (r#"{"worktree":{"../outside":"x"}}"#, delegate),
             (r#"{"staged":["/abs"]}"#, delegate),

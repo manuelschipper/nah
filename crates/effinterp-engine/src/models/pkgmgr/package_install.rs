@@ -3,6 +3,7 @@ use effinterp_proto::{
     ProvenanceRef,
 };
 
+use super::package_removal::pip_uninstall_package_attrs;
 use super::pip_install::{pip_install_arguments, pip_install_inputs};
 use crate::builder::PlanBuilder;
 use crate::models::InvocationCtx;
@@ -17,12 +18,7 @@ use crate::word::Word;
 /// of its download: pip's requirements, and the packages npm, pnpm, Yarn and
 /// Bun install or add. An operand Nah cannot read as a literal is left out;
 /// consumers read each operand's spelling themselves.
-fn requested_package_attrs(
-    ctx: &InvocationCtx<'_>,
-    mgr: &str,
-    sub: &str,
-    sub_index: usize,
-) -> Attrs {
+fn install_package_attrs(ctx: &InvocationCtx<'_>, mgr: &str, sub: &str, sub_index: usize) -> Attrs {
     let Some(ecosystem) = model_ecosystem(mgr) else {
         return Attrs::default();
     };
@@ -93,24 +89,14 @@ fn requested_package_attrs(
 /// The `package_ecosystem` and `requested_packages` attributes of an
 /// install's download, none when it names no literal operand.
 pub(super) fn requested_package_attrs_from_operands(ecosystem: &str, operands: Vec<&str>) -> Attrs {
-    if operands.is_empty() {
-        return Attrs::default();
-    }
-    Attrs::from([
-        (
+    let mut attrs = super::requested_package_attrs(operands);
+    if !attrs.is_empty() {
+        attrs.insert(
             "package_ecosystem".to_owned(),
             AttrValue::String(ecosystem.to_owned()),
-        ),
-        (
-            "requested_packages".to_owned(),
-            AttrValue::List(
-                operands
-                    .into_iter()
-                    .map(|operand: &str| AttrValue::String(operand.to_owned()))
-                    .collect(),
-            ),
-        ),
-    ])
+        );
+    }
+    attrs
 }
 
 /// The first Bun package operand after skipping option values, or zero when none is known.
@@ -183,7 +169,7 @@ pub(super) fn package_install_effects(
         "network.download",
         unresolved_resource("network"),
         if installs {
-            requested_package_attrs(ctx, mgr, sub, sub_index)
+            install_package_attrs(ctx, mgr, sub, sub_index)
         } else {
             Default::default()
         },
@@ -204,11 +190,17 @@ pub(super) fn package_install_effects(
         effect_index,
         op,
         if mgr == "bun" {
-            crate::paths::filesystem_glob("dependency-tree", ctx.cwd_resource())
+            crate::paths::filesystem_glob(
+                "dependency-tree",
+                ctx.cwd_resource(),
+                ctx.nest.path_platform,
+            )
         } else {
             unresolved_resource("filesystem")
         },
-        if op == "filesystem.write" && matches!(mgr, "npm" | "pnpm" | "yarn") {
+        if sub == "uninstall" && model_ecosystem(mgr) == Some("pypi") {
+            pip_uninstall_package_attrs(ctx, sub_index)
+        } else if op == "filesystem.write" && matches!(mgr, "npm" | "pnpm" | "yarn") {
             program_output_attrs()
         } else {
             Default::default()

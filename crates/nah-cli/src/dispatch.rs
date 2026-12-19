@@ -4,22 +4,26 @@ use std::io::{BufRead, IsTerminal, Read, Write};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use clap::ValueEnum;
-use nah_proto::decision::{DecisionEnvelope, DecisionOutput, ExitCode};
+use nah_proto::decision::{
+    BlockCause, CheckFailure, DecisionCore, DecisionEnvelope, DecisionOutput, ExitCode,
+};
+use nah_proto::nap_status::NapStatus;
 use nah_proto::tool::ToolCallInput;
 
 use crate::antigravity_adapter;
 use crate::args::{
-    Command, GuardAction, GuardsAction, HookAction, HookArgs, RuleAction, TamperEvidenceAction,
-    parse_from,
+    Command, GuardAction, GuardsAction, HookAction, HookArgs, RuleAction, RuleAdviceAction,
+    TamperEvidenceAction, parse_from,
 };
 use crate::claude_adapter;
 use crate::code_input::CodeInput;
 use crate::codex_adapter;
 use crate::commands::{
-    LAST_MANAGED_DECISION_CAVEAT, RuntimeEntry, RuntimeHookStatus, TestError,
-    check_runtime_hook_platform, list_shipped_guards, reset_rule_defaults, run_interactive_nap,
-    runtime_entry, runtime_self_protection, set_guard_switch, set_rule_switch,
-    set_runtime_configured, set_strict_preset, test_command,
+    LAST_MANAGED_DECISION_CAVEAT, RuntimeEntry, RuntimeHookStatus, TestError, apply_guard_preset,
+    check_runtime_hook_platform, clear_rule_advice, list_guard_presets, list_rule_advice,
+    list_shipped_guards, off_rules_install_line, reset_rule_defaults, run_interactive_nap,
+    runtime_entry, runtime_self_protection, set_guard_switch, set_rule_advice, set_rule_switch,
+    set_runtime_configured, set_strict_preset, shipped_rules_json, test_command,
 };
 use crate::docs;
 use crate::grok_adapter;
@@ -34,6 +38,7 @@ use crate::pipeline::{
     DecisionResult, EvaluationFailure, decide_live_with_self_protection, failed_delegate,
 };
 use crate::records;
+use crate::rule_advice::CustomRuleAdvice;
 use crate::runtime::{FailurePolicy, HookRuntime, HookWiring, RetiredRuntime, Runtime};
 use crate::session_memory;
 
@@ -113,21 +118,36 @@ fn run_with<R: BufRead, W: Write, E: Write>(
         Command::Decide(_) => run_decide(stdin, stdout, stderr),
         Command::Nap(nap) => run_interactive_nap(nap, args, stdin, stdout, stderr),
         Command::Wake => wake(args, stdout, stderr),
+        Command::Status(status) => emit_status(status.json, stdout),
         Command::Test(args) => emit_test(test_command(&args), stdout, stderr),
-        Command::Guards { action: None } => emit_catalog(false, stdout, stderr),
+        Command::Guards {
+            json: true,
+            action: None,
+        } => emit_preset_output(shipped_rules_json(), stdout, stderr),
+        Command::Guards {
+            json: false,
+            action: None,
+        } => emit_catalog(false, stdout, stderr),
         Command::Guards {
             action: Some(action),
-        } => {
-            let (done, result) = match action {
-                GuardsAction::Strict => ("turned every rule on", set_strict_preset()),
-                GuardsAction::Reset => {
-                    ("returned every rule to its default", reset_rule_defaults())
-                }
-            };
-            emit_change(done, result, stdout, stderr)
-        }
+            ..
+        } => match action {
+            GuardsAction::Preset(preset) => match preset.name {
+                None => emit_preset_output(list_guard_presets(), stdout, stderr),
+                Some(name) => emit_preset_output(apply_guard_preset(&name), stdout, stderr),
+            },
+            GuardsAction::Strict => {
+                emit_change("turned every rule on", set_strict_preset(), stdout, stderr)
+            }
+            GuardsAction::Reset => emit_change(
+                "returned every rule to its default",
+                reset_rule_defaults(),
+                stdout,
+                stderr,
+            ),
+        },
         Command::Guard { action } => configure_guard(action, stdout, stderr),
-        Command::Rule { action } => configure_rule(action, stdout, stderr),
+        Command::Rule { action } => configure_rule(action, args, stdout, stderr),
         // Grok Build also runs the hooks of Claude Code's settings and of
         // Cursor's `hooks.json`, with Grok's payload, so the call is Grok's.
         Command::Hook(HookArgs {
@@ -228,6 +248,98 @@ fn run_with<R: BufRead, W: Write, E: Write>(
     }
 }
 
+/// The machine's managed-mode posture stripped to the three states
+/// authorization, hook routing, and post-call settlement branch on.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum MachinePosture {
+    User,
+    Managed,
+    Broken,
+}
+
+impl MachinePosture {
+    pub(crate) fn of(mode: &MachineMode) -> Self {
+        match mode {
+            MachineMode::User => Self::User,
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            MachineMode::Managed(_) => Self::Managed,
+            MachineMode::Broken(_) => Self::Broken,
+        }
+    }
+}
+
+/// The authorization gate `authorize_command` enforces before a command runs.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum AuthorizationGate {
+    Allow,
+    OperatorTerminal(&'static str),
+    ManagedRoot,
+    BrokenMachine,
+}
+
+/// Decides which authorization gate applies to `command` under `posture`.
+pub(crate) fn command_authorization_gate(
+    posture: MachinePosture,
+    command: &Command,
+) -> AuthorizationGate {
+    // A stand-in dry run never changes authority state. Its authorization
+    // is independent of the analyzing machine's managed install.
+    if matches!(command, Command::Test(args) if args.platform.is_some()) {
+        return AuthorizationGate::Allow;
+    }
+    match posture {
+        MachinePosture::User => operator_action(command).map_or(
+            AuthorizationGate::Allow,
+            AuthorizationGate::OperatorTerminal,
+        ),
+        MachinePosture::Managed if managed_authority_action(command) => {
+            AuthorizationGate::ManagedRoot
+        }
+        MachinePosture::Broken if managed_authority_action(command) => {
+            AuthorizationGate::BrokenMachine
+        }
+        MachinePosture::Managed | MachinePosture::Broken => AuthorizationGate::Allow,
+    }
+}
+
+/// Whether user hook wiring steps aside because a valid managed install
+/// already guards `runtime`.
+pub(crate) const fn user_wiring_steps_aside_core(
+    posture: MachinePosture,
+    runtime_managed: bool,
+    wiring: HookWiring,
+) -> bool {
+    matches!(
+        (wiring, posture, runtime_managed),
+        (HookWiring::User, MachinePosture::Managed, true)
+    )
+}
+
+/// Whether managed wiring started on a machine with no managed marker.
+pub(crate) const fn managed_wiring_missing_marker(
+    posture: MachinePosture,
+    wiring: HookWiring,
+) -> bool {
+    matches!(
+        (wiring, posture),
+        (HookWiring::Managed, MachinePosture::User)
+    )
+}
+
+/// Whether a context load failure must force `FailurePolicy::Block` regardless
+/// of the hook's configured failure policy.
+pub(crate) const fn context_failure_forces_block(
+    posture: MachinePosture,
+    wiring: HookWiring,
+) -> bool {
+    matches!(wiring, HookWiring::Managed) || !matches!(posture, MachinePosture::User)
+}
+
+/// Whether post-call session settlement is allowed for this wiring and mode.
+pub(crate) const fn post_call_settle_allowed(posture: MachinePosture, wiring: HookWiring) -> bool {
+    !matches!(wiring, HookWiring::Managed) || matches!(posture, MachinePosture::Managed)
+}
+
 /// Refuses an authority command this process may not run, before it reads
 /// or writes anything. A user install asks for an operator terminal
 /// ([`operator_action`]). A managed machine asks for root running the managed
@@ -236,21 +348,21 @@ fn run_with<R: BufRead, W: Write, E: Write>(
 /// refusal repeats as the `sudo` command to run. `nah wake` decides for
 /// itself, since an agent account may wake its own hooks.
 fn authorize_command(command: &Command, arguments: &[String]) -> Result<(), String> {
-    // A stand-in dry run never changes authority state. Its authorization
-    // is independent of the analyzing machine's managed install.
-    if matches!(command, Command::Test(args) if args.platform.is_some()) {
-        return Ok(());
-    }
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     let _ = arguments;
-    match machine_mode().as_ref() {
-        MachineMode::User => operator_action(command).map_or(Ok(()), require_operator_terminal),
+    let mode = machine_mode();
+    match (
+        command_authorization_gate(MachinePosture::of(mode.as_ref()), command),
+        mode.as_ref(),
+    ) {
+        (AuthorizationGate::Allow, _) => Ok(()),
+        (AuthorizationGate::OperatorTerminal(action), _) => require_operator_terminal(action),
         #[cfg(any(target_os = "macos", target_os = "linux"))]
-        MachineMode::Managed(install) if managed_authority_action(command) => {
+        (AuthorizationGate::ManagedRoot, MachineMode::Managed(install)) => {
             crate::managed_authority::require_managed_root(install, arguments).map(|_| ())
         }
-        MachineMode::Broken(error) if managed_authority_action(command) => Err(error.to_string()),
-        _ => Ok(()),
+        (AuthorizationGate::BrokenMachine, MachineMode::Broken(error)) => Err(error.to_string()),
+        _ => unreachable!("gate matches machine mode"),
     }
 }
 
@@ -287,7 +399,7 @@ fn become_agent_account(name: &str, arguments: &[String]) -> Result<(), String> 
 }
 
 /// The user-install commands that need the operator terminal.
-fn operator_action(command: &Command) -> Option<&'static str> {
+pub(crate) fn operator_action(command: &Command) -> Option<&'static str> {
     match command {
         Command::Nap(_) => Some("nah nap"),
         // Switching rules asks for the operator only when it turns one off
@@ -295,6 +407,13 @@ fn operator_action(command: &Command) -> Option<&'static str> {
         Command::Rule {
             action: RuleAction::Off(_),
         } => Some("nah rule off"),
+        Command::Rule {
+            action: RuleAction::Advice { action },
+        } => match action {
+            RuleAdviceAction::Set(_) => Some("nah rule advice set"),
+            RuleAdviceAction::Clear(_) => Some("nah rule advice clear"),
+            RuleAdviceAction::List => None,
+        },
         Command::Guard {
             action: GuardAction::Off(_),
         } => Some("nah guard off"),
@@ -318,12 +437,22 @@ fn operator_action(command: &Command) -> Option<&'static str> {
 /// machine-wide authority state, raising ones included (a later per-account
 /// overlay may let an agent account add rules), and the hook changes that
 /// need the operator on a user install.
-fn managed_authority_action(command: &Command) -> bool {
+pub(crate) fn managed_authority_action(command: &Command) -> bool {
     match command {
-        Command::Nap(_)
-        | Command::Rule { .. }
-        | Command::Guard { .. }
-        | Command::Guards { action: Some(_) } => true,
+        Command::Rule {
+            action:
+                RuleAction::Advice {
+                    action: RuleAdviceAction::List,
+                },
+        } => false,
+        Command::Nap(_) | Command::Rule { .. } | Command::Guard { .. } => true,
+        Command::Guards {
+            action: Some(GuardsAction::Preset(preset)),
+            ..
+        } => preset.name.is_some(),
+        Command::Guards {
+            action: Some(_), ..
+        } => true,
         Command::TamperEvidence(evidence) => evidence.action.is_some(),
         Command::Hook(args) => match &args.action {
             HookAction::Install(install) => install.fail_open,
@@ -382,10 +511,19 @@ fn configure_guard<W: Write, E: Write>(action: GuardAction, stdout: &mut W, stde
     )
 }
 
-fn configure_rule<W: Write, E: Write>(action: RuleAction, stdout: &mut W, stderr: &mut E) -> u8 {
+/// `arguments` are the command's words after `nah`, for a managed refusal.
+fn configure_rule<W: Write, E: Write>(
+    action: RuleAction,
+    arguments: &[String],
+    stdout: &mut W,
+    stderr: &mut E,
+) -> u8 {
     let (args, on) = match &action {
         RuleAction::On(args) => (args, true),
         RuleAction::Off(args) => (args, false),
+        RuleAction::Advice { action } => {
+            return configure_rule_advice(action, arguments, stdout, stderr);
+        }
     };
     emit_change(
         &format!("turned {} {}", args.name, if on { "on" } else { "off" }),
@@ -393,6 +531,26 @@ fn configure_rule<W: Write, E: Write>(action: RuleAction, stdout: &mut W, stderr
         stdout,
         stderr,
     )
+}
+
+fn configure_rule_advice<W: Write, E: Write>(
+    action: &RuleAdviceAction,
+    arguments: &[String],
+    stdout: &mut W,
+    stderr: &mut E,
+) -> u8 {
+    let (done, changed) = match action {
+        RuleAdviceAction::Set(args) => (
+            format!("set custom advice for {}", args.rule.name),
+            set_rule_advice(&args.rule.name, &args.advice, arguments),
+        ),
+        RuleAdviceAction::Clear(args) => (
+            format!("cleared the custom advice for {}", args.name),
+            clear_rule_advice(&args.name, arguments),
+        ),
+        RuleAdviceAction::List => return emit_preset_output(list_rule_advice(), stdout, stderr),
+    };
+    emit_change(&done, changed.map(|()| Vec::new()), stdout, stderr)
 }
 
 fn emit_change<W: Write, E: Write>(
@@ -441,6 +599,7 @@ fn configure_runtime_hook<W: Write, E: Write>(
                 let _ = writeln!(stdout, "failure policy: {}", policy.summary());
             }
             if install {
+                let _ = writeln!(stdout, "{}", off_rules_install_line());
                 let platform = live_state::host_platform();
                 if let Some(stopped) = live_state::account_home(platform).ok().and_then(|home| {
                     crate::legacy_custom_guards::StoppedCustomGuards::find(&home, platform)
@@ -628,9 +787,6 @@ fn write_runtime_hook_status<W: Write, E: Write>(
             for program in &entry.previous_programs {
                 let _ = writeln!(stdout, "configured nah program: {program}");
             }
-            if let Some(notice) = entry.coverage_notice {
-                let _ = writeln!(stdout, "{notice}");
-            }
             write_last_managed_decision(stdout);
             let platform = live_state::host_platform();
             if let Ok(home) = live_state::account_home(platform) {
@@ -707,7 +863,16 @@ fn user_wiring_steps_aside(
     runtime: Runtime,
     wiring: HookWiring,
 ) -> bool {
-    wiring == HookWiring::User && marker.is_some_and(|marker| marker.manages(runtime))
+    let posture = if marker.is_some() {
+        MachinePosture::Managed
+    } else {
+        MachinePosture::User
+    };
+    user_wiring_steps_aside_core(
+        posture,
+        marker.is_some_and(|marker| marker.manages(runtime)),
+        wiring,
+    )
 }
 
 fn emit_test<W: Write, E: Write>(
@@ -763,27 +928,51 @@ pub(crate) fn run_decide<R: Read, W: Write, E: Write>(
     stdout: &mut W,
     stderr: &mut E,
 ) -> u8 {
-    run_decide_for_runtime(
+    let outcome = decide_call_for_runtime(
         stdin,
-        stdout,
         stderr,
         None,
         HookWiring::User,
         FailurePolicy::Delegate,
         None,
-    )
-    .code
+    );
+    match &outcome.decided {
+        Some(decided) => emit_decision_output(stdout, &decided.output()),
+        None => ExitCode::UNAVAILABLE.value(),
+    }
+}
+
+/// One decided call: what a runtime adapter answers from, and what
+/// `nah decide` prints as its machine contract.
+pub(crate) struct DecidedCall {
+    pub(crate) core: DecisionCore,
+    pub(crate) id: String,
+    duration_us: u64,
+    failures: Vec<CheckFailure>,
+    /// The nap the decision honoured, from the state it decided under.
+    nap: Option<NapStatus>,
+    /// The operator's own advice, from the state the call was decided under.
+    pub(crate) custom_advice: CustomRuleAdvice,
+}
+
+impl DecidedCall {
+    fn output(&self) -> DecisionOutput {
+        DecisionOutput::new(
+            &self.core,
+            &self.id,
+            self.duration_us,
+            self.failures.clone(),
+            self.nap.clone(),
+            |rule| crate::guard_knowledge::blocking_rule(rule, &self.custom_advice),
+        )
+        .expect("generated decision output is valid")
+    }
 }
 
 pub(crate) struct DecideOutcome {
-    pub(crate) code: u8,
+    /// `None` when Nah could not decide at all.
+    pub(crate) decided: Option<DecidedCall>,
     pub(crate) evaluation_failed: bool,
-    /// Whether a delegate warns that Nah could not finish evaluating it:
-    /// what it evaluated shows guarded evidence
-    /// (`DecisionResult::warns_delegated_failure`), or the decision log could
-    /// not record it, which leaves the warning the only trace of the call.
-    pub(crate) warns_delegated_failure: bool,
-    pub(crate) command_walk_limited: bool,
     pub(crate) fail_closed_block: bool,
     pub(crate) operator_required_unavailable: bool,
     /// Whether the decision log holds this decision's record, so that a
@@ -795,13 +984,11 @@ pub(crate) struct DecideOutcome {
 }
 
 impl DecideOutcome {
-    /// An outcome with no decision body.
+    /// An outcome with no decision.
     fn unavailable(operator_required_unavailable: bool) -> Self {
         DecideOutcome {
-            code: ExitCode::UNAVAILABLE.value(),
+            decided: None,
             evaluation_failed: true,
-            warns_delegated_failure: true,
-            command_walk_limited: false,
             fail_closed_block: false,
             operator_required_unavailable,
             recorded: false,
@@ -813,9 +1000,8 @@ impl DecideOutcome {
 /// `runtime` is the adapter that produced this call and `wiring` the hook
 /// wiring that ran it, both recorded with the decision. Only the
 /// `nah hook <runtime> run` adapters can name a runtime.
-pub(crate) fn run_decide_for_runtime<R: Read, W: Write, E: Write>(
+pub(crate) fn decide_call_for_runtime<R: Read, E: Write>(
     stdin: &mut R,
-    stdout: &mut W,
     stderr: &mut E,
     runtime: Option<Runtime>,
     wiring: HookWiring,
@@ -824,7 +1010,14 @@ pub(crate) fn run_decide_for_runtime<R: Read, W: Write, E: Write>(
 ) -> DecideOutcome {
     let code = if matches!(
         runtime,
-        Some(Runtime::Claude | Runtime::Hermes | Runtime::OpenClaw)
+        Some(
+            Runtime::Claude
+                | Runtime::Codex
+                | Runtime::Hermes
+                | Runtime::OpenClaw
+                | Runtime::OpenCode
+                | Runtime::Pi
+        )
     ) {
         code
     } else {
@@ -834,19 +1027,21 @@ pub(crate) fn run_decide_for_runtime<R: Read, W: Write, E: Write>(
     // every adapter reads as "nah did not block". Report no decision instead,
     // so each adapter answers through its own unavailable branch. This is the
     // backstop for a defect nobody has found yet; it cannot catch a stack
-    // overflow, which is why the parser bounds its own recursion.
+    // overflow, which is why the engine's nesting budget bounds every walk's
+    // recursion and `run` gives the analysis a stack that holds it.
     let decided = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        decide_and_emit(stdin, stdout, stderr, runtime, wiring, failure_policy, code)
+        decide_and_record(stdin, stderr, runtime, wiring, failure_policy, code)
     }));
     decided.unwrap_or_else(|_| {
-        let _ = writeln!(stderr, "nah: internal failure; no decision was produced");
+        if runtime.is_none() {
+            let _ = writeln!(stderr, "nah: internal failure; no decision was produced");
+        }
         DecideOutcome::unavailable(true)
     })
 }
 
-fn decide_and_emit<R: Read, W: Write, E: Write>(
+fn decide_and_record<R: Read, E: Write>(
     stdin: &mut R,
-    stdout: &mut W,
     stderr: &mut E,
     runtime: Option<Runtime>,
     wiring: HookWiring,
@@ -859,17 +1054,23 @@ fn decide_and_emit<R: Read, W: Write, E: Write>(
     let mut audit = None;
     let mut failure_audit = None;
     if stdin.read_to_string(&mut payload).is_err() {
-        let _ = writeln!(stderr, "nah: input failed; no decision was produced");
+        if runtime.is_none() {
+            let _ = writeln!(stderr, "nah: input failed; no decision was produced");
+        }
         return DecideOutcome::unavailable(true);
     }
     let input = match serde_json::from_str::<ToolCallInput>(&payload) {
         Ok(input) => input,
         Err(_) => {
-            let _ = writeln!(stderr, "nah: invalid input; no decision was produced");
+            if runtime.is_none() {
+                let _ = writeln!(stderr, "nah: invalid input; no decision was produced");
+            }
             return DecideOutcome::unavailable(true);
         }
     };
     let mut all_paused = false;
+    let mut honoured_nap = None;
+    let mut custom_advice = CustomRuleAdvice::default();
     // Whether the session ledger already holds this call's block.
     let mut block_recorded = true;
     let mut memory_deadline = None;
@@ -878,12 +1079,14 @@ fn decide_and_emit<R: Read, W: Write, E: Write>(
     // Managed wiring on a machine with no managed marker was installed
     // managed and left behind when the marker went: its context is the
     // managed one, which is gone, so it fails and blocks.
-    let state = match (wiring, machine_mode().as_ref()) {
-        (HookWiring::Managed, MachineMode::User) => Err(
+    let posture = MachinePosture::of(machine_mode().as_ref());
+    let state = if managed_wiring_missing_marker(posture, wiring) {
+        Err(
             "managed wiring ran on a machine with no managed marker: managed-marker-missing"
                 .to_owned(),
-        ),
-        _ => live_state::load(),
+        )
+    } else {
+        live_state::load()
     };
     let mut result = match state {
         Ok(state) => {
@@ -891,6 +1094,8 @@ fn decide_and_emit<R: Read, W: Write, E: Write>(
                 .nap
                 .as_ref()
                 .is_some_and(|active| active.mode() == &NapMode::All);
+            honoured_nap = state.nap.as_ref().map(nap::ActiveNap::status);
+            custom_advice = state.custom_advice.clone();
             let mut result = decide_live_for_runtime(&input, code, &state, runtime);
             if let Some(runtime) = memory {
                 let deadline = crate::pipeline::session_memory_deadline();
@@ -920,7 +1125,7 @@ fn decide_and_emit<R: Read, W: Write, E: Write>(
             // broken or missing managed marker or an account home the
             // account database does not give must not let calls through
             // unjudged.
-            if wiring == HookWiring::Managed || !machine_mode().is_user() {
+            if context_failure_forces_block(posture, wiring) {
                 result.push_warning(format!("context failed: {error}"));
                 failure_policy = FailurePolicy::Block;
             }
@@ -1012,15 +1217,19 @@ fn decide_and_emit<R: Read, W: Write, E: Write>(
         for warning in result.warnings() {
             let _ = writeln!(stderr, "nah: {warning}");
         }
+    } else if !recorded && result.core().verdict() == nah_proto::decision::Verdict::Delegate {
+        records::report_unrecorded_delegate(stderr);
     }
-    let output = DecisionOutput::new(result.core(), &id, duration_us)
-        .expect("generated decision output is valid");
-    let evaluation_failed = result.evaluation_failed();
     DecideOutcome {
-        code: emit_decision_output(stdout, &output),
-        evaluation_failed,
-        warns_delegated_failure: result.warns_delegated_failure() || evaluation_failed && !recorded,
-        command_walk_limited: result.command_walk_limited(),
+        decided: Some(DecidedCall {
+            core: result.core().clone(),
+            id,
+            duration_us,
+            failures: result.check_failures(),
+            nap: honoured_nap,
+            custom_advice,
+        }),
+        evaluation_failed: result.evaluation_failed(),
         fail_closed_block,
         operator_required_unavailable: false,
         recorded,
@@ -1043,6 +1252,7 @@ pub(crate) fn decide_live_for_runtime(
             input
                 .clone()
                 .with_shell(runtime.command_shell(cfg!(windows), |name| std::env::var(name).ok()))
+                .with_tool_path_expansion(runtime.tool_path_expansion())
         },
     );
     let self_protection = runtime
@@ -1075,8 +1285,9 @@ fn apply_failure_policy(
         result.core().verdict(),
         !result.failures().is_empty() || !result.refusals().is_empty(),
     ) {
-        let core = nah_proto::decision::DecisionCore::structural_block_with_coverage(
+        let core = DecisionCore::structural_block_with_coverage(
             result.core().coverage(),
+            BlockCause::UnfinishedCheck,
             None,
             result.recovery_advice().message(),
         )
@@ -1163,10 +1374,30 @@ fn managed_wake(
     Ok(lines)
 }
 
+/// Prints `nah status`. A status Nah could not establish is still printed,
+/// as `unavailable`, and fails the command.
+fn emit_status<W: Write>(json: bool, stdout: &mut W) -> u8 {
+    let (output, established) = crate::commands::status(json);
+    let _ = write!(stdout, "{output}");
+    if established {
+        0
+    } else {
+        ExitCode::COMMAND_FAILURE.value()
+    }
+}
+
 fn emit_catalog<W: Write, E: Write>(docs: bool, stdout: &mut W, stderr: &mut E) -> u8 {
-    match list_shipped_guards(docs) {
-        Ok((shipped, warnings)) => {
-            let _ = write!(stdout, "{shipped}");
+    emit_preset_output(list_shipped_guards(docs), stdout, stderr)
+}
+
+fn emit_preset_output<W: Write, E: Write>(
+    result: Result<(String, Vec<String>), String>,
+    stdout: &mut W,
+    stderr: &mut E,
+) -> u8 {
+    match result {
+        Ok((text, warnings)) => {
+            let _ = write!(stdout, "{text}");
             for warning in warnings {
                 let _ = writeln!(stderr, "nah: {warning}");
             }
@@ -1315,13 +1546,46 @@ pub fn run() -> std::process::ExitCode {
         );
         return std::process::ExitCode::from(ExitCode::USAGE.value());
     }
-    let code = run_with(
-        &args,
-        &mut stdin.lock(),
-        &mut stdout.lock(),
-        &mut std::io::stderr().lock(),
-    );
+    let code = run_on_analysis_stack(|| {
+        run_with(
+            &args,
+            &mut stdin.lock(),
+            &mut stdout.lock(),
+            &mut std::io::stderr().lock(),
+        )
+    });
     std::process::ExitCode::from(code)
+}
+
+/// Runs the command on a thread whose stack holds an analysis that fills the
+/// engine's nesting budget (`ANALYSIS_STACK_BYTES`). Every hook decision and
+/// dry run starts here, so each has the same headroom on Linux, macOS and
+/// Windows (whose main thread has 1 MiB) whatever the platform's main-thread
+/// stack. A stack overflow cannot be caught: it would end the hook with a
+/// signal, which a runtime reads as "nah did not block".
+#[cfg(not(target_arch = "wasm32"))]
+fn run_on_analysis_stack(command: impl FnOnce() -> u8 + Send) -> u8 {
+    std::thread::scope(|scope| {
+        let thread = std::thread::Builder::new()
+            .name("nah".into())
+            .stack_size(nah_effinterp::ANALYSIS_STACK_BYTES)
+            .spawn_scoped(scope, command);
+        match thread {
+            Ok(thread) => thread
+                .join()
+                .unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
+            Err(error) => {
+                eprintln!("nah: cannot start the analysis thread: {error}");
+                ExitCode::COMMAND_FAILURE.value()
+            }
+        }
+    })
+}
+
+/// wasm32 has no threads; its host sets the stack.
+#[cfg(target_arch = "wasm32")]
+fn run_on_analysis_stack(command: impl FnOnce() -> u8 + Send) -> u8 {
+    command()
 }
 
 fn is_interactive_decide(args: &[String], stdin_is_terminal: bool) -> bool {
@@ -1349,6 +1613,7 @@ mod tests {
             "rule off work/stash-clear",
             "guard on work",
             "guard off work",
+            "guards preset local-git",
             "guards strict",
             "guards reset",
             "hook claude uninstall",
@@ -1363,6 +1628,7 @@ mod tests {
         for line in [
             "wake",
             "guards",
+            "guards preset",
             "tui",
             "hook claude install",
             "hook claude install --fail-closed",
@@ -1572,7 +1838,6 @@ mod tests {
                 lines: vec!["managed wiring diagnostic".to_owned()],
                 accounts: vec!["agents".to_owned()],
             }),
-            coverage_notice: None,
             last_managed_decision: Some(crate::commands::LastManagedDecision::Never),
             user_wiring_ignored: None,
         };
@@ -1613,7 +1878,6 @@ mod tests {
                 status: Ok(status),
                 previous_programs: vec![],
                 managed: None,
-                coverage_notice: None,
                 last_managed_decision: None,
                 user_wiring_ignored: Some(reason.to_owned()),
             };
@@ -1656,22 +1920,21 @@ mod tests {
             }
         }
 
-        let mut stdout = Vec::new();
-        let mut stderr = Vec::new();
-        let outcome = run_decide_for_runtime(
-            &mut PanickingStdin,
-            &mut stdout,
-            &mut stderr,
-            Some(Runtime::Claude),
-            HookWiring::User,
-            FailurePolicy::Block,
-            None,
-        );
-        assert_eq!(outcome.code, ExitCode::UNAVAILABLE.value());
-        assert!(outcome.operator_required_unavailable);
-        assert!(stdout.is_empty());
-        let stderr = String::from_utf8(stderr).unwrap();
-        assert!(stderr.contains("no decision was produced"), "{stderr}");
+        for runtime in [None, Some(Runtime::Claude)] {
+            let mut stderr = Vec::new();
+            let outcome = decide_call_for_runtime(
+                &mut PanickingStdin,
+                &mut stderr,
+                runtime,
+                HookWiring::User,
+                FailurePolicy::Block,
+                None,
+            );
+            assert!(outcome.decided.is_none());
+            assert!(outcome.operator_required_unavailable);
+            // An adapter owns the feedback and audit record for its call.
+            assert_eq!(stderr.is_empty(), runtime.is_some());
+        }
     }
 
     #[test]
@@ -1711,13 +1974,14 @@ mod tests {
             }
         }
 
-        let core = nah_proto::decision::DecisionCore::new_with_coverage(
+        let core = DecisionCore::new_with_coverage(
             nah_proto::action::Coverage::Full,
             nah_proto::decision::Verdict::Delegate,
             vec![],
         )
         .unwrap();
-        let output = DecisionOutput::new(&core, "decision", 1).unwrap();
+        let output =
+            DecisionOutput::new(&core, "decision", 1, vec![], None, |_| unreachable!()).unwrap();
 
         assert_eq!(
             emit_decision_output(&mut FailingStdout, &output),

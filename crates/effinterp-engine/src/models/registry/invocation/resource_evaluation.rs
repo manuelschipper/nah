@@ -4,7 +4,10 @@ use effinterp_model_schema::{ResourceDeclaration, ValueDeclaration};
 use effinterp_proto::{ResourceExpr, ResourceIdentity};
 
 use crate::models::args::basename;
-use crate::models::{fsutils::dest_in_dir, net::parse_network_endpoint_operand};
+use crate::models::{
+    fsutils::{dest_in_dir, resolve_fs_pattern_in_directory},
+    net::parse_network_endpoint_operand,
+};
 use crate::nest::word_resource;
 use crate::value::unresolved_resource;
 use crate::word::{Word, WordPart};
@@ -78,13 +81,8 @@ impl ParsedInvocation {
                         if let Some(directory) = directory_word.as_literal()
                             && let [WordPart::Glob(pattern)] = entry_word.parts.as_slice()
                         {
-                            return crate::paths::resolve_fs_word_with_cwd_on_platform(
-                                &Word::new(vec![WordPart::Glob(format!(
-                                    "{}/{pattern}",
-                                    directory.trim_end_matches('/')
-                                ))]),
-                                cwd,
-                                platform,
+                            return resolve_fs_pattern_in_directory(
+                                directory, pattern, cwd, platform,
                             );
                         }
                         let mut parts = directory_word.parts;

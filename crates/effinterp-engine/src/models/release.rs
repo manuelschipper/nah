@@ -372,8 +372,11 @@ pub(super) fn cargo_workspaces_suppressed(settings: &Settings) -> bool {
 }
 
 /// The release command `argv` runs, when it publishes.
-fn release(ctx: &InvocationCtx) -> Option<Release> {
-    let tool = ctx.argv.first().and_then(dispatch_program_name)?;
+fn release(ctx: &InvocationCtx, dialect: effinterp_proto::OsDialect) -> Option<Release> {
+    let tool = ctx
+        .argv
+        .first()
+        .and_then(|word| dispatch_program_name(word, dialect))?;
     let (tool, ecosystem, (start, uncertain), options, style, suppressed, source): (
         _,
         _,
@@ -598,7 +601,7 @@ impl CommandModel for ReleaseTools {
     }
 
     fn apply(&self, builder: &mut PlanBuilder, ctx: &InvocationCtx, node: ProvenanceRef) {
-        match release(ctx) {
+        match release(ctx, ctx.os_dialect(builder)) {
             Some(release) => release_publication(builder, ctx, node, &release),
             None => artifact_boundary(
                 builder,

@@ -57,7 +57,7 @@ use nah_proto::observation::{
     ObservationRequest, ObservationValue, Observed, PathObservation, Root, RootKind,
     SymlinkTraversal,
 };
-pub use path_facts::{observe_executable, observe_link_text, observe_path};
+pub use path_facts::{observe_executable, observe_link_text, observe_path, parent_folds_case};
 pub use project_file::{ignored_project_file, read_ignored_project_file};
 pub use ref_deletion::{ListedRef, deleted_reflogs, deleted_refs};
 pub use roots::git_command;
@@ -319,6 +319,8 @@ fn unanswered(request: &ObservationRequest) -> Result<Observation, BindingError>
                 },
                 ObservationQuery::CommittedFiles { .. } => ObservationValue::CommittedFiles {
                     paths: std::collections::BTreeSet::new(),
+                    worktree_credential_free: std::collections::BTreeSet::new(),
+                    index_credential_free: std::collections::BTreeSet::new(),
                 },
                 ObservationQuery::GrepNonMatching { .. } => {
                     ObservationValue::GrepNonMatching { paths: Vec::new() }
@@ -823,10 +825,14 @@ fn fulfill_with_git_and_budget(
         if !matches!(query, ObservationQuery::CommittedFiles { .. }) {
             continue;
         }
-        let paths = committed_files::committed_staged_files(&facts, git, || waiting(&owed));
+        let committed = committed_files::committed_staged_files(&facts, git, || waiting(&owed));
         facts.push(ObservationFact::new(
             query.clone(),
-            ObservationValue::CommittedFiles { paths },
+            ObservationValue::CommittedFiles {
+                paths: committed.paths,
+                worktree_credential_free: committed.worktree_credential_free,
+                index_credential_free: committed.index_credential_free,
+            },
         )?);
     }
 

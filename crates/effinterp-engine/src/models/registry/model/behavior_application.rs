@@ -8,6 +8,7 @@ use effinterp_proto::{Boundary, BoundaryClass, BoundaryReason, Domain, Provenanc
 use crate::builder::PlanBuilder;
 use crate::models::args::{FlagSpec, scan_pflag};
 use crate::models::{CommandModel, InvocationCtx};
+use crate::word::Word;
 
 use super::super::invocation::ParsedInvocation;
 use super::super::validate::{behavior_domains, command_domains};
@@ -17,6 +18,7 @@ use super::effect_rules::apply_effect_rules;
 use super::nested_invocations::apply_nested_invocations;
 use super::nested_source::apply_nested_source;
 use super::option_scopes::OptionDialect;
+use crate::models::stream_decode::names_copied_file_on_disk;
 
 impl DeclarativeCommandModel {
     /// Apply one reading of argv, leaving out the operands at `covered`
@@ -407,6 +409,16 @@ fn apply_selected_behavior(
     // option takes that word as its value the plan may name one target more
     // than the command reaches; the unrecognized-arguments boundary below
     // says the rest of the reading is not established.
+    // Which words name files on disk, asked before the command's own effects
+    // join the plan: a move deletes the source it is judged by.
+    let words_on_disk = if behavior.transfers.is_empty() {
+        Vec::new()
+    } else {
+        ctx.argv
+            .iter()
+            .map(|word| names_copied_file_on_disk(builder, ctx, word))
+            .collect()
+    };
     let (names_nothing, emitted) = apply_effect_rules(
         behavior,
         parsed,
@@ -415,9 +427,10 @@ fn apply_selected_behavior(
         ctx,
         model_node,
     );
+    apply_stdin_read_attributes(behavior, parsed, ctx);
     apply_nested_source(behavior, parsed, builder, ctx, model_node);
     apply_nested_invocations(behavior, parsed, builder, ctx, model_node);
-    record_declared_transfers(behavior, parsed, builder, &emitted);
+    record_declared_transfers(behavior, parsed, builder, &emitted, &words_on_disk);
     let missing = behavior
         .positionals
         .iter()
@@ -542,4 +555,30 @@ fn model_boundary_reason(reason: &str) -> BoundaryReason {
         .expect("validated model boundary reason")
         .reason
         .clone()
+}
+
+/// Hand the attributes the behavior states for a file redirected to the
+/// command's standard input (`stdin_read`) to the shell, which adds them to
+/// its read of that file once it knows the read is the one the command
+/// consumes.
+fn apply_stdin_read_attributes(
+    behavior: &BehaviorDeclaration,
+    parsed: &ParsedInvocation,
+    ctx: &InvocationCtx,
+) {
+    let Some(read) = ctx
+        .stdin
+        .and_then(|stdin| stdin.file.as_ref())
+        .and_then(|file| file.read.as_ref())
+    else {
+        return;
+    };
+    let unnamed = Word::new(Vec::new());
+    for declaration in &behavior.stdin_read {
+        if parsed.matches_rule_condition(&declaration.when) {
+            read.evidence
+                .borrow_mut()
+                .extend(parsed.evaluate_effect_attributes(&declaration.attributes, &unnamed));
+        }
+    }
 }

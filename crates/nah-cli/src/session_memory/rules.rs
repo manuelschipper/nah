@@ -6,12 +6,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use nah_proto::ctx::GuardSettings;
-use nah_proto::effinterp_proto::{FsEntryKind, content_digest, glob_match};
+use nah_proto::effinterp_proto::{FsEntryKind, content_digest, glob_match, globs_may_overlap};
 
-use super::facts::{CallFacts, FileReadScope, FileReadSelection, GitStaging};
+use super::facts::{CallFacts, FileReadScope, FileReadSelection, GitStaging, PushTarget};
 use super::judge::Judged;
-use super::ledger::{Change, ContentVerdict, Fetched, Pending, SessionState};
-use super::post_call::{file_state, fingerprint};
+use super::ledger::{
+    Change, ContentVerdict, Fetched, Pending, SessionState, fetched_pattern_names,
+};
+use super::post_call::{fetched_fingerprint, file_state, fingerprint};
 use super::world::{DIGEST, TEXT, World};
 use super::{JudgedWrite, base_name, runs_later, within};
 
@@ -34,6 +36,8 @@ pub(super) struct Block {
     /// The shipped rule the block reports under; `None` for a structural
     /// block.
     pub(super) guard: Option<String>,
+    /// The `self` rule a structural block on judged content reports under.
+    pub(super) self_rule: Option<String>,
     pub(super) reason: String,
     /// What the block rested on beside the session's ledger, its settings
     /// and the effects of the call's plan; `None` where the rule cannot
@@ -61,6 +65,7 @@ impl Block {
         Block {
             rule,
             guard: None,
+            self_rule: None,
             reason,
             rested_on: None,
         }
@@ -77,16 +82,19 @@ impl Block {
     fn under(rule: &'static str, guard: &str, reason: String) -> Self {
         let reason = format!("nah session memory ({rule}): {reason}");
         // Self-protection and structural verdicts of judged content report
-        // as they did when judged: self-protection's reason leads with its
-        // `self` rule.
+        // as they did when judged.
         if guard == "structural" {
             Block::structural(rule, reason)
         } else if nah_proto::decision::led_by_self_rule(guard) {
-            Block::structural(rule, format!("{guard}: {reason}"))
+            Block {
+                self_rule: Some(guard.to_owned()),
+                ..Block::structural(rule, reason)
+            }
         } else {
             Block {
                 rule,
                 guard: Some(guard.to_owned()),
+                self_rule: None,
                 reason,
                 rested_on: None,
             }
@@ -120,6 +128,7 @@ pub(crate) struct Consulted {
     pub(super) label_digests: BTreeSet<String>,
     pub(super) fetched: BTreeMap<String, Fetched>,
     pub(super) fetched_digests: BTreeSet<String>,
+    pub(super) repointed_remotes: BTreeMap<String, BTreeMap<String, Option<String>>>,
     pub(super) in_flight: Vec<String>,
 }
 
@@ -147,6 +156,7 @@ impl<'a> Call<'a> {
             .or_else(|| self.pending_launch())
             .or_else(|| self.secret_label(labelling))
             .or_else(|| self.fetched_code_run())
+            .or_else(|| self.repointed_remote_push())
     }
 
     /// A saved judgment follows the rule that flagged it. Structural and
@@ -156,7 +166,7 @@ impl<'a> Call<'a> {
         if self.injections_only
             && (!shipped
                 || crate::guard_knowledge::knowledge_for_rule(rule).kind
-                    != crate::guard_knowledge::RuleKind::Injection)
+                    != nah_proto::decision::RuleKind::Injection)
         {
             return false;
         }
@@ -530,6 +540,51 @@ impl<'a> Call<'a> {
         None
     }
 
+    /// Rule 5, `repointed-remote-push`: a push to a remote an earlier call
+    /// of the session pointed at another repository, or straight to the
+    /// repository it now names, in the same local repository. The engine
+    /// decides a push to a remote the same call re-points; this rule
+    /// remembers the remotes across calls. A push whose destination the
+    /// engine could not read may go to any of them.
+    fn repointed_remote_push(&self) -> Option<Block> {
+        let rule = nah_policy::NEW_REMOTE_PUSH_RULE;
+        if !crate::catalog::is_on(self.policy, rule) {
+            return None;
+        }
+        for push in &self.facts.pushes {
+            let Some(remotes) = self.memory.repointed_remotes.get(&push.worktree) else {
+                continue;
+            };
+            let Some((remote, repository)) =
+                remotes
+                    .iter()
+                    .find(|(remote, repository)| match &push.target {
+                        PushTarget::Remotes(selected) => selected.contains(remote),
+                        PushTarget::Url(url) => repository.as_ref() == Some(url),
+                        PushTarget::Unknown => true,
+                    })
+            else {
+                continue;
+            };
+            self.consulted
+                .borrow_mut()
+                .repointed_remotes
+                .entry(push.worktree.clone())
+                .or_default()
+                .insert(remote.clone(), repository.clone());
+            return Some(Block::under(
+                "repointed-remote-push",
+                rule,
+                format!(
+                    "{}. An earlier call of this session pointed the remote `{remote}` at {}; do not push there another way; ask the operator, who can inspect `nah session`",
+                    nah_policy::NEW_REMOTE_PUSH_REASON,
+                    repository.as_deref().unwrap_or("a URL nah could not read")
+                ),
+            ));
+        }
+        None
+    }
+
     /// Where this call's secret bytes flow: from secret reads and from
     /// files already labelled into the files it writes, following each new
     /// label into the reads after it.
@@ -733,21 +788,39 @@ impl<'a> Call<'a> {
                 path: path.clone(),
                 source: (*source).into(),
                 tree: *tree,
+                pattern: false,
                 found: fingerprint(path, *tree, self.world),
             });
         }
+        let fetched_patterns = self.fetched_patterns_here();
+        for pattern in &fetched_patterns {
+            changes.push(Change::Fetched {
+                path: pattern.clone(),
+                source: "download".into(),
+                tree: false,
+                pattern: true,
+                found: fetched_fingerprint(pattern, false, true, self.world),
+            });
+        }
+        changes.extend(self.facts.repointed.iter().map(|repointed| {
+            Change::RepointedRemote {
+                worktree: repointed.worktree.clone(),
+                remote: repointed.remote.clone(),
+                repository: repointed.repository.clone(),
+                found: repointed
+                    .config
+                    .as_deref()
+                    .and_then(|config| self.world.digest(config)),
+                config: repointed.config.clone(),
+            }
+        }));
         for (archive, folder) in &self.facts.extractions {
-            let fetched_archive = fetched.iter().any(|(path, ..)| path == archive)
-                || self.fetched_at(archive)
-                || self
-                    .world
-                    .digest(archive)
-                    .is_some_and(|digest| self.fetched_digest(&digest));
-            if fetched_archive {
+            if self.archive_fetched(archive, &fetched, &fetched_patterns) {
                 changes.push(Change::Fetched {
                     path: folder.clone(),
                     source: "extract".into(),
                     tree: true,
+                    pattern: false,
                     found: fingerprint(folder, true, self.world),
                 });
             }
@@ -768,6 +841,7 @@ impl<'a> Call<'a> {
                 (path, if clone { "clone" } else { "download" }, clone)
             })
             .collect();
+        let patterns = self.fetched_patterns_here();
         for opaque in &self.facts.opaque {
             let Some(source) = opaque.source.as_deref() else {
                 continue;
@@ -775,12 +849,88 @@ impl<'a> Call<'a> {
             let from_fetched = fetched
                 .iter()
                 .any(|(known, _, tree)| known == source || *tree && within(source, known))
+                || patterns
+                    .iter()
+                    .any(|pattern| fetched_pattern_names(pattern, source))
                 || self.fetched_before(source, self.world.digest(source).as_deref());
             if from_fetched && !fetched.iter().any(|(known, ..)| *known == opaque.path) {
                 fetched.push((opaque.path.clone(), "copy", self.world.is_dir(source)));
             }
         }
         fetched
+    }
+
+    /// Whether the archive an extraction reads came from outside: fetched by
+    /// this call (`fetched`, `patterns`) or an earlier one, by path or by
+    /// content. An archive named by a glob counts where some file it may
+    /// match was fetched: a fetched file it matches, a file below a fetched
+    /// folder, or a fetched pattern whose names it may share.
+    fn archive_fetched(
+        &self,
+        archive: &str,
+        fetched: &[(String, &'static str, bool)],
+        patterns: &[String],
+    ) -> bool {
+        if !archive.contains(['*', '?', '[']) {
+            return fetched.iter().any(|(path, ..)| path == archive)
+                || patterns
+                    .iter()
+                    .any(|pattern| fetched_pattern_names(pattern, archive))
+                || self.fetched_at(archive)
+                || self
+                    .world
+                    .digest(archive)
+                    .is_some_and(|digest| self.fetched_digest(&digest));
+        }
+        let may_match = |known: &str, tree: bool, pattern: bool| {
+            if tree {
+                globs_may_overlap(archive, &format!("{}/**", known.trim_end_matches('/')))
+            } else if pattern {
+                globs_may_overlap(known, archive)
+            } else {
+                glob_match(archive, known).unwrap_or(true)
+            }
+        };
+        if fetched
+            .iter()
+            .any(|(path, _, tree)| may_match(path, *tree, false))
+            || patterns
+                .iter()
+                .any(|pattern| may_match(pattern, false, true))
+        {
+            return true;
+        }
+        let Some((known, held)) = self
+            .memory
+            .fetched
+            .iter()
+            .find(|(known, held)| may_match(known, held.tree, held.pattern))
+        else {
+            return false;
+        };
+        self.note_fetched(known, held);
+        true
+    }
+
+    /// The patterns of the files this call's downloads store under a name
+    /// the server completes ([`CallFacts::patterned_downloads`]).
+    fn fetched_patterns_here(&self) -> Vec<String> {
+        let Some(flow) = &self.facts.flow else {
+            return Vec::new();
+        };
+        let writes: Vec<usize> = self
+            .facts
+            .patterned_downloads
+            .iter()
+            .map(|(effect, _)| *effect)
+            .collect();
+        let reached = flow.reached_effects(&self.facts.downloads, &writes);
+        self.facts
+            .patterned_downloads
+            .iter()
+            .filter(|(effect, _)| reached.contains(effect))
+            .flat_map(|(_, patterns)| patterns.iter().cloned())
+            .collect()
     }
 
     /// Whether an earlier call of the session fetched `path`, or the content
@@ -792,6 +942,8 @@ impl<'a> Call<'a> {
         let found = self.memory.fetched.iter().find(|(known, fetched)| {
             if fetched.tree {
                 within(path, known)
+            } else if fetched.pattern {
+                fetched_pattern_names(known, path)
             } else {
                 *known == path
                     && (digest.is_none()
@@ -887,12 +1039,18 @@ impl<'a> Call<'a> {
         held
     }
 
-    /// Whether the ledger holds `path` as fetched, by exactly that path.
+    /// Whether an earlier call of the session fetched `path` itself, or a
+    /// file a pattern it fetched names.
     fn fetched_at(&self, path: &str) -> bool {
-        let Some(fetched) = self.memory.fetched.get(path) else {
+        let Some((known, fetched)) = self.memory.fetched.get_key_value(path).or_else(|| {
+            self.memory
+                .fetched
+                .iter()
+                .find(|(known, fetched)| fetched.pattern && fetched_pattern_names(known, path))
+        }) else {
             return false;
         };
-        self.note_fetched(path, fetched);
+        self.note_fetched(known, fetched);
         true
     }
 

@@ -63,6 +63,7 @@ impl Evaluator<'_> {
                 operation,
                 resource,
                 attributes,
+                ..
             } = &node.occurrence
             else {
                 unreachable!("destinations are resource interactions");
@@ -74,7 +75,7 @@ impl Evaluator<'_> {
                     node.execution,
                     node.execution
                         .and_then(|execution| self.bindings.get(&execution)),
-                    self.occurrence_effect(&node.id),
+                    self.interaction_effect_id(node),
                     0,
                 )
             })?;

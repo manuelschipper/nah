@@ -187,7 +187,12 @@ pub(super) fn model_docker_login(
 /// Only a fully read login can establish that its stdin is a credential and
 /// is never printed. Other forms retain the invocation boundary.
 pub(super) fn stdin_credential_login(argv: &[Word]) -> Option<Scanned<'_>> {
-    if argv.first().and_then(crate::exec::dispatch_program_name) != Some("docker") {
+    // `causal_bindings` sees only argv, so both readers judge a spelled path
+    // by the POSIX program directories, without the host's own additions.
+    if argv.first().and_then(|word| {
+        crate::exec::dispatch_program_name(word, effinterp_proto::OsDialect::Unknown)
+    }) != Some("docker")
+    {
         return None;
     }
     let parsed = scan(

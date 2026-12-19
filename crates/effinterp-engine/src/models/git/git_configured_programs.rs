@@ -535,7 +535,7 @@ fn credential_helper_command(helper: &str) -> String {
 }
 
 /// How a transfer reaches its remote.
-enum Transport {
+pub(super) enum Transport {
     Ssh,
     Http,
     /// A local path, `git://`, `file://` or a remote helper's address.
@@ -604,7 +604,7 @@ fn transfer_transport(sub: &str, s: &SubCtx) -> Option<Transport> {
 /// `<helper>::<address>` by its helper, an scp-like `[user@]host:path`
 /// whose colon comes before any slash is ssh, a path is local, and a bare
 /// name may be a configured remote.
-fn url_transport(url: &str) -> Transport {
+pub(super) fn url_transport(url: &str) -> Transport {
     if let Some((scheme, _)) = url.split_once("://")
         && !scheme.contains(['/', ':'])
     {

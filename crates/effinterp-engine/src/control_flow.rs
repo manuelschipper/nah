@@ -171,13 +171,14 @@ impl ControlFlow {
 
     /// A retained graph whose shape cannot be trusted proves nothing.
     fn well_formed(&self) -> bool {
-        let len = self.nodes.len() as u32;
-        len > 0
-            && self
-                .nodes
+        !shape_must_widen(
+            false,
+            self.nodes.len(),
+            self.nodes
                 .iter()
-                .all(|node| node.predecessors.iter().all(|p| *p < len))
-            && self.exits.iter().all(|(node, _)| *node < len)
+                .flat_map(|node| node.predecessors.iter().copied()),
+            self.exits.iter().map(|(node, _)| *node),
+        )
     }
 
     /// A graph that proves nothing, for a callable whose facts are provisional.
@@ -200,6 +201,11 @@ impl ControlFlow {
         self.saturated
     }
 
+    /// Whether this graph must immediately widen to `Requirements::unknown()`.
+    fn must_widen(&self) -> bool {
+        self.saturated || !self.well_formed()
+    }
+
     /// Required-on-success reachability. A saturated or malformed graph proves nothing.
     pub fn requirements(
         &self,
@@ -207,9 +213,25 @@ impl ControlFlow {
         calls: &mut dyn FnMut(u32) -> Option<CallContract>,
         charge: &mut dyn FnMut(u64, u64) -> bool,
     ) -> Requirements {
-        if self.saturated || !self.well_formed() {
+        if self.must_widen() {
             return Requirements::unknown();
         }
         self.solve_control_requirements(discharged, calls, charge)
     }
+}
+
+/// Pure structural widening guard for a control-flow graph: saturated graphs,
+/// empty graphs, graphs whose node count overflows `u32`, and graphs with any
+/// out-of-bounds predecessor or exit index must widen to
+/// `Requirements::unknown()`.
+pub(super) fn shape_must_widen(
+    saturated: bool,
+    node_count: usize,
+    mut pred_indices: impl Iterator<Item = u32>,
+    mut exit_indices: impl Iterator<Item = u32>,
+) -> bool {
+    let Ok(len) = u32::try_from(node_count) else {
+        return true;
+    };
+    saturated || len == 0 || pred_indices.any(|p| p >= len) || exit_indices.any(|node| node >= len)
 }

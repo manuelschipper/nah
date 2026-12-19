@@ -21,6 +21,7 @@ mod dispatch;
 mod docs;
 mod grok_adapter;
 mod guard_knowledge;
+mod guard_presets;
 mod hermes_adapter;
 mod hook_adapter;
 mod ignored_project_file;
@@ -47,6 +48,7 @@ mod pipeline;
 mod private_files;
 #[cfg_attr(target_arch = "wasm32", allow(dead_code, unused_imports))]
 mod records;
+mod rule_advice;
 mod runtime;
 mod session_memory;
 mod session_replay;
@@ -65,7 +67,9 @@ pub use dispatch::run;
 pub use guard_knowledge::{
     BlockExample, GuardKnowledge, PassCause, PassExample, SessionExample, guard_knowledge,
 };
+pub use guard_presets::{GuardPreset, PresetLoadError, PresetRule, guard_presets};
 pub use legacy_import::{ImportNotice, ImportedNap, ImportedSettings, import_nap, import_settings};
+pub use nah_effinterp::ANALYSIS_STACK_BYTES;
 pub use nah_effinterp::{DeclaredSource, DeclaredSourceObservations, SourceProvider};
 pub use pipeline::{
     AnalysisRefusal, DecisionResult, EvaluationFailure, EvidenceProvenance, decide_replay,
@@ -74,6 +78,10 @@ pub use pipeline::{
 pub use runtime::hook_runtime_shells;
 pub use session_replay::replay as replay_session;
 
-mod work_discards;
+#[cfg(kani)]
+mod kani_proofs;
 
 pub use nah_effinterp::{ObservationBudget, ObservationResolver};
+/// The host's case rule for the folder that holds a path, as every live path
+/// observation carries it; the corpus recorder declares it in supplied state.
+pub use nah_observe::parent_folds_case;

@@ -9,15 +9,25 @@ This rule stops a recursive delete inside the project, such as `rm -rf src`,
 uncommitted, staged, untracked or ignored work,
 or when nah cannot establish what it reaches. A delete loses nothing when Git
 shows that every file it reaches is committed and unchanged, or when it
-reaches only folders tools rebuild, such as `node_modules`, `target`,
-`build`, `dist`, or `.venv`. Deleting or locking the whole project is
+reaches only output tools rebuild, whatever Git holds of it, and a search
+below it finds no repository or link: a folder such as `node_modules`,
+`target`, `build`, `dist`, `.next`, `.venv`, `.pytest_cache` or
+`__pycache__`, anything inside one, a glob whose last part names one
+(`crates/*/target`), or by-product files such as `lib/*.o` when the folder
+listing shows each match is a file. Deleting or locking the whole project is
 `work/project-delete`.
 '''
 
 limits = '''
 nah asks Git what a delete reaches, so a path Git refuses, such as one beyond
-a link, counts as a loss. It recognizes rebuildable folders by name.
-Deleting one file or link is not a recursive delete.
+a link, counts as a loss. It recognizes rebuilt output by name alone, so a
+folder named `build` or `dist` that holds hand-written work is deleted
+without a block. A repository or link below such a folder still blocks, as
+does a search that could not finish. A glob is searched below the folder
+its literal start names, so `rm -rf */target` at the project's top level
+blocks, as that search finds the project's own `.git`. A folder whose name
+only looks like a by-product, such as `notes.so/`, keeps `rm -rf *.so`
+blocking. Deleting one file or link is not a recursive delete.
 '''
 
 default_reason = '''
@@ -30,7 +40,6 @@ kind = "mistake"
 
 next_step = "Commit or move what you want to keep in it first."
 
-passes = []
 
 [[blocks]]
 row = "fs-project-delete.changed-folder-blocks"
@@ -44,3 +53,8 @@ why = "rmtree deletes src, which holds work Git cannot bring back."
 [[blocks]]
 row = "fs-outside-workspace-delete.non-git-no-nested-repository-project-delete-blocks"
 why = "Outside Git, notes is inside the project and nothing else keeps its files."
+
+[[passes]]
+row = "fs-project-root.find-deep-maxdepth-rebuilt-cleanup-delegates"
+why = "target is build output Cargo makes again, even with untracked files in it."
+cause = "out-of-scope"

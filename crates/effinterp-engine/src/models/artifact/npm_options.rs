@@ -332,6 +332,16 @@ impl NpmOptions {
     pub(in crate::models) fn global(&self) -> bool {
         self.setting("global") == NpmSetting::Proven || self.text("location") == Some("global")
     }
+    /// Whether the words npm was given request global mode. An unread word
+    /// can change what npm does, but does not erase a stated global request.
+    pub(in crate::models) fn requests_global(&self, ctx: &InvocationCtx) -> bool {
+        self.text("location") == Some("global")
+            || self
+                .booleans
+                .get("global")
+                .copied()
+                .unwrap_or_else(|| npm_environment_setting(ctx, "global") == NpmSetting::Proven)
+    }
     pub(in crate::models) fn rejects_workspaces(&self) -> bool {
         self.selects_workspaces()
             && (self.global() || self.setting("workspaces") == NpmSetting::False)

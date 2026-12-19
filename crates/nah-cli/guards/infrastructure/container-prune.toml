@@ -51,6 +51,10 @@ row = "infra-container-reset.infrastructure-podman-system-reset-force-false"
 why = "--force=false still leaves the prompt, which an agent can answer."
 
 [[blocks]]
+row = "infra-container-reset.path-override"
+why = "PATH=/tmp leaves podman unread, so nah judges it by the name it spells."
+
+[[blocks]]
 row = "infra-container-reset.variable-program"
 why = "$P resolves to podman in the same call."
 
@@ -78,11 +82,6 @@ cause = "out-of-scope"
 row = "infra-container-reset.machine-stop-delegates"
 why = "machine stop shuts the VM down but keeps its data."
 cause = "out-of-scope"
-
-[[passes]]
-row = "infra-container-reset.path-override-delegates"
-why = "PATH=/tmp resolves podman from /tmp, so nah cannot establish which program runs."
-cause = "unresolved"
 
 [[passes]]
 row = "infra-container-volume-delete.compose-down-without-volumes-delegates"

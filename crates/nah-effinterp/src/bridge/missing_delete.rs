@@ -110,8 +110,8 @@ pub(super) fn deletes_missing_tree(
                 })
         },
         |other_index, other| {
-            if other.operation.domain() == "filesystem" && !model_identity_established(other_index)
-            {
+            // What an unidentified program does is unknown in every domain.
+            if !model_identity_established(other_index) {
                 return false;
             }
             if move_of_missing_sources(view, other) {
@@ -337,10 +337,11 @@ pub(super) fn move_destination_has_no_source(view: &PlanView<'_>, write: &Effect
                 return effect.operation.as_str() == "environment.read";
             }
             effect.realm.is_host()
-                && !nah_proto::labels::filesystem_model_untrusted(
-                    plan, effect, view.authority().platform(),
+                && !super::model_identity::model_identity_unestablished(
+                    plan,
+                    effect,
+                    view.authority().platform(),
                 )
-                && !crate::annotate::process_protection::model_identity_unresolved(plan, effect)
                 // An engine observation that saw a source present
                 // contradicts the bridge's later missing observation.
                 && (!matches!(

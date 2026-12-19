@@ -1,5 +1,5 @@
 use effinterp_proto::ResourceExpr;
-use oxc_ast::ast::{Argument, CallExpression, Expression};
+use oxc_ast::ast::{Argument, CallExpression, Expression, IdentifierReference};
 
 use super::JsSummaryVisitor;
 use crate::js::bindings::CalleeBinding;
@@ -76,6 +76,18 @@ impl<'a> JsSummaryVisitor<'_, 'a> {
                 .copied(),
             _ => None,
         };
+        // `fs.readFileSync(...)` where this scope's `fs` holds no module (a
+        // test double, a parameter) never names the module another scope of
+        // the file binds to `fs`. A name the summary itself renamed to a
+        // module (a dynamic import's callback parameter) keeps its target.
+        let member_of_local_value = !dynamic_namespace
+            && member_base(callee).is_some_and(|base| {
+                matches!(
+                    self.bindings.local_reference(base),
+                    Some(resolve::JsLocalReference::Other)
+                ) && (self.bindings.namespaces.contains_key(base.name.as_str())
+                    || self.bindings.named.contains_key(base.name.as_str()))
+            });
         for name in names {
             self.calls.push(CallEdge {
                 condition: None,
@@ -86,10 +98,11 @@ impl<'a> JsSummaryVisitor<'_, 'a> {
                 effects_propagated: false,
                 external_inert: None,
                 lifecycle_registration: false,
-                dynamic_target: matches!(
-                    binding,
-                    Some(CalleeBinding::Opaque | CalleeBinding::Rebound)
-                ),
+                dynamic_target: member_of_local_value
+                    || matches!(
+                        binding,
+                        Some(CalleeBinding::Opaque | CalleeBinding::Rebound)
+                    ),
                 callee_span: match binding {
                     Some(CalleeBinding::Function(span)) => Some(span),
                     _ => None,
@@ -164,5 +177,17 @@ pub(super) fn call_edge_callee_name(expr: &Expression) -> Option<String> {
         // still names the method that received the callback.
         Expression::CallExpression(c) => call_edge_callee_name(&c.callee),
         _ => None,
+    }
+}
+
+/// The identifier a member call's callee reads its members from
+/// (`fs` in `fs.promises.rm`). A bare name or a computed base has none.
+fn member_base<'e, 'a>(callee: &'e Expression<'a>) -> Option<&'e IdentifierReference<'a>> {
+    let Expression::StaticMemberExpression(member) = unparen(callee) else {
+        return None;
+    };
+    match unparen(&member.object) {
+        Expression::Identifier(id) => Some(id),
+        object => member_base(object),
     }
 }

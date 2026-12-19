@@ -9,7 +9,7 @@ use super::referenced_inputs::{
     expanded_referenced_inputs_bounded, referenced_inputs_with_substitutions,
 };
 use super::shell_env::{ShellEnv, VarEntry};
-use super::{Converted, MAX_SATURATED_FUNCTION_STEPS, MAX_WALK_DEPTH, Shell, lex, parse};
+use super::{MAX_SATURATED_FUNCTION_STEPS, MAX_WALK_DEPTH, Shell, lex, parse};
 
 impl Shell<'_> {
     /// Nested shell groups retain one environment per walk frame. Keep its
@@ -34,7 +34,7 @@ impl Shell<'_> {
         env: &ShellEnv,
         variables: Option<&BTreeSet<String>>,
         functions: Option<&BTreeSet<String>>,
-        positional: Option<Vec<Converted>>,
+        positional: Option<super::positional_arguments::PositionalArguments>,
     ) -> ShellEnv {
         // Saturated callers provide small reachable-name sets. Look them up
         // directly so unrelated source-sized maps are not scanned per call.
@@ -57,6 +57,8 @@ impl Shell<'_> {
             earlier_producers: entry.earlier_producers.clone(),
             script_set: entry.script_set,
             script_may_set: entry.script_may_set,
+            may_be_unset: entry.may_be_unset,
+            spelled_by_call: entry.spelled_by_call,
             captured_name: entry.captured_name,
             transparent_writes: entry.transparent_writes.clone(),
         };
@@ -102,6 +104,7 @@ impl Shell<'_> {
             export_conditions: env.export_conditions.clone(),
             unexported: env.unexported.clone(),
             readonly: env.readonly.clone(),
+            readonly_unsure: env.readonly_unsure.clone(),
             attributed: env.attributed.clone(),
             attribute_frames: env.attribute_frames.clone(),
             value_attributes: match variables {
@@ -139,7 +142,7 @@ impl Shell<'_> {
             for_list_shell: env.for_list_shell,
             zsh_word_split: env.zsh_word_split,
             zsh_glob_subst: env.zsh_glob_subst,
-            source_search_changed: env.source_search_changed,
+            bash_source_search: env.bash_source_search,
             lastpipe: env.lastpipe,
             job_control: env.job_control,
             noclobber: env.noclobber,
@@ -225,6 +228,7 @@ impl Shell<'_> {
             sourced: env.sourced,
             sourced_assignments: env.sourced_assignments.clone(),
             local_frames: env.local_frames.clone(),
+            conditional_regions: env.conditional_regions,
             function_heads_only: env.function_heads_only,
             saturated_substitution_recorded: env.saturated_substitution_recorded,
             saturation_memos: Rc::clone(&env.saturation_memos),

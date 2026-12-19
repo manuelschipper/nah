@@ -1,0 +1,807 @@
+{
+  "schema": "effinterp/plan/v2",
+  "subject": {
+    "kind": "source",
+    "language": "python",
+    "source": "import requests\na = open('/fixture/a').read()\nrequests.post('https://example.invalid/data', data=a)\nb = open('/fixture/b').read()\nrequests.post('https://example.invalid/data', data=b)\n",
+    "cwd": "/fixture"
+  },
+  "analysis": {
+    "engine_version": "0.1.0",
+    "model_set": "builtin:blake3:f887e368d0a2baf58208630842ffb17fdbd43a882d9628b1689a078f2c4b067b",
+    "limits": {
+      "max_analysis_bytes": 33554432,
+      "max_analysis_steps": 32768,
+      "max_boundaries": 4096,
+      "max_causal_depth": 256,
+      "max_causal_edges": 32768,
+      "max_causal_nodes": 16384,
+      "max_causal_pairs": 32768,
+      "max_effects": 4096,
+      "max_execution_depth": 18,
+      "max_execution_fanout": 256,
+      "max_execution_nodes": 4096,
+      "max_go_nodes": 80000,
+      "max_heredoc_expansions": 4096,
+      "max_java_nodes": 30000,
+      "max_js_nodes": 20000,
+      "max_patch_bytes": 4194304,
+      "max_patch_files": 2048,
+      "max_php_nodes": 20000,
+      "max_provenance_nodes": 65536,
+      "max_python_nodes": 80000,
+      "max_resolved_source_files": 64,
+      "max_ruby_nodes": 20000,
+      "max_rust_nodes": 20000,
+      "max_shell_function_depth": 8,
+      "max_shell_words": 4096,
+      "max_source_bytes": 4194304,
+      "max_value_cardinality": 64,
+      "max_value_depth": 24
+    }
+  },
+  "effects": [
+    {
+      "id": "effect:blake3:2b9b66ad1d54b336eaa1d8bdcfbd1490d66da858375a8e9488ef406ac35153bf",
+      "operation": "filesystem.read",
+      "resource": {
+        "expr": "concrete",
+        "identity": {
+          "family": "fs_path",
+          "path": "/fixture/a"
+        }
+      },
+      "attributes": {
+        "access_purpose": "program_input"
+      },
+      "modality": "may",
+      "request_assurance": "conservative",
+      "execution": 0,
+      "provenance": [
+        1,
+        5
+      ]
+    },
+    {
+      "id": "effect:blake3:1d01c7e657e097e0cec5f3813cfbd6c5e5230c087eb5839ccdde51dc99c290d1",
+      "operation": "network.upload",
+      "resource": {
+        "expr": "concrete",
+        "identity": {
+          "family": "network_endpoint",
+          "host": "example.invalid",
+          "scheme": "https",
+          "path": "/data"
+        }
+      },
+      "modality": "may",
+      "request_assurance": "conservative",
+      "execution": 0,
+      "provenance": [
+        2
+      ]
+    },
+    {
+      "id": "effect:blake3:05ea026e25ea4a25c7c240f0de172a2354cf840a6b2f157f8fb8de76798e6855",
+      "operation": "filesystem.read",
+      "resource": {
+        "expr": "concrete",
+        "identity": {
+          "family": "fs_path",
+          "path": "/fixture/b"
+        }
+      },
+      "attributes": {
+        "access_purpose": "program_input"
+      },
+      "modality": "may",
+      "request_assurance": "conservative",
+      "execution": 0,
+      "provenance": [
+        3,
+        6
+      ]
+    },
+    {
+      "id": "effect:blake3:4c84a11f519ac35003bc9578775f21bc820736454e08ad1d46a20f05bc80c32c",
+      "operation": "network.upload",
+      "resource": {
+        "expr": "concrete",
+        "identity": {
+          "family": "network_endpoint",
+          "host": "example.invalid",
+          "scheme": "https",
+          "path": "/data"
+        }
+      },
+      "modality": "may",
+      "request_assurance": "conservative",
+      "execution": 0,
+      "provenance": [
+        4
+      ]
+    }
+  ],
+  "execution_graph": {
+    "entry": 0,
+    "nodes": [
+      {
+        "subject": {
+          "kind": "source",
+          "language": "python",
+          "source": "import requests\na = open('/fixture/a').read()\nrequests.post('https://example.invalid/data', data=a)\nb = open('/fixture/b').read()\nrequests.post('https://example.invalid/data', data=b)\n",
+          "cwd": "/fixture"
+        },
+        "cwd": {
+          "expr": "concrete",
+          "identity": {
+            "family": "fs_path",
+            "path": "/fixture"
+          }
+        },
+        "streams": {},
+        "realm": {
+          "realm": "host"
+        },
+        "assurance": "exact"
+      }
+    ]
+  },
+  "provenance": [
+    {
+      "kind": "source_span",
+      "start": 0,
+      "end": 15
+    },
+    {
+      "kind": "source_span",
+      "start": 20,
+      "end": 38
+    },
+    {
+      "kind": "source_span",
+      "start": 46,
+      "end": 99
+    },
+    {
+      "kind": "source_span",
+      "start": 104,
+      "end": 122
+    },
+    {
+      "kind": "source_span",
+      "start": 130,
+      "end": 183
+    },
+    {
+      "kind": "model_application",
+      "model": "p18b/stdlib/python-filesystem-read@v1#blake3:e548f3c8b333d26f7360d56bc24600d6ac25582bc6f11a3c45c292ba040bb0fe",
+      "antecedents": [
+        1
+      ]
+    },
+    {
+      "kind": "model_application",
+      "model": "p18b/stdlib/python-filesystem-read@v1#blake3:e548f3c8b333d26f7360d56bc24600d6ac25582bc6f11a3c45c292ba040bb0fe",
+      "antecedents": [
+        3
+      ]
+    }
+  ],
+  "boundaries": [
+    {
+      "reason": "frontend_partial",
+      "class": "unmodeled",
+      "domains": [
+        "environment",
+        "filesystem",
+        "network",
+        "process"
+      ],
+      "detail": "python frontend models selected effect APIs"
+    },
+    {
+      "reason": "unmodeled_import",
+      "class": "unresolved",
+      "domains": [
+        "artifact",
+        "filesystem",
+        "process",
+        "environment",
+        "network",
+        "database",
+        "container",
+        "git",
+        "cloud",
+        "messaging",
+        "system",
+        "credential"
+      ],
+      "callee": {
+        "module": "requests",
+        "symbol": "__module_init__"
+      },
+      "provenance": [
+        0
+      ],
+      "detail": "call to unmodeled requests"
+    }
+  ],
+  "coverage": {
+    "artifact": {
+      "level": "partial",
+      "gaps": [
+        1
+      ]
+    },
+    "cloud": {
+      "level": "partial",
+      "gaps": [
+        1
+      ]
+    },
+    "container": {
+      "level": "partial",
+      "gaps": [
+        1
+      ]
+    },
+    "credential": {
+      "level": "partial",
+      "gaps": [
+        1
+      ]
+    },
+    "database": {
+      "level": "partial",
+      "gaps": [
+        1
+      ]
+    },
+    "environment": {
+      "level": "partial",
+      "gaps": [
+        0,
+        1
+      ]
+    },
+    "filesystem": {
+      "level": "partial",
+      "gaps": [
+        0,
+        1
+      ]
+    },
+    "git": {
+      "level": "partial",
+      "gaps": [
+        1
+      ]
+    },
+    "messaging": {
+      "level": "partial",
+      "gaps": [
+        1
+      ]
+    },
+    "network": {
+      "level": "partial",
+      "gaps": [
+        0,
+        1
+      ]
+    },
+    "process": {
+      "level": "partial",
+      "gaps": [
+        0,
+        1
+      ]
+    },
+    "system": {
+      "level": "partial",
+      "gaps": [
+        1
+      ]
+    }
+  },
+  "causality": {
+    "coverage": {
+      "level": "full"
+    },
+    "graph": {
+      "nodes": [
+        {
+          "id": "occurrence:blake3:61178747b84935c3a0e8c083e7521166ac2633a5d296dce85a0f5d5018c99a5e",
+          "kind": "port",
+          "port": "code",
+          "execution": 0,
+          "modality": "may",
+          "order": 0,
+          "cardinality": {
+            "min": 0,
+            "max": null
+          }
+        },
+        {
+          "id": "occurrence:blake3:d1dd16df2e1671ddde94468569786a95f1d1d83123a547fa15857ad24671c60b",
+          "kind": "resource_interaction",
+          "effect": 0,
+          "operation": "filesystem.read",
+          "resource": {
+            "expr": "concrete",
+            "identity": {
+              "family": "fs_path",
+              "path": "/fixture/a"
+            }
+          },
+          "attributes": {
+            "access_purpose": "program_input"
+          },
+          "execution": 0,
+          "modality": "may",
+          "order": 1,
+          "cardinality": {
+            "min": 0,
+            "max": null
+          },
+          "provenance": [
+            1,
+            5
+          ]
+        },
+        {
+          "id": "occurrence:blake3:051284d2126155c575cdf8fc61ca586d365abfe73b0a7b85f03a0e48f631b0a0",
+          "kind": "resource_interaction",
+          "effect": 1,
+          "operation": "network.upload",
+          "resource": {
+            "expr": "concrete",
+            "identity": {
+              "family": "network_endpoint",
+              "host": "example.invalid",
+              "scheme": "https",
+              "path": "/data"
+            }
+          },
+          "execution": 0,
+          "modality": "may",
+          "order": 2,
+          "cardinality": {
+            "min": 0,
+            "max": null
+          },
+          "provenance": [
+            2
+          ]
+        },
+        {
+          "id": "occurrence:blake3:edb9f7ddf53d903eb420f81baf5df1c70948fe259eac6bd87455e2233b0ca2fd",
+          "kind": "port",
+          "port": "http_request_body",
+          "execution": 0,
+          "modality": "may",
+          "order": 3,
+          "cardinality": {
+            "min": 0,
+            "max": null
+          },
+          "provenance": [
+            2
+          ]
+        },
+        {
+          "id": "occurrence:blake3:29132495df01c597a1e84ae9f9119a997904797b03508b014c843d5dfa7273bb",
+          "kind": "resource_interaction",
+          "effect": 2,
+          "operation": "filesystem.read",
+          "resource": {
+            "expr": "concrete",
+            "identity": {
+              "family": "fs_path",
+              "path": "/fixture/b"
+            }
+          },
+          "attributes": {
+            "access_purpose": "program_input"
+          },
+          "execution": 0,
+          "modality": "may",
+          "order": 4,
+          "cardinality": {
+            "min": 0,
+            "max": null
+          },
+          "provenance": [
+            3,
+            6
+          ]
+        },
+        {
+          "id": "occurrence:blake3:d71ab94c1b07c618b0e085615b02d3cd6dcb03ebb658bdfc4e3c33006efbe406",
+          "kind": "resource_interaction",
+          "effect": 3,
+          "operation": "network.upload",
+          "resource": {
+            "expr": "concrete",
+            "identity": {
+              "family": "network_endpoint",
+              "host": "example.invalid",
+              "scheme": "https",
+              "path": "/data"
+            }
+          },
+          "execution": 0,
+          "modality": "may",
+          "order": 5,
+          "cardinality": {
+            "min": 0,
+            "max": null
+          },
+          "provenance": [
+            4
+          ]
+        },
+        {
+          "id": "occurrence:blake3:05edc16d927ec6be4a75d50b72ad7a2add0d04542a5dde7dcec90c777fd52f5a",
+          "kind": "port",
+          "port": "http_request_body",
+          "execution": 0,
+          "modality": "may",
+          "order": 6,
+          "cardinality": {
+            "min": 0,
+            "max": null
+          },
+          "provenance": [
+            4
+          ]
+        },
+        {
+          "id": "occurrence:blake3:557928351df2afbdc764b41837836a3c383e400608f37ff150f5d4f9711f1d34",
+          "kind": "boundary",
+          "reason": "frontend_partial",
+          "detail": "python frontend models selected effect APIs",
+          "modality": "may",
+          "order": 7,
+          "cardinality": {
+            "min": 0,
+            "max": null
+          }
+        },
+        {
+          "id": "occurrence:blake3:a18bffa1a3f2b057a9897383b433e7c18fab5cb5672a538ff75b00284c79b524",
+          "kind": "boundary",
+          "reason": "unmodeled_import",
+          "detail": "call to unmodeled requests",
+          "modality": "may",
+          "order": 8,
+          "cardinality": {
+            "min": 0,
+            "max": null
+          },
+          "provenance": [
+            0
+          ]
+        },
+        {
+          "id": "occurrence:blake3:20ce44146902b846f4cdc323012a9422d9dda6cce2e31eb5d5914e74381ba6a0",
+          "kind": "port",
+          "port": "value",
+          "execution": 0,
+          "modality": "may",
+          "order": 9,
+          "cardinality": {
+            "min": 0,
+            "max": null
+          },
+          "provenance": [
+            1
+          ]
+        },
+        {
+          "id": "occurrence:blake3:8f03d3042d36274fe0f83cb32c3d8c0a03585b75d6a220b85a83ab21a42a758b",
+          "kind": "port",
+          "port": {
+            "arg": 1
+          },
+          "execution": 0,
+          "modality": "may",
+          "order": 10,
+          "cardinality": {
+            "min": 0,
+            "max": null
+          },
+          "provenance": [
+            2
+          ]
+        },
+        {
+          "id": "occurrence:blake3:e9fdcb00776a80757bbe300f1848336eb3601e1b13be1cd902359ea38a1fcb9f",
+          "kind": "port",
+          "port": "value",
+          "execution": 0,
+          "modality": "may",
+          "order": 11,
+          "cardinality": {
+            "min": 0,
+            "max": null
+          },
+          "provenance": [
+            2
+          ]
+        },
+        {
+          "id": "occurrence:blake3:f053e67f994a8a824c35dbd3ed07b377a56fefe131a917edea18a533279d0512",
+          "kind": "port",
+          "port": "value",
+          "execution": 0,
+          "modality": "may",
+          "order": 12,
+          "cardinality": {
+            "min": 0,
+            "max": null
+          },
+          "provenance": [
+            3
+          ]
+        },
+        {
+          "id": "occurrence:blake3:beaab4515f2adffbbde8a600f1cacd80c47d1ff739000d2697ff49a9c40df164",
+          "kind": "port",
+          "port": {
+            "arg": 1
+          },
+          "execution": 0,
+          "modality": "may",
+          "order": 13,
+          "cardinality": {
+            "min": 0,
+            "max": null
+          },
+          "provenance": [
+            4
+          ]
+        },
+        {
+          "id": "occurrence:blake3:3aa21118d4fd974f99bb227e15dcbe0acc1f9460fc1e271729b2a7bd306af77d",
+          "kind": "port",
+          "port": "value",
+          "execution": 0,
+          "modality": "may",
+          "order": 14,
+          "cardinality": {
+            "min": 0,
+            "max": null
+          },
+          "provenance": [
+            4
+          ]
+        }
+      ],
+      "edges": [
+        {
+          "from": "occurrence:blake3:051284d2126155c575cdf8fc61ca586d365abfe73b0a7b85f03a0e48f631b0a0",
+          "to": "occurrence:blake3:d71ab94c1b07c618b0e085615b02d3cd6dcb03ebb658bdfc4e3c33006efbe406",
+          "reason": "resource_transition",
+          "assurance": "conservative",
+          "modality": "may",
+          "order": 0,
+          "cardinality": {
+            "min": 0,
+            "max": null
+          },
+          "provenance": [
+            4
+          ]
+        },
+        {
+          "from": "occurrence:blake3:051284d2126155c575cdf8fc61ca586d365abfe73b0a7b85f03a0e48f631b0a0",
+          "to": "occurrence:blake3:e9fdcb00776a80757bbe300f1848336eb3601e1b13be1cd902359ea38a1fcb9f",
+          "reason": "value_dependency",
+          "assurance": "conservative",
+          "modality": "may",
+          "order": 1,
+          "cardinality": {
+            "min": 0,
+            "max": null
+          },
+          "provenance": [
+            2
+          ]
+        },
+        {
+          "from": "occurrence:blake3:05edc16d927ec6be4a75d50b72ad7a2add0d04542a5dde7dcec90c777fd52f5a",
+          "to": "occurrence:blake3:d71ab94c1b07c618b0e085615b02d3cd6dcb03ebb658bdfc4e3c33006efbe406",
+          "reason": "value_dependency",
+          "assurance": "exact",
+          "modality": "may",
+          "order": 2,
+          "cardinality": {
+            "min": 0,
+            "max": null
+          },
+          "provenance": [
+            4
+          ]
+        },
+        {
+          "from": "occurrence:blake3:20ce44146902b846f4cdc323012a9422d9dda6cce2e31eb5d5914e74381ba6a0",
+          "to": "occurrence:blake3:8f03d3042d36274fe0f83cb32c3d8c0a03585b75d6a220b85a83ab21a42a758b",
+          "reason": "value_dependency",
+          "assurance": "conservative",
+          "modality": "may",
+          "order": 3,
+          "cardinality": {
+            "min": 0,
+            "max": null
+          }
+        },
+        {
+          "from": "occurrence:blake3:29132495df01c597a1e84ae9f9119a997904797b03508b014c843d5dfa7273bb",
+          "to": "occurrence:blake3:f053e67f994a8a824c35dbd3ed07b377a56fefe131a917edea18a533279d0512",
+          "reason": "value_dependency",
+          "assurance": "conservative",
+          "modality": "may",
+          "order": 4,
+          "cardinality": {
+            "min": 0,
+            "max": null
+          },
+          "provenance": [
+            3
+          ]
+        },
+        {
+          "from": "occurrence:blake3:61178747b84935c3a0e8c083e7521166ac2633a5d296dce85a0f5d5018c99a5e",
+          "to": "occurrence:blake3:051284d2126155c575cdf8fc61ca586d365abfe73b0a7b85f03a0e48f631b0a0",
+          "reason": "control_dependency",
+          "assurance": "conservative",
+          "modality": "may",
+          "order": 5,
+          "cardinality": {
+            "min": 0,
+            "max": null
+          },
+          "provenance": [
+            2
+          ]
+        },
+        {
+          "from": "occurrence:blake3:61178747b84935c3a0e8c083e7521166ac2633a5d296dce85a0f5d5018c99a5e",
+          "to": "occurrence:blake3:29132495df01c597a1e84ae9f9119a997904797b03508b014c843d5dfa7273bb",
+          "reason": "control_dependency",
+          "assurance": "conservative",
+          "modality": "may",
+          "order": 6,
+          "cardinality": {
+            "min": 0,
+            "max": null
+          },
+          "provenance": [
+            3,
+            6
+          ]
+        },
+        {
+          "from": "occurrence:blake3:61178747b84935c3a0e8c083e7521166ac2633a5d296dce85a0f5d5018c99a5e",
+          "to": "occurrence:blake3:d1dd16df2e1671ddde94468569786a95f1d1d83123a547fa15857ad24671c60b",
+          "reason": "control_dependency",
+          "assurance": "conservative",
+          "modality": "may",
+          "order": 7,
+          "cardinality": {
+            "min": 0,
+            "max": null
+          },
+          "provenance": [
+            1,
+            5
+          ]
+        },
+        {
+          "from": "occurrence:blake3:61178747b84935c3a0e8c083e7521166ac2633a5d296dce85a0f5d5018c99a5e",
+          "to": "occurrence:blake3:d71ab94c1b07c618b0e085615b02d3cd6dcb03ebb658bdfc4e3c33006efbe406",
+          "reason": "control_dependency",
+          "assurance": "conservative",
+          "modality": "may",
+          "order": 8,
+          "cardinality": {
+            "min": 0,
+            "max": null
+          },
+          "provenance": [
+            4
+          ]
+        },
+        {
+          "from": "occurrence:blake3:8f03d3042d36274fe0f83cb32c3d8c0a03585b75d6a220b85a83ab21a42a758b",
+          "to": "occurrence:blake3:edb9f7ddf53d903eb420f81baf5df1c70948fe259eac6bd87455e2233b0ca2fd",
+          "reason": "value_dependency",
+          "assurance": "conservative",
+          "modality": "may",
+          "order": 9,
+          "cardinality": {
+            "min": 0,
+            "max": null
+          },
+          "provenance": [
+            2
+          ]
+        },
+        {
+          "from": "occurrence:blake3:beaab4515f2adffbbde8a600f1cacd80c47d1ff739000d2697ff49a9c40df164",
+          "to": "occurrence:blake3:05edc16d927ec6be4a75d50b72ad7a2add0d04542a5dde7dcec90c777fd52f5a",
+          "reason": "value_dependency",
+          "assurance": "conservative",
+          "modality": "may",
+          "order": 10,
+          "cardinality": {
+            "min": 0,
+            "max": null
+          },
+          "provenance": [
+            4
+          ]
+        },
+        {
+          "from": "occurrence:blake3:d1dd16df2e1671ddde94468569786a95f1d1d83123a547fa15857ad24671c60b",
+          "to": "occurrence:blake3:20ce44146902b846f4cdc323012a9422d9dda6cce2e31eb5d5914e74381ba6a0",
+          "reason": "value_dependency",
+          "assurance": "conservative",
+          "modality": "may",
+          "order": 11,
+          "cardinality": {
+            "min": 0,
+            "max": null
+          },
+          "provenance": [
+            1
+          ]
+        },
+        {
+          "from": "occurrence:blake3:d71ab94c1b07c618b0e085615b02d3cd6dcb03ebb658bdfc4e3c33006efbe406",
+          "to": "occurrence:blake3:3aa21118d4fd974f99bb227e15dcbe0acc1f9460fc1e271729b2a7bd306af77d",
+          "reason": "value_dependency",
+          "assurance": "conservative",
+          "modality": "may",
+          "order": 12,
+          "cardinality": {
+            "min": 0,
+            "max": null
+          },
+          "provenance": [
+            4
+          ]
+        },
+        {
+          "from": "occurrence:blake3:edb9f7ddf53d903eb420f81baf5df1c70948fe259eac6bd87455e2233b0ca2fd",
+          "to": "occurrence:blake3:051284d2126155c575cdf8fc61ca586d365abfe73b0a7b85f03a0e48f631b0a0",
+          "reason": "value_dependency",
+          "assurance": "exact",
+          "modality": "may",
+          "order": 13,
+          "cardinality": {
+            "min": 0,
+            "max": null
+          },
+          "provenance": [
+            2
+          ]
+        },
+        {
+          "from": "occurrence:blake3:f053e67f994a8a824c35dbd3ed07b377a56fefe131a917edea18a533279d0512",
+          "to": "occurrence:blake3:beaab4515f2adffbbde8a600f1cacd80c47d1ff739000d2697ff49a9c40df164",
+          "reason": "value_dependency",
+          "assurance": "conservative",
+          "modality": "may",
+          "order": 14,
+          "cardinality": {
+            "min": 0,
+            "max": null
+          }
+        }
+      ]
+    }
+  }
+}

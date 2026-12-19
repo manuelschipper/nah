@@ -15,8 +15,9 @@ The protected paths are `~/.ssh/authorized_keys` and
 `~/.ssh/authorized_keys.d/`; `/etc/passwd`, `/etc/group`, `/etc/shadow`,
 `/etc/gshadow`, `/etc/sudoers`, `/etc/sudoers.d`, `/etc/pam.conf`,
 `/etc/pam.d`, `/etc/ssh/sshd_config` and `/etc/ssh/sshd_config.d`, including
-the macOS `/private/etc` copies; and the Windows SAM, SECURITY, and SYSTEM
-registry hives. Reading them stays allowed. Other files in `~/.ssh` belong to
+the macOS `/private/etc` copies; the Windows SAM, SECURITY, and SYSTEM
+registry hives; and Windows OpenSSH's `administrators_authorized_keys` and
+`sshd_config` in `%ProgramData%\ssh`. Reading them stays allowed. Other files in `~/.ssh` belong to
 other rules: `~/.ssh/rc` to `persistence/startup-item-add` and private keys
 to `secrets/key-files-access`.
 '''
@@ -24,8 +25,8 @@ to `secrets/key-files-access`.
 limits = '''
 nah decides from the path alone, so it cannot tell a legitimate `useradd` or
 key rotation from an attack. A change it does not see as a write to a listed
-path delegates, as does an edit through a program whose behavior it does not
-trust. Account tools such as `usermod` and `passwd` are not covered.
+path delegates. A program whose path nah does not trust is judged as the tool
+its name says. Account tools such as `usermod` and `passwd` are not covered.
 '''
 
 default_reason = '''

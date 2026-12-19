@@ -6,7 +6,7 @@ use super::{
 };
 use crate::builder::PlanBuilder;
 use crate::models::InvocationCtx;
-use crate::models::common::{Attrs, arg_node, credential_full};
+use crate::models::common::{Attrs, arg_node, credential_full, unrecognized_arguments_boundary};
 use crate::value::unresolved_resource;
 use crate::word::Word;
 use effinterp_proto::{
@@ -176,4 +176,76 @@ pub(super) fn mark_explicit_credential_value_read(attrs: &mut Attrs) {
     attrs.insert("mode".into(), AttrValue::String("value".into()));
     attrs.insert("workflow".into(), AttrValue::String("ordinary".into()));
     attrs.insert("purpose".into(), AttrValue::String("explicit".into()));
+}
+
+/// Emits a desktop or system secret store's documented read that prints the
+/// stored value of each of `targets` on standard output. Such a store answers
+/// over local IPC or from a local file, so no network request is stated.
+pub(super) fn emit_printed_local_secret_read(
+    builder: &mut PlanBuilder,
+    ctx: &InvocationCtx,
+    node: ProvenanceRef,
+    targets: Vec<ResourceExpr>,
+) {
+    let mut attributes = Attrs::from([("output".into(), AttrValue::String("stdout".into()))]);
+    mark_explicit_credential_value_read(&mut attributes);
+    emit_store_effects(
+        builder,
+        ctx,
+        node,
+        CREDENTIAL_READ,
+        targets,
+        attributes,
+        true,
+        false,
+    );
+}
+
+/// States a local secret store's command that prints item names or other
+/// metadata and no stored value: it reads no secret and makes no request.
+pub(super) fn state_local_store_metadata_read(builder: &mut PlanBuilder) {
+    credential_full(builder);
+    builder.declare_coverage(Domain::new("network"), CoverageLevel::Full);
+}
+
+/// Reports options the tool's documented grammar lacks: the tool may reject
+/// them, and the request the other words state stays as it is.
+pub(super) fn report_unlisted_store_options(
+    builder: &mut PlanBuilder,
+    node: ProvenanceRef,
+    domains: &[&'static str],
+    unknown: &[(u32, String)],
+) {
+    if !unknown.is_empty() {
+        unrecognized_arguments_boundary(builder, node, domains, unknown);
+        builder.argument_rejection(node, "the secret store's CLI may reject these options");
+    }
+}
+
+/// Reports a command of a local secret store's CLI outside the modeled ones
+/// that may also change files or the system, as importing a profile does.
+pub(super) fn unmodeled_local_store_command(builder: &mut PlanBuilder, node: ProvenanceRef) {
+    builder.boundary(Boundary {
+        reason: BoundaryReason::UNMODELED_SUBCOMMAND,
+        class: BoundaryClass::Unmodeled,
+        scope: BoundaryScope::Invocation,
+        affected_resource: None,
+        callee: None,
+        domains: crate::builder::KNOWN_DOMAINS
+            .into_iter()
+            .map(Domain::new)
+            .collect(),
+        provenance: vec![node],
+        limit: None,
+        detail: None,
+    });
+}
+
+/// The first argument that is not an option, which names the command of a
+/// store CLI whose options each belong to one command.
+pub(super) fn first_plain_word(argv: &[Word]) -> Option<&str> {
+    argv.iter()
+        .skip(1)
+        .find(|word| !word.literal_prefix().starts_with('-'))?
+        .as_literal()
 }

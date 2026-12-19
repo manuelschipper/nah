@@ -3,7 +3,8 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    BoundaryRef, ByteSpan, ContainerStorage, ExecutionRealm, ProvenanceRef, ResourceExpr, Subject,
+    BoundaryRef, ByteSpan, ContainerStorage, ExecutionRealm, ProcessTable, ProvenanceRef,
+    ResourceExpr, Subject,
 };
 
 /// Index into an execution graph's node table.
@@ -18,9 +19,29 @@ pub struct ExecutionNodeRef(pub u32);
 #[serde(rename_all = "snake_case")]
 pub enum ExecutionAssurance {
     Exact,
+    /// The program word is not established, but every program it may name
+    /// has the same name, the one its model was selected by: `"$d/rm"` with
+    /// `d` unknown runs some file called `rm`. The model's requests hold for
+    /// every program the launch may run, as they do for an exact launch of
+    /// a path outside the system directories, so a name raises dangers.
+    /// It never supports an excuse: `<?>/rm` can be any program named `rm`,
+    /// so a check that relies on what the program is or leaves out requires
+    /// `Exact`.
+    Named,
     Alternatives,
     Heuristic,
     Widened,
+}
+
+impl ExecutionAssurance {
+    /// Whether the launch establishes its program's name, exact or named, so
+    /// its model's requests hold for every program it may run: a request
+    /// proof crosses it and a danger check reads it. A check that relies on
+    /// which program runs (an excuse, or an exact causal flow) still needs
+    /// `Exact`.
+    pub fn names_program(self) -> bool {
+        matches!(self, Self::Exact | Self::Named)
+    }
 }
 
 /// A stream endpoint inherited from another execution node.
@@ -90,6 +111,10 @@ pub struct ExecutionNode {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source_span: Option<ByteSpan>,
     pub realm: ExecutionRealm,
+    /// Whose process table this execution's processes draw on. Absent
+    /// (Host) in the common case so a host node serializes as before.
+    #[serde(default, skip_serializing_if = "ProcessTable::is_host")]
+    pub process_table: ProcessTable,
     pub assurance: ExecutionAssurance,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub evidence: Vec<ProvenanceRef>,
@@ -169,9 +194,24 @@ pub struct BackgroundPidOutput {
 }
 
 impl ExecutionGraph {
-    /// A request proof cannot cross a widened or uncertain execution selection.
+    /// A request proof cannot cross a widened or uncertain execution
+    /// selection. A named selection is not uncertain about the model, only
+    /// about which file carries the name, so a request proof crosses it.
     pub fn exact_request_selections(&self) -> Vec<bool> {
         exact_request_selections(self.nodes.iter().map(|node| node.assurance), &self.edges)
+    }
+
+    /// For each execution, whether it and every launch above it are exact,
+    /// with no widening on the way: which program runs is established. An
+    /// excuse check, one that relies on what a program does or leaves out,
+    /// needs this; a named launch (`"$d/rm"`) may be any program of its name.
+    pub fn identified_selections(&self) -> Vec<bool> {
+        inherited_selections(
+            self.nodes
+                .iter()
+                .map(|node| node.assurance == ExecutionAssurance::Exact),
+            &self.edges,
+        )
     }
 }
 
@@ -179,9 +219,16 @@ pub(crate) fn exact_request_selections(
     assurances: impl Iterator<Item = ExecutionAssurance>,
     edges: &[ExecutionEdge],
 ) -> Vec<bool> {
-    let mut exact: Vec<_> = assurances
-        .map(|value| value == ExecutionAssurance::Exact)
-        .collect();
+    inherited_selections(assurances.map(ExecutionAssurance::names_program), edges)
+}
+
+/// Each node's own selection, false wherever a widening edge enters it, and
+/// false below any node that is false.
+fn inherited_selections(
+    selections: impl Iterator<Item = bool>,
+    edges: &[ExecutionEdge],
+) -> Vec<bool> {
+    let mut exact: Vec<_> = selections.collect();
     let mut children = vec![Vec::new(); exact.len()];
     for edge in edges {
         if let Some(children) = children.get_mut(edge.from.0 as usize) {

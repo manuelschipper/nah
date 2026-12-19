@@ -296,7 +296,8 @@ pub(super) fn semantic_value_family(kind: &SemanticValueKind) -> String {
                 | ResourceIdentity::ScheduledJob { .. }
                 | ResourceIdentity::StorageVolume { .. }
                 | ResourceIdentity::BlockDevice { .. }
-                | ResourceIdentity::HostSystem { .. } => "system",
+                | ResourceIdentity::HostSystem { .. }
+                | ResourceIdentity::RegistryKey { .. } => "system",
             }
         }
         _ => "value",

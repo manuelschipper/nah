@@ -47,8 +47,8 @@ impl CommandModel for Icacls {
             return;
         };
         let switch = |word: &Word| word.as_literal().is_some_and(|text| text.starts_with('/'));
-        let (mut recursive, mut acl, mut owner, mut world_write, mut unproven) =
-            (false, false, false, false, false);
+        let (mut recursive, mut acl, mut owner, mut unproven) = (false, false, false, false);
+        let mut public_grant = PublicGrant::default();
         let mut saved = None;
         let mut unknown = Vec::new();
         let mut index = 2;
@@ -76,8 +76,11 @@ impl CommandModel for Icacls {
                     acl = true;
                     if name.starts_with("/grant") {
                         for value in values {
-                            match value.as_literal().and_then(icacls_grants_everyone_write) {
-                                Some(grant) => world_write |= grant,
+                            match value.as_literal().and_then(icacls_public_grant) {
+                                Some(grant) => {
+                                    public_grant.read |= grant.read;
+                                    public_grant.write |= grant.write;
+                                }
                                 None => unproven = true,
                             }
                         }
@@ -113,18 +116,21 @@ impl CommandModel for Icacls {
             attributes.insert("recursive".into(), AttrValue::Bool(true));
         }
         // An unrecognized switch may still edit the ACL, so the edit stays.
-        let changes = [
-            (acl || !unknown.is_empty(), "chmod", world_write),
-            (owner, "chown", false),
-        ];
-        if changes.iter().any(|(changed, _, _)| *changed) {
-            for (_, action, world_write) in changes.into_iter().filter(|change| change.0) {
+        let changes = [(acl || !unknown.is_empty(), "chmod"), (owner, "chown")];
+        if changes.iter().any(|(changed, _)| *changed) {
+            for (_, action) in changes.into_iter().filter(|change| change.0) {
                 let mut attributes = attributes.clone();
                 attributes.insert("action".into(), AttrValue::String(action.into()));
-                if world_write {
+                let proven_read_grant = action == "chmod" && public_grant.read;
+                if proven_read_grant {
+                    attributes.insert("world_read".into(), AttrValue::Bool(true));
+                }
+                if action == "chmod" && public_grant.write {
                     attributes.insert("world_write".into(), AttrValue::Bool(true));
                 }
-                if unknown.is_empty() && !unproven {
+                // An unread trustee leaves an argument boundary but does not
+                // take away a content-read grant the call explicitly requests.
+                if unknown.is_empty() && (!unproven || proven_read_grant) {
                     exact_metadata_effect(builder, ctx, model_node, 1, target, attributes);
                 } else {
                     operand_effect(
@@ -175,21 +181,63 @@ impl CommandModel for Icacls {
     }
 }
 
-/// Whether an icacls `/grant` entry, `sid:perm`, grants everyone write to
-/// the file itself. The SID is `Everyone` or its string form `*S-1-1-0`. The
-/// permission is a run of parenthesized groups, each an inheritance flag
-/// (`OI`, `CI`, `IO`, `NP`, `I`), a simple right, or comma-separated
-/// specific rights, and at most one bare sequence of simple rights such as
-/// `RX` or `RW`. `None` when the entry is not one icacls accepts. Write means changing contents or entries, or the ACL or owner
-/// that decide who may; an `IO` entry applies only to files created later.
-fn icacls_grants_everyone_write(entry: &str) -> Option<bool> {
+#[derive(Default)]
+struct PublicGrant {
+    read: bool,
+    write: bool,
+}
+
+/// The contents an icacls `/grant` entry makes public on the file itself.
+/// The permission is a run of parenthesized groups of inheritance flags or
+/// rights, with an optional bare sequence of simple rights like `RW`.
+/// An `IO` entry applies only through inheritance. Invalid entries return
+/// `None`. Write also includes authority to change the ACL or owner.
+fn icacls_public_grant(entry: &str) -> Option<PublicGrant> {
     const INHERITANCE: [&str; 5] = ["OI", "CI", "IO", "NP", "I"];
-    const RIGHTS: [&str; 27] = [
-        "N", "F", "M", "RX", "R", "W", "D", "DE", "RC", "WDAC", "WO", "S", "AS", "MA", "GR", "GW",
-        "GE", "GA", "RD", "WD", "AD", "REA", "WEA", "X", "DC", "RA", "WA",
-    ];
-    const WRITE: [&str; 11] = [
-        "F", "M", "W", "WDAC", "WO", "MA", "GW", "GA", "WD", "AD", "DC",
+    const NEITHER: PublicGrant = PublicGrant {
+        read: false,
+        write: false,
+    };
+    const READ: PublicGrant = PublicGrant {
+        read: true,
+        write: false,
+    };
+    const WRITE: PublicGrant = PublicGrant {
+        read: false,
+        write: true,
+    };
+    const READ_WRITE: PublicGrant = PublicGrant {
+        read: true,
+        write: true,
+    };
+    const RIGHTS: [(&str, PublicGrant); 27] = [
+        ("N", NEITHER),
+        ("F", READ_WRITE),
+        ("M", READ_WRITE),
+        ("RX", READ),
+        ("R", READ),
+        ("W", WRITE),
+        ("D", NEITHER),
+        ("DE", NEITHER),
+        ("RC", NEITHER),
+        ("WDAC", WRITE),
+        ("WO", WRITE),
+        ("S", NEITHER),
+        ("AS", NEITHER),
+        ("MA", WRITE),
+        ("GR", READ),
+        ("GW", WRITE),
+        ("GE", NEITHER),
+        ("GA", READ_WRITE),
+        ("RD", READ),
+        ("WD", WRITE),
+        ("AD", WRITE),
+        ("REA", NEITHER),
+        ("WEA", NEITHER),
+        ("X", NEITHER),
+        ("DC", WRITE),
+        ("RA", NEITHER),
+        ("WA", NEITHER),
     ];
     let (sid, mut permission) = entry.rsplit_once(':')?;
     let mut tokens = Vec::new();
@@ -207,17 +255,43 @@ fn icacls_grants_everyone_write(entry: &str) -> Option<bool> {
         };
         tokens.extend(group.split(',').map(str::to_ascii_uppercase));
     }
-    if tokens.is_empty()
-        || !tokens
-            .iter()
-            .all(|token| INHERITANCE.contains(&token.as_str()) || RIGHTS.contains(&token.as_str()))
-    {
+    if tokens.is_empty() {
         return None;
     }
-    Some(
-        matches!(sid.to_ascii_lowercase().as_str(), "everyone" | "*s-1-1-0")
-            && !tokens.iter().any(|token| token == "IO")
-            && tokens.iter().any(|token| WRITE.contains(&token.as_str())),
+    let mut grant = PublicGrant::default();
+    for token in &tokens {
+        if !INHERITANCE.contains(&token.as_str()) {
+            let (_, access) = RIGHTS.iter().find(|(right, _)| *right == token)?;
+            grant.read |= access.read;
+            grant.write |= access.write;
+        }
+    }
+    if trustee_holds_every_account(sid) && !tokens.iter().any(|token| token == "IO") {
+        Some(grant)
+    } else {
+        Some(PublicGrant::default())
+    }
+}
+
+/// Whether an icacls trustee holds every account on a Windows host, the
+/// counterpart of Unix "other". `Everyone` (`*S-1-1-0`) holds every security
+/// principal, anonymous logons aside. `Users` (`BUILTIN\Users`,
+/// `*S-1-5-32-545`) holds every local account a Windows installation creates,
+/// because it contains `Authenticated Users`, and `Authenticated Users`
+/// (`NT AUTHORITY\Authenticated Users`, `*S-1-5-11`) holds every account that
+/// signs in. A grant to `Administrators`, `SYSTEM` or the current user
+/// reaches only accounts that already hold or own the file, so it is not one.
+fn trustee_holds_every_account(trustee: &str) -> bool {
+    matches!(
+        trustee.to_ascii_lowercase().as_str(),
+        "everyone"
+            | "*s-1-1-0"
+            | "users"
+            | "builtin\\users"
+            | "*s-1-5-32-545"
+            | "authenticated users"
+            | "nt authority\\authenticated users"
+            | "*s-1-5-11"
     )
 }
 

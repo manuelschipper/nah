@@ -17,15 +17,15 @@ use effinterp_proto::{Bindings, CausalEdge, ExecutionNodeRef, OccurrenceId, Occu
 use effinterp_trace::{DetailUnavailable, Reachability};
 
 use crate::query::{
-    Absence, Assertion, Endpoint, FlowAbsence, LabelProvider, Outcome, Query, Refusal,
-    SCHEMA_VERSION, Selector, Witness,
+    Absence, Assertion, Endpoint, LabelProvider, Outcome, Query, Refusal, SCHEMA_VERSION, Selector,
+    Witness,
 };
 use crate::validate::{Budget, QueryLimits};
 
 use byte_flow::ByteFlowReaches;
 pub use conditions::success_path;
 use effect_selection::{EffectBindingScope, EffectSelections};
-use flow_endpoints::{FlowEndpointCandidates, pair_effect_occurrences};
+use flow_endpoints::FlowEndpointCandidates;
 
 /// Answers queries against one plan. `bindings` are the explicit context for
 /// each owning execution; the evaluator never consults the host. Build it once
@@ -43,14 +43,17 @@ pub struct Evaluator<'a> {
     nodes_by_id: BTreeMap<&'a OccurrenceId, Vec<&'a OccurrenceNode>>,
     /// The causality graph's edges by source occurrence, for byte-flow paths.
     edges_from: BTreeMap<&'a OccurrenceId, Vec<&'a CausalEdge>>,
+    /// Each plan effect's own interaction, by plan index, as the plan names it.
     effect_occurrences: Vec<Option<&'a OccurrenceId>>,
     reachability: OnceCell<Result<Reachability, DetailUnavailable>>,
     /// Whether each resource-transition edge carries state, by the edge's
     /// address in the plan: the answer depends on the edge alone, and every
     /// byte-flow search of every query asks it again.
     state_transitions: RefCell<BTreeMap<*const CausalEdge, bool>>,
-    /// What each byte-flow source reaches, by source and traversal; it
-    /// depends on the plan alone, so every query shares it.
+    /// What each byte-flow source reaches, by source and traversal. A
+    /// traversal that avoids nothing depends on the plan alone, so every
+    /// query shares it; one keyed by an `avoiding` selector's address in the
+    /// query under evaluation is dropped with that query.
     byte_reaches: RefCell<ByteFlowReaches<'a>>,
     /// The candidates of each flow endpoint that names no binding, by the
     /// endpoint's address in the query under evaluation, which every binding
@@ -75,9 +78,9 @@ pub struct Evaluator<'a> {
 impl<'a> Evaluator<'a> {
     /// Indexes `plan` for evaluation. The plan must already pass
     /// `effinterp_proto::validate_plan`: the constructor does not validate it,
-    /// and answers over an invalid plan are unspecified. Each effect is paired
-    /// with the first causal occurrence that owns it and no other effect has
-    /// claimed; an effect without one has no occurrence for flows.
+    /// and answers over an invalid plan are unspecified. Each effect's
+    /// occurrence is the interaction that names it; an effect without one has
+    /// no occurrence for flows.
     pub fn new(
         plan: &'a Plan,
         bindings: BTreeMap<ExecutionNodeRef, Bindings>,
@@ -94,7 +97,10 @@ impl<'a> Evaluator<'a> {
         for edge in plan.causality.graph.iter().flat_map(|graph| &graph.edges) {
             edges_from.entry(&edge.from).or_default().push(edge);
         }
-        let effect_occurrences = pair_effect_occurrences(plan);
+        let interactions = effinterp_proto::EffectInteractions::of_plan(plan);
+        let effect_occurrences = (0..plan.effects.len())
+            .map(|effect| interactions.node(effect).map(|node| &node.id))
+            .collect();
         Self {
             plan,
             bindings,
@@ -164,6 +170,9 @@ impl<'a> Evaluator<'a> {
         drop(current);
         self.endpoint_candidates.borrow_mut().clear();
         self.selections.borrow_mut().clear();
+        self.byte_reaches
+            .borrow_mut()
+            .retain(|(_, _, _, avoiding), _| avoiding.is_none());
         let outcome = query.validate_with(self.limits, absence).and_then(|()| {
             self.evaluate_assertion(&query.assertion, &BTreeMap::new(), 0, &mut budget)
         });
@@ -294,15 +303,12 @@ impl<'a> Evaluator<'a> {
                 .match_flow(
                     source,
                     destination,
-                    traversal.clone(),
+                    traversal,
                     *provenance,
                     effect_bindings,
                     budget,
                 )
-                .map(|outcome| match (absence, outcome) {
-                    (FlowAbsence::Conclusive, Outcome::Indeterminate(_)) => Outcome::NoMatch,
-                    (_, outcome) => outcome,
-                }),
+                .map(|outcome| flow::apply_flow_absence(*absence, outcome)),
             Assertion::SubjectKind { kinds } => Ok(self.match_subject_kind(kinds)),
             Assertion::Coverage { domain, of } => Ok(self.match_domain_coverage(
                 domain,

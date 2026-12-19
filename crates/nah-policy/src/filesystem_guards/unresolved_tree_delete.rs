@@ -154,24 +154,43 @@ pub(crate) fn delete_target_from_previous_directory(
 /// (`function_output_unestablished`), which is as unknown; or the deleting
 /// command is one `xargs`-style tool builds from the stdout of another
 /// program it reads. A line read from the call's own input, or an argument
-/// the program is never given, is no other program's output. For `rm`, a
-/// captured single-file `cat` supplies data whose bytes must establish a target.
+/// the program is never given, is no other program's output.
+///
+/// File data is not program output either. A file's bytes reach a delete
+/// target however the shell delivers them (`xargs < FILE`, `xargs -a FILE`,
+/// `$(< FILE)`, `while read` or `mapfile` over `< FILE`, and a launched
+/// `cat FILE` or `cat < FILE`), and the engine resolves the target from
+/// bytes the host serves; unread bytes leave it unknown, for `-unknown-path`
+/// alone. Of the spellings that launch a program, only one whose model
+/// copies a file unchanged to its stdout (`prints_file_data`) supplies file
+/// data, and only where that stdout builds the delete whole: the stdin of
+/// the `xargs` that builds it, or a capture `rm` is given. Anything that
+/// passes the bytes on through another program, such as a subshell, `sh -c`
+/// or `<(cat FILE)`, may print more than the file, which the plan does not
+/// show. The excuse also needs the program identified
+/// (`excuse_established`, which the caller answers from the launch chain
+/// and the model's identity): a `./cat` or a `cat` a changed `PATH` finds
+/// may print anything.
+///
+/// A file holds its standing data only until the call writes it. The walk
+/// follows a file read back to the writes before it in the call
+/// (`ResourceTransition`) and a write to what it copies
+/// (`ResourceTransfer`), so a file filled from another program's stdout
+/// (`some-tool > FILE`) or from a download (`curl -o FILE`), directly or
+/// through a copy, is that output in every spelling that reads it. A file
+/// the call writes from literal text or copies from another file stays file
+/// data.
 pub(crate) fn delete_target_from_program_output(
     plan: &effinterp_proto::Plan,
     effect: usize,
+    excuse_established: &dyn Fn(usize) -> bool,
 ) -> bool {
     use effinterp_proto::{
         CausalReason, ExecutionEdgeKind, ExecutionStream, OccurrenceKind, Port, ResourceExpr,
     };
     let deleted = &plan.effects[effect];
     let graph = &plan.execution_graph;
-    let direct_rm = || {
-        graph.nodes.get(deleted.execution.0 as usize).is_some_and(
-            |node| matches!(node.argv.first(), Some(ResourceExpr::Literal { value }) if value == "rm"),
-        ) && !graph.edges.iter().any(|edge| {
-            edge.to == deleted.execution && edge.kind == ExecutionEdgeKind::ToolModel
-        })
-    };
+    let causality = plan.causality.graph.as_ref();
     let launched = |execution: effinterp_proto::ExecutionNodeRef| {
         graph
             .edges
@@ -184,48 +203,6 @@ pub(crate) fn delete_target_from_program_output(
             .get(execution.0 as usize)
             .is_some_and(|node| node.function_output_unestablished)
     };
-    let captured_file = |execution: effinterp_proto::ExecutionNodeRef| {
-        graph.nodes.get(execution.0 as usize).is_some_and(|node| {
-            matches!(node.argv.as_slice(),
-                [ResourceExpr::Literal { value: command }, ResourceExpr::Literal { value: file }]
-                if command == "cat" && !file.starts_with('-'))
-                && node.streams.stdout.as_ref().is_some_and(|stdout| {
-                    stdout.stream == ExecutionStream::Stdout
-                        && graph.edges.iter().any(|edge| {
-                            edge.to == stdout.node && edge.kind == ExecutionEdgeKind::Script
-                        })
-                })
-        })
-    };
-    let built_from_output = graph.edges.iter().any(|edge| {
-        edge.to == deleted.execution
-            && edge.kind == ExecutionEdgeKind::ToolModel
-            && graph
-                .nodes
-                .get(edge.from.0 as usize)
-                .and_then(|launcher| launcher.streams.stdin.as_ref())
-                .is_some_and(|stdin| stdin.stream == ExecutionStream::Stdout)
-    });
-    if built_from_output {
-        return true;
-    }
-    let Some(causality) = &plan.causality.graph else {
-        return false;
-    };
-    let mut incoming = BTreeMap::<_, Vec<_>>::new();
-    for edge in &causality.edges {
-        if matches!(
-            edge.reason,
-            CausalReason::ValueDependency | CausalReason::Containment | CausalReason::Alias
-        ) {
-            incoming.entry(&edge.to).or_default().push(&edge.from);
-        }
-    }
-    let nodes = causality
-        .nodes
-        .iter()
-        .map(|node| (&node.id, node))
-        .collect::<BTreeMap<_, _>>();
     // The executions that launched the delete, such as the `xargs` that
     // builds it: what they read and pass on is followed to its source, and
     // is not itself another program's output.
@@ -238,9 +215,78 @@ pub(crate) fn delete_target_from_program_output(
             }
         }
     }
-    // The walk starts at the delete and at the arguments of the deleting
-    // command that name its target, which carry the value where a tool
-    // builds the command (`xargs -a <(...) rm -rf`).
+    let direct_rm = || {
+        graph.nodes.get(deleted.execution.0 as usize).is_some_and(
+            |node| matches!(node.argv.first(), Some(ResourceExpr::Literal { value }) if value == "rm"),
+        ) && !graph.edges.iter().any(|edge| {
+            edge.to == deleted.execution && edge.kind == ExecutionEdgeKind::ToolModel
+        })
+    };
+    // Whether the launched `execution` supplies file data that builds the
+    // delete whole: its stdout is the stdin of a launcher of the delete, or
+    // a capture the deleting `rm` is given.
+    let supplies_file_data = |execution: effinterp_proto::ExecutionNodeRef| {
+        let builds_delete = graph
+            .nodes
+            .get(execution.0 as usize)
+            .and_then(|node| node.streams.stdout.as_ref())
+            .is_some_and(|stdout| match stdout.stream {
+                ExecutionStream::Stdin => launchers.contains(&stdout.node),
+                ExecutionStream::Stdout => {
+                    direct_rm()
+                        && graph.edges.iter().any(|edge| {
+                            edge.to == stdout.node && edge.kind == ExecutionEdgeKind::Script
+                        })
+                }
+                ExecutionStream::Stderr => false,
+            });
+        builds_delete
+            && causality.is_some_and(|causality| {
+                prints_file_data(plan, causality, execution, excuse_established)
+            })
+    };
+    let built_from_output = graph.edges.iter().any(|edge| {
+        edge.to == deleted.execution
+            && edge.kind == ExecutionEdgeKind::ToolModel
+            && graph
+                .nodes
+                .get(edge.from.0 as usize)
+                .and_then(|launcher| launcher.streams.stdin.as_ref())
+                .is_some_and(|stdin| {
+                    stdin.stream == ExecutionStream::Stdout && !supplies_file_data(stdin.node)
+                })
+    });
+    if built_from_output {
+        return true;
+    }
+    let Some(causality) = causality else {
+        return false;
+    };
+    let mut incoming = BTreeMap::<_, Vec<_>>::new();
+    let mut transitions = BTreeMap::<_, Vec<_>>::new();
+    let mut transfers = BTreeMap::<_, Vec<_>>::new();
+    for edge in &causality.edges {
+        match edge.reason {
+            CausalReason::ValueDependency | CausalReason::Containment | CausalReason::Alias => {
+                incoming.entry(&edge.to).or_default().push(&edge.from);
+            }
+            CausalReason::ResourceTransition => {
+                transitions.entry(&edge.to).or_default().push(&edge.from);
+            }
+            CausalReason::ResourceTransfer => {
+                transfers.entry(&edge.to).or_default().push(&edge.from);
+            }
+            _ => {}
+        }
+    }
+    let nodes = causality
+        .nodes
+        .iter()
+        .map(|node| (&node.id, node))
+        .collect::<BTreeMap<_, _>>();
+    // The walk starts at the delete's own interaction and at the arguments
+    // of the deleting command that name its target, which carry the value
+    // where a tool builds the command (`xargs -a <(...) rm -rf`).
     let arguments = deleted
         .provenance
         .iter()
@@ -260,20 +306,26 @@ pub(crate) fn delete_target_from_program_output(
                 .then_some(index)
         })
         .collect::<BTreeSet<_>>();
+    let interaction_operation = |node: &effinterp_proto::OccurrenceNode| match &node.occurrence {
+        OccurrenceKind::ResourceInteraction { effect, .. } => plan
+            .effects
+            .get(effect.index())
+            .map(|effect| effect.operation.as_str()),
+        _ => None,
+    };
+    // Each frontier entry also says whether the walk reached it through a
+    // write earlier in the call (`written`): the bytes a file holds when it
+    // is read are those the write put there, so a download that supplied
+    // them is as much another program's output as a launched program's
+    // stdout.
     let mut frontier = causality
         .nodes
         .iter()
         .filter(|node| {
             node.execution == Some(deleted.execution)
                 && match &node.occurrence {
-                    OccurrenceKind::ResourceInteraction {
-                        operation,
-                        resource,
-                        ..
-                    } => {
-                        node.provenance == deleted.provenance
-                            && operation == &deleted.operation
-                            && resource == &deleted.resource
+                    OccurrenceKind::ResourceInteraction { effect: owner, .. } => {
+                        owner.index() == effect
                     }
                     OccurrenceKind::Port {
                         port: Port::Arg(index),
@@ -281,25 +333,183 @@ pub(crate) fn delete_target_from_program_output(
                     _ => false,
                 }
         })
-        .map(|node| &node.id)
+        .map(|node| (&node.id, false))
         .collect::<Vec<_>>();
     let mut seen = BTreeSet::new();
-    while let Some(id) = frontier.pop() {
-        if !seen.insert(id) {
+    while let Some((id, written)) = frontier.pop() {
+        if !seen.insert((id, written)) {
             continue;
         }
-        if let Some(node) = nodes.get(id)
-            && let OccurrenceKind::Port {
-                port: Port::Stdout | Port::Value,
-            } = node.occurrence
+        let Some(node) = nodes.get(id) else {
+            continue;
+        };
+        if let OccurrenceKind::Port {
+            port: Port::Stdout | Port::Value,
+        } = node.occurrence
             && let Some(execution) = node.execution
             && !launchers.contains(&execution)
-            && (launched(execution) && !(captured_file(execution) && direct_rm())
+            && (launched(execution) && !supplies_file_data(execution)
                 || unestablished_function_output(execution))
         {
             return true;
         }
-        frontier.extend(incoming.get(id).into_iter().flatten().copied());
+        let operation = interaction_operation(node);
+        if written && operation.is_some_and(|operation| operation.starts_with("network.")) {
+            return true;
+        }
+        frontier.extend(
+            incoming
+                .get(id)
+                .into_iter()
+                .flatten()
+                .map(|source| (*source, written)),
+        );
+        // A file read takes the bytes of the writes before it in the call
+        // (`some-tool > FILE`, `curl -o FILE`, `mv DOWNLOAD FILE`), and a
+        // write takes those of what it copies (`cp`, `curl -o`'s download).
+        if operation == Some("filesystem.read") {
+            frontier.extend(
+                transitions
+                    .get(id)
+                    .into_iter()
+                    .flatten()
+                    .filter(|source| {
+                        nodes
+                            .get(*source)
+                            .and_then(|node| interaction_operation(node))
+                            .is_some_and(|operation| {
+                                matches!(
+                                    operation,
+                                    "filesystem.write" | "filesystem.create" | "filesystem.move"
+                                )
+                            })
+                    })
+                    .map(|source| (*source, true)),
+            );
+        }
+        if written {
+            frontier.extend(
+                transfers
+                    .get(id)
+                    .into_iter()
+                    .flatten()
+                    .map(|source| (*source, true)),
+            );
+        }
     }
     false
+}
+
+/// Whether the launched `execution` prints file data: the only bytes its
+/// stdout carries are those of files it reads, or of the file the shell
+/// opened as its standard input, each read stating that its model copies
+/// the bytes unchanged to stdout (`copied_to_stdout`, as plain `cat FILE`
+/// and `cat < FILE` do and `cat -n`, `grep`, `base64` or a script do not), and
+/// every effect of it is the program the model describes
+/// (`excuse_established`), with no doubt about which program its name runs
+/// (`Plan::boundary_doubts_program_of`, such as an unread PATH selection or
+/// program file). The binding every
+/// launch gets from its own `process.exec` names no bytes; any other source
+/// of its stdout, such as standard input or another program's output, makes
+/// the output its own.
+fn prints_file_data(
+    plan: &effinterp_proto::Plan,
+    causality: &effinterp_proto::CausalityGraph,
+    execution: effinterp_proto::ExecutionNodeRef,
+    excuse_established: &dyn Fn(usize) -> bool,
+) -> bool {
+    use effinterp_proto::{OccurrenceKind, Port};
+    let Some(stdout) = causality.nodes.iter().find(|node| {
+        node.execution == Some(execution)
+            && matches!(node.occurrence, OccurrenceKind::Port { port: Port::Stdout })
+    }) else {
+        return false;
+    };
+    fn value_sources<'a>(
+        causality: &'a effinterp_proto::CausalityGraph,
+        to: &'a effinterp_proto::OccurrenceId,
+    ) -> impl Iterator<Item = &'a effinterp_proto::OccurrenceNode> + 'a {
+        use effinterp_proto::CausalReason;
+        causality
+            .edges
+            .iter()
+            .filter(move |edge| {
+                edge.to == *to
+                    && matches!(
+                        edge.reason,
+                        CausalReason::ValueDependency
+                            | CausalReason::Containment
+                            | CausalReason::Alias
+                    )
+            })
+            .filter_map(|edge| causality.nodes.iter().find(|node| node.id == edge.from))
+    }
+    let copied_read = |node: &effinterp_proto::OccurrenceNode| match &node.occurrence {
+        OccurrenceKind::ResourceInteraction { effect, .. } => {
+            plan.effects.get(effect.index()).is_some_and(|source| {
+                source.operation.as_str() == "filesystem.read"
+                    && source.attributes.get("copied_to_stdout") == Some(&AttrValue::Bool(true))
+            })
+        }
+        _ => false,
+    };
+    // The execution's standard input carries a file's bytes when the shell
+    // opened a file there whose read states the program copies it unchanged
+    // (`cat < FILE`, the shell's read of FILE carrying `copied_to_stdout`
+    // from the model). The redirect replaces the stream the program would
+    // otherwise inherit, so the other ports that feed it are not its input.
+    let stdin = causality.nodes.iter().find(|node| {
+        node.execution == Some(execution)
+            && matches!(node.occurrence, OccurrenceKind::Port { port: Port::Stdin })
+    });
+    let stdin_copies_file = stdin.is_some_and(|stdin| {
+        let mut sources = value_sources(causality, &stdin.id).peekable();
+        sources.peek().is_some()
+            && value_sources(causality, &stdin.id).any(copied_read)
+            && sources.all(|source| {
+                copied_read(source) || matches!(source.occurrence, OccurrenceKind::Port { .. })
+            })
+    });
+    let mut copies_file = false;
+    for source in value_sources(causality, &stdout.id) {
+        if stdin.is_some_and(|stdin| stdin.id == source.id) {
+            if !stdin_copies_file {
+                return false;
+            }
+            copies_file = true;
+            continue;
+        }
+        let OccurrenceKind::ResourceInteraction { effect, .. } = &source.occurrence else {
+            return false;
+        };
+        let owned = source.execution == Some(execution);
+        // The shell's read of the file it opened as stdin also binds to the
+        // program's stdout directly.
+        let redirected = stdin_copies_file
+            && stdin.is_some_and(|stdin| {
+                value_sources(causality, &stdin.id).any(|feeding| feeding.id == source.id)
+            });
+        if copied_read(source) && (owned || redirected) {
+            copies_file = true;
+            continue;
+        }
+        if !owned
+            || plan
+                .effects
+                .get(effect.index())
+                .map(|effect| effect.operation.as_str())
+                != Some("process.exec")
+        {
+            return false;
+        }
+    }
+    copies_file
+        && !(0..plan.boundaries.len())
+            .any(|boundary| plan.boundary_doubts_program_of(boundary, execution))
+        && plan
+            .effects
+            .iter()
+            .enumerate()
+            .filter(|(_, effect)| effect.execution == execution)
+            .all(|(index, _)| excuse_established(index))
 }

@@ -76,8 +76,13 @@ impl Nest<'_> {
             .and_then(|nodes| nodes.get(name).copied())
     }
 
-    /// The exact effective environment value visible to the current execution.
+    /// The exact effective environment value visible to the current
+    /// execution. On a Windows host the name matches without regard to case
+    /// ([`Self::windows_environment_value`]).
     pub(crate) fn environment_value(&self, name: &str) -> Option<ResourceExpr> {
+        if self.windows_environment_names() {
+            return self.windows_environment_value(name);
+        }
         if self.current_environment_unsets().contains(name) {
             return None;
         }
@@ -88,6 +93,87 @@ impl Nest<'_> {
                     value: value.clone(),
                 })
         })
+    }
+
+    /// Whether environment names match without regard to case: on a Windows
+    /// host, in cmd (`%userprofile%`), PowerShell (`$env:userprofile`) and the
+    /// process environment alike.
+    /// Unsupported: a POSIX realm (a container) under a Windows host, whose
+    /// names also match without regard to case here.
+    pub(crate) fn windows_environment_names(&self) -> bool {
+        self.context
+            .is_some_and(|context| context.os_dialect == effinterp_proto::OsDialect::Windows)
+    }
+
+    /// `name`'s value where Windows matches environment names without regard
+    /// to case. A POSIX shell or `env` launching the program may hold names
+    /// that differ only in case (`export FOO=…` beside an unset `foo`); the
+    /// Windows environment block the program receives holds the set ones, so
+    /// a set variant answers before an unset one, and set variants that
+    /// disagree answer as each of their values. With no binding of any case,
+    /// the host's value answers unless a variant was unset.
+    fn windows_environment_value(&self, name: &str) -> Option<ResourceExpr> {
+        let unsets = self.current_environment_unsets();
+        let same = |candidate: &String| candidate.eq_ignore_ascii_case(name);
+        let mut values = Vec::new();
+        let mut unset = unsets.iter().any(same);
+        if let Some(environment) = self.environments.borrow().last() {
+            for (key, value) in environment.iter().filter(|(key, _)| same(key)) {
+                if unsets.contains(key) {
+                    unset = true;
+                    continue;
+                }
+                let value = value.clone().unwrap_or(unresolved_resource("value"));
+                if !values.contains(&value) {
+                    values.push(value);
+                }
+            }
+        }
+        match values.len() {
+            0 if unset => None,
+            0 => self.host_environment_context().and_then(|context| {
+                context
+                    .env
+                    .get(name)
+                    .or_else(|| {
+                        context
+                            .env
+                            .iter()
+                            .find(|(key, _)| same(key))
+                            .map(|(_, value)| value)
+                    })
+                    .map(|value| ResourceExpr::Literal {
+                        value: value.clone(),
+                    })
+            }),
+            1 => values.pop(),
+            _ => Some(ResourceExpr::Union {
+                alternatives: values,
+            }),
+        }
+    }
+
+    /// Forget every binding, unset and concealment of a name that differs
+    /// from `name` only in case, where Windows matches environment names
+    /// without regard to case: a binding of `name` made after them replaces
+    /// them in the environment the program receives (`env USERPROFILE=a env
+    /// userprofile=b` leaves `b`). Elsewhere nothing changes.
+    pub(crate) fn forget_environment_case_variants(
+        &self,
+        name: &str,
+        environment: &mut BTreeMap<String, Option<ResourceExpr>>,
+        nodes: &mut BTreeMap<String, ProvenanceRef>,
+        unsets: &mut BTreeSet<String>,
+        concealed: &mut BTreeSet<String>,
+    ) {
+        if !self.windows_environment_names() {
+            return;
+        }
+        let variant = |key: &String| key != name && key.eq_ignore_ascii_case(name);
+        environment.retain(|key, _| !variant(key));
+        nodes.retain(|key, _| !variant(key));
+        unsets.retain(|key| !variant(key));
+        concealed.retain(|key| !variant(key));
     }
 
     /// An explicit binding in the current execution, independent of host defaults.
@@ -141,6 +227,47 @@ impl Nest<'_> {
             )
             .filter(|name| !unsets.contains(name))
             .collect()
+    }
+
+    /// Change the current execution's own environment, as a process that
+    /// sets a variable of its own does (PowerShell's `$env:NAME = VALUE`): the
+    /// variable holds `value` (`None` where the analysis cannot recover it)
+    /// from `node` on, for its own later reads and every program it launches
+    /// after. `value` is `Err(())` where the process removes the variable.
+    /// Where Windows matches names without regard to case, either change
+    /// replaces every case variant of the name
+    /// ([`Self::forget_environment_case_variants`]).
+    pub(crate) fn set_current_environment_value(
+        &self,
+        name: &str,
+        value: Result<Option<ResourceExpr>, ()>,
+        node: ProvenanceRef,
+    ) {
+        let mut environments = self.environments.borrow_mut();
+        let mut nodes = self.environment_nodes.borrow_mut();
+        let mut unsets = self.environment_unsets.borrow_mut();
+        let mut concealed_frames = self.environment_concealed.borrow_mut();
+        let (Some(environment), Some(nodes), Some(unsets)) =
+            (environments.last_mut(), nodes.last_mut(), unsets.last_mut())
+        else {
+            return;
+        };
+        let mut no_concealed = BTreeSet::new();
+        let concealed = concealed_frames.last_mut().unwrap_or(&mut no_concealed);
+        self.forget_environment_case_variants(name, environment, nodes, unsets, concealed);
+        concealed.remove(name);
+        match value {
+            Ok(value) => {
+                environment.insert(name.to_string(), value);
+                nodes.insert(name.to_string(), node);
+                unsets.remove(name);
+            }
+            Err(()) => {
+                environment.remove(name);
+                nodes.remove(name);
+                unsets.insert(name.to_string());
+            }
+        }
     }
 
     pub(crate) fn current_environment_unsets(&self) -> BTreeSet<String> {
@@ -215,12 +342,21 @@ impl Nest<'_> {
                 nodes.remove(&name);
             }
         }
-        for name in transition.environment.keys() {
+        for (name, value) in &transition.environment {
             nodes.remove(name);
             unsets.remove(name);
             // A rebind replaces the prior capture; the transition re-adds the
             // name below only when its new value is itself concealed.
             concealed.remove(name);
+            if value.is_some() {
+                self.forget_environment_case_variants(
+                    name,
+                    &mut environment,
+                    &mut nodes,
+                    &mut unsets,
+                    &mut concealed,
+                );
+            }
         }
         environment.extend(transition.environment.clone());
         nodes.extend(transition.environment_nodes.clone());

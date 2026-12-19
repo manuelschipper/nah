@@ -106,8 +106,10 @@ impl ShellParser<'_> {
             .checked_sub(1)
             .and_then(|index| self.toks.get(index))
         {
-            Some(Tok::Word(word)) => unquoted_literal_text(word)
-                .is_some_and(|text| matches!(text.as_str(), "}" | "done" | "fi" | "esac")),
+            Some(Tok::Word(word)) => unquoted_literal_text(word).is_some_and(|text| {
+                matches!(text.as_str(), "}" | "done" | "fi" | "esac")
+                    || text == "end" && self.dialect == super::ShellDialect::Zsh
+            }),
             Some(Tok::Op(Op::RParen, _)) => matches!(
                 items.last(),
                 Some(ShellItem::Group {
@@ -139,7 +141,8 @@ impl ShellParser<'_> {
         let opens_compound = |parser: &Self| {
             matches!(parser.peek(), Some(Tok::Op(Op::LParen, _)))
                 || matches!(parser.peek(), Some(Tok::Word(word)) if unquoted_literal_text(word).is_some_and(|text|
-                    matches!(text.as_str(), "{" | "if" | "for" | "select" | "while" | "until" | "case" | "coproc")))
+                    matches!(text.as_str(), "{" | "if" | "for" | "select" | "while" | "until" | "case" | "coproc")
+                        || parser.zsh_compound_word(&text)))
         };
         let mut consumer = Vec::new();
         if !opens_compound(self) {
@@ -169,6 +172,7 @@ impl ShellParser<'_> {
         matches!(self.peek(), Some(Tok::Op(Op::LParen, _)))
             || matches!(self.peek(), Some(Tok::Word(word))
                 if unquoted_literal_text(word).is_some_and(|text|
-                    matches!(text.as_str(), "{" | "if" | "for" | "select" | "while" | "until" | "case")))
+                    matches!(text.as_str(), "{" | "if" | "for" | "select" | "while" | "until" | "case")
+                        || self.zsh_compound_word(&text)))
     }
 }

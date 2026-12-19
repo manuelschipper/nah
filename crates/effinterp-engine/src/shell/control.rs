@@ -48,24 +48,52 @@ pub(super) fn build(
     build_with_builtin_status::<true>(graph, source, items, callable, is_function);
 }
 
-/// A proof from syntax alone cannot assume that a builtin name resolves to
-/// that builtin. Give the other commands both possible statuses.
+/// Whether, from syntax alone, every path to the later command passes
+/// through the first command's success.
 pub(super) fn requires_success_before(
     source: &str,
     items: &[ShellItem],
     first: effinterp_proto::ByteSpan,
     later: effinterp_proto::ByteSpan,
 ) -> bool {
+    let mut graph = syntax_only_graph();
+    build_with_builtin_status::<false>(&mut graph, source, items, Callable::Script, &|_| false);
+    graph.requires_success_before((first.start, first.end), (later.start, later.end))
+}
+
+/// Whether no path the script spells to the later command passes through
+/// the first command's success. A pipeline's status is read as its last
+/// stage's, which `pipefail` breaks, so the caller rules out pipes.
+///
+/// Unlike [`requires_success_before`], this reads the spelled structure
+/// even where sourced, `eval`ed or trapped code may run, as the branch
+/// conditions of the plan's effects do: such code is not read here, and
+/// leaving it out must not make a later command look safer. A caller that
+/// takes the answer to let a change stand still checks it against what an
+/// earlier step left at the same place.
+pub(super) fn success_excludes(
+    source: &str,
+    items: &[ShellItem],
+    first: effinterp_proto::ByteSpan,
+    later: effinterp_proto::ByteSpan,
+) -> bool {
+    let mut graph = syntax_only_graph();
+    build_spelled_structure::<false>(&mut graph, source, items, Callable::Script, &|_| false);
+    graph.success_excludes((first.start, first.end), (later.start, later.end))
+}
+
+/// An empty graph for a proof from syntax alone, which cannot assume that a
+/// builtin name resolves to that builtin: its callers build with
+/// `BUILTIN_STATUS` off, giving the other commands both possible statuses.
+fn syntax_only_graph() -> ControlGraph {
     let limits = crate::limits::AnalysisLimits::default();
-    let mut graph = ControlGraph::new(
+    ControlGraph::new(
         None,
         ControlCaps {
             nodes: limits.max_causal_nodes,
             work: limits.max_causal_pairs,
         },
-    );
-    build_with_builtin_status::<false>(&mut graph, source, items, Callable::Script, &|_| false);
-    graph.requires_success_before((first.start, first.end), (later.start, later.end))
+    )
 }
 
 fn build_with_builtin_status<const BUILTIN_STATUS: bool>(
@@ -81,6 +109,18 @@ fn build_with_builtin_status<const BUILTIN_STATUS: bool>(
         graph.widen();
         return;
     }
+    build_spelled_structure::<BUILTIN_STATUS>(graph, source, items, callable, is_function);
+}
+
+/// Build the graph of the structure `items` spell, without regard to code
+/// they may source, evaluate or trap.
+fn build_spelled_structure<const BUILTIN_STATUS: bool>(
+    graph: &mut ControlGraph,
+    source: &str,
+    items: &[ShellItem],
+    callable: Callable,
+    is_function: &dyn Fn(&str) -> bool,
+) {
     let entry = graph.entry();
     let mut builder = ShellControlFlowBuilder::<BUILTIN_STATUS> {
         graph,

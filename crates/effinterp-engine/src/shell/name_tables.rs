@@ -42,6 +42,26 @@ pub(super) struct NameTables {
     function_alternatives: HashMap<String, PathBindings<FunctionBinding>>,
 }
 
+impl NameTables {
+    pub(super) fn functions(&self) -> &HashMap<String, Rc<FnEntry>> {
+        &self.functions
+    }
+
+    /// The functions these tables define differently from `earlier`.
+    pub(super) fn functions_changed_from(&self, earlier: &NameTables) -> Vec<String> {
+        self.functions
+            .iter()
+            .filter(|(name, entry)| {
+                !earlier
+                    .functions
+                    .get(*name)
+                    .is_some_and(|prior| Rc::ptr_eq(prior, entry))
+            })
+            .map(|(name, _)| name.clone())
+            .collect()
+    }
+}
+
 impl ShellEnv {
     pub(super) fn name_tables(&self) -> NameTables {
         NameTables {

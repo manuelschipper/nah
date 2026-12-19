@@ -2222,8 +2222,22 @@ fn icacls_edits_are_permission_changes_and_queries_read() {
             &["icacls", "build", "/grant", "Everyone:(OI)(IO)F"],
             chmod(false, false),
         ),
+        // Users and Authenticated Users hold every local account, as
+        // Everyone does; Administrators and a named account do not.
         (
             &["icacls", "build", "/grant", "Users:F", "/c", "/q"],
+            chmod(false, true),
+        ),
+        (
+            &["icacls", "build", "/grant", "BUILTIN\\Users:(OI)(CI)F"],
+            chmod(false, true),
+        ),
+        (
+            &["icacls", "build", "/grant", "*S-1-5-11:M"],
+            chmod(false, true),
+        ),
+        (
+            &["icacls", "build", "/grant", "Administrators:F", "alice:F"],
             chmod(false, false),
         ),
         (
@@ -2258,10 +2272,45 @@ fn icacls_edits_are_permission_changes_and_queries_read() {
             &["icacls", "build", "/setowner", "Administrators", "/T"],
             vec![("C:/w/build".into(), "chown".into(), true, false)],
         ),
+        // takeown makes the same ownership change, recursive with /R.
+        (
+            &["takeown", "/F", "build", "/R", "/D", "Y"],
+            vec![("C:/w/build".into(), "chown".into(), true, false)],
+        ),
+        (
+            &["takeown.exe", "/a", "/f", "build"],
+            vec![("C:/w/build".into(), "chown".into(), false, false)],
+        ),
+        (
+            &["takeown", "-F", "build", "-R", "-D", "Y"],
+            vec![("C:/w/build".into(), "chown".into(), true, false)],
+        ),
     ] {
         let p = windows_plan(argv);
         assert_eq!(metadata_changes(&p), changes, "{argv:?}");
         assert!(p.boundaries.is_empty(), "{argv:?}");
+    }
+    for (grant, reads) in [
+        ("Everyone:R", true),
+        ("Users:(R)", true),
+        ("*S-1-1-0:R", true),
+        ("Authenticated Users:RX", true),
+        ("BUILTIN\\Users:(RD,RC)", true),
+        ("Everyone:(OI)(IO)F", false),
+        ("Everyone:(RA,REA,RC)", false),
+        ("Administrators:R", false),
+    ] {
+        let plan = windows_plan(&["icacls", "build", "/grant", grant]);
+        let change = plan
+            .effects
+            .iter()
+            .find(|effect| effect.operation.as_str() == "filesystem.metadata")
+            .unwrap();
+        assert_eq!(
+            change.attributes.get("world_read") == Some(&AttrValue::Bool(true)),
+            reads,
+            "{grant}"
+        );
     }
     // Displaying, checking or saving the ACLs changes none of them.
     for argv in [
@@ -2274,6 +2323,13 @@ fn icacls_edits_are_permission_changes_and_queries_read() {
         assert!(metadata_changes(&p).is_empty(), "{argv:?}");
         assert!(has(&p, "filesystem.read", "C:/w/build"), "{argv:?}");
         assert!(p.boundaries.is_empty(), "{argv:?}");
+    }
+    // takeown's help and a change on another computer change no host file.
+    for argv in [
+        &["takeown", "/?"][..],
+        &["takeown", "/S", "srv1", "/F", "build", "/R"],
+    ] {
+        assert!(metadata_changes(&windows_plan(argv)).is_empty(), "{argv:?}");
     }
     assert!(has(
         &windows_plan(&["icacls", "build", "/save", "acl.txt"]),

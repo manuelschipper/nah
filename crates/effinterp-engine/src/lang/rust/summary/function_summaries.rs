@@ -7,6 +7,8 @@ use syn::spanned::Spanned;
 use syn::{Block, Expr, Local, Stmt};
 
 use crate::control_flow::{ControlCaps, ControlFact, ControlStack, SiteFacts};
+use crate::lang::frontend::nesting_budget_stop_boundary;
+use crate::nesting_budget::{NESTING_BUDGET_STOP, NestingBudget, NestingFrame};
 use crate::resource_transfer::TransferBinding;
 use crate::summary::{Summary, bind_positional, substitute_resource_expr};
 use crate::word::{Word, WordPart};
@@ -41,6 +43,7 @@ pub(super) fn infer_rust_function_summaries<'a>(
     uses: &RustUseResolver,
     value_facts: &HashMap<String, RustValueFacts>,
     value_limits: crate::ValueLimits,
+    nesting: &NestingBudget,
 ) -> HashMap<String, Summary> {
     let mut out = HashMap::new();
     for name in &fns.order {
@@ -56,6 +59,7 @@ pub(super) fn infer_rust_function_summaries<'a>(
             &mut nodes,
             0,
             value_limits,
+            nesting,
         );
         out.insert(name.clone(), s);
     }
@@ -72,6 +76,7 @@ fn infer_rust_function_summary(
     nodes: &mut u64,
     depth: usize,
     value_limits: crate::ValueLimits,
+    nesting: &NestingBudget,
 ) -> Summary {
     let Some(f) = fns.get(name) else {
         return Summary::pure();
@@ -120,6 +125,7 @@ fn infer_rust_function_summary(
         depth,
         value_facts,
         all_value_facts,
+        nesting,
     };
     let env = f.param_env();
     sm.walk_block(f.body, &env);
@@ -182,6 +188,8 @@ struct RustFunctionSummaryWalker<'a, 'b> {
     depth: usize,
     value_facts: &'a RustValueFacts,
     all_value_facts: &'a HashMap<String, RustValueFacts>,
+    /// The budget of the analysis or extraction this walk runs in.
+    nesting: &'b NestingBudget,
 }
 
 impl RustFunctionSummaryWalker<'_, '_> {
@@ -259,6 +267,14 @@ impl RustFunctionSummaryWalker<'_, '_> {
         root_awaited: bool,
         root_arguments_evaluated: bool,
     ) {
+        // Every recursion of this walk (an awaited async block, a bound
+        // future, a closure, an inlined local call) re-enters here, so each
+        // level holds the shared nesting budget while it is on the stack.
+        let nesting = self.nesting;
+        let Some(_frame) = nesting.enter(NestingFrame::Walk) else {
+            self.nesting_budget_stop();
+            return;
+        };
         // Iterative: left-deep `+` / call spines overflow the process stack
         // before the node cap can fire.
         let mut stack = vec![(expr, root_awaited, root_arguments_evaluated)];
@@ -668,6 +684,20 @@ impl RustFunctionSummaryWalker<'_, '_> {
         SiteFacts::call(&finished.requirements, Some)
     }
 
+    /// The nesting budget had no room for the next frame: the unread
+    /// interior widens control flow and is a limit boundary, recorded once.
+    fn nesting_budget_stop(&mut self) {
+        self.control.widen();
+        if !self
+            .boundaries
+            .iter()
+            .any(|b| b.detail.as_deref() == Some(NESTING_BUDGET_STOP))
+        {
+            self.boundaries
+                .push(nesting_budget_stop_boundary(&RUST_DOMAINS, None));
+        }
+    }
+
     fn partial_nodes(&mut self) {
         self.control.widen();
         if self
@@ -721,6 +751,7 @@ impl RustFunctionSummaryWalker<'_, '_> {
             self.nodes,
             self.depth + 1,
             self.value_limits,
+            self.nesting,
         );
         let bindings = bind_positional(&callee.params, &arg_exprs);
         let base = self.effects.len() as u32;

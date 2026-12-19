@@ -20,10 +20,11 @@ impl PythonWalker<'_, '_> {
         let Some(resource) = self.temporary_resource(call, name) else {
             return false;
         };
-        // A temporary name is one no file held: the create cannot
-        // reach an existing file. A summary's effects are not yet
-        // plan effects, so only a direct call is marked.
-        if let Some(slot) = self.emit("filesystem.create", resource, &[], node)
+        // A temporary name is one no file held: the create cannot reach
+        // an existing file. The effect says so (`fresh_name`) in a function
+        // summary too; a summary's effects are not yet plan effects, so only
+        // a direct call marks the host write.
+        if let Some(slot) = self.emit("filesystem.create", resource, &[("fresh_name", true)], node)
             && self.capture.is_none()
         {
             self.builder.note_fresh_create(slot);

@@ -1,5 +1,5 @@
 {
-  "schema": "effinterp/plan/v1",
+  "schema": "effinterp/plan/v2",
   "subject": {
     "kind": "shell",
     "source": "rm -r \"$TMPDIR/build\" && ./deploy.sh",
@@ -756,6 +756,7 @@
         {
           "id": "occurrence:blake3:6f5a1bdb33cfd3aa694aa8b9358acbe41f6058846958eb641f978a37eeecb465",
           "kind": "resource_interaction",
+          "effect": 0,
           "operation": "environment.read",
           "resource": {
             "expr": "concrete",
@@ -778,6 +779,7 @@
         {
           "id": "occurrence:blake3:c0fec39457c7913bf9a54381ca9ddd3f569cf74fef96e5c9414307cadd997036",
           "kind": "resource_interaction",
+          "effect": 1,
           "operation": "process.exec",
           "resource": {
             "expr": "concrete",
@@ -826,6 +828,7 @@
         {
           "id": "occurrence:blake3:b4c8cc7271ba62b9fbe5992924c9aec111e5a2029bbd47bc809df872059ac2a4",
           "kind": "resource_interaction",
+          "effect": 2,
           "operation": "filesystem.delete",
           "resource": {
             "expr": "join",
@@ -861,6 +864,7 @@
         {
           "id": "occurrence:blake3:78c6e573b5004cc96008f1c3fbd1d1353710cd79127bf95764286725a01335af",
           "kind": "resource_interaction",
+          "effect": 3,
           "operation": "process.exec",
           "resource": {
             "expr": "concrete",

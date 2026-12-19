@@ -30,8 +30,13 @@ other named hooks, and refuses to replace a non-nah entry named `nah`.
 
 ## Behavior
 
-The global `PreToolUse` hook matches commands, reads, writes, single and
-multi-edits, directory listings, filename searches, and content searches.
+The global `PreToolUse` hook matches commands (`run_command`) and agy's file
+tools: `read_file`, `write_file` (including appends) and `edit_file`. It also
+matches the legacy tools agy still ships: `view_file`, `write_to_file`,
+`replace_file_content`, `multi_replace_file_content`, and `list_dir`,
+`find_by_name` and `grep_search`, which custom agents can still list. Run
+`nah hook antigravity install` again after upgrading nah: `status` reports an
+install that matches an older tool list as `reinstall required`.
 Blocks return Antigravity's native `deny` response with nah-branded feedback.
 For calls nah does not block, it returns Antigravity's native `ask` decision.
 
@@ -50,11 +55,9 @@ Antigravity controls what happens when the hook fails.
 Task operations, web and browser tools, MCP tools, permission requests,
 scheduling, agent coordination, media generation, and future tools are
 outside the matcher and remain runtime-owned. Under the default mode,
-malformed known inputs and evaluation failures that yield no block return
-`ask`, with fixed feedback on the diagnostic channel; an evaluation failure
-gets it only when what nah evaluated shows an operation an enabled rule
-judges. With `--fail-closed`, incomplete
-known inputs are denied.
+malformed known inputs and evaluation failures that delegate return `ask`
+without a failure reason. With `--fail-closed`, incomplete known inputs are
+denied.
 
 ## Boundaries
 

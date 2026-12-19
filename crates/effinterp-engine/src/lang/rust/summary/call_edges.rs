@@ -8,6 +8,7 @@ use syn::{Block, Expr, Item, Local, Stmt};
 use crate::control_flow::Span;
 use crate::lang::frontend::MAX_WALK_DEPTH;
 use crate::module_summary::{CallEdge, ImportBinding, call_results};
+use crate::nesting_budget::{NestingBudget, NestingFrame};
 use crate::{ObjectIdentity, SemanticValue, merge_arguments, positional_arguments};
 
 use super::super::call_resolution::dispatch_types::PEEL_METHODS;
@@ -33,6 +34,15 @@ use receiver_types::{
     RUST_PRELUDE_TYPES, RustCallReceiverTypes, rust_object_arguments, rust_receiver_identity,
 };
 
+/// The call edges a Rust call-edge walk collected.
+pub(super) struct RustCollectedCallEdges {
+    pub(super) edges: Vec<CallEdge>,
+    /// Binds single-edge calls to control flow.
+    pub(super) sites: BTreeMap<Span, u32>,
+    /// The nesting budget had no room for a frame, so some calls are unread.
+    pub(super) nesting_stopped: bool,
+}
+
 /// Collect cross-file call edges through same-file helpers. The site map binds
 /// single-edge calls to control flow, and qualified calls can add synthetic imports.
 pub(super) fn collect_rust_function_call_edges<'a>(
@@ -41,9 +51,11 @@ pub(super) fn collect_rust_function_call_edges<'a>(
     value_facts: &'a HashMap<String, RustValueFacts>,
     name: &str,
     synthetic_imports: &mut Vec<ImportBinding>,
-) -> (Vec<CallEdge>, BTreeMap<Span, u32>) {
+    nesting: &NestingBudget,
+) -> RustCollectedCallEdges {
     let mut edges = Vec::new();
     let mut sites = BTreeMap::new();
+    let nesting_stopped;
     {
         let _walk = crate::limits::summary_walk();
         let mut nodes = 0u64;
@@ -57,11 +69,18 @@ pub(super) fn collect_rust_function_call_edges<'a>(
             visited: HashSet::new(),
             value_facts: value_facts_or_default(value_facts, name),
             all_value_facts: value_facts,
+            nesting,
+            nesting_stopped: false,
         };
         let mut scope = RustCallEdgeScope::for_fn(f, &f.uses);
         collector.walk_block(f.body, &mut scope);
+        nesting_stopped = collector.nesting_stopped;
     }
-    (edges, sites)
+    RustCollectedCallEdges {
+        edges,
+        sites,
+        nesting_stopped,
+    }
 }
 
 /// Collect module call edges from `main`, then from static and const
@@ -72,9 +91,11 @@ pub(super) fn collect_rust_module_call_edges<'a>(
     fns: &'a RustFunctions<'a>,
     value_facts: &'a HashMap<String, RustValueFacts>,
     synthetic_imports: &mut Vec<ImportBinding>,
-) -> Vec<CallEdge> {
+    nesting: &NestingBudget,
+) -> RustCollectedCallEdges {
     let mut module_calls = Vec::new();
     let mut module_sites = BTreeMap::new();
+    let nesting_stopped;
     {
         let _walk = crate::limits::summary_walk();
         let mut nodes = 0u64;
@@ -88,6 +109,8 @@ pub(super) fn collect_rust_module_call_edges<'a>(
             visited: HashSet::new(),
             value_facts: value_facts_or_default(value_facts, "main"),
             all_value_facts: value_facts,
+            nesting,
+            nesting_stopped: false,
         };
         if let Some(main) = fns.get("main") {
             let mut scope = RustCallEdgeScope::for_fn(main, &main.uses);
@@ -103,8 +126,13 @@ pub(super) fn collect_rust_module_call_edges<'a>(
             let mut scope = RustCallEdgeScope::default();
             collector.walk_expr(init, &mut scope, None);
         }
+        nesting_stopped = collector.nesting_stopped;
     }
-    module_calls
+    RustCollectedCallEdges {
+        edges: module_calls,
+        sites: module_sites,
+        nesting_stopped,
+    }
 }
 
 /// The bindings that the Rust call-edge walk carries through a function.
@@ -143,6 +171,9 @@ struct RustCallEdgeCollector<'a, 'b> {
     visited: HashSet<String>,
     value_facts: &'a RustValueFacts,
     all_value_facts: &'a HashMap<String, RustValueFacts>,
+    /// The budget of the analysis or extraction this walk runs in.
+    nesting: &'b NestingBudget,
+    nesting_stopped: bool,
 }
 
 impl RustCallEdgeCollector<'_, '_> {
@@ -220,6 +251,14 @@ impl RustCallEdgeCollector<'_, '_> {
         awaited: bool,
         arguments_evaluated: bool,
     ) {
+        // Every recursion of this walk (a nested expression, a block, a
+        // closure, a same-file helper, a bound future) re-enters here, so
+        // each frame holds the shared nesting budget while it is on the stack.
+        let nesting = self.nesting;
+        let Some(_frame) = nesting.enter(NestingFrame::Walk) else {
+            self.nesting_stopped = true;
+            return;
+        };
         let start = self.out.len();
         self.walk_expr_at_state_inner(expr, scope, bind, depth, awaited, arguments_evaluated);
         let range = expr.span().byte_range();

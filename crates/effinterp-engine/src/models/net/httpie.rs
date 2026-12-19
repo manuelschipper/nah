@@ -1,4 +1,6 @@
-use effinterp_proto::ProvenanceRef;
+use std::collections::BTreeSet;
+
+use effinterp_proto::{AttrValue, ProvenanceRef};
 
 use crate::builder::PlanBuilder;
 use crate::models::args::{FlagSpec, scan_with_value_indices};
@@ -6,6 +8,10 @@ use crate::models::common::{Attrs, arg_effect, program_input_attrs, unnamed_down
 use crate::models::{CommandModel, InvocationCtx};
 use crate::resource_transfer::TransferBinding;
 use crate::word::Word;
+
+use super::http_transfer::{
+    SentArguments, authentication_header_kind, certifiable_https_url, host_environment_header,
+};
 
 /// Add the file reads from HTTPie and xh request items to the registered HTTP model.
 pub(in crate::models) fn with_httpie_request_item_files(
@@ -59,24 +65,31 @@ impl CommandModel for HttpieRequestItemFiles {
         }
         let start = builder.effects_len();
         // The document's one positional is the URL, so it reads a METHOD word
-        // as the URL; it is given the argv without that word. A symbolic word
-        // before it might be the URL, so it is then left as it is.
-        match httpie_operands(ctx.argv) {
-            (operands, true)
-                if ctx.argv[1..operands[0].0]
-                    .iter()
-                    .all(|word| word.as_literal().is_some()) =>
-            {
-                let method = operands[0].0;
+        // as the URL and a request item as an operand it does not know; it is
+        // given the argv without them (this owner reads the items). A symbolic
+        // word before the METHOD might be the URL, so it is then left as it is.
+        let mut omitted = httpie_request_items(ctx.argv)
+            .into_iter()
+            .map(|(index, _)| index)
+            .collect::<BTreeSet<_>>();
+        if let (operands, true) = httpie_operands(ctx.argv)
+            && ctx.argv[1..operands[0].0]
+                .iter()
+                .all(|word| word.as_literal().is_some())
+        {
+            omitted.insert(operands[0].0);
+        }
+        match omitted.is_empty() {
+            false => {
                 let argv = ctx
                     .argv
                     .iter()
                     .enumerate()
-                    .filter(|(index, _)| *index != method)
+                    .filter(|(index, _)| !omitted.contains(index))
                     .map(|(_, word)| word.clone())
                     .collect::<Vec<_>>();
                 let provenance = (0..ctx.argv.len())
-                    .filter(|index| *index != method)
+                    .filter(|index| !omitted.contains(index))
                     .map(|index| ctx.argv_provenance_at(builder, index))
                     .collect::<Vec<_>>();
                 let ctx = InvocationCtx {
@@ -94,7 +107,26 @@ impl CommandModel for HttpieRequestItemFiles {
                 };
                 self.owner.apply(builder, &ctx, model_node);
             }
-            _ => self.owner.apply(builder, ctx, model_node),
+            true => self.owner.apply(builder, ctx, model_node),
+        }
+        if let Some((argument, kind)) = httpie_authentication_item(builder, ctx) {
+            for effect in start..builder.effects_len() {
+                if matches!(
+                    builder.effect_operation(effect),
+                    Some("network.request" | "network.upload")
+                ) {
+                    builder.set_model_effect_attribute(
+                        effect,
+                        "authentication_argument",
+                        AttrValue::Int(argument.into()),
+                    );
+                    builder.set_model_effect_attribute(
+                        effect,
+                        "authentication_header",
+                        AttrValue::String(kind.into()),
+                    );
+                }
+            }
         }
         let uploads = (start..builder.effects_len())
             .filter(|&index| builder.effect_operation(index) == Some("network.upload"))
@@ -234,20 +266,30 @@ const HTTPIE_VALUE_FLAGS: &[&str] = &[
     "--bearer",
 ];
 
-/// The literal operands of an httpie/xh invocation, by argv index, and
-/// whether the first is the METHOD. As httpie guesses: a word before the URL
-/// is the METHOD, unless the word after it is a request item, which makes
-/// that first word the URL. A word with a scheme (`https://…`) or httpie's
+/// The operands of an httpie/xh invocation, by argv index, with their known
+/// text (a computed word counts only as a URL whose known start has a
+/// scheme), and whether the first is the METHOD. As httpie guesses: a word
+/// before the URL is the METHOD, unless the word after it is a request item,
+/// which makes that first word the URL. A word with a scheme (`https://…`) or httpie's
 /// `:PORT` localhost shorthand is a URL, not a header item.
 fn httpie_operands(argv: &[Word]) -> (Vec<(usize, &str)>, bool) {
     let mut operands = Vec::new();
     let mut index = 1;
     while index < argv.len() {
-        let Some(word) = argv[index].as_literal() else {
+        // A word whose end the analysis does not know is still the URL when
+        // its known start spells one.
+        let Some(word) = argv[index]
+            .as_literal()
+            .or_else(|| Some(argv[index].literal_prefix()).filter(|prefix| prefix.contains("://")))
+        else {
             index += 1;
             continue;
         };
-        if word.len() > 1 && word.starts_with('-') && !word.starts_with("-@") {
+        if argv[index].as_literal().is_some()
+            && word.len() > 1
+            && word.starts_with('-')
+            && !word.starts_with("-@")
+        {
             index += if HTTPIE_VALUE_FLAGS.contains(&word) {
                 2
             } else {
@@ -303,4 +345,127 @@ fn httpie_request_item_files(argv: &[Word]) -> Vec<(usize, &str)> {
             (!path.is_empty()).then_some((index, path))
         })
         .collect()
+}
+
+/// The request items of an httpie/xh invocation that follow its METHOD and
+/// URL, by argv index, with each item's separator. A word whose text the
+/// analysis does not know is an item when its known start holds a
+/// separator. An escaped separator is not read, so its word stays an
+/// operand nothing models.
+fn httpie_request_items(argv: &[Word]) -> Vec<(usize, &'static str)> {
+    let (operands, method) = httpie_operands(argv);
+    let Some(&(url, _)) = operands.get(usize::from(method)) else {
+        return Vec::new();
+    };
+    let mut items = Vec::new();
+    let mut index = url + 1;
+    while index < argv.len() {
+        let word = &argv[index];
+        let text = word.as_literal().unwrap_or(word.literal_prefix());
+        if word.as_literal().is_some()
+            && text.len() > 1
+            && text.starts_with('-')
+            && !text.starts_with("-@")
+        {
+            index += if HTTPIE_VALUE_FLAGS.contains(&text) {
+                2
+            } else {
+                1
+            };
+            continue;
+        }
+        if !text.contains('\\')
+            && let Some((_, separator)) = request_item_separator(text)
+        {
+            items.push((index, separator));
+        }
+        index += 1;
+    }
+    items
+}
+
+/// The words of an httpie/xh invocation whose own text the request sends:
+/// the URL up to any fragment, and every data (`=`, `:=`), header (`:`)
+/// and query (`==`) item. A file item (`@`, `=@`, `:=@`) sends that file,
+/// which `httpie_request_item_files` reads.
+pub(super) fn httpie_sent_arguments(argv: &[Word]) -> SentArguments {
+    let (operands, method) = httpie_operands(argv);
+    let mut sent = SentArguments {
+        whole: httpie_request_items(argv)
+            .into_iter()
+            .filter(|(_, separator)| !separator.ends_with('@'))
+            .map(|(index, _)| index as u32)
+            .collect(),
+        before: Vec::new(),
+    };
+    if let Some(&(index, _)) = operands.get(usize::from(method)) {
+        sent.push_url(index as u32, &argv[index]);
+    }
+    sent.normalize();
+    sent
+}
+
+/// A single HTTPS request whose one computed item is an authentication
+/// header (`authentication_header_kind`), as curl's `authentication_header`
+/// certifies `-H`: its argv position and scheme. Options that may print, redirect, proxy or store the
+/// header (`--verbose`, `--print`, `--follow`, `--session`, `--proxy`, ...)
+/// leave the use uncertified.
+fn httpie_authentication_item(
+    builder: &PlanBuilder,
+    ctx: &InvocationCtx,
+) -> Option<(u32, &'static str)> {
+    let (operands, method) = httpie_operands(ctx.argv);
+    let (url_index, url) = *operands.get(usize::from(method))?;
+    if ctx.argv[url_index].as_literal().is_none() || !certifiable_https_url(url) {
+        return None;
+    }
+    let items = httpie_request_items(ctx.argv);
+    let item_indices = items
+        .iter()
+        .map(|(index, _)| *index)
+        .collect::<BTreeSet<_>>();
+    let method_index = method.then(|| operands[0].0);
+    let mut authentication = None;
+    for (index, word) in ctx.argv.iter().enumerate().skip(1) {
+        if Some(index) == method_index || index == url_index {
+            continue;
+        }
+        if !item_indices.contains(&index) {
+            // Only options that change neither where the request goes nor
+            // what is shown or kept of it.
+            if !matches!(
+                word.as_literal(),
+                Some(
+                    "--body"
+                        | "-b"
+                        | "--json"
+                        | "-j"
+                        | "--form"
+                        | "-f"
+                        | "--check-status"
+                        | "--ignore-stdin"
+                        | "-I"
+                        | "--quiet"
+                        | "-q"
+                )
+            ) {
+                return None;
+            }
+            continue;
+        }
+        let computed = word
+            .as_literal()
+            .and_then(|text| host_environment_header(builder, ctx, index as u32, text));
+        let header = computed.as_ref().unwrap_or(word);
+        if header.as_literal().is_some() {
+            continue;
+        }
+        if authentication
+            .replace((index as u32, authentication_header_kind(header)?))
+            .is_some()
+        {
+            return None;
+        }
+    }
+    authentication
 }

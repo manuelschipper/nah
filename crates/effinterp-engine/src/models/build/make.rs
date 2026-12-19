@@ -8,9 +8,9 @@ use effinterp_proto::{
 use crate::SourcePurpose;
 use crate::builder::PlanBuilder;
 use crate::models::common::{CodeInput, arg_node, declare_code_input, operand_effect};
-use crate::models::subprocess::shell_invocation::names_stdin_descriptor;
 use crate::models::{CommandModel, InvocationCtx};
 use crate::nest::SourceResolution;
+use crate::process_paths::names_stdin_descriptor;
 use crate::word::Word;
 
 use super::target_execution::{BuildTargetContext, nest_build_recipe};
@@ -63,7 +63,9 @@ impl CommandModel for Make {
             .file
             .as_ref()
             .and_then(|(_, _, path)| path.as_deref());
-        let from_stdin = file_path.is_some_and(|file| file == "-" || names_stdin_descriptor(file));
+        let from_stdin = file_path.is_some_and(|file| {
+            file == "-" || names_stdin_descriptor(file, builder.proc_filesystem_here())
+        });
         // A makefile operand the shell supplies, such as `<(curl URL)`: make
         // runs whatever bytes it reads there, known or not.
         let descriptor_operand = invocation.file.as_ref().filter(|(_, operand, path)| {

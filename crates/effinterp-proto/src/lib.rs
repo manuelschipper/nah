@@ -5,7 +5,7 @@
     clippy::disallowed_types
 )]
 
-//! Effect Interpreter protocol v1: the versioned, consumer-neutral contract
+//! Effect Interpreter protocol: the versioned, consumer-neutral contract
 //! for effect plans. This crate owns types, deterministic serialization, and
 //! validation. It performs no analysis.
 
@@ -13,6 +13,7 @@ mod analysis;
 mod canonical;
 mod condition;
 mod effect;
+mod effect_interactions;
 mod execution;
 mod flow;
 mod git_config_environment;
@@ -23,6 +24,7 @@ mod occurrence;
 mod operation;
 mod pattern;
 mod plan;
+mod program_directories;
 mod provenance;
 mod realm;
 mod resource;
@@ -36,10 +38,12 @@ mod validate;
 pub use operation::{OPERATIONS, OperationSpec};
 
 pub use effect::{
-    AttrValue, Effect, EffectFact, EffectId, EffectIdentity, EffectOccurrence, EffectOrigin,
-    Modality, Operation, RequestAssurance, ResolutionAssurance, UNNAMED_DOWNLOAD_DIRECTORY,
-    UNNAMED_DOWNLOAD_NAME_GLOBS, UNNAMED_DOWNLOAD_RECURSIVE, UNNAMED_DOWNLOAD_REJECT_GLOBS,
+    AttrValue, CREATED_LINK_ALTERNATIVES_LIMIT, CREATED_LINK_TARGETS_UNBOUNDED, Effect, EffectFact,
+    EffectId, EffectIdentity, EffectOccurrence, EffectOrigin, EffectRef, Modality, Operation,
+    RequestAssurance, ResolutionAssurance, UNNAMED_DOWNLOAD_DIRECTORY, UNNAMED_DOWNLOAD_NAME_GLOBS,
+    UNNAMED_DOWNLOAD_RECURSIVE, UNNAMED_DOWNLOAD_REJECT_GLOBS,
 };
+pub use effect_interactions::{EffectInteractions, declares_causal_node_limit_loss};
 pub use execution::{
     BackgroundPidOutput, BackgroundWait, ExecutionAssurance, ExecutionContent, ExecutionEdge,
     ExecutionEdgeKind, ExecutionGraph, ExecutionInput, ExecutionInputReason, ExecutionInputRole,
@@ -47,8 +51,8 @@ pub use execution::{
     ExecutionStream, ExecutionStreamRef, ExecutionStreamValue, ExecutionStreams, content_digest,
 };
 pub use flow::{
-    CausalAssurance, CausalCardinality, CausalEdge, CausalReason, Causality, CausalityGraph,
-    OccurrenceKind, OccurrenceNode, Port,
+    CAUSAL_GRAPH_LIMIT, CausalAssurance, CausalCardinality, CausalEdge, CausalReason, Causality,
+    CausalityGraph, OccurrenceKind, OccurrenceNode, Port,
 };
 pub use git_config_environment::{
     git_config_bool, git_config_count, git_config_environment_pairs, git_config_pair_names,
@@ -72,24 +76,29 @@ pub use plan::{
     BoundaryReason, BoundaryReasonSpec, BoundaryRef, BoundaryScope, CalleeReference,
     CommandWalkCut, Coverage, CoverageClaim, CoverageLevel, DOMAINS, Domain, Limits, Plan,
 };
+pub use program_directories::{
+    homebrew_gnu_tar_entry, homebrew_gnu_tar_prefix, standard_program_directory,
+    system_program_directory,
+};
 pub use provenance::{
     LocaleVariable, PATH_CANDIDATE_MODEL, PATH_SEARCH_MODEL, ProvenanceKind, ProvenanceNode,
-    ProvenanceRef, SedLineEdit, SedRegexDialect, SedSubstitution, homebrew_gnu_tar_prefix,
+    ProvenanceRef, SedLineEdit, SedRegexDialect, SedSubstitution,
 };
-pub use realm::ExecutionRealm;
+pub use realm::{ExecutionRealm, ProcessTable};
 pub use resource::{
     ArtifactEcosystem, ArtifactReference, ContainerStorage, KubernetesNamespace, PathPlatform,
-    ResourceExpr, ResourceFamily, ResourceIdentity, display_identity, display_resource,
-    display_resource_with_scope, filesystem_path, fold_fs_join, identity_family, is_absolute_path,
-    normalize_container_runtime, normalize_path, normalize_resource, resource_domain,
-    selector_family, windows_local_path,
+    RegistryHive, ResourceExpr, ResourceFamily, ResourceIdentity, UNWALKED_SPELLING,
+    canonical_environment_name, display_identity, display_resource, display_resource_with_scope,
+    filesystem_path, fold_fs_join, identity_family, is_absolute_path, normalize_container_runtime,
+    normalize_path, normalize_resource, path_comparison_text, resource_domain, selector_family,
+    unwalked_spelling, windows_local_path,
 };
 pub use subject::{
     CommandShell, FileDeleteArgs, FileEditArgs, FileEditBatchArgs, FileEditEntry, FilePatchArgs,
-    FileReadArgs, FileTransferArgs, FileWriteArgs, FsFindArgs, FsGlobArgs, FsGrepArgs, FsListArgs,
-    HostContext, LineRange, McpCallArgs, McpServerIdentity, McpStdioSource, McpTransport,
-    OsDialect, PatchFormat, ProcessIdentity, SourceDialect, SqlConnection, SqlDialect, Subject,
-    ToolCall, TransferDirection, UnknownToolArgs,
+    FileReadArgs, FileWriteArgs, FsFindArgs, FsGlobArgs, FsGrepArgs, FsListArgs, HostContext,
+    JavaScriptRuntime, LineRange, McpCallArgs, McpServerIdentity, McpStdioSource, McpTransport,
+    NetFetchArgs, OsDialect, PatchFormat, ProcessIdentity, SourceDialect, SqlConnection,
+    SqlDialect, Subject, ToolCall, ToolPathExpansion, UnknownToolArgs,
 };
 pub use validate::repo_query::{
     RepoQueryParseError, RepoQueryValidationError, from_repo_query_json, validate_repo_query,
@@ -99,8 +108,9 @@ pub use validate::{
     validate_plan, validate_subject,
 };
 
-/// Schema identifier every v1 plan must carry.
-pub const SCHEMA_V1: &str = "effinterp/plan/v1";
+/// Schema identifier every plan must carry. Version 2 added the required
+/// effect reference on each causal resource interaction.
+pub const SCHEMA_V2: &str = "effinterp/plan/v2";
 
 /// Parse a plan from JSON. Parsing does not validate semantic invariants;
 /// call [`validate_plan`] on the result before trusting it.
@@ -155,7 +165,7 @@ pub fn glob_match(pattern: &str, text: &str) -> Result<bool, MatchReason> {
         glob::GlobError::Limit => MatchReason::Limit,
     })
 }
-pub use glob::{FsGlob, FsGlobCase};
+pub use glob::{FsGlob, FsGlobCase, globs_may_overlap};
 
 /// [`glob_match`] where a wildcard also matches a leading `.`, as it does for
 /// a tool that selects hidden entries (PowerShell's `-Force`).
@@ -178,7 +188,7 @@ pub use satisfies::{SATISFIES_CASE_SCHEMA_V1, SatisfiesCase};
 
 mod redacted;
 pub use redacted::{
-    REDACTED_SCHEMA_V1, RedactedBoundary, RedactedCausality, RedactedCausalityGraph,
+    REDACTED_SCHEMA_V2, RedactedBoundary, RedactedCausality, RedactedCausalityGraph,
     RedactedContainerStorage, RedactedEffect, RedactedExecutionGraph, RedactedExecutionInput,
     RedactedExecutionNode, RedactedExecutionSelection, RedactedExecutionSelector,
     RedactedExecutionStreamValue, RedactedKubernetesNamespace, RedactedOccurrenceKind,

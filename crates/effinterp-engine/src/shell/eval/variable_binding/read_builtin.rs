@@ -142,6 +142,7 @@ impl Shell<'_> {
                             if let Some(content) = env.descriptors.get(&descriptor).cloned() {
                                 let node = self.span_node(builder, target.span);
                                 descriptor_input = Some(StdinValue {
+                                    unpacked_from_files: false,
                                     spelled: false,
                                     captured_file: None,
                                     paths: None,

@@ -2,6 +2,7 @@
 //! selection and path labels, and the conversions of realm, domain, port and
 //! condition that go with it.
 
+use effinterp_proto::ResourceExpr;
 use nah_proto::effects;
 use nah_proto::effects::Knowledge::{Known, Unknown};
 use std::collections::{BTreeMap, BTreeSet};
@@ -79,10 +80,14 @@ pub(super) fn effect_target_resource(
     }
     if effect_index >= plan.effects.len() {
         let owner = member_effects[effect_index - plan.effects.len()].0;
-        graph.resources[target.0 as usize].selection = graph.resources
-            [effect_resources[owner].0 as usize]
-            .selection
-            .clone();
+        if crate::observation_request::finite_members(&plan.effects[owner].resource).is_none()
+            && crate::observation_request::process_members(&plan.effects[owner]).is_none()
+        {
+            graph.resources[target.0 as usize].selection = graph.resources
+                [effect_resources[owner].0 as usize]
+                .selection
+                .clone();
+        }
     }
     (target, aliased_remote)
 }
@@ -153,6 +158,14 @@ pub(super) fn label_effect_target_path(
         // observed bound is. A glob naming entries (`BOUND/**/target`) or
         // reaching fewer depths selects only part of its bound.
         let every_depth = selects_every_depth(&effect.resource);
+        let canonical_pattern = pattern
+            .then(|| crate::observation_request::observation_bound(&effect.resource))
+            .flatten()
+            .map(|(_, suffix)| {
+                let glob = format!("{}{suffix}", path.as_str());
+                crate::observation_request::named_subset_reading(&effect.resource, &glob)
+                    .unwrap_or(glob)
+            });
         // The glob is read as the engine named it and, where that differs,
         // as the command spelled it: either may be the spelling the context
         // holds the home under. A standard personal folder under home is read
@@ -171,6 +184,7 @@ pub(super) fn label_effect_target_path(
                 if pattern_path
                     .as_ref()
                     .is_some_and(|path| selects_as(path.as_str()))
+                    || canonical_pattern.as_deref().is_some_and(selects_as)
                     || crate::annotate::spelled_path(effect).is_some_and(selects_as)
                 {
                     Reach::Yes
@@ -371,7 +385,9 @@ fn components_unavailable(
         || matches!(identity.details, Unknown)
             && !matches!(
                 selection,
-                effects::Selection::Pattern { .. } | effects::Selection::NamedSet { .. }
+                effects::Selection::Pattern { .. }
+                    | effects::Selection::NamedSet { .. }
+                    | effects::Selection::Alternatives
             )
 }
 
@@ -831,6 +847,16 @@ pub(super) fn add_resource(
                         owner: owner.clone().map_or(Unknown, Known),
                     });
                 }
+                registry @ effinterp_proto::ResourceIdentity::RegistryKey { hive, key, value } => {
+                    identity.kind = ResourceKind::RegistryKey;
+                    identity.provider = Known("windows-registry".into());
+                    identity.name = Known(effinterp_proto::display_identity(registry));
+                    identity.details = Known(ResourceDetails::Registry {
+                        hive: hive.abbreviation().into(),
+                        key: key.clone(),
+                        value: value.clone().map_or(Unknown, Known),
+                    });
+                }
                 effinterp_proto::ResourceIdentity::EnvironmentVariable { name } => {
                     identity.name = Known(name.clone());
                 }
@@ -1001,20 +1027,28 @@ pub(super) fn add_resource(
         resource if crate::observation_request::finite_members(resource).is_some() => {
             let members = crate::observation_request::finite_members(resource).unwrap();
             identity.kind = ResourceKind::HostPath;
-            selection = Selection::NamedSet {
-                identities: members
-                    .iter()
-                    .map(|member| effects::ResourceIdentity {
-                        kind: ResourceKind::HostPath,
-                        provider: Unknown,
-                        name: text(member),
-                        details: Known(ResourceDetails::Path {
-                            lexical: path(member),
-                        }),
-                    })
-                    .collect(),
-                bound: effects::Bound::Finite(members.len() as u64),
-            };
+            if members
+                .iter()
+                .all(|member| matches!(member, ResourceExpr::Concrete { .. }))
+            {
+                selection = Selection::NamedSet {
+                    identities: members
+                        .iter()
+                        .map(|member| effects::ResourceIdentity {
+                            kind: ResourceKind::HostPath,
+                            provider: Unknown,
+                            name: text(member),
+                            details: Known(ResourceDetails::Path {
+                                lexical: path(member),
+                            }),
+                        })
+                        .collect(),
+                    bound: effects::Bound::Finite(members.len() as u64),
+                };
+            } else {
+                // Each member's fact carries its own pattern and reach.
+                selection = Selection::Alternatives;
+            }
         }
         resource if crate::observation_request::subtree_root(resource).is_some() => {
             let root = crate::observation_request::subtree_root(resource).unwrap();

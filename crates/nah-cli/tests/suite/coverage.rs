@@ -25,7 +25,7 @@ fn core_decision_bytes_are_stable_for_delegate_and_block() {
     );
     assert_eq!(
         serde_json::to_string(delegated.core()).unwrap(),
-        r#"{"verdict":"delegate","reason":"no guard blocked this call","policy_attributions":[],"coverage":"full"}"#
+        r#"{"verdict":"delegate","reason":"no guard blocked this call","cause":null,"rules":[],"policy_attributions":[],"coverage":"full"}"#
     );
 
     let blocked = decide_with(
@@ -35,7 +35,7 @@ fn core_decision_bytes_are_stable_for_delegate_and_block() {
     );
     assert_eq!(
         serde_json::to_string(blocked.core()).unwrap(),
-        r#"{"verdict":"block","reason":"machine/home-folder-modify: this would delete a folder that holds your home folder. The files could be lost permanently. Also blocked by machine/outside-home-delete, machine/system-files-modify and persistence/auth-files-modify.","policy_attributions":[{"kind":"shipped","name":"machine/home-folder-modify"},{"kind":"shipped","name":"machine/outside-home-delete"},{"kind":"shipped","name":"machine/system-files-modify"},{"kind":"shipped","name":"persistence/auth-files-modify"}],"coverage":"full"}"#
+        r#"{"verdict":"block","reason":"machine/home-folder-modify: this would delete a folder that holds your home folder. The files could be lost permanently. Also blocked by machine/outside-home-delete, machine/system-files-modify and persistence/auth-files-modify.","cause":"rules","rules":[{"id":"machine/home-folder-modify"},{"id":"machine/outside-home-delete"},{"id":"machine/system-files-modify"},{"id":"persistence/auth-files-modify"}],"policy_attributions":[{"kind":"shipped","name":"machine/home-folder-modify"},{"kind":"shipped","name":"machine/outside-home-delete"},{"kind":"shipped","name":"machine/system-files-modify"},{"kind":"shipped","name":"persistence/auth-files-modify"}],"coverage":"full"}"#
     );
 }
 
@@ -128,24 +128,22 @@ fn exact_language_child_cwd_and_portable_sh_reach_root_guards() {
 }
 
 #[test]
-fn arbitrary_program_paths_are_not_recognized_as_their_bare_name() {
+fn arbitrary_program_paths_raise_dangers_but_are_not_their_bare_name() {
     let temp = tempfile::tempdir().unwrap();
     let repo = repo(temp.path());
     let context = ctx(temp.path());
 
-    // An arbitrary path is never lowered to its bare name, so no guard fires.
-    // Coverage is full when the program leaves no modeled effect, and partial
-    // where the bare name (nah, echo) is itself partially modeled or where a
-    // filesystem model is not trusted to describe the program it runs.
+    // An arbitrary path is never lowered to its bare name, so nothing it
+    // does is excused as that program. Coverage is partial wherever the
+    // bare name's model states an effect, in any domain, since that model is
+    // not trusted to describe the program the path runs.
     for (command, coverage) in [
         ("./nah guards", Coverage::Partial),
         ("/tmp/nah log", Coverage::Partial),
-        ("./git status", Coverage::Full),
-        ("/tmp/git log", Coverage::Full),
+        ("./git status", Coverage::Partial),
+        ("/tmp/git log", Coverage::Partial),
         ("./cat README.md", Coverage::Partial),
         ("/tmp/echo hi", Coverage::Partial),
-        ("./rm -rf /", Coverage::Partial),
-        ("/tmp/chmod --recursive 000 /", Coverage::Partial),
     ] {
         let result = decide_with(
             &call("Bash", json!({"command":command}), &repo),
@@ -156,19 +154,32 @@ fn arbitrary_program_paths_are_not_recognized_as_their_bare_name() {
         assert_eq!(result.core().coverage(), coverage, "{command}");
     }
 
-    let guarded = decide_with(
-        &call("Bash", json!({"command":"/bin/rm -rf /"}), &repo),
-        &context,
-        support::fulfill_observation,
-    );
-    assert_eq!(guarded.core().verdict(), Verdict::Block);
-    assert!(
-        guarded
-            .core()
-            .policy_attributions()
-            .iter()
-            .any(|guard| guard.name() == "machine/system-files-modify")
-    );
+    // The name still raises its model's dangers wherever the path points:
+    // an untrusted lookalike keeps the identity gap, but blocks as the
+    // system program does.
+    for (command, coverage) in [
+        ("/bin/rm -rf /", None),
+        ("./rm -rf /", Some(Coverage::Partial)),
+        ("/tmp/chmod --recursive 000 /", Some(Coverage::Partial)),
+    ] {
+        let guarded = decide_with(
+            &call("Bash", json!({"command":command}), &repo),
+            &context,
+            support::fulfill_observation,
+        );
+        assert_eq!(guarded.core().verdict(), Verdict::Block, "{command}");
+        if let Some(coverage) = coverage {
+            assert_eq!(guarded.core().coverage(), coverage, "{command}");
+        }
+        assert!(
+            guarded
+                .core()
+                .policy_attributions()
+                .iter()
+                .any(|guard| guard.name() == "machine/system-files-modify"),
+            "{command}"
+        );
+    }
 }
 
 #[test]

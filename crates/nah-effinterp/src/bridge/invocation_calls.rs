@@ -8,11 +8,15 @@ use effinterp_proto::{
 };
 use nah_proto::effects;
 use nah_proto::effects::Knowledge::{Known, Unknown};
-use nah_proto::labels::hidden_characters::has_hidden_characters;
+use nah_proto::labels::hidden_characters::{
+    HiddenCharacterFinding, HiddenCharacterPlaceKind, PlacedHiddenCharacter,
+    hidden_character_findings, hidden_characters,
+};
 use nah_proto::observation::GitReadRepository;
 use nah_proto::tool::ToolCallInput;
 use std::collections::{BTreeMap, BTreeSet};
 
+use super::hidden_character_names::hidden_character_name;
 use super::input_selection::command_text;
 use super::resource_projection::convert_domain;
 use super::{
@@ -53,6 +57,76 @@ pub(super) fn environmental_resource(
                 .iter()
                 .any(|root| effect.provenance.contains(root))
     })
+}
+
+/// The hidden characters in a shell or PowerShell request's command text,
+/// each placed where a reader of the command finds it. The engine's shell
+/// lexer names the part of shell text that holds each one; PowerShell text
+/// has no such reader here, so each character there is placed by its line
+/// and column alone.
+fn command_hidden_characters(subject: &Subject) -> Vec<HiddenCharacterFinding> {
+    let Some(text) = command_text(subject) else {
+        return Vec::new();
+    };
+    let found = hidden_characters(text);
+    let places: Vec<(usize, HiddenCharacterPlaceKind)> = match subject {
+        Subject::Shell { .. } if !found.is_empty() => {
+            let offsets = found.iter().map(|&(offset, _)| offset).collect::<Vec<_>>();
+            effinterp_engine::shell_source_places(text, &offsets)
+                .into_iter()
+                .map(|(part, place)| (part.start, hidden_character_place_kind(text, place)))
+                .collect()
+        }
+        _ => found
+            .iter()
+            .map(|&(offset, _)| (offset, HiddenCharacterPlaceKind::CommandText))
+            .collect(),
+    };
+    hidden_character_findings(
+        text,
+        found
+            .into_iter()
+            .zip(places)
+            .map(
+                |((offset, character), (part_start, kind))| PlacedHiddenCharacter {
+                    offset,
+                    character,
+                    kind,
+                    part_start,
+                },
+            ),
+        hidden_character_name,
+    )
+}
+
+/// Nah's name for a place in shell text. A command's name is shown only
+/// when it is short printable ASCII, so the place never carries a hidden
+/// character or a backtick that would break the sentence quoting it.
+fn hidden_character_place_kind(
+    text: &str,
+    place: effinterp_engine::ShellSourcePlace,
+) -> HiddenCharacterPlaceKind {
+    use effinterp_engine::ShellSourcePlace;
+    match place {
+        ShellSourcePlace::CommandName => HiddenCharacterPlaceKind::CommandName,
+        ShellSourcePlace::Argument { command, position } => HiddenCharacterPlaceKind::Argument {
+            command: Some(&text[command])
+                .filter(|name| {
+                    name.len() <= 64
+                        && name
+                            .chars()
+                            .all(|character| character.is_ascii_graphic() && character != '`')
+                })
+                .map(str::to_owned),
+            position,
+        },
+        ShellSourcePlace::Assignment => HiddenCharacterPlaceKind::Assignment,
+        ShellSourcePlace::RedirectedFile => HiddenCharacterPlaceKind::RedirectedFile,
+        ShellSourcePlace::HereString => HiddenCharacterPlaceKind::HereString,
+        ShellSourcePlace::HereDocument => HiddenCharacterPlaceKind::HereDocument,
+        ShellSourcePlace::Comment => HiddenCharacterPlaceKind::Comment,
+        ShellSourcePlace::Unplaced => HiddenCharacterPlaceKind::CommandText,
+    }
 }
 
 /// Nah's public gap code for an engine boundary reason: the reason in
@@ -161,8 +235,11 @@ pub(super) fn project_invocation_calls(
             },
             // Oversize content the engine never read is not published either.
             input: (index == 0 && !content_withheld).then(|| root.clone()),
-            hidden_characters: index == 0
-                && command_text(&plan.subject).is_some_and(has_hidden_characters),
+            hidden_characters: if index == 0 {
+                command_hidden_characters(&plan.subject)
+            } else {
+                Vec::new()
+            },
             cwd: cwd
                 .as_ref()
                 .and_then(|cwd| {
@@ -506,6 +583,7 @@ pub(super) fn project_coverage_attribution(
             .enumerate()
             .map(|(index, boundary)| EngineBoundary {
                 reason: boundary.reason.as_str().to_owned(),
+                limit: boundary.limit.clone(),
                 environmental: environmental(index),
             })
             .collect(),
@@ -545,12 +623,7 @@ fn unknown_kind(gap: &effects::EffectGap) -> effects::UnknownKind {
             | "git-recovery-selection-unavailable"
             | "pattern-selection-unavailable",
         ) => effects::UnknownKind::Selector,
-        (
-            _,
-            "causal-detail-unavailable"
-            | "effect-occurrence-binding-unavailable"
-            | "condition-widened",
-        ) => effects::UnknownKind::CausalRoute,
+        (_, "causal-detail-unavailable" | "condition-widened") => effects::UnknownKind::CausalRoute,
         // The remaining translation gaps name request controls and modes the
         // payload needs, sometimes together with the selection they qualify.
         _ => effects::UnknownKind::ActionControl,

@@ -163,6 +163,7 @@ pub(super) fn reach_moved_sources(
                 resource: effects.effect_resources[moved.source_delete],
                 recursive,
                 device: None,
+                pattern: None,
             };
             let landing = &moved.landing;
             let reached = match &delete.resource {
@@ -196,6 +197,7 @@ pub(super) fn reach_moved_sources(
                                 ),
                                 recursive,
                                 device: None,
+                                pattern: None,
                             })
                     }
                 }

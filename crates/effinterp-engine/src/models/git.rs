@@ -50,6 +50,7 @@ mod git_options;
 mod git_parser;
 mod git_pathspec;
 pub(super) mod git_push;
+mod git_push_remote_source;
 mod git_read;
 mod git_recovery;
 mod git_ref_update;
@@ -894,7 +895,7 @@ fn invocation_globals(
                 }
                 let mut path = path;
                 if let Some(previous) = &globals.repo_dir
-                    && crate::paths::fs_word_uses_cwd(value)
+                    && fs_word_uses_cwd(value, ctx.nest.path_platform)
                 {
                     path.word = match (previous.word.as_literal(), value.as_literal()) {
                         (Some(base), Some(dir)) => Word::literal(crate::paths::join_cwd(base, dir)),
@@ -1265,16 +1266,12 @@ impl SubCtx<'_> {
         if !self.ctx.tracks_host_context_environment() {
             return Vec::new();
         }
-        let base_contributes = self
-            .globals
-            .work_tree
-            .as_ref()
-            .is_none_or(|worktree| fs_word_uses_cwd(&worktree.word))
-            || self
-                .globals
-                .git_dir
-                .as_ref()
-                .is_some_and(|git_dir| fs_word_uses_cwd(&git_dir.word));
+        let base_contributes =
+            self.globals.work_tree.as_ref().is_none_or(|worktree| {
+                fs_word_uses_cwd(&worktree.word, self.ctx.nest.path_platform)
+            }) || self.globals.git_dir.as_ref().is_some_and(|git_dir| {
+                fs_word_uses_cwd(&git_dir.word, self.ctx.nest.path_platform)
+            });
         let mut nodes = Vec::new();
         if base_contributes && let Some(repo_dir) = &self.globals.repo_dir {
             nodes.push(fs_arg_node(
@@ -1414,7 +1411,7 @@ impl SubCtx<'_> {
             .entry("dry_run".into())
             .or_insert(AttrValue::Bool(false));
         let mut antecedents = self.ctx.arg_antecedents(self.sub_index);
-        if repo_uses_cwd(self.globals) {
+        if repo_uses_cwd(self.globals, self.ctx.nest.path_platform) {
             antecedents.extend(self.ctx.cwd_node);
         }
         let arg = builder.node(
@@ -1450,7 +1447,7 @@ impl SubCtx<'_> {
     ) -> Option<u32> {
         let attributes = self.discard_attributes(operation, attributes);
         let mut antecedents = self.ctx.arg_antecedents(self.sub_index);
-        if repo_uses_cwd(self.globals) {
+        if repo_uses_cwd(self.globals, self.ctx.nest.path_platform) {
             antecedents.extend(self.ctx.cwd_node);
         }
         let arg = builder.node(
@@ -1653,7 +1650,9 @@ impl SubCtx<'_> {
             },
         };
         let mut provenance = vec![arg_node(builder, self.ctx, index)];
-        if self.ctx.tracks_host_context_environment() && repo_uses_cwd(self.globals) {
+        if self.ctx.tracks_host_context_environment()
+            && repo_uses_cwd(self.globals, self.ctx.nest.path_platform)
+        {
             provenance.extend(self.ctx.cwd_node);
         }
         provenance.extend(self.repo_global_nodes(builder));

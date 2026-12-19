@@ -28,10 +28,12 @@ use super::{JAVA_DOMAINS, MAX_SUMMARY_BOUNDARIES, MAX_SUMMARY_EFFECTS, control};
 use crate::control_flow::{ControlCaps, ControlFact, ControlFlow, ControlStack, SiteFacts};
 use crate::external::{ALL_DOMAINS, Domains};
 use crate::lang::conditions;
+use crate::lang::frontend::nesting_budget_stop_boundary;
 use crate::lang::tree_sitter_nodes::node_span;
 use crate::module_summary::{
     CallEdge, ClassEntry, DispatchContract, FunctionEntry, ImportBinding, ModuleSummary,
 };
+use crate::nesting_budget::{NESTING_BUDGET_STOP, NestingBudget, NestingFrame};
 use crate::resource_transfer::TransferBinding;
 use crate::summary::Summary;
 use crate::value::unresolved_resource;
@@ -50,6 +52,7 @@ pub(super) fn summarize_ast(
     tree: &Tree,
     fact_file: &str,
     _fact_scope: ScopeKey,
+    nesting: &NestingBudget,
 ) -> ModuleSummary {
     let src = source.as_bytes();
     let root = tree.root_node();
@@ -164,6 +167,7 @@ pub(super) fn summarize_ast(
             nodes: 0,
             fact_file,
             fact_function: &key,
+            nesting,
             site_ordinal,
             site_origins: HashMap::new(),
             local_origins: HashMap::new(),
@@ -424,6 +428,8 @@ struct JavaSummaryWalker<'a> {
     nodes: u64,
     fact_file: &'a str,
     fact_function: &'a str,
+    /// The budget of the analysis or extraction this walk runs in.
+    nesting: &'a NestingBudget,
     site_ordinal: u32,
     site_origins: HashMap<usize, ValueOrigin>,
     local_origins: HashMap<String, ValueOrigin>,
@@ -431,6 +437,23 @@ struct JavaSummaryWalker<'a> {
 
 impl<'a> JavaSummaryWalker<'a> {
     fn walk(&mut self, n: Node<'a>) {
+        // Every recursion of this walk (a lambda run as a callback) re-enters
+        // here, so each level holds the shared nesting budget while it is on
+        // the stack. The unread interior widens control flow and is a limit
+        // boundary, recorded once.
+        let nesting = self.nesting;
+        let Some(_frame) = nesting.enter(NestingFrame::Walk) else {
+            self.control.widen();
+            if !self
+                .boundaries
+                .iter()
+                .any(|b| b.detail.as_deref() == Some(NESTING_BUDGET_STOP))
+            {
+                self.boundaries
+                    .push(nesting_budget_stop_boundary(ALL_DOMAINS, None));
+            }
+            return;
+        };
         // Same left-deep `+` hazard as `walk_calls`: checkstyle ships a
         // 39k-concat test fixture that used to abort summarization.
         let mut stack = vec![n];

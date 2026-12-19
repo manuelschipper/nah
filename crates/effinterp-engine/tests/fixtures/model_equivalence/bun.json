@@ -310,6 +310,7 @@
               "max": null,
               "min": 0
             },
+            "effect": 0,
             "execution": 0,
             "id": "occurrence:blake3:3373219db87548b07545a7fe2595ab82ea14944131e83c9e5328a9a848aaad1b",
             "kind": "resource_interaction",
@@ -355,6 +356,7 @@
               "max": null,
               "min": 0
             },
+            "effect": 1,
             "execution": 0,
             "id": "occurrence:blake3:4918289f667ac9617f5d24637c34deb49551fe75489cbb51b2e795a3d1bfed58",
             "kind": "resource_interaction",
@@ -391,6 +393,7 @@
               "max": null,
               "min": 0
             },
+            "effect": 2,
             "execution": 0,
             "id": "occurrence:blake3:e58323fe50a2e7af7536a184dd0196310b68f00aba2ce03dd92d3a8d0d5e4cf5",
             "kind": "resource_interaction",
@@ -598,7 +601,7 @@
         "kind": "argument"
       }
     ],
-    "schema": "effinterp/plan/v1",
+    "schema": "effinterp/plan/v2",
     "subject": {
       "argv": [
         "bun",
@@ -960,6 +963,7 @@
               "max": null,
               "min": 0
             },
+            "effect": 0,
             "execution": 0,
             "id": "occurrence:blake3:c29ce8e0edc32d771dda25dd954cda6ceff2409ba009c01e05bd61abd29cb8d3",
             "kind": "resource_interaction",
@@ -995,6 +999,7 @@
               "max": null,
               "min": 0
             },
+            "effect": 1,
             "execution": 0,
             "id": "occurrence:blake3:516ed6e56ef914e8d501c4226f12d2443564941e4465d633ad66e8dbc6eeb599",
             "kind": "resource_interaction",
@@ -1031,6 +1036,7 @@
               "max": null,
               "min": 0
             },
+            "effect": 2,
             "execution": 0,
             "id": "occurrence:blake3:08cd8f575af5e84de3d0e853f80d0488ec95c3c891e3390eee3f04d9e828963e",
             "kind": "resource_interaction",
@@ -1415,7 +1421,7 @@
         "model": "pkg/manager@v1"
       }
     ],
-    "schema": "effinterp/plan/v1",
+    "schema": "effinterp/plan/v2",
     "subject": {
       "argv": [
         "bun",

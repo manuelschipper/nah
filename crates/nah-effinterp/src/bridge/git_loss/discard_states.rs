@@ -1,3 +1,4 @@
+use nah_proto::guard_host::boundary_names_git_pathspec;
 use nah_proto::observation::{GitCleanIgnored, GitRestoreSource, GitUnmergedSpaces};
 
 use super::recursive_delete::recursive_delete_state;
@@ -21,7 +22,7 @@ pub(super) fn checkout_discard_mode(mode: &str) -> bool {
 ///
 /// A git command whose pathspecs Nah cannot read as plain paths, such as
 /// `git clean -fd -- '*.log'`, states no request, only one discard per
-/// pathspec beside the boundary that names it unknown (`names_pathspec`):
+/// pathspec beside the boundary that names it unknown (`boundary_names_git_pathspec`):
 /// each of them is judged by all of them. Without a request, a checkout or
 /// restore is judged only when the engine marks it a copy from the index.
 pub(super) fn discard_states<'a>(
@@ -232,7 +233,7 @@ pub(super) fn discard_states<'a>(
                 .map(|other| {
                     plan.boundaries
                         .iter()
-                        .any(|boundary| names_pathspec(boundary, other))
+                        .any(|boundary| boundary_names_git_pathspec(boundary, other))
                         .then(|| discarded_pathspec(other))
                         .flatten()
                 })
@@ -290,34 +291,4 @@ fn pathspec_options(effect: &effinterp_proto::Effect) -> Option<Vec<String>> {
             .collect(),
         Some(_) => None,
     }
-}
-
-/// Whether `boundary` is the one a git command whose pathspec Nah cannot
-/// read as a plain path states beside `effect`, the discard of that
-/// pathspec: its arguments are unrecognized, it concerns Git alone, the
-/// effect's repository and the words it was found in. Git itself matches
-/// such a pathspec when Nah observes what it reaches.
-/// Reads only the discard's own boundary, for danger and excuse checks alike.
-pub fn names_pathspec(
-    boundary: &effinterp_proto::Boundary,
-    effect: &effinterp_proto::Effect,
-) -> bool {
-    use effinterp_proto::{BoundaryReason, ResourceExpr, ResourceIdentity};
-    let repository = |resource: &ResourceExpr| match resource {
-        ResourceExpr::Concrete {
-            identity:
-                ResourceIdentity::GitRepository {
-                    worktree, git_dir, ..
-                },
-        } => Some((worktree.clone(), git_dir.clone())),
-        _ => None,
-    };
-    boundary.reason == BoundaryReason::UNRECOGNIZED_ARGUMENTS
-        && matches!(&boundary.domains[..], [domain] if domain.0 == "git")
-        && !boundary.provenance.is_empty()
-        && boundary
-            .provenance
-            .iter()
-            .all(|node| effect.provenance.contains(node))
-        && boundary.affected_resource.as_ref().and_then(repository) == repository(&effect.resource)
 }

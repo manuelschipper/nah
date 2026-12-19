@@ -68,8 +68,8 @@ impl CommandModel for Pytest {
         self.owner.requires_established_identity(ctx)
     }
 
-    fn applies_under_unresolved_identity(&self, ctx: &InvocationCtx) -> bool {
-        self.owner.applies_under_unresolved_identity(ctx)
+    fn keeps_unanswered_path_candidate(&self, ctx: &InvocationCtx) -> bool {
+        self.owner.keeps_unanswered_path_candidate(ctx)
     }
 
     fn stdout_value_bindings(&self, argv: &[Word]) -> Vec<ModelCausalBinding> {

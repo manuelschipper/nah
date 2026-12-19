@@ -135,7 +135,7 @@ impl CommandModel for GcloudCommandModel {
         if gcloud_secrets_group(argv) || CloudAuth::find("gcloud", argv).is_some() {
             credential::credential_read_output_bindings(false)
         } else {
-            object_store_stdin_upload(argv)
+            object_store_stdin_upload("gcloud", argv)
         }
     }
     fn apply(&self, builder: &mut PlanBuilder, ctx: &InvocationCtx, model_node: ProvenanceRef) {
@@ -168,9 +168,9 @@ impl CommandModel for GcloudCommandModel {
             builder,
             ctx,
             model_node,
-            cloud_resource_delete_resolved(ctx.argv),
+            cloud_resource_delete_resolved(ctx.argv, ctx.os_dialect(builder)),
         );
-        if let Some(delete) = cloud_resource_delete(ctx.argv) {
+        if let Some(delete) = cloud_resource_delete(ctx.argv, ctx.os_dialect(builder)) {
             cloud_resource_delete_effect(builder, ctx, model_node, &delete);
             return;
         }

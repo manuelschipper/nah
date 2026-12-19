@@ -1,7 +1,7 @@
 //! Resolve source bytes from modeled writes or the caller’s resolver. An
 //! ordered source search stops at the first candidate that is more than a miss.
 
-use effinterp_proto::{ContainerStorage, ResourceExpr};
+use effinterp_proto::{ContainerStorage, ResourceExpr, ResourceIdentity};
 
 use super::selected_source_input::set_predicted_source;
 use super::{Nest, SelectedSourceInput, source_refusal_reason};
@@ -99,14 +99,20 @@ impl Nest<'_> {
         builder: &PlanBuilder,
         path: &str,
     ) -> Option<(SourceNamespace, String)> {
+        let host = self.mounted_host_path(builder, path)?;
+        Some((self.source_namespace(&host), host))
+    }
+
+    /// The host path backing `path` through the current container's effective
+    /// bind mount.
+    pub(crate) fn mounted_host_path(&self, builder: &PlanBuilder, path: &str) -> Option<String> {
         if !matches!(
             builder.current_realm(),
             effinterp_proto::ExecutionRealm::Container { .. }
         ) {
             return None;
         }
-        let host = translate_mount(path, self.mounts.borrow().last()?)?;
-        Some((self.source_namespace(&host), host))
+        translate_mount(path, self.mounts.borrow().last()?)
     }
 
     /// The namespace a host path is resolved in: the repository view while a
@@ -333,6 +339,51 @@ impl Nest<'_> {
         (SourceResolution::Unavailable, true)
     }
 
+    /// A Python or Ruby module search whose winner is unknown may still
+    /// select a file a write of this call names. Record each such candidate,
+    /// in search order, as a possible written module of `input`'s requester,
+    /// up to the first one a write names on every path: that file exists, so
+    /// no later candidate can win, and the result is true. Repeated
+    /// candidates are searched once.
+    pub(crate) fn record_possible_written_modules(
+        &self,
+        builder: &mut PlanBuilder,
+        candidates: &[(SourceNamespace, String)],
+        input: &effinterp_proto::ExecutionInput,
+    ) -> bool {
+        let mut paths: Vec<&str> = Vec::new();
+        for (_, path) in candidates {
+            if !paths.contains(&path.as_str()) {
+                paths.push(path);
+            }
+        }
+        let resources = paths
+            .iter()
+            .map(|path| crate::value::fs_path_resource(path))
+            .collect::<Vec<_>>();
+        for path in paths {
+            if self.record_possible_written_module(builder, path, resources.clone(), input.clone())
+                && self.has_named_source_write(builder, path)
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Runs `read` with every source read answering from the host as the
+    /// call found it: a write of this call, or of an earlier step Nah cannot
+    /// read, does not make the file unavailable or replace its bytes. Only a
+    /// question about the state before the call may ask this, such as which
+    /// remotes the Git configuration held before it
+    /// (`git_push_remote_source.rs`).
+    pub(crate) fn reading_sources_before_call<T>(&self, read: impl FnOnce() -> T) -> T {
+        let previous = self.sources_before_call.replace(true);
+        let answer = read();
+        self.sources_before_call.set(previous);
+        answer
+    }
+
     /// Observe an ordered search; missing and non-file candidates fall through.
     /// Callers record the evidence once they know where the search is used.
     pub(crate) fn observe_source_search(
@@ -372,7 +423,25 @@ impl Nest<'_> {
         matches!(
             builder.written_source(path, |resource, path| self
                 .source_mutation_may_alias(resource, path)),
-            crate::builder::WrittenSource::Stale { named_write: true }
+            crate::builder::WrittenSource::Stale {
+                named_path: Some(_),
+                held: true
+            }
+        )
+    }
+
+    /// Whether the last write that may reach this source names it and leaves
+    /// its bytes unknown, on every path to here or only on some. Such a write
+    /// cannot establish a search winner, but it may be the file a search
+    /// selects.
+    pub(crate) fn may_hold_named_source_write(&self, builder: &PlanBuilder, path: &str) -> bool {
+        matches!(
+            builder.written_source(path, |resource, path| self
+                .source_mutation_may_alias(resource, path)),
+            crate::builder::WrittenSource::Stale {
+                named_path: Some(_),
+                ..
+            }
         )
     }
 
@@ -430,12 +499,12 @@ impl Nest<'_> {
                 bytes,
                 conditional: false,
                 ..
-            } => match String::from_utf8(bytes) {
-                Ok(source) => SourceResolution::Source {
+            } => match source_text(bytes) {
+                Some(source) => SourceResolution::Source {
                     origin: path.into(),
                     source,
                 },
-                Err(_) => SourceResolution::UnsupportedEncoding,
+                None => SourceResolution::UnsupportedEncoding,
             },
             SourceCandidate::Written {
                 conditional: true, ..
@@ -458,6 +527,32 @@ impl Nest<'_> {
         self.resolve_source_candidate_with_prediction(builder, path, namespace, purpose, false)
     }
 
+    /// Whether a write of this call, not the file on disk, decides the bytes
+    /// a launch of the executable at `path` runs: bytes a write stated, a
+    /// file a copy put there, or bytes no write states (`brew update` over
+    /// the folder that holds the script). A launch of such a file runs code
+    /// the host never showed Nah. Writes are compared lexically, as a PATH
+    /// search compares its candidates (`PlanBuilder::written_executable_source`):
+    /// a write that reaches the path only if some link aliases it, such as a
+    /// pipeline's `tee /tmp/x` beside the launch, does not count. Asked
+    /// without recording evidence and without the resolver.
+    pub(crate) fn source_rewritten_by_call(
+        &self,
+        builder: &PlanBuilder,
+        path: &str,
+        namespace: SourceNamespace,
+    ) -> bool {
+        use crate::builder::WrittenSource;
+        let Some(opened) = opened_source_path(builder, path, namespace) else {
+            return false;
+        };
+        !matches!(
+            builder.written_executable_source(&opened, |resource, path| self
+                .source_mutation_may_alias(resource, path)),
+            WrittenSource::Host
+        )
+    }
+
     fn resolve_source_candidate_with_prediction(
         &self,
         builder: &PlanBuilder,
@@ -469,13 +564,10 @@ impl Nest<'_> {
         if self.source_resolution_disabled.get() {
             return SourceCandidate::ResolverUnavailable;
         }
-        // A name this invocation created as a link is not the file the reader
-        // opens; the file it points at is. Resolve that first so the mutation
-        // history and the resolver are both asked about one path.
-        let aliased = (namespace == SourceNamespace::Host)
-            .then(|| builder.created_alias_path(path))
-            .flatten();
-        let path = aliased.as_ref().map_or(path, |(path, _)| path.as_str());
+        let Some(opened) = opened_source_path(builder, path, namespace) else {
+            return SourceCandidate::ResolverUnavailable;
+        };
+        let path = opened.as_str();
         let refusal = if self.budget.timed_out() {
             Some(SourceRefusal::Limit {
                 limit: "invocation_deadline",
@@ -525,11 +617,15 @@ impl Nest<'_> {
                 bytes: bytes.into_bytes(),
                 subject_spans: Vec::new(),
             });
-        let written = inherited.unwrap_or_else(|| {
-            builder.written_source(path, |resource, path| {
-                self.source_mutation_may_alias(resource, path)
+        let written = if self.sources_before_call.get() {
+            crate::builder::WrittenSource::Host
+        } else {
+            inherited.unwrap_or_else(|| {
+                builder.written_source(path, |resource, path| {
+                    self.source_mutation_may_alias(resource, path)
+                })
             })
-        });
+        };
         if self.budget.timed_out() {
             return SourceCandidate::Refused(SourceRefusal::Limit {
                 limit: "invocation_deadline",
@@ -763,12 +859,12 @@ impl Nest<'_> {
                 authorship,
             },
         );
-        match String::from_utf8(bytes) {
-            Ok(source) => SourceResolution::Source {
+        match source_text(bytes) {
+            Some(source) => SourceResolution::Source {
                 origin: path,
                 source,
             },
-            Err(_) => {
+            None => {
                 record_gap(builder, &path, input);
                 SourceResolution::UnsupportedEncoding
             }
@@ -781,6 +877,27 @@ impl Nest<'_> {
         }
         self.resolver?.siblings(path)
     }
+}
+
+/// The text of a source or data file's bytes: UTF-8, or UTF-16 that opens
+/// with its byte order mark, in either byte order, as regedit exports `.reg`
+/// files and Windows PowerShell 5.1 writes redirected output. The mark stays
+/// at the head of the text, as a UTF-8 file's own mark does. Any other
+/// encoding is `None`, which the caller reports as unsupported.
+pub(crate) fn source_text(bytes: Vec<u8>) -> Option<String> {
+    let utf16 = match bytes.get(..2) {
+        Some([0xFF, 0xFE]) => u16::from_le_bytes,
+        Some([0xFE, 0xFF]) => u16::from_be_bytes,
+        _ => return String::from_utf8(bytes).ok(),
+    };
+    if !bytes.len().is_multiple_of(2) {
+        return None;
+    }
+    let units = bytes
+        .chunks_exact(2)
+        .map(|unit| utf16([unit[0], unit[1]]))
+        .collect::<Vec<_>>();
+    String::from_utf16(&units).ok()
 }
 
 /// Translate through the effective bind mount into the resolver's filesystem.
@@ -822,5 +939,40 @@ fn note_unread_executed_input(
     };
     if unread {
         builder.note_executed_input_limit();
+    }
+}
+
+/// The file a source read of `path` opens, so the mutation history and the
+/// resolver are both asked about one path. A path spelled through a
+/// per-process alias is the file its process reaches (`bash
+/// /proc/self/root/tmp/x.sh` runs `/tmp/x.sh`), and a name this invocation
+/// created as a link is the file it points at. None when the links name
+/// nothing the reader can open (ELOOP).
+fn opened_source_path(
+    builder: &PlanBuilder,
+    path: &str,
+    namespace: SourceNamespace,
+) -> Option<String> {
+    if namespace != SourceNamespace::Host {
+        return Some(path.to_string());
+    }
+    let reached = host_source_path(builder, path).unwrap_or_else(|| path.to_string());
+    match builder.created_alias_path(&reached) {
+        None => Some(reached),
+        Some((target, _)) => target,
+    }
+}
+
+/// The host path a source named `path` is read from, when per-process
+/// aliases rename it: the path its process reaches. A name that possibly
+/// reaches several files, as through another process's root, keeps its
+/// spelling, which names no source.
+fn host_source_path(builder: &PlanBuilder, path: &str) -> Option<String> {
+    let cwd = builder.current_execution_cwd();
+    match builder.read_path_process_aliases(crate::value::fs_path_resource(path), cwd.as_ref()) {
+        ResourceExpr::Concrete {
+            identity: ResourceIdentity::FsPath { path: reached },
+        } if reached != path => Some(reached),
+        _ => None,
     }
 }

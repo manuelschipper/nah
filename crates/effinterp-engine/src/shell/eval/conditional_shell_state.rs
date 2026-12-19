@@ -61,8 +61,19 @@ impl ConditionalShellState {
                         .uncertain_vars
                         .get(name)
                         .is_none_or(|entry| entry.script_set);
+                // Only a value every body spells is spelled after them.
+                let spelled_by_call = [
+                    self.initial_vars.get(name),
+                    env.vars.get(name),
+                    self.uncertain_vars.get(name),
+                ]
+                .into_iter()
+                .flatten()
+                .all(|entry| entry.spelled_by_call)
+                    && env.vars.contains_key(name);
                 let mut entry = entry.clone();
                 entry.script_set = script_set;
+                entry.spelled_by_call = spelled_by_call;
                 // A name the body removed holds no value it left.
                 if !env.vars.contains_key(name) {
                     entry.value = None;
@@ -98,70 +109,51 @@ impl ConditionalShellState {
     ) {
         self.observe(env, limits);
         self.include_skipped_directory(limits);
+        let ran = env.vars.clone();
+        let joined = self.joined_values(builder, env, &[&self.initial_vars, &ran], limits);
+        self.merge(env, true, Some(ran_under));
+        apply_joined_values(env, joined);
+    }
+
+    /// Join the states several alternative runs ended with, each of which
+    /// began from this state and one of which runs: the programs a command
+    /// head that names a choice of them can run. Each value a run left
+    /// different is the choice of the values the runs left, with their
+    /// producers; the working directory is any the runs left. `runs` are
+    /// the variables each run ended with, each observed (`observe`) as it
+    /// ended.
+    pub(in crate::shell) fn merge_alternative_runs(
+        self,
+        builder: &mut PlanBuilder,
+        env: &mut ShellEnv,
+        runs: &[HashMap<String, VarEntry>],
+        limits: &AnalysisLimits,
+    ) {
+        let runs = runs.iter().collect::<Vec<_>>();
+        let joined = self.joined_values(builder, env, &runs, limits);
+        self.merge(env, true, None);
+        apply_joined_values(env, joined);
+    }
+
+    /// The finite choice of values each name a body changed holds across
+    /// the variable states `runs`, with every run's producers. A choice
+    /// wider than the value cardinality limit is left widened.
+    fn joined_values(
+        &self,
+        builder: &mut PlanBuilder,
+        env: &ShellEnv,
+        runs: &[&HashMap<String, VarEntry>],
+        limits: &AnalysisLimits,
+    ) -> JoinedValues {
         let mut alternatives = HashMap::new();
         for name in self.uncertain_vars.keys() {
-            let mut words = Vec::new();
-            let mut may = BTreeSet::new();
-            let mut producers = Vec::new();
-            for entry in [self.initial_vars.get(name), env.vars.get(name)] {
-                let word = entry
-                    .and_then(|entry| {
-                        entry
-                            .value
-                            .as_deref()
-                            .map(Word::literal)
-                            .or_else(|| entry.observed_word(builder, &env.chain_held).cloned())
-                    })
-                    .unwrap_or_else(|| Word::new(vec![WordPart::Unknown]));
-                let candidates = match word.parts.as_slice() {
-                    [WordPart::Union(candidates)] => candidates.as_slice(),
-                    _ => std::slice::from_ref(&word),
-                };
-                for candidate in candidates {
-                    if !words.contains(candidate) {
-                        words.push(candidate.clone());
-                    }
-                }
-                if let Some(entry) = entry {
-                    may.extend(entry.may.iter().cloned());
-                    producers.extend(entry.producers.iter().cloned());
-                    producers.extend(
-                        entry
-                            .earlier_producers
-                            .iter()
-                            .flat_map(|(_, p)| p.iter().cloned()),
-                    );
-                }
+            if let Some(choice) =
+                joined_choice(builder, env, runs.iter().map(|run| run.get(name)), limits)
+            {
+                alternatives.insert(name.clone(), choice);
             }
-            if words.len().max(may.len()) as u64 > limits.max_value_cardinality {
-                builder.note_saturated("max_value_cardinality");
-                continue;
-            }
-            let word = if words.len() == 1 {
-                words.pop().unwrap()
-            } else {
-                Word::new(vec![WordPart::Union(words)])
-            };
-            producers.sort();
-            producers.dedup();
-            alternatives.insert(name.clone(), (word, may, producers));
         }
-        self.merge(env, true, Some(ran_under));
-        for (name, (word, may, producers)) in alternatives {
-            let entry = env.vars.get_mut(&name).unwrap();
-            entry.word = Some(word);
-            entry.may = may;
-            entry.producers = producers;
-            entry.producers_condition = None;
-            entry.conditional_literal = None;
-            entry.saturation_key = variable_saturation_key(
-                None,
-                &entry.may,
-                entry.word.as_ref(),
-                entry.script_may_set,
-                entry.unresolved_default_override,
-            );
-        }
+        alternatives
     }
 
     /// Widen every value the bodies left different. `keep_producers` leaves
@@ -216,5 +208,142 @@ impl ConditionalShellState {
             directory.restore(env);
             env.directory_outcomes = None;
         }
+    }
+}
+
+/// One joined value: its word, possible literals, producers, and whether one
+/// alternative leaves the parameter unset.
+type JoinedChoice = (Word, BTreeSet<String>, Vec<crate::flow::FlowRef>, bool);
+
+/// Per name, the joined value word, its possible names and its producers.
+type JoinedValues = HashMap<String, JoinedChoice>;
+
+/// The finite choice of the values `entries` hold (`None` for a name a
+/// state does not bind, which reads as unknown), with every one's
+/// producers. `None` where the choice is wider than the value cardinality
+/// limit.
+fn joined_choice<'a>(
+    builder: &mut PlanBuilder,
+    env: &ShellEnv,
+    entries: impl Iterator<Item = Option<&'a VarEntry>>,
+    limits: &AnalysisLimits,
+) -> Option<JoinedChoice> {
+    let mut words = Vec::new();
+    let mut may = BTreeSet::new();
+    let mut producers = Vec::new();
+    let mut may_be_unset = false;
+    for entry in entries {
+        may_be_unset |= entry.is_none_or(|entry| entry.may_be_unset);
+        let word = entry
+            .and_then(|entry| {
+                entry
+                    .value
+                    .as_deref()
+                    .map(Word::literal)
+                    .or_else(|| entry.observed_word(builder, &env.chain_held).cloned())
+            })
+            .unwrap_or_else(|| Word::new(vec![WordPart::Unknown]));
+        let candidates = match word.parts.as_slice() {
+            [WordPart::Union(candidates)] => candidates.as_slice(),
+            _ => std::slice::from_ref(&word),
+        };
+        for candidate in candidates {
+            Word::push_alternative(&mut words, candidate.clone());
+        }
+        if let Some(entry) = entry {
+            may.extend(entry.may.iter().cloned());
+            producers.extend(entry.producers.iter().cloned());
+            producers.extend(
+                entry
+                    .earlier_producers
+                    .iter()
+                    .flat_map(|(_, p)| p.iter().cloned()),
+            );
+        }
+    }
+    if words.len().max(may.len()) as u64 > limits.max_value_cardinality {
+        builder.note_saturated("max_value_cardinality");
+        return None;
+    }
+    let word = if words.len() == 1 {
+        words.pop().unwrap()
+    } else {
+        Word::new(vec![WordPart::Union(words)])
+    };
+    producers.sort();
+    producers.dedup();
+    Some((word, may, producers, may_be_unset))
+}
+
+/// The binding a name holds where either of two states may be the one in
+/// force, as on return from a call whose `local` of the name may not have
+/// run: the caller's binding or the one the body left. `None` where
+/// neither binds the name. A choice past the value cardinality limit is
+/// unknown.
+pub(in crate::shell) fn join_two_bindings(
+    builder: &mut PlanBuilder,
+    env: &ShellEnv,
+    first: Option<&VarEntry>,
+    second: Option<&VarEntry>,
+    limits: &AnalysisLimits,
+) -> Option<VarEntry> {
+    let mut entry = second.or(first)?.clone();
+    if first.map(VarEntry::binding_key) == second.map(VarEntry::binding_key) {
+        return Some(entry);
+    }
+    let choice = joined_choice(builder, env, [first, second].into_iter(), limits);
+    entry.script_set =
+        first.is_some_and(|entry| entry.script_set) && second.is_some_and(|entry| entry.script_set);
+    entry.spelled_by_call = first.is_some_and(|entry| entry.spelled_by_call)
+        && second.is_some_and(|entry| entry.spelled_by_call);
+    entry.script_may_set = true;
+    entry.value = None;
+    entry.conditional_literal = None;
+    entry.branches.clear();
+    entry.transparent_writes.clear();
+    entry.word_condition = None;
+    entry.conditional_word = None;
+    entry.producers_condition = None;
+    entry.earlier_producers.clear();
+    match choice {
+        Some((word, may, producers, may_be_unset)) => {
+            entry.word = Some(word);
+            entry.may = may;
+            entry.producers = producers;
+            entry.may_be_unset = may_be_unset;
+        }
+        None => {
+            entry.word = Some(Word::new(vec![WordPart::Unknown]));
+            entry.may.clear();
+        }
+    }
+    entry.saturation_key = variable_saturation_key(
+        None,
+        &entry.may,
+        entry.word.as_ref(),
+        entry.script_may_set,
+        entry.unresolved_default_override,
+    );
+    Some(entry)
+}
+
+/// Give each joined name its finite choice of values in place of the
+/// widened value `merge` left.
+fn apply_joined_values(env: &mut ShellEnv, joined: JoinedValues) {
+    for (name, (word, may, producers, may_be_unset)) in joined {
+        let entry = env.vars.get_mut(&name).unwrap();
+        entry.word = Some(word);
+        entry.may = may;
+        entry.producers = producers;
+        entry.may_be_unset = may_be_unset;
+        entry.producers_condition = None;
+        entry.conditional_literal = None;
+        entry.saturation_key = variable_saturation_key(
+            None,
+            &entry.may,
+            entry.word.as_ref(),
+            entry.script_may_set,
+            entry.unresolved_default_override,
+        );
     }
 }

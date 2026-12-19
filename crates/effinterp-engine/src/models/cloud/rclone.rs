@@ -402,7 +402,13 @@ fn rclone_storage(
                 );
             }
         }
-        _ => unreachable!(),
+        // The operand check above admits only the subcommands matched here;
+        // another one stays unmodeled rather than crashing the analysis.
+        other => crate::exec::unmodeled(
+            builder,
+            model_node,
+            &format!("no rclone storage model for subcommand {other:?}"),
+        ),
     }
     true
 }

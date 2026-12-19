@@ -3,24 +3,31 @@
 //! guard evidence bound to exactly that observation, which the composition
 //! root completes with the shipped guards' matches.
 
+mod codex_windows_shells;
 mod command_shadow;
 mod content_flow;
 mod execution_owner;
 mod fact_projection;
+pub(crate) mod fresh_copy;
 mod gap_classes;
 mod git_content_selection;
 mod git_hook_content;
 mod git_loss;
 pub(crate) mod grep_non_matching;
 mod guard_host_facts;
+mod hidden_character_names;
 mod missing_delete;
+mod model_identity;
 mod moved_tree_delete;
 pub use guard_host_facts::INSTALLED_PROGRAM_KEY_PREFIX;
 mod input_selection;
 mod invocation_calls;
 mod label_propagation;
+mod listed_key_reads;
+mod literal_readback;
 mod lookalike_packages;
 mod observed_labels;
+mod openclaw_plugins_tool;
 mod recursive_read_filters;
 mod resource_projection;
 mod retyped_credentials;
@@ -53,10 +60,13 @@ use crate::source_observation::{
 };
 use nah_proto::runtime_protection::SelfProtectionProjection;
 
+pub use codex_windows_shells::{
+    CodexWindowsShellHost, CodexWindowsShellLaunch, ObservedEnvValue,
+    resolve_codex_windows_shell_launches,
+};
 use content_flow::{add_content_searches, name_disclosed_credentials, project_content_flow};
 pub(crate) use execution_owner::ExecutionOwners;
 use fact_projection::project_effect_facts;
-pub use git_loss::names_pathspec;
 use guard_host_facts::ConversionHostFacts;
 pub(crate) use guard_host_facts::extraction_archive_missing;
 use input_selection::native_tool_call;
@@ -94,6 +104,13 @@ pub struct AdapterRefusal {
     pub component: &'static str,
     pub code: &'static str,
 }
+
+/// Frozen replays, every decision of an unoptimised build, and the bridge's
+/// own tests get this much wall time, so neither the interactive deadline nor
+/// host load changes their verdict. A debug decision on a 1 MiB command takes
+/// about 10 s of CPU, and on a host loaded several times over its cores its
+/// wall time passed 60 s.
+pub const REPLAY_EVIDENCE_BUDGET: std::time::Duration = std::time::Duration::from_secs(600);
 
 /// One caller-supplied budget for a whole optional-evidence analysis. Environment
 /// binding, source observations, engine work, and any reanalysis draw from the same
@@ -207,8 +224,9 @@ pub struct EvidencePlan {
     request: ObservationRequest,
     /// The Git marker and nested repository queries of a delete inside a
     /// non-Git project, which `request` takes only once the environment
-    /// round's roots show no Git project holds the working directory.
-    repository_queries: Vec<ObservationQuery>,
+    /// round's roots show no Git project holds the working directory, but
+    /// for the searches below build output, which it takes anywhere.
+    repository_queries: guard_host_facts::RepositoryQueries,
     source_observations: Vec<SourceObservation>,
     path_observations: Vec<effinterp_proto::ProvenanceKind>,
     git_config_credentials: BTreeMap<String, Option<bool>>,
@@ -267,58 +285,6 @@ impl EvidencePlan {
     pub fn request(&self) -> &ObservationRequest {
         &self.request
     }
-    /// The part of `request()` that environment binding reads: the planned
-    /// environment values and named users' homes. It leaves out the paths,
-    /// descendant walks and sources that only the converged round needs, so a
-    /// round that only re-plans skips that work. A user-home query carries the
-    /// cwd/roots spine the protocol requires of it, and so
-    /// does a plan with repository queries, which wait on those roots.
-    /// `None` when the plan reads no host value.
-    pub fn environment_request(&self) -> Option<ObservationRequest> {
-        let queries = self.request.queries();
-        let spine = !self.repository_queries.is_empty()
-            || queries.iter().any(|query| {
-                matches!(
-                    query,
-                    ObservationQuery::UserHome { .. } | ObservationQuery::ProcessIdentity { .. }
-                )
-            });
-        let selected = queries
-            .iter()
-            .filter(|query| match query {
-                // The environment round reads the temporary directory so the
-                // full request can ask for its path
-                // (`observe_temporary_directory_path`).
-                ObservationQuery::Env { key, .. } => {
-                    !guard_evidence_environment_key(key)
-                        || key == guard_host_facts::TEMPORARY_DIRECTORY_KEY
-                        || key == command_shadow::PATH_KEY
-                }
-                ObservationQuery::UserHome { .. } | ObservationQuery::ProcessIdentity { .. } => {
-                    true
-                }
-                ObservationQuery::Cwd { .. } | ObservationQuery::Roots { .. } => spine,
-                ObservationQuery::Path { .. }
-                | ObservationQuery::GitState { .. }
-                | ObservationQuery::GitHooks { .. }
-                | ObservationQuery::GitRead { .. }
-                | ObservationQuery::IgnoredEntries { .. }
-                | ObservationQuery::NestedRepository { .. }
-                | ObservationQuery::GrepNonMatching { .. }
-                | ObservationQuery::CredentialEnvironment { .. }
-                | ObservationQuery::GitHubCliHosts { .. }
-                | ObservationQuery::InstalledPackages { .. }
-                | ObservationQuery::ArchiveMembers { .. }
-                | ObservationQuery::CredentialFiles { .. }
-                | ObservationQuery::CommittedFiles { .. } => false,
-            })
-            .cloned()
-            .collect::<Vec<_>>();
-        (!selected.is_empty()).then(|| {
-            ObservationRequest::new(self.request.version(), "effinterp-environment-v1", selected)
-                .expect("an env-only or spine-carrying subset of a valid request is valid")
-        })
-    }
     /// Adds to the full request the path of the temporary directory that the
     /// environment round's `environment` observation read, so the guards
     /// see its canonical spelling.
@@ -341,9 +307,9 @@ impl EvidencePlan {
     /// Adds to the full request the Git marker and nested repository
     /// queries of a delete inside a non-Git project, once the environment
     /// round's `environment` observation shows that no Git project holds the
-    /// working directory. Inside one only the search below a folder tools
-    /// rebuild is asked: such a delete loses nothing unless a repository
-    /// lies there.
+    /// working directory. Inside one only the search below build output is
+    /// asked (`RepositoryQueries::rebuilt_output_searches`): such a delete
+    /// loses nothing unless a repository lies there.
     pub fn observe_repository_markers(
         &mut self,
         environment: &Observation,
@@ -353,12 +319,12 @@ impl EvidencePlan {
             guard_host_facts::cwd_outside_git_projects(environment, self.root.cwd(), platform);
         let asked = self
             .repository_queries
+            .queries
             .iter()
             .filter(|query| {
                 outside_git
                     || matches!(query, ObservationQuery::NestedRepository { requested, .. }
-                        if nah_proto::labels::git_build_output_directory(requested)
-                            || git_loss::rebuildable_ancestor(requested, platform).is_some())
+                        if self.repository_queries.rebuilt_output_searches.contains(requested))
             })
             .cloned()
             .collect::<Vec<_>>();
@@ -562,20 +528,85 @@ fn deadline_refusal(input: &ToolCallInput, component: &'static str) -> AdapterRe
     }
 }
 
-/// Analyze direct validated input with graph detail, serving the scripts and imports
-/// the engine demands under `budget`. Host values must originate in the
-/// request/observation handshake, and no repository resolver is installed.
-///
-/// `sources` supplies those bytes; `None` reads the host beneath the invocation
-/// cwd, which is what every production caller passes. A replay supplies its own
-/// provider so the analysing host's disk stays out of the decision.
-pub fn plan_evidence(
-    input: SelectedInput<'_>,
-    ctx: &Ctx,
+/// A walked engine invocation before plan finalization (`build_causality`,
+/// validation, written-command sub-plans, and full observation planning).
+/// Callers that loop on host environment changes inspect
+/// [`WalkedEvidence::environment_request`] and [`WalkedEvidence::observed_environment`]
+/// first, dropping mismatched rounds without paying for finalization.
+pub struct WalkedEvidence<'a> {
+    input: SelectedInput<'a>,
+    ctx: &'a Ctx,
     host: ObservedHost,
-    budget: &EvidenceBudget,
-    sources: Option<&dyn SourceProvider>,
-) -> Result<EvidencePlan, AdapterRefusal> {
+    budget: &'a EvidenceBudget,
+    sources: Option<&'a dyn SourceProvider>,
+    host_sources: Option<HostSourceObservations>,
+    site: nah_proto::tool::CallSite,
+    subject: effinterp_proto::Subject,
+    withheld_call: Option<effinterp_proto::ToolCall>,
+    oversize: bool,
+    limits: effinterp_engine::AnalysisLimits,
+    walked: effinterp_engine::WalkedPlan,
+    environment_request: Option<ObservationRequest>,
+}
+
+impl WalkedEvidence<'_> {
+    pub fn host(&self) -> &ObservedHost {
+        &self.host
+    }
+
+    pub fn command_walk_cuts(&self) -> &[effinterp_proto::CommandWalkCut] {
+        self.walked.command_walk_cuts()
+    }
+
+    /// Observation request carrying only the host environment, user-home, and
+    /// process-identity queries (plus the Cwd/Roots spine when needed) required
+    /// to check whether `self.host()` already matches the host.
+    pub fn environment_request(&self) -> Option<ObservationRequest> {
+        self.environment_request.clone()
+    }
+
+    /// Extract the host bindings from an observation that answered
+    /// [`Self::environment_request`].
+    pub fn observed_environment(
+        &self,
+        observation: &Observation,
+    ) -> Result<ObservedHost, AdapterRefusal> {
+        let request = self.environment_request.as_ref().ok_or_else(|| {
+            adapter_refusal(
+                self.input.input(),
+                RefusalKind::InvalidObservation,
+                "observation-binding",
+            )
+        })?;
+        bound_observed_host(self.input.input(), request, observation)
+    }
+
+    /// Finalize and validate only the engine's own `Plan`, without planning
+    /// written startup/autorun commands or building the full observation
+    /// request. Used on refusal paths (including after deadline expiry) so the
+    /// caller still keeps the partial plan for failure reporting and suspicion
+    /// checks even when the walk wrote an autorun command.
+    pub fn finish_plan(self) -> Result<effinterp_proto::Plan, AdapterRefusal> {
+        finish_walked_plan(self.input.input(), self.walked)
+    }
+
+    /// Build causality, validate the plan, judge written startup/autorun
+    /// commands, and construct the full observation request.
+    pub fn finish(self) -> Result<EvidencePlan, AdapterRefusal> {
+        finish_walked_evidence(self)
+    }
+}
+
+/// Walk the selected input and derive the host environment request without
+/// running `PlanBuilder::finish()`, `build_causality()`, or `validate_plan()`.
+/// Call [`WalkedEvidence::finish`] once the observed host matches.
+pub fn walk_evidence<'a>(
+    input: SelectedInput<'a>,
+    ctx: &'a Ctx,
+    host: ObservedHost,
+    budget: &'a EvidenceBudget,
+    sources: Option<&'a dyn SourceProvider>,
+) -> Result<WalkedEvidence<'a>, AdapterRefusal> {
     let root = input.input();
     let fail = |code| adapter_refusal(root, RefusalKind::InvalidInput, code);
     if budget.deadline_exceeded() {
@@ -583,7 +614,8 @@ pub fn plan_evidence(
     }
     let byte_limit = || adapter_refusal(root, RefusalKind::UnsupportedInput, "input-byte-limit");
     let oversize = root.invocation_input().to_string().len() > INPUT_BYTE_LIMIT
-        || matches!(input, SelectedInput::Source { source, .. } if source.len() > INPUT_BYTE_LIMIT);
+        || matches!(input, SelectedInput::Source { source, .. } if source.len() > INPUT_BYTE_LIMIT)
+        || matches!(input, SelectedInput::Exec { argv, .. } if argv.iter().map(String::len).sum::<usize>() > INPUT_BYTE_LIMIT);
     // Only a native write or edit can be judged without the bytes that put it
     // past the limit: its target alone decides the path guards, and the
     // credential scan reads those bytes within its own budget.
@@ -628,30 +660,14 @@ pub fn plan_evidence(
         // Only the call's own command runs in the runtime's shell; startup
         // code runs in the shell whose profile holds it.
         shell: effinterp_proto::CommandShell::Bash,
+        // Source subjects name the runtime of their own language.
+        javascript_runtime: effinterp_proto::JavaScriptRuntime::Node,
         shell_arguments_empty: false,
+        tool_path_expansion: effinterp_proto::ToolPathExpansion::Literal,
     };
     let cwd = Some(site.requested_cwd().as_str().to_owned());
-    let source_subject = |source: &str, language: SourceLanguage, cwd, context| {
-        let (language, dialect) = match language {
-            SourceLanguage::Python => ("python", None),
-            SourceLanguage::JavaScript => ("js", Some(effinterp_proto::SourceDialect::Js)),
-            SourceLanguage::TypeScript => ("js", Some(effinterp_proto::SourceDialect::Ts)),
-            SourceLanguage::PowerShell => ("powershell", None),
-            _ => {
-                return Err(adapter_refusal(
-                    root,
-                    RefusalKind::UnsupportedInput,
-                    "source-language",
-                ));
-            }
-        };
-        Ok(effinterp_proto::Subject::Source {
-            source: source.to_owned(),
-            language: language.into(),
-            dialect,
-            cwd,
-            context,
-        })
+    let build_source = |source: &str, language: SourceLanguage, cwd, context| {
+        source_subject(root, source, language, cwd, context)
     };
     let subject = match input {
         SelectedInput::Shell(_) => effinterp_proto::Subject::Shell {
@@ -668,10 +684,15 @@ pub fn plan_evidence(
                 ..context
             },
         },
+        SelectedInput::Exec { argv, .. } => effinterp_proto::Subject::Exec {
+            argv: argv.to_vec(),
+            cwd,
+            context,
+        },
         SelectedInput::Source {
             source, language, ..
-        } => source_subject(source, language, cwd, context)?,
-        SelectedInput::Startup { code, .. } => startup_subject(code, context, &source_subject)?,
+        } => build_source(source, language, cwd, context)?,
+        SelectedInput::Startup { code, .. } => startup_subject(code, context, &build_source)?,
         SelectedInput::Native(_) => {
             // An oversize call the bridge cannot convert is judged by nothing.
             let mut call = native_tool_call(root)
@@ -686,7 +707,14 @@ pub fn plan_evidence(
             {
                 return Err(byte_limit());
             }
-            effinterp_proto::Subject::ToolCall { call, cwd, context }
+            effinterp_proto::Subject::ToolCall {
+                call,
+                cwd,
+                context: effinterp_proto::HostContext {
+                    tool_path_expansion: root.tool_path_expansion(),
+                    ..context
+                },
+            }
         }
     };
     effinterp_proto::validate_subject(&subject).map_err(|_| fail("subject"))?;
@@ -709,20 +737,546 @@ pub fn plan_evidence(
             SelectedInput::Startup { code, .. } => code.written_from_request,
             _ => true,
         });
-    let host_sources;
-    let sources = match sources {
-        Some(sources) => sources,
-        None => {
-            host_sources = HostSourceObservations::new(
+    let limits = engine.limits().clone();
+    let host_sources = sources.is_none().then(|| {
+        HostSourceObservations::new(
+            site.requested_cwd().clone(),
+            ctx.home().clone(),
+            limits.max_source_bytes,
+            budget.deadline.clone(),
+        )
+    });
+    let walked = {
+        let initial_sources = sources.unwrap_or_else(|| host_sources.as_ref().unwrap());
+        let parent_writes = match input {
+            SelectedInput::Startup { code, .. } => code.source_writes.as_ref(),
+            _ => None,
+        };
+        let startup_sources = parent_writes.map(|written| startup_sources::StartupSources {
+            initial: initial_sources,
+            written,
+        });
+        let walk_sources = startup_sources
+            .as_ref()
+            .map_or(initial_sources, |sources| sources as &dyn SourceProvider);
+        let observations = budget.observations.clone().unwrap_or_else(|| {
+            std::sync::Arc::new(crate::path_observation::HostPathObservations::new(
                 site.requested_cwd().clone(),
-                ctx.home().clone(),
-                engine.limits().max_source_bytes,
                 budget.deadline.clone(),
-            );
-            &host_sources
+                // The engine bounds its requests three times by this limit: for
+                // what its effects reach, for naming them, and for what a login
+                // shell's startup files reach, so neither of the others can use
+                // up the first.
+                limits.max_observation_requests.saturating_mul(3),
+                budget.listings.clone(),
+            ))
+        });
+        engine
+            .walk_with_observations(
+                &subject,
+                Some(&budget.deadline),
+                Some(walk_sources),
+                Some(observations),
+            )
+            .map_err(|_| adapter_refusal(root, RefusalKind::AnalysisFailed, "analysis-failed"))?
+    };
+    let environment_request = walked_environment_request(
+        root,
+        ctx,
+        &site,
+        &host,
+        walked.effects(),
+        walked.boundaries(),
+        walked.provenance(),
+        walked.execution_nodes(),
+        sources.map(|s| s.observations()).unwrap_or_else(|| {
+            host_sources
+                .as_ref()
+                .map(SourceProvider::observations)
+                .unwrap_or_default()
+        }),
+    )?;
+    Ok(WalkedEvidence {
+        input,
+        ctx,
+        host,
+        budget,
+        sources,
+        host_sources,
+        site,
+        subject,
+        withheld_call,
+        oversize,
+        limits,
+        walked,
+        environment_request,
+    })
+}
+
+/// Analyze direct validated input with graph detail, serving the scripts and imports
+/// the engine demands under `budget`. Host values must originate in the
+/// request/observation handshake, and no repository resolver is installed.
+///
+/// `sources` supplies those bytes; `None` reads the host beneath the invocation
+/// cwd, which is what every production caller passes. A replay supplies its own
+/// provider so the analysing host's disk stays out of the decision.
+pub fn plan_evidence(
+    input: SelectedInput<'_>,
+    ctx: &Ctx,
+    host: ObservedHost,
+    budget: &EvidenceBudget,
+    sources: Option<&dyn SourceProvider>,
+) -> Result<EvidencePlan, AdapterRefusal> {
+    walk_evidence(input, ctx, host, budget, sources)?.finish()
+}
+
+fn source_subject(
+    root: &ToolCallInput,
+    source: &str,
+    language: SourceLanguage,
+    cwd: Option<String>,
+    context: effinterp_proto::HostContext,
+) -> Result<effinterp_proto::Subject, AdapterRefusal> {
+    let context = effinterp_proto::HostContext {
+        javascript_runtime: match language {
+            SourceLanguage::BunJavaScript => effinterp_proto::JavaScriptRuntime::Bun,
+            _ => effinterp_proto::JavaScriptRuntime::Node,
+        },
+        ..context
+    };
+    let (language, dialect) = match language {
+        SourceLanguage::Python => ("python", None),
+        SourceLanguage::JavaScript | SourceLanguage::BunJavaScript => {
+            ("js", Some(effinterp_proto::SourceDialect::Js))
+        }
+        SourceLanguage::TypeScript => ("js", Some(effinterp_proto::SourceDialect::Ts)),
+        SourceLanguage::PowerShell => ("powershell", None),
+        SourceLanguage::Cmd => ("cmd", None),
+        _ => {
+            return Err(adapter_refusal(
+                root,
+                RefusalKind::UnsupportedInput,
+                "source-language",
+            ));
         }
     };
-    let initial_sources = sources;
+    Ok(effinterp_proto::Subject::Source {
+        source: source.to_owned(),
+        language: language.into(),
+        dialect,
+        cwd,
+        context,
+    })
+}
+
+struct CollectedEnvironmentBindings {
+    names: BTreeSet<String>,
+    users: BTreeSet<String>,
+    discloses_environment: bool,
+    cache_query_path: bool,
+    needs_process_identity: bool,
+}
+
+/// Collect the host environment variables, user homes, and process identity
+/// referenced by a walked or finalized plan.
+fn collect_environment_bindings(
+    root: &ToolCallInput,
+    host: &ObservedHost,
+    effects: &[effinterp_proto::Effect],
+    boundaries: &[effinterp_proto::Boundary],
+    provenance: &[effinterp_proto::ProvenanceNode],
+    execution_nodes: &[effinterp_proto::ExecutionNode],
+    causality: Option<&effinterp_proto::CausalityGraph>,
+) -> Result<CollectedEnvironmentBindings, AdapterRefusal> {
+    let mut names = BTreeSet::new();
+    // An alias may expand to a non-Git command and leave no git.* effect.
+    // The external helper search still decides whether that alias runs.
+    if provenance.iter().any(|node| {
+        matches!(
+            &node.kind,
+            effinterp_proto::ProvenanceKind::ModelApplication { model } if model == "git/git@v0"
+        )
+    }) {
+        names.insert("GIT_EXEC_PATH".into());
+    }
+    // Locale facts need the inherited environment without treating those
+    // observations as effects (or sources of command output).
+    for node in provenance {
+        match &node.kind {
+            effinterp_proto::ProvenanceKind::CaseInsensitiveMatch {
+                locale_observation_variables,
+                ..
+            } => names.extend(
+                locale_observation_variables
+                    .iter()
+                    .map(|variable| variable.as_str().to_owned()),
+            ),
+            effinterp_proto::ProvenanceKind::SedPosixModeRequest { execution }
+                if execution_nodes[*execution as usize].realm.is_host() =>
+            {
+                names.insert("POSIXLY_CORRECT".into());
+            }
+            _ => {}
+        }
+    }
+    // A configuration file can hand the runtime's ripgrep `--no-ignore`.
+    if input_selection::native_search_reads_ignore_files(root) {
+        names.insert(input_selection::RIPGREP_CONFIGURATION_VARIABLE.to_owned());
+    }
+    let mut users = host.user_homes.keys().cloned().collect::<BTreeSet<_>>();
+    let mut discloses_environment = false;
+    let mut cache_query_path = host.cache_query_path.is_some();
+    let mut needs_process_identity = host.process_identity.is_some();
+    // Visit only modeled resource fields, never caller-owned native JSON objects.
+    for effect in effects {
+        resource_environment_names(&effect.resource, &mut names);
+        // Git's read-only observer does not inherit the invocation's location
+        // selectors. Bind them before planning filename or state queries.
+        if effect.realm.is_host()
+            && (effect.operation.as_str().starts_with("git.")
+                || effect.attributes.get("tracked_only")
+                    == Some(&effinterp_proto::AttrValue::Bool(true)))
+        {
+            names.extend(
+                effinterp_proto::GIT_REPOSITORY_ENVIRONMENT
+                    .iter()
+                    .chain(effinterp_proto::GIT_UNOBSERVED_REPOSITORY_ENVIRONMENT)
+                    .copied()
+                    .map(str::to_owned),
+            );
+            names.insert("GIT_NO_REPLACE_OBJECTS".into());
+        }
+        // Content selection also needs the supplied configuration and pathspec modes.
+        if effect.realm.is_host() && effect.attributes.contains_key("content_selection") {
+            names.extend(
+                [
+                    "GIT_CONFIG_COUNT",
+                    "GIT_CONFIG_PARAMETERS",
+                    "GIT_LITERAL_PATHSPECS",
+                    "GIT_NOGLOB_PATHSPECS",
+                    "GIT_GLOB_PATHSPECS",
+                    "GIT_ICASE_PATHSPECS",
+                ]
+                .map(str::to_owned),
+            );
+        }
+        // Git pathspec modes determine what a discard reaches.
+        if effect.realm.is_host()
+            && matches!(
+                effect.operation.as_str(),
+                "git.worktree_discard" | "git.worktree_discard_request" | "git.clean_request"
+            )
+        {
+            names.extend(
+                [
+                    "GIT_LITERAL_PATHSPECS",
+                    "GIT_NOGLOB_PATHSPECS",
+                    "GIT_GLOB_PATHSPECS",
+                    "GIT_ICASE_PATHSPECS",
+                ]
+                .map(str::to_owned),
+            );
+        }
+        // A chown to the invoking user takes nothing from them, so the
+        // translation reads who that is.
+        if effect.realm.is_host()
+            && effect.operation.as_str() == "filesystem.metadata"
+            && effect.attributes.get("action")
+                == Some(&effinterp_proto::AttrValue::String("chown".into()))
+        {
+            needs_process_identity = true;
+        }
+        if effect.operation.as_str() == "environment.read"
+            && let effinterp_proto::ResourceExpr::Concrete {
+                identity: effinterp_proto::ResourceIdentity::EnvironmentVariable { name },
+            } = &effect.resource
+        {
+            if name == "PATH"
+                && effect.attributes.get("cache_query_path")
+                    == Some(&effinterp_proto::AttrValue::Bool(true))
+            {
+                cache_query_path = true;
+            } else {
+                names.insert(name.clone());
+            }
+        }
+        discloses_environment |= effect.operation.as_str() == "environment.read"
+            && whole_environment(&effect.resource)
+            && effect.attributes.get("output")
+                == Some(&effinterp_proto::AttrValue::String("stdout".into()));
+    }
+    for boundary in boundaries {
+        if let Some(resource) = &boundary.affected_resource {
+            resource_environment_names(resource, &mut names);
+            // A boundary naming variables (Python's site startup) resolves once they are observed.
+            let variables = match resource {
+                effinterp_proto::ResourceExpr::Union { alternatives } => alternatives.as_slice(),
+                resource => std::slice::from_ref(resource),
+            };
+            for variable in variables {
+                match variable {
+                    effinterp_proto::ResourceExpr::Concrete {
+                        identity: effinterp_proto::ResourceIdentity::EnvironmentVariable { name },
+                    } => {
+                        names.insert(name.clone());
+                    }
+                    // A named user's `~user` resolves once the account's home is observed.
+                    effinterp_proto::ResourceExpr::Concrete {
+                        identity: effinterp_proto::ResourceIdentity::UserHome { user },
+                    } => {
+                        users.insert(user.clone());
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    for node in execution_nodes {
+        needs_process_identity |= node.realm.is_host()
+            && matches!(&node.subject, effinterp_proto::Subject::Exec { argv, .. }
+                if argv.first().is_some_and(|name| matches!(name.rsplit('/').next(), Some("whoami" | "id"))));
+        for resource in node
+            .argv
+            .iter()
+            .chain(node.cwd.iter())
+            .chain(node.environment.values().flatten())
+            .chain(node.streams.stdin_value.iter().map(|value| &value.value))
+        {
+            resource_environment_names(resource, &mut names);
+        }
+        if let Some(input) = &node.input {
+            if let effinterp_proto::ExecutionSelector::Environment { variable } = &input.selector {
+                names.insert(variable.clone());
+            }
+            if let Some(resource) = &input.selected {
+                resource_environment_names(resource, &mut names);
+            }
+            if let effinterp_proto::ExecutionSelection::Search { candidates, .. } = &input.selection
+            {
+                for resource in candidates {
+                    resource_environment_names(resource, &mut names);
+                }
+            }
+        }
+    }
+    if let Some(causality) = causality {
+        for node in &causality.nodes {
+            match &node.occurrence {
+                effinterp_proto::OccurrenceKind::Value { value } => {
+                    resource_environment_names(value, &mut names)
+                }
+                effinterp_proto::OccurrenceKind::ResourceInteraction { resource, .. } => {
+                    resource_environment_names(resource, &mut names)
+                }
+                _ => {}
+            }
+        }
+    }
+    names.extend(host.environment.keys().cloned());
+    // Once a content selection's `GIT_CONFIG_COUNT` is observed, its pairs
+    // say whether the configuration they set leaves the selection observed.
+    if let Some(Some(count)) = host.environment.get("GIT_CONFIG_COUNT") {
+        names.extend(effinterp_proto::git_config_pair_names(count));
+    }
+    if names.len() + users.len() > 256 {
+        return Err(adapter_refusal(
+            root,
+            RefusalKind::EnvironmentLimit,
+            "environment-names",
+        ));
+    }
+    Ok(CollectedEnvironmentBindings {
+        names,
+        users,
+        discloses_environment,
+        cache_query_path,
+        needs_process_identity,
+    })
+}
+
+/// Build the `effinterp-environment-v1` request directly from pre-finalization
+/// walk slices so a mismatched round can be discarded before `finish()`.
+#[allow(clippy::too_many_arguments)]
+fn walked_environment_request(
+    root: &ToolCallInput,
+    ctx: &Ctx,
+    site: &nah_proto::tool::CallSite,
+    host: &ObservedHost,
+    effects: &[effinterp_proto::Effect],
+    boundaries: &[effinterp_proto::Boundary],
+    provenance: &[effinterp_proto::ProvenanceNode],
+    execution_nodes: &[effinterp_proto::ExecutionNode],
+    source_observations: Vec<SourceObservation>,
+) -> Result<Option<ObservationRequest>, AdapterRefusal> {
+    let mut env_queries = crate::observation_request::search_path_env_queries(
+        effects,
+        boundaries,
+        provenance,
+        execution_nodes,
+        site,
+    );
+    if effects
+        .iter()
+        .any(|effect| command_shadow::candidate(effect, ctx.platform()).is_some())
+    {
+        env_queries.push(ObservationQuery::Env {
+            key: command_shadow::PATH_KEY.into(),
+            name: "PATH".into(),
+        });
+    }
+    env_queries.extend(guard_host_facts::temporary_directory_query_from_effects(
+        effects,
+        ctx.platform(),
+    ));
+    let CollectedEnvironmentBindings {
+        names,
+        users,
+        cache_query_path,
+        needs_process_identity,
+        ..
+    } = collect_environment_bindings(
+        root,
+        host,
+        effects,
+        boundaries,
+        provenance,
+        execution_nodes,
+        None,
+    )?;
+    let has_repository_queries = if effects.iter().any(|effect| {
+        effect.realm.is_host()
+            && (effect.operation.as_str() == "filesystem.delete"
+                || effect.attributes.get("recursive")
+                    == Some(&effinterp_proto::AttrValue::Bool(true))
+                || crate::observation_request::subtree_reached_whole_in_effects(effects, effect))
+    }) {
+        let mut existing = Vec::new();
+        for effect in effects {
+            if !effect.realm.is_host() || effect.operation.domain() != "filesystem" {
+                continue;
+            }
+            let resources = crate::observation_request::finite_members(&effect.resource)
+                .unwrap_or_else(|| std::slice::from_ref(&effect.resource));
+            for resource in resources {
+                if let Some((path, _)) = crate::observation_request::observation_bound(resource) {
+                    existing.push(ObservationQuery::Path {
+                        key: String::new(),
+                        requested: path.into_owned(),
+                        cwd_key: crate::observation_request::CWD_KEY.into(),
+                        inspect_descendants: false,
+                        symlink_traversal: nah_proto::observation::SymlinkTraversal::None,
+                        skip_ignored: false,
+                    });
+                }
+            }
+        }
+        existing.extend(source_path_queries(&existing, &source_observations));
+        !guard_host_facts::repository_queries_from_parts(
+            effects,
+            execution_nodes,
+            root,
+            ctx,
+            &existing,
+        )
+        .queries
+        .is_empty()
+    } else {
+        false
+    };
+    let spine = has_repository_queries || !users.is_empty() || needs_process_identity;
+    let mut selected = Vec::new();
+    if spine {
+        selected.push(ObservationQuery::Cwd {
+            key: crate::observation_request::CWD_KEY.into(),
+            requested: site.requested_cwd().clone(),
+        });
+        selected.push(ObservationQuery::Roots {
+            key: crate::observation_request::ROOTS_KEY.into(),
+            cwd_key: crate::observation_request::CWD_KEY.into(),
+        });
+    }
+    selected.extend(env_queries);
+    if needs_process_identity {
+        selected.push(ObservationQuery::ProcessIdentity {
+            key: "effinterp-process-identity".into(),
+        });
+    }
+    if cache_query_path && !names.contains("PATH") {
+        selected.push(ObservationQuery::Env {
+            key: CACHE_QUERY_PATH_KEY.into(),
+            name: "PATH".into(),
+        });
+    }
+    selected.extend(
+        names
+            .into_iter()
+            .enumerate()
+            .map(|(index, name)| ObservationQuery::Env {
+                key: format!("effinterp-env-{index:04}"),
+                name,
+            }),
+    );
+    selected.extend(users.into_iter().enumerate().map(|(index, name)| {
+        ObservationQuery::UserHome {
+            key: format!("effinterp-user-{index:04}"),
+            name,
+        }
+    }));
+    Ok((!selected.is_empty()).then(|| {
+        ObservationRequest::new(
+            nah_proto::ctx::SchemaVersion::V1,
+            "effinterp-environment-v1",
+            selected,
+        )
+        .expect("an env-only or spine-carrying subset of a valid request is valid")
+    }))
+}
+
+/// The files a write names: its one concrete path, or each alternative of a
+/// union of concrete paths, as PowerShell's `$PROFILE` lowers to. Any other
+/// resource names no file whose startup code can be judged here.
+fn written_file_paths(resource: &effinterp_proto::ResourceExpr) -> Vec<&String> {
+    fn file_path(resource: &effinterp_proto::ResourceExpr) -> Option<&String> {
+        match resource {
+            effinterp_proto::ResourceExpr::Concrete {
+                identity: effinterp_proto::ResourceIdentity::FsPath { path },
+            } => Some(path),
+            _ => None,
+        }
+    }
+    match resource {
+        effinterp_proto::ResourceExpr::Union { alternatives } => alternatives
+            .iter()
+            .map(file_path)
+            .collect::<Option<Vec<_>>>()
+            .unwrap_or_default(),
+        resource => file_path(resource).into_iter().collect(),
+    }
+}
+
+fn finish_walked_evidence(walked: WalkedEvidence<'_>) -> Result<EvidencePlan, AdapterRefusal> {
+    let WalkedEvidence {
+        input,
+        ctx,
+        host,
+        budget,
+        sources,
+        host_sources,
+        site,
+        subject,
+        withheld_call,
+        oversize,
+        limits,
+        walked,
+        ..
+    } = walked;
+    let root = input.input();
+    let fail = |code| adapter_refusal(root, RefusalKind::InvalidInput, code);
+    let byte_limit = || adapter_refusal(root, RefusalKind::UnsupportedInput, "input-byte-limit");
+    let build_source = |source: &str, language: SourceLanguage, cwd, context| {
+        source_subject(root, source, language, cwd, context)
+    };
+    let initial_sources = sources.unwrap_or_else(|| host_sources.as_ref().unwrap());
     let parent_writes = match input {
         SelectedInput::Startup { code, .. } => code.source_writes.as_ref(),
         _ => None,
@@ -733,31 +1287,8 @@ pub fn plan_evidence(
     });
     let sources = startup_sources
         .as_ref()
-        .map_or(sources, |sources| sources as &dyn SourceProvider);
-    let observations = budget.observations.clone().unwrap_or_else(|| {
-        std::sync::Arc::new(crate::path_observation::HostPathObservations::new(
-            site.requested_cwd().clone(),
-            budget.deadline.clone(),
-            // The engine bounds its requests three times by this limit: for
-            // what its effects reach, for naming them, and for what a login
-            // shell's startup files reach, so neither of the others can use
-            // up the first.
-            engine.limits().max_observation_requests.saturating_mul(3),
-            budget.listings.clone(),
-        ))
-    });
-    let plan = Arc::new(
-        engine
-            .analyze_with_observations(
-                &subject,
-                Some(&budget.deadline),
-                Some(sources),
-                Some(observations),
-            )
-            .map_err(|_| adapter_refusal(root, RefusalKind::AnalysisFailed, "analysis-failed"))?,
-    );
-    effinterp_proto::validate_plan(&plan)
-        .map_err(|_| adapter_refusal(root, RefusalKind::InvalidGraph, "engine-plan"))?;
+        .map_or(initial_sources, |sources| sources as &dyn SourceProvider);
+    let plan = Arc::new(finish_walked_plan(root, walked)?);
     // Startup code, what a write puts in a startup file, runs at a later
     // program start, so it is kept for the composition root to judge as a
     // call of its own. A profile's code is also planned here, apart from the
@@ -767,9 +1298,10 @@ pub fn plan_evidence(
     let mut git_command_writes = BTreeSet::new();
     let written_context = match &subject {
         effinterp_proto::Subject::Shell { context, .. }
+        | effinterp_proto::Subject::Exec { context, .. }
         | effinterp_proto::Subject::Source { context, .. }
         | effinterp_proto::Subject::ToolCall { context, .. } => context,
-        _ => unreachable!("the bridge selects shell, source or native input"),
+        _ => unreachable!("the bridge selects shell, exec, source or native input"),
     };
     // A later runtime has its own environment. A PATH observed for the
     // current call, for example, says nothing about how it will find tools.
@@ -822,7 +1354,7 @@ pub fn plan_evidence(
             input,
             SelectedInput::Startup { code, .. } if code.self_protection_only()
         ),
-        max_level: engine.limits().max_execution_depth,
+        max_level: limits.max_execution_depth,
     };
     let mut path_observations = crate::path_observation::host_observation_manifest(&plan);
     // Write targets are looked up apart from the engine's own requests on
@@ -832,7 +1364,7 @@ pub fn plan_evidence(
         std::sync::Arc::new(crate::path_observation::HostPathObservations::new(
             site.requested_cwd().clone(),
             budget.deadline.clone(),
-            engine.limits().max_observation_requests.saturating_mul(2),
+            limits.max_observation_requests.saturating_mul(2),
             budget.listings.clone(),
         ))
     });
@@ -852,8 +1384,9 @@ pub fn plan_evidence(
     use nah_proto::labels::host_integrity::{StartupFile, startup_file};
     let mut judged_startup = Vec::new();
     let mut shell_profile_writes = Vec::new();
+    let mut powershell_profile_writes = Vec::new();
     let mut unread_startup_writes = BTreeSet::new();
-    let mut copied_sources = CopiedSourceObservations::new(sources, engine.limits());
+    let mut copied_sources = CopiedSourceObservations::new(sources, &limits);
     for (index, effect) in plan.effects.iter().enumerate() {
         if !matches!(
             effect.operation.as_str(),
@@ -862,181 +1395,185 @@ pub fn plan_evidence(
         {
             continue;
         }
-        let effinterp_proto::ResourceExpr::Concrete {
-            identity: effinterp_proto::ResourceIdentity::FsPath { path },
-        } = &effect.resource
-        else {
-            continue;
-        };
-        // A write through a link lands in the file the host resolves it to,
-        // and a later start may read it under either name, the one the
-        // command opened, which the engine already followed to `path`, or
-        // the one the link reaches: its code is judged in the format of each
-        // startup file it is.
-        let mut names = vec![path.clone()];
-        names.extend(crate::annotate::spelled_path(effect).map(str::to_owned));
-        names.extend(effect.provenance.iter().filter_map(|node| {
-            match &plan.provenance.get(node.0 as usize)?.kind {
-                effinterp_proto::ProvenanceKind::HostObservation {
-                    outcome:
-                        effinterp_proto::ObservationOutcome::Path(effinterp_proto::PathFact {
-                            entry,
-                            followed: effinterp_proto::Fact::Known(target),
-                            ..
-                        }),
-                    ..
-                } if target.path == *path => Some(entry.clone()),
-                _ => None,
-            }
-        }));
-        let mut files = Vec::new();
-        let (write_target, folds_case) =
-            write_target(&mut path_observations, &*target_observations, path, budget);
-        let identity = PathIdentity::new(ctx.platform(), folds_case);
-        match write_target {
-            WriteTarget::Linked(target) => names.push(target),
-            WriteTarget::Spelled => {}
-            // The observation request cap left where the write lands unknown.
-            WriteTarget::Unknown => startup_target_unlocated = true,
-        }
-        if written_config::writes_git_command(&names, path, ctx, identity, effect, sources) {
-            git_command_writes.insert(index);
-        }
-        for command in written_config::autorun_commands(
-            &names,
-            path,
-            ctx,
-            identity,
-            effect,
-            &mut copied_sources,
-        ) {
-            if budget.deadline_exceeded() {
-                return Err(deadline_refusal(root, "effinterp-engine"));
-            }
-            let (subject, hidden) = match command {
-                AutorunCommand::Shell(source) => {
-                    let hidden = has_hidden_characters(&source);
-                    (
-                        effinterp_proto::Subject::Shell {
-                            source,
-                            cwd: None,
-                            context: autorun_context.clone(),
-                        },
-                        hidden,
-                    )
+        // A write to one of several known files (PowerShell's `$PROFILE`
+        // names both the PowerShell 7 and the Windows PowerShell profile)
+        // may land in either, so each is judged as the file it is.
+        for path in written_file_paths(&effect.resource) {
+            // A write through a link lands in the file the host resolves it to,
+            // and a later start may read it under either name, the one the
+            // command opened, which the engine already followed to `path`, or
+            // the one the link reaches: its code is judged in the format of each
+            // startup file it is.
+            let mut names = vec![path.clone()];
+            names.extend(crate::annotate::spelled_path(effect).map(str::to_owned));
+            names.extend(effect.provenance.iter().filter_map(|node| {
+                match &plan.provenance.get(node.0 as usize)?.kind {
+                    effinterp_proto::ProvenanceKind::HostObservation {
+                        outcome:
+                            effinterp_proto::ObservationOutcome::Path(effinterp_proto::PathFact {
+                                entry,
+                                followed: effinterp_proto::Fact::Known(target),
+                                ..
+                            }),
+                        ..
+                    } if target.path == *path => Some(entry.clone()),
+                    _ => None,
                 }
-                AutorunCommand::Exec(argv) => {
-                    let hidden = argv.iter().any(|word| has_hidden_characters(word));
-                    (
-                        effinterp_proto::Subject::Exec {
-                            argv,
-                            cwd: None,
-                            context: autorun_context.clone(),
-                        },
-                        hidden,
-                    )
-                }
-            };
-            // A configured command is a separate future execution. Planning
-            // each in isolation prevents a download in one hook from being
-            // attributed to another hook.
-            let content_plan = plan_written_command(&subject, true, false, sources)?;
-            written_command_plans
-                .entry(index)
-                .or_default()
-                .push(WrittenCommandPlan {
-                    plan: content_plan,
-                    autorun_hidden_characters: Some(hidden),
-                });
-        }
-        for name in &names {
-            if let Ok(target) = nah_proto::ctx::AbsolutePath::new(ctx.platform(), name)
-                && let Some(file) = startup_file(name, &target, ctx.home(), identity)
-                && !files.contains(&file)
-            {
-                files.push(file);
+            }));
+            let mut files = Vec::new();
+            let (write_target, folds_case) =
+                write_target(&mut path_observations, &*target_observations, path, budget);
+            let identity = PathIdentity::new(ctx.platform(), folds_case);
+            match write_target {
+                WriteTarget::Linked(target) => names.push(target),
+                WriteTarget::Spelled => {}
+                // The observation request cap left where the write lands unknown.
+                WriteTarget::Unknown => startup_target_unlocated = true,
             }
-        }
-        let copied = if writer.level == 1
-            && files
-                .iter()
-                .any(|file| matches!(file, StartupFile::ShellProfile { .. }))
-        {
-            copied_sources.copied_content(effect)
-        } else {
-            None
-        };
-        for file in files {
-            // Startup code is judged by its bytes, so a startup file is never
-            // written with content Nah did not read.
-            if oversize {
-                return Err(byte_limit());
+            if written_config::writes_git_command(&names, path, ctx, identity, effect, sources) {
+                git_command_writes.insert(index);
             }
-            judged_startup.push((index, file));
-            let mut code = match writer.written(file, effect, copied.as_deref()) {
-                WrittenStartup::Code(code) => code,
-                WrittenStartup::Inert => continue,
-                // Startup code that writes a startup file it does not spell
-                // out, such as a copy, writes bytes that exist only at that
-                // later start: it may run anything. A direct write of them
-                // leaves its file's code a gap of the projection.
-                WrittenStartup::Unread => {
-                    if effect.attributes.contains_key("written_content")
-                        || effect.attributes.contains_key("written_fragment")
-                        || matches!(input, SelectedInput::Startup { .. })
-                    {
-                        startup_code_unread = true;
-                    } else {
-                        unread_startup_writes.insert(index);
-                    }
-                    continue;
-                }
-            };
-            if matches!(file, StartupFile::ShellProfile { .. }) {
-                shell_profile_writes.push((index, written_startup.len()));
-            }
-            if matches!(
-                file,
-                StartupFile::ShellProfile { .. } | StartupFile::PowerShellProfile
+            for command in written_config::autorun_commands(
+                &names,
+                path,
+                ctx,
+                identity,
+                effect,
+                &mut copied_sources,
             ) {
-                if matches!(file, StartupFile::ShellProfile { .. }) {
-                    code.source_writes = Some(Arc::new(startup_sources::StartupSourceWrites {
-                        plan: Arc::clone(&plan),
-                        profile_write: index,
-                        parent: parent_writes.cloned(),
-                    }));
+                if budget.deadline_exceeded() {
+                    return Err(deadline_refusal(root, "effinterp-engine"));
                 }
-                let profile_sources =
-                    code.source_writes
-                        .as_ref()
-                        .map(|written| startup_sources::StartupSources {
-                            initial: initial_sources,
-                            written,
-                        });
-                let content_plan = plan_written_command(
-                    &startup_subject(&code, profile_context.clone(), &source_subject)?,
-                    code.written_from_request,
-                    matches!(
-                        file,
-                        StartupFile::ShellProfile {
-                            runs_before_prompt: true,
-                            ..
-                        }
-                    ),
-                    profile_sources.as_ref().map_or(
-                        sources as &dyn effinterp_engine::SourceResolver,
-                        |sources| sources,
-                    ),
-                )?;
+                let (subject, hidden) = match command {
+                    AutorunCommand::Shell(source) => {
+                        let hidden = has_hidden_characters(&source);
+                        (
+                            effinterp_proto::Subject::Shell {
+                                source,
+                                cwd: None,
+                                context: autorun_context.clone(),
+                            },
+                            hidden,
+                        )
+                    }
+                    AutorunCommand::Exec(argv) => {
+                        let hidden = argv.iter().any(|word| has_hidden_characters(word));
+                        (
+                            effinterp_proto::Subject::Exec {
+                                argv,
+                                cwd: None,
+                                context: autorun_context.clone(),
+                            },
+                            hidden,
+                        )
+                    }
+                };
+                // A configured command is a separate future execution. Planning
+                // each in isolation prevents a download in one hook from being
+                // attributed to another hook.
+                let content_plan = plan_written_command(&subject, true, false, sources)?;
                 written_command_plans
                     .entry(index)
                     .or_default()
                     .push(WrittenCommandPlan {
                         plan: content_plan,
-                        autorun_hidden_characters: None,
+                        autorun_hidden_characters: Some(hidden),
                     });
             }
-            written_startup.push(code);
+            for name in &names {
+                if let Ok(target) = nah_proto::ctx::AbsolutePath::new(ctx.platform(), name)
+                    && let Some(file) = startup_file(name, &target, ctx.home(), identity)
+                    && !files.contains(&file)
+                {
+                    files.push(file);
+                }
+            }
+            let copied = if writer.level == 1
+                && files
+                    .iter()
+                    .any(|file| matches!(file, StartupFile::ShellProfile { .. }))
+            {
+                copied_sources.copied_content(effect)
+            } else {
+                None
+            };
+            for file in files {
+                // Startup code is judged by its bytes, so a startup file is never
+                // written with content Nah did not read.
+                if oversize {
+                    return Err(byte_limit());
+                }
+                judged_startup.push((index, file));
+                let mut code = match writer.written(file, effect, copied.as_deref()) {
+                    WrittenStartup::Code(code) => code,
+                    WrittenStartup::Inert => continue,
+                    // Startup code that writes a startup file it does not spell
+                    // out, such as a copy, writes bytes that exist only at that
+                    // later start: it may run anything. A direct write of them
+                    // leaves its file's code a gap of the projection.
+                    WrittenStartup::Unread => {
+                        if effect.attributes.contains_key("written_content")
+                            || effect.attributes.contains_key("written_fragment")
+                            || matches!(input, SelectedInput::Startup { .. })
+                        {
+                            startup_code_unread = true;
+                        } else {
+                            unread_startup_writes.insert(index);
+                        }
+                        continue;
+                    }
+                };
+                match file {
+                    StartupFile::ShellProfile { .. } => {
+                        shell_profile_writes.push((index, written_startup.len()));
+                    }
+                    StartupFile::PowerShellProfile => {
+                        powershell_profile_writes.push((index, written_startup.len()));
+                    }
+                    StartupFile::PythonPathConfiguration | StartupFile::PythonCustomize => {}
+                }
+                if matches!(
+                    file,
+                    StartupFile::ShellProfile { .. } | StartupFile::PowerShellProfile
+                ) {
+                    if matches!(file, StartupFile::ShellProfile { .. }) {
+                        code.source_writes = Some(Arc::new(startup_sources::StartupSourceWrites {
+                            plan: Arc::clone(&plan),
+                            profile_write: index,
+                            parent: parent_writes.cloned(),
+                        }));
+                    }
+                    let profile_sources = code.source_writes.as_ref().map(|written| {
+                        startup_sources::StartupSources {
+                            initial: initial_sources,
+                            written,
+                        }
+                    });
+                    let content_plan = plan_written_command(
+                        &startup_subject(&code, profile_context.clone(), &build_source)?,
+                        code.written_from_request,
+                        matches!(
+                            file,
+                            StartupFile::ShellProfile {
+                                runs_before_prompt: true,
+                                ..
+                            }
+                        ),
+                        profile_sources.as_ref().map_or(
+                            sources as &dyn effinterp_engine::SourceResolver,
+                            |sources| sources,
+                        ),
+                    )?;
+                    written_command_plans
+                        .entry(index)
+                        .or_default()
+                        .push(WrittenCommandPlan {
+                            plan: content_plan,
+                            autorun_hidden_characters: None,
+                        });
+                }
+                written_startup.push(code);
+            }
         }
     }
     let (profile_effects, profile_sources): (Vec<_>, Vec<_>) = shell_profile_writes
@@ -1059,6 +1596,16 @@ pub fn plan_evidence(
             .into_iter()
             .map(|index| profile_effects[index]),
     );
+    privileged_command_shadows.extend(powershell_profile_writes.into_iter().filter_map(
+        |(effect, startup)| match &written_startup[startup].program {
+            StartupProgram::Source { source, .. }
+                if command_shadow::powershell_profile_defines_privileged_command(source) =>
+            {
+                Some(effect)
+            }
+            _ => None,
+        },
+    ));
     let git_config_credentials = git_config_credentials(&plan, sources, ctx.platform());
     let source_observations = sources.observations();
     let base = crate::plan_observation_request(&plan, &site);
@@ -1079,7 +1626,7 @@ pub fn plan_evidence(
     queries.extend(worktree_queries);
     queries.extend(git_loss::git_state_queries(&plan, ctx.platform()));
     queries.extend(guard_host_facts::git_hooks_query(&plan));
-    queries.extend(git_content_selection::queries(&plan));
+    queries.extend(git_content_selection::queries(&plan, ctx.platform()));
     let reads = plan.effects.iter().filter(|effect| {
         effect.realm.is_host()
             && matches!(
@@ -1159,34 +1706,6 @@ pub fn plan_evidence(
             .get(input_selection::RIPGREP_CONFIGURATION_VARIABLE)
             .is_some_and(|value| value.as_deref().is_none_or(str::is_empty));
     recursive_read_filters::skip_ignored_directories(&plan, native_search_ignores, &mut queries);
-    let mut names = BTreeSet::new();
-    // An alias may expand to a non-Git command and leave no git.* effect.
-    // The external helper search still decides whether that alias runs.
-    if plan.provenance.iter().any(|node| matches!(&node.kind, effinterp_proto::ProvenanceKind::ModelApplication { model } if model == "git/git@v0")) {
-        names.insert("GIT_EXEC_PATH".into());
-    }
-    // Locale facts need the inherited environment without treating those
-    // observations as effects (or sources of command output).
-    for node in &plan.provenance {
-        match &node.kind {
-            effinterp_proto::ProvenanceKind::CaseInsensitiveMatch {
-                locale_observation_variables,
-                ..
-            } => names.extend(
-                locale_observation_variables
-                    .iter()
-                    .map(|variable| variable.as_str().to_owned()),
-            ),
-            effinterp_proto::ProvenanceKind::SedPosixModeRequest { execution }
-                if plan.execution_graph.nodes[*execution as usize]
-                    .realm
-                    .is_host() =>
-            {
-                names.insert("POSIXLY_CORRECT".into());
-            }
-            _ => {}
-        }
-    }
     let content_grep = plan
         .effects
         .iter()
@@ -1217,183 +1736,34 @@ pub fn plan_evidence(
     queries.extend(roots);
     let programs = guard_host_facts::installed_program_queries(&plan, ctx, &queries);
     queries.extend(programs);
+    let signing_key = listed_key_reads::signing_key_query(&plan, ctx, &queries);
+    queries.extend(signing_key);
     queries.extend(guard_host_facts::initial_archive_member_queries(&plan, ctx));
-    // A configuration file can hand the runtime's ripgrep `--no-ignore`.
-    if native_search {
-        names.insert(input_selection::RIPGREP_CONFIGURATION_VARIABLE.to_owned());
-    }
-    let mut users = host.user_homes.keys().cloned().collect::<BTreeSet<_>>();
-    let mut discloses_environment = false;
-    let mut cache_query_path = host.cache_query_path.is_some();
-    let mut needs_process_identity = host.process_identity.is_some();
-    // Visit only modeled resource fields, never caller-owned native JSON objects.
-    for effect in &plan.effects {
-        resource_environment_names(&effect.resource, &mut names);
-        // Git's read-only observer does not inherit the invocation's location
-        // selectors. Bind them before planning filename or state queries.
-        if effect.realm.is_host()
-            && (effect.operation.as_str().starts_with("git.")
-                || effect.attributes.get("tracked_only")
-                    == Some(&effinterp_proto::AttrValue::Bool(true)))
-        {
-            names.extend(
-                effinterp_proto::GIT_REPOSITORY_ENVIRONMENT
-                    .iter()
-                    .chain(effinterp_proto::GIT_UNOBSERVED_REPOSITORY_ENVIRONMENT)
-                    .copied()
-                    .map(str::to_owned),
-            );
-            names.insert("GIT_NO_REPLACE_OBJECTS".into());
-        }
-        // Content selection also needs the supplied configuration and pathspec modes.
-        if effect.realm.is_host() && effect.attributes.contains_key("content_selection") {
-            names.extend(
-                [
-                    "GIT_CONFIG_COUNT",
-                    "GIT_CONFIG_PARAMETERS",
-                    "GIT_LITERAL_PATHSPECS",
-                    "GIT_NOGLOB_PATHSPECS",
-                    "GIT_GLOB_PATHSPECS",
-                    "GIT_ICASE_PATHSPECS",
-                ]
-                .map(str::to_owned),
-            );
-        }
-        // Git pathspec modes determine what a discard reaches.
-        if effect.realm.is_host()
-            && matches!(
-                effect.operation.as_str(),
-                "git.worktree_discard" | "git.worktree_discard_request" | "git.clean_request"
-            )
-        {
-            names.extend(
-                [
-                    "GIT_LITERAL_PATHSPECS",
-                    "GIT_NOGLOB_PATHSPECS",
-                    "GIT_GLOB_PATHSPECS",
-                    "GIT_ICASE_PATHSPECS",
-                ]
-                .map(str::to_owned),
-            );
-        }
-
-        // A chown to the invoking user takes nothing from them, so the
-        // translation reads who that is.
-        if effect.realm.is_host()
-            && effect.operation.as_str() == "filesystem.metadata"
-            && effect.attributes.get("action")
-                == Some(&effinterp_proto::AttrValue::String("chown".into()))
-        {
-            needs_process_identity = true;
-        }
-        if effect.operation.as_str() == "environment.read"
-            && let effinterp_proto::ResourceExpr::Concrete {
-                identity: effinterp_proto::ResourceIdentity::EnvironmentVariable { name },
-            } = &effect.resource
-        {
-            if name == "PATH"
-                && effect.attributes.get("cache_query_path")
-                    == Some(&effinterp_proto::AttrValue::Bool(true))
-            {
-                cache_query_path = true;
-            } else {
-                names.insert(name.clone());
-            }
-        }
-        discloses_environment |= effect.operation.as_str() == "environment.read"
-            && whole_environment(&effect.resource)
-            && effect.attributes.get("output")
-                == Some(&effinterp_proto::AttrValue::String("stdout".into()));
-    }
-    for boundary in &plan.boundaries {
-        if let Some(resource) = &boundary.affected_resource {
-            resource_environment_names(resource, &mut names);
-            // A boundary naming variables (Python's site startup) resolves once they are observed.
-            let variables = match resource {
-                effinterp_proto::ResourceExpr::Union { alternatives } => alternatives.as_slice(),
-                resource => std::slice::from_ref(resource),
-            };
-            for variable in variables {
-                match variable {
-                    effinterp_proto::ResourceExpr::Concrete {
-                        identity: effinterp_proto::ResourceIdentity::EnvironmentVariable { name },
-                    } => {
-                        names.insert(name.clone());
-                    }
-                    // A named user's `~user` resolves once the account's home is observed.
-                    effinterp_proto::ResourceExpr::Concrete {
-                        identity: effinterp_proto::ResourceIdentity::UserHome { user },
-                    } => {
-                        users.insert(user.clone());
-                    }
-                    _ => {}
-                }
-            }
-        }
-    }
-    for node in &plan.execution_graph.nodes {
-        needs_process_identity |= node.realm.is_host()
-            && matches!(&node.subject, effinterp_proto::Subject::Exec { argv, .. }
-                if argv.first().is_some_and(|name| matches!(name.rsplit('/').next(), Some("whoami" | "id"))));
-        for resource in node
-            .argv
-            .iter()
-            .chain(node.cwd.iter())
-            .chain(node.environment.values().flatten())
-        {
-            resource_environment_names(resource, &mut names);
-        }
-        if let Some(input) = &node.input {
-            if let effinterp_proto::ExecutionSelector::Environment { variable } = &input.selector {
-                names.insert(variable.clone());
-            }
-            if let Some(resource) = &input.selected {
-                resource_environment_names(resource, &mut names);
-            }
-            if let effinterp_proto::ExecutionSelection::Search { candidates, .. } = &input.selection
-            {
-                for resource in candidates {
-                    resource_environment_names(resource, &mut names);
-                }
-            }
-        }
-    }
+    let CollectedEnvironmentBindings {
+        names,
+        users,
+        discloses_environment,
+        cache_query_path,
+        needs_process_identity,
+    } = collect_environment_bindings(
+        root,
+        &host,
+        &plan.effects,
+        &plan.boundaries,
+        &plan.provenance,
+        &plan.execution_graph.nodes,
+        plan.causality.graph.as_ref(),
+    )?;
     if needs_process_identity {
         queries.push(ObservationQuery::ProcessIdentity {
             key: "effinterp-process-identity".into(),
         });
     }
-    if let Some(causality) = &plan.causality.graph {
-        for node in &causality.nodes {
-            match &node.occurrence {
-                effinterp_proto::OccurrenceKind::Value { value } => {
-                    resource_environment_names(value, &mut names)
-                }
-                effinterp_proto::OccurrenceKind::ResourceInteraction { resource, .. } => {
-                    resource_environment_names(resource, &mut names)
-                }
-                _ => {}
-            }
-        }
-    }
-    names.extend(host.environment.keys().cloned());
     if cache_query_path && !names.contains("PATH") {
         queries.push(ObservationQuery::Env {
             key: CACHE_QUERY_PATH_KEY.into(),
             name: "PATH".into(),
         });
-    }
-    // Once a content selection's `GIT_CONFIG_COUNT` is observed, its pairs
-    // say whether the configuration they set leaves the selection observed.
-    if let Some(Some(count)) = host.environment.get("GIT_CONFIG_COUNT") {
-        names.extend(effinterp_proto::git_config_pair_names(count));
-    }
-    if names.len() + users.len() > 256 {
-        return Err(adapter_refusal(
-            root,
-            RefusalKind::EnvironmentLimit,
-            "environment-names",
-        ));
     }
     // Printing the whole environment names none of its variables, so ask which
     // catalogued credentials it would disclose. Only the translation reads the
@@ -1412,7 +1782,7 @@ pub fn plan_evidence(
     }
     // A call that states text is checked for the values of credential-shaped
     // variables it types out.
-    if retyped_credentials::states_text(&plan, withheld_call.as_ref()) {
+    if retyped_credentials::states_text(&plan, root, withheld_call.as_ref()) {
         queries.push(ObservationQuery::CredentialEnvironment {
             key: retyped_credentials::CREDENTIAL_ENVIRONMENT_KEY.into(),
         });
@@ -1572,7 +1942,11 @@ const INPUT_BYTE_LIMIT: usize = 1024 * 1024;
 /// for an unknown tool, nothing about the call is judged at all.
 fn withhold_written_content(call: &mut effinterp_proto::ToolCall) -> bool {
     match call {
-        effinterp_proto::ToolCall::FileWrite(args) => args.content.clear(),
+        effinterp_proto::ToolCall::FileWrite(args) => {
+            if let Some(content) = &mut args.content {
+                content.clear();
+            }
+        }
         effinterp_proto::ToolCall::FileEdit(args) => {
             args.old.clear();
             args.new.clear();
@@ -1810,36 +2184,28 @@ pub fn observed_host(
     plan: &EvidencePlan,
     observation: &Observation,
 ) -> Result<ObservedHost, AdapterRefusal> {
-    bound_observed_host(plan, &plan.request, observation)
+    bound_observed_host(&plan.root, &plan.request, observation)
 }
 
-/// Extract the host like `observed_host`, from an observation of
-/// `plan.environment_request()` instead of the full request.
-pub fn observed_environment(
-    plan: &EvidencePlan,
-    observation: &Observation,
-) -> Result<ObservedHost, AdapterRefusal> {
-    let request = plan.environment_request().ok_or_else(|| {
-        adapter_refusal(
-            &plan.root,
-            RefusalKind::InvalidObservation,
-            "observation-binding",
-        )
-    })?;
-    bound_observed_host(plan, &request, observation)
+fn finish_walked_plan(
+    root: &ToolCallInput,
+    walked: effinterp_engine::WalkedPlan,
+) -> Result<effinterp_proto::Plan, AdapterRefusal> {
+    let plan = walked
+        .finish()
+        .map_err(|_| adapter_refusal(root, RefusalKind::AnalysisFailed, "analysis-failed"))?;
+    effinterp_proto::validate_plan(&plan)
+        .map_err(|_| adapter_refusal(root, RefusalKind::InvalidGraph, "engine-plan"))?;
+    Ok(plan)
 }
 
 fn bound_observed_host(
-    plan: &EvidencePlan,
+    root: &ToolCallInput,
     request: &ObservationRequest,
     observation: &Observation,
 ) -> Result<ObservedHost, AdapterRefusal> {
     observation.bind(request).map_err(|_| {
-        adapter_refusal(
-            &plan.root,
-            RefusalKind::InvalidObservation,
-            "observation-binding",
-        )
+        adapter_refusal(root, RefusalKind::InvalidObservation, "observation-binding")
     })?;
     let mut host = ObservedHost::default();
     let mut bytes = 0;
@@ -1917,7 +2283,7 @@ fn bound_observed_host(
     }
     if bytes > 1024 * 1024 {
         return Err(adapter_refusal(
-            &plan.root,
+            root,
             RefusalKind::EnvironmentLimit,
             "environment-values",
         ));
@@ -1935,6 +2301,7 @@ pub struct Projection<'a> {
     startup_target_unjudged: bool,
     staged_secret_paths: BTreeMap<usize, Vec<String>>,
     committed_environment_staging: BTreeMap<usize, Vec<String>>,
+    listed_key_reads: BTreeSet<usize>,
     retyped_credential: bool,
     lookalike_dependency: lookalike_packages::LookalikeDependency,
     startup_code: bool,
@@ -1986,7 +2353,12 @@ pub fn project_guard_evidence<'a>(
     let mut graph =
         project_invocation_calls(&plan.root, plan.content_withheld(), plan.root_public, &view)
             .map_err(graph_refusal)?;
-    git_content_selection::add_unavailable_gaps(&plan.plan, observation, &mut graph);
+    git_content_selection::add_unavailable_gaps(
+        &plan.plan,
+        observation,
+        &mut graph,
+        ctx.platform(),
+    );
     if let Some(withheld) = &plan.withheld_call
         && retyped_credentials::withheld_past_scan_budget(withheld)
         && let Some(root) = graph
@@ -2005,6 +2377,7 @@ pub fn project_guard_evidence<'a>(
     }
     let mut effects =
         project_effect_facts(&view, observation, plan.root.cwd(), &mut graph, gap_owners);
+    openclaw_plugins_tool::state_openclaw_plugin_switch_off(&plan.root, &mut graph);
     // `plan_evidence` judged each write in the format of every startup file
     // its path observer resolved it to. A write this observation resolves to
     // a startup file it did not judge is startup code left unread.
@@ -2052,6 +2425,7 @@ pub fn project_guard_evidence<'a>(
     );
     let staged_secret_paths = labels.staged_secret_paths();
     let committed_environment_staging = labels.staging_only_committed_environment_files();
+    let listed_key_reads = listed_key_reads::listed_key_reads(&view);
     let observed_labels::ObservedLabels {
         paths,
         directories,
@@ -2062,6 +2436,7 @@ pub fn project_guard_evidence<'a>(
     let access_unknowns = add_access_semantics_gaps(&mut graph, &effects.stated_non_content_access);
     let retyped_credential = retyped_credentials::retypes_credential(
         &plan.plan,
+        &plan.root,
         plan.withheld_call.as_ref(),
         observation,
     );
@@ -2074,6 +2449,7 @@ pub fn project_guard_evidence<'a>(
         startup_target_unjudged,
         staged_secret_paths,
         committed_environment_staging,
+        listed_key_reads,
         retyped_credential,
         lookalike_dependency,
         startup_code: plan.startup_code,
@@ -2145,6 +2521,7 @@ impl Projection<'_> {
             retyped_credential: self.retyped_credential,
             staged_secret_paths: &self.staged_secret_paths,
             committed_environment_staging: &self.committed_environment_staging,
+            listed_key_reads: &self.listed_key_reads,
             lookalike_dependency: self.lookalike_dependency,
             startup_code: self.startup_code,
             view: &self.view,

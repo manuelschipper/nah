@@ -935,6 +935,11 @@ fn install_codex_managed_hook_at(
     lines.push(
         "next: restart open Codex sessions, then run `nah hook codex status` as an agent account to see the last managed decision".to_owned(),
     );
+    lines.push(crate::commands::off_rules_install_line_at(
+        &host
+            .directory
+            .join(crate::managed_mode::MANAGED_RULE_SWITCHES_FILE),
+    ));
     Ok(ManagedReport {
         lines,
         warnings: checked.warnings,

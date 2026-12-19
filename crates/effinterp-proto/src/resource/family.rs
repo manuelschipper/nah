@@ -53,6 +53,7 @@ const FAMILY_DOMAINS: &[(&str, &str, &[&str])] = &[
     ("system", "vol", &["vol"]),
     ("system", "blk", &["blk"]),
     ("system", "host", &["host"]),
+    ("system", "reg", &["reg"]),
 ];
 
 /// Return the selector family token for the typed identity.
@@ -79,6 +80,7 @@ pub fn identity_family(identity: &ResourceIdentity) -> &'static str {
         ResourceIdentity::BlockDevice { .. } => "blk",
         ResourceIdentity::CredentialStore { .. } => "cred",
         ResourceIdentity::HostSystem { .. } => "host",
+        ResourceIdentity::RegistryKey { .. } => "reg",
     }
 }
 

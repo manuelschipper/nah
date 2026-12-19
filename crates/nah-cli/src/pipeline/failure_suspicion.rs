@@ -2,12 +2,13 @@
 //! reads. Healthy analysis, including ordinary uncertainty, keeps its verdict.
 
 use nah_proto::ctx::Ctx;
-use nah_proto::decision::{DecisionCore, Verdict};
+use nah_proto::decision::{BlockCause, DecisionCore, Verdict};
 use nah_proto::effinterp_proto::{AttrValue, Plan, ResourceExpr, ResourceIdentity};
 use nah_proto::labels::credential_file::CredentialFile;
 use nah_proto::labels::home_selection::selects_home_folder;
-use nah_proto::labels::sensitivity::{environment_file, secret_file};
+use nah_proto::labels::sensitivity::{environment_file, secret_file, sensitivity};
 use nah_proto::labels::system_tree::selects_root_or_system_tree;
+use nah_proto::labels::{SelfRule, Sensitivity};
 use nah_proto::tool::ToolCallInput;
 
 use super::{DecisionResult, RecoveryAdvice};
@@ -78,6 +79,7 @@ pub(super) fn block_suspicious_failure(
         result.replace_core(
             DecisionCore::structural_block_with_coverage(
                 result.core().coverage(),
+                BlockCause::UnfinishedCheck,
                 Some(rule),
                 reason,
             )
@@ -186,6 +188,11 @@ fn path_suspicion(
     {
         Some("machine/system-files-modify")
     } else if read
+        && names_nah_signing_key(path, ctx)
+        && enabled(ctx, SelfRule::NahKeyRead.id(), exceeded)
+    {
+        Some(SelfRule::NahKeyRead.id())
+    } else if read
         && environment_file(path, ctx.platform())
         // A PyPI configuration can hold ordinary repository settings.
         && !matches!(
@@ -198,6 +205,18 @@ fn path_suspicion(
     } else {
         None
     }
+}
+
+/// Whether `path` names the key Nah signs its naps with.
+fn names_nah_signing_key(path: &str, ctx: &Ctx) -> bool {
+    let home = ctx.home();
+    let path = path.strip_prefix("~/").map_or_else(
+        || path.to_owned(),
+        |below| format!("{}/{below}", home.as_str()),
+    );
+    nah_proto::ctx::AbsolutePath::new(ctx.platform(), path.as_str()).is_ok_and(|target| {
+        sensitivity(&path, &target, home, ctx.platform(), false) == Sensitivity::NahSigningKey
+    })
 }
 
 /// With no plan, recognize only direct rm, cat and curl calls with plain words.
@@ -415,6 +434,11 @@ mod tests {
         assert_eq!(
             unread_path_suspicion("/home/fixture/project/output.txt", true, false, &enabled),
             None
+        );
+        // A `self` rule has no switch.
+        assert_eq!(
+            unread_path_suspicion("~/.nah/nap.key", true, false, &disabled),
+            Some("self/nah-key-read")
         );
     }
 

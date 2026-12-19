@@ -2,6 +2,7 @@
 
 use oxc_ast::ast::Expression;
 
+use super::local_references::JsLocalReference;
 use crate::js::bindings::Bindings;
 use crate::js::expression_values::unwrap_awaited_expression;
 
@@ -99,6 +100,17 @@ pub(in crate::js) fn resolve_js_api_module(
 ) -> Option<String> {
     match expr {
         Expression::Identifier(id) => {
+            if let Some(local) = bindings.local_reference(id) {
+                return match local {
+                    JsLocalReference::Module(module) => Some(module.clone()),
+                    JsLocalReference::Member(module, member)
+                        if module == "fs" && member == "promises" =>
+                    {
+                        Some("fs/promises".to_string())
+                    }
+                    JsLocalReference::Member(..) | JsLocalReference::Other => None,
+                };
+            }
             let name = id.name.as_str();
             bindings.namespaces.get(name).cloned().or_else(|| {
                 bindings
@@ -112,11 +124,7 @@ pub(in crate::js) fn resolve_js_api_module(
             .loaded_literals
             .get(&(call.span.start, call.span.end))
             .cloned()
-            .or_else(|| {
-                (!bindings.require_shadowed)
-                    .then(|| require_module(expr))
-                    .flatten()
-            }),
+            .or_else(|| bindings.runtime_require_module(expr)),
         Expression::ParenthesizedExpression(p) => resolve_js_api_module(&p.expression, bindings),
         // `(await import('fs')).writeFileSync(...)`: only the awaited import
         // is the module namespace; a bare `import()` is its promise. Other

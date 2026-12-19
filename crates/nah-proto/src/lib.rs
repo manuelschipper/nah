@@ -20,6 +20,7 @@ pub mod effects;
 pub mod grep_search;
 pub mod guard_host;
 pub mod labels;
+pub mod nap_status;
 pub mod observation;
 pub mod runtime;
 pub mod runtime_protection;

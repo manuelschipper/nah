@@ -10,28 +10,45 @@ use super::descriptor_redirections::Redirection;
 use super::{BindEnd, PortBinding, StageSpec, effect_is_owned_by_execution, port_binding};
 
 /// The HTTP client model whose request flow a command follows: curlie passes
-/// curl's options to curl, and Wget shares bindings across both implementations.
+/// curl's options to curl, Wget shares bindings across both implementations,
+/// and HTTPie and xh share one request-item grammar (`models/net/httpie.rs`),
+/// which binds no curl or wget operands.
 pub(crate) fn http_request_client(name: &str) -> Option<&'static str> {
     match name {
         "curl" | "curlie" => Some("curl"),
         "wget" | "wget2" => Some("wget"),
+        "http" | "https" | "xh" | "xhs" => Some("httpie"),
         _ => None,
     }
 }
 
-pub(super) fn stage_http_request_client(
+/// The HTTP client one execution of a stage runs, for the request flow it
+/// raises. The stage's name selects one only for an established program
+/// (`stage_program_name`); a program named by any other path
+/// (`/opt/homebrew/bin/curl`, `"$d/curl"`) is the client whose model the
+/// engine launched for it, since downloaded bytes are a danger wherever the
+/// name points. Nothing here excuses a flow.
+pub(super) fn execution_http_request_client(
     builder: &PlanBuilder,
     spec: &StageSpec,
+    execution: Option<ExecutionNodeRef>,
 ) -> Option<&'static str> {
-    if builder.wget_option_order(spec.execution).is_some() {
+    if builder.wget_option_order(execution).is_some() {
         return Some("wget");
     }
-    spec.name.as_deref().and_then(http_request_client)
+    spec.name
+        .as_deref()
+        .and_then(http_request_client)
+        .or_else(|| {
+            execution
+                .and_then(|execution| builder.launch_name(execution))
+                .and_then(http_request_client)
+        })
 }
 
 /// A request needs a stage for body-file or header operands even with no pipeline.
 pub(super) fn http_request_needs_stage(builder: &PlanBuilder, spec: &StageSpec) -> bool {
-    match stage_http_request_client(builder, spec) {
+    match execution_http_request_client(builder, spec, spec.execution) {
         Some("curl") => {
             let info = curl_flow_info(&spec.words);
             !info.body_read_arguments.is_empty()
@@ -41,10 +58,14 @@ pub(super) fn http_request_needs_stage(builder: &PlanBuilder, spec: &StageSpec) 
                     .iter()
                     .any(|transfer| transfer.upload_arguments.is_some())
         }
-        Some("wget") => wget_flow_info(&spec.words, builder.wget_option_order(spec.execution))
-            .is_some_and(|info| {
-                !info.body_read_arguments.is_empty() || !info.header_arguments.is_empty()
-            }),
+        Some("wget") => wget_flow_info(
+            &spec.words,
+            builder.wget_option_order(spec.execution),
+            builder.os_dialect(),
+        )
+        .is_some_and(|info| {
+            !info.body_read_arguments.is_empty() || !info.header_arguments.is_empty()
+        }),
         _ => false,
     }
 }
@@ -159,6 +180,13 @@ pub(super) fn curl_bindings(
             ));
         }
     }
+    if let Some(assurance) = info.stdin_printed {
+        b.push(port_binding(
+            BindEnd::Port(Port::Stdin),
+            BindEnd::Port(Port::Stdout),
+            assurance,
+        ));
+    }
     for upload in responses.filter(|effect| {
         builder.effect_operation(*effect as usize) == Some("network.upload")
             && matches!(
@@ -271,7 +299,11 @@ pub(super) fn wget_bindings(
     end: u32,
     b: &mut Vec<PortBinding>,
 ) {
-    let Some(mut info) = wget_flow_info(words, builder.wget_option_order(execution)) else {
+    let Some(mut info) = wget_flow_info(
+        words,
+        builder.wget_option_order(execution),
+        builder.os_dialect(),
+    ) else {
         return;
     };
     if let Some(positions) = positions {
@@ -426,8 +458,12 @@ fn curl_info_at(info: &mut crate::models::CurlFlowInfo, positions: &[u32]) {
         &mut info.config_arguments,
         &mut info.output_value_arguments,
         &mut info.local_file_arguments,
+        &mut info.sent_arguments.whole,
     ] {
         at_positions(arguments, positions);
+    }
+    for (argument, _) in &mut info.sent_arguments.before {
+        *argument = positions[*argument as usize];
     }
     for transfer in &mut info.transfers {
         at_positions(&mut transfer.url_arguments, positions);

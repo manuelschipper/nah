@@ -32,7 +32,8 @@ use crate::runtime::{HookWiring, Runtime};
 /// ran, and an account that runs `nah hook <runtime> run --managed` itself
 /// must not rewrite its own session ledger through it.
 pub(crate) fn settle(event: &Value, runtime: Runtime, wiring: HookWiring) {
-    if wiring == HookWiring::Managed && crate::managed_mode::machine_mode().marker().is_none() {
+    let posture = crate::dispatch::MachinePosture::of(crate::managed_mode::machine_mode().as_ref());
+    if !crate::dispatch::post_call_settle_allowed(posture, wiring) {
         return;
     }
     let event = event.clone();
@@ -42,7 +43,7 @@ pub(crate) fn settle(event: &Value, runtime: Runtime, wiring: HookWiring) {
         let Ok(home) = crate::live_state::account_home(platform) else {
             return;
         };
-        let world = world::Live { deadline };
+        let world = world::Live::until(deadline);
         let append_only_memory =
             crate::tamper_evidence::live_append_only_session_memory(&home, platform)
                 .map(super::AppendOnlySessionMemory::at);
@@ -126,10 +127,7 @@ pub(crate) fn settle_in(
             continue;
         };
         let intent = ledger.state.in_flight.remove(position);
-        let outcome = match outcome {
-            Outcome::Ended if intent.file_tool => Outcome::Succeeded,
-            outcome => outcome,
-        };
+        let outcome = effective_outcome(outcome, intent.file_tool);
         let kept: Vec<Change> = intent
             .changes
             .iter()
@@ -154,47 +152,137 @@ pub(crate) fn settle_in(
     rows.into_iter().map(|row| row.record).collect()
 }
 
-/// Whether the disk confirms a change a call proposed, now that it ended.
-fn confirmed(change: &Change, intent: &Intent, outcome: Outcome, world: &dyn World) -> bool {
+/// Normalizes a runtime-reported outcome for a call: a file tool whose
+/// runtime reports only `Ended` (without an exit status) succeeded.
+pub(super) const fn effective_outcome(outcome: Outcome, file_tool: bool) -> Outcome {
+    match outcome {
+        Outcome::Ended if file_tool => Outcome::Succeeded,
+        outcome => outcome,
+    }
+}
+
+/// The change-specific disk facts consulted when confirming a settled call.
+#[derive(Clone, Copy, Debug)]
+pub(super) enum ChangeConfirmation {
+    WroteOrUnlabel {
+        digest_matches: bool,
+    },
+    Launch {
+        scheduled: bool,
+        is_crontab: bool,
+        in_crontab: bool,
+        still_running: bool,
+    },
+    LabelOrFetched {
+        exists: bool,
+        changed: bool,
+    },
+}
+
+/// Pure confirmation decision for one proposed change once its call has ended.
+pub(super) const fn change_confirmed_core(
+    change: ChangeConfirmation,
+    file_tool: bool,
+    background: bool,
+    outcome: Outcome,
+) -> bool {
     // A file tool that failed wrote nothing; a shell command that failed,
     // or whose success its event does not say, may have done part of its
     // work, which the disk shows.
-    if outcome == Outcome::NotRun || outcome == Outcome::Failed && intent.file_tool {
+    if matches!(outcome, Outcome::NotRun) || (matches!(outcome, Outcome::Failed) && file_tool) {
         return false;
     }
     match change {
-        Change::Wrote { path, digest } | Change::Unlabel { path, digest } => {
-            world.digest(path).as_ref() == Some(digest)
-        }
+        ChangeConfirmation::WroteOrUnlabel { digest_matches } => digest_matches,
         // A launch in the foreground ran and ended with the call. One that
         // failed counts only where it is still there to run: a process that
         // names its file, or a crontab entry.
+        ChangeConfirmation::Launch {
+            scheduled,
+            is_crontab,
+            in_crontab,
+            still_running,
+        } => match (outcome, scheduled) {
+            (Outcome::Succeeded, _) => scheduled || background,
+            (_, true) if is_crontab => in_crontab,
+            // A load nothing lists by path counts as done.
+            (_, true) => true,
+            (_, false) => background && still_running,
+        },
+        // A shell command that failed before its write, such as a refused
+        // redirection, left the file as it was.
+        ChangeConfirmation::LabelOrFetched { exists, changed } => {
+            exists && (matches!(outcome, Outcome::Succeeded) || changed)
+        }
+    }
+}
+
+/// Whether the disk confirms a change a call proposed, now that it ended.
+fn confirmed(change: &Change, intent: &Intent, outcome: Outcome, world: &dyn World) -> bool {
+    // Avoid disk probes when the outcome alone rejects the change.
+    if matches!(outcome, Outcome::NotRun)
+        || (matches!(outcome, Outcome::Failed) && intent.file_tool)
+    {
+        return false;
+    }
+    let confirmation = match change {
+        Change::Wrote { path, digest } | Change::Unlabel { path, digest } => {
+            ChangeConfirmation::WroteOrUnlabel {
+                digest_matches: world.digest(path).as_ref() == Some(digest),
+            }
+        }
         Change::Launch {
             path,
             via,
             scheduled,
-        } => match (outcome, scheduled) {
-            (Outcome::Succeeded, _) => *scheduled || intent.background,
-            (_, true) if via == "crontab" => installed_in_crontab(path, world),
-            // A load nothing lists by path counts as done.
-            (_, true) => true,
-            (_, false) => intent.background && still_running(path, world),
-        },
-        // A shell command that failed before its write, such as a refused
-        // redirection, left the file as it was.
+        } => {
+            let is_crontab = via == "crontab";
+            let in_crontab = *scheduled
+                && is_crontab
+                && !matches!(outcome, Outcome::Succeeded)
+                && installed_in_crontab(path, world);
+            let running = !*scheduled
+                && intent.background
+                && !matches!(outcome, Outcome::Succeeded)
+                && still_running(path, world);
+            ChangeConfirmation::Launch {
+                scheduled: *scheduled,
+                is_crontab,
+                in_crontab,
+                still_running: running,
+            }
+        }
         Change::Label { path, found } => {
             let now = file_state(path, world);
-            now.is_some() && (outcome == Outcome::Succeeded || now != *found)
+            ChangeConfirmation::LabelOrFetched {
+                exists: now.is_some(),
+                changed: now != *found,
+            }
         }
-        // A failed clone, download or extraction counts only if it changed
-        // what the path held.
         Change::Fetched {
-            path, tree, found, ..
+            path,
+            tree,
+            pattern,
+            found,
+            ..
         } => {
-            let now = fingerprint(path, *tree, world);
-            now.is_some() && (outcome == Outcome::Succeeded || now != *found)
+            let now = fetched_fingerprint(path, *tree, *pattern, world);
+            ChangeConfirmation::LabelOrFetched {
+                exists: now.is_some(),
+                changed: now != *found,
+            }
         }
-    }
+        // Without its configuration file, only a call that succeeded
+        // counts.
+        Change::RepointedRemote { config, found, .. } => {
+            let now = config.as_deref().and_then(|config| world.digest(config));
+            ChangeConfirmation::LabelOrFetched {
+                exists: config.is_none() || now.is_some(),
+                changed: config.is_some() && now != *found,
+            }
+        }
+    };
+    change_confirmed_core(confirmation, intent.file_tool, intent.background, outcome)
 }
 
 /// What `path` holds, to tell whether a call changed it: a file's digest,
@@ -205,6 +293,22 @@ pub(super) fn fingerprint(path: &str, tree: bool, world: &dyn World) -> Option<S
         return world.digest(path);
     }
     Some(format!("mtime:{}", world.modified_ns(path)?))
+}
+
+/// What a fetched change's path holds before and after its call: for a
+/// pattern, its folder's modification time, which storing a new file there
+/// changes.
+pub(super) fn fetched_fingerprint(
+    path: &str,
+    tree: bool,
+    pattern: bool,
+    world: &dyn World,
+) -> Option<String> {
+    match path.rsplit_once('/').filter(|_| pattern) {
+        Some(("", _)) => fingerprint("/", true, world),
+        Some((folder, _)) => fingerprint(folder, true, world),
+        None => fingerprint(path, tree, world),
+    }
 }
 
 /// A file's digest and modification time, to tell whether a call wrote it,
@@ -229,3 +333,6 @@ pub(super) fn still_running(path: &str, world: &dyn World) -> bool {
 fn installed_in_crontab(path: &str, world: &dyn World) -> bool {
     world.crontab().is_none_or(|crontab| crontab.contains(path))
 }
+
+#[cfg(kani)]
+mod kani_proofs;

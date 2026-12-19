@@ -103,6 +103,7 @@ impl PythonWalker<'_, '_> {
         let entry_import_search = self.import_search.clone();
         let mut joined_import_search: Option<super::imports::PythonImportSearch> = None;
         let mut touched: Vec<String> = Vec::new();
+        let mut touched_seen: HashSet<String> = HashSet::new();
         let mut var_states = Vec::new();
         let mut path_var_states = Vec::new();
         let mut branch_mixed_path_var_states = Vec::new();
@@ -185,11 +186,29 @@ impl PythonWalker<'_, '_> {
                 self.builder.pop_condition();
             }
             if self.capture.is_none() {
+                // Order each arm's touched bindings by source-derived stage order,
+                // then name, so causal stage/edge caps never depend on HashMap order.
+                let mut arm_touched: Vec<(Option<usize>, Option<usize>, String)> = Vec::new();
                 for name in self.flow_vars.keys().chain(entry_flow.keys()) {
-                    if self.flow_vars.get(name) != entry_flow.get(name) && !touched.contains(name) {
-                        touched.push(name.clone());
+                    let after = self.flow_vars.get(name).copied();
+                    let before = entry_flow.get(name).copied();
+                    if after != before && touched_seen.insert(name.clone()) {
+                        arm_touched.push((after, before, name.clone()));
                     }
                 }
+                arm_touched.sort_unstable_by(|left, right| {
+                    (
+                        left.0.unwrap_or(usize::MAX),
+                        left.1.unwrap_or(usize::MAX),
+                        left.2.as_str(),
+                    )
+                        .cmp(&(
+                            right.0.unwrap_or(usize::MAX),
+                            right.1.unwrap_or(usize::MAX),
+                            right.2.as_str(),
+                        ))
+                });
+                touched.extend(arm_touched.into_iter().map(|(_, _, name)| name));
                 flow_states.push(self.flow_vars.clone());
             }
             var_states.push(self.var_scope.clone());

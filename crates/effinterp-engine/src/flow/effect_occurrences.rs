@@ -1,8 +1,8 @@
 use std::collections::BTreeMap;
 
 use effinterp_proto::{
-    Boundary, CausalAssurance, CausalReason, Effect, ExecutionGraph, ExecutionRealm, Modality,
-    OccurrenceId, OccurrenceKind, Port, Subject,
+    Boundary, CausalAssurance, CausalReason, Effect, EffectRef, ExecutionGraph, ExecutionRealm,
+    Modality, OccurrenceId, OccurrenceKind, Port, Subject,
 };
 
 use super::causal_graph::{CausalGraphBuilder, occurrence_origin, occurrence_port_key};
@@ -16,6 +16,8 @@ pub(super) struct EffectOccurrences {
 }
 
 /// Keep graph-limit refusals in their original effect slots so stage bindings stay indexed.
+/// Each interaction names its effect's slot, which is its index in the final
+/// plan's `effects`: the builder publishes this list unreordered.
 pub(super) fn record_effect_occurrences(
     graph: &mut CausalGraphBuilder<'_>,
     subject: &Subject,
@@ -41,6 +43,7 @@ pub(super) fn record_effect_occurrences(
             span,
             format!("resource_interaction:{}", effect.operation.0),
             OccurrenceKind::ResourceInteraction {
+                effect: EffectRef(index as u32),
                 operation: effect.operation.clone(),
                 resource: effect.resource.clone(),
                 attributes: effect.attributes.clone(),

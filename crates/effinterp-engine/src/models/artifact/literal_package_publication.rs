@@ -232,7 +232,7 @@ pub(in crate::models) fn literal_package_dispatch(
     let command = ctx
         .argv
         .first()
-        .and_then(dispatch_program_name)
+        .and_then(|word| dispatch_program_name(word, ctx.os_dialect(builder)))
         .unwrap_or("");
     let Some(ecosystem) = ecosystem(command) else {
         return false;
@@ -1079,7 +1079,11 @@ pub(in crate::models) fn literal_package_dispatch(
 struct LiteralPackagePublication;
 
 fn package_publication_selected(argv: &[Word]) -> bool {
-    let command = argv.first().and_then(dispatch_program_name);
+    // A model's binding hooks see only argv, so a spelled path is judged by
+    // the POSIX program directories, without the host's own additions.
+    let command = argv
+        .first()
+        .and_then(|word| dispatch_program_name(word, effinterp_proto::OsDialect::Unknown));
     let sub = argv.get(1).and_then(Word::as_literal);
     (command == Some("gem") && matches!(gem_publication_head(argv), Some(GemHead::Command(..))))
         || command.is_some_and(|command| publication_head(command, argv).is_some())

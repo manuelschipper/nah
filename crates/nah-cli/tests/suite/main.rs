@@ -45,6 +45,7 @@ mod pi_adapter;
 mod pi_installation;
 mod post_call_runtimes;
 mod retired_runtimes;
+mod rule_advice;
 mod secrets;
 mod self_protection;
 mod session_memory;

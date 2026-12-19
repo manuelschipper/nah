@@ -26,10 +26,11 @@ pub use {
 pub use {
     bridge::startup_code::{StartupCode, StartupProgram},
     bridge::{
-        AdapterRefusal, DependencyLookalike, EvidenceBudget, GapOwner,
-        INSTALLED_PROGRAM_KEY_PREFIX, ObservedHost, Projection, RefusalKind, SelectedInput,
-        ShippedGuardPolicy, SourceLanguage, dependency_lookalikes, names_pathspec,
-        observed_environment, observed_host, plan_evidence, project_guard_evidence,
+        AdapterRefusal, CodexWindowsShellHost, CodexWindowsShellLaunch, DependencyLookalike,
+        EvidenceBudget, GapOwner, INSTALLED_PROGRAM_KEY_PREFIX, ObservedEnvValue, ObservedHost,
+        Projection, REPLAY_EVIDENCE_BUDGET, RefusalKind, SelectedInput, ShippedGuardPolicy,
+        SourceLanguage, WalkedEvidence, dependency_lookalikes, observed_host, plan_evidence,
+        project_guard_evidence, resolve_codex_windows_shell_launches, walk_evidence,
     },
     source_observation::{
         DeclaredSource, DeclaredSourceObservations, SourceObservation, SourceProvider,
@@ -45,10 +46,10 @@ pub use effinterp_engine::program_roles::{
 };
 
 pub use effinterp_engine::{
-    AnalysisLimits, ArchiveInventory, ArchiveMember, DEFERRED_LAUNCH_MODEL, DETACHED_LAUNCH_MODEL,
-    InvocationDeadline, ObservationBudget, ObservationResolver, ShellCommandOrder,
-    archive_member_plan, bash_initial_syntax_error, literal_kill_pid, positive_pid,
-    read_archive_inventory, resolved_symlink_target, sed_substitution, shell_commands_in_walk_cuts,
-    shell_disowned_commands, shell_reported_background_pid, systemd_private_tmp_value,
-    systemd_timer_service,
+    ANALYSIS_STACK_BYTES, AnalysisLimits, ArchiveInventory, ArchiveMember, DEFERRED_LAUNCH_MODEL,
+    DETACHED_LAUNCH_MODEL, InvocationDeadline, ObservationBudget, ObservationResolver,
+    ShellCommandOrder, archive_member_plan, bash_initial_syntax_error, literal_kill_pid,
+    positive_pid, read_archive_inventory, resolved_symlink_target, sed_substitution,
+    shell_commands_in_walk_cuts, shell_disowned_commands, shell_reported_background_pid,
+    systemd_private_tmp_value, systemd_timer_service,
 };

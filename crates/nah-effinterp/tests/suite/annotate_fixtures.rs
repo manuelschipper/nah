@@ -181,6 +181,8 @@ impl AnnotationFixture {
                     },
                     ObservationQuery::CommittedFiles { .. } => ObservationValue::CommittedFiles {
                         paths: Default::default(),
+                        worktree_credential_free: Default::default(),
+                        index_credential_free: Default::default(),
                     },
                     ObservationQuery::GrepNonMatching { .. } => {
                         ObservationValue::GrepNonMatching { paths: Vec::new() }
@@ -338,7 +340,7 @@ fn planned_link_targets_supply_credential_labels_with_unavailable_engine_metadat
             serde_json::json!({"command": format!("ln -s ../{filename} links/alias && cat links/alias")}),
             "/repo", None,
         ).unwrap();
-        let budget = EvidenceBudget::after(std::time::Duration::from_secs(30))
+        let budget = EvidenceBudget::after(nah_effinterp::REPLAY_EVIDENCE_BUDGET)
             .with_observations(std::sync::Arc::new(UnobservedPaths));
         let plan = plan_evidence(
             SelectedInput::Shell(&input),

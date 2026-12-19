@@ -10,7 +10,7 @@
 use crate::word::Word;
 use effinterp_proto::ByteSpan;
 
-use super::lex::{self, RedirKind, Seg, WordTok};
+use super::lex::{self, Seg, WordTok};
 use super::parse::{self, ShellGroupKind, ShellItem, ShellSimpleCommand};
 
 /// Bound on recursion into nested groups while reading a loop body.
@@ -24,23 +24,7 @@ pub fn shell_reported_background_pid(source: &str) -> Option<ByteSpan> {
     };
     let started = simple_background(start)?;
     let report = simple_foreground(report)?;
-    if !report.redirs.is_empty()
-        || started.redirs.iter().any(|redir| {
-            redir.named_fd.is_some()
-                || match redir.kind {
-                    RedirKind::Dup => redir.dup.is_none(),
-                    RedirKind::Out | RedirKind::Append | RedirKind::ReadWrite => {
-                        redir.target.as_ref().is_none_or(|target| {
-                            target.segs.iter().any(|segment| {
-                                !matches!(segment, Seg::Literal { text, quoted }
-                                    if *quoted || !text.contains(['*', '?', '[', '{', '~']))
-                            })
-                        })
-                    }
-                    _ => false,
-                }
-        })
-    {
+    if !report.redirs.is_empty() || !super::job_values::fixed_output_redirections(started) {
         return None;
     }
     let (head, arguments) = report.words.split_first()?;
@@ -390,19 +374,7 @@ pub(super) fn command_status(cmd: &ShellSimpleCommand) -> Option<bool> {
     // the shell expands; `test -n ""` tests the empty string.
     let rest = rest
         .iter()
-        .map(|word| {
-            word.segs
-                .iter()
-                .map(|segment| match segment {
-                    Seg::Literal { text, quoted }
-                        if *quoted || !text.contains(['*', '?', '[', '{', '~']) =>
-                    {
-                        Some(text.as_str())
-                    }
-                    _ => None,
-                })
-                .collect::<Option<String>>()
-        })
+        .map(|word| super::fixed_literal_word_text(word, super::WordExpansions::COMMAND_WORD))
         .collect::<Option<Vec<_>>>()?;
     let rest = rest.as_slice();
     match head.as_str() {
@@ -477,6 +449,32 @@ pub(super) fn expanded_test_status(
         }
         _ => None,
     }
+}
+
+/// The name a lone `[ -v NAME ]`, `test -v NAME` or `[[ -v NAME ]]` tests
+/// for being set, where NAME is fixed text naming a variable. bash and zsh
+/// test whether the variable is set; a shell without `-v` (dash) fails the
+/// test, so only a finding that the name is unset decides it the same way
+/// in every shell. A `!` before `-v` is not read, since such a shell fails
+/// the negated test too.
+pub(super) fn variable_set_test_name(cmd: &ShellSimpleCommand) -> Option<String> {
+    if !cmd.assignments.is_empty() || !cmd.redirs.is_empty() {
+        return None;
+    }
+    let (head, rest) = cmd.words.split_first()?;
+    let head = parse::unquoted_literal_text(head)?;
+    let rest = rest
+        .iter()
+        .map(|word| super::fixed_literal_word_text(word, super::WordExpansions::COMMAND_WORD))
+        .collect::<Option<Vec<_>>>()?;
+    let name = match (head.as_str(), rest.as_slice()) {
+        ("[", [option, name, closer]) if option == "-v" && closer == "]" => name,
+        ("test" | "[[", [option, name]) if option == "-v" => name,
+        _ => return None,
+    };
+    let mut chars = name.chars();
+    (chars.next().is_some_and(lex::is_name_start) && chars.all(lex::is_name_char))
+        .then(|| name.clone())
 }
 
 /// The status of `test` over fixed operands, by the POSIX rules for one to

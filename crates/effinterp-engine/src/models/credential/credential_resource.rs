@@ -88,3 +88,15 @@ pub(super) fn named_secret_targets(
         })
         .collect()
 }
+
+/// The item a read selects, or its whole store when part of the selector is
+/// symbolic: whichever item such a selector names, it is one of that store's.
+pub(super) fn selected_item_or_store(
+    provider: &str,
+    store: Option<&Word>,
+    item: &Word,
+) -> ResourceExpr {
+    let store = store.filter(|word| word.as_literal().is_some_and(|text| !text.is_empty()));
+    let item = Some(item).filter(|word| word.as_literal().is_some_and(|text| !text.is_empty()));
+    credential_resource(provider, store, item)
+}

@@ -186,7 +186,9 @@ fn module_summary(
         builder.note_deadline();
         return None;
     }
-    let summary = crate::module_summaries(
+    // The summary's walks run on top of this analysis's stack, so they hold
+    // units of its nesting budget.
+    let summary = crate::module_summary::module_summaries_within_nesting(
         &dependency.source,
         dependency.lang,
         &dependency.path,
@@ -194,6 +196,7 @@ fn module_summary(
             key: dependency.path.clone(),
         },
         &SummaryBudget::new(nest.limits.to_map()[SummaryBudget::limit_name(dependency.lang)]),
+        nest.budget.nesting(),
     );
     // Summary inference is not interruptible; work that crossed the deadline
     // is discarded rather than presented as a finished composition.
@@ -202,6 +205,13 @@ fn module_summary(
         return None;
     }
     let summary = Rc::new(summary);
+    // A summary cut short by the budget left part of the module unread: a
+    // nesting-limit refusal. It is not kept, since a later call with more
+    // room may read the module whole.
+    if crate::module_summary::stopped_at_nesting_budget(&summary) {
+        builder.note_nesting_limit();
+        return Some(summary);
+    }
     nest.dependency_calls
         .summaries
         .borrow_mut()

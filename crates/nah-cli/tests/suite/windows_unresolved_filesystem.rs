@@ -117,6 +117,8 @@ fn observed(request: &ObservationRequest) -> Observation {
                 },
                 ObservationQuery::CommittedFiles { .. } => ObservationValue::CommittedFiles {
                     paths: Default::default(),
+                    worktree_credential_free: Default::default(),
+                    index_credential_free: Default::default(),
                 },
                 ObservationQuery::GrepNonMatching { .. } => {
                     ObservationValue::GrepNonMatching { paths: Vec::new() }

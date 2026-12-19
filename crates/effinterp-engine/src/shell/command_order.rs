@@ -17,6 +17,8 @@ pub struct ShellCommandOrder {
     completions: Vec<CommandCompletion>,
     /// Commands whose dispatch needs evidence from the execution plan.
     pub computed_commands: Vec<effinterp_proto::ByteSpan>,
+    /// Lone commands at the top level of the script, in source order.
+    top_level_commands: Vec<effinterp_proto::ByteSpan>,
 }
 
 struct CommandCompletion {
@@ -28,6 +30,15 @@ struct CommandCompletion {
     item_end: u32,
 }
 
+/// Whether the script negates a status (`! cmd`). A negated command or
+/// compound command inverts the status of its whole body, which the
+/// syntax-only proofs do not model, so they leave such a script out.
+fn negates_status(toks: &[Tok]) -> bool {
+    toks.iter().any(|token| {
+        matches!(token, Tok::Word(word) if parse::unquoted_literal_text(word).as_deref() == Some("!"))
+    })
+}
+
 impl ShellCommandOrder {
     /// Whether a successful first command is required to reach the later one.
     pub fn success_precedes(
@@ -37,11 +48,36 @@ impl ShellCommandOrder {
     ) -> bool {
         let lexed = lex::lex(source);
         lexed.error.is_none()
-            && !lexed.toks.iter().any(|token| {
-                matches!(token, Tok::Word(word) if parse::unquoted_literal_text(word).as_deref() == Some("!"))
-            })
+            && !negates_status(&lexed.toks)
             && super::control::requires_success_before(
-                source, &parse::parse_shell_items(&lexed.toks, source.len() as u32), first, later,
+                source,
+                &parse::parse_shell_items(&lexed.toks, source.len() as u32),
+                first,
+                later,
+            )
+    }
+
+    /// Whether no path the script spells to the later command passes
+    /// through a successful first command, so the later one runs only where
+    /// the first did not run or failed (`a && first || later`). It reads
+    /// the spelled structure even where the script sources, `eval`s or
+    /// traps code it does not read. A pipeline's last stage does not decide
+    /// its status under `pipefail`, so a caller needs a script without
+    /// pipes (`pipes`) before it reads the first command's failure as the
+    /// pipeline's.
+    pub fn success_excludes(
+        source: &str,
+        first: effinterp_proto::ByteSpan,
+        later: effinterp_proto::ByteSpan,
+    ) -> bool {
+        let lexed = lex::lex(source);
+        lexed.error.is_none()
+            && !negates_status(&lexed.toks)
+            && super::control::success_excludes(
+                source,
+                &parse::parse_shell_items(&lexed.toks, source.len() as u32),
+                first,
+                later,
             )
     }
 
@@ -58,11 +94,9 @@ impl ShellCommandOrder {
             return false;
         }
         let items = parse::parse_shell_items(&lexed.toks, source.len() as u32);
-        // A negated compound command can invert the status of its whole
-        // body. Leave negation outside this syntax-only proof.
-        if !lexed.toks.iter().any(|token| {
-            matches!(token, Tok::Word(word) if parse::unquoted_literal_text(word).as_deref() == Some("!"))
-        }) && super::control::requires_success_before(source, &items, clone, change) {
+        if !negates_status(&lexed.toks)
+            && super::control::requires_success_before(source, &items, clone, change)
+        {
             return true;
         }
         fn simple(
@@ -201,6 +235,21 @@ impl ShellCommandOrder {
         )
     }
 
+    /// The span of the lone command at the top level of the script that
+    /// spans `position`, such as the target of one of its redirections: one
+    /// outside every group, subshell, pipeline, loop and function body. It is
+    /// the span [`Self::success_precedes`] takes for that command.
+    pub fn top_level_command_at(&self, position: u32) -> Option<effinterp_proto::ByteSpan> {
+        let index = self
+            .top_level_commands
+            .partition_point(|span| span.start <= position)
+            .checked_sub(1)?;
+        self.top_level_commands
+            .get(index)
+            .filter(|span| position < span.end)
+            .copied()
+    }
+
     pub fn note_deferred_at(&mut self, start: u32) {
         self.first_deferred = Some(self.first_deferred.map_or(start, |first| first.min(start)));
         self.may_repeat_or_defer = true;
@@ -225,6 +274,14 @@ impl ShellCommandOrder {
         }));
         let items = parse::parse_shell_items(&lexed.toks, end);
         for item in &items {
+            if let ShellItem::Pipeline { cmds, .. } = item
+                && let [cmd] = cmds.as_slice()
+            {
+                order.top_level_commands.push(effinterp_proto::ByteSpan {
+                    start: cmd.span.start,
+                    end: cmd.span.end,
+                });
+            }
             let item = std::slice::from_ref(item);
             let item_end = parse::shell_items_span(item).map_or(0, |span| span.end);
             order.visit(item, &lexed.toks, Some(0), item_end, false)?;

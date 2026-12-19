@@ -1,26 +1,25 @@
-//! Shared runtime-hook input normalization over the `nah decide` seam, and
-//! the adapters' pre-call decisions and session-memory settlement.
+//! Shared runtime-hook input normalization, and the adapters' pre-call
+//! decisions, on the path `nah decide` shares, and session-memory settlement.
 
 use std::io::{Read, Write};
 
 use nah_proto::ctx::{Guard, SchemaVersion};
-use nah_proto::decision::{DecisionOutput, ExitCode, GuardAttribution, Verdict};
+use nah_proto::decision::{DecisionCore, GuardAttribution, RuleKind, Verdict};
+use nah_proto::labels::SelfRule;
 use nah_proto::tool::ToolCallInput;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
-use crate::dispatch::{current_timestamp_rfc3339, decision_id, run_decide_for_runtime};
+use crate::dispatch::{current_timestamp_rfc3339, decide_call_for_runtime, decision_id};
 use crate::operator_hint::OperatorHint;
+use crate::rule_advice::CustomRuleAdvice;
 use crate::runtime::{FailurePolicy, HookWiring, Runtime};
 use crate::{
     adapter_fields::runtime_field_names_covered, code_input::CodeInput, guard_knowledge,
     live_state, records,
 };
 
-/// Why a call was delegated when Nah could not finish evaluating it; see
-/// [`delegated_failure_message`].
-pub(crate) const DELEGATED_FAILURE: &str = "could not finish safety evaluation";
 pub(crate) const BLOCK_FAILURE_MESSAGE: &str =
     "nah · evaluation was incomplete; this call was blocked";
 
@@ -81,14 +80,15 @@ pub(crate) enum HookOutcome {
 }
 
 pub(crate) struct HookDecision {
-    output: DecisionOutput,
+    core: DecisionCore,
+    id: String,
     evaluation_failed: bool,
-    warns_delegated_failure: bool,
-    command_walk_limited: bool,
     fail_closed_block: bool,
     /// Whether the decision log holds this decision, so its messages may
     /// name its ID.
     recorded: bool,
+    /// The operator's own advice, from the state the call was decided under.
+    custom_advice: CustomRuleAdvice,
     /// The call's `.nah/project.toml`, read only to name rule-on commands for
     /// the 1.x guards it enabled; see [`once_report`].
     ignored_project_file: Option<std::path::PathBuf>,
@@ -96,62 +96,30 @@ pub(crate) struct HookDecision {
 
 impl HookDecision {
     pub(crate) const fn verdict(&self) -> Verdict {
-        self.output.verdict()
-    }
-
-    /// Whether this delegate shows the runtime [`Self::delegated_failure_message`]:
-    /// Nah could not finish evaluating the call, and what it evaluated shows
-    /// guarded evidence or the decision log could not record it. Otherwise
-    /// the decision log alone records it.
-    pub(crate) const fn warns_delegated_failure(&self) -> bool {
-        self.warns_delegated_failure
+        self.core.verdict()
     }
 
     pub(crate) const fn guard_block_incomplete(&self) -> bool {
         self.evaluation_failed && !self.fail_closed_block
     }
 
-    pub(crate) fn delegated_failure_message(&self) -> String {
-        let cause = if self.command_walk_limited {
-            crate::pipeline::RecoveryAdvice::SplitCommand.message()
-        } else {
-            DELEGATED_FAILURE
-        };
-        delegated_failure_message(cause, self.recorded_id())
-    }
-
     /// The decision's ID when the decision log holds its record.
     fn recorded_id(&self) -> Option<&str> {
-        self.recorded.then(|| self.output.id())
-    }
-
-    pub(crate) fn plugin_reply(&self) -> Value {
-        let blocked = self.verdict() == Verdict::Block;
-        // A plugin shows `reason` as a warning when `evaluation_failed` is
-        // set, so a delegate that does not warn leaves it unset.
-        let warned = if blocked {
-            self.evaluation_failed
-        } else {
-            self.warns_delegated_failure
-        };
-        let mut output = json!({"block":blocked,"evaluation_failed":warned});
-        if blocked {
-            output["reason"] = json!(feedback(self));
-        } else if warned {
-            output["reason"] = json!(self.delegated_failure_message());
-        }
-        output
+        self.recorded.then_some(self.id.as_str())
     }
 
     /// Adds the project-file notice for plugins that pass it to the agent.
     pub(crate) fn noting_plugin_reply(&self) -> Value {
-        let mut output = self.plugin_reply();
         let notice = once_report(self);
         if self.verdict() == Verdict::Block {
-            if notice.is_some() {
-                output["reason"] = json!(block_reason(self, notice.as_deref()));
-            }
-        } else if let Some(notice) = notice {
+            return json!({
+                "block": true,
+                "evaluation_failed": self.evaluation_failed,
+                "reason": block_reason(self, notice.as_deref()),
+            });
+        }
+        let mut output = delegated_plugin_reply();
+        if let Some(notice) = notice {
             output["note"] = json!(notice);
         }
         output
@@ -171,6 +139,26 @@ pub(crate) fn decide<R: Read, E: Write>(
     project_dir: Option<&str>,
     failure_policy: FailurePolicy,
 ) -> HookOutcome {
+    decide_for_platform(
+        stdin,
+        stderr,
+        runtime,
+        wiring,
+        project_dir,
+        failure_policy,
+        live_state::host_platform(),
+    )
+}
+
+pub(crate) fn decide_for_platform<R: Read, E: Write>(
+    stdin: &mut R,
+    stderr: &mut E,
+    runtime: Runtime,
+    wiring: HookWiring,
+    project_dir: Option<&str>,
+    failure_policy: FailurePolicy,
+    platform: nah_proto::ctx::Platform,
+) -> HookOutcome {
     let input = match read_event::<_, HookInput>(stdin, "hook_event_name", "PreToolUse") {
         Ok(Some(input)) => input,
         Ok(None) => return HookOutcome::IrrelevantEvent,
@@ -188,7 +176,11 @@ pub(crate) fn decide<R: Read, E: Write>(
         }
         Err(_) => return HookOutcome::MalformedInput,
     };
-    let code = powershell_code(runtime, &request);
+    let code = match runtime {
+        Runtime::Claude => powershell_code(runtime, &request),
+        Runtime::Codex => crate::codex_adapter::windows_shell_code(&request, platform),
+        _ => None,
+    };
     decide_input(
         (request, code.as_ref()),
         stderr,
@@ -211,17 +203,23 @@ pub(crate) fn powershell_code(runtime: Runtime, request: &ToolCallInput) -> Opti
 }
 
 /// The tool call of a runtime whose hook sends canonical tool names, such as
-/// Claude Code and Codex, which `decide` hands to the pipeline unchanged.
+/// Claude Code and Codex, which `decide` hands to the pipeline. Only the
+/// runtime tools [`lower_own_tool`] names are renamed, to the canonical call
+/// that does what they do.
 pub(crate) fn normalize_call(
     runtime: Runtime,
     tool_name: String,
-    mut tool_input: Value,
+    tool_input: Value,
     cwd: String,
     session_id: Option<String>,
 ) -> Result<ToolCallInput, String> {
     let normalization_complete =
         runtime_field_names_covered(runtime.cli_name(), &tool_name, &tool_input);
     let original_input = tool_input.clone();
+    let (tool_name, mut tool_input) = match lower_own_tool(runtime, &tool_name, &tool_input) {
+        Some((tool, input)) => (tool.to_owned(), input),
+        None => (tool_name, tool_input),
+    };
     // Claude Code runs its search as ripgrep without `--no-ignore`, so it
     // opens nothing an ignore file names. The call itself cannot say so.
     if let (Runtime::Claude, "Grep", Some(object)) =
@@ -233,6 +231,36 @@ pub(crate) fn normalize_call(
         Ok(request) if normalization_complete && *request.input() == original_input => Ok(request),
         Ok(request) => Ok(request.with_original_input(original_input, normalization_complete)),
         Err(error) => Err(error.to_string()),
+    }
+}
+
+/// A Claude Code or Codex tool that does what a canonical tool does, as that
+/// canonical call; `None` keeps the call as the runtime sent it, which a tool
+/// nah has no model for, or a malformed input, becomes.
+fn lower_own_tool(
+    runtime: Runtime,
+    tool_name: &str,
+    tool_input: &Value,
+) -> Option<(&'static str, Value)> {
+    let string = |name: &str| tool_input.get(name).and_then(Value::as_str);
+    let path = |name: &str| string(name).filter(|path| !path.is_empty());
+    match (runtime, tool_name) {
+        // Claude Code's `Monitor` (2.1.x; 2.1.337 sends it) runs `command` in
+        // the shell its `Bash` tool uses and streams each output line back. A
+        // `ws` watch opens a WebSocket instead and stays opaque.
+        (Runtime::Claude, "Monitor") => Some(("Bash", json!({"command": string("command")?}))),
+        // Claude Code 2.1.337's `NotebookEdit` replaces, inserts or deletes
+        // one cell of an existing `.ipynb` and writes the whole notebook back,
+        // so the call states the file and the cell's text but not the
+        // notebook's resulting bytes.
+        (Runtime::Claude, "NotebookEdit") => Some((
+            "FileRewrite",
+            json!({"file_path": path("notebook_path")?, "added_text": string("new_source")?}),
+        )),
+        // Codex 0.172.0's `view_image` reads a local image file and attaches
+        // it to the conversation; `detail` only sets its resolution.
+        (Runtime::Codex, "view_image") => Some(("Read", json!({"file_path": path("path")?}))),
+        _ => None,
     }
 }
 
@@ -265,40 +293,30 @@ pub(crate) fn decide_input<'a, E: Write>(
 ) -> HookOutcome {
     let (request, code) = request.into().into_parts();
     let request = serde_json::to_vec(&request).expect("validated tool input serializes");
-    let mut decision_bytes = Vec::new();
-    let outcome = run_decide_for_runtime(
+    let outcome = decide_call_for_runtime(
         &mut request.as_slice(),
-        &mut decision_bytes,
         stderr,
         Some(runtime),
         wiring,
         failure_policy,
         code,
     );
-    if outcome.code == ExitCode::UNAVAILABLE.value() {
-        // `nah decide` reports no decision body when it cannot decide at all.
+    let Some(decided) = outcome.decided else {
         return HookOutcome::EvaluationUnavailable(if outcome.operator_required_unavailable {
             IntegrationUnavailable::InternalEvaluation
         } else {
             IntegrationUnavailable::Evaluation
         });
-    }
-    match serde_json::from_slice::<DecisionOutput>(&decision_bytes) {
-        Ok(decision) if outcome.code == ExitCode::from(decision.verdict()).value() => {
-            HookOutcome::Decision(HookDecision {
-                output: decision,
-                evaluation_failed: outcome.evaluation_failed,
-                warns_delegated_failure: outcome.warns_delegated_failure,
-                command_walk_limited: outcome.command_walk_limited,
-                fail_closed_block: outcome.fail_closed_block,
-                recorded: outcome.recorded,
-                ignored_project_file: outcome.ignored_project_file,
-            })
-        }
-        // A decision whose verdict disagrees with the exit status, or that does
-        // not decode, is as unusable as no decision.
-        Ok(_) | Err(_) => HookOutcome::EvaluationUnavailable(IntegrationUnavailable::Evaluation),
-    }
+    };
+    HookOutcome::Decision(HookDecision {
+        core: decided.core,
+        id: decided.id,
+        evaluation_failed: outcome.evaluation_failed,
+        fail_closed_block: outcome.fail_closed_block,
+        recorded: outcome.recorded,
+        custom_advice: decided.custom_advice,
+        ignored_project_file: outcome.ignored_project_file,
+    })
 }
 
 /// The session fields a normalized post-call event needs to settle a call.
@@ -363,7 +381,7 @@ pub(crate) fn block_reason(decision: &HookDecision, notice: Option<&str>) -> Str
 
 /// The reply to `decision` of a runtime whose pre-call hook speaks Claude
 /// Code's `PreToolUse` protocol, as Codex's does: a deny with the block's
-/// reason, or for a delegate a project-file notice or evaluation warning.
+/// reason, or for a delegate an optional project-file notice.
 pub(crate) fn pre_tool_use_reply(decision: &HookDecision) -> Option<Value> {
     let notice = once_report(decision);
     if decision.verdict() == Verdict::Block {
@@ -374,19 +392,15 @@ pub(crate) fn pre_tool_use_reply(decision: &HookDecision) -> Option<Value> {
         }
         return Some(reply);
     }
-    let mut reply = json!({});
-    if let Some(context) = &notice {
-        reply["hookSpecificOutput"] = json!({
-            "hookEventName": "PreToolUse",
-            "additionalContext": context,
-        });
-    }
-    if decision.warns_delegated_failure() {
-        reply["systemMessage"] = json!(decision.delegated_failure_message());
-    } else if let Some(notice) = notice {
-        reply["systemMessage"] = json!(notice);
-    }
-    (reply != json!({})).then_some(reply)
+    notice.map(|notice| {
+        json!({
+            "hookSpecificOutput": {
+                "hookEventName": "PreToolUse",
+                "additionalContext": notice,
+            },
+            "systemMessage": notice,
+        })
+    })
 }
 
 /// The `PreToolUse` deny of [`pre_tool_use_reply`]'s runtimes.
@@ -419,16 +433,21 @@ pub(crate) const PREFIX: &str = "nah · ";
 /// show it: `nah · <rule-id>: <risk>. <recovery>. <rule's next step>
 /// <operator's step>.` The decision reason holds everything before the next
 /// steps (see `nah_proto::decision`). The rule that leads the reason gives
-/// its record's next step, and `attributions` decide what the operator can
-/// run.
+/// its record's next step, or the operator's own advice for it in `custom`,
+/// and `attributions` decide what the operator can run.
 ///
 /// When the nap file holds another Nah version's nap, which pauses nothing
 /// here, the message ends by saying so: a block is where the operator looks
 /// when a nap seems to have no effect.
-pub(crate) fn block_message(reason: &str, attributions: &[GuardAttribution]) -> String {
+pub(crate) fn block_message(
+    reason: &str,
+    attributions: &[GuardAttribution],
+    custom: &CustomRuleAdvice,
+) -> String {
     block_message_with_posture(
         reason,
         attributions,
+        custom,
         current_nap(),
         &crate::operator_hint::operator_hint(),
     )
@@ -439,6 +458,7 @@ pub(crate) fn block_message(reason: &str, attributions: &[GuardAttribution]) -> 
 pub(crate) fn block_message_with_posture(
     reason: &str,
     attributions: &[GuardAttribution],
+    custom: &CustomRuleAdvice,
     nap: Result<Option<crate::nap::NapMode>, crate::nap::NapError>,
     hint: &OperatorHint,
 ) -> String {
@@ -447,6 +467,11 @@ pub(crate) fn block_message_with_posture(
         guard_knowledge::guard_knowledge()
             .iter()
             .find(|knowledge| knowledge.name == name)
+    };
+    let advice = |rule: &str, shipped: &'static str| {
+        custom
+            .for_rule(rule)
+            .map_or_else(|| shipped.trim().to_owned(), str::to_owned)
     };
     let lead = attributions
         .iter()
@@ -463,24 +488,33 @@ pub(crate) fn block_message_with_posture(
         guard_knowledge::guard_record(Guard::SelfProtection)
             .next_step
             .as_deref()
+            .map(|step| advice(SelfRule::NahConfigChange.id(), step))
     } else {
         attributions
             .iter()
             .filter_map(|guard| knowledge(guard.name()))
-            .find(|knowledge| knowledge.kind == guard_knowledge::RuleKind::Injection)
-            .map(|knowledge| knowledge.next_step.as_str())
+            .find(|knowledge| knowledge.kind == RuleKind::Injection)
+            .map(|knowledge| advice(knowledge.name, &knowledge.next_step))
     };
-    let (step, operator) = match (stop, lead) {
-        (Some(stop), _) => (format!("{} ", stop.trim()), "Only the operator"),
-        (None, Some(knowledge)) => (
-            format!("{} ", knowledge.next_step.trim()),
+    let delete_step = lead
+        .and_then(|knowledge| {
+            let step = knowledge.default_branch_delete_next_step.as_deref()?;
+            Some(advice(knowledge.name, step))
+        })
+        .filter(|_| nah_policy::force_push_deletes_remote_default_branch(reason));
+    let stops = stop.is_some();
+    let (step, operator) = match (stop, delete_step, lead) {
+        (Some(stop), _, _) => (format!("{stop} "), "Only the operator"),
+        (None, Some(step), _) => (format!("{step} "), "Ask the operator, who"),
+        (None, None, Some(knowledge)) => (
+            format!("{} ", advice(knowledge.name, &knowledge.next_step)),
             "Or ask the operator, who",
         ),
-        (None, None) => (String::new(), "Ask the operator, who"),
+        (None, None, None) => (String::new(), "Ask the operator, who"),
     };
     let mut follow = next_step(reason, attributions, mode, operator, hint);
     // The stop step already sends the agent to the operator.
-    if stop.is_some() && follow == ASK_THE_OPERATOR {
+    if stops && follow == ASK_THE_OPERATOR {
         follow.clear();
     }
     let mut message = format!("{PREFIX}{reason} {step}{follow}");
@@ -507,10 +541,25 @@ fn current_nap() -> Result<Option<crate::nap::NapMode>, crate::nap::NapError> {
     crate::nap::load(&home, platform).map(|nap| nap.map(|nap| nap.mode().clone()))
 }
 
+/// The custom advice in force now, for a message rendered from a stored
+/// decision. A unit test that has not moved into a temporary home reads none,
+/// as [`current_nap`] does.
+pub(crate) fn current_custom_advice() -> CustomRuleAdvice {
+    #[cfg(test)]
+    if std::env::var_os("NAH_UNIT_TEST_TEMPORARY_HOME").is_none() {
+        return CustomRuleAdvice::default();
+    }
+    let platform = live_state::host_platform();
+    live_state::account_home(platform)
+        .map(|home| crate::rule_advice::enforced_rule_advice(&home, platform).0)
+        .unwrap_or_default()
+}
+
 pub(crate) fn feedback(decision: &HookDecision) -> String {
     let message = block_message(
-        decision.output.reason(),
-        decision.output.policy_attributions(),
+        decision.core.reason(),
+        decision.core.policy_attributions(),
+        &decision.custom_advice,
     );
     match decision.recorded_id() {
         Some(id) if decision.evaluation_failed => {
@@ -609,59 +658,34 @@ fn nap_or_disable(operator: &str, guards: &[&str], hint: &OperatorHint) -> Strin
     )
 }
 
-/// Delegate policy returns `None` without recording. Fail-closed feedback
-/// generates a decision ID, resolves home state, and attempts to append an
-/// unavailable audit record before returning the message.
+/// Records an unavailable call. A delegate has no runtime feedback and
+/// reports a failed append on stderr. A block names the ID when recorded.
 pub(crate) fn unavailable_feedback(
+    stderr: &mut impl Write,
     failure_policy: FailurePolicy,
     runtime: Runtime,
     wiring: HookWiring,
     unavailable: IntegrationUnavailable,
 ) -> Option<String> {
     if failure_policy == FailurePolicy::Delegate {
+        if append_unavailable_record(
+            runtime,
+            wiring,
+            unavailable,
+            "safety evaluation did not produce a decision and the call was delegated",
+        )
+        .is_none()
+        {
+            records::report_unrecorded_delegate(stderr);
+        }
         return None;
     }
-    Some(record_unavailable(runtime, wiring, unavailable))
-}
-
-/// Records a call Nah could not decide as an `unavailable` audit row and
-/// returns the message to show, which names the row's ID only when the
-/// decision log holds it.
-pub(crate) fn record_unavailable(
-    runtime: Runtime,
-    wiring: HookWiring,
-    unavailable: IntegrationUnavailable,
-) -> String {
     let reason = unavailable.reason();
-    match append_unavailable_record(runtime, wiring, unavailable, reason) {
+    let id = append_unavailable_record(runtime, wiring, unavailable, reason);
+    Some(match id {
         Some(id) => format!("{PREFIX}{reason}; run `nah why {id}` for details"),
         None => format!("{PREFIX}{reason}"),
-    }
-}
-
-/// Records a call Nah could not decide and handed back to its runtime under
-/// the delegate policy as an `unavailable` audit row, and returns the
-/// message to show.
-pub(crate) fn delegated_unavailable_message(
-    runtime: Runtime,
-    wiring: HookWiring,
-    unavailable: IntegrationUnavailable,
-) -> String {
-    let reason = format!("{DELEGATED_FAILURE}; this call was delegated to the runtime");
-    let id = append_unavailable_record(runtime, wiring, unavailable, &reason);
-    delegated_failure_message(DELEGATED_FAILURE, id.as_deref())
-}
-
-/// The message of a call delegated to its runtime because of `cause`. It
-/// sends the reader to `nah why` only with the ID of a decision the log
-/// holds; with none, as when a plugin's `nah` process died, it names none.
-pub(crate) fn delegated_failure_message(cause: &str, recorded_id: Option<&str>) -> String {
-    match recorded_id {
-        Some(id) => format!(
-            "{PREFIX}{cause}; this call was delegated to the runtime; run `nah why {id}` for details"
-        ),
-        None => format!("{PREFIX}{cause}; this call was delegated to the runtime"),
-    }
+    })
 }
 
 /// Appends an `unavailable` audit row for `unavailable` with `reason`, and
@@ -698,29 +722,27 @@ pub(crate) fn write_hook_reply_line<W: Write>(stdout: &mut W, value: Value) {
     let _ = writeln!(stdout);
 }
 
-/// The blocking reply for the runtimes whose plugin reads a
-/// `{"block":..,"evaluation_failed":..}` object (OpenClaw, OpenCode and Pi)
-/// when Nah could not decide; `None` when the failure policy
-/// delegates. See [`unavailable_feedback`] for the reason text and recording.
+/// Records an unavailable call and returns the reply for a JavaScript plugin.
 /// These runtimes have no managed wiring.
 pub(crate) fn unavailable_plugin_reply(
+    stderr: &mut impl Write,
     failure_policy: FailurePolicy,
     runtime: Runtime,
     unavailable: IntegrationUnavailable,
-) -> Option<Value> {
-    unavailable_feedback(failure_policy, runtime, HookWiring::User, unavailable)
-        .map(|reason| json!({"block":true,"reason":reason,"evaluation_failed":true}))
+) -> Value {
+    unavailable_feedback(
+        stderr,
+        failure_policy,
+        runtime,
+        HookWiring::User,
+        unavailable,
+    )
+    .map(|reason| json!({"block":true,"reason":reason,"evaluation_failed":true}))
+    .unwrap_or_else(delegated_plugin_reply)
 }
 
-/// The reply that hands a call back to its runtime, for the same plugin
-/// runtimes as [`unavailable_plugin_reply`]: with the reason of a call Nah
-/// could not decide, which marks its evaluation failed.
-pub(crate) fn delegated_plugin_reply(failure_reason: Option<String>) -> Value {
-    let mut output = json!({"block": false, "evaluation_failed": failure_reason.is_some()});
-    if let Some(reason) = failure_reason {
-        output["reason"] = json!(reason);
-    }
-    output
+fn delegated_plugin_reply() -> Value {
+    json!({"block": false, "evaluation_failed": false})
 }
 
 #[cfg(test)]
@@ -735,6 +757,7 @@ mod tests {
     use crate::guard_knowledge::{guard_record, knowledge_for_rule};
     use crate::nap::NapMode;
     use crate::operator_hint::OperatorHint;
+    use crate::rule_advice::CustomRuleAdvice;
     use crate::runtime::Runtime;
     use nah_proto::ctx::Guard;
     use nah_proto::decision::GuardAttribution;
@@ -800,10 +823,18 @@ mod tests {
         }
         // The renderer reports the supplied posture, including an incompatible
         // nap only when the caller supplies that error. No nap file is needed.
-        let awake = block_message_with_posture(reason, &blocking, Ok(None), &OperatorHint::Bare);
+        let shipped_advice = CustomRuleAdvice::default();
+        let awake = block_message_with_posture(
+            reason,
+            &blocking,
+            &shipped_advice,
+            Ok(None),
+            &OperatorHint::Bare,
+        );
         let incompatible = block_message_with_posture(
             reason,
             &blocking,
+            &shipped_advice,
             Err(crate::nap::NapError::UnsupportedVersion),
             &OperatorHint::Bare,
         );
@@ -813,8 +844,10 @@ mod tests {
 
     /// An injection rule or a self rule that blocks tells the agent to stop,
     /// even when a mistake rule leads the reason and would offer a safer step.
+    /// The operator's own advice for another rule does not change which leads.
     #[test]
     fn any_blocking_injection_or_self_rule_gives_its_stop_step() {
+        let custom = CustomRuleAdvice::of(&[("work/untracked-clean", "Go on.")]);
         let stop = knowledge_for_rule("secrets/env-files-read")
             .next_step
             .trim();
@@ -825,9 +858,13 @@ mod tests {
                 shipped("work/untracked-clean"),
                 shipped("secrets/env-files-read"),
             ],
+            &custom,
         );
         assert!(mixed.contains(stop), "{mixed}");
-        assert!(!mixed.contains(safer), "{mixed}");
+        assert!(
+            !mixed.contains(safer) && !mixed.contains("Go on."),
+            "{mixed}"
+        );
         let own = guard_record(Guard::SelfProtection)
             .next_step
             .as_deref()
@@ -836,6 +873,7 @@ mod tests {
         let protected = block_message(
             "self/nah-config-change: this would change nah's own settings, state or program, which could switch nah off. Do not retry it another way; if it is intended, the operator can run `nah nap` in a separate terminal first.",
             &[],
+            &custom,
         );
         assert!(protected.contains(own), "{protected}");
     }
@@ -854,6 +892,59 @@ mod tests {
         ));
         assert!(powershell_code(Runtime::Claude, &call(Runtime::Claude, "Bash")).is_none());
         assert!(powershell_code(Runtime::Codex, &call(Runtime::Codex, "PowerShell")).is_none());
+    }
+
+    #[test]
+    fn claude_monitor_with_a_command_is_its_bash_call() {
+        let call = |runtime, input| {
+            normalize_call(runtime, "Monitor".into(), input, "/repo".into(), None).unwrap()
+        };
+        let input = json!({"command":"rm -rf ~","description":"watch","timeout_ms":1000,"persistent":false});
+        let monitor = call(Runtime::Claude, input.clone());
+        assert_eq!(monitor.tool(), "Bash");
+        assert_eq!(monitor.input(), &json!({"command":"rm -rf ~"}));
+        assert_eq!(monitor.invocation_input(), &input);
+        assert!(monitor.normalization_complete());
+        let socket = call(
+            Runtime::Claude,
+            json!({"ws":{"url":"wss://example.invalid"},"description":"watch"}),
+        );
+        assert_eq!(socket.tool(), "Monitor");
+        assert_eq!(call(Runtime::Codex, input).tool(), "Monitor");
+    }
+
+    #[test]
+    fn notebook_edits_and_image_views_are_their_file_calls() {
+        let call = |runtime, tool: &str, input| {
+            normalize_call(runtime, tool.into(), input, "/repo".into(), None).unwrap()
+        };
+        let edit = json!({"notebook_path":"/repo/a.ipynb","cell_id":"c1","new_source":"x = 1","cell_type":"code","edit_mode":"replace"});
+        let notebook = call(Runtime::Claude, "NotebookEdit", edit.clone());
+        assert_eq!(notebook.tool(), "FileRewrite");
+        assert_eq!(
+            notebook.input(),
+            &json!({"file_path":"/repo/a.ipynb","added_text":"x = 1"})
+        );
+        assert_eq!(notebook.invocation_input(), &edit);
+        assert!(notebook.normalization_complete());
+        let view = json!({"path":"shot.png","detail":"original"});
+        let image = call(Runtime::Codex, "view_image", view.clone());
+        assert_eq!(image.tool(), "Read");
+        assert_eq!(image.input(), &json!({"file_path":"shot.png"}));
+        assert!(image.normalization_complete());
+        // Each lowering is its own runtime's, and needs the path it names.
+        assert_eq!(
+            call(Runtime::Codex, "NotebookEdit", edit).tool(),
+            "NotebookEdit"
+        );
+        assert_eq!(
+            call(Runtime::Claude, "view_image", view).tool(),
+            "view_image"
+        );
+        assert_eq!(
+            call(Runtime::Codex, "view_image", json!({"path":""})).tool(),
+            "view_image"
+        );
     }
 
     #[test]

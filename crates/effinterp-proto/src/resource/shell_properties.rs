@@ -74,7 +74,7 @@ impl ResourceExpr {
     /// a text below another's names a file inside that directory. Each unread
     /// expansion is one opaque fragment, and the text never shares a prefix
     /// with a concrete path, so a bound path is never compared with one.
-    pub fn bound_shell_path_text(&self) -> Option<String> {
+    pub fn bound_shell_path_text(&self, platform: crate::PathPlatform) -> Option<String> {
         let Self::Property { base, name } = self else {
             return None;
         };
@@ -109,12 +109,12 @@ impl ResourceExpr {
                 _ => return None,
             }
         }
-        Some(text)
+        Some(super::path_comparison_text(&text, platform).into_owned())
     }
 
     /// The glob, in [`Self::bound_shell_path_text`] terms, of a write to a
     /// pattern under a bound shell directory, such as an extraction into it.
-    pub fn bound_shell_path_glob(&self) -> Option<String> {
+    pub fn bound_shell_path_glob(&self, platform: crate::PathPlatform) -> Option<String> {
         let Self::Join { parts } = self else {
             return None;
         };
@@ -128,12 +128,13 @@ impl ResourceExpr {
             return None;
         };
         let mut text = String::new();
-        for c in directory.bound_shell_path_text()?.chars() {
+        for c in directory.bound_shell_path_text(platform)?.chars() {
             if matches!(c, '*' | '?' | '[' | ']' | '\\') {
                 text.push('\\');
             }
             text.push(c);
         }
+        let glob = super::path_comparison_text(glob, platform);
         Some(format!("{}/{glob}", text.trim_end_matches('/')))
     }
 }
@@ -181,6 +182,47 @@ impl ResourceExpr {
         [false, true]
             .into_iter()
             .find(|hidden| *self == Self::printed_entry_names(*hidden))
+    }
+
+    /// Output of a shell printer (`echo`, `printf`) for a pathname-expansion
+    /// word: the entries matching `glob` (or `glob` itself when nothing
+    /// matches and `nullglob` is off). For a relative pattern, `cwd` records
+    /// the producer's working directory so a consumer carries the pattern only
+    /// when it runs in that same directory. Kept distinct from
+    /// [`ResourceExpr::Literal`] so non-script consumers do not treat the
+    /// pattern spelling as literal text.
+    pub fn printed_pattern(glob: String, cwd: Option<String>) -> Self {
+        let base = match cwd {
+            Some(cwd) if !glob.starts_with('/') => Self::Join {
+                parts: vec![Self::Literal { value: glob }, Self::Literal { value: cwd }],
+            },
+            _ => Self::Literal { value: glob },
+        };
+        Self::Property {
+            base: Box::new(base),
+            name: "shell.printed_pattern".into(),
+        }
+    }
+
+    /// The glob pattern and optional producer working directory of a
+    /// [`Self::printed_pattern`].
+    pub fn printed_pattern_parts(&self) -> Option<(&str, Option<&str>)> {
+        let Self::Property { base, name } = self else {
+            return None;
+        };
+        if name != "shell.printed_pattern" {
+            return None;
+        }
+        match base.as_ref() {
+            Self::Literal { value } => Some((value.as_str(), None)),
+            Self::Join { parts } => match parts.as_slice() {
+                [Self::Literal { value: glob }, Self::Literal { value: cwd }] => {
+                    Some((glob.as_str(), Some(cwd.as_str())))
+                }
+                _ => None,
+            },
+            _ => None,
+        }
     }
 
     /// The directory of an entry whose name is one path segment Nah cannot

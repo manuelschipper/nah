@@ -245,7 +245,12 @@ fn printed_member_list(
     bsd: bool,
 ) -> Option<String> {
     let paths = ctx.stdin?.paths.as_ref()?;
-    if paths.under.is_some() || settings.null != paths.nul && (bsd || settings.null) {
+    let nul = match paths.delimiter {
+        crate::models::PrintedPathDelimiter::Nul => true,
+        crate::models::PrintedPathDelimiter::Newline => false,
+        crate::models::PrintedPathDelimiter::Whitespace => return None,
+    };
+    if paths.under.is_some() || settings.null != nul && (bsd || settings.null) {
         return None;
     }
     let mut text = String::new();
@@ -259,7 +264,7 @@ fn printed_member_list(
             return None;
         }
         text.push_str(path);
-        text.push(if paths.nul { '\0' } else { '\n' });
+        text.push(if nul { '\0' } else { '\n' });
     }
     Some(text)
 }

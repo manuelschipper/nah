@@ -22,10 +22,10 @@ use provenance::validate_plan_provenance;
 pub use resource_identity::selector_identity_is_valid;
 pub use subject::{SubjectValidationError, validate_subject};
 
-use crate::SCHEMA_V1;
+use crate::SCHEMA_V2;
 use crate::plan::Plan;
 
-/// Check every semantic invariant of a v1 plan, accumulating all violations.
+/// Check every semantic invariant of a plan, accumulating all violations.
 pub fn validate_plan(plan: &Plan) -> Result<(), Vec<ValidationError>> {
     validate_plan_against(plan, plan.expected_effect_ids().ok().as_deref())
 }
@@ -49,7 +49,7 @@ fn validate_plan_against(
 ) -> Result<(), Vec<ValidationError>> {
     let mut errors = Vec::new();
 
-    if plan.schema != SCHEMA_V1 {
+    if plan.schema != SCHEMA_V2 {
         errors.push(ValidationError::WrongSchema {
             found: plan.schema.clone(),
         });

@@ -821,6 +821,40 @@ fn bsdtar_dialect() {
     let hook = shell("bsdtar -cf out.tar --checkpoint-action='exec=rm -rf /' src");
     assert!(!touches_path(&hook, "filesystem.delete", "/"));
     assert!(has_boundary(&hook, BoundaryReason::UNRECOGNIZED_ARGUMENTS));
+
+    // The system bsdtar uses a drive path even though GNU tar's remote
+    // syntax would interpret the drive as the host without --force-local.
+    for (argv, local) in [
+        (
+            &[r"C:\Windows\System32\tar.exe", "-tf", r"C:\w\src.tar"][..],
+            true,
+        ),
+        (&["bsdtar.exe", "-tf", "C:/w/src.tar"], true),
+        (&["gtar", "--force-local", "-tf", r"C:\w\src.tar"], true),
+        (&["gtar", "-tf", r"C:\w\src.tar"], false),
+    ] {
+        let plan = Engine::new()
+            .analyze(&Subject::Exec {
+                argv: argv.iter().map(|word| (*word).into()).collect(),
+                cwd: Some("C:/w".into()),
+                context: effinterp_proto::HostContext {
+                    os_dialect: effinterp_proto::OsDialect::Windows,
+                    ..Default::default()
+                },
+            })
+            .unwrap();
+        assert_eq!(
+            touches_path(&plan, "filesystem.read", "C:/w/src.tar"),
+            local
+        );
+        assert_eq!(
+            plan.effects
+                .iter()
+                .any(|effect| effect.operation.as_str() == "network.download"),
+            !local,
+            "{argv:?}"
+        );
+    }
 }
 
 /// The `follow_links` attribute of a read of `path`, or `None` when no such
@@ -1714,6 +1748,166 @@ mod direct_command_effects {
             }),
             "{:?}",
             forced.boundaries
+        );
+    }
+}
+
+/// The filesystem glob of a pattern resource.
+fn pattern_glob(resource: &ResourceExpr) -> Option<String> {
+    match resource {
+        ResourceExpr::Pattern { pattern } => serde_json::to_value(pattern).ok()?["glob"]
+            .as_str()
+            .map(str::to_owned),
+        _ => None,
+    }
+}
+
+/// Paths a plan reads and writes, writes by path or glob, each write with
+/// whether it leaves archive members.
+fn filesystem_touches(plan: &Plan) -> (Vec<String>, Vec<(String, bool)>) {
+    let mut reads = Vec::new();
+    let mut writes = Vec::new();
+    for effect in &plan.effects {
+        let path = match &effect.resource {
+            ResourceExpr::Concrete {
+                identity: ResourceIdentity::FsPath { path },
+            } => Some(path.clone()),
+            other => pattern_glob(other),
+        };
+        match (effect.operation.0.as_str(), path) {
+            ("filesystem.read", Some(path)) => reads.push(path),
+            ("filesystem.write", Some(path)) => writes.push((
+                path,
+                effect.attributes.get("archive_members") == Some(&AttrValue::Bool(true)),
+            )),
+            _ => {}
+        }
+    }
+    (reads, writes)
+}
+
+#[test]
+fn debian_package_extractors_read_the_package_and_write_its_members() {
+    let members_below = |directory: &str| vec![(format!("{directory}/**"), true)];
+    let detailed = |command: &str| {
+        Engine::new()
+            .with_causality_detail(true)
+            .analyze(&Subject::Shell {
+                source: command.into(),
+                cwd: Some("/w".into()),
+                context: Default::default(),
+            })
+            .unwrap()
+    };
+    for (command, writes) in [
+        ("dpkg-deb -x tool.deb out", members_below("/w/out")),
+        (
+            "dpkg-deb --extract -- tool.deb out",
+            members_below("/w/out"),
+        ),
+        ("dpkg-deb -v -X tool.deb out", members_below("/w/out")),
+        (
+            "dpkg-deb --raw-extract tool.deb pkg",
+            members_below("/w/pkg"),
+        ),
+        ("dpkg-deb -e tool.deb", members_below("/w/DEBIAN")),
+        ("dpkg-deb --control tool.deb ctl", members_below("/w/ctl")),
+        ("dpkg -x tool.deb out", members_below("/w/out")),
+        (
+            "dpkg --admindir /tmp/db -X tool.deb out",
+            members_below("/w/out"),
+        ),
+        ("ar x tool.deb", members_below("/w")),
+        ("ar -xv tool.deb", members_below("/w")),
+        ("ar x --output out tool.deb", members_below("/w/out")),
+        ("ar x --output=out tool.deb", members_below("/w/out")),
+        ("ar xs tool.deb", members_below("/w")),
+        ("ar x -- tool.deb", members_below("/w")),
+        (
+            "ar x tool.deb data.tar.xz control.tar.xz",
+            vec![
+                ("/w/data.tar.xz".into(), true),
+                ("/w/control.tar.xz".into(), true),
+            ],
+        ),
+        ("dpkg-deb --fsys-tarfile tool.deb", vec![]),
+        ("dpkg-deb -c tool.deb", vec![]),
+        ("dpkg -I tool.deb control", vec![]),
+        ("ar t tool.deb", vec![]),
+        ("ar ts tool.deb", vec![]),
+        ("ar p tool.deb data.tar.xz", vec![]),
+    ] {
+        let plan = detailed(command);
+        effinterp_proto::validate_plan(&plan).unwrap();
+        let (reads, written) = filesystem_touches(&plan);
+        assert_eq!(reads, vec!["/w/tool.deb".to_owned()], "{command}");
+        assert_eq!(written, writes, "{command}");
+        // Member bytes printed to stdout are an extracting transform.
+        assert_eq!(
+            plan.effects.iter().any(|effect| {
+                effect.operation.0 == "process.stream_transform"
+                    && effect.attributes.get("transform")
+                        == Some(&AttrValue::String("extract".into()))
+            }),
+            command.contains("--fsys-tarfile")
+                || command.contains(" -I ")
+                || command.starts_with("ar p"),
+            "{command}"
+        );
+        // Each written member carries the package's bytes.
+        let graph = plan.causality.graph.as_ref().expect("causality detail");
+        let operation_of = |id: &effinterp_proto::OccurrenceId| {
+            graph.nodes.iter().find_map(|node| match &node.occurrence {
+                effinterp_proto::OccurrenceKind::ResourceInteraction { operation, .. }
+                    if node.id == *id =>
+                {
+                    Some(operation.0.as_str())
+                }
+                _ => None,
+            })
+        };
+        let transfers = graph
+            .edges
+            .iter()
+            .filter(|edge| {
+                edge.reason == effinterp_proto::CausalReason::ResourceTransfer
+                    && operation_of(&edge.from) == Some("filesystem.read")
+                    && operation_of(&edge.to) == Some("filesystem.write")
+            })
+            .count();
+        assert_eq!(transfers, writes.len(), "{command}");
+    }
+    // A long option's attached value may be computed; the archive stays
+    // the operand after it.
+    let (reads, writes) = filesystem_touches(&shell(r#"ar x --output="$(mktemp -d)" tool.deb"#));
+    assert_eq!(reads, vec!["/w/tool.deb".to_owned()]);
+    assert!(
+        writes.iter().all(|(path, _)| !path.starts_with("/w/")),
+        "{writes:?}"
+    );
+    // dpkg reads options only before its operands, and every action but the
+    // archive ones it hands to dpkg-deb stays unmodeled.
+    for command in [
+        "dpkg-deb tool.deb -x out",
+        "dpkg -i tool.deb",
+        "dpkg -R -i debs",
+        "ar r lib.a obj.o",
+        "ar rcs lib.a obj.o",
+        "ar -rcs lib.a obj.o",
+        "ar s lib.a",
+    ] {
+        let plan = shell(command);
+        let (reads, writes) = filesystem_touches(&plan);
+        assert!(reads.is_empty() && writes.is_empty(), "{command}");
+    }
+    assert!(has_boundary(
+        &shell("dpkg -i tool.deb"),
+        BoundaryReason::UNMODELED_SUBCOMMAND
+    ));
+    for command in ["ar r lib.a obj.o", "ar rcs lib.a obj.o", "ar s lib.a"] {
+        assert!(
+            has_boundary(&shell(command), BoundaryReason::UNMODELED_SUBCOMMAND),
+            "{command}"
         );
     }
 }

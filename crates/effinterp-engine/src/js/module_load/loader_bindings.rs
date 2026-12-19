@@ -156,6 +156,23 @@ pub(in crate::js) fn global_require_spans(semantic: &oxc_semantic::Semantic<'_>)
     unresolved_references(semantic, "require").0
 }
 
+/// Spans of the `require` references some program scope binds: a local
+/// function, parameter or variable named `require`, which is not the
+/// runtime's loader.
+pub(in crate::js) fn bound_require_spans(semantic: &oxc_semantic::Semantic<'_>) -> HashSet<u32> {
+    let scoping = semantic.scoping();
+    scoping
+        .symbol_ids()
+        .filter(|symbol| scoping.symbol_name(*symbol) == "require")
+        .flat_map(|symbol| scoping.get_resolved_reference_ids(symbol))
+        .map(|reference| {
+            semantic
+                .reference_span(scoping.get_reference(*reference))
+                .start
+        })
+        .collect()
+}
+
 /// Spans of the references to `name` that no scope binds, and whether any of
 /// them writes it.
 fn unresolved_references(

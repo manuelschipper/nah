@@ -875,6 +875,11 @@ fn validate_rule(
                 AttributeDeclaration::Value { value } => {
                     validate_value(id, behavior, known_flags, value, 0)?;
                 }
+                AttributeDeclaration::PositionalLiterals { name }
+                    if !behavior.positionals.iter().any(|item| item.name == *name) =>
+                {
+                    return Err(invalid(id, format!("unknown positional {name:?}")));
+                }
                 _ => {}
             }
         }

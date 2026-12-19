@@ -3,9 +3,10 @@
 use nah_proto::ctx::{Guard, GuardSettings, RuleSwitch};
 
 use crate::catalog::{legacy_name_error, rule_ids, rules_of};
+use crate::guard_presets::find_guard_preset;
 use crate::nap::NapMode;
 
-use super::{reset_shipped_rules, set_shipped_rules, shipped_guard_entries};
+use super::{apply_shipped_preset, reset_shipped_rules, set_shipped_rules, shipped_guard_entries};
 
 /// What one guards-screen row shows: one of the nine guards, which groups
 /// its rules, or one shipped rule.
@@ -103,6 +104,13 @@ pub(crate) fn set_rule_switch(name: &str, on: bool) -> Result<Vec<String>, Strin
     )
 }
 
+/// `nah guards preset <name>`: turn on one intent preset's rules without
+/// turning any rule off.
+pub(crate) fn apply_guard_preset(name: &str) -> Result<(String, Vec<String>), String> {
+    let preset = find_guard_preset(name)?;
+    apply_shipped_preset(preset)
+}
+
 /// `nah guards strict`: every rule on.
 pub(crate) fn set_strict_preset() -> Result<Vec<String>, String> {
     let changes = rule_ids()
@@ -117,7 +125,8 @@ pub(crate) fn reset_rule_defaults() -> Result<Vec<String>, String> {
     reset_shipped_rules("nah guards reset")
 }
 
-fn shipped_rule<'a>(name: &str) -> Result<&'a str, String> {
+/// The shipped rule ID `name` spells, naming the rules a 1.x guard became.
+pub(super) fn shipped_rule(name: &str) -> Result<&'static str, String> {
     rule_ids()
         .iter()
         .copied()

@@ -6,6 +6,13 @@
 //! reading can withhold it, though (`Plan::boundary_doubts_execution`): a gap
 //! in another command of the call, such as an unmodeled `unknowntool` before
 //! `mv /etc /tmp`, never un-establishes what the plan states for the effect.
+//! Nor does doubt about which program the effect's execution or a launch it
+//! starts runs (`Plan::boundary_doubts_program_of`): the unread answer of
+//! its PATH search, as `PATH="$p" mv /etc /tmp` or a container's `mv` under
+//! `docker run -v /:/host -e PATH=...` leaves it, or the unread file its
+//! spelled path runs, as `rsync -a remote:d/ tools/; ./tools/mv /etc /tmp`
+//! leaves it. A named launch keeps its model's request and raises its
+//! dangers.
 //! An excuse check clears an established effect (nothing else in the plan, a
 //! restoration, an absent target, a copy that keeps its label, an
 //! authentication recipient, ignored build output, a fresh clone), so it
@@ -20,7 +27,7 @@ use effinterp_proto::{Effect, Plan};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum GapCheck {
     /// Establishes a dangerous effect: only doubt about the effect's own
-    /// reading withholds it.
+    /// reading withholds it, and which program its name runs is not that.
     Danger,
     /// Clears an established effect: every gap that can run before it
     /// defeats the proof.
@@ -28,11 +35,27 @@ pub(super) enum GapCheck {
 }
 
 impl GapCheck {
-    /// Whether this check weighs the gap at boundary `index` for `effect`.
-    pub(super) fn weighs(self, plan: &Plan, effect: &Effect, index: usize) -> bool {
+    /// Pure gap-class decision given whether boundary `index` doubts `effect`'s
+    /// own reading (`Plan::boundary_doubts_execution`, less the doubt about
+    /// its program).
+    pub(super) const fn weighs_core(self, doubts_execution: bool) -> bool {
         match self {
-            Self::Danger => plan.boundary_doubts_execution(index, effect.execution),
+            Self::Danger => doubts_execution,
             Self::Excuse => true,
         }
     }
+
+    /// Whether this check weighs the gap at boundary `index` for `effect`.
+    pub(super) fn weighs(self, plan: &Plan, effect: &Effect, index: usize) -> bool {
+        match self {
+            Self::Danger => self.weighs_core(
+                plan.boundary_doubts_execution(index, effect.execution)
+                    && !plan.boundary_doubts_program_of(index, effect.execution),
+            ),
+            Self::Excuse => self.weighs_core(false),
+        }
+    }
 }
+
+#[cfg(kani)]
+mod kani_proofs;

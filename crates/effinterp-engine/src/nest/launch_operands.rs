@@ -217,9 +217,15 @@ pub(crate) fn word_resource(word: &Word) -> ResourceExpr {
     }
 }
 
-pub(super) fn execution_assurance(word: &Word) -> ExecutionAssurance {
+/// How well a launch's head word selects its program. A word whose path is
+/// not established but whose program name is ([`crate::exec::fixed_program_name`])
+/// is named: its model, chosen by that name, holds for every program it may
+/// run. The caller supplies the separators its launcher recognizes.
+pub(super) fn execution_assurance(word: &Word, separators: &[char]) -> ExecutionAssurance {
     if word.as_literal().is_some() {
         ExecutionAssurance::Exact
+    } else if crate::exec::fixed_program_name(word, separators).is_some() {
+        ExecutionAssurance::Named
     } else if word
         .parts
         .iter()

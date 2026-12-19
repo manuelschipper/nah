@@ -572,38 +572,49 @@ impl CommandModel for Xargs {
                     .any(|word| word.unmerged_git_path_source().is_some())
                     || printed_paths && (null_separated || default_splitting) && {
                         // GNU batching flags can cancel replacement.
-                        null_separated == printed.nul && !(replacement.is_some() && printed_batched)
+                        null_separated
+                            == (printed.delimiter == crate::models::PrintedPathDelimiter::Nul)
+                            && !(replacement.is_some() && printed_batched)
                     }
             });
         let under = printed.and_then(|printed| printed.under.as_deref());
-        let paths = printed.and_then(|printed| {
-            if (printed.nul && null_separated)
-                || (!printed.nul && (default_splitting || newline_separated))
+        let paths = printed.and_then(|printed| match printed.delimiter {
+            crate::models::PrintedPathDelimiter::Nul if null_separated => {
+                Some(printed.paths.clone())
+            }
+            crate::models::PrintedPathDelimiter::Newline
+                if default_splitting || newline_separated =>
             {
-                if printed.nul {
-                    Some(printed.paths.clone())
+                // Plain xargs splits at spaces. BSD -I can join those
+                // fields with a single space when building the replacement.
+                let spaces = if replacement.is_some() {
+                    "joined"
                 } else {
-                    // Plain xargs splits at spaces. BSD -I can join those
-                    // fields with a single space when building the replacement.
-                    let spaces = if replacement.is_some() {
-                        "joined"
-                    } else {
-                        "split"
-                    };
-                    Some(
-                        printed
-                            .paths
-                            .iter()
-                            .map(|word| match word.unmerged_git_path_source() {
-                                Some((cwd, relative, _, producer)) => {
-                                    Word::unmerged_git_path(cwd, relative, spaces, producer)
-                                }
-                                None => word.clone(),
-                            })
-                            .collect(),
-                    )
-                }
-            } else if printed.nul && newline_separated {
+                    "split"
+                };
+                Some(
+                    printed
+                        .paths
+                        .iter()
+                        .map(|word| match word.unmerged_git_path_source() {
+                            Some((cwd, relative, _, producer)) => {
+                                Word::unmerged_git_path(cwd, relative, spaces, producer)
+                            }
+                            None => word.clone(),
+                        })
+                        .collect(),
+                )
+            }
+            // Whitespace-separated output (such as `echo ~/*` or `printf '%s ' ~/*`)
+            // puts multiple matches on one line: default xargs splits them into
+            // separate arguments, whereas `-I` and `-d '\n'` take each whole line
+            // as a single item and must fail closed.
+            crate::models::PrintedPathDelimiter::Whitespace
+                if default_splitting && replacement.is_none() =>
+            {
+                Some(printed.paths.clone())
+            }
+            crate::models::PrintedPathDelimiter::Nul if newline_separated => {
                 // exec argv ends at NUL: a newline-delimited item containing
                 // NUL-separated names passes only its first pathname.
                 printed
@@ -615,9 +626,8 @@ impl CommandModel for Xargs {
                     })
                     .filter(|word| word.as_literal().is_some())
                     .map(|word| vec![word.clone()])
-            } else {
-                None
             }
+            _ => None,
         });
         // `-I` runs the command once per input line with the line in place of
         // every replacement string; lines recovered as text are substituted.

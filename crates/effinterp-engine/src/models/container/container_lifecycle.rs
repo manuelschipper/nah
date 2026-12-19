@@ -30,7 +30,16 @@ pub(super) fn model_container_lifecycle(
         "restart" => "container.restart",
         "pause" => "container.pause",
         "unpause" => "container.unpause",
-        _ => unreachable!(),
+        // Callers dispatch only the subcommands above; another one stays
+        // unmodeled rather than crashing the analysis.
+        other => {
+            crate::exec::unmodeled(
+                builder,
+                model_node,
+                &format!("no container lifecycle model for subcommand {other:?}"),
+            );
+            return;
+        }
     };
     if matches!(sub, "stop" | "kill" | "restart" | "pause") {
         let manager = container_runtime(ctx);

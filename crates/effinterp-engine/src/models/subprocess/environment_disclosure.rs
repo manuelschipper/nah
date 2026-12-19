@@ -12,22 +12,48 @@ pub(crate) fn environment_disclosure(
     name: Option<&str>,
     provenance: Vec<ProvenanceRef>,
 ) {
-    use effinterp_proto::{AttrValue, Effect, Modality, Operation, ResourcePattern};
+    let _ = match name {
+        Some(name) => printed_environment_read(
+            builder,
+            ResourceExpr::Concrete {
+                identity: ResourceIdentity::EnvironmentVariable { name: name.into() },
+            },
+            provenance,
+        ),
+        None => environment_listing_disclosure(builder, "*", provenance),
+    };
+}
+
+/// A printed listing of the environment variables whose names match
+/// `name_glob` (`*` for every variable), as cmd's `set PREFIX` prints them.
+pub(crate) fn environment_listing_disclosure(
+    builder: &mut PlanBuilder,
+    name_glob: &str,
+    provenance: Vec<ProvenanceRef>,
+) -> Option<u32> {
+    printed_environment_read(
+        builder,
+        ResourceExpr::Pattern {
+            pattern: effinterp_proto::ResourcePattern::EnvironmentVariable {
+                name_glob: name_glob.into(),
+            },
+        },
+        provenance,
+    )
+}
+
+fn printed_environment_read(
+    builder: &mut PlanBuilder,
+    resource: ResourceExpr,
+    provenance: Vec<ProvenanceRef>,
+) -> Option<u32> {
+    use effinterp_proto::{AttrValue, Effect, Modality, Operation};
     builder.declare_coverage(Domain::new("environment"), CoverageLevel::Full);
     let effect = builder.effect(Effect {
         request_assurance: effinterp_proto::RequestAssurance::Conservative,
         id: Default::default(),
         operation: Operation::new("environment.read"),
-        resource: match name {
-            Some(name) => ResourceExpr::Concrete {
-                identity: ResourceIdentity::EnvironmentVariable { name: name.into() },
-            },
-            None => ResourceExpr::Pattern {
-                pattern: ResourcePattern::EnvironmentVariable {
-                    name_glob: "*".into(),
-                },
-            },
-        },
+        resource,
         attributes: BTreeMap::from([("output".into(), AttrValue::String("stdout".into()))]),
         modality: Modality::May,
         realm: ExecutionRealm::Host,
@@ -38,6 +64,7 @@ pub(crate) fn environment_disclosure(
     if let Some(effect) = effect {
         builder.bind_environment_value_producers(effect, &provenance);
     }
+    effect
 }
 
 /// Model printenv output as reads of named variables or of an open environment.

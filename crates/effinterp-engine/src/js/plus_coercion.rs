@@ -210,8 +210,11 @@ impl<'a> JsWalker<'_, 'a> {
                     aggregate_aliases,
                     &self.evaluated_aggregate_aliases,
                 );
+                // Order alias sources before early return and byte-budget charging.
+                let mut sources: Vec<&String> = paths.get("")?.iter().collect();
+                sources.sort_unstable();
                 let mut binding = None;
-                for source in paths.get("")? {
+                for source in sources {
                     let candidate = self.plus_coercion_binding_from_key(
                         source,
                         callable_env,

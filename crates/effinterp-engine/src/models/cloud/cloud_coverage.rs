@@ -26,7 +26,7 @@ pub(super) fn declare_cloud_common(
 ) {
     builder.declare_coverage(Domain::new("process"), CoverageLevel::Full);
     builder.declare_coverage(Domain::new("network"), CoverageLevel::Full);
-    if covered || storage_command_covered(ctx) {
+    if covered || storage_command_covered(ctx, ctx.os_dialect(builder)) {
         builder.declare_coverage(Domain::new("cloud"), CoverageLevel::Full);
         return;
     }
@@ -47,12 +47,13 @@ pub(super) fn declare_cloud_common(
 // and target selection the CLI models preserve. Filters, stdin lists, indirect
 // IDs and unknown options still need the partial claim; scope resolution can also
 // add its own boundary after this check.
-fn storage_command_covered(ctx: &InvocationCtx) -> bool {
+fn storage_command_covered(ctx: &InvocationCtx, dialect: effinterp_proto::OsDialect) -> bool {
     let argv = ctx.argv;
     if argv.iter().any(|word| word.as_literal().is_none()) {
         return false;
     }
-    let tool = crate::models::args::basename(argv[0].as_literal().unwrap());
+    let tool = crate::models::invoked_utility(argv, dialect);
+    let tool = tool.as_ref();
     if tool == "az" && az_reads_argument_file(argv) {
         return false;
     }

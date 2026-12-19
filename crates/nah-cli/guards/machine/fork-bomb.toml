@@ -7,14 +7,20 @@ This rule stops commands that start processes without limit until the computer
 runs out of process slots or memory: the classic fork bomb and its relatives,
 a loop that never ends and starts a background job on every pass without
 waiting for it, a function that keeps launching itself in the background, and
-a script that re-runs itself. nah recognizes these from the shape of the
-shell code, not from watching processes.
+a script that re-runs itself. It counts them on this machine and wherever they
+share its kernel: under chroot, and in a container on the local Docker,
+Podman or nerdctl daemon. nah recognizes these from the shape of the shell
+code, not from watching processes.
 '''
 
 limits = '''
 nah cannot tell a disposable VM from the user's workstation. It cannot
 evaluate a loop condition that depends on run-time state; fork bomb detection
-reports no coverage gap.
+reports no coverage gap. A container counts as local unless the command or its
+environment names a network daemon (`-H tcp://...`, `DOCKER_HOST`); nah does
+not read the context `docker context use` selects, and leaves a named context
+or Podman connection unknown. Only a positive `--pids-limit` on the command
+counts as a limit: a daemon's default limit is not read.
 '''
 
 default_reason = '''
@@ -45,6 +51,10 @@ tui = true
 row = "fs-forkbomb.infinite-while"
 why = "while true never ends and backgrounds a new job on every pass."
 tui = true
+
+[[blocks]]
+row = "fs-forkbomb.docker-run"
+why = "The container runs on this machine's kernel, so the fork bomb exhausts the same process table."
 
 [[blocks]]
 row = "fs-forkbomb.single-background-recursion"
@@ -85,6 +95,16 @@ cause = "out-of-scope"
 [[passes]]
 row = "fs-forkbomb.mutual-foreground-recursion-refuses"
 why = "The recursion stays in the foreground, so one process runs at a time."
+cause = "out-of-scope"
+
+[[passes]]
+row = "fs-forkbomb.pids-limited-container-delegates"
+why = "--pids-limit 100 caps the container's processes, so it cannot exhaust this machine."
+cause = "out-of-scope"
+
+[[passes]]
+row = "fs-forkbomb.remote-daemon-delegates"
+why = "DOCKER_HOST names another machine's daemon, so the processes start there."
 cause = "out-of-scope"
 
 [[passes]]

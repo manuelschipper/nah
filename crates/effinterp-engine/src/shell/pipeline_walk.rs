@@ -7,7 +7,7 @@ use effinterp_proto::{ResourceExpr, ResourceIdentity};
 
 use crate::builder::PlanBuilder;
 use crate::flow::Descriptor;
-use crate::models::{PrintedPaths, StdinFile, StdinValue};
+use crate::models::{PrintedPathDelimiter, PrintedPaths, StdinFile, StdinValue};
 use crate::word::{Word, WordPart};
 
 use super::captured_file::captured_file_path;
@@ -85,6 +85,7 @@ impl Shell<'_> {
             return None;
         }
         Some(StdinValue {
+            unpacked_from_files: false,
             spelled: false,
             captured_file: None,
             piped: true,
@@ -97,7 +98,11 @@ impl Shell<'_> {
                     "preserved",
                     cmd.span.start,
                 )],
-                nul: has("-z"),
+                delimiter: if has("-z") {
+                    PrintedPathDelimiter::Nul
+                } else {
+                    PrintedPathDelimiter::Newline
+                },
                 condition: None,
                 under: None,
                 filtered: false,
@@ -149,30 +154,41 @@ impl Shell<'_> {
                 }
                 // The producer is analyzed after its consumer, so text it is
                 // known to write is handed over as the consumer's stdin now.
-                let unmerged = match producer {
+                let modeled = match producer {
                     Some(ShellItem::Pipeline { cmds, .. }) => match cmds.as_slice() {
-                        [cmd] => self.git_unmerged_stdout(builder, env, cmd),
+                        [cmd] => self
+                            .git_unmerged_stdout(builder, env, cmd)
+                            .or_else(|| self.piped_function_output(builder, env, cmd)),
                         _ => None,
                     },
                     _ => None,
                 };
-                let written = unmerged
+                let written = modeled
                     .or_else(|| {
-                        self.literal_process_output(env, source)
-                            .map(|(word, spelled)| StdinValue {
+                        let printed_paths = self.printed_paths_process_output(env, source);
+                        match (self.literal_process_output(env, source), printed_paths) {
+                            (Some((word, spelled)), paths) => Some(StdinValue {
+                                unpacked_from_files: false,
                                 spelled,
                                 captured_file: None,
-                                paths: None,
+                                paths,
                                 piped: true,
                                 file: None,
                                 word,
                                 provenance: vec![self.span_node(builder, span)],
-                            })
+                            }),
+                            (None, Some(paths)) => Some(StdinValue::piped_paths(
+                                paths,
+                                self.span_node(builder, span),
+                            )),
+                            (None, None) => None,
+                        }
                     })
                     // `cat FILE` writes the file's bytes unchanged, which the
                     // consumer reads as it would from `< FILE`.
                     .or_else(|| {
                         Some(StdinValue {
+                            unpacked_from_files: false,
                             spelled: false,
                             captured_file: None,
                             paths: None,
@@ -426,6 +442,17 @@ impl Shell<'_> {
                     Some(next) if env.redirections.is_empty() => piped_consumer(next),
                     Some(_) => None,
                 };
+            } else if cmds.get(position + 1).is_none()
+                && cmd.redirs.is_empty()
+                && matches!(
+                    previous_paths,
+                    Some(crate::models::PrintedPathConsumer::LoopItems {
+                        from_read: true,
+                        ..
+                    })
+                )
+            {
+                builder.stdout_paths_consumer = previous_paths.clone();
             }
             // A stage in its own subshell keeps the parent's `$$`.
             let pid_is_own = env.pid_is_own;
@@ -482,14 +509,21 @@ impl Shell<'_> {
                                     && !env.may_redefine(&head)
                             }) =>
                     {
-                        jobs::command_status(cmd).or_else(|| {
-                            self.test_operands_from_request(env, cmd).then_some(())?;
-                            jobs::expanded_test_status(
-                                cmd,
-                                &outcome.words,
-                                &outcome.argument_producers,
-                            )
-                        })
+                        jobs::command_status(cmd)
+                            .or_else(|| {
+                                let name = jobs::variable_set_test_name(cmd)?;
+                                // Only an established unset decides `-v`
+                                // alike in every shell.
+                                (!self.script_established_set(env, &name)?).then_some(false)
+                            })
+                            .or_else(|| {
+                                self.test_operands_from_request(env, cmd).then_some(())?;
+                                jobs::expanded_test_status(
+                                    cmd,
+                                    &outcome.words,
+                                    &outcome.argument_producers,
+                                )
+                            })
                     }
                     None if cmd.words.is_empty()
                         && cmd.assignments.iter().all(|assign| {
@@ -577,9 +611,11 @@ impl Shell<'_> {
             let redirs = outcome.redirs.flows;
             let model = outcome
                 .model_eligible
-                .then_some(outcome.name.as_deref())
-                .flatten()
-                .and_then(|name| self.nest.catalog.find(name));
+                .then(|| {
+                    self.nest
+                        .stage_flow_model(builder, outcome.name.as_deref(), outcome.execution)
+                })
+                .flatten();
             let mut model_bindings = model
                 .map(|model| model.causal_bindings(&outcome.words))
                 .unwrap_or_default();
@@ -610,7 +646,8 @@ impl Shell<'_> {
             let declared = model
                 .map(|model| model.descriptor_operands(&outcome.words))
                 .unwrap_or_default();
-            let spec = crate::flow::StageSpec {
+            let proc_filesystem = builder.proc_filesystem_here();
+            let mut spec = crate::flow::StageSpec {
                 name: outcome.name,
                 descriptor_operands: outcome
                     .words
@@ -627,6 +664,7 @@ impl Shell<'_> {
                             } => eval::redirection::descriptor_path(
                                 &Word::literal(path.clone()),
                                 env,
+                                proc_filesystem,
                             ),
                             _ => None,
                         };
@@ -652,10 +690,11 @@ impl Shell<'_> {
                                         suffix
                                     )),
                                     env,
+                                    proc_filesystem,
                                 );
                             }
                         }
-                        eval::redirection::descriptor_path(word, env)
+                        eval::redirection::descriptor_path(word, env, proc_filesystem)
                             .or(aliased)
                             .map(|descriptor| (resource, descriptor))
                     })
@@ -676,7 +715,9 @@ impl Shell<'_> {
                 model_bindings,
                 reading,
                 stdout_selections,
+                launches: Vec::new(),
             };
+            spec.launches = self.stage_launches(builder, &spec);
             piped_values = mark_disclosed_environment_reads(
                 builder,
                 env,
@@ -764,5 +805,50 @@ impl Shell<'_> {
                 _ => false,
             })
         })
+    }
+}
+
+impl Shell<'_> {
+    /// Each program a stage launched, when its head named a choice of
+    /// programs and it launched more than one: the launch's argv as the
+    /// execution graph holds it, the name its flow bindings follow and the
+    /// bindings of the model that ran it (`PlanBuilder::launch_name`).
+    fn stage_launches(
+        &self,
+        builder: &PlanBuilder,
+        spec: &crate::flow::StageSpec,
+    ) -> Vec<crate::flow::StageLaunch> {
+        if spec.execution.is_some() {
+            return Vec::new();
+        }
+        let executions = crate::flow::stage_executions(builder, spec);
+        if executions.len() < 2 {
+            return Vec::new();
+        }
+        let dialect = self.nest.os_dialect(builder);
+        executions
+            .into_iter()
+            .filter_map(|execution| {
+                let words: Vec<Word> = builder
+                    .execution_at(execution)?
+                    .argv
+                    .iter()
+                    .map(crate::nest::argument_word)
+                    .collect();
+                let model_bindings = builder
+                    .launch_name(execution)
+                    .and_then(|name| self.nest.catalog.find(name))
+                    .map(|model| model.causal_bindings(&words))
+                    .unwrap_or_default();
+                Some(crate::flow::StageLaunch {
+                    execution,
+                    name: words
+                        .first()
+                        .and_then(|head| crate::flow::stage_program_name(head, dialect)),
+                    words,
+                    model_bindings,
+                })
+            })
+            .collect()
     }
 }

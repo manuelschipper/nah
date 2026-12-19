@@ -72,6 +72,13 @@ impl AnalysisRefusal {
         self.code
     }
 
+    /// Whether this refusal stopped the check short. An adapter that could not
+    /// fully normalize its call only lowers the coverage: the engine still
+    /// analyzes what it was given.
+    pub(crate) fn stopped_check(&self) -> bool {
+        self.component != "adapter-normalization"
+    }
+
     /// Whether this refusal left the evaluation unfinished, out of time or
     /// out of guard matcher work, rather than declining an input the caller
     /// can correct. Its decision counts among incomplete evaluations.

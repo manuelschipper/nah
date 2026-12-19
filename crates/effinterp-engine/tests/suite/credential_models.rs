@@ -46,6 +46,11 @@ fn unknown_options_keep_the_stated_credential_request() {
         ("security", "find-internet-password -g -s fixture.invalid"),
         ("gh", "auth token --help=false"),
         ("op", "read op://example/item/entry"),
+        ("secret-tool", "lookup service example"),
+        ("keyring", "get example alice"),
+        ("nmcli", "-s connection show office"),
+        ("kwallet-query", "-r example kdewallet"),
+        ("keepassxc-cli", "show -s vault.kdbx web/github"),
     ] {
         let request = |plan: &Plan| {
             plan.effects
@@ -79,13 +84,14 @@ fn unknown_options_keep_the_stated_credential_request() {
         for source in variants {
             let plan = shell(&source);
             assert_eq!(request(&plan).as_ref(), Some(&expected), "{source}");
-            // SOPS ignores words after the first input file, including dashed ones.
+            // SOPS ignores words after the first input file, including dashed
+            // ones, and nmcli reads one after `show` as a profile's name.
             assert_eq!(
                 plan.effects.iter().any(|effect| {
                     effect.operation.as_str() == "process.exec"
                         && effect.attributes.contains_key("argument_rejection")
                 }),
-                tool != "sops" || !source.ends_with(" --example-option"),
+                !matches!(tool, "sops" | "nmcli") || !source.ends_with(" --example-option"),
                 "{source}"
             );
         }
@@ -2384,5 +2390,53 @@ fn doppler_run_injects_its_read_into_the_child_environment() {
                 .any(|effect| effect.operation.as_str() == "credential.read_request"),
             "{source}"
         );
+    }
+}
+
+#[test]
+fn local_secret_store_reads_name_the_item_they_print() {
+    let printed = || {
+        serde_json::json!({
+            "mode": "value",
+            "workflow": "ordinary",
+            "purpose": "explicit",
+            "output": "stdout",
+        })
+    };
+    for (source, target) in [
+        (
+            "secret-tool lookup service example username alice",
+            "cred:secret-service/service/example/username/alice",
+        ),
+        // A symbolic selector still names one of the store's items.
+        (
+            "secret-tool lookup service \"$SERVICE\"",
+            "cred:secret-service",
+        ),
+        (
+            "keyring get example alice",
+            "cred:python-keyring/example/alice",
+        ),
+        ("nmcli c s id office --show-s", "cred:networkmanager/office"),
+        ("nmcli -s con show -Guest", "cred:networkmanager/-Guest"),
+        ("nmcli d w s", "cred:networkmanager"),
+        (
+            "kwallet-query -f Passwords -rexample kdewallet",
+            "cred:kwallet/kdewallet/Passwords/example",
+        ),
+        (
+            "keepassxc-cli show -s vault.kdbx web/github",
+            "cred:keepassxc/vault.kdbx/web/github",
+        ),
+        (
+            "keepassxc-cli export vault.kdbx",
+            "cred:keepassxc/vault.kdbx",
+        ),
+    ] {
+        let (operation, actual, attributes, writes) = request(source);
+        assert_eq!(operation, "credential.read_request", "{source}");
+        assert_eq!(actual, target, "{source}");
+        assert_eq!(attributes, printed(), "{source}");
+        assert!(writes.is_empty(), "{source}");
     }
 }

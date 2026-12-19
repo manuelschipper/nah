@@ -9,6 +9,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Range;
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
@@ -42,6 +43,36 @@ pub(crate) use filesystem_observations::filesystem_races::{
 pub(crate) use launch_operands::{InheritedSocketDescriptor, argument_word, word_resource};
 pub(crate) use nested_execution::Transition;
 pub(crate) use nested_execution::execution_environment::INJECTED_ENVIRONMENT;
+
+/// A value producer and the exact bytes it supplied to nested source text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SourceValueProducer {
+    pub(crate) bytes: Range<usize>,
+    pub(crate) producer: crate::flow::FlowRef,
+}
+
+impl Ord for SourceValueProducer {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        (&self.bytes.start, &self.bytes.end, &self.producer).cmp(&(
+            &other.bytes.start,
+            &other.bytes.end,
+            &other.producer,
+        ))
+    }
+}
+
+impl PartialOrd for SourceValueProducer {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+/// Source text and the values a parent frontend expanded into it.
+#[derive(Clone, Default)]
+pub(crate) struct SourceValueFrame {
+    pub(crate) source: String,
+    pub(crate) values: Vec<SourceValueProducer>,
+}
 pub(crate) use nested_execution::execution_graph::degrade_nested;
 pub(crate) use selected_source_input::{SelectedSourceInput, source_refusal_reason};
 use source_resolution::ProbedSource;
@@ -138,6 +169,7 @@ pub(crate) struct Budget {
     /// root stays proportional to how deep they sit, not to how much the
     /// root launched.
     execution_edges_examined: Cell<u64>,
+    nesting: crate::nesting_budget::NestingBudget,
     max_analysis_steps: u64,
     max_analysis_bytes: u64,
     /// The shell segment being walked, if any.
@@ -161,6 +193,24 @@ pub(crate) struct Budget {
     /// segment is granted anything more.
     saturated_segments: Cell<u32>,
     max_heredoc_expansions: u64,
+    /// A PATH candidate a possible launch relaunches by its path, with the
+    /// purpose the search reads sources under, until that launch takes it
+    /// (`Budget::launched_source_purpose`): the script beside the candidate's
+    /// model is read as the search reads it, never under an explicit launch's
+    /// wider admission. Held here, behind the shared budget, rather than on
+    /// the plan builder, whose size every nested launch's frame pays for.
+    relaunched_path_candidate: RefCell<Option<(String, crate::SourcePurpose)>>,
+    /// Certified PATH searches a later launch at the same site may take
+    /// instead of searching again (`exec::SharedPathSearch`). Held behind
+    /// the shared budget for the reason the relaunch mark is, and cleared
+    /// when the builder rolls back, which drops the nodes they name.
+    shared_path_searches: RefCell<Vec<crate::exec::SharedPathSearch>>,
+    /// The next launch `Nest::nest` enters is one stage of a pipeline its
+    /// caller wires (`Nest::nest_pipeline_stage`), and the flow stage that
+    /// launch returns. Held behind the shared budget, as the relaunch mark
+    /// is, so no nested launch's frame grows.
+    pipeline_stage_requested: Cell<bool>,
+    collected_pipeline_stage: RefCell<Option<Box<(crate::flow::StageSpec, ProvenanceRef)>>>,
     steps_saturated: Cell<bool>,
     bytes_saturated: Cell<bool>,
     /// Configured execution-node budget.
@@ -245,6 +295,10 @@ pub(crate) struct BudgetSnapshot {
 }
 
 impl Budget {
+    pub(crate) fn nesting(&self) -> &crate::nesting_budget::NestingBudget {
+        &self.nesting
+    }
+
     pub(crate) fn new(limits: &AnalysisLimits) -> Self {
         let max = limits.max_execution_nodes;
         Self {
@@ -264,6 +318,7 @@ impl Budget {
             retained_bytes: Cell::new(0),
             state_scan_entries: Cell::new(0),
             execution_edges_examined: Cell::new(0),
+            nesting: crate::nesting_budget::NestingBudget::new(),
             max_analysis_steps: limits.max_analysis_steps,
             max_analysis_bytes: limits.max_analysis_bytes,
             segment: Cell::new(None),
@@ -289,6 +344,10 @@ impl Budget {
             segment_item: RefCell::new(None),
             saturated_segments: Cell::new(0),
             max_heredoc_expansions: limits.max_heredoc_expansions,
+            relaunched_path_candidate: RefCell::new(None),
+            shared_path_searches: RefCell::new(Vec::new()),
+            pipeline_stage_requested: Cell::new(false),
+            collected_pipeline_stage: RefCell::new(None),
             steps_saturated: Cell::new(false),
             bytes_saturated: Cell::new(false),
             limit: max,
@@ -316,6 +375,79 @@ impl Budget {
             window_starved: self.window_starved.get(),
             filesystem: self.filesystem_observations.filesystem.borrow().clone(),
         }
+    }
+
+    /// Ask the next `Nest::nest` launch for its flow stage.
+    pub(crate) fn request_pipeline_stage(&self) {
+        self.pipeline_stage_requested.set(true);
+        self.collected_pipeline_stage.borrow_mut().take();
+    }
+
+    /// Whether the launch being entered was asked for its flow stage,
+    /// clearing the request.
+    pub(crate) fn take_pipeline_stage_request(&self) -> bool {
+        self.pipeline_stage_requested.replace(false)
+    }
+
+    pub(crate) fn collect_pipeline_stage(
+        &self,
+        spec: crate::flow::StageSpec,
+        scope: ProvenanceRef,
+    ) {
+        *self.collected_pipeline_stage.borrow_mut() = Some(Box::new((spec, scope)));
+    }
+
+    /// The flow stage the requested launch collected, if it launched one.
+    pub(crate) fn take_collected_pipeline_stage(
+        &self,
+    ) -> Option<Box<(crate::flow::StageSpec, ProvenanceRef)>> {
+        self.pipeline_stage_requested.set(false);
+        self.collected_pipeline_stage.borrow_mut().take()
+    }
+
+    /// Mark `candidate` as the PATH candidate the next launch of its spelled
+    /// path relaunches, read under `purpose`; `None` clears the mark.
+    pub(crate) fn mark_relaunched_path_candidate(
+        &self,
+        candidate: Option<(String, crate::SourcePurpose)>,
+    ) {
+        *self.relaunched_path_candidate.borrow_mut() = candidate;
+    }
+
+    /// The purpose a launch of the spelled path `program` reads a script
+    /// there under: the PATH search's for the possible launch of a candidate
+    /// (`mark_relaunched_path_candidate`, taken here by that launch), an
+    /// explicit launch's otherwise.
+    pub(crate) fn launched_source_purpose(&self, program: &str) -> crate::SourcePurpose {
+        self.relaunched_path_candidate
+            .borrow_mut()
+            .take()
+            .filter(|(path, _)| path == program)
+            .map_or(crate::SourcePurpose::LaunchedExecutable, |(_, purpose)| {
+                purpose
+            })
+    }
+
+    /// Keep a certified PATH search for a later launch at the same site.
+    pub(crate) fn share_path_search(&self, search: crate::exec::SharedPathSearch) {
+        self.shared_path_searches.borrow_mut().push(search);
+    }
+
+    /// The kept PATH search `matches` takes, if any.
+    pub(crate) fn find_shared_path_search<R>(
+        &self,
+        matches: impl FnMut(&crate::exec::SharedPathSearch) -> Option<R>,
+    ) -> Option<R> {
+        self.shared_path_searches
+            .borrow()
+            .iter()
+            .rev()
+            .find_map(matches)
+    }
+
+    /// Drop every kept PATH search: a rollback removed the nodes they name.
+    pub(crate) fn forget_shared_path_searches(&self) {
+        self.shared_path_searches.borrow_mut().clear();
     }
 
     /// Invocations charged since `snap` was taken.
@@ -777,6 +909,10 @@ pub(crate) struct Nest<'a> {
     pub registration: Option<&'a crate::Registration>,
     pub path_platform: effinterp_proto::PathPlatform,
     pub script_origins: RefCell<Vec<Option<String>>>,
+    /// Values expanded by a parent frontend into the current inline source.
+    /// Each frontend attaches them only to uses of text parsed from that
+    /// source; ordinary literal subjects leave the entry empty.
+    pub source_value_producers: RefCell<Vec<SourceValueFrame>>,
     /// Shell script named by `$0`, retained across sourcing for interpreter self re-reads.
     pub current_script: RefCell<Option<(String, String)>>,
     pub catalog: &'a Catalog,
@@ -796,6 +932,9 @@ pub(crate) struct Nest<'a> {
     pub subject_source: Option<&'a str>,
     /// Manifest scripts and Make recipes cannot admit files reached from their text.
     pub source_resolution_disabled: Cell<bool>,
+    /// Source reads answer with the host's bytes as the call found them,
+    /// whatever this call writes first (`Nest::reading_sources_before_call`).
+    pub sources_before_call: Cell<bool>,
     /// The origin and text of the `package.json` whose script is being
     /// followed. A package manager run from that script's text reads the same
     /// manifest when its runtime cwd resolves to it, so that run may reuse it
@@ -877,6 +1016,15 @@ pub(crate) struct Nest<'a> {
 }
 
 impl Nest<'_> {
+    /// The tool dialect an invocation runs under
+    /// ([`crate::builder::PlanBuilder::os_dialect`]).
+    pub(crate) fn os_dialect(
+        &self,
+        builder: &crate::builder::PlanBuilder,
+    ) -> effinterp_proto::OsDialect {
+        builder.os_dialect()
+    }
+
     /// Walk a login shell's startup files under their own share of the
     /// deadline and their own steps ([`Budget::walk_startup_share`]), and
     /// under their own count of resolved source files, so the command after
@@ -912,6 +1060,27 @@ impl Nest<'_> {
         read
     }
 
+    /// The command model whose declared bindings a stage's flow follows: the
+    /// one its name selects, or else the one the name its execution's word
+    /// fixes selects (`PlanBuilder::launch_name`). A path outside the system
+    /// directories (`/opt/homebrew/bin/cat`) or a word that fixes only the
+    /// program's name (`"$TOOLS/cat"`) selects no model by name, but the
+    /// model that ran still states the bytes it passes on. Those bindings
+    /// certify only what the execution's own assurance does
+    /// (`flow::command_bindings`).
+    pub(crate) fn stage_flow_model(
+        &self,
+        builder: &PlanBuilder,
+        name: Option<&str>,
+        execution: Option<effinterp_proto::ExecutionNodeRef>,
+    ) -> Option<&dyn crate::models::CommandModel> {
+        name.and_then(|name| self.catalog.find(name)).or_else(|| {
+            execution
+                .and_then(|execution| builder.launch_name(execution))
+                .and_then(|name| self.catalog.find(name))
+        })
+    }
+
     pub(crate) fn current_source_cwd(&self) -> Option<String> {
         self.source_cwds.borrow().last().cloned().unwrap_or(None)
     }
@@ -924,6 +1093,106 @@ impl Nest<'_> {
         self.cwd_nodes.borrow().last().copied().unwrap_or(None)
     }
 
+    /// Values expanded into the source text under analysis. A program the
+    /// text launches opens a frame of its own with no source (`begin`), and
+    /// the launching walk still reads that program's argv from the text, so
+    /// the innermost frame that holds source text answers.
+    pub(crate) fn current_source_value_producers(&self) -> Vec<SourceValueProducer> {
+        self.source_value_producers
+            .borrow()
+            .iter()
+            .rev()
+            .find(|frame| !frame.source.is_empty())
+            .map(|frame| frame.values.clone())
+            .unwrap_or_default()
+    }
+
+    /// Values whose supplied source bytes overlap `range`, translated so the
+    /// returned ranges are relative to its start.
+    pub(crate) fn source_value_producers_in_range(
+        &self,
+        range: Range<usize>,
+    ) -> Vec<SourceValueProducer> {
+        self.current_source_value_producers()
+            .into_iter()
+            .filter_map(|value| {
+                let start = value.bytes.start.max(range.start);
+                let end = value.bytes.end.min(range.end);
+                (start < end).then(|| SourceValueProducer {
+                    bytes: start - range.start..end - range.start,
+                    producer: value.producer,
+                })
+            })
+            .collect()
+    }
+
+    /// Producers overlapping one parsed word of a statement found in the
+    /// current source. PowerShell removes comments before parsing statements,
+    /// so a statement that no longer occurs verbatim carries no source value.
+    pub(crate) fn source_value_producers_in_statement_word(
+        &self,
+        statement: &str,
+        word: Range<usize>,
+    ) -> Vec<crate::flow::FlowRef> {
+        let frames = self.source_value_producers.borrow();
+        let Some(frame) = frames.iter().rev().find(|frame| !frame.source.is_empty()) else {
+            return Vec::new();
+        };
+        let mut producers = frame
+            .source
+            .match_indices(statement)
+            .flat_map(|(statement_start, _)| {
+                let start = statement_start + word.start;
+                let end = statement_start + word.end;
+                frame
+                    .values
+                    .iter()
+                    .filter(move |value| value.bytes.start < end && start < value.bytes.end)
+                    .map(|value| value.producer.clone())
+            })
+            .collect::<Vec<_>>();
+        producers.sort();
+        producers.dedup();
+        producers
+    }
+
+    /// Analyze nested source in the same execution level while retaining
+    /// values that its caller expanded into the source text.
+    pub(crate) fn with_source_value_producers<R>(
+        &self,
+        source: &str,
+        producers: Vec<SourceValueProducer>,
+        analyze: impl FnOnce() -> R,
+    ) -> R {
+        self.source_value_producers
+            .borrow_mut()
+            .push(SourceValueFrame {
+                source: source.to_string(),
+                values: producers,
+            });
+        let result = analyze();
+        self.source_value_producers.borrow_mut().pop();
+        result
+    }
+
+    /// As `nest`, for one stage of a pipeline the caller wires itself with
+    /// `flow::build_pipeline`: the launch's flow stage is returned, with the
+    /// launch's scope, instead of being built on its own. None when the
+    /// request launched no single program (a choice of programs, a refused
+    /// frame, a non-exec subject), whose stages are then built as `nest`
+    /// builds them.
+    pub(crate) fn nest_pipeline_stage(
+        &self,
+        builder: &mut PlanBuilder,
+        transition: Transition,
+        provenance: &[ProvenanceRef],
+        depth: u64,
+    ) -> Option<Box<(crate::flow::StageSpec, ProvenanceRef)>> {
+        self.budget.request_pipeline_stage();
+        self.nest(builder, transition, provenance, depth);
+        self.budget.take_collected_pipeline_stage()
+    }
+
     /// Enter, analyze and end a nested execution in its own frame.
     pub(crate) fn nest(
         &self,
@@ -932,6 +1201,18 @@ impl Nest<'_> {
         provenance: &[ProvenanceRef],
         depth: u64,
     ) {
+        // Only this launch answers a pipeline stage request; the launches
+        // its analysis nests build their own stages.
+        let pipeline_stage = self.budget.take_pipeline_stage_request();
+        // Each program a choice of head word can name is a launch of its own.
+        if let Some(launches) =
+            transition.program_alternatives(self.limits.max_value_cardinality as usize)
+        {
+            for launch in launches {
+                self.nest(builder, launch, provenance, depth);
+            }
+            return;
+        }
         let subject = transition.subject.clone();
         let shell_text_executable = transition.shell_text_executable;
         let windows_search_shell = transition.windows_search_shell;
@@ -980,13 +1261,11 @@ impl Nest<'_> {
             let reading =
                 crate::exec::stage_reading_without(builder, &words, effect_start..effect_end);
             let model_bindings = if model_eligible {
-                words
+                let name = words
                     .first()
                     .and_then(Word::as_literal)
-                    .and_then(|name| {
-                        self.catalog
-                            .find(&crate::models::program_name(name, subject_cwd(&subject)))
-                    })
+                    .map(|name| crate::models::program_name(name, subject_cwd(&subject)));
+                self.stage_flow_model(builder, name.as_deref(), Some(frame.execution))
                     .map(|model| {
                         let mut bindings = model.causal_bindings(&words);
                         if let Some((words, _)) = &reading {
@@ -1014,8 +1293,11 @@ impl Nest<'_> {
                 model_bindings,
                 reading,
                 stdout_selections: Vec::new(),
+                launches: Vec::new(),
             };
-            if crate::flow::needs_single_stage(builder, &spec) {
+            if pipeline_stage {
+                self.budget.collect_pipeline_stage(spec, frame.scope);
+            } else if crate::flow::needs_single_stage(builder, &spec) {
                 crate::flow::build_root_exec_stage(builder, spec, vec![frame.scope]);
             }
         } else {
@@ -1039,6 +1321,17 @@ pub(crate) fn subject_cwd(subject: &Subject) -> Option<&str> {
         | Subject::Shell { cwd, .. }
         | Subject::Source { cwd, .. }
         | Subject::ToolCall { cwd, .. } => cwd.as_deref(),
+        Subject::Sql { .. } => None,
+    }
+}
+
+/// The host context a subject carries; SQL carries none.
+pub(crate) fn subject_context(subject: &Subject) -> Option<&effinterp_proto::HostContext> {
+    match subject {
+        Subject::Exec { context, .. }
+        | Subject::Shell { context, .. }
+        | Subject::Source { context, .. }
+        | Subject::ToolCall { context, .. } => Some(context),
         Subject::Sql { .. } => None,
     }
 }
@@ -1132,6 +1425,7 @@ pub(crate) fn analyze_subject(
                 model_bindings,
                 reading,
                 stdout_selections: Vec::new(),
+                launches: Vec::new(),
             };
             if crate::flow::needs_single_stage(builder, &spec) {
                 crate::flow::build_root_exec_stage(builder, spec, scope.into_iter().collect());

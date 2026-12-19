@@ -251,7 +251,7 @@ impl CommandModel for LsMetadata {
             if let Some(names) = names {
                 builder.record_stdout_paths(crate::models::PrintedPaths {
                     paths: names,
-                    nul: false,
+                    delimiter: crate::models::PrintedPathDelimiter::Newline,
                     condition: None,
                     under: Some(path),
                     filtered: false,
@@ -278,7 +278,7 @@ impl CommandModel for LsMetadata {
                     .iter()
                     .map(|(_, operand)| (*operand).clone())
                     .collect(),
-                nul: false,
+                delimiter: crate::models::PrintedPathDelimiter::Newline,
                 condition: None,
                 under: Some(path),
                 filtered: false,

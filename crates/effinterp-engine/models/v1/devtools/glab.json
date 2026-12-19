@@ -34,7 +34,7 @@
         "kind": "fact_assertions",
         "name": "p18b/devtools/glab@v1",
         "path": "../../tests/fixtures/model_tranche/glab.json",
-        "digest": "blake3:597460b694dca3a8da7683feb46b91baa9013f67e4c87ba157007c2dd9fac1c7"
+        "digest": "blake3:bc39bd3499f383d89e9dfdb29cae9a08cf490108ed5b7cf3aa79abf1003ca6cf"
       }
     ],
     "negative_tests": [

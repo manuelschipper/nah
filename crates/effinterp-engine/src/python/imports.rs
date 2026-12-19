@@ -199,6 +199,9 @@ struct PythonModuleLookup {
     candidates: Vec<String>,
     sources: Vec<PythonModuleSource>,
     gap: Option<(Option<usize>, ExecutionContent)>,
+    /// Candidates a write of this call names whose selection the search
+    /// could not establish: each may be the module that runs.
+    possible_writes: Vec<usize>,
     children: PackageDirs,
 }
 
@@ -264,9 +267,26 @@ pub(crate) struct PythonImportCache {
     /// The resolver refused dependency traversal once; later imports keep
     /// their dependency-request boundaries without probing again.
     denied: Cell<bool>,
+    /// Module stems the resolver proved have no native-extension candidate
+    /// on the host (`python_module_candidate_roles`).
+    native_absent: RefCell<HashSet<(crate::SourceNamespace, String)>>,
 }
 
 impl PythonImportCache {
+    /// Whether the host was already shown to hold no native-extension
+    /// candidate for this module stem.
+    pub(crate) fn native_candidates_absent(&self, stem: &(crate::SourceNamespace, String)) -> bool {
+        self.native_absent.borrow().contains(stem)
+    }
+
+    pub(crate) fn record_native_candidates_absent(
+        &self,
+        namespace: crate::SourceNamespace,
+        path: String,
+    ) {
+        self.native_absent.borrow_mut().insert((namespace, path));
+    }
+
     pub(crate) fn pytest_source_recorded(&self, builder: &PlanBuilder, path: &str) -> bool {
         self.pytest_sources
             .borrow()
@@ -434,14 +454,16 @@ fn search_module_in_roots(
     let runtime_cwd = nest.current_runtime_cwd();
     let mut namespaces = Vec::new();
     let mut unknown_package = false;
-    let order_unestablished = parents.unordered
-        || search.resolution_unestablished
-        || search.changed_modules.iter().any(|changed| {
-            specifier == changed
-                || specifier
-                    .strip_prefix(changed.as_str())
-                    .is_some_and(|suffix| suffix.starts_with('.'))
-        });
+    // A changed `sys.modules` entry or package `__path__` may answer the
+    // import without this search, so no candidate here is a possible winner.
+    let module_changed = search.changed_modules.iter().any(|changed| {
+        specifier == changed
+            || specifier
+                .strip_prefix(changed.as_str())
+                .is_some_and(|suffix| suffix.starts_with('.'))
+    });
+    let order_unestablished =
+        parents.unordered || search.resolution_unestablished || module_changed;
     if order_unestablished {
         lookup.unobserved(ExecutionInputReason::Ambiguous);
     }
@@ -520,6 +542,15 @@ fn search_module_in_roots(
                 SourceSearchObservation::Refused(refusal) => {
                     lookup.unobserved(source_refusal_reason(refusal));
                     unknown_package |= is_package;
+                    if !module_changed && nest.may_hold_named_source_write(builder, &path) {
+                        lookup.possible_writes.push(selected);
+                        // A write on every path leaves this file in place,
+                        // so no later candidate in this entry can win.
+                        if nest.has_named_source_write(builder, &path) {
+                            found = true;
+                            break;
+                        }
+                    }
                 }
                 SourceSearchObservation::ResolverUnavailable => {
                     lookup.unobserved(ExecutionInputReason::ResolverUnavailable);
@@ -914,6 +945,9 @@ impl PythonWalker<'_, '_> {
                     },
                 );
             }
+            if self.capture.is_none() {
+                self.record_possible_python_imports(specifier, lookup);
+            }
         }
         for (arm, source) in lookup.sources.iter().enumerate() {
             if lookup.gap.is_some() {
@@ -925,6 +959,33 @@ impl PythonWalker<'_, '_> {
             if lookup.gap.is_some() {
                 self.builder.pop_condition();
             }
+        }
+    }
+
+    /// Each written candidate the search could not establish may be the
+    /// module this import runs: a possible code input, not a selection.
+    fn record_possible_python_imports(&mut self, specifier: &str, lookup: &PythonModuleLookup) {
+        let candidates = lookup
+            .candidates
+            .iter()
+            .map(|path| fs_path_resource(path))
+            .collect::<Vec<_>>();
+        for &index in &lookup.possible_writes {
+            let input = self.nest.source_input(
+                self.builder,
+                specifier,
+                SourcePurpose::DependencySource,
+                ExecutionContent::Unobserved {
+                    reason: ExecutionInputReason::Stale,
+                },
+                &self.builder.current_execution_component(),
+            );
+            self.nest.record_possible_written_module(
+                self.builder,
+                &lookup.candidates[index],
+                candidates.clone(),
+                input,
+            );
         }
     }
 

@@ -22,6 +22,8 @@ pub struct EffectTarget<'a> {
     pub request_assurance: Option<crate::RequestAssurance>,
     pub condition: Option<&'a Option<crate::Condition>>,
     pub execution_assurance: Option<crate::ExecutionAssurance>,
+    /// The process table of the owning execution, where the target has one.
+    pub process_table: Option<crate::ProcessTable>,
 }
 impl<'a> From<&'a crate::Effect> for EffectTarget<'a> {
     fn from(effect: &'a crate::Effect) -> Self {
@@ -34,6 +36,7 @@ impl<'a> From<&'a crate::Effect> for EffectTarget<'a> {
             request_assurance: Some(effect.request_assurance),
             condition: Some(&effect.condition),
             execution_assurance: None,
+            process_table: None,
         }
     }
 }
@@ -48,6 +51,7 @@ impl<'a> From<&'a crate::EffectFact> for EffectTarget<'a> {
             request_assurance: Some(effect.request_assurance),
             condition: Some(&effect.condition),
             execution_assurance: None,
+            process_table: None,
         }
     }
 }

@@ -123,6 +123,12 @@ impl BashOptions {
             }
     }
 
+    /// POSIX mode as the launch states it: `Some(true)` for `--posix` or
+    /// `-o posix`, `Some(false)` for `+o posix`, `None` when unnamed.
+    pub(crate) fn posix_option(&self) -> Option<bool> {
+        self.posix
+    }
+
     pub(crate) fn shopt(&self, name: &str) -> Option<bool> {
         self.shopts.get(name).copied()
     }

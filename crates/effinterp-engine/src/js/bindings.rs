@@ -81,6 +81,17 @@ pub(super) struct Bindings {
     /// Call span → canonical module, for a loader call whose specifier is a
     /// literal (`require.call(null, 'fs')`, `createRequire(...)('fs')`).
     pub(super) loaded_literals: HashMap<(u32, u32), String>,
+    /// Call span → what the module-load owner classifies the call as. Filled
+    /// for module summaries, which record its module through `LoadSites`
+    /// rather than as a call edge.
+    pub(super) loader_uses: HashMap<(u32, u32), super::module_load::JsLoaderUse>,
+    /// Spans of the `require` references a program scope binds. Such a
+    /// `require` is the program's own function, not the runtime's loader.
+    pub(super) bound_require_spans: HashSet<u32>,
+    /// Identifier reference span → what the function- or block-scoped
+    /// binding it reads holds; see [`resolve::bind_js_local_references`].
+    /// A reference listed here is never answered by the name-keyed maps.
+    pub(super) local_references: HashMap<u32, resolve::JsLocalReference>,
     /// Stable module-scope object literals available to function summaries.
     pub(super) object_literal_vars: JsObjectLiteralBindings,
     /// Stable module-scope string literals available to function summaries.
@@ -168,11 +179,14 @@ impl Bindings {
     /// when `require` is not the runtime's loader. A loader call the module
     /// owner already named still binds, including `createRequire` assigned
     /// to a local called `require`.
-    fn js_initializer_module(&self, expr: &Expression) -> Option<String> {
+    pub(super) fn js_initializer_module(&self, expr: &Expression) -> Option<String> {
         if let Some(module) = self.loaded_call_module(expr) {
             return Some(module);
         }
-        if self.require_shadowed && resolve::require_module(expr).is_some() {
+        if (self.require_shadowed && resolve::require_module(expr).is_some())
+            || loaded_require_callee(expr)
+                .is_some_and(|span| self.bound_require_spans.contains(&span))
+        {
             return None;
         }
         resolve::js_initializer_module(expr).or_else(|| match expr {
@@ -180,6 +194,26 @@ impl Bindings {
             Expression::StaticMemberExpression(_) => resolve::resolve_js_api_module(expr, self),
             _ => None,
         })
+    }
+
+    /// [`resolve::require_module`] when `require` there is the runtime's loader.
+    pub(super) fn runtime_require_module(&self, expr: &Expression) -> Option<String> {
+        if self.require_shadowed
+            || resolve::require_callee(expr)
+                .is_some_and(|span| self.bound_require_spans.contains(&span))
+        {
+            return None;
+        }
+        resolve::require_module(expr)
+    }
+
+    /// What the function- or block-scoped binding read at this identifier
+    /// holds. `None` means it reads a module-scope binding or a global.
+    pub(super) fn local_reference(
+        &self,
+        id: &oxc_ast::ast::IdentifierReference,
+    ) -> Option<&resolve::JsLocalReference> {
+        self.local_references.get(&id.span.start)
     }
 
     fn loaded_call_module(&self, expr: &Expression) -> Option<String> {
@@ -1369,5 +1403,14 @@ fn clear_bound_pattern(
             default_imports,
             member_producers,
         ),
+    }
+}
+
+/// Where the `require` of a `require(...)` initializer starts, also below a
+/// member read of its result (`require('fs').promises`).
+fn loaded_require_callee(expr: &Expression) -> Option<u32> {
+    match unparen(expr) {
+        Expression::StaticMemberExpression(member) => loaded_require_callee(&member.object),
+        other => resolve::require_callee(other),
     }
 }

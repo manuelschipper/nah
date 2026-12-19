@@ -13,6 +13,7 @@ use super::resource_transitions::{causal_branch_path, resource_transition_key};
 use super::{effect_fs_path, fs_path_contains};
 
 /// FIFO transfers pair reads and writes within one known lifetime, regardless of launch order.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn add_fifo_transfers(
     graph: &mut CausalGraphBuilder<'_>,
     effects: &[Effect],
@@ -21,6 +22,7 @@ pub(super) fn add_fifo_transfers(
     boundaries: &[Boundary],
     effect_nodes: &[Option<OccurrenceId>],
     transfer_bindings: &[TransferBinding],
+    path_platform: effinterp_proto::PathPlatform,
 ) {
     // A FIFO created here transports bytes, not stored file state. Keep its
     // lifetime and rename evidence separate from lexical path transitions.
@@ -132,7 +134,7 @@ pub(super) fn add_fifo_transfers(
             }
             continue;
         };
-        let Some(key) = resource_transition_key(effect) else {
+        let Some(key) = resource_transition_key(effect, path_platform) else {
             continue;
         };
         if effect.operation.as_str() == "filesystem.delete" {

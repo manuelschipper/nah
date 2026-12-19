@@ -7,7 +7,7 @@ protected-state changes outside maintenance.
 
 ## Enforced
 
-- Eight guards of 60 rules, each on or off with a default, plus `self`.
+- Eight guards of 62 rules, each on or off with a default, plus `self`.
 - nah only blocks/delegates; guards never authorize.
 - Failures delegate under the default `--fail-open`, except the blocks
   `nah docs configuration` lists; `--fail-closed` blocks them. Live failures
@@ -30,16 +30,16 @@ protected-state changes outside maintenance.
   by default.
 - `remote-code/package-unpublish`: npm unpublish, RubyGems yank and owner
   changes, on by default; `remote-code/package-publish`: reviewed publishing,
-  off by default; dry runs delegate.
+  on by default; dry runs delegate.
 - Filesystem rules cover auth/identity, startup, profiles, outside-project
   recursive deletion, world-write, setuid/setgid, and privileged command
   shadowing. Ordinary profile edits, startup commands, and world-write
   are off by default.
-- `infrastructure/container-prune` blocks Podman reset by default, and
+- `infrastructure/container-prune` blocks Podman reset by default,
+  `infrastructure/cloud-resources-destroy` blocks whole-stack IaC and
+  reviewed cloud deletes by default, and
   `infrastructure/container-volume-prune` (off by default) broad volume prune
-  and Compose `down`/`rm` volume removal;
-  `infrastructure/cloud-resources-destroy` (off by default), whole-stack IaC and
-  reviewed cloud deletes. Compose
+  and Compose `down`/`rm` volume removal. Compose
   files are not inspected, and Compose excludes external volumes from `down -v`.
   Narrow/dry-run, named container/volume removal, and
   targeted/saved/ambient/other IaC delegate.
@@ -102,9 +102,9 @@ open `nah tui`, start a nap, or edit protected state. Settings are per user,
 or machine-wide on a managed install: no file in a repository changes what
 nah enforces.
 
-Path guards exclude reads. Gaps include Windows Run keys, `schtasks`,
-runtime/offline/editor `systemctl`, `launchctl` bootstrap/bootout, dynamic input,
-arbitrary executables, and scripted editors without a proven classified write.
+Path guards exclude reads. Gaps include runtime/offline/editor `systemctl`,
+`launchctl` bootstrap/bootout, dynamic input, arbitrary executables, and
+scripted editors without a proven classified write.
 
 ## Operator maintenance
 
@@ -116,7 +116,8 @@ minutes; guards keep running.
 Starting or extending a nap needs an operator terminal, or root on a
 managed install (below). Invalid or expired
 authenticated state fails awake; direct mutation of its state, key, or lock
-always blocks. Proven removal, rename, or recursive mutation of the home `.nah`
+always blocks, and so does reading the key (`~/.nah/nap.key`), by name or in a
+copy, archive, glob, search or listing that takes it. Proven removal, rename, or recursive mutation of the home `.nah`
 container also stays protected during any nap; an agent doing that maintenance
 requires operator action. Whole-home/root operations retain their existing tiers.
 A user install's nap is user-global; a managed nap pauses only the

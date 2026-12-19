@@ -3,6 +3,8 @@ use std::collections::BTreeMap;
 use nah_proto::effinterp_proto::{AttrValue, Effect, Plan, ResourceExpr, content_digest};
 use serde::Serialize;
 
+use super::super::flow::PlanFlow;
+use super::super::within;
 use super::{CallFacts, World, concrete_path};
 
 /// A state a write leaves a file in, where the plan states the content.
@@ -92,12 +94,14 @@ impl CallFileContent {
     pub(super) fn record_file_write(
         &mut self,
         facts: &mut CallFacts,
-        index: usize,
+        local_index: usize,
+        effect_offset: usize,
         effect: &Effect,
         path: String,
         world: &dyn World,
     ) {
-        facts.write_effects.push((index, path.clone()));
+        let global_index = effect_offset + local_index;
+        facts.write_effects.push((global_index, path.clone()));
         let content = resulting_content(&effect.attributes, &path, self.contents.get(&path), world);
         let appends = matches!(effect.attributes.get("append"), Some(AttrValue::Bool(true)));
         // Recovering the written content only failed to read the file's prior text.
@@ -119,7 +123,7 @@ impl CallFileContent {
         }
         match &content {
             Some(content) => facts.writes.push(WrittenFile {
-                at: index,
+                at: global_index,
                 path: path.clone(),
                 content: content.clone(),
                 replaces: !matches!(effect.attributes.get("append"), Some(AttrValue::Bool(true))),
@@ -129,13 +133,14 @@ impl CallFileContent {
                 ),
             }),
             None => facts.opaque.push(OpaqueFileWrite {
-                at: index,
+                at: global_index,
                 path: path.clone(),
                 source: None,
                 unread_before,
             }),
         }
-        self.history.push((index, path.clone(), content.clone()));
+        self.history
+            .push((local_index, path.clone(), content.clone()));
         self.contents.insert(path, content);
     }
 
@@ -160,24 +165,102 @@ impl CallFileContent {
 }
 
 impl CallFacts {
-    /// A patterned archive extraction takes its archive from the nearest
-    /// earlier concrete read in the same execution.
-    pub(super) fn record_archive_extraction(
+    /// A download's write whose file name the server chooses, in one folder,
+    /// among names its globs fix: the engine's unnamed download attributes
+    /// with name globs, none of which leaves the name open. A download that
+    /// may also fill subfolders, or whose name nothing narrows, states no
+    /// pattern: session memory cannot tell which later file it wrote.
+    pub(super) fn record_patterned_download(
         &mut self,
-        plan: &Plan,
-        index: usize,
+        global_index: usize,
         effect: &Effect,
         world: &dyn World,
     ) {
-        if let Some(folder) = pattern_folder(&effect.resource) {
-            for read in plan.effects[..index].iter().rev() {
-                if read.execution == effect.execution
-                    && read.operation.as_str() == "filesystem.read"
-                    && let Some(archive) = concrete_path(&read.resource)
-                {
-                    self.extractions
-                        .push((world.canonical(archive), world.canonical(&folder)));
-                    break;
+        use nah_proto::effinterp_proto::{
+            UNNAMED_DOWNLOAD_DIRECTORY, UNNAMED_DOWNLOAD_NAME_GLOBS, UNNAMED_DOWNLOAD_RECURSIVE,
+        };
+        let Some(AttrValue::String(folder)) = effect.attributes.get(UNNAMED_DOWNLOAD_DIRECTORY)
+        else {
+            return;
+        };
+        if effect.attributes.get(UNNAMED_DOWNLOAD_RECURSIVE) == Some(&AttrValue::Bool(true)) {
+            return;
+        }
+        let globs = match effect.attributes.get(UNNAMED_DOWNLOAD_NAME_GLOBS) {
+            Some(AttrValue::String(glob)) => vec![glob],
+            Some(AttrValue::List(globs)) => globs
+                .iter()
+                .map(|glob| match glob {
+                    AttrValue::String(glob) => Some(glob),
+                    _ => None,
+                })
+                .collect::<Option<Vec<_>>>()
+                .unwrap_or_default(),
+            _ => Vec::new(),
+        };
+        if globs.is_empty()
+            || globs
+                .iter()
+                .any(|glob| glob.contains('/') || glob.chars().all(|c| c == '*'))
+        {
+            return;
+        }
+        let folder = world.canonical(folder);
+        let folder = folder.trim_end_matches('/');
+        self.patterned_downloads.push((
+            global_index,
+            globs
+                .into_iter()
+                .map(|glob| format!("{folder}/{glob}"))
+                .collect(),
+        ));
+    }
+
+    /// Each patterned archive extraction of `plan` takes its archive from
+    /// the nearest earlier read whose bytes reach the extraction, through a
+    /// pipe too (`dpkg-deb --fsys-tarfile pkg.deb | tar -x`), or else from
+    /// the nearest earlier read in the extractor's own execution. A read of
+    /// the extraction's own folder is never its archive. The archive is a
+    /// path or, where the read names one, a glob.
+    pub(super) fn add_archive_extractions(
+        &mut self,
+        plan: &Plan,
+        flow: &PlanFlow,
+        world: &dyn World,
+    ) {
+        for (index, effect) in plan.effects.iter().enumerate() {
+            if effect.operation.as_str() != "filesystem.write"
+                || concrete_path(&effect.resource).is_some()
+            {
+                continue;
+            }
+            let Some(folder) = pattern_folder(&effect.resource) else {
+                continue;
+            };
+            let archive_of = |read: &Effect| {
+                if read.operation.as_str() != "filesystem.read" || read.realm != effect.realm {
+                    return None;
+                }
+                let archive = match concrete_path(&read.resource) {
+                    Some(path) => path.to_owned(),
+                    None => read_glob(&read.resource)?,
+                };
+                (archive != folder && !within(&archive, &folder)).then_some(archive)
+            };
+            let earlier = plan.effects[..index].iter().enumerate().rev();
+            let archive = earlier
+                .clone()
+                .filter(|(read, _)| flow.reaches_local(*read, index))
+                .find_map(|(_, read)| archive_of(read))
+                .or_else(|| {
+                    earlier
+                        .filter(|(_, read)| read.execution == effect.execution)
+                        .find_map(|(_, read)| archive_of(read))
+                });
+            if let Some(archive) = archive {
+                let extraction = (canonical_glob(&archive, world), world.canonical(&folder));
+                if !self.extractions.contains(&extraction) {
+                    self.extractions.push(extraction);
                 }
             }
         }
@@ -185,13 +268,20 @@ impl CallFacts {
 
     /// An opaque file write takes its source from the preceding same-execution
     /// reads or deletes, excluding the destination itself.
-    pub(super) fn record_opaque_write_sources(&mut self, plan: &Plan, world: &dyn World) {
+    pub(super) fn record_opaque_write_sources(
+        &mut self,
+        plan: &Plan,
+        opaque_start: usize,
+        effect_offset: usize,
+        world: &dyn World,
+    ) {
         // A move or copy names its source by the transfer edge into its
         // destination; the plan lists the source's read or delete first in
         // the same execution.
-        for opaque in &mut self.opaque {
-            let execution = plan.effects[opaque.at].execution;
-            opaque.source = plan.effects[..opaque.at]
+        for opaque in &mut self.opaque[opaque_start..] {
+            let local_at = opaque.at - effect_offset;
+            let execution = plan.effects[local_at].execution;
+            opaque.source = plan.effects[..local_at]
                 .iter()
                 .rev()
                 .take_while(|effect| effect.execution == execution)
@@ -262,4 +352,30 @@ fn pattern_folder(resource: &ResourceExpr) -> Option<String> {
     let fixed = &glob[..glob.find(['*', '?', '[']).unwrap_or(glob.len())];
     let folder = fixed.trim_end_matches('/');
     (folder.starts_with('/') && folder.len() > 1).then(|| folder.to_owned())
+}
+
+/// The glob a filesystem read names, if its resource is a path pattern.
+fn read_glob(resource: &ResourceExpr) -> Option<String> {
+    let ResourceExpr::Pattern { pattern } = resource else {
+        return None;
+    };
+    serde_json::to_value(pattern)
+        .ok()?
+        .get("glob")?
+        .as_str()
+        .map(str::to_owned)
+}
+
+/// `glob` with the folder before its first wildcard canonical, as a
+/// concrete path is.
+fn canonical_glob(glob: &str, world: &dyn World) -> String {
+    let Some(wildcard) = glob.find(['*', '?', '[']) else {
+        return world.canonical(glob);
+    };
+    match glob[..wildcard].rfind('/') {
+        Some(slash) if slash > 0 => {
+            format!("{}{}", world.canonical(&glob[..slash]), &glob[slash..])
+        }
+        _ => glob.to_owned(),
+    }
 }

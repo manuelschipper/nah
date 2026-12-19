@@ -1021,3 +1021,215 @@ fn cryptsetup_luks_format_overwrites_the_device() {
             .any(|e| e.operation.0 == "filesystem.read")
     );
 }
+
+/// What each `system.storage_destroy` effect names: a block device or a
+/// storage volume's name.
+fn destroyed(plan: &Plan) -> Vec<String> {
+    plan.effects
+        .iter()
+        .filter(|effect| effect.operation.0 == "system.storage_destroy")
+        .map(|effect| match &effect.resource {
+            ResourceExpr::Concrete {
+                identity: ResourceIdentity::BlockDevice { device },
+            } => device.clone(),
+            ResourceExpr::Concrete {
+                identity: ResourceIdentity::StorageVolume { manager, name },
+            } => format!("{manager}:{name}"),
+            other => format!("{other:?}"),
+        })
+        .collect()
+}
+
+#[test]
+fn windows_storage_tools_destroy_the_disk_or_volume_they_name() {
+    let windows = |subject: Subject| {
+        let plan = Engine::new().analyze(&subject).unwrap();
+        validate_plan(&plan).unwrap();
+        plan
+    };
+    let context = || effinterp_proto::HostContext {
+        os_dialect: effinterp_proto::OsDialect::Windows,
+        ..Default::default()
+    };
+    let argv = |argv: &[&str]| {
+        windows(Subject::Exec {
+            argv: argv.iter().map(|word| word.to_string()).collect(),
+            cwd: Some("C:\\w".into()),
+            context: context(),
+        })
+    };
+    let shell = |source: &str| {
+        windows(Subject::Shell {
+            source: source.into(),
+            cwd: Some("C:\\w".into()),
+            context: context(),
+        })
+    };
+    let pwsh = |source: &str| argv(&["pwsh", "-Command", source]);
+    let drive = |n: u32| vec![format!("\\\\.\\PhysicalDrive{n}")];
+    let volume = |name: &str| vec![format!("windows:{name}")];
+    for (plan, expected) in [
+        (
+            argv(&["format", "d:", "/FS:NTFS", "/Q", "/Y"]),
+            volume("D:"),
+        ),
+        (argv(&["format.com", "E:\\", "/q"]), volume("E:")),
+        (argv(&["format", "/?"]), vec![]),
+        // DiskPart reads its script from standard input or `/s`, following
+        // the focus each select sets, with abbreviated words.
+        (
+            shell("printf 'select disk 1\\nclean all\\n' | diskpart"),
+            drive(1),
+        ),
+        (
+            shell("printf 'sel vol d\\nformat fs=ntfs quick\\n' | diskpart"),
+            volume("D:"),
+        ),
+        (
+            shell(
+                "printf 'select disk 0\\nselect partition 2\\ndelete partition override\\n' | diskpart",
+            ),
+            volume("\\Device\\Harddisk0\\Partition2"),
+        ),
+        (
+            shell("printf 'list disk\\nselect disk 0\\ndetail disk\\nclean\\n' | diskpart"),
+            drive(0),
+        ),
+        (shell("printf 'list disk\\nclean\\n' | diskpart"), vec![]),
+        // `select disk=1` is the same select.
+        (
+            shell("printf 'select disk=1\\nclean\\n' | diskpart"),
+            drive(1),
+        ),
+        (
+            shell("printf 'select volume=D\\nformat quick\\n' | diskpart"),
+            volume("D:"),
+        ),
+        // The Storage module cmdlets name the same disks and volumes.
+        (
+            pwsh("Clear-Disk -Number 0 -RemoveData -Confirm:$false"),
+            drive(0),
+        ),
+        (pwsh("Initialize-Disk 2 -PartitionStyle GPT"), drive(2)),
+        (
+            pwsh("Format-Volume -DriveLetter D -FileSystem NTFS"),
+            volume("D:"),
+        ),
+        (
+            pwsh("Remove-Partition 1 2 -Confirm:$false"),
+            volume("\\Device\\Harddisk1\\Partition2"),
+        ),
+        (
+            pwsh("Remove-Partition -DiskNumber 0 -Offset 1048576"),
+            volume("disk 0 offset 1048576"),
+        ),
+        (
+            pwsh("Remove-Partition -DiskId '{abc}' -Offset 1048576"),
+            volume("disk id {abc} offset 1048576"),
+        ),
+        (pwsh("Clear-Disk -Number 0 -RemoveData -WhatIf"), vec![]),
+        // Only an established preview names no destruction.
+        (pwsh("Clear-Disk -Number 0 -RemoveData -WhatIf:0"), drive(0)),
+        (
+            pwsh("Format-Volume -DriveLetter D -WhatIf:$dry"),
+            volume("D:"),
+        ),
+        (pwsh("Get-Disk | Clear-Disk -RemoveData"), vec![]),
+    ] {
+        assert_eq!(destroyed(&plan), expected);
+    }
+    // A whole disk is also the raw device a writer would name.
+    assert!(has_effect_on(
+        &shell("printf 'select disk 1\\nclean\\n' | diskpart"),
+        "filesystem.write",
+        "PhysicalDrive1"
+    ));
+    // A script line DiskPart's grammar does not hold leaves a gap, as does
+    // a format of the partition `create` just focused, whose number is not
+    // known.
+    for script in [
+        "select disk 0\\nfrobnicate\\n",
+        "select disk 0\\ncreate partition primary\\nformat fs=ntfs quick\\n",
+    ] {
+        let unknown = shell(&format!("printf '{script}' | diskpart"));
+        assert!(destroyed(&unknown).is_empty(), "{script}");
+        assert!(
+            unknown
+                .boundaries
+                .iter()
+                .any(|boundary| boundary.reason.as_str() == "unrecognized_arguments"),
+            "{script}"
+        );
+    }
+    // format's `/V:` with no label is a known switch; an empty volume word
+    // names no volume.
+    let unlabeled = argv(&["format", "D:", "/V:", "/Q", "/Y"]);
+    assert_eq!(destroyed(&unlabeled), volume("D:"));
+    assert!(unlabeled.boundaries.is_empty());
+    let empty = argv(&["format", "", "/Q"]);
+    assert!(
+        !destroyed(&empty)
+            .iter()
+            .any(|name| name.starts_with("windows:"))
+    );
+    // Away from Windows, `format` is not this program.
+    assert!(destroyed(&exec(&["format", "D:"])).is_empty());
+}
+
+/// Serves `wipe.txt`, a DiskPart script, to `diskpart /s`.
+struct DiskpartScript;
+
+impl effinterp_engine::SourceResolver for DiskpartScript {
+    fn source_mutation_disjoint(
+        &self,
+        _: &ResourceExpr,
+        _: effinterp_engine::SourceRequest<'_>,
+    ) -> bool {
+        true
+    }
+
+    fn resolve(
+        &self,
+        request: effinterp_engine::SourceRequest<'_>,
+    ) -> effinterp_engine::SourceResponse {
+        if request.path.ends_with("wipe.txt") {
+            effinterp_engine::SourceResponse::Source(b"select disk 2\r\nclean all\r\n".to_vec())
+        } else {
+            effinterp_engine::SourceResponse::Refused(effinterp_engine::SourceRefusal::Unavailable(
+                effinterp_engine::UnavailableReason::Missing,
+            ))
+        }
+    }
+
+    fn siblings(&self, _: &str) -> Option<Vec<String>> {
+        None
+    }
+}
+
+#[test]
+fn diskpart_reads_the_script_its_s_option_names() {
+    let plan = |script: &str| {
+        let plan = Engine::new()
+            .with_resolver(Box::new(DiskpartScript))
+            .analyze(&Subject::Exec {
+                argv: vec!["diskpart".into(), "/s".into(), script.into()],
+                cwd: Some(String::new()),
+                context: Default::default(),
+            })
+            .unwrap();
+        validate_plan(&plan).unwrap();
+        plan
+    };
+    let wipe = plan("wipe.txt");
+    assert_eq!(destroyed(&wipe), ["\\\\.\\PhysicalDrive2"]);
+    assert!(
+        wipe.effects
+            .iter()
+            .any(|effect| effect.operation.0 == "filesystem.read")
+    );
+    // A script whose text is not served destroys nothing it can name and
+    // leaves a gap.
+    let unread = plan("other.txt");
+    assert!(destroyed(&unread).is_empty());
+    assert!(!unread.boundaries.is_empty());
+}

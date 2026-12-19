@@ -33,9 +33,14 @@ pub(crate) struct BuilderCheckpoint {
     pending_flow_edges: usize,
     pending_flow_keep: BTreeSet<u32>,
     environment_value_producers: BTreeMap<ProvenanceRef, Vec<crate::flow::FlowRef>>,
+    argument_source_values: BTreeMap<ProvenanceRef, Vec<crate::nest::SourceValueProducer>>,
+    launch_argument_source_values:
+        BTreeMap<ExecutionNodeRef, Vec<Vec<crate::nest::SourceValueProducer>>>,
+    program_environment_output_executions: BTreeMap<u32, ExecutionNodeRef>,
     stdin_arguments: usize,
     channel_arguments: usize,
     stdout_paths: usize,
+    launch_names: usize,
     printed_texts: usize,
     transfer_bindings: usize,
     pub(super) source_writes: usize,
@@ -80,9 +85,15 @@ impl PlanBuilder {
             pending_flow_edges: self.pending_flow_edges.len(),
             pending_flow_keep: self.pending_flow_keep.clone(),
             environment_value_producers: self.environment_value_producers.clone(),
+            argument_source_values: self.argument_source_values.clone(),
+            launch_argument_source_values: self.launch_argument_source_values.clone(),
+            program_environment_output_executions: self
+                .program_environment_output_executions
+                .clone(),
             stdin_arguments: self.stdin_arguments.len(),
             channel_arguments: self.channel_arguments.len(),
             stdout_paths: self.stdout_paths.len(),
+            launch_names: self.launch_names.len(),
             printed_texts: self.printed_texts.len(),
             transfer_bindings: self.transfer_bindings.len(),
             source_writes: self.source_writes.len(),
@@ -98,10 +109,15 @@ impl PlanBuilder {
     }
 
     pub(crate) fn rollback(&mut self, cp: BuilderCheckpoint) {
+        self.budget.forget_shared_path_searches();
         self.budget
             .release_bytes(self.accounted_effect_bytes - cp.accounted_effect_bytes);
         self.accounted_effect_bytes = cp.accounted_effect_bytes;
         self.effects.truncate(cp.effects);
+        self.bind_mount_effect_sources
+            .retain(|(projected, source)| *projected < cp.effects && *source < cp.effects);
+        self.alias_reading_slots
+            .retain(|slots| slots.end as usize <= cp.effects);
         self.stdin_consumers.retain(|at| *at <= cp.effects);
         if let Some(slots) = &mut self.effects_printing_to_launch_stdout {
             slots.retain(|slot| (*slot as usize) < cp.effects);
@@ -156,11 +172,17 @@ impl PlanBuilder {
         self.pending_flow_edges.truncate(cp.pending_flow_edges);
         self.pending_flow_keep = cp.pending_flow_keep;
         self.environment_value_producers = cp.environment_value_producers;
+        self.argument_source_values = cp.argument_source_values;
+        self.launch_argument_source_values = cp.launch_argument_source_values;
+        self.program_environment_output_executions = cp.program_environment_output_executions;
         self.stdin_arguments.truncate(cp.stdin_arguments);
         self.channel_arguments.truncate(cp.channel_arguments);
         self.stdout_paths.truncate(cp.stdout_paths);
+        self.launch_names.truncate(cp.launch_names);
         self.printed_texts.truncate(cp.printed_texts);
         self.transfer_bindings.truncate(cp.transfer_bindings);
+        self.link_making_effects.borrow_mut().clear();
+        self.link_free_effects.set(0);
         self.source_writes.truncate(cp.source_writes);
         self.source_hazards.truncate(cp.source_hazards);
         self.git_config_writes.truncate(cp.git_config_writes);

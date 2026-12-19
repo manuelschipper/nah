@@ -22,22 +22,19 @@ impl Evaluator<'_> {
         effect: Option<&EffectId>,
     ) -> Truth {
         match target.resource {
-            ResourceExpr::Concrete { identity } => match self.label_provider.labels(
+            ResourceExpr::Concrete { identity } => label_truth(
+                label,
                 observation,
-                LabelResource {
-                    realm: target.realm,
-                    identity,
-                    selection: LabelSelection::Direct,
-                    effect,
-                },
-            ) {
-                LabelStatus::Known(labels) => labels.contains(label).into(),
-                LabelStatus::Unknown => {
-                    Truth::Unknown(vec![Unknown::LabelObservationUnavailable {
-                        observation: observation.clone(),
-                    }])
-                }
-            },
+                self.label_provider.labels(
+                    observation,
+                    LabelResource {
+                        realm: target.realm,
+                        identity,
+                        selection: LabelSelection::Direct,
+                        effect,
+                    },
+                ),
+            ),
             resource => {
                 match self.selection_label(
                     label,
@@ -69,22 +66,19 @@ impl Evaluator<'_> {
         match target.resource {
             ResourceExpr::Concrete {
                 identity: identity @ ResourceIdentity::FsPath { .. },
-            } => match self.label_provider.labels(
+            } => label_truth(
+                label,
                 observation,
-                LabelResource {
-                    realm: target.realm,
-                    identity,
-                    selection: LabelSelection::ResourceOrAncestorDirectory,
-                    effect,
-                },
-            ) {
-                LabelStatus::Known(labels) => labels.contains(label).into(),
-                LabelStatus::Unknown => {
-                    Truth::Unknown(vec![Unknown::LabelObservationUnavailable {
-                        observation: observation.clone(),
-                    }])
-                }
-            },
+                self.label_provider.labels(
+                    observation,
+                    LabelResource {
+                        realm: target.realm,
+                        identity,
+                        selection: LabelSelection::ResourceOrAncestorDirectory,
+                        effect,
+                    },
+                ),
+            ),
             ResourceExpr::Concrete { .. } => Truth::False,
             resource => match self.selection_label(
                 label,
@@ -225,8 +219,11 @@ impl Evaluator<'_> {
 fn label_truth(label: &LabelId, observation: &ObservationBinding, status: LabelStatus) -> Truth {
     match status {
         LabelStatus::Known(labels) => labels.contains(label).into(),
-        LabelStatus::Unknown => Truth::Unknown(vec![Unknown::LabelObservationUnavailable {
-            observation: observation.clone(),
-        }]),
+        LabelStatus::Partial(labels) if labels.contains(label) => Truth::True,
+        LabelStatus::Partial(_) | LabelStatus::Unknown => {
+            Truth::Unknown(vec![Unknown::LabelObservationUnavailable {
+                observation: observation.clone(),
+            }])
+        }
     }
 }

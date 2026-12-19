@@ -29,7 +29,7 @@ use crate::nest::{RegionEntryFilesystem, SourceResolution};
 use crate::value::{SemanticValue, SemanticValueKind, join_branches};
 use crate::word::{Word, WordPart};
 
-use super::captured_file::captured_file_path;
+use super::captured_file::command_substitution_file_path;
 use super::eval::command_substitution::spelled_text;
 use super::eval::conditional_shell_state::ConditionalShellState;
 use super::eval::redirection::redirected_file;
@@ -95,13 +95,9 @@ pub fn literal_for_body_precedes(source: &str, body: (u32, u32), later: (u32, u3
         return false;
     };
     !values.is_empty()
-        && values.iter().all(|word| {
-            literal_word_text(word).is_some()
-                && !word.segs.iter().any(|seg| {
-                    matches!(seg, Seg::Literal { text, quoted: false }
-                    if text.contains(['*', '?', '[', '{', '~']))
-                })
-        })
+        && values
+            .iter()
+            .all(|word| super::is_fixed_literal_word(word, super::WordExpansions::COMMAND_WORD))
         && (command.span.start, command.span.end) == body
         && following
             .iter()
@@ -336,6 +332,97 @@ fn known_list_parameter<'a>(
     entry.literal_in_condition(builder, &env.chain_held)
 }
 
+/// Whether a list word may expand to no field without the call establishing
+/// that it does. A quoted part, nonempty literal text or a number leaves a
+/// field, and so does a lone variable whose known text splits into some or
+/// that holds a background job's PID, or a quoted `"${A[@]}"` or `"$@"`
+/// whose known members are not none. An
+/// unquoted variable the call itself emptied (`VarEntry::spelled_by_call`:
+/// `X=`, `unset X`) expands to none for certain. Anything else, such as a
+/// variable the host shows unset or empty, `${X:-}`, `$1`, `$*`, `"$@"` or
+/// `"${A[@]}"`, may expand to none here and to fields in the agent's shell,
+/// which may hold other values: its list holds zero or more unknown fields,
+/// never certainly none.
+fn vanishes_unestablished(builder: &PlanBuilder, env: &ShellEnv, word: &WordTok) -> bool {
+    let keeps_a_field = word.segs.iter().any(|seg| match seg {
+        Seg::Literal { text, quoted } => *quoted || !text.is_empty(),
+        Seg::Env { quoted, .. }
+        | Seg::Param { quoted, .. }
+        | Seg::Positional { quoted, .. }
+        | Seg::ArrayIndex { quoted, .. }
+        | Seg::CommandSub { quoted, .. }
+        | Seg::ScriptSource { quoted, .. }
+        | Seg::BackgroundPid { quoted } => *quoted,
+        Seg::AllArgs { quoted, joined } => *quoted && *joined,
+        Seg::Arith { .. } | Seg::ShellPid => true,
+        _ => false,
+    });
+    if keeps_a_field {
+        return false;
+    }
+    if word
+        .segs
+        .iter()
+        .all(|seg| matches!(seg, Seg::Env { name, quoted: false } if env.spelled_by_call(name)))
+    {
+        return false;
+    }
+    match word.segs.as_slice() {
+        [
+            Seg::Env {
+                name,
+                quoted: false,
+            },
+        ] => {
+            let known_fields = known_list_parameter(builder, env, name).is_some_and(|text| {
+                captured_for_list_fields(env, text).is_some_and(|fields| !fields.is_empty())
+            });
+            // A background job's PID is one field unless IFS splits digits.
+            let background_pid = pid_stays_one_word(env)
+                && env
+                    .reference_target(name)
+                    .and_then(|target| env.vars.get(&target))
+                    .and_then(|entry| entry.observed_word(builder, &env.chain_held))
+                    .is_some_and(|word| {
+                        word.as_literal().is_none()
+                            && fixed_list_word(word)
+                            && !word.parts.is_empty()
+                    });
+            !known_fields && !background_pid
+        }
+        [Seg::ArrayAll { name, quoted: true }] => !env.arrays.get(name).is_some_and(|array| {
+            let candidates = array.candidates();
+            !candidates.is_empty() && candidates.iter().all(|members| !members.is_empty())
+        }),
+        [Seg::AllArgs { quoted: true, .. }] => env
+            .positional
+            .as_ref()
+            .is_none_or(|arguments| arguments.lists().any(<[_]>::is_empty)),
+        _ => true,
+    }
+}
+
+/// Whether a capture's sole command names a shell function in scope.
+fn function_list_producer(env: &ShellEnv, source: &str) -> bool {
+    let lexed = super::lex::lex(source);
+    if lexed.error.is_some() {
+        return false;
+    }
+    let items = parse::parse_shell_items(&lexed.toks, source.len() as u32);
+    let [ShellItem::Pipeline { cmds, .. }] = items.as_slice() else {
+        return false;
+    };
+    let [cmd] = cmds.as_slice() else {
+        return false;
+    };
+    cmd.words
+        .first()
+        .and_then(literal_word_text)
+        .is_some_and(|name| {
+            env.functions.contains_key(&name) || env.function_alternatives.contains_key(&name)
+        })
+}
+
 /// A plain list can differ by dialect where Bash splits or globs a known
 /// parameter. The zsh readings walked separately must have literal fields,
 /// which `GLOB_SUBST` changes only when a parameter can introduce a pattern.
@@ -347,8 +434,13 @@ fn dialect_sensitive_list(
 ) -> bool {
     let mut differs = false;
     values.iter().all(|value| {
-        value.segs.iter().all(|seg| match seg {
-            Seg::Literal { text, quoted } => *quoted || !text.contains(['*', '?', '[', '~']),
+        value.segs.iter().enumerate().all(|(index, seg)| match seg {
+            Seg::Literal { .. } => super::is_fixed_literal_segment_at(
+                seg,
+                super::WordExpansions::POST_BRACE,
+                index == 0,
+                false,
+            ),
             Seg::Env { name, quoted } => {
                 known_list_parameter(builder, env, name).is_some_and(|text| {
                     if !quoted
@@ -506,12 +598,9 @@ impl Shell<'_> {
         // `read` sees its words after quote removal: `-p "> "` is a prompt.
         // An unquoted glob, brace or tilde is expanded first, into words
         // this walk does not know: `-p prompt_*` may name more than one.
-        let expands = cmd.words[1..].iter().any(|word| {
-            word.segs.iter().any(|seg| {
-                matches!(seg, Seg::Literal { text, quoted: false }
-                    if text.contains(['*', '?', '[', '{', '~']))
-            })
-        });
+        let expands = cmd.words[1..]
+            .iter()
+            .any(|word| !super::is_fixed_literal_word(word, super::WordExpansions::COMMAND_WORD));
         let words = cmd
             .words
             .iter()
@@ -627,9 +716,15 @@ impl Shell<'_> {
             {
                 stdin.paths.as_ref().and_then(|paths| {
                     let matched = match args {
-                        [raw] => raw == "-r" && !paths.nul,
+                        [raw] => {
+                            raw == "-r"
+                                && paths.delimiter == crate::models::PrintedPathDelimiter::Newline
+                        }
                         [raw, delimiter, empty] => {
-                            raw == "-r" && delimiter == "-d" && empty.is_empty() && paths.nul
+                            raw == "-r"
+                                && delimiter == "-d"
+                                && empty.is_empty()
+                                && paths.delimiter == crate::models::PrintedPathDelimiter::Nul
                         }
                         _ => false,
                     };
@@ -650,11 +745,18 @@ impl Shell<'_> {
                 };
                 if file.is_none()
                     && item.is_none()
-                    && !stdin
+                    && (!stdin
                         .word
                         .parts
                         .iter()
                         .any(|part| matches!(part, WordPart::Literal(_)))
+                        || stdin.word.parts.iter().any(|part| {
+                            matches!(
+                                part,
+                                WordPart::Value(value)
+                                    if super::eval::printed_pattern::contains_printed_pattern(value)
+                            )
+                        }))
                 {
                     return None;
                 }
@@ -1103,6 +1205,8 @@ impl Shell<'_> {
         let mut printed_items = None;
         // The glob one walk binds the variable to, standing for each match.
         let mut bound_glob = None;
+        let mut captured_glob_value = None;
+        let mut captured_expansion = None;
         if let Some((name, span)) = var {
             let original_values = values;
             let mut list_producers = values
@@ -1146,19 +1250,69 @@ impl Shell<'_> {
                     Some(entry) => item_loop.with_entry(entry.clone()),
                     None => item_loop,
                 });
+                let function_token = match values {
+                    [value] if !*select => match value.segs.as_slice() {
+                        [Seg::CommandSub { source, .. }] if function_list_producer(env, source) => {
+                            Some(value)
+                        }
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                let literal_lines = match values {
+                    [value] if !*select && function_token.is_none() => {
+                        match value.segs.as_slice() {
+                            [Seg::CommandSub { source, .. }] => self.literal_lines_capture(source),
+                            _ => None,
+                        }
+                    }
+                    _ => None,
+                };
                 let records = builder.stdout_path_record_count();
                 let previous = item_loop
                     .as_ref()
                     .map(|item_loop| builder.stdout_paths_consumer.replace(item_loop.consumer()));
                 let suspended = hazard_depth
-                    .filter(|_| item_loop.is_some())
+                    .filter(|_| item_loop.is_some() || literal_lines.is_some())
                     .map(|depth| builder.suspend_source_hazards(depth));
-                let mut expand = |builder: &mut PlanBuilder| {
-                    self.expand_words(builder, env, values, true, false)
+                enum ListCaptureExpansion {
+                    Function(super::Converted, Option<effinterp_proto::ExecutionNodeRef>),
+                    Words(super::WordExpansion, bool),
+                }
+                let mut expand = |builder: &mut PlanBuilder| match function_token {
+                    Some(token) => {
+                        let (converted, execution) =
+                            self.capture_function_list_word(builder, env, token);
+                        ListCaptureExpansion::Function(converted, execution)
+                    }
+                    None => {
+                        let named_literal_lines = literal_lines.as_ref().is_some_and(|words| {
+                            self.runs_literal_lines_program(
+                                builder,
+                                env,
+                                words,
+                                builder.current_execution(),
+                            )
+                        });
+                        ListCaptureExpansion::Words(
+                            self.expand_words(builder, env, values, true, false),
+                            named_literal_lines,
+                        )
+                    }
                 };
                 let expansion = match &item_loop {
                     Some(item_loop) => item_loop.walk_producer(builder, self.nest.budget, expand),
-                    None => expand(builder),
+                    None => {
+                        if literal_lines.is_some()
+                            && let Some(entry) = entry_filesystem
+                        {
+                            self.nest
+                                .budget
+                                .walk_from_region_entry(entry, || expand(builder))
+                        } else {
+                            expand(builder)
+                        }
+                    }
                 };
                 if let Some(suspended) = suspended {
                     builder.resume_source_hazards(suspended);
@@ -1168,13 +1322,115 @@ impl Shell<'_> {
                     printed_items =
                         item_loop.zip(builder.sole_stdout_paths_since(records).cloned());
                 }
-                list_producers.extend(
-                    expansion
-                        .variants
-                        .into_iter()
-                        .flatten()
-                        .flat_map(|value| value.producers),
-                );
+                let members = match expansion {
+                    ListCaptureExpansion::Function(converted, execution) => {
+                        let members = (!body_has_remote_command(items))
+                            .then(|| self.function_list_members(builder, env, &converted))
+                            .flatten();
+                        if let Some(members) =
+                            members.as_ref().filter(|members| !members.is_empty())
+                        {
+                            Some(members.clone())
+                        } else if members.is_some() {
+                            // Printing nothing does not establish that the
+                            // function prints nothing in the agent's shell,
+                            // where a variable it prints may hold fields.
+                            list_producers.extend(converted.producers);
+                            None
+                        } else {
+                            // The value reader may know the stdout while the loop
+                            // cannot walk its fields. Preserve the unread-output
+                            // contract on the capture that actually supplied them.
+                            if let Some(execution) = execution
+                                && printed_items.is_none()
+                            {
+                                builder.mark_function_output_unestablished(execution);
+                            }
+                            list_producers.extend(converted.producers);
+                            None
+                        }
+                    }
+                    ListCaptureExpansion::Words(expansion, named_literal_lines) => {
+                        // A direct command with a modeled literal-line output
+                        // supplies counted members, just like a literal for list.
+                        // Use the already expanded fields, including shell splitting,
+                        // rather than walking the substitution a second time.
+                        if named_literal_lines
+                            && !expansion.overflowed
+                            && let [members] = expansion.variants.as_slice()
+                            && !members.is_empty()
+                            && members.len() <= self.nest.limits.value_limits().max_cardinality
+                            && members
+                                .iter()
+                                .all(|member| member.word.as_literal().is_some())
+                            && !body_has_remote_command(items)
+                        {
+                            Some(
+                                members
+                                    .iter()
+                                    .map(|member| {
+                                        vec![IterationValue::Scalar(
+                                            member.word.clone(),
+                                            member.producers.clone(),
+                                        )]
+                                    })
+                                    .collect(),
+                            )
+                        } else if printed_items.is_none()
+                            && !*select
+                            && !expansion.overflowed
+                            && let [members] = expansion.variants.as_slice()
+                            && !members.is_empty()
+                            && members.len() <= self.nest.limits.value_limits().max_cardinality
+                            && members.iter().any(|member| {
+                                matches!(member.word.parts.as_slice(), [WordPart::Glob(_)])
+                            })
+                            && members.iter().all(|member| {
+                                member.word.as_literal().is_some()
+                                    || matches!(member.word.parts.as_slice(), [WordPart::Glob(_)])
+                            })
+                            && !body_has_remote_command(items)
+                        {
+                            // An unquoted capture whose printed words expanded to
+                            // glob(s) (e.g. `for f in $(echo ~/*)`) binds each glob
+                            // directly, matching `for f in ~/*`.
+                            if let [only] = members.as_slice()
+                                && matches!(only.word.parts.as_slice(), [WordPart::Glob(_)])
+                            {
+                                list_producers.extend(only.producers.iter().cloned());
+                                captured_glob_value = Some(only.word.clone());
+                            } else {
+                                captured_expansion = Some(expansion);
+                            }
+                            None
+                        } else {
+                            list_producers.extend(
+                                expansion
+                                    .variants
+                                    .into_iter()
+                                    .flatten()
+                                    .flat_map(|value| value.producers),
+                            );
+                            None
+                        }
+                    }
+                };
+                if let Some(members) = members {
+                    let termination = self.walk_iterations(
+                        builder,
+                        env,
+                        &[(name.clone(), *span)],
+                        members,
+                        items,
+                        iterations,
+                        force_conditional,
+                        walk_depth,
+                        hazard_depth,
+                        entry_filesystem,
+                    );
+                    return termination
+                        .map_or(ForLoopWalk::HazardsSettled, ForLoopWalk::Terminated);
+                }
                 list_producers.sort();
                 list_producers.dedup();
             }
@@ -1213,8 +1469,17 @@ impl Shell<'_> {
                     false,
                 ))
             });
-            if let Some(expansion) = expanded_values {
-                if let [values] = expansion.variants.as_slice()
+            // A word that may expand to no field without the call
+            // establishing it adds zero or more unknown fields to the list.
+            let unread_fields = expanded_values.is_some()
+                && values.as_deref().is_some_and(|values| {
+                    values
+                        .iter()
+                        .any(|value| vanishes_unestablished(builder, env, value))
+                });
+            if let Some(expansion) = captured_expansion.or(expanded_values) {
+                if !unread_fields
+                    && let [values] = expansion.variants.as_slice()
                     && values.iter().all(|value| fixed_list_word(&value.word))
                     && values.iter().any(|value| value.word.as_literal().is_none())
                     && !body_has_remote_command(items)
@@ -1251,7 +1516,8 @@ impl Shell<'_> {
                     // for each: the members are its iterations.
                     // A member that is a pattern or an unknown
                     // value stands for any number of them.
-                    let counted = values.iter().all(|value| fixed_list_word(&value.word));
+                    let counted =
+                        !unread_fields && values.iter().all(|value| fixed_list_word(&value.word));
                     // Counted iterations run in order, so each
                     // meets the writes of those before it as
                     // recorded, as `walk_iterations` explains.
@@ -1262,6 +1528,9 @@ impl Shell<'_> {
                         .into_iter()
                         .map(|value| (value.word, value.producers))
                         .collect::<Vec<_>>();
+                    if unread_fields {
+                        members.push((Word::new(vec![WordPart::Unknown]), list_producers.clone()));
+                    }
                     // An invalid choice runs a `select` body with
                     // its variable empty.
                     if *select && !members.is_empty() {
@@ -1329,9 +1598,11 @@ impl Shell<'_> {
             if !select
                 && let Some(values) = values.as_deref()
                 && !values.is_empty()
-                && values.iter().all(|value| literal_word_text(value).is_some())
-                && !values.iter().any(|value| matches!(value.segs.first(),
-                    Some(Seg::Literal { text, quoted: false }) if text.starts_with('~')))
+                && values
+                    .iter()
+                    .all(|word| {
+                        super::is_fixed_literal_word(word, super::WordExpansions::POST_BRACE)
+                    })
                 && !env.may_redefine("break")
                 && let Some(stop) = items.iter().position(|item| matches!(item,
                     ShellItem::Pipeline { cmds, conditional: false, .. }
@@ -1398,19 +1669,20 @@ impl Shell<'_> {
                 .filter(|values| {
                     values.len() > max_cardinality
                         || values.iter().any(|value| {
-                            value.segs.iter().all(|seg| match seg {
-                                Seg::Literal { text, quoted } => {
-                                    *quoted || !text.contains(['*', '?', '[', '~'])
-                                }
-                                Seg::Env { quoted, .. } => *quoted,
-                                _ => false,
+                            value.segs.iter().enumerate().all(|(index, seg)| {
+                                super::is_fixed_literal_segment_at(
+                                    seg,
+                                    super::WordExpansions::POST_BRACE,
+                                    index == 0,
+                                    false,
+                                ) || matches!(seg, Seg::Env { quoted: true, .. })
                             })
                             // A file the request names holds
                             // values too, captured or stored in an
                             // array by `mapfile`.
                             || matches!(value.segs.as_slice(),
                                 [Seg::CommandSub { source, .. }]
-                                    if captured_file_path(env, source).is_some())
+                                    if command_substitution_file_path(env, source).is_some())
                             || matches!(value.segs.as_slice(),
                                 [Seg::ArrayAll { name, .. }]
                                     if matches!(env.arrays.get(name),
@@ -1476,11 +1748,12 @@ impl Shell<'_> {
             }
             // This walk stands for one iteration. Retain the glob as the
             // path estimate, but give the selected entry its own identity.
-            let value = value.map(|mut value| {
+            let value = value.or(captured_glob_value).map(|mut value| {
                 if matches!(value.parts.as_slice(), [WordPart::Glob(_)]) {
-                    bound_glob = Some(crate::paths::resolve_fs_word_with_cwd(
+                    bound_glob = Some(crate::paths::resolve_fs_word_with_cwd_on_platform(
                         &value,
                         env.cwd_resource.clone(),
+                        self.nest.path_platform,
                     ));
                     value.shell_file = Some(Box::new(crate::word::ShellFile::Binding {
                         name: builder.shell_scalar_binding(),
@@ -1619,7 +1892,11 @@ impl Shell<'_> {
         };
         let members = match values.as_slice() {
             [value] => match value.segs.as_slice() {
-                [Seg::AllArgs { quoted: true, .. }] => env.positional.clone(),
+                [Seg::AllArgs { quoted: true, .. }] => env
+                    .positional
+                    .as_ref()
+                    .and_then(|args| args.definite())
+                    .map(<[_]>::to_vec),
                 [
                     Seg::ArrayAll {
                         name: array,
@@ -2054,6 +2331,78 @@ impl Shell<'_> {
         }
     }
 
+    /// Bind the literal fields of a function capture, keeping a one-field
+    /// choice as a union rather than running its alternatives in sequence.
+    /// Different multi-field lists require different iteration histories;
+    /// they remain unread instead of mixing the histories.
+    fn function_list_members(
+        &self,
+        builder: &mut PlanBuilder,
+        env: &ShellEnv,
+        converted: &super::Converted,
+    ) -> Option<Vec<Vec<IterationValue>>> {
+        let [WordPart::Value(value)] = converted.word.parts.as_slice() else {
+            return None;
+        };
+        let alternatives = match value {
+            ResourceExpr::Union { alternatives } => alternatives.as_slice(),
+            value => std::slice::from_ref(value),
+        };
+        let limit = self
+            .nest
+            .limits
+            .value_limits()
+            .max_cardinality
+            .min(self.nest.limits.max_shell_words as usize);
+        let mut lists = Vec::new();
+        let mut count = 0;
+        for output in alternatives {
+            let ResourceExpr::Literal { value } = output else {
+                return None;
+            };
+            let fields = if converted.quoted_substitution {
+                vec![value.clone()]
+            } else {
+                captured_for_list_fields(env, value)?
+            };
+            count += fields.len();
+            if count > limit
+                || !self.charge(
+                    builder,
+                    fields.len() as u64,
+                    fields
+                        .iter()
+                        .map(|field| field.len() as u64 + crate::limits::NODE_BYTES)
+                        .sum(),
+                    converted.span,
+                )
+            {
+                return None;
+            }
+            if !lists.contains(&fields) {
+                lists.push(fields);
+            }
+        }
+        let words = match lists.as_slice() {
+            [fields] => fields.iter().map(Word::literal).collect(),
+            lists if !lists.is_empty() && lists.iter().all(|fields| fields.len() == 1) => {
+                vec![Word::new(vec![WordPart::Union(
+                    lists
+                        .iter()
+                        .map(|fields| Word::literal(&fields[0]))
+                        .collect(),
+                )])]
+            }
+            _ => return None,
+        };
+        Some(
+            words
+                .into_iter()
+                .map(|word| vec![IterationValue::Scalar(word, converted.producers.clone())])
+                .collect(),
+        )
+    }
+
     /// The joined value of a `for` list and its members in order. An unread
     /// expansion can make the join unknown while leaving other members known.
     #[allow(clippy::too_many_arguments)]
@@ -2085,10 +2434,10 @@ impl Shell<'_> {
         let mut joined = Some(Vec::with_capacity(values.len()));
         let mut unresolved_expanded_glob = false;
         for value in values {
-            // A lone `$(cat FILE)` holds the file's text, which bash already
-            // printed before the first iteration.
+            // A lone `$(cat FILE)` or `$(< FILE)` holds the file's text,
+            // which bash already printed before the first iteration.
             if let [Seg::CommandSub { source, quoted, .. }] = value.segs.as_slice()
-                && let Some(path) = captured_file_path(env, source)
+                && let Some(path) = command_substitution_file_path(env, source)
             {
                 let Some(fields) = self
                     .captured_list_members(
@@ -2154,6 +2503,15 @@ impl Shell<'_> {
                     if iterations.len() >= limits.max_cardinality {
                         return (None, None, false);
                     }
+                    // The word is not converted, but the list still reads
+                    // each variable it names from the environment.
+                    for seg in &value.segs {
+                        if let Seg::Env { name, .. } | Seg::Param { name, .. } = seg
+                            && let Some(target) = env.reference_target(name)
+                        {
+                            self.record_environment_read(builder, env, &target, value.span);
+                        }
+                    }
                     joined = None;
                     iterations.push(IterationValue::Unread {
                         word: None,
@@ -2174,6 +2532,7 @@ impl Shell<'_> {
                 Vec::new()
             };
             let ordinary_word = fields.is_none().then_some(converted.word);
+            let members_before = iterations.len();
             for mut word in ordinary_word
                 .into_iter()
                 .chain(fields.into_iter().flatten())
@@ -2261,6 +2620,18 @@ impl Shell<'_> {
                     }
                 };
                 iterations.push(member);
+            }
+            // No field here is no field in the agent's shell only where the
+            // call established it (`vanishes_unestablished`).
+            if iterations.len() == members_before && vanishes_unestablished(builder, env, value) {
+                if iterations.len() >= limits.max_cardinality {
+                    return (None, None, false);
+                }
+                joined = None;
+                iterations.push(IterationValue::Unread {
+                    word: None,
+                    optional: true,
+                });
             }
         }
         (

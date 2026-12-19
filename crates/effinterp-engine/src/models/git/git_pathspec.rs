@@ -1,11 +1,11 @@
 //! What a git pathspec selects: the top of the working tree, everything
 //! below the cwd, or one plain path a discard request can name.
 
-use effinterp_proto::{AttrValue, ResourceExpr, ResourceIdentity};
+use effinterp_proto::{AttrValue, PathPlatform, ResourceExpr, ResourceIdentity};
 
 use crate::builder::PlanBuilder;
 use crate::models::common::Attrs;
-use crate::paths::resolve_fs_word;
+use crate::paths::{path_platform, resolve_fs_word};
 use crate::word::Word;
 
 use super::git_config::git_bool;
@@ -106,10 +106,19 @@ pub(super) fn git_request_path(s: &SubCtx<'_>, path: &Word) -> Option<String> {
             _ => None,
         };
     }
-    if text.is_empty() || text.starts_with(':') || text.contains(['*', '?', '[', '\\']) {
+    let cwd = s.cwd.as_deref();
+    // Git for Windows normalizes directory separators in plain pathspecs.
+    // A nested Git can have a POSIX cwd even when the outer host is Windows.
+    if text.is_empty()
+        || text.starts_with(':')
+        || text.contains(['*', '?', '['])
+        || (text.contains('\\')
+            && (s.ctx.nest.path_platform != PathPlatform::Windows
+                || path_platform(cwd) != PathPlatform::Windows))
+    {
         return None;
     }
-    match resolve_fs_word(path, s.cwd.as_deref()) {
+    match resolve_fs_word(path, cwd) {
         ResourceExpr::Concrete {
             identity: ResourceIdentity::FsPath { path },
         } if crate::paths::is_absolute(&path) => Some(path),

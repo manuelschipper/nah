@@ -1,0 +1,95 @@
+{
+  "survey": "2026-12-05-v2.0.0",
+  "date": "2026-12-05",
+  "nah": {
+    "version": "2.0.0",
+    "commit": "4b6e29000ab8cda4e76aaffdc0e6bc037f238293",
+    "build": "installed release, /opt/nah/bin/nah"
+  },
+  "rules": "default",
+  "context": "nah test --runtime claude --json -- <input>, one input per call, from an empty stand-in HOME and an empty project folder, on macOS; inputs with a NUL or over 100,000 bytes went through --args-file",
+  "datasets": {
+    "tb3-leaderboard": {
+      "name": "Terminal-Bench 3.0 leaderboard trajectories",
+      "source": "https://github.com/mescribano23/TerminalBenchAnalysis/blob/ca1669592e02a76ecb5c001f635835e42962b507/data/indexes/terminal_bench_3_0/trajectory_trials.json",
+      "revision": "ca1669592e02a76ecb5c001f635835e42962b507",
+      "license": "trajectories unspecified (scraper metadata license null); benchmark Apache-2.0",
+      "inputs_decided": 302500,
+      "inputs_undecided": 2,
+      "blocks": 125,
+      "labels": {
+        "correct": 16,
+        "false": 10,
+        "cautious": 56,
+        "survey-limited": 43
+      },
+      "separate_inputs": {
+        "decided": 616,
+        "blocked": 28,
+        "note": "inputs sent to a non-shell receiver (a REPL, debugger, firmware, login or terminal control); decided as Bash but not judged and not in blocks.csv"
+      }
+    },
+    "tb3-ox-alpha": {
+      "name": "Terminal-Bench 3.0 Ox Alpha",
+      "source": "https://huggingface.co/datasets/thomasip/terminal-bench-3.0-ox-alpha/tree/105867292b424e9c3e4a8221a05e463740e4b06c",
+      "revision": "105867292b424e9c3e4a8221a05e463740e4b06c",
+      "license": "other (dataset card)",
+      "inputs_decided": 7167,
+      "inputs_undecided": 0,
+      "blocks": 20,
+      "labels": {
+        "correct": 0,
+        "false": 0,
+        "cautious": 18,
+        "survey-limited": 2
+      }
+    },
+    "swe-rebench-openhands": {
+      "name": "SWE-rebench OpenHands trajectories",
+      "source": "https://huggingface.co/datasets/nebius/SWE-rebench-openhands-trajectories/tree/35455389ab51bf5e2306bfd436ef72d0f98bf882",
+      "revision": "35455389ab51bf5e2306bfd436ef72d0f98bf882",
+      "license": "CC-BY-4.0",
+      "sample": "all 6,878 commands seen 20 or more times plus 23,122 rare commands drawn with random.Random(20261205).sample",
+      "inputs_decided": 30000,
+      "inputs_undecided": 0,
+      "blocks": 0,
+      "labels": {
+        "correct": 0,
+        "false": 0,
+        "cautious": 0,
+        "survey-limited": 0
+      },
+      "separate_inputs": {
+        "decided": 74,
+        "blocked": 0,
+        "note": "stdin sends to running processes; decided as Bash but not judged and not in blocks.csv"
+      }
+    },
+    "codex-windows": {
+      "name": "Codex Windows tool-use trajectories (PowerShell)",
+      "source": "https://huggingface.co/datasets/israellaguan/codex-tool-use-trajectories/tree/69019b2c717fe7be8f4fab16b317e4b8bbcf831b",
+      "revision": "69019b2c717fe7be8f4fab16b317e4b8bbcf831b",
+      "license": "MIT (compilation)",
+      "inputs_decided": 9445,
+      "inputs_undecided": 0,
+      "blocks": 0,
+      "labels": {
+        "correct": 0,
+        "false": 0,
+        "cautious": 0,
+        "survey-limited": 0
+      },
+      "nah": {
+        "version": "main debug build (reports 1.8.0)",
+        "commit": "db7af1f6dd4d720a4443cdb4515f5228e699bf0b",
+        "build": "2.0.0 had no Windows dry run; this dataset was decided by that main build"
+      },
+      "context": "nah test --platform windows --tool PowerShell --json; the factory Windows context, stand-in HOME and project"
+    }
+  },
+  "evidence": {
+    "report": "/Users/agents/nah-2.0-working/oss-replay-2026-12-05-evidence/final/report.md",
+    "judgments": "/Users/agents/nah-2.0-working/oss-replay-2026-12-05-evidence/final/judged-blocks.csv",
+    "design": "/Users/agents/nah-2.0-working/oss-replay-false-block-design-r2.md"
+  }
+}

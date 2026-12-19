@@ -1,5 +1,5 @@
 {
-  "schema": "effinterp/plan/v1",
+  "schema": "effinterp/plan/v2",
   "subject": {
     "kind": "exec",
     "argv": [
@@ -319,6 +319,7 @@
         {
           "id": "occurrence:blake3:7301468b51dbad1c6ad151f571c57deae324d07b2cb941fc92ae45e3f9ea0a37",
           "kind": "resource_interaction",
+          "effect": 0,
           "operation": "process.exec",
           "resource": {
             "expr": "concrete",
@@ -362,6 +363,7 @@
         {
           "id": "occurrence:blake3:17ff3d1c152dc3ea9978884d624f5bab70b5bf90e73509ef5b5726e5ac02be04",
           "kind": "resource_interaction",
+          "effect": 1,
           "operation": "filesystem.read",
           "resource": {
             "expr": "concrete",
@@ -385,6 +387,7 @@
         {
           "id": "occurrence:blake3:4a58f441939a85d941c04833e1c075c2c6e41dd8a2bceac3b2e59de3fbc1ac22",
           "kind": "resource_interaction",
+          "effect": 2,
           "operation": "network.upload",
           "resource": {
             "expr": "concrete",

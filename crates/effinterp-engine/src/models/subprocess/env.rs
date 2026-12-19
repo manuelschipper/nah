@@ -85,6 +85,13 @@ impl CommandModel for Env {
                 // `env X=…` defines a fresh value for X; it is no longer the
                 // inherited concealed capture (`env X=ls` must not stay marked).
                 environment_concealed.remove(name);
+                ctx.nest.forget_environment_case_variants(
+                    name,
+                    &mut environment,
+                    &mut environment_nodes,
+                    &mut environment_unsets,
+                    &mut environment_concealed,
+                );
                 environment.insert(name.to_string(), Some(word_resource(&value)));
                 let node = arg_node(builder, ctx, i as u32);
                 let producers = builder.environment_value_producers(
@@ -186,6 +193,13 @@ impl CommandModel for Env {
             // A split-string assignment defines a fresh value, so it clears an
             // inherited concealment mark just as an ordinary `env X=…` does.
             environment_concealed.remove(&name);
+            ctx.nest.forget_environment_case_variants(
+                &name,
+                &mut environment,
+                &mut environment_nodes,
+                &mut environment_unsets,
+                &mut environment_concealed,
+            );
             environment.insert(name.clone(), Some(value));
             environment_nodes.insert(name, node);
             prefix.remove(0);

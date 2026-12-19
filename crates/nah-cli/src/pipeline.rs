@@ -2,6 +2,7 @@
 
 use std::time::{Duration, Instant};
 
+use nah_effinterp::REPLAY_EVIDENCE_BUDGET;
 use nah_proto::ctx::Ctx;
 use nah_proto::observation::{Observation, ObservationRequest};
 use nah_proto::runtime_protection::SelfProtectionProjection;
@@ -16,7 +17,6 @@ mod analysis_refusal;
 mod call_input;
 mod decision_result;
 mod failure_suspicion;
-mod guarded_evidence;
 mod observed_evidence;
 mod selected_input_decision;
 mod startup_code;
@@ -26,16 +26,11 @@ pub use analysis_refusal::{AnalysisRefusal, EvaluationFailure};
 pub use decision_result::{DecisionResult, EvidenceProvenance};
 pub(crate) use decision_result::{EffinterpAnalysis, failed_delegate};
 
-use call_input::select_tool_call_input;
+use call_input::select_tool_call_inputs;
 use decision_result::delegated_with_refusals;
 use selected_input_decision::decide_selected_input;
 use startup_code::decide_written_startup_code;
 
-/// Frozen replays, and every decision of an unoptimised build, get this much
-/// wall time, so neither the interactive deadline nor host load changes their
-/// verdict. A debug decision on a 1 MiB command takes about 10 s of CPU, and on
-/// a host loaded several times over its cores its wall time passed 60 s.
-const REPLAY_EVIDENCE_BUDGET: Duration = Duration::from_secs(600);
 /// Interactive calls get this much process CPU time where available; expiry is a typed
 /// refusal, never a verdict. An optimised release build finishes a `/`-walking
 /// analysis well inside 100 ms of CPU time. Waiting for scheduling or Git does
@@ -131,7 +126,7 @@ fn labeled_search_stop() -> nah_observe::LabeledSearchStop {
 /// live state: normal enforcement and an empty self-protection projection.
 /// Live hooks enter through `decide_live_with_self_protection`, which adds
 /// the nap posture and runtime self-protection; frozen corpus replay enters
-/// through `decide_replay` and `decide_replay_code`.
+/// through `decide_replay_with_protection` and `decide_replay_code`.
 pub fn decide_with<F>(input: &ToolCallInput, ctx: &Ctx, observe: F) -> DecisionResult
 where
     F: FnMut(&ObservationRequest) -> Result<Observation, String>,
@@ -341,12 +336,17 @@ where
 {
     let started = Instant::now();
     let mut refusals = Vec::new();
-    let selected = match select_tool_call_input(input, code, ctx, &mut refusals) {
-        Ok(selected) => selected,
-        Err(warning) => return delegated_with_refusals(warning.into(), refusals),
-    };
+    let selected =
+        match select_tool_call_inputs(input, code, ctx, &budget, &mut observe, &mut refusals) {
+            Ok(selected) => selected,
+            Err(warning) => return delegated_with_refusals(warning.into(), refusals),
+        };
+    let mut candidates = selected.into_iter();
+    let first = candidates
+        .next()
+        .expect("select_tool_call_inputs yields at least one candidate");
     let (mut result, written_startup) = decide_selected_input(
-        selected,
+        first.selected(),
         input,
         ctx,
         self_protection,
@@ -372,7 +372,232 @@ where
         sources,
         &mut observe,
     );
+    if let Some(label) = first.label() {
+        result.core.name_blocking_shell(label);
+    }
+    for candidate in candidates {
+        if result.core().verdict() == nah_proto::decision::Verdict::Block {
+            break;
+        }
+        let (mut next, written_startup) = decide_selected_input(
+            candidate.selected(),
+            input,
+            ctx,
+            self_protection,
+            mode,
+            rules_paused,
+            operator_command,
+            &budget,
+            sources,
+            &mut observe,
+            Vec::new(),
+            Instant::now(),
+        );
+        decide_written_startup_code(
+            &mut next,
+            written_startup,
+            input,
+            ctx,
+            self_protection,
+            mode,
+            rules_paused,
+            operator_command,
+            &budget,
+            sources,
+            &mut observe,
+        );
+        fold_candidate_decision(&mut result, next, candidate.label());
+    }
     result
+}
+
+/// Fold another shell candidate's decision into the primary decision: a block
+/// replaces the delegated primary so its reason, attributions, and plan name
+/// the blocking launch while keeping earlier refusals, failures, and candidate
+/// analyses; a delegated candidate preserves its analysis for session memory,
+/// carries over refusals, failures and warnings, and folds
+/// its boundaries into the primary plan whenever it leaves a coverage gap.
+fn fold_candidate_decision(
+    primary: &mut DecisionResult,
+    mut candidate: DecisionResult,
+    candidate_label: Option<&str>,
+) {
+    if candidate.core().verdict() == nah_proto::decision::Verdict::Block {
+        if let Some(label) = candidate_label {
+            candidate.core.name_blocking_shell(label);
+        }
+        for refusal in std::mem::take(&mut primary.refusals) {
+            analysis_refusal::push_refusal(&mut candidate.refusals, refusal);
+        }
+        candidate
+            .failures
+            .splice(0..0, std::mem::take(&mut primary.failures));
+        let mut earlier = Vec::new();
+        if let Some(analysis) = primary.effinterp.take() {
+            earlier.push(analysis);
+        }
+        earlier.extend(std::mem::take(&mut primary.candidate_effinterp));
+        candidate.candidate_effinterp.splice(0..0, earlier);
+        *primary = candidate;
+        return;
+    }
+    for refusal in candidate.refusals {
+        analysis_refusal::push_refusal(&mut primary.refusals, refusal);
+    }
+    primary.failures.extend(candidate.failures);
+    let primary_was_full = primary.core().coverage() == nah_proto::action::Coverage::Full;
+    let candidate_had_warnings = !candidate.warnings.is_empty();
+    let candidate_partial = candidate.core.coverage() == nah_proto::action::Coverage::Partial
+        || candidate
+            .effinterp
+            .as_ref()
+            .is_some_and(EffinterpAnalysis::gap);
+    if candidate_partial {
+        if primary_was_full {
+            primary.replace_core(
+                nah_proto::decision::DecisionCore::new_with_coverage(
+                    nah_proto::action::Coverage::Partial,
+                    nah_proto::decision::Verdict::Delegate,
+                    vec![],
+                )
+                .expect("a partial delegate has no attributions"),
+            );
+        }
+        for warning in candidate.warnings {
+            if !primary.warnings.contains(&warning) {
+                primary.push_warning(warning);
+            }
+        }
+    }
+    match candidate.effinterp.take() {
+        Some(candidate_analysis) => {
+            if primary.effinterp.is_none() {
+                primary.effinterp = Some(candidate_analysis);
+            } else {
+                if candidate_partial {
+                    let had_boundaries = !candidate_analysis.plan().boundaries.is_empty();
+                    if let Some(primary_analysis) = primary.effinterp.as_mut() {
+                        primary_analysis.gap = true;
+                        fold_candidate_boundaries(
+                            &mut primary_analysis.plan,
+                            candidate_analysis.plan(),
+                            candidate_label,
+                        );
+                    }
+                    if primary_was_full
+                        && !had_boundaries
+                        && !candidate_had_warnings
+                        && let Some(label) = candidate_label
+                    {
+                        let note = format!("candidate `{label}` had partial coverage");
+                        if !primary.warnings.contains(&note) {
+                            primary.push_warning(note);
+                        }
+                    }
+                }
+                primary.candidate_effinterp.push(candidate_analysis);
+            }
+        }
+        None if candidate_partial => {
+            if let Some(primary_analysis) = primary.effinterp.as_mut() {
+                primary_analysis.gap = true;
+            }
+            if primary_was_full
+                && !candidate_had_warnings
+                && let Some(label) = candidate_label
+            {
+                let note = format!("candidate `{label}` had partial coverage");
+                if !primary.warnings.contains(&note) {
+                    primary.push_warning(note);
+                }
+            }
+        }
+        None => {}
+    }
+    primary
+        .candidate_effinterp
+        .extend(candidate.candidate_effinterp);
+}
+
+/// Fold a partial candidate's boundaries into `primary` while preserving
+/// `effinterp_proto::validate_plan` invariants (cleared cross-plan provenance
+/// refs and matching domain coverage gaps).
+fn fold_candidate_boundaries(
+    primary: &mut nah_proto::effinterp_proto::Plan,
+    candidate: &nah_proto::effinterp_proto::Plan,
+    candidate_label: Option<&str>,
+) {
+    use nah_proto::effinterp_proto::{BoundaryRef, CoverageClaim, CoverageLevel};
+
+    for boundary in &candidate.boundaries {
+        let mut folded = boundary.clone();
+        folded.provenance.clear();
+        if let Some(label) = candidate_label {
+            folded.detail = Some(match &folded.detail {
+                Some(detail) => format!("[{label}] {detail}"),
+                None => format!("[{label}]"),
+            });
+        }
+        let already_present = primary.boundaries.iter().any(|existing| {
+            existing.reason == folded.reason
+                && existing.class == folded.class
+                && existing.scope == folded.scope
+                && existing.affected_resource == folded.affected_resource
+                && existing.callee == folded.callee
+                && existing.domains == folded.domains
+                && existing.limit == folded.limit
+                && existing.detail == folded.detail
+        });
+        if already_present {
+            continue;
+        }
+        let index = BoundaryRef(primary.boundaries.len() as u32);
+        let domains = folded.domains.clone();
+        primary.boundaries.push(folded);
+        for domain in domains {
+            if domain.0 == "dataflow" {
+                let target = if candidate.causality.coverage.level == CoverageLevel::None {
+                    CoverageLevel::None
+                } else {
+                    CoverageLevel::Partial
+                };
+                if primary.causality.coverage.level == CoverageLevel::Full
+                    || target == CoverageLevel::None
+                {
+                    primary.causality.coverage.level = target;
+                }
+                if primary.causality.coverage.gaps.last() != Some(&index) {
+                    primary.causality.coverage.gaps.push(index);
+                }
+            } else {
+                let candidate_level = candidate
+                    .coverage
+                    .0
+                    .get(&domain)
+                    .map(|claim| claim.level)
+                    .unwrap_or(CoverageLevel::Partial);
+                let target = if candidate_level == CoverageLevel::None {
+                    CoverageLevel::None
+                } else {
+                    CoverageLevel::Partial
+                };
+                let claim = primary
+                    .coverage
+                    .0
+                    .entry(domain)
+                    .or_insert_with(|| CoverageClaim {
+                        level: target,
+                        gaps: Vec::new(),
+                    });
+                if claim.level == CoverageLevel::Full || target == CoverageLevel::None {
+                    claim.level = target;
+                }
+                if claim.gaps.last() != Some(&index) {
+                    claim.gaps.push(index);
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -482,16 +707,19 @@ where
     )
 }
 
-/// Replay a runtime code tool call from one frozen world, as `decide_replay`
-/// does: the source in `language` (`python`, `powershell`,
-/// `javascript` or `typescript`) takes the code route its hook takes. Fails
-/// only on an unknown language or an input that is not a tool call.
+/// Replay a runtime code tool call from one frozen world, as
+/// `decide_replay_with_protection` does: the source in `language` (`python`,
+/// `powershell`, `javascript` or `typescript`) takes the code route its hook
+/// takes, with the protected paths the fixture says are installed, as a live
+/// code hook decides with the runtime's self-protection. Fails only on an
+/// unknown language or an input that is not a tool call.
 #[allow(clippy::too_many_arguments)]
 pub fn decide_replay_code<F>(
     language: &str,
     source: &str,
     cwd: &str,
     ctx: &Ctx,
+    protection: &SelfProtectionProjection,
     mode: nah_policy::EnforcementMode,
     sources: &dyn nah_effinterp::SourceProvider,
     observations: std::sync::Arc<dyn nah_effinterp::ObservationResolver>,
@@ -514,7 +742,7 @@ where
         &input,
         Some(&code),
         ctx,
-        &SelfProtectionProjection::default(),
+        protection,
         mode,
         nah_effinterp::EvidenceBudget::after(REPLAY_EVIDENCE_BUDGET),
         Some(sources),

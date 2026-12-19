@@ -7,6 +7,7 @@ mod gzip_transforms;
 mod icacls;
 mod macos_chmod_acl;
 pub(crate) mod process_signals;
+mod takeown;
 mod unzip_extraction;
 mod zip_creation;
 
@@ -28,6 +29,7 @@ pub(super) fn sysutils_models() -> Vec<Box<dyn CommandModel>> {
         Box::new(ZipAndGzip),
         Box::new(file_attributes::FileAttributes),
         Box::new(icacls::Icacls),
+        Box::new(takeown::Takeown),
     ]
 }
 
@@ -87,8 +89,7 @@ fn bind_file_read_to_write(
     });
 }
 
-/// A metadata change whose whole argv was reviewed, so `operand` is exactly
-/// an entry it edits.
+/// A metadata request whose stated change applies to the entry `operand` names.
 fn exact_metadata_effect(
     builder: &mut PlanBuilder,
     ctx: &InvocationCtx,

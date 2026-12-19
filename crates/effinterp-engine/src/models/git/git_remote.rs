@@ -8,6 +8,7 @@ use crate::models::common::{Attrs, attrs};
 use crate::resource_transfer::TransferBinding;
 
 use super::git_options::{git_operands_known, git_options_known, parsed_effective_flag};
+use super::git_push_remote_source::remote_repointing_attributes;
 use super::git_repository::selects_by_discovery;
 use super::{SubCtx, request_attrs};
 
@@ -21,7 +22,8 @@ pub(super) fn remote(builder: &mut PlanBuilder, s: &SubCtx) {
         s.repo_effect(builder, "git.read", Attrs::new());
         return;
     }
-    s.repo_effect(builder, "git.config_write", Attrs::new());
+    let repointed = repointed_remote(builder, s);
+    s.repo_effect(builder, "git.config_write", repointed);
     record_remote_settings(builder, s);
     // `git remote add -f` fetches the new remote as soon as it is added.
     if action == Some("add") && parsed_effective_flag(&parsed, &["-f", "--fetch"], &["--no-fetch"])
@@ -148,6 +150,32 @@ fn record_remote_settings(builder: &mut PlanBuilder, s: &SubCtx) {
         key,
         Some("true".into()),
     );
+}
+
+/// The remote `git remote add <name> <url>` or `set-url` re-points, as
+/// [`remote_repointing_attributes`] states it; empty for another action,
+/// `set-url --delete`, or a name the model cannot read.
+fn repointed_remote(builder: &mut PlanBuilder, s: &SubCtx) -> Attrs {
+    let parsed = s.parsed().expect("remote has option tables").args;
+    let [(_, action), (_, name), rest @ ..] = parsed.operands.as_slice() else {
+        return Attrs::new();
+    };
+    let variable = match action.as_literal() {
+        Some("add") => "url",
+        Some("set-url") if !parsed_effective_flag(&parsed, &["--delete"], &["--no-delete"]) => {
+            if parsed_effective_flag(&parsed, &["--push"], &["--no-push"]) {
+                "pushurl"
+            } else {
+                "url"
+            }
+        }
+        _ => return Attrs::new(),
+    };
+    let Some(name) = name.as_literal() else {
+        return Attrs::new();
+    };
+    let url = rest.first().and_then(|(_, url)| url.as_literal());
+    remote_repointing_attributes(builder, s, &format!("remote.{name}.{variable}"), url)
 }
 
 /// Record the `remote.<name>.url` that `git remote add <name> <url>` and

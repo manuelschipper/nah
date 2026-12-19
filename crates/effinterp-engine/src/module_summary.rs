@@ -486,13 +486,29 @@ pub enum ModuleLoadKind {
 
 /// Extract a source file's callable surface. Returns an empty summary for a
 /// language whose extractor is not yet available, so a caller never mistakes
-/// "not extracted" for "no functions."
+/// "not extracted" for "no functions." Its recursive walks share a nesting
+/// budget of their own; run it on a thread of `ANALYSIS_STACK_BYTES`.
 pub fn module_summaries(
     source: &str,
     lang: Lang,
     file: &str,
     scope: ScopeKey,
     budget: &crate::SummaryBudget,
+) -> ModuleSummary {
+    let nesting = crate::nesting_budget::NestingBudget::new();
+    module_summaries_within_nesting(source, lang, file, scope, budget, &nesting)
+}
+
+/// [`module_summaries`] whose recursive walks hold units of `nesting`: an
+/// analysis summarizing a dependency passes its own budget, since the
+/// summary's walks run on top of the analysis's stack.
+pub(crate) fn module_summaries_within_nesting(
+    source: &str,
+    lang: Lang,
+    file: &str,
+    scope: ScopeKey,
+    budget: &crate::SummaryBudget,
+    nesting: &crate::nesting_budget::NestingBudget,
 ) -> ModuleSummary {
     use crate::lang::{frontend, go, java, php, ruby, rust};
     let mut summary = {
@@ -504,6 +520,7 @@ pub fn module_summaries(
                 file,
                 scope.clone(),
                 budget.value_limits,
+                nesting,
             ),
             Lang::Js(dialect) => frontend::summarize(
                 &crate::js::JsFrontend {
@@ -514,6 +531,7 @@ pub fn module_summaries(
                 file,
                 scope.clone(),
                 budget.value_limits,
+                nesting,
             ),
             Lang::Go => frontend::summarize(
                 &go::GoFrontend,
@@ -521,6 +539,7 @@ pub fn module_summaries(
                 file,
                 scope.clone(),
                 budget.value_limits,
+                nesting,
             ),
             Lang::Ruby => frontend::summarize(
                 &ruby::RubyFrontend,
@@ -528,6 +547,7 @@ pub fn module_summaries(
                 file,
                 scope.clone(),
                 budget.value_limits,
+                nesting,
             ),
             Lang::Rust => frontend::summarize(
                 &rust::RustFrontend,
@@ -535,6 +555,7 @@ pub fn module_summaries(
                 file,
                 scope.clone(),
                 budget.value_limits,
+                nesting,
             ),
             Lang::Java => frontend::summarize(
                 &java::JavaFrontend,
@@ -542,6 +563,7 @@ pub fn module_summaries(
                 file,
                 scope.clone(),
                 budget.value_limits,
+                nesting,
             ),
             Lang::Php => frontend::summarize(
                 &php::PhpFrontend::new(&mut php::PhpSourceState::default()),
@@ -549,16 +571,22 @@ pub fn module_summaries(
                 file,
                 scope.clone(),
                 budget.value_limits,
+                nesting,
             ),
         }
     };
     // A walk that froze proves no path, so the control flow it produced cannot
-    // be trusted. Each frontend reports its own saturation as a limit boundary;
-    // that evidence, not the shared step meter, says which walks froze — the
-    // meter is per-walk and restored by its caller, so it no longer reflects
-    // any single walk once summarization returns.
-    let saturated =
-        |boundaries: &[effinterp_proto::Boundary]| boundaries.iter().any(|b| b.limit.is_some());
+    // be trusted. Each frontend reports its own saturation as a limit boundary
+    // (a named limit, or the nesting budget's stop); that evidence, not the
+    // shared step meter, says which walks froze — the meter is per-walk and
+    // restored by its caller, so it no longer reflects any single walk once
+    // summarization returns.
+    let saturated = |boundaries: &[effinterp_proto::Boundary]| {
+        boundaries.iter().any(|b| {
+            b.limit.is_some()
+                || b.detail.as_deref() == Some(crate::nesting_budget::NESTING_BUDGET_STOP)
+        })
+    };
     for function in &mut summary.functions {
         if saturated(&function.summary.boundaries) {
             function.summary.control_flow = crate::control_flow::ControlFlow::widened();
@@ -572,6 +600,23 @@ pub fn module_summaries(
     summary.linkage.scope = Some(scope.clone());
     assign_fact_context(&mut summary, lang, file, &scope);
     summary
+}
+
+/// Whether a walk of `summary` stopped where the nesting budget had no room
+/// for its next frame, leaving part of the module unread.
+pub(crate) fn stopped_at_nesting_budget(summary: &ModuleSummary) -> bool {
+    summary
+        .module_boundaries
+        .iter()
+        .chain(
+            summary
+                .functions
+                .iter()
+                .flat_map(|function| &function.summary.boundaries),
+        )
+        .any(|boundary| {
+            boundary.detail.as_deref() == Some(crate::nesting_budget::NESTING_BUDGET_STOP)
+        })
 }
 
 pub(crate) fn set_effects_propagated(

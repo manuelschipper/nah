@@ -77,7 +77,9 @@ impl AuditRecordV1 {
         lines.join("\n  ")
     }
 
-    /// The message a blocked call gave the agent, as `nah test` shows it.
+    /// The message a blocked call gave the agent, as `nah test` shows it: with
+    /// the nap and the custom rule advice in force now, which the record does
+    /// not hold.
     fn block_message(&self) -> Option<String> {
         let (AuditOutcome::Decision { core } | AuditOutcome::Refused { core }) = &self.outcome
         else {
@@ -93,8 +95,13 @@ impl AuditRecordV1 {
                 AuditAttribution::Custom(_) => None,
             })
             .collect::<Vec<_>>();
-        (core.verdict == Verdict::Block)
-            .then(|| crate::hook_adapter::block_message(&core.reason.0, &shipped))
+        (core.verdict == Verdict::Block).then(|| {
+            crate::hook_adapter::block_message(
+                &core.reason.0,
+                &shipped,
+                &crate::hook_adapter::current_custom_advice(),
+            )
+        })
     }
 
     /// The `nah why` explanation, which the TUI's log screen also shows as

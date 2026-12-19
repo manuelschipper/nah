@@ -1,6 +1,6 @@
 {
   "schema": "effinterp/model/v1",
-  "identity": "blake3:1dc5cc803eacc646f68972578e36f79cc52de200fd9168071e063c5a6e32096e",
+  "identity": "blake3:f756490c9fc794730bc867816826ae310691d59acd279285046ea7b9ad5a293e",
   "provenance": {
     "author": "migrated_handwritten",
     "sources": [
@@ -476,6 +476,27 @@
                   "kind": "constant_string",
                   "value": "program_input"
                 },
+                "copied_to_stdout": {
+                  "kind": "flag_absent",
+                  "flags": [
+                    "--show-all",
+                    "-A",
+                    "--number-nonblank",
+                    "-b",
+                    "-e",
+                    "--show-ends",
+                    "-E",
+                    "--number",
+                    "-n",
+                    "--squeeze-blank",
+                    "-s",
+                    "-t",
+                    "--show-tabs",
+                    "-T",
+                    "--show-nonprinting",
+                    "-v"
+                  ]
+                },
                 "follow_links": {
                   "kind": "constant_bool",
                   "value": true
@@ -529,6 +550,43 @@
           "to": {
             "kind": "port",
             "port": "stdout"
+          }
+        }
+      ],
+      "stdin_read": [
+        {
+          "when": {
+            "flag_present": [],
+            "flag_absent": [
+              "--help",
+              "--version"
+            ],
+            "flag_value_present": [],
+            "flag_value_absent": [],
+            "reads_stdin": true
+          },
+          "attributes": {
+            "copied_to_stdout": {
+              "kind": "flag_absent",
+              "flags": [
+                "--show-all",
+                "-A",
+                "--number-nonblank",
+                "-b",
+                "-e",
+                "--show-ends",
+                "-E",
+                "--number",
+                "-n",
+                "--squeeze-blank",
+                "-s",
+                "-t",
+                "--show-tabs",
+                "-T",
+                "--show-nonprinting",
+                "-v"
+              ]
+            }
           }
         }
       ],
@@ -736,6 +794,13 @@
                       "index": 0
                     }
                   }
+                },
+                "follow_final_link": {
+                  "kind": "flag_absent",
+                  "flags": [
+                    "-h",
+                    "--no-dereference"
+                  ]
                 },
                 "recursive": {
                   "kind": "flag_present",
@@ -962,6 +1027,13 @@
                   "kind": "constant_string",
                   "value": "chmod"
                 },
+                "follow_final_link": {
+                  "kind": "flag_absent",
+                  "flags": [
+                    "-h",
+                    "--no-dereference"
+                  ]
+                },
                 "recursive": {
                   "kind": "flag_present",
                   "flags": [
@@ -1028,6 +1100,13 @@
                 "action": {
                   "kind": "constant_string",
                   "value": "chmod"
+                },
+                "follow_final_link": {
+                  "kind": "flag_absent",
+                  "flags": [
+                    "-h",
+                    "--no-dereference"
+                  ]
                 },
                 "recursive": {
                   "kind": "flag_present",
@@ -1102,6 +1181,13 @@
                   "kind": "constant_string",
                   "value": "chmod"
                 },
+                "follow_final_link": {
+                  "kind": "flag_absent",
+                  "flags": [
+                    "-h",
+                    "--no-dereference"
+                  ]
+                },
                 "recursive": {
                   "kind": "flag_present",
                   "flags": [
@@ -1162,6 +1248,13 @@
                 "action": {
                   "kind": "constant_string",
                   "value": "chmod"
+                },
+                "follow_final_link": {
+                  "kind": "flag_absent",
+                  "flags": [
+                    "-h",
+                    "--no-dereference"
+                  ]
                 },
                 "recursive": {
                   "kind": "flag_present",
@@ -1227,6 +1320,13 @@
                 "action": {
                   "kind": "constant_string",
                   "value": "chmod"
+                },
+                "follow_final_link": {
+                  "kind": "flag_absent",
+                  "flags": [
+                    "-h",
+                    "--no-dereference"
+                  ]
                 },
                 "recursive": {
                   "kind": "flag_present",
@@ -1299,6 +1399,13 @@
                 "action": {
                   "kind": "constant_string",
                   "value": "chmod"
+                },
+                "follow_final_link": {
+                  "kind": "flag_absent",
+                  "flags": [
+                    "-h",
+                    "--no-dereference"
+                  ]
                 },
                 "recursive": {
                   "kind": "flag_present",
@@ -1582,6 +1689,7 @@
         },
         {
           "names": [
+            "--verbose",
             "-v"
           ],
           "takes_value": false
@@ -1595,6 +1703,7 @@
         },
         {
           "names": [
+            "--interactive",
             "-i"
           ],
           "takes_value": false
@@ -1621,6 +1730,7 @@
         },
         {
           "names": [
+            "--update",
             "-u"
           ],
           "takes_value": false
@@ -1653,6 +1763,12 @@
             "-Z",
             "-b",
             "-x"
+          ],
+          "takes_value": false
+        },
+        {
+          "names": [
+            "--remove-destination"
           ],
           "takes_value": false
         }
@@ -1927,7 +2043,124 @@
             "selection": "all"
           },
           "when": {
+            "unknown_flags_present": false,
+            "flag_present": [
+              "--link",
+              "-l"
+            ],
+            "flag_absent": [
+              "--attributes-only",
+              "--symbolic-link",
+              "-s",
+              "--archive",
+              "--recursive",
+              "-R",
+              "-a",
+              "-r"
+            ],
+            "flag_value_present": [
+              "-t",
+              "--target-directory"
+            ],
+            "flag_value_absent": [],
+            "reads_stdin": false
+          },
+          "skip_literals": [],
+          "emit": [
+            {
+              "operation": "filesystem.read",
+              "resource": {
+                "kind": "filesystem",
+                "path": {
+                  "kind": "current"
+                }
+              },
+              "attributes": {
+                "metadata": {
+                  "kind": "constant_bool",
+                  "value": true
+                }
+              },
+              "modality": "may"
+            }
+          ]
+        },
+        {
+          "source": {
+            "kind": "operands",
+            "selection": "all"
+          },
+          "when": {
             "flag_present": [],
+            "flag_absent": [
+              "--link",
+              "-l",
+              "--symbolic-link",
+              "-s"
+            ],
+            "flag_value_present": [
+              "-t",
+              "--target-directory"
+            ],
+            "flag_value_absent": [],
+            "reads_stdin": false
+          },
+          "skip_literals": [],
+          "emit": [
+            {
+              "operation": "filesystem.write",
+              "resource": {
+                "kind": "in_directory",
+                "directory": {
+                  "kind": "flag_value",
+                  "flags": [
+                    "-t",
+                    "--target-directory"
+                  ]
+                },
+                "entry": {
+                  "kind": "current"
+                }
+              },
+              "attributes": {
+                "recursive": {
+                  "kind": "flag_present",
+                  "flags": [
+                    "-r",
+                    "-R",
+                    "-a",
+                    "--recursive",
+                    "--archive"
+                  ]
+                }
+              },
+              "modality": "may"
+            }
+          ]
+        },
+        {
+          "source": {
+            "kind": "operands",
+            "selection": "all"
+          },
+          "when": {
+            "flag_occurrence": {
+              "flags": [
+                "--archive",
+                "--recursive",
+                "-R",
+                "-a",
+                "-r",
+                "--attributes-only"
+              ],
+              "present": true
+            },
+            "flag_present": [
+              "--link",
+              "-l",
+              "--symbolic-link",
+              "-s"
+            ],
             "flag_absent": [],
             "flag_value_present": [
               "-t",
@@ -1962,6 +2195,63 @@
                     "-a",
                     "--recursive",
                     "--archive"
+                  ]
+                }
+              },
+              "modality": "may"
+            }
+          ]
+        },
+        {
+          "source": {
+            "kind": "operands",
+            "selection": "all"
+          },
+          "when": {
+            "flag_present": [
+              "--link",
+              "-l"
+            ],
+            "flag_absent": [
+              "--archive",
+              "--recursive",
+              "-R",
+              "-a",
+              "-r",
+              "--symbolic-link",
+              "-s",
+              "--attributes-only"
+            ],
+            "flag_value_present": [
+              "-t",
+              "--target-directory"
+            ],
+            "flag_value_absent": [],
+            "reads_stdin": false
+          },
+          "skip_literals": [],
+          "emit": [
+            {
+              "operation": "filesystem.create",
+              "resource": {
+                "kind": "in_directory",
+                "directory": {
+                  "kind": "flag_value",
+                  "flags": [
+                    "-t",
+                    "--target-directory"
+                  ]
+                },
+                "entry": {
+                  "kind": "current"
+                }
+              },
+              "attributes": {
+                "force": {
+                  "kind": "flag_present",
+                  "flags": [
+                    "-f",
+                    "--force"
                   ]
                 }
               },
@@ -2502,10 +2792,120 @@
         {
           "source": {
             "kind": "operands",
+            "selection": "all_but_last"
+          },
+          "when": {
+            "unknown_flags_present": false,
+            "flag_present": [
+              "--link",
+              "-l"
+            ],
+            "flag_absent": [
+              "--attributes-only",
+              "--symbolic-link",
+              "-s",
+              "--archive",
+              "--recursive",
+              "-R",
+              "-a",
+              "-r"
+            ],
+            "flag_value_present": [],
+            "flag_value_absent": [
+              "-t",
+              "--target-directory"
+            ],
+            "reads_stdin": false
+          },
+          "skip_literals": [],
+          "emit": [
+            {
+              "operation": "filesystem.read",
+              "resource": {
+                "kind": "filesystem",
+                "path": {
+                  "kind": "current"
+                }
+              },
+              "attributes": {
+                "metadata": {
+                  "kind": "constant_bool",
+                  "value": true
+                }
+              },
+              "modality": "may"
+            }
+          ]
+        },
+        {
+          "source": {
+            "kind": "operands",
             "selection": "last_if_multiple"
           },
           "when": {
             "flag_present": [],
+            "flag_absent": [
+              "--link",
+              "-l",
+              "--symbolic-link",
+              "-s"
+            ],
+            "flag_value_present": [],
+            "flag_value_absent": [
+              "-t",
+              "--target-directory"
+            ],
+            "reads_stdin": false
+          },
+          "skip_literals": [],
+          "emit": [
+            {
+              "operation": "filesystem.write",
+              "resource": {
+                "kind": "filesystem",
+                "path": {
+                  "kind": "current"
+                }
+              },
+              "attributes": {
+                "recursive": {
+                  "kind": "flag_present",
+                  "flags": [
+                    "-r",
+                    "-R",
+                    "-a",
+                    "--recursive",
+                    "--archive"
+                  ]
+                }
+              },
+              "modality": "may"
+            }
+          ]
+        },
+        {
+          "source": {
+            "kind": "operands",
+            "selection": "last_if_multiple"
+          },
+          "when": {
+            "flag_occurrence": {
+              "flags": [
+                "--archive",
+                "--recursive",
+                "-R",
+                "-a",
+                "-r",
+                "--attributes-only"
+              ],
+              "present": true
+            },
+            "flag_present": [
+              "--link",
+              "-l",
+              "--symbolic-link",
+              "-s"
+            ],
             "flag_absent": [],
             "flag_value_present": [],
             "flag_value_absent": [
@@ -2539,6 +2939,235 @@
               "modality": "may"
             }
           ]
+        },
+        {
+          "source": {
+            "kind": "operands",
+            "selection": "last_if_multiple"
+          },
+          "when": {
+            "flag_present": [
+              "--link",
+              "-l"
+            ],
+            "flag_absent": [
+              "--archive",
+              "--recursive",
+              "-R",
+              "-a",
+              "-r",
+              "--symbolic-link",
+              "-s",
+              "--attributes-only"
+            ],
+            "flag_value_present": [],
+            "flag_value_absent": [
+              "-t",
+              "--target-directory"
+            ],
+            "reads_stdin": false
+          },
+          "skip_literals": [],
+          "emit": [
+            {
+              "operation": "filesystem.create",
+              "resource": {
+                "kind": "filesystem",
+                "path": {
+                  "kind": "current"
+                }
+              },
+              "attributes": {
+                "force": {
+                  "kind": "flag_present",
+                  "flags": [
+                    "-f",
+                    "--force"
+                  ]
+                }
+              },
+              "modality": "may"
+            }
+          ]
+        },
+        {
+          "source": {
+            "kind": "operands",
+            "selection": "all"
+          },
+          "when": {
+            "flag_present": [
+              "--symbolic-link",
+              "-s"
+            ],
+            "flag_absent": [
+              "--archive",
+              "--recursive",
+              "-R",
+              "-a",
+              "-r",
+              "--attributes-only",
+              "--link",
+              "-l"
+            ],
+            "flag_value_present": [
+              "-t",
+              "--target-directory"
+            ],
+            "flag_value_absent": [],
+            "reads_stdin": false
+          },
+          "skip_literals": [],
+          "emit": [
+            {
+              "operation": "filesystem.create",
+              "resource": {
+                "kind": "in_directory",
+                "directory": {
+                  "kind": "flag_value",
+                  "flags": [
+                    "-t",
+                    "--target-directory"
+                  ]
+                },
+                "entry": {
+                  "kind": "current"
+                }
+              },
+              "attributes": {
+                "force": {
+                  "kind": "flag_present",
+                  "flags": [
+                    "-f",
+                    "--force",
+                    "--remove-destination"
+                  ]
+                },
+                "symlink": {
+                  "kind": "constant_bool",
+                  "value": true
+                }
+              },
+              "modality": "may"
+            }
+          ]
+        },
+        {
+          "source": {
+            "kind": "operands",
+            "selection": "last_if_multiple"
+          },
+          "when": {
+            "flag_present": [
+              "--symbolic-link",
+              "-s"
+            ],
+            "flag_absent": [
+              "--archive",
+              "--recursive",
+              "-R",
+              "-a",
+              "-r",
+              "--attributes-only",
+              "--link",
+              "-l"
+            ],
+            "flag_value_present": [],
+            "flag_value_absent": [
+              "-t",
+              "--target-directory"
+            ],
+            "max_operands": 2,
+            "reads_stdin": false
+          },
+          "skip_literals": [],
+          "emit": [
+            {
+              "operation": "filesystem.create",
+              "resource": {
+                "kind": "filesystem",
+                "path": {
+                  "kind": "current"
+                }
+              },
+              "attributes": {
+                "force": {
+                  "kind": "flag_present",
+                  "flags": [
+                    "-f",
+                    "--force",
+                    "--remove-destination"
+                  ]
+                },
+                "symlink": {
+                  "kind": "constant_bool",
+                  "value": true
+                }
+              },
+              "modality": "may"
+            }
+          ]
+        },
+        {
+          "source": {
+            "kind": "operands",
+            "selection": "all_but_last"
+          },
+          "when": {
+            "flag_present": [
+              "--symbolic-link",
+              "-s"
+            ],
+            "flag_absent": [
+              "--archive",
+              "--recursive",
+              "-R",
+              "-a",
+              "-r",
+              "--attributes-only",
+              "--link",
+              "-l",
+              "--no-target-directory",
+              "-T"
+            ],
+            "flag_value_present": [],
+            "flag_value_absent": [
+              "-t",
+              "--target-directory"
+            ],
+            "min_operands": 3,
+            "reads_stdin": false
+          },
+          "skip_literals": [],
+          "emit": [
+            {
+              "operation": "filesystem.create",
+              "resource": {
+                "kind": "in_directory",
+                "directory": {
+                  "kind": "last_operand"
+                },
+                "entry": {
+                  "kind": "current"
+                }
+              },
+              "attributes": {
+                "force": {
+                  "kind": "flag_present",
+                  "flags": [
+                    "-f",
+                    "--force",
+                    "--remove-destination"
+                  ]
+                },
+                "symlink": {
+                  "kind": "constant_bool",
+                  "value": true
+                }
+              },
+              "modality": "may"
+            }
+          ]
         }
       ],
       "invocations": [],
@@ -2557,6 +3186,101 @@
           },
           "destination": {
             "operation": "filesystem.write"
+          }
+        },
+        {
+          "when": {
+            "flag_present": [
+              "--link",
+              "-l"
+            ],
+            "flag_absent": [
+              "--archive",
+              "--recursive",
+              "-R",
+              "-a",
+              "-r",
+              "--symbolic-link",
+              "-s",
+              "--attributes-only"
+            ],
+            "flag_value_present": [],
+            "flag_value_absent": [
+              "-t",
+              "--target-directory"
+            ],
+            "min_operands": 2,
+            "max_operands": 2,
+            "multiple_operands_before_last": false,
+            "reads_stdin": false
+          },
+          "source": {
+            "operation": "filesystem.read"
+          },
+          "destination": {
+            "operation": "filesystem.create"
+          },
+          "assurance": "exact"
+        },
+        {
+          "when": {
+            "flag_present": [
+              "--link",
+              "-l"
+            ],
+            "flag_absent": [
+              "--archive",
+              "--recursive",
+              "-R",
+              "-a",
+              "-r",
+              "--symbolic-link",
+              "-s",
+              "--attributes-only"
+            ],
+            "flag_value_present": [
+              "-t",
+              "--target-directory"
+            ],
+            "flag_value_absent": [],
+            "reads_stdin": false
+          },
+          "source": {
+            "operation": "filesystem.read"
+          },
+          "destination": {
+            "operation": "filesystem.create"
+          }
+        },
+        {
+          "when": {
+            "flag_present": [
+              "--link",
+              "-l"
+            ],
+            "flag_absent": [
+              "--archive",
+              "--recursive",
+              "-R",
+              "-a",
+              "-r",
+              "--symbolic-link",
+              "-s",
+              "--attributes-only"
+            ],
+            "flag_value_present": [],
+            "flag_value_absent": [
+              "-t",
+              "--target-directory"
+            ],
+            "min_operands": 3,
+            "reads_stdin": false
+          },
+          "source": {
+            "operation": "filesystem.read"
+          },
+          "destination": {
+            "operation": "filesystem.create"
           }
         }
       ],
@@ -3631,7 +4355,15 @@
                   "kind": "current"
                 }
               },
-              "attributes": {},
+              "attributes": {
+                "no_target_directory": {
+                  "kind": "flag_present",
+                  "flags": [
+                    "-T",
+                    "--no-target-directory"
+                  ]
+                }
+              },
               "modality": "may"
             }
           ]
@@ -3665,7 +4397,15 @@
                   "kind": "current"
                 }
               },
-              "attributes": {},
+              "attributes": {
+                "no_target_directory": {
+                  "kind": "flag_present",
+                  "flags": [
+                    "-T",
+                    "--no-target-directory"
+                  ]
+                }
+              },
               "modality": "may"
             }
           ]
@@ -4343,6 +5083,13 @@
                     "-c",
                     "--no-create"
                   ]
+                },
+                "follow_final_link": {
+                  "kind": "flag_absent",
+                  "flags": [
+                    "-h",
+                    "--no-dereference"
+                  ]
                 }
               },
               "modality": "may"
@@ -4374,7 +5121,15 @@
                   "kind": "current"
                 }
               },
-              "attributes": {},
+              "attributes": {
+                "follow_final_link": {
+                  "kind": "flag_absent",
+                  "flags": [
+                    "-h",
+                    "--no-dereference"
+                  ]
+                }
+              },
               "modality": "may"
             }
           ]

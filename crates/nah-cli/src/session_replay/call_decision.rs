@@ -49,7 +49,8 @@ impl ReplayDecisionContext<'_> {
             tool,
             arguments.clone(),
             &state.cwd,
-            crate::live_state::host_platform(),
+            state.platform(),
+            self.ctx.home(),
         )
         .map_err(|error| format!("{} rejects a tool call: {error}", runtime.cli_name()))?;
         // Every adapter lowers a call to one input.
@@ -64,10 +65,12 @@ impl ReplayDecisionContext<'_> {
             log: &self.log,
         };
         // The shell the hook found in its environment, as the state records it.
-        let input = input.with_shell(runtime.command_shell(
-            state.platform() == nah_proto::ctx::Platform::Windows,
-            |name| world.env(name),
-        ));
+        let input = input
+            .with_shell(runtime.command_shell(
+                state.platform() == nah_proto::ctx::Platform::Windows,
+                |name| world.env(name),
+            ))
+            .with_tool_path_expansion(runtime.tool_path_expansion());
         // What choosing the shell asked, which every verdict rests on.
         let shell = self
             .log
@@ -115,13 +118,19 @@ impl ReplayDecisionContext<'_> {
         if let Some(analysis) = result.effinterp() {
             archives::export(analysis.plan(), &archive_snapshots, state, &mut facts);
         }
-        if let (Some(call), Some(analysis)) = (&applied.facts, result.effinterp()) {
-            call.export_git_staging(
-                analysis.plan(),
-                result.observation(),
-                self.ctx,
-                &mut facts["call_facts"],
-            );
+        if let Some(call) = &applied.facts {
+            let plans: Vec<_> = result
+                .effinterp_analyses()
+                .map(|analysis| analysis.plan())
+                .collect();
+            if !plans.is_empty() {
+                call.export_git_staging(
+                    &plans,
+                    result.observation(),
+                    self.ctx,
+                    &mut facts["call_facts"],
+                );
+            }
         }
         Ok((facts, result))
     }

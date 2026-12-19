@@ -732,7 +732,11 @@ fn analyze_perl_source(
                         if pending.unresolved {
                             crate::value::unresolved_resource("filesystem")
                         } else if pending.glob {
-                            crate::paths::filesystem_glob(&pending.path, cwd)
+                            crate::paths::filesystem_glob(
+                                &pending.path,
+                                cwd,
+                                builder.path_platform(),
+                            )
                         } else {
                             let path = crate::paths::resolve_fs_path_with_cwd(&pending.path, cwd);
                             if pending.canonical {

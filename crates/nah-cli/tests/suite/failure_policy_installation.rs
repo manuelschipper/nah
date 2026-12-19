@@ -36,6 +36,20 @@ fn nah(
 
 #[test]
 fn every_installer_selects_preserves_and_downgrades_failure_policy() {
+    let shipped = nah_policy::ShippedGuards::new();
+    let total_rules = shipped.rule_ids().len();
+    let default_off_rules = shipped
+        .rule_ids()
+        .iter()
+        .filter(|rule| !shipped.on_by_default(rule))
+        .count();
+    let first_default_off = shipped
+        .rule_ids()
+        .iter()
+        .copied()
+        .find(|rule| !shipped.on_by_default(rule))
+        .expect("factory defaults leave at least one rule off");
+
     for runtime in [
         "antigravity",
         "claude",
@@ -53,8 +67,11 @@ fn every_installer_selects_preserves_and_downgrades_failure_policy() {
         std::fs::create_dir(temp.path().join(".hermes")).unwrap();
 
         // Install states the policy it wrote, with what it means for a call
-        // nah cannot finish checking, including when reinstalling keeps it.
-        let installed_policy = |output: &std::process::Output, policy: &str| {
+        // nah cannot finish checking, including when reinstalling keeps it,
+        // and ends with how many rules are off and where to inspect them.
+        let installed_policy = |output: &std::process::Output,
+                                policy: &str,
+                                expected_off: usize| {
             let stdout = String::from_utf8_lossy(&output.stdout);
             assert!(
                 stdout
@@ -62,10 +79,16 @@ fn every_installer_selects_preserves_and_downgrades_failure_policy() {
                     .any(|line| line.starts_with(&format!("failure policy: {policy} ("))),
                 "{runtime}: {stdout}"
             );
+            let last = stdout.lines().last().unwrap_or_default();
+            assert!(
+                last.contains(&format!("{expected_off} of {total_rules}"))
+                    && last.contains("nah guards"),
+                "{runtime}: expected off-rules tail line ({expected_off} of {total_rules}), got: {stdout}"
+            );
         };
         let default = nah(temp.path(), runtime, "install", None);
         assert!(default.status.success(), "{runtime}: {default:?}");
-        installed_policy(&default, "fail-open");
+        installed_policy(&default, "fail-open", default_off_rules);
         let status = nah(temp.path(), runtime, "status", None);
         assert!(
             String::from_utf8_lossy(&status.stdout).contains("failure policy: fail-open"),
@@ -74,7 +97,7 @@ fn every_installer_selects_preserves_and_downgrades_failure_policy() {
 
         let strict = nah(temp.path(), runtime, "install", Some("--fail-closed"));
         assert!(strict.status.success(), "{runtime}: {strict:?}");
-        installed_policy(&strict, "fail-closed");
+        installed_policy(&strict, "fail-closed", default_off_rules);
         let status = nah(temp.path(), runtime, "status", None);
         assert!(status.status.success(), "{runtime}: {status:?}");
         assert!(
@@ -82,9 +105,19 @@ fn every_installer_selects_preserves_and_downgrades_failure_policy() {
             "{runtime}: {status:?}"
         );
 
+        // Turning a rule on updates the install tail line's off count to match settings.
+        let enabled = Command::new(env!("CARGO_BIN_EXE_nah"))
+            .args(["rule", "on", first_default_off])
+            .env("HOME", temp.path())
+            .env("USERPROFILE", temp.path())
+            .env_remove("XDG_CONFIG_HOME")
+            .output()
+            .unwrap();
+        assert!(enabled.status.success(), "{runtime}: {enabled:?}");
+
         let preserved = nah(temp.path(), runtime, "install", None);
         assert!(preserved.status.success(), "{runtime}: {preserved:?}");
-        installed_policy(&preserved, "fail-closed");
+        installed_policy(&preserved, "fail-closed", default_off_rules - 1);
         let status = nah(temp.path(), runtime, "status", None);
         assert!(
             String::from_utf8_lossy(&status.stdout).contains("failure policy: fail-closed"),
@@ -119,6 +152,21 @@ fn every_installer_selects_preserves_and_downgrades_failure_policy() {
         let removed = nah(temp.path(), runtime, "uninstall", None);
         assert!(removed.status.success(), "{runtime}: {removed:?}");
     }
+
+    // When `~/.nah/built-ins.json` cannot be read, install reports the read
+    // failure rather than falling back to the factory off-rule count.
+    let temp = tempfile::tempdir().unwrap();
+    fs::create_dir(temp.path().join(".nah")).unwrap();
+    fs::write(temp.path().join(".nah/built-ins.json"), "not-json\n").unwrap();
+    let installed = nah(temp.path(), "claude", "install", None);
+    assert!(installed.status.success(), "{installed:?}");
+    let stdout = String::from_utf8_lossy(&installed.stdout);
+    let last = stdout.lines().last().unwrap_or_default();
+    assert!(last.contains("invalid-shipped-state"), "{stdout}");
+    assert!(
+        !last.contains(&format!("{default_off_rules} of {total_rules}")),
+        "{stdout}"
+    );
 }
 
 #[test]

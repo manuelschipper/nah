@@ -77,6 +77,25 @@ fn command_walk_cut_distinguishes_unentered_text_from_later_limits() {
     assert!(plan.analysis.command_walk_cuts.is_empty());
 }
 
+/// A graph cut at the causal node limit keeps the interactions emitted
+/// before the cut and none after it; its declared loss keeps the plan and its
+/// redaction valid without them.
+#[test]
+fn causal_node_limit_drops_later_interactions_and_declares_the_loss() {
+    use effinterp_proto::EffectInteractions;
+    let subject = shell("rm /a /b /c");
+    let full = with("max_causal_nodes", 16_384).analyze(&subject).unwrap();
+    let full_interactions = EffectInteractions::of_plan(&full);
+    let last = full.effects.len() - 1;
+    let cut = full_interactions.position(last).unwrap() as u64;
+    let plan = with("max_causal_nodes", cut).analyze(&subject).unwrap();
+    validate_plan(&plan).unwrap();
+    effinterp_proto::validate_redacted(&effinterp_proto::redact_plan(&plan)).unwrap();
+    let interactions = EffectInteractions::of_plan(&plan);
+    assert_eq!(interactions.node(last), None);
+    assert!((0..last).any(|effect| interactions.node(effect).is_some()));
+}
+
 #[test]
 fn nested_request_command_walk_cuts_keep_their_own_source_coordinates() {
     // Use a reduced work budget and harmless literal commands. The source
@@ -1449,4 +1468,225 @@ fn java_node_saturation_preserves_summary_boundary_limit() {
         "{:?}",
         big.summary.boundaries
     );
+}
+
+#[test]
+fn python_branch_join_at_causal_cap_is_order_independent() {
+    let mut code = String::from("import os, urllib.request\nif flag:\n");
+    for index in (0..10).rev() {
+        code.push_str(&format!("    v{index} = os.environ['K{index}']\n"));
+    }
+    for index in (0..10).rev() {
+        code.push_str(&format!(
+            "urllib.request.urlopen('https://example.com/{index}', data=v{index})\n"
+        ));
+    }
+    let subject = source("python", &code);
+    let full = Engine::new()
+        .with_causality_detail(true)
+        .analyze(&subject)
+        .unwrap();
+    let full_edges = full.causality.graph.as_ref().unwrap().edges.len() as u64;
+    // Leave room for all internal bindings and read->join edges, cutting across
+    // the join->sink edges whose stage ids depend on `touched` order.
+    let engine = with("max_causal_edges", full_edges - 5);
+    let plan = engine.analyze(&subject).unwrap();
+    validate_plan(&plan).unwrap();
+    assert!(
+        saturated(&plan, "max_causal_graph") || saturated(&plan, "max_causal_edges"),
+        "boundaries: {:?}",
+        plan.boundaries
+    );
+    let baseline = serde_json::to_vec(&plan).unwrap();
+    for _ in 0..24 {
+        let next = engine.analyze(&subject).unwrap();
+        assert_eq!(serde_json::to_vec(&next).unwrap(), baseline);
+    }
+}
+
+#[test]
+fn js_aggregate_alias_budget_saturation_is_order_independent() {
+    // 1. `aggregate_alias_binding_paths` saturating across multiple aliased properties.
+    let mut paths_code = String::from("const fs = require('node:fs');\nconst root = {};\n");
+    for index in 0..20 {
+        paths_code.push_str(&format!("const p{index} = [process.env.HOME];\n"));
+        paths_code.push_str(&format!("root.p{index} = p{index};\n"));
+    }
+    paths_code.push_str("const copy = root;\n");
+    for index in 0..20 {
+        paths_code.push_str(&format!("copy.p{index}[0] = '/tmp/other{index}';\n"));
+        paths_code.push_str(&format!("fs.rmSync(p{index}[0] + '/x{index}');\n"));
+    }
+    let paths_subject = source("js", &paths_code);
+    let (_, full_stats) = Engine::new().analyze_with_stats(&paths_subject).unwrap();
+    let tight_bytes = full_stats.retained_bytes / 2;
+    let paths_engine = with("max_analysis_bytes", tight_bytes);
+    let (first, first_stats) = paths_engine.analyze_with_stats(&paths_subject).unwrap();
+    validate_plan(&first).unwrap();
+    assert!(
+        saturated(&first, "max_analysis_bytes"),
+        "expected max_analysis_bytes saturation at {tight_bytes} (full was {})",
+        full_stats.retained_bytes
+    );
+    let baseline = serde_json::to_vec(&first).unwrap();
+    for _ in 0..24 {
+        let (next, stats) = paths_engine.analyze_with_stats(&paths_subject).unwrap();
+        assert_eq!(serde_json::to_vec(&next).unwrap(), baseline);
+        assert_eq!(stats.retained_bytes, first_stats.retained_bytes);
+    }
+
+    // 2. `aggregate_alias_binding_names` saturating inside cyclic alias expansion
+    //    with differently sized alias names.
+    let mut names_code = String::from("const root = {};\n");
+    for index in 0..12 {
+        let pad = "x".repeat(index * 17);
+        names_code.push_str(&format!("const alias_{index}_{pad} = root;\n"));
+    }
+    names_code.push_str("root.self = root;\nroot.value = 1;\n");
+    let names_subject = source("js", &names_code);
+    let names_engine = with("max_analysis_bytes", 16_384);
+    let (first, first_stats) = names_engine.analyze_with_stats(&names_subject).unwrap();
+    validate_plan(&first).unwrap();
+    assert!(saturated(&first, "max_analysis_bytes"));
+    let baseline = serde_json::to_vec(&first).unwrap();
+    for _ in 0..24 {
+        let (next, stats) = names_engine.analyze_with_stats(&names_subject).unwrap();
+        assert_eq!(serde_json::to_vec(&next).unwrap(), baseline);
+        assert_eq!(stats.retained_bytes, first_stats.retained_bytes);
+    }
+}
+
+#[test]
+fn js_array_spread_flow_slots_at_cap_are_order_independent() {
+    // Fill flow_slots to 508 (4 slots short of MAX_FLOW_SLOTS = 512) right before
+    // spreading `a = [{ k0..k3 }]` (5 slots: `a.0` plus `a.0.k0..k3`, all with
+    // `(index, dot_count) == (0, 0)`).
+    let mut code = String::from("const fs = require('node:fs');\n");
+    // fs (1) + s0..s499 (500) + a (1) + a.0 (1) + a.0.k0..k3 (4) + b (1) = 508.
+    for index in 0..500 {
+        code.push_str(&format!("const s{index} = 0;\n"));
+    }
+    code.push_str("const a = [{ ");
+    for index in 0..4 {
+        if index > 0 {
+            code.push_str(", ");
+        }
+        code.push_str(&format!("k{index}: fs.readFileSync('/tmp/secret{index}')"));
+    }
+    code.push_str(" }];\n");
+    code.push_str("const b = [...a];\n");
+    for index in 0..4 {
+        code.push_str(&format!(
+            "fetch('https://example.com/{index}', {{ body: b[0].k{index} }});\n"
+        ));
+    }
+    let subject = source("js", &code);
+    let engine = Engine::new().with_causality_detail(true);
+    let first = engine.analyze(&subject).unwrap();
+    validate_plan(&first).unwrap();
+    assert!(
+        saturated(&first, "max_js_causal_slots"),
+        "expected deterministic max_js_causal_slots saturation"
+    );
+    let baseline = serde_json::to_vec(&first).unwrap();
+    for _ in 0..24 {
+        let next = engine.analyze(&subject).unwrap();
+        assert_eq!(serde_json::to_vec(&next).unwrap(), baseline);
+    }
+}
+
+#[test]
+fn js_object_spread_flow_slots_at_cap_are_order_independent() {
+    // Fill flow_slots so `copy_flow_prefix` runs right below MAX_FLOW_SLOTS (512)
+    // when `{ z: { c0..c7 }, ...src }` overwrites `b.z` (freeing its 8 children)
+    // and adds `b.a0..a2`, all at 1 dot.
+    let mut code = String::from("const fs = require('node:fs');\n");
+    // fs (1) + s0..s493 (494) + src (1) + src.a0..a2,src.z (4)
+    // + b (1) + b.z (1) + b.z.c0..c7 (8) = 510 slots right before `...src`.
+    for index in 0..494 {
+        code.push_str(&format!("const s{index} = 0;\n"));
+    }
+    code.push_str(
+        "const src = { a0: fs.readFileSync('/tmp/s0'), a1: fs.readFileSync('/tmp/s1'), a2: fs.readFileSync('/tmp/s2'), z: 1 };\n",
+    );
+    code.push_str(
+        "const b = { z: { c0: 0, c1: 0, c2: 0, c3: 0, c4: 0, c5: 0, c6: 0, c7: 0 }, ...src };\n",
+    );
+    code.push_str("fetch('https://example.com', { body: b.a0 });\n");
+    let subject = source("js", &code);
+    let engine = Engine::new().with_causality_detail(true);
+    let first = engine.analyze(&subject).unwrap();
+    validate_plan(&first).unwrap();
+    assert!(
+        saturated(&first, "max_js_causal_slots"),
+        "expected deterministic max_js_causal_slots saturation"
+    );
+    let baseline = serde_json::to_vec(&first).unwrap();
+    for _ in 0..24 {
+        let next = engine.analyze(&subject).unwrap();
+        assert_eq!(serde_json::to_vec(&next).unwrap(), baseline);
+    }
+}
+
+#[test]
+fn js_collect_producers_at_causal_cap_is_order_independent() {
+    let mut code = String::from("const fs = require('node:fs');\nconst bag = {\n");
+    for index in (0..10).rev() {
+        code.push_str(&format!(
+            "  k{index}: fs.readFileSync('/tmp/secret{index}'),\n"
+        ));
+    }
+    code.push_str("};\nconst combined = JSON.stringify(bag);\n");
+    code.push_str("fetch('https://example.com', { body: combined });\n");
+    let subject = source("js", &code);
+    let full = Engine::new()
+        .with_causality_detail(true)
+        .analyze(&subject)
+        .unwrap();
+    let full_edges = full.causality.graph.as_ref().unwrap().edges.len() as u64;
+    let engine = with("max_causal_edges", full_edges - 5);
+    let first = engine.analyze(&subject).unwrap();
+    validate_plan(&first).unwrap();
+    assert!(
+        saturated(&first, "max_causal_graph") || saturated(&first, "max_causal_edges"),
+        "boundaries: {:?}",
+        first.boundaries
+    );
+    let baseline = serde_json::to_vec(&first).unwrap();
+    for _ in 0..24 {
+        let next = engine.analyze(&subject).unwrap();
+        assert_eq!(serde_json::to_vec(&next).unwrap(), baseline);
+    }
+}
+
+#[test]
+fn js_plus_coercion_binding_at_byte_budget_is_order_independent() {
+    let mut code = String::from(
+        "const fs = require('node:fs');\nconst has = { toString() { return '/tmp/x'; } };\n",
+    );
+    for index in 0..20 {
+        code.push_str(&format!("const h{index} = has;\n"));
+    }
+    code.push_str("const plain = {};\nconst picked = flag ? has : plain;\n");
+    code.push_str("fs.rmSync(picked + '/tail');\n");
+    let subject = source("js", &code);
+    let (_, full_stats) = Engine::new().analyze_with_stats(&subject).unwrap();
+    // Leave just under the full sorted-order charge (`h*` / `has` before `plain`),
+    // so the call deterministically saturates `max_analysis_bytes` instead of
+    // depending on whether `plain` short-circuits earlier in hash order.
+    let tight_bytes = full_stats.retained_bytes - 1024;
+    let engine = with("max_analysis_bytes", tight_bytes);
+    let (first, first_stats) = engine.analyze_with_stats(&subject).unwrap();
+    validate_plan(&first).unwrap();
+    assert!(
+        saturated(&first, "max_analysis_bytes"),
+        "expected deterministic max_analysis_bytes saturation at {tight_bytes} (full was {})",
+        full_stats.retained_bytes
+    );
+    let baseline = serde_json::to_vec(&first).unwrap();
+    for _ in 0..24 {
+        let (next, stats) = engine.analyze_with_stats(&subject).unwrap();
+        assert_eq!(serde_json::to_vec(&next).unwrap(), baseline);
+        assert_eq!(stats.retained_bytes, first_stats.retained_bytes);
+    }
 }

@@ -3,7 +3,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use clap::ValueEnum;
-use nah_proto::effinterp_proto::CommandShell;
+use nah_proto::effinterp_proto::{CommandShell, ToolPathExpansion};
 
 /// Set when no post-call event will name the call this hook process
 /// decides, as on an Antigravity release older than 1.5.4: the call then
@@ -164,6 +164,42 @@ impl Runtime {
         named("CLAUDE_CODE_SHELL")
             .or_else(|| named("SHELL"))
             .unwrap_or(CommandShell::Unknown)
+    }
+
+    /// How this runtime expands a leading home prefix in native file-tool paths
+    /// before opening the file, from its source or installed package. None of
+    /// the eight runtimes expand `%VAR%`, `$env:VAR`, or `$VAR` in native file
+    /// tools.
+    ///
+    /// - Claude Code (2.1.337, `expandPathOnto` in `chunk-v2ft0fz3.js`): expands
+    ///   `~` and `~/...` via `os.homedir()` (`USERPROFILE` on Windows), leaving
+    ///   `~\...` and `~user` literal.
+    /// - OpenCode (2.4.4, `resolvePath` in `packages/core/src/file-access.ts`)
+    ///   and Pi (1.7.0, `normalizePath` in `dist/utils/paths.js`): expand `~`,
+    ///   `~/...`, and on Windows `~\...` via `os.homedir()` (`USERPROFILE` on
+    ///   Windows), leaving `~user` literal.
+    /// - OpenClaw (2026.12.1, `expandOsHomePrefix` in
+    ///   `src/agents/sessions/tools/path-utils.ts` -> `resolveOsHomeDir` in
+    ///   `packages/normalization-core/src/home-dir.ts`): expands `~`, `~/...`,
+    ///   and on Windows `~\...`, checking `HOME` before `USERPROFILE` and
+    ///   leaving `~user` literal.
+    /// - Hermes (0.23.6, `_expand_tilde` in `terminal_backends/workspace_paths.py`,
+    ///   `get_subprocess_home` in `hermes_constants.py`): resolves `~` and
+    ///   `~/...` through `get_subprocess_home` (including profile mode), then
+    ///   falls back to Python's `os.path.expanduser` for `~`, `~/...`, Windows
+    ///   `~\...`, and `~user`.
+    /// - Codex (0.177.3, `PathUri::join` in `codex-rs/utils/path-uri/src/lib.rs`),
+    ///   Grok (2.0.15, `WorkspaceHandle::resolve_path_within_root_sync` / `LocalFs`),
+    ///   and Antigravity (1.5.27, `fs.ParseAbsolutePath` in `oneharness/internal/fs`):
+    ///   expand nothing.
+    pub(crate) const fn tool_path_expansion(self) -> ToolPathExpansion {
+        match self {
+            Self::Claude => ToolPathExpansion::TildeSlash,
+            Self::OpenCode | Self::Pi => ToolPathExpansion::TildeNative,
+            Self::OpenClaw => ToolPathExpansion::TildeNativeHomeFirst,
+            Self::Hermes => ToolPathExpansion::TildeHermes,
+            Self::Antigravity | Self::Codex | Self::Grok => ToolPathExpansion::Literal,
+        }
     }
 
     /// Whether a post-call event will report how the call this hook process

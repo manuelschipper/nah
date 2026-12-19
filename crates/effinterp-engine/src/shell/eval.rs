@@ -27,9 +27,10 @@ use super::captured_file::stdin_after_assignments;
 use super::lex::{RedirKind, Seg, ShellDupTarget, ShellSpan, WordTok};
 use super::name_tables::{AliasDefinition, FunctionBinding, PathBindings};
 use super::parse::ShellSimpleCommand;
+use super::positional_arguments::PositionalArguments;
 use super::referenced_inputs::referenced_inputs_with_substitutions;
 use super::saturation_memos::{function_head_group_key, function_head_key};
-use super::shell_env::{ArrayValue, ShellEnv};
+use super::shell_env::{ArrayValue, ReadonlyState, ShellEnv};
 use super::{
     Converted, EFFECTLESS_BUILTINS, MAX_ARGV_VARIANTS, MAX_SATURATED_FUNCTION_STEPS,
     MAX_WALK_DEPTH, RUNTIME_HOME_SELECTORS, Shell, Termination, parse, shell_builtin,
@@ -48,11 +49,13 @@ mod literal_output;
 mod nested_shell_source;
 mod obfuscated_command;
 mod path_binding_dispatch;
+pub(in crate::shell) mod printed_pattern;
 mod process_execution;
 pub(super) mod producer_wiring;
 pub(super) mod redirection;
 mod simple_command;
 pub(super) mod source_and_eval;
+pub(in crate::shell) mod source_search;
 mod startup_prompt;
 pub(super) mod variable_binding;
 pub(super) mod word_expansion;
@@ -65,7 +68,10 @@ use directory_change::{
 };
 use function_call::function_call_facts;
 use nested_shell_source::NestedShellMode;
-use variable_binding::bind_scalar_variable;
+use variable_binding::variable_declaration::{
+    TopLevelLocal, declaration_options, declaration_targets, top_level_local,
+};
+use variable_binding::{bind_scalar_variable, unset_scalar_variable};
 pub(super) use word_expansion::parameter_expansion::shell_sets_initial_value;
 use word_expansion::variable_expansion::variable_provenance_node;
 
@@ -136,6 +142,19 @@ fn unset_function(env: &mut ShellEnv, name: &str, conditional: bool) {
 /// as a whole). A selector set any other way, such as `getopts`, `let`,
 /// `$(( X=... ))` or a file sourced from a path chosen at run time, is an
 /// accepted limit.
+/// The variable a declaration operand names: `NAME` from `NAME=VALUE`,
+/// `NAME+=VALUE`, `NAME[SUB]=VALUE` or a bare `NAME`, as the builtin binds
+/// it. `None` for an operand that is not a literal name or assignment.
+fn declaration_operand_name(word: &Word) -> Option<&str> {
+    let operand = word
+        .split_assignment()
+        .map(|(name, _)| name)
+        .or_else(|| word.as_literal())?;
+    let name = operand.strip_suffix('+').unwrap_or(operand);
+    let name = name.split_once('[').map_or(name, |(name, _)| name);
+    (!name.is_empty()).then_some(name)
+}
+
 fn may_change_runtime_home(name: &str, operands: &[Converted]) -> bool {
     // A name that is not a literal may be a selector.
     fn selects<'a>(mut names: impl Iterator<Item = Option<&'a str>>) -> bool {
@@ -1062,6 +1081,8 @@ impl Shell<'_> {
                         }
                         continue;
                     }
+                    env.bash_source_search
+                        .note_shopt(target, enable, conditional);
                     match target.word.as_literal() {
                         // Only bash has `shopt`; any other shell, including
                         // one Nah cannot name, keeps expanding aliases.
@@ -1113,7 +1134,7 @@ impl Shell<'_> {
                         Some("lastpipe") if enable.is_some() => {
                             env.lastpipe = enable == Some(true);
                         }
-                        Some("sourcepath") => env.source_search_changed = true,
+                        Some("sourcepath") => {}
                         option => {
                             // A word Nah cannot read may be `-s`, which turns
                             // on the options after it, or `sourcepath`.
@@ -1138,7 +1159,6 @@ impl Shell<'_> {
                             } else if option.is_none() {
                                 env.glob_ascii_ranges = false;
                             }
-                            env.source_search_changed |= option.is_none();
                             self.opaque_boundary(
                                 builder,
                                 BoundaryReason::UNRECOGNIZED_ARGUMENTS,
@@ -1225,6 +1245,20 @@ impl Shell<'_> {
                     // with OLDPWD unset, or `popd` with an empty stack.
                     let mut failed = false;
                     let change = directory_change(command, &converted[1..], env.physical_cd);
+                    let change = if matches!(change, DirectoryChange::Failed) {
+                        failed = true;
+                        env.cd_failed = true;
+                        DirectoryChange::Keep
+                    } else {
+                        change
+                    };
+                    let may_keep_first_target = matches!(change, DirectoryChange::TargetOrKeep(..));
+                    let change = match change {
+                        DirectoryChange::TargetOrKeep(target, physical) => {
+                            DirectoryChange::Target(target, physical)
+                        }
+                        change => change,
+                    };
                     // `cd` with no operand behaves as `cd "$HOME"`, and `cd -`
                     // as `cd "$OLDPWD"`.
                     let implied_by = match change {
@@ -1365,7 +1399,8 @@ impl Shell<'_> {
                             env.dir_stack = DirectoryStack::unknown();
                             env.directory_choices = None;
                         }
-                        DirectoryChange::Keep => {}
+                        DirectoryChange::Keep | DirectoryChange::Failed => {}
+                        DirectoryChange::TargetOrKeep(..) => unreachable!(),
                         DirectoryChange::Captured(target) => {
                             entered = true;
                             set_oldpwd(builder, env, may_skip_pop);
@@ -1518,21 +1553,23 @@ impl Shell<'_> {
                         | DirectoryChange::Unknown => {
                             set_oldpwd(builder, env, true);
                             env.forget_cwd();
-                            if !previous_nodes.is_empty() {
-                                let antecedents = self
-                                    .scope
-                                    .iter()
-                                    .copied()
-                                    .chain(previous_nodes)
-                                    .collect::<Vec<_>>();
-                                env.cwd_node = Some(builder.node(
-                                    ProvenanceKind::SourceSpan {
-                                        start: converted[0].span.start,
-                                        end: converted[0].span.end,
-                                    },
-                                    &antecedents,
-                                ));
-                            }
+                            // Whatever directory it leaves the shell in stays
+                            // the cwd until the next change, so this change
+                            // still names it: one relative spelling from it
+                            // names one file (`unknown_cwd_spelling`).
+                            let antecedents = self
+                                .scope
+                                .iter()
+                                .copied()
+                                .chain(previous_nodes)
+                                .collect::<Vec<_>>();
+                            env.cwd_node = Some(builder.node(
+                                ProvenanceKind::SourceSpan {
+                                    start: converted[0].span.start,
+                                    end: converted[0].span.end,
+                                },
+                                &antecedents,
+                            ));
                         }
                     }
                     // `pushd` puts the directory it left on the stack, and
@@ -1600,6 +1637,8 @@ impl Shell<'_> {
                                 true,
                             )
                         };
+                        let joined_version_outcomes = may_keep_first_target
+                            .then(|| after.clone().join(before.clone(), self.nest.limits));
                         outcomes.add(
                             !negated,
                             after.under(&status_condition(true)),
@@ -1617,6 +1656,12 @@ impl Shell<'_> {
                             outcomes.join(self.nest.limits).unwrap().restore(env);
                         }
                         env.directory_outcomes = Some(Box::new(outcomes));
+                        // An argv-alternative join observes the cwd directly,
+                        // before the surrounding list settles status outcomes.
+                        // Leave both shell-version results visible there too.
+                        if let Some(joined) = joined_version_outcomes {
+                            joined.restore(env);
+                        }
                     }
                 }
                 None
@@ -1854,6 +1899,14 @@ impl Shell<'_> {
                 if persist {
                     let local = name == Some("local");
                     let fixed = name == Some("readonly");
+                    // `local` outside every function: bash refuses it and
+                    // binds nothing; a shell that may be zsh may bind it.
+                    let conditional =
+                        match (local && !env.in_function()).then(|| top_level_local(builder)) {
+                            Some(TopLevelLocal::Refused) => break 'declaration None,
+                            Some(TopLevelLocal::Either) => true,
+                            Some(TopLevelLocal::Binds) | None => conditional,
+                        };
                     // Bash and POSIX shells can refuse a readonly option. Keep
                     // the previous value and what the accepted declaration binds.
                     let operands = &converted[1..];
@@ -1917,15 +1970,13 @@ impl Shell<'_> {
                         source_operands,
                         operands,
                         local,
+                        fixed,
                         conditional,
                         guarded,
                         rejected,
                     );
-                    let options = operands
-                        .iter()
-                        .map_while(|target| target.word.as_literal())
-                        .take_while(|text| text.starts_with(['-', '+']) && *text != "--");
-                    let (mut functions, mut readonly) = (false, fixed);
+                    let options = declaration_options(operands);
+                    let (mut functions, mut readonly, mut prints) = (false, fixed, false);
                     // The attributes the declaration gives its names and
                     // takes from them: `+l` clears one, and a case attribute
                     // replaces the other. Nothing clears readonly or makes
@@ -1936,6 +1987,7 @@ impl Shell<'_> {
                         let gives = option.starts_with('-');
                         functions |= gives && option.contains('f');
                         readonly |= gives && option.contains('r');
+                        prints |= option.contains('p');
                         for attribute in option[1..].chars() {
                             match (gives, attribute) {
                                 (true, 'a' | 'A' | 'i' | 'l' | 'n' | 'r' | 't' | 'u') => {
@@ -1960,12 +2012,8 @@ impl Shell<'_> {
                         }
                     }
                     if !rejected && !functions && (!given.is_empty() || !taken.is_empty()) {
-                        for target in &converted[1..] {
-                            if let Some(name) = target
-                                .word
-                                .split_assignment()
-                                .map(|(name, _)| name)
-                                .or_else(|| target.word.as_literal())
+                        for target in declaration_targets(&converted[1..]) {
+                            if let Some(name) = declaration_operand_name(&target.word)
                                 .filter(|name| !name.starts_with(['-', '+']))
                             {
                                 let borne = env.attributed.entry(name.to_string()).or_default();
@@ -1989,14 +2037,15 @@ impl Shell<'_> {
                     {
                         source_and_eval::expand_sourced_assignments(builder);
                     }
-                    if !rejected && readonly && (fixed || functions) {
-                        for target in &converted[1..] {
-                            if let Some(name) = target
-                                .word
-                                .split_assignment()
-                                .map(|(name, _)| name)
-                                .or_else(|| target.word.as_literal())
-                                .filter(|name| !name.starts_with('-'))
+                    // `readonly`, and `-r` on a declaration that binds, fix
+                    // the names; `declare -p` with names only prints them. One that
+                    // may not run leaves them maybe readonly
+                    // (`ShellEnv::readonly_unsure`). A function-scoped `-r`
+                    // ends with the call (`CallerBinding::readonly`).
+                    if !rejected && readonly && (fixed || functions || !prints) {
+                        for target in declaration_targets(&converted[1..]) {
+                            if let Some(name) = declaration_operand_name(&target.word)
+                                .filter(|name| !name.starts_with(['-', '+']))
                             {
                                 if functions {
                                     env.readonly_functions.insert(name.to_string());
@@ -2008,19 +2057,18 @@ impl Shell<'_> {
                                     {
                                         *readonly = true;
                                     }
-                                } else {
-                                    env.readonly.insert(name.to_string());
+                                } else if !conditional && !guarded {
+                                    env.set_readonly_state(name, ReadonlyState::Readonly);
+                                } else if !env.readonly.contains(name) {
+                                    env.set_readonly_state(name, ReadonlyState::MaybeReadonly);
                                 }
                             }
                         }
                     }
                     if let Some(start) = declaration_exports {
                         for target in &converted[start..] {
-                            if let Some(name) = target
-                                .word
-                                .split_assignment()
-                                .map(|(name, _)| name)
-                                .or_else(|| target.word.as_literal())
+                            if let Some(name) = declaration_operand_name(&target.word)
+                                .filter(|name| !name.starts_with(['-', '+']))
                             {
                                 let condition = conditional.then(|| {
                                     builder
@@ -2078,6 +2126,10 @@ impl Shell<'_> {
                                 text.strip_suffix(']').and_then(|text| text.split_once('['))
                                 && env.arrays.contains_key(name)
                             {
+                                // A readonly array keeps every element.
+                                if env.readonly.contains(name) {
+                                    continue;
+                                }
                                 env.arrays.insert(
                                     name.to_string(),
                                     ArrayValue::Unknown {
@@ -2106,26 +2158,30 @@ impl Shell<'_> {
                                 continue;
                             };
                             let text = resolved.as_str();
+                            // A name that may be readonly may refuse the unset.
+                            let conditional = conditional || env.readonly_unsure.contains(text);
                             // `unset` also drops the attributes `declare` gave.
                             env.value_attributes.remove(text);
-                            bind_scalar_variable(
+                            let may_not_run = conditional || guarded;
+                            // A name unset on every path stays unset whether
+                            // this unset runs or not: binding it would turn the
+                            // established unset into a value that may be set.
+                            if may_not_run && env.unset.contains(text) {
+                                env.arrays.remove(text);
+                                continue;
+                            }
+                            // An unset that completes branch arms which all
+                            // unset the name leaves it unset on every path.
+                            let unset_everywhere = unset_scalar_variable(
                                 builder,
                                 env,
-                                text.to_string(),
-                                Some(String::new()),
+                                text,
                                 conditional,
                                 guarded,
                                 target.span,
-                                Vec::new(),
-                                Vec::new(),
+                                self.nest.limits.max_value_cardinality,
                             );
-                            // An unset that may not run leaves the name
-                            // exported with the unknown value bound above.
-                            // Where it did run the name is unset, not empty.
-                            if let Some(entry) = env.vars.get_mut(text) {
-                                entry.conditional_literal = None;
-                            }
-                            if !conditional {
+                            if !conditional || unset_everywhere {
                                 env.exported.remove(text);
                                 env.export_conditions.remove(text);
                                 env.unexported.insert(text.to_string());
@@ -2175,7 +2231,22 @@ impl Shell<'_> {
             }
             // `shift [N]` drops positional parameters; zsh also shifts named arrays.
             Some("shift") => 'shift: {
-                if persist && builder.script_interpreter() == ScriptInterpreter::Program("zsh") {
+                let count_choices = converted.get(1).and_then(|arg| {
+                    let [WordPart::Union(counts)] = arg.word.parts.as_slice() else {
+                        return None;
+                    };
+                    if counts.is_empty() {
+                        return None;
+                    }
+                    counts
+                        .iter()
+                        .map(|word| word.as_literal()?.parse::<usize>().ok())
+                        .collect::<Option<Vec<_>>>()
+                });
+                if persist
+                    && count_choices.is_none()
+                    && builder.script_interpreter() == ScriptInterpreter::Program("zsh")
+                {
                     let mut named = false;
                     for arg in &converted[1..] {
                         match arg.word.as_literal() {
@@ -2195,13 +2266,30 @@ impl Shell<'_> {
                         break 'shift None;
                     }
                 }
+                let may_skip = guarded || env.may_skip_in_call(conditional);
                 if persist && let Some(pos) = &mut env.positional {
-                    let n: usize = converted
+                    let count = converted
                         .get(1)
                         .and_then(|c| c.word.as_literal())
                         .and_then(|t| t.parse().ok())
                         .unwrap_or(1);
-                    pos.drain(..n.min(pos.len()));
+                    let counts = count_choices
+                        .as_deref()
+                        .unwrap_or(std::slice::from_ref(&count));
+                    if !pos.shift_counts(
+                        counts,
+                        count_choices.is_some() && may_skip,
+                        MAX_ARGV_VARIANTS,
+                    ) {
+                        env.positional = None;
+                        self.opaque_boundary(
+                            builder,
+                            BoundaryReason::UNSUPPORTED_SHELL_SYNTAX,
+                            BoundaryClass::Unresolved,
+                            "shift counts exceed bounded positional arguments",
+                            cmd.span,
+                        );
+                    }
                 }
                 None
             }
@@ -2321,13 +2409,14 @@ impl Shell<'_> {
                             }
                         }
                         // POSIX mode stops `source NAME` falling back to the
-                        // working directory.
-                        if text.contains('o')
-                            && words.get(i + 1).is_some_and(|c| {
-                                matches!(c.word.as_literal(), Some("posix") | None)
-                            })
-                        {
-                            env.source_search_changed = true;
+                        // working directory. A word Nah cannot read may name
+                        // it.
+                        if text.contains('o') {
+                            env.bash_source_search.note_set_option(
+                                words.get(i + 1),
+                                on,
+                                conditional,
+                            );
                         }
                         // `-o OPTION` consumes the next word.
                         i += if text.contains('o') && (!zsh || text.ends_with('o')) {
@@ -2341,8 +2430,13 @@ impl Shell<'_> {
                     }
                     match words.get(i).map(|c| c.word.as_literal()) {
                         None => {}
-                        Some(Some("--")) => env.positional = Some(words[i + 1..].to_vec()),
-                        Some(Some(_)) => env.positional = Some(words[i..].to_vec()),
+                        Some(Some("--")) => {
+                            env.positional =
+                                Some(PositionalArguments::new(words[i + 1..].to_vec()));
+                        }
+                        Some(Some(_)) => {
+                            env.positional = Some(PositionalArguments::new(words[i..].to_vec()));
+                        }
                         // A symbolic word may expand to options or operands.
                         Some(None) => {
                             env.noclobber = true;
@@ -2742,11 +2836,7 @@ impl Shell<'_> {
                         .arrays
                         .iter()
                         .filter(|(_, array)| {
-                            array
-                                .candidates()
-                                .iter()
-                                .flatten()
-                                .any(|arg| word_holds_pid(&arg.word))
+                            array.element_values().any(|arg| word_holds_pid(&arg.word))
                         })
                         .map(|(name, _)| name.clone());
                     scalars.chain(arrays).collect()

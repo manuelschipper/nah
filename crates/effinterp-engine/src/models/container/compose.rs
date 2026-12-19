@@ -80,12 +80,14 @@ pub(super) fn model_compose(
     // whatever --version says. Standalone podman-compose selects version.
     if root.pflag_enabled(&["--help", "-h"])
         || removal
-            && crate::exec::dispatch_program_name(&ctx.argv[0]) == Some("podman-compose")
+            && crate::exec::dispatch_program_name(&ctx.argv[0], ctx.os_dialect(builder))
+                == Some("podman-compose")
             && root.pflag_enabled(&["--version", "-v"])
     {
         return;
     }
-    if matches!(verb, Some("exec" | "run" | "down" | "rm" | "up" | "build")) {
+    // `exec` and `run` read it where they start the command.
+    if matches!(verb, Some("down" | "rm" | "up" | "build")) {
         model_daemon_transport(builder, ctx, model_node, start.saturating_sub(1).max(1));
     }
     match verb {
@@ -284,8 +286,23 @@ pub(super) fn model_compose(
                 }
             }
         }
-        Some("exec") => compose_exec(builder, ctx, model_node, sub_index + 1),
-        Some("run") => compose_run(builder, ctx, model_node, sub_index + 1),
+        Some("exec") => {
+            let transport =
+                model_daemon_transport(builder, ctx, model_node, start.saturating_sub(1).max(1));
+            model_container_exec(builder, ctx, model_node, sub_index + 1, true, transport);
+        }
+        Some("run") => {
+            let transport =
+                model_daemon_transport(builder, ctx, model_node, start.saturating_sub(1).max(1));
+            model_container_run(
+                builder,
+                ctx,
+                model_node,
+                sub_index + 1,
+                ContainerRunMode::Compose,
+                transport,
+            );
+        }
         Some("down" | "rm") => {
             let global = report_container_options(builder, model_node, root, start - 1, &root_spec);
             compose_remove(builder, ctx, model_node, sub_index, &global);
@@ -307,24 +324,6 @@ pub(super) fn model_compose(
             });
         }
     }
-}
-
-fn compose_exec(
-    builder: &mut PlanBuilder,
-    ctx: &InvocationCtx,
-    model_node: ProvenanceRef,
-    start: usize,
-) {
-    model_container_exec(builder, ctx, model_node, start, true);
-}
-
-fn compose_run(
-    builder: &mut PlanBuilder,
-    ctx: &InvocationCtx,
-    model_node: ProvenanceRef,
-    start: usize,
-) {
-    model_container_run(builder, ctx, model_node, start, ContainerRunMode::Compose);
 }
 
 fn compose_remove(

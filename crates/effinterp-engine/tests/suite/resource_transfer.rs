@@ -333,7 +333,6 @@ fn cp_transfer_stays_conservative_without_observed_destination_identity() {
     }
 
     for source in [
-        "cp --link /w/a.txt /w/b.txt",
         "cp -s /w/a.txt /w/b.txt",
         "cp --attributes-only /w/a.txt /w/b.txt",
         "cp -T /w/a.txt /w/b.txt /w/c.txt",
@@ -367,6 +366,16 @@ fn copying_and_linking_tools_pair_their_own_operands() {
             "/w/b.txt".to_string(),
         )],
     );
+    // `cp -l` is the same hard link under cp's grammar.
+    assert_eq!(
+        transfers(&shell("cp -l /w/a.txt /w/b.txt")),
+        vec![(
+            "filesystem.read".to_string(),
+            "/w/a.txt".to_string(),
+            "filesystem.create".to_string(),
+            "/w/b.txt".to_string(),
+        )],
+    );
     // One SOURCE and one LINK_NAME admit no other pairing, so the two-operand
     // hard link is exact; forms that compute their link names stay
     // conservative.
@@ -377,6 +386,8 @@ fn copying_and_linking_tools_pair_their_own_operands() {
         ("ln -t /w/d /w/a.txt", CausalAssurance::Conservative),
         ("ln /w/a.txt /w/b.txt /w/d", CausalAssurance::Conservative),
         ("ln /w/*.txt /w/d", CausalAssurance::Conservative),
+        ("cp -l /w/a.txt /w/b.txt", CausalAssurance::Exact),
+        ("cp -l -t /w/d /w/a.txt", CausalAssurance::Conservative),
     ] {
         let assurances = shell(source)
             .causality
@@ -400,6 +411,36 @@ fn copying_and_linking_tools_pair_their_own_operands() {
     // output, or a link source without a destination, pairs nothing.
     assert!(transfers(&shell("dd if=/w/a.txt")).is_empty());
     assert!(transfers(&shell("dd of=/w/b.txt")).is_empty());
+}
+
+/// A link whose target runs through itself (`ln -s a/x a`) names a longer
+/// path at every step and never repeats one, so the kernel fails any lookup
+/// through it with ELOOP. Reading, running or interpreting it, directly or
+/// through a second link, finishes the analysis and names no file, never
+/// the spelled path or one the walk reached part way.
+#[test]
+fn a_link_through_itself_names_no_file() {
+    for source in [
+        "ln -s a/x a && cat a",
+        "ln -s a/x a && ./a",
+        "ln -s a/x a && sh a",
+        "ln -s a/x a && ln -s a r && cat r",
+    ] {
+        let plan = shell(source);
+        let reads = plan
+            .effects
+            .iter()
+            .filter(|effect| effect.operation.as_str() == "filesystem.read")
+            .map(|effect| &effect.resource)
+            .collect::<Vec<_>>();
+        assert!(!reads.is_empty(), "{source}");
+        assert!(
+            reads
+                .iter()
+                .all(|resource| matches!(resource, ResourceExpr::Unresolved { .. })),
+            "{source}: {reads:?}"
+        );
+    }
 }
 
 /// Acceptance 1: a proven rename moves the directory entry — the source entry

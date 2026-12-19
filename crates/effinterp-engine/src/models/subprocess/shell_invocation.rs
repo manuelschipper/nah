@@ -4,16 +4,17 @@ mod shell_startup;
 pub(crate) use self::bash_options::BashOptions;
 use self::bash_options::{LongOption, long_option, short_option};
 use self::shell_startup::{bash_startup_input, shell_startup_input};
-use crate::SourcePurpose;
 use crate::builder::PlanBuilder;
 use crate::models::common::{
-    arg_node, boundary, code_execution, is_attached_inline_source, opaque_source, operand_effect,
-    program_input_attrs, shell_launch_arguments, unrecognized_arguments_boundary,
+    arg_node, boundary, code_execution, executed_file_read, is_attached_inline_source,
+    opaque_source, operand_effect, program_input_attrs, shell_launch_arguments,
+    unrecognized_arguments_boundary,
 };
 use crate::models::{
     CommandModel, InvocationCtx, ModelBindingEnd, ModelCausalBinding, source_refusal_detail,
 };
 use crate::nest::SourceResolution;
+use crate::process_paths::names_stdin_descriptor;
 use crate::program_roles::{ProgramCapability, shell_has_capability};
 use crate::word::{Word, WordPart};
 use effinterp_model_schema::EffectSelection;
@@ -80,15 +81,9 @@ fn accepted_stdin_shell(argv: &[Word]) -> bool {
             || argv
                 .get(index)
                 .and_then(Word::as_literal)
-                .is_some_and(names_stdin_descriptor))
-}
-
-/// A script operand that opens the shell's own standard input: Linux and
-/// macOS expose the process's descriptor 0 at `/dev/stdin` and `/dev/fd/0`,
-/// and Linux also at `/proc/self/fd/0`, so the shell reads its program from
-/// the pipe, as `-s` would, with the rest as arguments.
-pub(in crate::models) fn names_stdin_descriptor(operand: &str) -> bool {
-    matches!(operand, "/dev/stdin" | "/dev/fd/0" | "/proc/self/fd/0")
+                // The proof holds without knowing the host: only the names
+                // Linux and macOS share.
+                .is_some_and(|operand| names_stdin_descriptor(operand, false)))
 }
 
 // Narrow proof for the file selector whose request assurance is audited.
@@ -201,6 +196,7 @@ impl CommandModel for ShellInvocation {
                     }
                     let script = i + 1 + usize::from(end_of_options(ctx.argv.get(i + 1)));
                     let Some(source) = ctx.argv.get(script) else {
+                        vanished_shell_operand(builder, ctx, model_node, script);
                         return;
                     };
                     nest_inline_shell(builder, ctx, model_node, script, Some(source));
@@ -315,6 +311,7 @@ impl CommandModel for ShellInvocation {
                             let mut script = i + 1 + usize::from(takes_value);
                             script += usize::from(end_of_options(ctx.argv.get(script)));
                             let Some(source) = ctx.argv.get(script) else {
+                                vanished_shell_operand(builder, ctx, model_node, script);
                                 return;
                             };
                             nest_inline_shell(builder, ctx, model_node, script, Some(source));
@@ -330,8 +327,14 @@ impl CommandModel for ShellInvocation {
             }
         }
         if inline_selected {
-            if !noexec && let Some(source) = ctx.argv.get(i) {
-                nest_inline_shell(builder, ctx, model_node, i, Some(source));
+            match ctx.argv.get(i) {
+                Some(source) if !noexec => {
+                    nest_inline_shell(builder, ctx, model_node, i, Some(source));
+                }
+                None if !noexec => {
+                    vanished_shell_operand(builder, ctx, model_node, i);
+                }
+                _ => {}
             }
             return;
         }
@@ -359,10 +362,14 @@ impl CommandModel for ShellInvocation {
             return;
         }
         if let Some(script) = ctx.argv.get(i) {
-            file_shell(builder, ctx, model_node, i, script, true);
+            if !vanished_shell_operand(builder, ctx, model_node, i) {
+                file_shell(builder, ctx, model_node, i, script, true);
+            }
             return;
         }
-        stdin_shell(builder, ctx, model_node, None, ctx.argv.len());
+        if !vanished_shell_operand(builder, ctx, model_node, i) {
+            stdin_shell(builder, ctx, model_node, None, ctx.argv.len());
+        }
     }
 }
 
@@ -386,7 +393,9 @@ fn bash(builder: &mut PlanBuilder, ctx: &InvocationCtx, model_node: ProvenanceRe
     let index = options.end;
     let source = ctx.argv.get(index);
     if options.command && source.is_none() {
-        builder.argument_rejection(model_node, "Bash -c requires a command string");
+        if !vanished_shell_operand(builder, ctx, model_node, index) {
+            builder.argument_rejection(model_node, "Bash -c requires a command string");
+        }
         return;
     }
     let file = !options.stdin && !options.command && source.is_some();
@@ -422,6 +431,8 @@ fn bash(builder: &mut PlanBuilder, ctx: &InvocationCtx, model_node: ProvenanceRe
     } else if options.command {
         let capture = ctx.nest.budget.captured_operand(ctx.argv, index);
         nest_inline_shell_program(builder, ctx, model_node, index, source, capture, index + 1);
+    } else if vanished_shell_operand(builder, ctx, model_node, index) {
+        // The script file or the selection of stdin is unknown.
     } else if let Some(script) = source.filter(|_| file) {
         file_shell(builder, ctx, model_node, index, script, false);
     } else {
@@ -461,7 +472,10 @@ fn file_shell(
         .filter(|name| !name.is_empty())
         .map(Word::literal);
     let script = named.as_ref().unwrap_or(script);
-    if script.as_literal().is_some_and(names_stdin_descriptor) {
+    if script
+        .as_literal()
+        .is_some_and(|script| names_stdin_descriptor(script, builder.proc_filesystem_here()))
+    {
         operand_effect(
             builder,
             ctx,
@@ -481,15 +495,7 @@ fn file_shell(
     if select_startup {
         shell_startup_input(builder, ctx, model_node, i, Some(i));
     }
-    operand_effect(
-        builder,
-        ctx,
-        model_node,
-        i as u32,
-        script,
-        "filesystem.read",
-        BTreeMap::new(),
-    );
+    executed_file_read(builder, ctx, model_node, i as u32, script, BTreeMap::new());
     code_execution(
         if accepted_file_shell(ctx.argv) == Some(i) {
             effinterp_proto::RequestAssurance::Exact
@@ -522,44 +528,62 @@ fn file_shell(
         ctx.nest.shell_arguments.borrow_mut().take();
         return;
     }
-    let resolved = ctx
-        .script_operand_path(script)
-        .map_or(SourceResolution::Unavailable, |path| {
-            ctx.resolve_source_operand(builder, &path, SourcePurpose::LaunchedScript)
-        });
-    match resolved {
-        SourceResolution::Source { origin, source } => {
-            let arg = arg_node(builder, ctx, i as u32);
-            *ctx.nest.shell_arguments.borrow_mut() = Some(shell_launch_arguments(builder, ctx, i));
-            ctx.nest_file_subject(
-                builder,
-                Subject::Shell {
-                    source,
-                    cwd: ctx.cwd.map(str::to_string),
-                    context: Default::default(),
-                },
-                &[model_node, arg],
-                origin,
-            );
-            ctx.nest.shell_arguments.borrow_mut().take();
-        }
-        SourceResolution::Refused(refusal) => {
-            if let Some(detail) =
-                source_refusal_detail(builder, refusal, "shell script source is unavailable")
-            {
-                opaque_source(builder, model_node, &detail);
-            }
-        }
-        SourceResolution::UnsupportedEncoding => opaque_source(
+    if let Some(content) = ctx.descriptor_content(script)
+        && let Some(source) = crate::shell::printed_pattern_script_text(&content, ctx.cwd)
+    {
+        let arg = arg_node(builder, ctx, i as u32);
+        *ctx.nest.shell_arguments.borrow_mut() = Some(shell_launch_arguments(builder, ctx, i));
+        ctx.nest_subject_with_origin(
             builder,
-            model_node,
-            "shell script source is not valid UTF-8",
-        ),
-        SourceResolution::AlreadySelected => (),
-        SourceResolution::Unavailable => {
-            opaque_source(builder, model_node, "shell script source is unavailable")
-        }
+            Subject::Shell {
+                source,
+                cwd: ctx.cwd.map(str::to_string),
+                context: Default::default(),
+            },
+            &[model_node, arg],
+            Some(crate::builder::SourceAuthorship::External),
+        );
+        ctx.nest.shell_arguments.borrow_mut().take();
+        return;
     }
+    ctx.for_launched_script_source(
+        builder,
+        ctx.script_operand_path(script).as_deref(),
+        |builder, resolved| match resolved {
+            SourceResolution::Source { origin, source } => {
+                let arg = arg_node(builder, ctx, i as u32);
+                *ctx.nest.shell_arguments.borrow_mut() =
+                    Some(shell_launch_arguments(builder, ctx, i));
+                ctx.nest_file_subject(
+                    builder,
+                    Subject::Shell {
+                        source,
+                        cwd: ctx.cwd.map(str::to_string),
+                        context: Default::default(),
+                    },
+                    &[model_node, arg],
+                    origin,
+                );
+                ctx.nest.shell_arguments.borrow_mut().take();
+            }
+            SourceResolution::Refused(refusal) => {
+                if let Some(detail) =
+                    source_refusal_detail(builder, refusal, "shell script source is unavailable")
+                {
+                    opaque_source(builder, model_node, &detail);
+                }
+            }
+            SourceResolution::UnsupportedEncoding => opaque_source(
+                builder,
+                model_node,
+                "shell script source is not valid UTF-8",
+            ),
+            SourceResolution::AlreadySelected => (),
+            SourceResolution::Unavailable => {
+                opaque_source(builder, model_node, "shell script source is unavailable")
+            }
+        },
+    );
 }
 
 fn stdin_shell(
@@ -594,7 +618,12 @@ fn stdin_shell_program(
         "stdin",
         BTreeMap::new(),
     );
-    if let Some((source, authorship)) = ctx.stdin_source_with_origin(builder) {
+    let recovered = ctx.stdin_source_with_origin(builder).or_else(|| {
+        let stdin = ctx.stdin?;
+        let source = crate::shell::printed_pattern_script_text(&stdin.word, ctx.cwd)?;
+        Some((source, crate::builder::SourceAuthorship::External))
+    });
+    if let Some((source, authorship)) = recovered {
         let mut provenance = vec![model_node];
         provenance.extend(ctx.stdin.unwrap().provenance.iter().copied());
         let bind_arguments = arguments.is_some();
@@ -730,6 +759,7 @@ fn shared_fish_source(
     if lexed.error.is_some() || lexed.toks.is_empty() {
         return false;
     }
+    let dialect = ctx.os_dialect(builder);
     let mut home_is_one_word = None;
     let mut home_is_one_word = || {
         *home_is_one_word.get_or_insert_with(|| {
@@ -769,7 +799,7 @@ fn shared_fish_source(
                 || ctx
                     .nest
                     .catalog
-                    .find(crate::models::args::basename(text))
+                    .find(&crate::models::platform_program_name(text, dialect))
                     .is_some())
                 && arguments.iter().all(|argument| match argument {
                     Tok::Word(word) => word.segs.iter().all(|segment| match segment {
@@ -844,20 +874,63 @@ fn nest_inline_shell_program(
         "argument",
         BTreeMap::new(),
     );
+    if vanished_shell_operand(builder, ctx, model_node, index) {
+        return;
+    }
     let captured;
     let mut authorship = None;
+    // A union runs each literal reading. A blank one the call does not spell
+    // (`sh -c "$X"` where X only looks empty here, as the host shows it) and
+    // one no literal recovers are unknown code; the others still run.
+    let union_readings;
     let alternatives = match word {
+        Some(word) if word.blank_unestablished && word.as_literal().is_some() => {
+            opaque_source(
+                builder,
+                model_node,
+                "shell -c script is blank text the call does not spell",
+            );
+            return;
+        }
         Some(word) if word.as_literal().is_some() => std::slice::from_ref(word),
         Some(word) => match word.parts.as_slice() {
             [WordPart::Union(alternatives)]
                 if alternatives
                     .iter()
-                    .all(|alternative| alternative.as_literal().is_some()) =>
+                    .any(|alternative| alternative.as_literal().is_some()) =>
             {
-                alternatives.as_slice()
+                let unspelled_blank =
+                    |alternative: &Word| word.blank_unestablished && alternative.blank_text();
+                if alternatives.iter().any(unspelled_blank) {
+                    opaque_source(
+                        builder,
+                        model_node,
+                        "shell -c script is blank text the call does not spell",
+                    );
+                }
+                if alternatives
+                    .iter()
+                    .any(|alternative| alternative.as_literal().is_none())
+                {
+                    opaque_source(builder, model_node, "shell -c script is not recoverable");
+                }
+                union_readings = alternatives
+                    .iter()
+                    .filter(|alternative| {
+                        alternative.as_literal().is_some() && !unspelled_blank(alternative)
+                    })
+                    .cloned()
+                    .collect::<Vec<_>>();
+                union_readings.as_slice()
             }
-            // `sh -c "$(cat FILE)"` runs FILE's text.
-            _ => match capture.and_then(|capture| capture.text_with_origin(ctx.nest, builder)) {
+            // `sh -c "$(cat FILE)"` runs FILE's text; `sh -c "$(echo rm -rf /*)"`
+            // carries the printed pathname pattern into the nested script.
+            _ => match capture
+                .and_then(|capture| capture.text_with_origin(ctx.nest, builder))
+                .or_else(|| {
+                    crate::shell::printed_pattern_script_text(word, ctx.cwd)
+                        .map(|text| (text, crate::builder::SourceAuthorship::External))
+                }) {
                 Some((text, source_authorship)) => {
                     captured = Word::literal(text);
                     authorship = Some(source_authorship);
@@ -891,6 +964,29 @@ fn nest_inline_shell_program(
         );
         ctx.nest.shell_arguments.borrow_mut().take();
     }
+}
+
+/// Whether a word the call did not spell vanished from the shell's argv
+/// before `operand`, the index of its command string or script (the argv's
+/// length when it has none): in the agent's shell that word may be the code
+/// or an option that moves it, so the code is unknown. Records the boundary.
+fn vanished_shell_operand(
+    builder: &mut PlanBuilder,
+    ctx: &InvocationCtx,
+    model_node: ProvenanceRef,
+    operand: usize,
+) -> bool {
+    let vanished = ctx.argv[..operand.min(ctx.argv.len())]
+        .iter()
+        .any(|word| word.followed_by_vanished);
+    if vanished {
+        opaque_source(
+            builder,
+            model_node,
+            "shell code operand may be an expansion the call does not spell",
+        );
+    }
+    vanished
 }
 
 /// `--` ends the shell's option parsing, so the command string `-c` takes is

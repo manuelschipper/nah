@@ -21,6 +21,7 @@ mod git_disclosure;
 mod hidden_payload;
 mod kept_copy;
 mod linked_tree_export;
+mod nah_key_read;
 mod network_execution;
 mod secret_upload;
 
@@ -37,6 +38,7 @@ pub(crate) use hidden_payload::{
 };
 pub(crate) use kept_copy::kept_copy;
 pub(crate) use linked_tree_export::linked_tree_export;
+pub(crate) use nah_key_read::{NAH_KEY_READ_REASON, nah_key_read};
 pub(crate) use network_execution::{
     remote_execution_assertions, remote_script_run, reverse_shell_open,
 };
@@ -152,6 +154,7 @@ fn byte_flow_assertion(
                 ByteFlowAssurance::Conservative
             },
             edges,
+            avoiding: None,
         },
         provenance: RouteProvenance::Any,
         absence: FlowAbsence::CausalCoverage,

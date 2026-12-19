@@ -1,6 +1,6 @@
 [
   {
-    "schema": "effinterp/plan/v1",
+    "schema": "effinterp/plan/v2",
     "subject": {
       "kind": "shell",
       "source": "cryptsetup erase /dev/sda",
@@ -494,6 +494,7 @@
           {
             "id": "occurrence:blake3:1a7d12a6cc4a393b5630a110605acef095f233422f1e054352d0d75050cb098f",
             "kind": "resource_interaction",
+            "effect": 0,
             "operation": "process.exec",
             "resource": {
               "expr": "concrete",
@@ -535,6 +536,7 @@
           {
             "id": "occurrence:blake3:4148e0a052033b2e96b5679192eeb8b5c701103d024b430af13f811d3dfe158a",
             "kind": "resource_interaction",
+            "effect": 1,
             "operation": "filesystem.write",
             "resource": {
               "expr": "concrete",

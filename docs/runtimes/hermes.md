@@ -40,22 +40,21 @@ install after upgrading; `status` reports `reinstall required` until the
 Hermes' shell hook sends calls to `nah hook hermes run`.
 Terminal, read, write, patch (replace edits with or without Hermes' optional
 `mode`, and V4A patches), content-search, literal file-name search, and exact
-`execute_code` Python payloads use nah's shared effects. The Python
-side of the bounded effect interpreter recognizes standard-library filesystem
-and subprocess calls plus reviewed network clients without running code.
-Absolute paths retain exact evidence; relative paths stay unresolved because
-the hook does not prove the execution kernel's working directory.
-Wildcard file-name searches, process-control, browser, MCP, plugin, malformed
+`execute_code` and `browser_exec` Python payloads use nah's shared effects;
+`cronjob_manage` scripts count as cron store writes and `web_extract` URLs as
+fetches. Python analysis
+recognizes standard-library filesystem
+and subprocess calls and reviewed network clients without running code.
+`browser_exec` runs in Hermes' working directory, which the hook sees;
+`execute_code` runs in a staging or session folder it cannot prove.
+Wildcard file-name searches, process-control, other browser, MCP, plugin, malformed
 or extended code payloads, and future tools remain opaque. Tool calls that
 `execute_code` makes through `hermes_tools` reach the same hook and get their
-own nah decision; live-verified with Hermes v2026.9.24 (package 0.21.5) for a
+own nah decision, live-verified with Hermes package 0.21.5 on a
 nested `terminal` pipeline and `write_file`. Blocks return Hermes'
 documented `decision: block` response. Every other call delegates by returning
-no directive, preserving Hermes' approval flow. An evaluation failure that
-yields no block returns no directive, and fixed feedback when what nah
-evaluated shows an operation an enabled rule judges. Fail-closed denies
-explicit failures and malformed input while the adapter can answer. Hermes's
-handling when the hook cannot answer follows its installed policy.
+no directive, preserving Hermes' approval flow. Fail-closed denies
+explicit failures and malformed input while the adapter can answer.
 
 The hook sees Hermes's own working directory. `terminal` runs from the
 session's directory on its configured backend. The `post_tool_call` hook

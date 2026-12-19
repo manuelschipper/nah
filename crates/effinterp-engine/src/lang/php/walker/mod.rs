@@ -21,9 +21,10 @@ use crate::SemanticValue;
 use crate::builder::{KNOWN_DOMAINS, PlanBuilder};
 use crate::control_flow::SiteFacts;
 use crate::lang::conditions::tree_condition;
-use crate::lang::frontend::{FrontendInput, WalkOutcome};
+use crate::lang::frontend::{FrontendInput, WalkOutcome, record_walk_nesting_stop};
 use crate::lang::tree_sitter_nodes::node_span;
 use crate::nest::Nest;
+use crate::nesting_budget::NestingFrame;
 use crate::paths::fs_resource_uses_cwd;
 use crate::resource_transfer::TransferBinding;
 use crate::summary::substitute_resource_expr;
@@ -178,6 +179,8 @@ pub(crate) struct PhpSourceState {
     dispatch_stack: Vec<String>,
     /// Last constructor-derived instance-property values for each class.
     props: HashMap<String, HashMap<String, ResourceExpr>>,
+    /// The shared nesting budget refused a body walk and the stop is recorded.
+    nesting_stopped: bool,
 }
 
 struct PhpWalker<'a, 'b> {
@@ -323,6 +326,17 @@ impl<'a, 'b> PhpWalker<'a, 'b> {
     }
 
     fn exec(&mut self, n: Node<'a>, env: &HashMap<String, ResourceExpr>) {
+        // Every recursion of this walk (a followed function or method body,
+        // a closure run where it is defined or called) re-enters here, so
+        // each level holds the shared nesting budget while it is on the stack.
+        let nest = self.nest;
+        let Some(_frame) = nest.budget.nesting().enter(NestingFrame::Walk) else {
+            if !std::mem::replace(&mut self.inc.nesting_stopped, true) {
+                let site = self.span(n);
+                record_walk_nesting_stop(self.builder, &KNOWN_DOMAINS, Some(site));
+            }
+            return;
+        };
         let depth = self.builder.condition_depth();
         self.exec_nodes(n, env);
         while self.builder.condition_depth() > depth {

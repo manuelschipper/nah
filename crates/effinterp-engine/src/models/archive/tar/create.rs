@@ -2,7 +2,9 @@ use effinterp_proto::{ProvenanceRef, ResourceExpr, ResourceIdentity};
 
 use crate::builder::PlanBuilder;
 use crate::models::InvocationCtx;
-use crate::models::common::{arg_effect, fs_arg_effect, program_input_attrs};
+use crate::models::common::{
+    arg_effect, fs_arg_effect, program_input_attrs, trailing_slash_follows_link,
+};
 use crate::models::find::find_observe;
 use crate::paths::resolve_fs_word_with_cwd;
 use crate::value::unresolved_resource;
@@ -254,6 +256,15 @@ pub(super) fn emit_tar_creation(
                         "follow_links".into(),
                         effinterp_proto::AttrValue::Bool(false),
                     );
+                    if operand
+                        .as_literal()
+                        .is_some_and(trailing_slash_follows_link)
+                    {
+                        attributes.insert(
+                            "follow_final_link".into(),
+                            effinterp_proto::AttrValue::Bool(true),
+                        );
+                    }
                 }
                 attributes
             },

@@ -6,19 +6,23 @@ mod filesystem_path;
 mod identity;
 mod normalization;
 mod shell_properties;
+mod unwalked_spelling;
 
 use serde::{Deserialize, Serialize};
 
 pub use display::{display_identity, display_resource, display_resource_with_scope};
 pub use family::{ResourceFamily, identity_family, resource_domain, selector_family};
 pub use filesystem_path::{
-    PathPlatform, fold_fs_join, is_absolute_path, normalize_path, windows_local_path,
+    PathPlatform, fold_fs_join, is_absolute_path, normalize_path, path_comparison_text,
+    windows_local_path,
 };
 pub use identity::{
-    ArtifactEcosystem, ArtifactReference, ContainerStorage, KubernetesNamespace, ResourceIdentity,
+    ArtifactEcosystem, ArtifactReference, ContainerStorage, KubernetesNamespace, RegistryHive,
+    ResourceIdentity,
 };
-pub use normalization::normalize_container_runtime;
 pub(crate) use normalization::normalize_identity;
+pub use normalization::{canonical_environment_name, normalize_container_runtime};
+pub use unwalked_spelling::{UNWALKED_SPELLING, unwalked_spelling};
 
 use normalization::normalize_resource_context;
 

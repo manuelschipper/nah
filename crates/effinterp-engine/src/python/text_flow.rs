@@ -196,6 +196,7 @@ pub(super) fn text_parts<'e>(
 
 /// [`text_parts`] of a call: its arguments, after the receiver of a method.
 /// A literal `format` template passes on only the arguments its fields use.
+/// JSON deserialization carries the parsed input, not the decoder options.
 pub(super) fn text_call_parts<'e>(
     call: &'e ast::ExprCall,
     resolve: &dyn Fn(&Expr) -> Option<String>,
@@ -205,6 +206,12 @@ pub(super) fn text_call_parts<'e>(
         .iter()
         .chain(call.keywords.iter().map(|keyword| &keyword.value));
     match (resolve(&call.func), call.func.as_ref()) {
+        (Some(callee), _) if callee == "json.load" => {
+            Some(python_call_argument(call, 0, "fp").into_iter().collect())
+        }
+        (Some(callee), _) if callee == "json.loads" => {
+            Some(python_call_argument(call, 0, "s").into_iter().collect())
+        }
         (Some(callee), _) => TEXT_FUNCTIONS
             .contains(&callee.as_str())
             .then(|| arguments.collect()),

@@ -130,6 +130,7 @@ fn function_args_key_bounded(args: &[Converted], max_work: usize) -> Option<(bla
 }
 
 pub(super) fn hash_word(hasher: &mut blake3::Hasher, word: &Word) {
+    hasher.update(&[u8::from(word.model_argument_choice)]);
     hasher.update(&(word.parts.len() as u64).to_le_bytes());
     for part in &word.parts {
         let (tag, value) = match part {

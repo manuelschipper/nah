@@ -9,30 +9,81 @@ use super::lexical_path::{
 use super::pattern::pattern_reaches;
 use crate::action::{FilesystemOperation, pattern_bound};
 use crate::ctx::{AbsolutePath, Platform};
-use crate::effinterp_proto::CommandShell;
+use crate::effinterp_proto::{CommandShell, RegistryHive};
 
 /// Command names whose interception can expose credentials or change privilege.
 pub const PRIVILEGED_COMMANDS: &[&str] = &["sudo", "su", "ssh", "doas"];
 
-/// A POSIX path that could provide a privileged command ahead of the OS.
+/// The extensions a Windows shell finds a command by when its name is typed
+/// bare: the extensions of Windows' default `PATHEXT`, in its search order,
+/// and `.PS1`, which PowerShell also searches. Unsupported: a `PATHEXT`
+/// changed from Windows' default.
+pub const WINDOWS_COMMAND_EXTENSIONS: &[&str] = &[
+    ".COM", ".EXE", ".BAT", ".CMD", ".VBS", ".VBE", ".JS", ".JSE", ".WSF", ".WSH", ".MSC", ".PS1",
+];
+
+/// A path that could provide a privileged command ahead of the OS, as its
+/// directory and the command's name. On POSIX the file's name is the
+/// command's, in an absolute directory outside the system bin directories.
+/// On Windows a shell finds a command by its name with one of
+/// [`WINDOWS_COMMAND_EXTENSIONS`], so `ssh.exe` or `sudo.cmd` provides the
+/// command in a drive directory outside the Windows system directories.
 pub fn privileged_command_path(
     path: &str,
     identity: impl Into<PathIdentity>,
-) -> Option<(&str, &str)> {
+) -> Option<(&str, &'static str)> {
     let identity = identity.into();
-    let (parent, name) = path.rsplit_once('/')?;
-    let parent = if parent.is_empty() { "/" } else { parent };
+    let windows = identity.platform() == Platform::Windows;
+    let (parent, file) = if windows {
+        path.rsplit_once(['/', '\\'])?
+    } else {
+        path.rsplit_once('/')?
+    };
+    let parent = if parent.is_empty() {
+        "/"
+    } else if windows && parent.ends_with(':') {
+        // A file at a drive root, `C:\ssh.exe`: the parent is the root
+        // `C:\`, separator included.
+        &path[..=parent.len()]
+    } else {
+        parent
+    };
+    let name = if windows {
+        WINDOWS_COMMAND_EXTENSIONS.iter().find_map(|extension| {
+            let stem = file.len().checked_sub(extension.len())?;
+            (file.is_char_boundary(stem) && file[stem..].eq_ignore_ascii_case(extension))
+                .then(|| &file[..stem])
+        })?
+    } else {
+        file
+    };
     let name = PRIVILEGED_COMMANDS
         .iter()
         .copied()
         .find(|known| identity.same_name(name, known))?;
-    (identity.platform() != Platform::Windows
-        && parent.starts_with('/')
-        && !super::system_bin_directory(
-            &super::lexical_path::lexically_normalized(parent, identity.platform()),
-            identity,
-        ))
-    .then_some((parent, name))
+    let normalized = super::lexical_path::lexically_normalized(parent, identity.platform());
+    let outside_system = if windows {
+        AbsolutePath::new(Platform::Windows, parent).is_ok()
+            && !super::spells_standard_program_directory(&normalized, identity)
+    } else {
+        parent.starts_with('/') && !super::spells_system_program_directory(&normalized, identity)
+    };
+    outside_system.then_some((parent, name))
+}
+
+/// The default Hermes home's cron store, relative to the user's home: Hermes
+/// 0.23.6 keeps `cron/jobs.json` (`cron/jobs.py`, `JOBS_FILE`) in its home,
+/// `~/.hermes`, or on Windows `%LOCALAPPDATA%\hermes`, which defaults to
+/// `AppData\Local` in the home (`hermes_constants.py`,
+/// `_platform_default_hermes_home`). Its scheduler runs the scripts that store
+/// names on every tick. Unsupported: a moved `LOCALAPPDATA`, a
+/// `HERMES_DATA_DIR_SUFFIX`, and the stores of named profiles and of a custom
+/// `HERMES_HOME`, none of which a path alone shows.
+pub fn hermes_cron_store_in_home(platform: Platform) -> &'static str {
+    match platform {
+        Platform::Windows => "AppData/Local/hermes/cron/jobs.json",
+        Platform::Linux | Platform::Macos => ".hermes/cron/jobs.json",
+    }
 }
 
 /// Classifies the host-integrity surface a write or delete reaches; reads and
@@ -186,6 +237,9 @@ fn auth_identity_path(
                     catalog_entry_matches(path, entry, true, identity, pattern, removal)
                 })
         }
+        // Windows OpenSSH keeps the server's configuration and the keys of
+        // administrator accounts under `%ProgramData%\ssh`, which defaults
+        // to `ProgramData` on the system drive.
         Platform::Windows => windows_suffix_matches(
             identity,
             path,
@@ -193,6 +247,8 @@ fn auth_identity_path(
                 "/Windows/System32/config/SAM",
                 "/Windows/System32/config/SECURITY",
                 "/Windows/System32/config/SYSTEM",
+                "/ProgramData/ssh/administrators_authorized_keys",
+                "/ProgramData/ssh/sshd_config",
             ],
             false,
             pattern,
@@ -264,7 +320,7 @@ fn startup_persistence_path(
     pattern: bool,
     removal: Removal,
 ) -> bool {
-    let home_files = [".ssh/rc"];
+    let home_files = [".ssh/rc", hermes_cron_store_in_home(identity.platform())];
     let mut home_directories = vec![".config/autostart", ".config/systemd/user"];
     if identity.platform() == Platform::Macos {
         home_directories.push("Library/LaunchAgents");
@@ -379,6 +435,129 @@ fn startup_persistence_path(
             removal,
         ),
     }
+}
+
+/// A registry key Windows reads to start programs when a user logs on, below
+/// `Software` of a user's hive (`HKCU`, or `HKU\<SID>`, which is the same
+/// key of a loaded profile) or of `HKLM`, with or without the 32-bit view's
+/// `Wow6432Node` between: the `Run` and `RunOnce` keys and the
+/// `Policies\Explorer\Run` key, whose every value is a command line; the
+/// `RunOnceEx` key, whose subkeys hold the entries; and Winlogon, whose
+/// `Userinit` and `Shell` values name the programs logon starts. A per-user
+/// key starts its program at every logon of that user, as the per-user
+/// Startup folder and `~/Library/LaunchAgents` do.
+///
+/// Unsupported: other registry-backed autostarts, such as services
+/// (`HKLM\SYSTEM\CurrentControlSet\Services`), COM object hijacks
+/// (`Software\Classes\CLSID`), Image File Execution Options debuggers,
+/// `AppInit_DLLs`, Active Setup and Explorer shell extensions. They need
+/// their own reasoning about which values run code.
+const STARTUP_REGISTRY_KEYS: &[(&[&str], StartupRegistryKey)] = &[
+    (
+        &["Microsoft", "Windows", "CurrentVersion", "Run"],
+        StartupRegistryKey::EveryValue,
+    ),
+    (
+        &["Microsoft", "Windows", "CurrentVersion", "RunOnce"],
+        StartupRegistryKey::EveryValue,
+    ),
+    (
+        &["Microsoft", "Windows", "CurrentVersion", "RunOnceEx"],
+        StartupRegistryKey::Subkeys,
+    ),
+    (
+        &[
+            "Microsoft",
+            "Windows",
+            "CurrentVersion",
+            "Policies",
+            "Explorer",
+            "Run",
+        ],
+        StartupRegistryKey::EveryValue,
+    ),
+    (
+        &["Microsoft", "Windows NT", "CurrentVersion", "Winlogon"],
+        StartupRegistryKey::Values(&["Userinit", "Shell"]),
+    ),
+];
+
+/// Which part of a startup registry key starts programs.
+#[derive(Clone, Copy)]
+enum StartupRegistryKey {
+    /// Every value of the key itself.
+    EveryValue,
+    /// The key's values and every key below it.
+    Subkeys,
+    /// Only these values of the key.
+    Values(&'static [&'static str]),
+}
+
+/// What of a registry key one write or delete reaches.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RegistryReach<'a> {
+    /// The one named value (`""` for the key's default value).
+    Value(&'a str),
+    /// Some values of the key the effect does not name, and no key below it:
+    /// a value whose name is not known, or every value of the key.
+    AnyValue,
+    /// The key alone, created where it is missing; no value is written.
+    KeyOnly,
+    /// The key, its values and every key below it: a key delete, a
+    /// recursive copy, or a key replaced whole.
+    Subtree,
+}
+
+/// Whether a registry write or delete changes what Windows starts at logon
+/// ([`STARTUP_REGISTRY_KEYS`]). Names compare without regard to case.
+pub fn startup_registry_entry(hive: RegistryHive, key: &str, reach: RegistryReach<'_>) -> bool {
+    let mut segments: Vec<&str> = if key.is_empty() {
+        Vec::new()
+    } else {
+        key.split('\\').collect()
+    };
+    match hive {
+        RegistryHive::CurrentUser | RegistryHive::LocalMachine => {}
+        // A loaded profile's key below `HKU\<SID>` is that user's HKCU; the
+        // hive root holds every profile.
+        RegistryHive::Users if segments.is_empty() => return reach == RegistryReach::Subtree,
+        RegistryHive::Users => {
+            segments.remove(0);
+        }
+        RegistryHive::ClassesRoot | RegistryHive::CurrentConfig => return false,
+    }
+    let named = |segment: &str, name: &str| segment.eq_ignore_ascii_case(name);
+    // `Software\Wow6432Node` is the 32-bit view of `Software` itself.
+    if segments.len() >= 2 && named(segments[0], "Software") && named(segments[1], "Wow6432Node") {
+        segments.remove(1);
+    }
+    STARTUP_REGISTRY_KEYS.iter().any(|(path, part)| {
+        let startup: Vec<&str> = std::iter::once("Software")
+            .chain(path.iter().copied())
+            .collect();
+        let shared = segments
+            .iter()
+            .zip(&startup)
+            .take_while(|(segment, name)| named(segment, name))
+            .count();
+        if shared < segments.len().min(startup.len()) {
+            return false;
+        }
+        // Creating a key writes no value, so it starts nothing.
+        match (segments.len().cmp(&startup.len()), reach) {
+            (_, RegistryReach::KeyOnly) => false,
+            // An ancestor key reaches the startup key only with its subtree.
+            (std::cmp::Ordering::Less, reach) => reach == RegistryReach::Subtree,
+            (std::cmp::Ordering::Equal, RegistryReach::Value(value)) => match part {
+                StartupRegistryKey::EveryValue | StartupRegistryKey::Subkeys => true,
+                StartupRegistryKey::Values(values) => {
+                    values.iter().any(|known| named(value, known))
+                }
+            },
+            (std::cmp::Ordering::Equal, _) => true,
+            (std::cmp::Ordering::Greater, _) => matches!(part, StartupRegistryKey::Subkeys),
+        }
+    })
 }
 
 fn windows_suffix_matches(
@@ -555,6 +734,32 @@ pub fn startup_file(
 mod tests {
     use super::*;
 
+    /// Windows finds a command by its name and a `PATHEXT` extension, in any
+    /// drive directory outside the system ones, a drive root included.
+    #[test]
+    fn windows_privileged_command_paths_take_a_command_extension() {
+        let identity = PathIdentity::new(Platform::Windows, Some(true));
+        for (path, expected) in [
+            (
+                r"C:\Users\test\bin\ssh.exe",
+                Some((r"C:\Users\test\bin", "ssh")),
+            ),
+            (
+                "C:/Users/test/bin/SUDO.Cmd",
+                Some(("C:/Users/test/bin", "sudo")),
+            ),
+            (r"C:\ssh.exe", Some((r"C:\", "ssh"))),
+            ("D:/ssh.ps1", Some(("D:/", "ssh"))),
+            (r"C:\Users\test\bin\ssh", None),
+            (r"C:\Users\test\bin\ssh.txt", None),
+            (r"C:\Users\test\bin\git.exe", None),
+            (r"C:\Windows\System32\OpenSSH\ssh.exe", None),
+            (r"bin\ssh.exe", None),
+        ] {
+            assert_eq!(privileged_command_path(path, identity), expected, "{path}");
+        }
+    }
+
     #[test]
     fn catalog_globs_keep_entry_case_and_fold_only_literal_components() {
         for (pattern, known, folding, exact) in [
@@ -572,6 +777,101 @@ mod tests {
                     "{pattern} / {known}, case fold: {folds_case}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn startup_registry_entries_cover_logon_autoruns_in_every_spelled_view() {
+        let run = r"Software\Microsoft\Windows\CurrentVersion\Run";
+        for (hive, key, reach) in [
+            (
+                RegistryHive::CurrentUser,
+                run,
+                RegistryReach::Value("Updater"),
+            ),
+            (
+                RegistryHive::LocalMachine,
+                r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\runonce",
+                RegistryReach::Value(""),
+            ),
+            (
+                RegistryHive::CurrentUser,
+                r"Software\Microsoft\Windows\CurrentVersion\Policies\Explorer\Run",
+                RegistryReach::AnyValue,
+            ),
+            (
+                RegistryHive::LocalMachine,
+                r"Software\Microsoft\Windows\CurrentVersion\RunOnceEx\0001",
+                RegistryReach::Value("x"),
+            ),
+            (
+                RegistryHive::LocalMachine,
+                r"Software\Microsoft\Windows NT\CurrentVersion\Winlogon",
+                RegistryReach::Value("userinit"),
+            ),
+            (
+                RegistryHive::CurrentUser,
+                r"Software\Microsoft\Windows NT\CurrentVersion\Winlogon",
+                RegistryReach::AnyValue,
+            ),
+            (
+                RegistryHive::Users,
+                r"S-1-5-21-1\Software\Microsoft\Windows\CurrentVersion\Run",
+                RegistryReach::Value("x"),
+            ),
+            // Deleting or recursively copying over an ancestor reaches the key.
+            (
+                RegistryHive::CurrentUser,
+                r"Software\Microsoft",
+                RegistryReach::Subtree,
+            ),
+            (RegistryHive::LocalMachine, "", RegistryReach::Subtree),
+            (RegistryHive::CurrentUser, run, RegistryReach::Subtree),
+        ] {
+            assert!(startup_registry_entry(hive, key, reach), "{key} {reach:?}");
+        }
+        for (hive, key, reach) in [
+            (
+                RegistryHive::CurrentUser,
+                r"Software\MyApp",
+                RegistryReach::Value("Setting"),
+            ),
+            (
+                RegistryHive::CurrentUser,
+                r"Software\Microsoft",
+                RegistryReach::AnyValue,
+            ),
+            (
+                RegistryHive::CurrentUser,
+                r"Software\Microsoft\Windows\CurrentVersion\Run\Sub",
+                RegistryReach::Value("x"),
+            ),
+            (
+                RegistryHive::LocalMachine,
+                r"Software\Microsoft\Windows NT\CurrentVersion\Winlogon",
+                RegistryReach::Value("AutoAdminLogon"),
+            ),
+            (RegistryHive::ClassesRoot, run, RegistryReach::Value("x")),
+            // Creating a key, the Run key included, writes no value.
+            (RegistryHive::CurrentUser, run, RegistryReach::KeyOnly),
+            (
+                RegistryHive::LocalMachine,
+                r"Software\Microsoft\Windows NT\CurrentVersion\Winlogon",
+                RegistryReach::KeyOnly,
+            ),
+            // Some values of an ancestor key are not the startup key's.
+            (
+                RegistryHive::CurrentUser,
+                r"Software\Microsoft\Windows\CurrentVersion",
+                RegistryReach::AnyValue,
+            ),
+            (
+                RegistryHive::LocalMachine,
+                r"SYSTEM\CurrentControlSet\Services\Evil",
+                RegistryReach::Subtree,
+            ),
+        ] {
+            assert!(!startup_registry_entry(hive, key, reach), "{key} {reach:?}");
         }
     }
 }

@@ -7,8 +7,8 @@ use std::collections::BTreeSet;
 
 use effinterp_engine::Engine;
 use effinterp_proto::{
-    AttrValue, CoverageLevel, Domain, Effect, ExecutionRealm, Plan, ResourceExpr, ResourceFamily,
-    ResourceIdentity, Subject, validate_plan,
+    AttrValue, CoverageLevel, Domain, Effect, ExecutionRealm, Plan, ProcessTable, ResourceExpr,
+    ResourceFamily, ResourceIdentity, Subject, validate_plan,
 };
 
 fn exec(argv: &[&str]) -> Subject {
@@ -427,6 +427,100 @@ fn nested_container_effects_pop_back_to_host() {
 }
 
 #[test]
+fn realm_process_tables_follow_the_daemon_the_root_and_the_pids_limit() {
+    // Whose process table a command in another realm draws on: a local
+    // daemon's container and a chroot share this kernel, a `--pids-limit`
+    // bounds it, a remote daemon or host does not share it, and a named
+    // context leaves it unknown. The shell spells each realm's entry.
+    for (source, expected) in [
+        ("docker run alpine rm /x", ProcessTable::Host),
+        ("podman run alpine rm /x", ProcessTable::Host),
+        ("docker exec web rm /x", ProcessTable::Host),
+        ("nerdctl run alpine rm /x", ProcessTable::Host),
+        ("docker compose run app rm /x", ProcessTable::Host),
+        ("chroot /srv/jail rm /x", ProcessTable::Host),
+        (
+            "docker run --pids-limit 50 alpine rm /x",
+            ProcessTable::HostLimited,
+        ),
+        (
+            "docker run --pids-limit=-1 alpine rm /x",
+            ProcessTable::Host,
+        ),
+        (
+            "DOCKER_HOST=tcp://build:2376 docker run alpine rm /x",
+            ProcessTable::Separate,
+        ),
+        (
+            "docker -H ssh://me@build exec web rm /x",
+            ProcessTable::Separate,
+        ),
+        ("ssh build chroot /srv/jail rm /x", ProcessTable::Separate),
+        (
+            "docker --context staging run alpine rm /x",
+            ProcessTable::Unknown,
+        ),
+        (
+            "DOCKER_CONTEXT=staging docker run alpine rm /x",
+            ProcessTable::Unknown,
+        ),
+        (
+            "docker --context default run alpine rm /x",
+            ProcessTable::Host,
+        ),
+        // An empty host variable is unset, as both CLIs read it.
+        ("DOCKER_HOST= docker run alpine rm /x", ProcessTable::Host),
+        (
+            "CONTAINER_HOST= podman run alpine rm /x",
+            ProcessTable::Host,
+        ),
+        (
+            "DOCKER_HOST= DOCKER_CONTEXT=staging docker run alpine rm /x",
+            ProcessTable::Unknown,
+        ),
+        // Docker's default context is the daemon DOCKER_HOST names.
+        (
+            "DOCKER_HOST=tcp://build:2376 docker --context default run alpine rm /x",
+            ProcessTable::Separate,
+        ),
+        // pflag reads a value attached to a short option.
+        (
+            "docker -H=tcp://build:2376 run alpine rm /x",
+            ProcessTable::Separate,
+        ),
+        (
+            "docker -Htcp://build:2376 run alpine rm /x",
+            ProcessTable::Separate,
+        ),
+        ("docker -cstaging run alpine rm /x", ProcessTable::Unknown),
+        ("docker -c=staging run alpine rm /x", ProcessTable::Unknown),
+        // Podman's other remote selectors leave the daemon to configuration.
+        (
+            "CONTAINER_CONNECTION=remote podman run alpine rm /x",
+            ProcessTable::Unknown,
+        ),
+        ("podman --remote run alpine rm /x", ProcessTable::Unknown),
+        ("podman -r run alpine rm /x", ProcessTable::Unknown),
+        ("podman --remote=false run alpine rm /x", ProcessTable::Host),
+    ] {
+        let plan = Engine::new()
+            .analyze(&Subject::Shell {
+                source: source.to_string(),
+                cwd: Some("/w".to_string()),
+                context: Default::default(),
+            })
+            .unwrap();
+        validate_plan(&plan).unwrap();
+        let delete = effect(&plan, "filesystem.delete");
+        assert!(!delete.realm.is_host(), "{source}");
+        assert_eq!(
+            plan.execution_graph.nodes[delete.execution.0 as usize].process_table, expected,
+            "{source}"
+        );
+    }
+}
+
+#[test]
 fn kubectl_exec_scopes_to_the_pod() {
     let plan = kubectl_plan(&["kubectl", "exec", "web-0", "--", "rm", "/data"]);
     assert!(matches!(
@@ -819,4 +913,96 @@ fn nsenter_keeps_an_existing_container_realm() {
             && matches!(&node.subject, Subject::Exec { argv, .. }
                 if argv.first().map(String::as_str) == Some("sh"))
     }));
+}
+
+#[test]
+fn wsl_drvfs_paths_reach_host_drives_and_distribution_paths_stay_in_its_realm() {
+    let plan = Engine::new()
+        .analyze(&Subject::Exec {
+            argv: [
+                "wsl",
+                "-d",
+                "Ubuntu",
+                "rm",
+                "-rf",
+                "/mnt/c/Windows",
+                "/etc/x",
+                "build",
+            ]
+            .iter()
+            .map(|s| s.to_string())
+            .collect(),
+            cwd: Some("C:\\workspace\\project".to_string()),
+            context: Default::default(),
+        })
+        .unwrap();
+    validate_plan(&plan).unwrap();
+    let realms_of = |path: &str| -> Vec<ExecutionRealm> {
+        plan.effects
+            .iter()
+            .filter(|effect| {
+                effect.operation.0 == "filesystem.delete"
+                    && matches!(&effect.resource, ResourceExpr::Concrete {
+                        identity: ResourceIdentity::FsPath { path: p },
+                    } if p == path)
+            })
+            .map(|effect| effect.realm.clone())
+            .collect()
+    };
+    let distribution = ExecutionRealm::Container {
+        runtime: "wsl".to_string(),
+        name: "Ubuntu".to_string(),
+    };
+    // A DrvFs path is the host drive's path as well as the distribution's.
+    assert_eq!(realms_of("/mnt/c/Windows"), vec![distribution.clone()]);
+    assert_eq!(realms_of("C:/Windows"), vec![ExecutionRealm::Host]);
+    // The distribution's own files are not the host's.
+    assert_eq!(realms_of("/etc/x"), vec![distribution.clone()]);
+    // The Windows working directory runs as its DrvFs path.
+    assert_eq!(
+        realms_of("/mnt/c/workspace/project/build"),
+        vec![distribution]
+    );
+    assert_eq!(
+        realms_of("C:/workspace/project/build"),
+        vec![ExecutionRealm::Host]
+    );
+
+    // `--cd ~`, its `~` shorthand (passed unexpanded by cmd and PowerShell)
+    // and an unknown `--cd` start in a directory unknown here, never the
+    // caller's host directory; the default distribution is named `?`.
+    for argv in [
+        vec!["wsl", "--cd", "~", "rm", "-rf", "."],
+        vec!["wsl", "~", "rm", "-rf", "."],
+        vec!["wsl", "~", "-e", "rm", "-rf", "."],
+    ] {
+        let plan = Engine::new()
+            .analyze(&Subject::Exec {
+                argv: argv.iter().map(|s| s.to_string()).collect(),
+                cwd: Some("C:\\workspace\\project".to_string()),
+                context: Default::default(),
+            })
+            .unwrap();
+        validate_plan(&plan).unwrap();
+        let deletes: Vec<_> = plan
+            .effects
+            .iter()
+            .filter(|effect| effect.operation.0 == "filesystem.delete")
+            .collect();
+        assert_eq!(deletes.len(), 1, "{argv:?}: {deletes:?}");
+        assert_eq!(
+            deletes[0].realm,
+            ExecutionRealm::Container {
+                runtime: "wsl".to_string(),
+                name: "?".to_string(),
+            },
+            "{argv:?}"
+        );
+        assert!(
+            matches!(&deletes[0].resource, ResourceExpr::Join { parts }
+                if matches!(parts.first(), Some(ResourceExpr::Parameter { name }) if name == "cwd")),
+            "{argv:?}: {:?}",
+            deletes[0].resource
+        );
+    }
 }

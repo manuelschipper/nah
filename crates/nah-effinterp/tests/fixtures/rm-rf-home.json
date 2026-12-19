@@ -576,6 +576,7 @@
               "max": null,
               "min": 0
             },
+            "effect": 0,
             "execution": 0,
             "id": "occurrence:blake3:d8e1e09e8da983abb6d0b999e5796a63adaf199a52507aa6664d0e8c890fbd69",
             "kind": "resource_interaction",
@@ -599,6 +600,7 @@
               "max": null,
               "min": 0
             },
+            "effect": 1,
             "execution": 1,
             "id": "occurrence:blake3:2d0d082fde09a21ebe4c9c0bce9980c5404878a1cd275de97f0e53f617210a48",
             "kind": "resource_interaction",
@@ -644,6 +646,7 @@
               "max": null,
               "min": 0
             },
+            "effect": 2,
             "execution": 1,
             "id": "occurrence:blake3:83862120b4c9b12278fca46840604b0176f336ad839a611223f4a225a5ec572e",
             "kind": "resource_interaction",
@@ -944,7 +947,7 @@
         "model": "coreutils/rm@v1#blake3:3f690bfd501c28d2d78b427d073c4d2008122b67ea89ea2a2280c661c26292b6"
       }
     ],
-    "schema": "effinterp/plan/v1",
+    "schema": "effinterp/plan/v2",
     "subject": {
       "context": {
         "env": {

@@ -79,7 +79,6 @@ fn fold_startup_decision(result: &mut DecisionResult, startup: DecisionResult) {
         push_refusal(&mut result.refusals, refusal);
     }
     result.failures.extend(startup.failures);
-    result.guarded_evidence |= startup.guarded_evidence;
     if startup.core.verdict() == Verdict::Block {
         result.replace_core(startup.core);
         result.blocking_refusal = startup.blocking_refusal;

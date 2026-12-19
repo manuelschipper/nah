@@ -951,14 +951,98 @@ impl Plan {
             }
             None => {
                 let spans = self.boundary_script_spans(index);
-                spans.is_empty()
-                    || self.launch_chain_spans(execution).iter().any(|launch| {
-                        spans
-                            .iter()
-                            .any(|span| span.start < launch.end && launch.start < span.end)
-                    })
+                let launch_spans = self.launch_chain_spans(execution);
+                boundary_spans_doubt_launch_spans(&spans, &launch_spans)
             }
         }
+    }
+
+    /// Whether the boundary at `index` is doubt about which program
+    /// `execution`, or a launch it starts, runs, not about how its model
+    /// reads the launch. That is the unread answer of the PATH search for
+    /// the program, as `PATH="$p" mv /etc /tmp` or `export
+    /// PATH="$HOME/.local/bin:$PATH"; mv /etc /tmp` leaves it, and as the
+    /// container's `mv` leaves it under `docker run -v /:/host -e PATH=...
+    /// alpine mv /host/etc /tmp/e`, whose host effects belong to the
+    /// container launcher. It is also the gap of the file a launch runs by
+    /// its spelled path when the plan cannot read that file as its program:
+    /// bytes an earlier step replaced (`rsync -a remote:d/ tools/;
+    /// ./tools/mv /etc /tmp`), or bytes that are no script Nah reads. A
+    /// danger check over the model's effects judges the launch as typed
+    /// (`ExecutionAssurance::Named`). Gaps inside a program the plan did
+    /// read stay the launch's own.
+    pub fn boundary_doubts_program_of(
+        &self,
+        index: usize,
+        execution: crate::ExecutionNodeRef,
+    ) -> bool {
+        self.execution_graph.nodes.iter().any(|node| {
+            node.boundary
+                .is_some_and(|boundary| boundary.0 as usize == index)
+                && node.input.as_ref().is_some_and(|input| {
+                    input.role == crate::ExecutionInputRole::ExplicitInvocation
+                        && input.phase == crate::ExecutionPhase::Main
+                        && self.execution_launches(execution, input.requester)
+                        && match input.selector {
+                            crate::ExecutionSelector::SearchPath => true,
+                            crate::ExecutionSelector::InvocationPath => {
+                                self.input_names_launched_program(input)
+                            }
+                            _ => false,
+                        }
+                })
+        })
+    }
+
+    /// Whether `input` selects the file its requester runs as its own
+    /// program, rather than a file the program reads as code (`sh ./tool`):
+    /// the requester's argv[0] as spelled (`"$d/git"`), the path it spells
+    /// joined to its working directory, or the path of its `process.exec`,
+    /// which follows the links the call created (`ln -s real tools;
+    /// tools/git`).
+    fn input_names_launched_program(&self, input: &crate::ExecutionInput) -> bool {
+        use crate::{PathPlatform, ResourceExpr, ResourceIdentity};
+        let Some(launch) = self.execution_graph.nodes.get(input.requester.0 as usize) else {
+            return false;
+        };
+        if input
+            .selected
+            .as_ref()
+            .is_some_and(ResourceExpr::is_bound_shell_path)
+            && let crate::ExecutionSelection::Direct { request } = &input.selection
+            && let crate::Subject::Exec { argv, .. } = &launch.subject
+        {
+            return argv.first() == Some(request);
+        }
+        let Some(ResourceExpr::Concrete {
+            identity: ResourceIdentity::FsPath { path: selected },
+        }) = &input.selected
+        else {
+            return false;
+        };
+        let spelled = match (launch.argv.first(), &launch.cwd) {
+            (Some(ResourceExpr::Literal { value }), _)
+                if crate::is_absolute_path(value, PathPlatform::Posix) =>
+            {
+                Some(value.clone())
+            }
+            (
+                Some(ResourceExpr::Literal { value }),
+                Some(ResourceExpr::Concrete {
+                    identity: ResourceIdentity::FsPath { path: cwd },
+                }),
+            ) if value.contains('/') => Some(format!("{cwd}/{value}")),
+            _ => None,
+        };
+        spelled.is_some_and(|spelled| {
+            crate::normalize_path(&spelled, PathPlatform::Posix) == *selected
+        }) || self.effects.iter().any(|effect| {
+            effect.execution == input.requester
+                && effect.operation.as_str() == "process.exec"
+                && matches!(&effect.resource, ResourceExpr::Concrete {
+                    identity: ResourceIdentity::Process { path: Some(path), .. },
+                } if path == selected)
+        })
     }
 
     /// The spans of the request's script that the provenance of boundary
@@ -1091,3 +1175,26 @@ impl Plan {
         Ok(())
     }
 }
+
+/// Whether two half-open byte spans `[start, end)` overlap.
+pub(crate) const fn spans_overlap(a: crate::ByteSpan, b: crate::ByteSpan) -> bool {
+    a.start < b.end && b.start < a.end
+}
+
+/// Whether a span-based boundary (one without an owning execution node) doubts
+/// an execution whose launch chain spans `launch_spans`. A boundary with no
+/// script spans fails closed (`true`).
+pub(crate) fn boundary_spans_doubt_launch_spans(
+    boundary_spans: &[crate::ByteSpan],
+    launch_spans: &[crate::ByteSpan],
+) -> bool {
+    boundary_spans.is_empty()
+        || launch_spans.iter().any(|launch| {
+            boundary_spans
+                .iter()
+                .any(|span| spans_overlap(*span, *launch))
+        })
+}
+
+#[cfg(kani)]
+mod kani_proofs;

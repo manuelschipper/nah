@@ -1,3 +1,5 @@
+use crate::PathPlatform;
+
 /// Filesystem glob syntax failures and deterministic matching budget exhaustion.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum GlobError {
@@ -291,8 +293,8 @@ pub fn glob_parent_prefix(pattern: &str) -> Option<(String, &str)> {
 
 // Collapse literal prefix parents, separators and current-directory segments. Keep
 // wildcard tokens and escapes verbatim; never traverse a wildcard with a parent.
-pub(crate) fn normalize_glob(pattern: &str) -> String {
-    collapse_parents(pattern, false)
+pub(crate) fn normalize_glob(pattern: &str, platform: PathPlatform) -> String {
+    collapse_parents(pattern, false, platform)
 }
 
 /// `pattern` normalized with each parent after a wildcard segment collapsed
@@ -303,12 +305,12 @@ pub(crate) fn normalize_glob(pattern: &str) -> String {
 /// reading must state that gap beside it. A parent after `**`, which may
 /// select no directory, or after a segment that may name `.` or `..` itself
 /// (`.*`) is never collapsed.
-pub fn collapse_wildcard_parents(pattern: &str) -> Option<String> {
-    let collapsed = collapse_parents(pattern, true);
-    (collapsed != normalize_glob(pattern)).then_some(collapsed)
+pub fn collapse_wildcard_parents(pattern: &str, platform: PathPlatform) -> Option<String> {
+    let collapsed = collapse_parents(pattern, true, platform);
+    (collapsed != normalize_glob(pattern, platform)).then_some(collapsed)
 }
 
-fn collapse_parents(pattern: &str, across_wildcards: bool) -> String {
+fn collapse_parents(pattern: &str, across_wildcards: bool, platform: PathPlatform) -> String {
     let Ok(segments) = parse(pattern, true) else {
         return pattern.to_string();
     };
@@ -317,6 +319,15 @@ fn collapse_parents(pattern: &str, across_wildcards: bool) -> String {
     let mut result = String::new();
     let mut root_len = 0;
     let mut trailing_separator_len = 0;
+    let windows_root_components = match (platform, pattern.as_bytes()) {
+        (PathPlatform::Windows, [drive, b':', b'/', ..]) if drive.is_ascii_alphabetic() => 1,
+        // `split_inclusive('/')` represents a UNC root as four fragments:
+        // `/`, `/`, `server/`, `share/`. Pin all four so a parent after the
+        // share cannot climb into the authority or turn a device share such
+        // as `//./C:` into a different path.
+        (PathPlatform::Windows, [b'/', b'/', server, ..]) if *server != b'/' => 4,
+        _ => 0,
+    };
     for (index, (fragment, parsed)) in pattern.split_inclusive('/').zip(segments).enumerate() {
         let (mut segment, mut separator) = fragment
             .strip_suffix('/')
@@ -337,7 +348,11 @@ fn collapse_parents(pattern: &str, across_wildcards: bool) -> String {
             if matches!(tokens.as_slice(), [Token::Literal('.'), Token::Literal('.') ]));
         wildcard |= !matches!(&parsed, Segment::Tokens(tokens)
             if tokens.iter().all(|token| matches!(token, Token::Literal(_))));
-        if parent {
+        if index < windows_root_components {
+            result.push_str(segment);
+            result.push_str(separator);
+            root_len = result.len();
+        } else if parent {
             if wildcard && !across_wildcards {
                 return pattern.to_string();
             }
@@ -532,6 +547,87 @@ pub(crate) fn glob_match(pattern: &str, text: &str) -> Result<bool, GlobError> {
 
 /// The most combined pattern and text bytes one glob match reads.
 const MATCH_BYTE_LIMIT: usize = 65_536;
+
+/// One position of a glob as [`globs_may_overlap`] reads it.
+#[derive(Clone, Copy, PartialEq)]
+enum OverlapToken {
+    /// `*` or `**`: any text, separators included.
+    Any,
+    /// `?` or a bracket expression: one character, whichever.
+    One,
+    Literal(char),
+}
+
+fn overlap_tokens(pattern: &str) -> Vec<OverlapToken> {
+    let chars: Vec<char> = pattern.chars().collect();
+    let mut tokens = Vec::new();
+    let mut at = 0;
+    while let Some(&c) = chars.get(at) {
+        at += 1;
+        tokens.push(match c {
+            '*' => {
+                while chars.get(at) == Some(&'*') {
+                    at += 1;
+                }
+                OverlapToken::Any
+            }
+            '?' => OverlapToken::One,
+            // A bracket expression stands for one character; its first
+            // character may be `]`, and an unterminated `[` is itself.
+            '[' => match chars
+                .get(at + 1..)
+                .and_then(|rest| rest.iter().position(|&c| c == ']'))
+            {
+                Some(end) => {
+                    at += end + 2;
+                    OverlapToken::One
+                }
+                None => OverlapToken::Literal('['),
+            },
+            '\\' => {
+                at += 1;
+                OverlapToken::Literal(chars.get(at - 1).copied().unwrap_or('\\'))
+            }
+            c => OverlapToken::Literal(c),
+        });
+    }
+    tokens
+}
+
+/// Whether some path may match both filesystem globs. The answer
+/// over-approximates: a wildcard is read as crossing separators and leading
+/// dots, a bracket expression as any one character, and globs past
+/// [`MATCH_BYTE_LIMIT`] combined bytes may overlap. `false` proves no path
+/// matches both.
+pub fn globs_may_overlap(left: &str, right: &str) -> bool {
+    if left.len().saturating_add(right.len()) > MATCH_BYTE_LIMIT {
+        return true;
+    }
+    let (left, right) = (overlap_tokens(left), overlap_tokens(right));
+    // `meets[j]`, for the current `i`: whether `left[i..]` and `right[j..]`
+    // match a common text. Filled from the ends back.
+    let mut next = vec![false; right.len() + 1];
+    for i in (0..=left.len()).rev() {
+        let mut meets = vec![false; right.len() + 1];
+        for j in (0..=right.len()).rev() {
+            meets[j] = match (left.get(i), right.get(j)) {
+                (None, None) => true,
+                (Some(OverlapToken::Any), _) => next[j] || (j < right.len() && meets[j + 1]),
+                (_, Some(OverlapToken::Any)) => meets[j + 1] || (i < left.len() && next[j]),
+                (Some(a), Some(b)) => {
+                    let compatible = match (a, b) {
+                        (OverlapToken::Literal(a), OverlapToken::Literal(b)) => a == b,
+                        _ => true,
+                    };
+                    compatible && next[j + 1]
+                }
+                _ => false,
+            };
+        }
+        next = meets;
+    }
+    next[0]
+}
 
 /// Which parts of a filesystem glob may compare ASCII case insensitively.
 /// This is independent of the wildcard grammar and the hidden-entry rule.
@@ -850,6 +946,40 @@ pub(crate) fn validate_contextual_glob(pattern: &str) -> Result<(), GlobError> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn windows_unc_roots_keep_their_authority_and_share() {
+        for (pattern, expected) in [
+            ("//server/share/../*", "//server/share/*"),
+            ("//server/share/../../other/*", "//server/share/other/*"),
+            ("//./C:/Windows/*", "//./C:/Windows/*"),
+        ] {
+            assert_eq!(
+                normalize_glob(pattern, PathPlatform::Windows),
+                expected,
+                "{pattern}"
+            );
+        }
+    }
+
+    #[test]
+    fn globs_overlap_unless_their_literals_disagree() {
+        for (left, right, overlap) in [
+            ("/w/curl_*.deb", "/w/curl_*_*.deb", true),
+            ("/w/curl_*.deb", "/w/curl_8.5_amd64.deb", true),
+            ("/w/tool*", "/w/tool", true),
+            ("/w/a?c", "/w/abc", true),
+            ("/w/[ab]x", "/w/cx", true),
+            ("/w/*/bin/*", "/w/out/bin/tool", true),
+            ("/w/curl_*.deb", "/w/wget_*_*.deb", false),
+            ("/w/*.zip", "/w/tool_*_*.deb", false),
+            ("/w/x*y", "/w/*z", false),
+            ("/w/a\\*", "/w/ab", false),
+        ] {
+            assert_eq!(globs_may_overlap(left, right), overlap, "{left} {right}");
+            assert_eq!(globs_may_overlap(right, left), overlap, "{right} {left}");
+        }
+    }
+
     /// The namespace program as a grid of every segment and text component,
     /// stepping once per cell: what `ParsedNamespace::matches_with_case`
     /// must answer and charge.
@@ -1067,3 +1197,6 @@ mod tests {
         }
     }
 }
+
+#[cfg(kani)]
+mod kani_proofs;

@@ -3,8 +3,8 @@
 use std::collections::HashMap;
 
 use effinterp_proto::{
-    BoundaryClass, BoundaryReason, ExecutionAssurance, ExecutionContent, ExecutionInputReason,
-    ExecutionSelection, ResourceExpr, ResourceIdentity, Subject,
+    BoundaryClass, BoundaryReason, ExecutionContent, ExecutionInputReason, ResourceExpr,
+    ResourceIdentity, Subject,
 };
 use tree_sitter::Node;
 
@@ -314,7 +314,7 @@ impl<'a, 'b> PhpWalker<'a, 'b> {
             {
                 continue;
             }
-            let mut input = self.nest.source_input(
+            let input = self.nest.source_input(
                 self.builder,
                 specifier,
                 SourcePurpose::DependencySource,
@@ -323,18 +323,12 @@ impl<'a, 'b> PhpWalker<'a, 'b> {
                 },
                 "php",
             );
-            input.assurance = ExecutionAssurance::Alternatives;
-            input.selected = Some(crate::value::fs_path_resource(&path));
-            input.selection = ExecutionSelection::Search {
-                candidates: candidates.clone(),
-                selected: None,
-            };
-            let selection = self.builder.next_execution();
-            self.nest.record_input_boundary(self.builder, &path, input);
-            let selection = self.builder.execution_at(selection).map(|_| selection);
-            self.builder
-                .module_input_effects(&path, Some("php"), selection);
-            recorded = true;
+            recorded |= self.nest.record_possible_written_module(
+                self.builder,
+                &path,
+                candidates.clone(),
+                input,
+            );
         }
         recorded
     }

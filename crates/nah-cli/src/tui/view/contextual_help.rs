@@ -44,7 +44,7 @@ pub(super) fn help_lines(app: &App) -> Vec<Line<'static>> {
             Line::from("Space toggle a rule. On a guard, turn all on if any are off."),
             Line::from("Space on an all-on guard turns all its rules off."),
             Line::from("\u{2190}/\u{2192} or h/l fold a guard's rules"),
-            Line::from("d the selected rule or guard back to its defaults"),
+            Line::from("d reset selection  p intent presets (additive)"),
             Line::from("D every rule to its default  S every rule on (strict)"),
             Line::from("Enter apply pending changes"),
         ],

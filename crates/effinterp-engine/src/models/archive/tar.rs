@@ -113,7 +113,7 @@ impl CommandModel for Tar {
         }
     }
 
-    fn applies_under_unresolved_identity(&self, _ctx: &InvocationCtx) -> bool {
+    fn keeps_unanswered_path_candidate(&self, _ctx: &InvocationCtx) -> bool {
         true
     }
 
@@ -121,7 +121,7 @@ impl CommandModel for Tar {
         let dialect = match ctx
             .argv
             .first()
-            .and_then(crate::exec::dispatch_program_name)
+            .and_then(|word| crate::exec::dispatch_program_name(word, ctx.os_dialect(builder)))
         {
             Some("gtar") => Some(TarDialect::Gnu),
             Some("bsdtar") => Some(TarDialect::Bsd),
@@ -181,9 +181,12 @@ fn selected_tar_dialect(builder: &PlanBuilder, ctx: &InvocationCtx) -> Option<Ta
         (OsDialect::Macos, "/usr/bin/tar") => Some(TarDialect::Bsd),
         (OsDialect::Linux, "/usr/bin/tar" | "/bin/tar") => Some(TarDialect::Gnu),
         (OsDialect::Windows, path)
-            if path
-                .replace('\\', "/")
-                .eq_ignore_ascii_case("C:/Windows/System32/tar.exe") =>
+            if {
+                let path = path.replace('\\', "/");
+                // Model argv may have had the executable suffix removed.
+                path.eq_ignore_ascii_case("C:/Windows/System32/tar.exe")
+                    || path.eq_ignore_ascii_case("C:/Windows/System32/tar")
+            } =>
         {
             Some(TarDialect::Bsd)
         }
@@ -239,7 +242,27 @@ impl Tar {
         // Which members an extraction writes depends on its options, not on
         // where its archive comes from.
         let options_known = arguments.unknown.is_empty() && arguments.selection_known;
-        let mut archives = std::mem::take(&mut arguments.archives).into_iter();
+        // `/dev/stdin`, `/dev/fd/0` and `/proc/self/fd/0` open tar's own
+        // standard input, the stream `-` names, for a mode that only reads
+        // its archive.
+        let proc_filesystem = builder.proc_filesystem_here();
+        let reads_archive_only = matches!(
+            mode,
+            TarMode::Extract | TarMode::List | TarMode::Diff | TarMode::TestLabel
+        );
+        let mut archives =
+            std::mem::take(&mut arguments.archives)
+                .into_iter()
+                .map(|(index, archive)| {
+                    let opens_stdin = archive.as_literal().is_some_and(|archive| {
+                        crate::process_paths::names_stdin_descriptor(archive, proc_filesystem)
+                    });
+                    if reads_archive_only && opens_stdin {
+                        (index, crate::word::Word::literal("-"))
+                    } else {
+                        (index, archive)
+                    }
+                });
         // GNU opens the first archive and advances through the remaining
         // names if a new volume is needed.
         let endpoint = resolve_tar_archive_endpoint(

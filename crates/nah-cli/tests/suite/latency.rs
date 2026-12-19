@@ -365,9 +365,9 @@ fn allocations() -> u64 {
 /// through `satisfies` one path at a time, each path parsed, validated and
 /// normalized the glob again, and a tree of a few thousand files spent the
 /// 100 ms evidence budget, so the call was decided on the deadline with
-/// partial coverage. In a full listing (`MAX_DESCENDANT_PATHS`, the most one
-/// holds) the call must be decided as in a small tree, with a bounded amount
-/// of work per listed path.
+/// partial coverage. In a full listing (as many paths as one holds) the call
+/// must be decided as in a small tree, with a bounded amount of work per
+/// listed path.
 ///
 /// The budget is metered in CPU time only in an optimized build, so this
 /// counts the replayed decision's allocations, which no load on the machine
@@ -392,7 +392,14 @@ fn a_recursive_selection_in_a_full_listing_is_decided_as_in_a_small_tree() {
         }
         project
     };
-    let listed = nah_proto::observation::MAX_DESCENDANT_PATHS - 2;
+    // A snapshot holds at most `MAX_DESCENDANT_PATHS` paths and
+    // `MAX_DESCENDANT_PATH_BYTES` of absolute path text, so under a long
+    // temporary root the byte budget fills first. The large tree lists as
+    // many paths as both bounds admit, each counted at the longest file
+    // path it holds, so the walk is full and never cut.
+    let longest = root.join("large/sub/f9999.txt").as_os_str().len();
+    let listed = (nah_proto::observation::MAX_DESCENDANT_PATHS - 2)
+        .min(nah_proto::observation::MAX_DESCENDANT_PATH_BYTES / longest);
     let small = tree("small", 8);
     let large = tree("large", listed - 2);
     for command in [

@@ -15,7 +15,7 @@ use crate::models::cat_options;
 use crate::models::common::{boundary, system_directory_program};
 use crate::models::find::find_observe;
 use crate::models::rm_options;
-use crate::models::{GNU_INSTALL_LONG_OPTIONS, invoked_utility, registry, utility_name};
+use crate::models::{GNU_INSTALL_LONG_OPTIONS, registry, utility_dialect, utility_name};
 use crate::word::Word;
 
 use super::super::invocation::ParsedInvocation;
@@ -208,9 +208,9 @@ impl DeclarativeCommandModel {
             && (self.id.starts_with("coreutils/")
                 || self.recognizes_unlisted_help()
                     && self.id != "cryptsetup/erase@v1"
-                    && utility_name(argv) != "shasum"
+                    && utility_name(argv, dialect) != "shasum"
                 || matches!(
-                    utility_name(argv),
+                    utility_name(argv, dialect).as_ref(),
                     "id" | "nproc" | "printf" | "seq" | "strings" | "strip" | "unlink" | "which"
                 ))
     }
@@ -223,7 +223,6 @@ impl DeclarativeCommandModel {
                 "--backup",
                 "--copy-contents",
                 "--debug",
-                "--interactive",
                 "--keep-directory-symlink",
                 "--no-preserve",
                 "--one-file-system",
@@ -231,11 +230,8 @@ impl DeclarativeCommandModel {
                 "--path",
                 "--preserve",
                 "--reflink",
-                "--remove-destination",
                 "--sparse",
                 "--strip-trailing-slashes",
-                "--update",
-                "--verbose",
             ],
             "coreutils/mv@v1" => &[
                 "--context",
@@ -440,16 +436,13 @@ impl DeclarativeCommandModel {
         argv: &[Word],
         value_indices: bool,
     ) -> ParsedInvocation {
-        let dialect = if registry::homebrew_gnu_name(invoked_utility(argv)).is_some() {
-            OsDialect::Linux
-        } else {
-            OsDialect::Unknown
-        };
+        // This parse has no host: an explicit GNU name still selects GNU's
+        // grammar, and every other name takes every dialect's reading.
         self.parsed_for_dialect(
             argv,
             value_indices,
             OptionDialect {
-                platform: dialect,
+                platform: utility_dialect(argv, OsDialect::Unknown),
                 short_only: false,
                 options_first: false,
             },
@@ -982,7 +975,7 @@ impl DeclarativeCommandModel {
                         .is_some_and(|value| {
                             value.len() > 1
                                 && value.starts_with('-')
-                                && !argparse_negative_number(value)
+                                && !crate::models::args::argparse_negative_number(value)
                         })
                 })
                 .map(|flag| (flag.index, argv[flag.index as usize].render_raw()))
@@ -1119,15 +1112,6 @@ impl DeclarativeCommandModel {
         }
         parsed.argv = argv.to_vec();
         parsed
-    }
-}
-
-/// argparse's `^-\d+$|^-\d*\.\d+$`: a negative number stays a value.
-fn argparse_negative_number(value: &str) -> bool {
-    let digits = |text: &str| !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit());
-    match value[1..].split_once('.') {
-        Some((whole, fraction)) => (whole.is_empty() || digits(whole)) && digits(fraction),
-        None => digits(&value[1..]),
     }
 }
 

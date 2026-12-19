@@ -34,7 +34,8 @@ shared.
 
 kind = "mistake"
 
-next_step = "Push with `--force-with-lease` to a feature branch instead."
+next_step = "Push the rewritten history to a new branch instead."
+default_branch_delete_next_step = "Leave the remote default branch in place."
 
 [[blocks]]
 row = "git-leased-push.history-main"
@@ -92,7 +93,7 @@ cause = "out-of-scope"
 
 [[passes]]
 row = "git-force-push.factory-lease-feature-delegates"
-why = "The lease protects a feature branch; `remote-code/force-push-leased` blocks leased pushes."
+why = "This leased push targets a feature branch, outside this rule's leased-push scope. `remote-code/force-push-leased` covers it."
 cause = "out-of-scope"
 
 [[passes]]

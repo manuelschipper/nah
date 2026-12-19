@@ -188,9 +188,6 @@ fn answer<W: Write, E: Write>(
             let delegate = match reply {
                 GrokReply::Grok => hook_adapter::pre_tool_use_reply(&decision),
                 GrokReply::CursorEntry => {
-                    if decision.warns_delegated_failure() {
-                        let _ = writeln!(stderr, "{}", decision.delegated_failure_message());
-                    }
                     if let Some(note) = hook_adapter::once_report(&decision) {
                         let _ = writeln!(stderr, "{note}");
                     }
@@ -208,6 +205,7 @@ fn answer<W: Write, E: Write>(
         HookOutcome::EvaluationUnavailable(kind) => kind,
     };
     if let Some(reason) = hook_adapter::unavailable_feedback(
+        stderr,
         failure_policy,
         Runtime::Grok,
         HookWiring::User,
@@ -224,23 +222,7 @@ fn answer<W: Write, E: Write>(
             GrokReply::CursorEntry => cursor_entry_deny(stdout, &reason),
         };
     }
-    let delegated = match unavailable {
-        // Fail-open lets the call run unchecked; the record keeps it visible in `nah log`.
-        IntegrationUnavailable::MalformedInput => {
-            hook_adapter::record_unavailable(Runtime::Grok, HookWiring::User, unavailable);
-            json!({})
-        }
-        kind => {
-            let message =
-                hook_adapter::delegated_unavailable_message(Runtime::Grok, HookWiring::User, kind);
-            let _ = writeln!(stderr, "{message}");
-            match reply {
-                GrokReply::Grok => json!({"systemMessage": message}),
-                GrokReply::CursorEntry => json!({}),
-            }
-        }
-    };
-    hook_adapter::write_hook_reply_line(stdout, delegated);
+    hook_adapter::write_hook_reply_line(stdout, json!({}));
     0
 }
 
@@ -371,7 +353,8 @@ fn normalize_grok_call(call: GrokToolEvent, platform: Platform) -> Result<ToolCa
     // `cwd` says. Grok's shell keeps its directory across calls, and its
     // documentation says only that its own shell "sends the session's
     // directory"; whether that follows an earlier `cd` is not stated.
-    if platform == Platform::Windows && shell_tool(&call.tool_name) {
+    let monitors_command = call.tool_name == "monitor" && call.tool_input.get("command").is_some();
+    if platform == Platform::Windows && (shell_tool(&call.tool_name) || monitors_command) {
         return ToolCallInput::new(
             SchemaVersion::V1,
             "GrokWindowsShell",
@@ -416,11 +399,45 @@ fn lower_grok_tool<'a>(tool_name: &'a str, tool_input: &Value) -> Result<(&'a st
     let path = |object: &Map<String, Value>, name| {
         tool_input_non_empty_string(object, name, INVALID_GROK_TOOL_INPUT)
     };
+    // `search_replace`, and under the Cursor preset `StrReplace`, which
+    // names its file in `path`.
+    let string_edit = |object: &Map<String, Value>, path_field| -> Result<Value, String> {
+        let mut edit = json!({
+            "file_path": path(object, path_field)?,
+            "old_string": string(object, "old_string")?,
+            "new_string": string(object, "new_string")?,
+        });
+        if let Some(replace_all) =
+            tool_input_optional_bool(object, "replace_all", INVALID_GROK_TOOL_INPUT)?
+        {
+            edit["replace_all"] = json!(replace_all);
+        }
+        Ok(edit)
+    };
+    // A hashline edit list Nah can follow: one `write` op, which replaces the
+    // whole file. Grok refuses a `write` op beside any other, and a `replace`
+    // or `insert_after` op names lines by hashes of the file Nah does not
+    // have, so those stay unknown.
+    let hashline_write = |object: &Map<String, Value>| -> Result<Value, String> {
+        let content = match object
+            .get("edits")
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+        {
+            Some([edit]) if edit.get("op").and_then(Value::as_str) == Some("write") => edit
+                .get("content")
+                .and_then(Value::as_str)
+                .ok_or_else(|| INVALID_GROK_TOOL_INPUT.to_owned())?,
+            _ => return Err(INVALID_GROK_TOOL_INPUT.into()),
+        };
+        Ok(json!({"file_path": path(object, "file_path")?, "content": content}))
+    };
     Ok(match tool_name {
         "run_terminal_command" | "Shell" => {
             ("Bash", json!({"command": string(object()?, "command")?}))
         }
-        "read_file" => (
+        // The hashline toolset reads with `read_file`'s input.
+        "read_file" | "hashline_read" => (
             "Read",
             json!({"file_path": path(object()?, "target_file")?}),
         ),
@@ -431,20 +448,23 @@ fn lower_grok_tool<'a>(tool_name: &'a str, tool_input: &Value) -> Result<(&'a st
                 json!({"file_path": path(object, "file_path")?, "content": string(object, "content")?}),
             )
         }
-        "search_replace" => {
-            let object = object()?;
-            let mut edit = json!({
-                "file_path": path(object, "file_path")?,
-                "old_string": string(object, "old_string")?,
-                "new_string": string(object, "new_string")?,
-            });
-            if let Some(replace_all) =
-                tool_input_optional_bool(object, "replace_all", INVALID_GROK_TOOL_INPUT)?
-            {
-                edit["replace_all"] = json!(replace_all);
-            }
-            ("Edit", edit)
+        // On the daemon route a hashline edit reaches the hook as
+        // `search_replace`, carrying `edits`.
+        "search_replace" if object()?.contains_key("edits") => {
+            ("Write", hashline_write(object()?)?)
         }
+        "search_replace" => ("Edit", string_edit(object()?, "file_path")?),
+        "hashline_edit" => ("Write", hashline_write(object()?)?),
+        // The Cursor preset's file tools.
+        "Delete" => ("Delete", json!({"file_path": path(object()?, "path")?})),
+        "Write" => {
+            let object = object()?;
+            (
+                "Write",
+                json!({"file_path": path(object, "path")?, "content": string(object, "contents")?}),
+            )
+        }
+        "StrReplace" => ("Edit", string_edit(object()?, "path")?),
         "grep" => {
             let object = object()?;
             let mut search = json!({"pattern": string(object, "pattern")?});
@@ -466,6 +486,25 @@ fn lower_grok_tool<'a>(tool_name: &'a str, tool_input: &Value) -> Result<(&'a st
             ("Grep", search)
         }
         "list_dir" => ("Ls", json!({"path": path(object()?, "path")?})),
+        // Grok Build 2.0.9's `monitor` runs `command` in its shell and turns
+        // each output line into a notification. Without one it stays opaque.
+        "monitor" if object()?.contains_key("command") => {
+            ("Bash", json!({"command": string(object()?, "command")?}))
+        }
+        // Grok Build 2.0.15's `view_image` reads a local image file, its path
+        // absolute or relative to the workspace, and attaches it to the turn.
+        // Its binary does not settle the key, so only Codex's `path` is read.
+        // The default toolset does not offer it (seen live, 9 Dec 2026): Grok
+        // reads an image with `read_file` there.
+        "view_image" => ("Read", json!({"file_path": path(object()?, "path")?})),
+        // Grok Build 2.0.15's `web_fetch {url}` fetches the page, directly or
+        // through the egress proxy its configuration names.
+        "web_fetch" => ("WebFetch", json!({"url": path(object()?, "url")?})),
+        // Left as Grok sends them, so they delegate. `lsp` (2.0.15) asks a
+        // language server Grok runs for the workspace, which reads files of
+        // its own choosing and may build the project; the call names neither.
+        // `workflow` and `scheduler_create` start subagents (now, or on each
+        // fire of a schedule) whose own tool calls reach this hook one by one.
         _ => (tool_name, tool_input.clone()),
     })
 }
@@ -508,6 +547,42 @@ mod tests {
                 json!({"file_path":"a.rs","old_string":"x","new_string":"y","replace_all":true}),
             ),
             (
+                "hashline_read",
+                json!({"target_file":"src/lib.rs","offset":1,"limit":20}),
+                "Read",
+                json!({"file_path":"src/lib.rs"}),
+            ),
+            (
+                "hashline_edit",
+                json!({"file_path":"a.rs","edits":[{"op":"write","content":"fn main() {}\n"}]}),
+                "Write",
+                json!({"file_path":"a.rs","content":"fn main() {}\n"}),
+            ),
+            (
+                "search_replace",
+                json!({"file_path":"a.rs","edits":[{"op":"write","content":""}]}),
+                "Write",
+                json!({"file_path":"a.rs","content":""}),
+            ),
+            (
+                "Delete",
+                json!({"path":"/repo/a.txt"}),
+                "Delete",
+                json!({"file_path":"/repo/a.txt"}),
+            ),
+            (
+                "Write",
+                json!({"path":"/repo/a.txt","contents":"text"}),
+                "Write",
+                json!({"file_path":"/repo/a.txt","content":"text"}),
+            ),
+            (
+                "StrReplace",
+                json!({"path":"/repo/a.rs","old_string":"x","new_string":"y","replace_all":false}),
+                "Edit",
+                json!({"file_path":"/repo/a.rs","old_string":"x","new_string":"y","replace_all":false}),
+            ),
+            (
                 "grep",
                 json!({"pattern":"needle","path":"src","glob":"*.rs","-i":true,"output_mode":"content"}),
                 "Grep",
@@ -518,6 +593,24 @@ mod tests {
                 json!({"path":"src"}),
                 "Ls",
                 json!({"path":"src"}),
+            ),
+            (
+                "monitor",
+                json!({"command":"tail -f log.txt","description":"log","timeout_ms":1000,"persistent":true}),
+                "Bash",
+                json!({"command":"tail -f log.txt"}),
+            ),
+            (
+                "view_image",
+                json!({"path":"shots/ui.png"}),
+                "Read",
+                json!({"file_path":"shots/ui.png"}),
+            ),
+            (
+                "web_fetch",
+                json!({"url":"https://docs.example.com"}),
+                "WebFetch",
+                json!({"url":"https://docs.example.com"}),
             ),
         ];
         for (name, input, tool, expected) in cases {
@@ -558,12 +651,40 @@ mod tests {
     #[test]
     fn unknown_malformed_and_cut_calls_are_not_normalized() {
         let opaque = normalize_grok_call(
-            event("hashline_edit", json!({"file_path":"a","edits":[]})),
+            event("EditNotebook", json!({"target_notebook":"a.ipynb"})),
             Platform::Linux,
         )
         .unwrap();
-        assert_eq!(opaque.tool(), "hashline_edit");
+        assert_eq!(opaque.tool(), "EditNotebook");
         assert!(opaque.normalization_complete());
+        let watch = normalize_grok_call(
+            event("monitor", json!({"description":"log"})),
+            Platform::Linux,
+        )
+        .unwrap();
+        assert_eq!(watch.tool(), "monitor");
+
+        // Only a lone whole-file `write` op is lowered: an anchored op names
+        // lines by hashes of a file Nah does not have.
+        let anchored = json!({"op":"replace","anchor":"3#ab","content":"x"});
+        let write = json!({"op":"write","content":"x"});
+        for (name, edits) in [
+            ("hashline_edit", json!([anchored])),
+            ("hashline_edit", json!([write, anchored])),
+            ("hashline_edit", json!([])),
+            (
+                "search_replace",
+                json!([{"op":"insert_after","anchor":"1#cd","content":"x"}]),
+            ),
+        ] {
+            let call = normalize_grok_call(
+                event(name, json!({"file_path":"a","edits":edits})),
+                Platform::Linux,
+            )
+            .unwrap();
+            assert_eq!(call.tool(), name, "{edits}");
+            assert!(!call.normalization_complete(), "{name} {edits}");
+        }
 
         for (name, input) in [
             ("read_file", json!({"target_file":""})),
@@ -573,6 +694,16 @@ mod tests {
                 json!({"file_path":"a","old_string":"x","new_string":"y","replace_all":"yes"}),
             ),
             ("read_file", json!({"target_file":"a","future":true})),
+            ("Write", json!({"path":"a","content":"text"})),
+            ("Delete", json!({"file_path":"a"})),
+            (
+                "search_replace",
+                json!({"file_path":"a","old_string":"x","edits":[{"op":"write","content":""}]}),
+            ),
+            (
+                "hashline_edit",
+                json!({"file_path":"a","edits":[{"op":"write","content":"","anchor":"1#ab"}]}),
+            ),
         ] {
             let call = normalize_grok_call(event(name, input.clone()), Platform::Linux).unwrap();
             assert!(!call.normalization_complete(), "{name} {input}");
@@ -586,14 +717,12 @@ mod tests {
     #[test]
     fn native_windows_shell_calls_remain_opaque() {
         let input = json!({"command":"Remove-Item -Recurse C:\\repo"});
-        let call = normalize_grok_call(
-            event("run_terminal_command", input.clone()),
-            Platform::Windows,
-        )
-        .unwrap();
-        assert_eq!(call.tool(), "GrokWindowsShell");
-        assert_eq!(call.input(), &input);
-        assert!(!call.normalization_complete());
+        for tool in ["run_terminal_command", "monitor"] {
+            let call = normalize_grok_call(event(tool, input.clone()), Platform::Windows).unwrap();
+            assert_eq!(call.tool(), "GrokWindowsShell", "{tool}");
+            assert_eq!(call.input(), &input);
+            assert!(!call.normalization_complete());
+        }
     }
 
     /// Grok's payload spells each field in camel case and in Claude Code's

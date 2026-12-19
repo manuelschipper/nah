@@ -59,6 +59,38 @@ pub(crate) fn load_managed(
     )
 }
 
+/// The managed nap's expiry (Unix seconds) for a start time in Unix
+/// nanoseconds, or `None` on overflow.
+pub(crate) fn managed_nap_expires_at(started_at_ns: u64) -> Option<u64> {
+    (started_at_ns / NANOS_PER_SECOND).checked_add(DURATION_SECONDS)
+}
+
+/// Whether a stored managed nap applies at `now` (Unix seconds) to an account
+/// whose presence in `accounts` is `account_named` and whose wake marker is
+/// `woke_at_ns`.
+pub(crate) fn managed_nap_applies(
+    mode: NapMode,
+    started_at_ns: u64,
+    expires_at: u64,
+    account_named: bool,
+    woke_at_ns: Option<u64>,
+    now: u64,
+) -> Result<Option<ActiveNap>, NapError> {
+    let started_at = started_at_ns / NANOS_PER_SECOND;
+    let Some(active) = timed(mode, started_at, expires_at, now)? else {
+        return Ok(None);
+    };
+    if !account_named {
+        return Ok(None);
+    }
+    // A nap that started at or before the account's last wake is over for
+    // it.
+    if woke_at_ns.is_some_and(|woke_at_ns| started_at_ns <= woke_at_ns) {
+        return Ok(None);
+    }
+    Ok(Some(active))
+}
+
 /// The managed nap at `path` as it applies at `now` to the account `uid`,
 /// whose wake marker is `marker`: none unless the nap names `uid` and
 /// started after the marker's time.
@@ -79,18 +111,22 @@ fn load_managed_at(
     let stored: StoredManagedNap =
         serde_json::from_slice(&bytes).map_err(|_| NapError::InvalidState)?;
     let started_at = stored.started_at_ns / NANOS_PER_SECOND;
-    let Some(active) = timed(stored.mode, started_at, stored.expires_at, now)? else {
+    let Some(active) = timed(stored.mode.clone(), started_at, stored.expires_at, now)? else {
         return Ok(None);
     };
     if !stored.accounts.contains(&uid) {
         return Ok(None);
     }
-    // A nap that started at or before the account's last wake is over for
-    // it.
-    if read_wake_marker(marker)?.is_some_and(|woke_at_ns| stored.started_at_ns <= woke_at_ns) {
-        return Ok(None);
-    }
-    Ok(Some(active))
+    let woke_at_ns = read_wake_marker(marker)?;
+    drop(active);
+    managed_nap_applies(
+        stored.mode,
+        stored.started_at_ns,
+        stored.expires_at,
+        true,
+        woke_at_ns,
+        now,
+    )
 }
 
 /// Starts the managed nap for the agent accounts `accounts` (uids), as root,
@@ -116,9 +152,7 @@ fn start_managed_at(
     mut accounts: Vec<u32>,
     now_ns: u64,
 ) -> Result<(ActiveNap, bool), NapError> {
-    let expires_at = (now_ns / NANOS_PER_SECOND)
-        .checked_add(DURATION_SECONDS)
-        .ok_or(NapError::InvalidState)?;
+    let expires_at = managed_nap_expires_at(now_ns).ok_or(NapError::InvalidState)?;
     accounts.sort_unstable();
     accounts.dedup();
     let stored = StoredManagedNap {
@@ -164,7 +198,7 @@ pub(crate) fn write_wake_marker(home: &AbsolutePath, platform: Platform) -> Resu
     write_wake_marker_at(&wake_marker_path(home, platform), unix_nanos())
 }
 
-const NANOS_PER_SECOND: u64 = 1_000_000_000;
+pub(crate) const NANOS_PER_SECOND: u64 = 1_000_000_000;
 
 /// Now, in Unix nanoseconds; a `u64` holds them until the year 2554.
 fn unix_nanos() -> u64 {

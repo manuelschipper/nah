@@ -1,5 +1,6 @@
 #![allow(clippy::disallowed_methods)]
 
+use super::command_model_assertions::carries_unestablished_identity;
 use effinterp_engine::{Catalog, Engine, RegistryError, compile_registry};
 use effinterp_model_schema::canonical_document_json;
 use effinterp_model_schema::{
@@ -809,18 +810,24 @@ fn declarative_context_defaults_repository_hosts_and_file_stems_are_precise() {
             ..HostContext::default()
         },
     );
-    assert!(
-        !absent
+    // A PATH that leaves the program unobserved does not refute it: the
+    // model still runs by name, each effect carrying the unresolved
+    // identity, so its dangers stand and no excuse takes the program as
+    // established.
+    for operation in ["network.request", "filesystem.write"] {
+        let effects = absent
             .effects
             .iter()
-            .any(|effect| effect.operation.0 == "network.request")
-    );
-    assert!(
-        !absent
-            .effects
-            .iter()
-            .any(|effect| effect.operation.0 == "filesystem.write")
-    );
+            .filter(|effect| effect.operation.0 == operation)
+            .collect::<Vec<_>>();
+        assert!(!effects.is_empty(), "{operation}");
+        assert!(
+            effects
+                .iter()
+                .all(|effect| carries_unestablished_identity(&absent, effect)),
+            "{operation}"
+        );
+    }
 
     let context_host = analyze(
         vec!["context-values", "src/main.rs"],

@@ -11,10 +11,12 @@ use nah_proto::labels::{NahLabel, Sensitivity};
 
 use crate::guard_evaluation::QueryQualifier;
 use crate::registry::{GuardClause, GuardDefinition};
-use crate::shared_queries::{bool_attr, present_attr, string_attr, string_one_of};
+use crate::shared_queries::{
+    bool_attr, present_attr, string_attr, string_one_of, unbounded_created_link_attributes,
+};
 
 use super::environment_disclosure::{
-    credential_variables, environment_output, whole_environment_predicate,
+    credential_variables, environment_output, sent_environment, whole_environment_predicate,
 };
 use super::filesystem_access::established_filesystem_access;
 use super::filesystem_disclosure::disclosed_filesystem;
@@ -37,6 +39,7 @@ pub(crate) fn secret_upload_bytes() -> GuardDefinition {
                 &[
                     Sensitivity::CredentialSecret,
                     Sensitivity::KeyMaterial,
+                    Sensitivity::NahSigningKey,
                     Sensitivity::EnvironmentSecret,
                     Sensitivity::OtherSensitive,
                 ],
@@ -44,6 +47,14 @@ pub(crate) fn secret_upload_bytes() -> GuardDefinition {
             )
         })
         .collect::<Vec<_>>();
+    assertions.push(bind_flow_effect(
+        SECRET,
+        on_complete_condition(flow_effect_selector(
+            "filesystem.read",
+            unbounded_created_link_attributes(),
+        )),
+        sent(false, false),
+    ));
     // A recursive content search for credential indicators across a project,
     // home, root or system tree prints whatever matches. The indicators are
     // `nah_proto::labels::credential_name::is_credential_search`'s: spelled exactly, or folded
@@ -105,6 +116,7 @@ pub(crate) fn secret_upload_bytes() -> GuardDefinition {
     for label in [
         Sensitivity::CredentialSecret,
         Sensitivity::KeyMaterial,
+        Sensitivity::NahSigningKey,
         Sensitivity::EnvironmentSecret,
         Sensitivity::OtherSensitive,
     ] {
@@ -126,6 +138,14 @@ pub(crate) fn secret_upload_bytes() -> GuardDefinition {
     store.request_assurance = Some(RequestAssurance::Exact);
     store.condition = Some(ConditionPredicate::Complete);
     let store_upload = bind_flow_effect(SECRET, store, sent(false, false));
+    // A credential variable expanded into a request's body, header, form
+    // field or URL query leaves with the request. Only the request's
+    // authentication header to the variable's own provider is excused.
+    let variable_upload = bind_flow_effect(
+        SECRET,
+        on_complete_condition(sent_environment(credential_variables())),
+        sent(false, false),
+    );
     for resource in [credential_variables(), whole_environment_predicate()] {
         assertions.push(bind_flow_effect(
             SECRET,
@@ -162,6 +182,14 @@ pub(crate) fn secret_upload_bytes() -> GuardDefinition {
             },
             GuardClause {
                 query: Query::new(store_upload),
+                host: Some(crate::filesystem_guards::HostRule {
+                    feasible_condition: true,
+                    reach: None,
+                }),
+                qualifiers: vec![QueryQualifier::BeyondPrivateCredentialUse],
+            },
+            GuardClause {
+                query: Query::new(variable_upload),
                 host: Some(crate::filesystem_guards::HostRule {
                     feasible_condition: true,
                     reach: None,

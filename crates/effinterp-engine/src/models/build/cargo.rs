@@ -64,7 +64,7 @@ impl CommandModel for Cargo {
 
     /// An install or uninstall states the binaries it replaces or removes,
     /// which count wherever `cargo` is likely the program PATH selects.
-    fn applies_under_unresolved_identity(&self, ctx: &InvocationCtx) -> bool {
+    fn keeps_unanswered_path_candidate(&self, ctx: &InvocationCtx) -> bool {
         cargo_subcommand(ctx.argv).is_some_and(|selected| {
             matches!(
                 ctx.argv.get(selected.index).and_then(Word::as_literal),

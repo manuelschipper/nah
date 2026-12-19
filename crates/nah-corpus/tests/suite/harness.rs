@@ -105,6 +105,17 @@ fn loop_rows_keep_their_decisions_in_each_shell() {
             Verdict::Block,
             Some("untrusted-code/remote-script-run"),
         ),
+        (
+            "host-absent-list-runs-body",
+            Verdict::Block,
+            Some("machine/home-folder-modify"),
+        ),
+        (
+            "empty-variable-then-host-default-runs-body",
+            Verdict::Block,
+            Some("machine/home-folder-modify"),
+        ),
+        ("assigned-empty-list-runs-no-body", Verdict::Delegate, None),
     ] {
         let id = format!("loop-values.{name}");
         let case = cases
@@ -113,11 +124,11 @@ fn loop_rows_keep_their_decisions_in_each_shell() {
             .expect("loop corpus row");
         for shell in [CommandShell::Bash, CommandShell::Zsh, CommandShell::Unknown] {
             let result = decide_case_in_shell(case, &fixtures, shell).expect("loop verdict");
-            assert_eq!(result.core().verdict(), verdict, "{id} in {shell:?}");
+            assert_eq!(result.core.verdict(), verdict, "{id} in {shell:?}");
             if let Some(rule) = rule {
                 assert!(
                     result
-                        .core()
+                        .core
                         .policy_attributions()
                         .iter()
                         .any(|attribution| attribution.name() == rule),
@@ -194,7 +205,7 @@ fn conditional_constructs_keep_relative_writes_in_their_working_directory() {
                 for shell in [CommandShell::Bash, CommandShell::Zsh, CommandShell::Unknown] {
                     let result = decide_case_in_shell(&case, &fixtures, shell)
                         .unwrap_or_else(|error| panic!("{source} in {shell:?}: {error}"));
-                    assert_eq!(result.core().verdict(), verdict, "{source} in {shell:?}");
+                    assert_eq!(result.core.verdict(), verdict, "{source} in {shell:?}");
                 }
             }
         }
@@ -267,7 +278,7 @@ fn corpus_families_keep_their_reviewed_row_counts() {
         ("compound.jsonl", 340),
         ("database-services.jsonl", 363),
         ("database.jsonl", 519),
-        ("execution-flows.jsonl", 1159),
+        ("execution-flows.jsonl", 1198),
         ("filesystem.jsonl", 1532),
         ("git.jsonl", 1428),
         ("infrastructure.jsonl", 450),
@@ -279,7 +290,7 @@ fn corpus_families_keep_their_reviewed_row_counts() {
         ("project.jsonl", 44),
         ("registry.jsonl", 300),
         ("secrets.jsonl", 2081),
-        ("self-protection.jsonl", 1721),
+        ("self-protection.jsonl", 2108),
         ("shell-resolution.jsonl", 256),
         ("storage.jsonl", 223),
         ("threat-model.jsonl", 27),
@@ -433,17 +444,17 @@ fn named_adversarial_and_ordinary_workflow_families_are_pinned() {
         "git-remote-resource-delete.unknown-api-route-delegates",
         "git-remote-resource-delete.non-delete-api-method-delegates",
         "infra-iac-destroy.terraform-destroy",
-        "infra-iac-destroy.terraform-factory-delegates",
+        "infra-iac-destroy.terraform-factory-default",
         "infra-iac-destroy.terraform-cli-args-target-delegates",
         "infra-iac-destroy.saved-plan-delegates",
         "infra-iac-destroy.pulumi-destroy",
-        "infra-iac-destroy.pulumi-factory-delegates",
+        "infra-iac-destroy.pulumi-factory-default",
         "infra-iac-destroy.pulumi-target-delegates",
         "infra-iac-destroy.pulumi-preview-only-delegates",
         "infra-iac-destroy.aws-ec2-terminate",
         "infra-iac-destroy.az-resource-group",
         "infra-iac-destroy.railway-environment",
-        "infra-iac-destroy.factory-delegates",
+        "infra-iac-destroy.factory-default",
         "infra-iac-destroy.aws-eks-unknown-option",
         "infra-container-reset.podman-system-reset",
         "infra-container-reset.factory-default",
@@ -464,7 +475,7 @@ fn named_adversarial_and_ordinary_workflow_families_are_pinned() {
         "infra-k8s-delete.mixed-kinds",
         "infra-k8s-boundary.client-dry-run-delegates",
         "infra-k8s-boundary.filename-delegates",
-        "infra-k8s-boundary.path-override-delegates",
+        "infra-k8s-boundary.path-override",
         "storage-backup-destroy.borg-repository",
         "storage-backup-destroy.borg-factory-default",
         "storage-backup-destroy.restic-remove-all",
@@ -532,7 +543,7 @@ fn named_adversarial_and_ordinary_workflow_families_are_pinned() {
         "registry-unpublish.gem-owner-remove",
         "registry-unpublish.gem-owner-multiple",
         "registry-publish.npm",
-        "registry-publish.factory-delegates",
+        "registry-publish.factory-default",
         "registry-publish.twine",
         "registry-publish.python-twine",
         "registry-publish.dotnet-nuget",

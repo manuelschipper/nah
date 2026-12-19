@@ -10,6 +10,38 @@
   renders the engine plan through `commands/engine_plan_rendering.rs`.
 - Plan validation enters at `crates/effinterp-proto/src/validate.rs` (`validate_plan`), with contract tests in `crates/effinterp-proto/tests/suite/protocol.rs`.
 - Resource normalization enters at `crates/effinterp-proto/src/resource.rs` (`normalize_resource`), with contract tests in `crates/effinterp-proto/tests/suite/resource_algebra.rs`.
+- Created link target alternatives are walked by `follow_created_links` in
+  `crates/effinterp-engine/src/builder/path_identity.rs`. Keep a glob's suffix
+  on each target and each member attached to the effect that owns the
+  selection. The bridge observes and labels each `finite_members` selection.
+  Beyond the enumeration bound the engine marks `created_link_targets_unbounded`,
+  which the shipped filesystem and disclosure rules read. Executable source
+  selection visits the paths from `created_source_alternatives` under distinct
+  conditions. Archive-member observations use each extraction folder from
+  `archive_extractions` in `bridge/guard_host_facts/archives.rs`. The decision rows
+  are `fs-created-link-alternatives.*`.
+- Per-process paths (`/proc/self/root`, `/proc/self/cwd`, `/dev/fd`,
+  `/dev/stdin`, another process's `/proc/<pid>/root`) are read in one home,
+  `crates/effinterp-engine/src/process_paths.rs`
+  (`read_process_path_aliases`, `named_descriptor`, `is_per_process`,
+  `names_stdin_descriptor`), and only where the host has `/proc`
+  (`PlanBuilder::proc_filesystem_here`: Linux, WSL included). The builder
+  reads every filesystem effect's path through it
+  (`read_effect_process_aliases` in `builder/process_path_aliases.rs`;
+  another process's root records one effect per reading, each under its
+  own `Dispatch` arm), and so do `cd` and the source resolver
+  (`read_path_process_aliases`) and the shell's descriptor names
+  (`descriptor_path` in `shell/eval/redirection.rs`). `paths.rs` keeps a
+  spelling whose `..` climbs out of such a link unnormalized until then
+  (`climbs_process_link`). Its corpus rows are `fs-process-alias.*`.
+- Which causal interaction is an effect's own is stated by the plan: each
+  `resource_interaction` node names its effect (`EffectRef`), held one-to-one
+  by `validate/causality.rs` (`validate_interaction_owners`). Look it up with
+  `EffectInteractions` (`crates/effinterp-proto/src/effect_interactions.rs`)
+  or the node's `interaction_effect`, never by comparing the fields a node
+  copies. Only the searches for the carriers of a move's bytes
+  (`transfer_destinations` in the matcher, the move destinations in the
+  bridge's `content_flow.rs`) compare fields, on purpose.
 - Plan redaction enters at `crates/effinterp-proto/src/redacted.rs` (`redact_plan`,
   `validate_redacted`). `crates/effinterp-conformance/src/lib.rs` replays
   `effinterp/redacted-case/v1` cases, with vectors in `crates/effinterp-proto/fixtures/redacted-v1/`.
@@ -21,6 +53,35 @@
   `nah_observe::SourceAdmission` (a launched script is admitted anywhere);
   `effinterp-bench`'s `FixtureResolver` (`src/nah/corpus.rs`) mirrors it and
   changes with it.
+- Recursion an input can deepen shares one stack budget across execution
+  levels: `crates/effinterp-engine/src/nesting_budget.rs` (`NestingBudget`,
+  `NestingFrame`, held by the analysis `Budget`). The shell's `walk_items`,
+  each shell buffer (`analyze_buffer`), each function call
+  (`walk_function_body`), each other language's program
+  (`frontend::enter_execution_level`, from `frontend::run` and
+  `lang::analyze`) and the Python, JavaScript, Go, Java, PHP and Rust
+  walks (`enter_walk`, `GoWalker::enter_nesting_frame`, Java's
+  `walk_calls`, PHP's `exec`, Rust's `walk_expr_at_state`) take units while
+  on the stack, and with no room record a nesting-limit refusal
+  (`NESTING_BUDGET_STOP`; `frontend::record_walk_nesting_stop`). The Rust
+  and Java summary walks take units of the budget `Frontend::summarize`
+  receives: a dependency summary shares its analysis's
+  (`module_summaries_within_nesting` in `dependency_calls.rs`), and
+  `module_summaries` alone starts its own. A parse by a recursive-descent
+  parser with no bound of its own (`syn`, `gosyn`) is one
+  `NestingFrame::Parse` frame, sized before it runs by
+  `crates/effinterp-engine/src/lang/parse_stack.rs` (`rust_parse_units`,
+  `go_parse_units`) through `Frontend::parse_nesting`; a source with no
+  room is refused unparsed. The JS/TS and Ruby pre-scans
+  (`lang/depth.rs`) stop at the walk limit instead. Per-level
+  caps (`MAX_WALK_DEPTH`, `NEST_WALK_CAP`, `MAX_CALL_DEPTH`) multiply
+  across levels without it. A new recursive walker or execution level takes
+  units too, sized from its measured debug-build frame (`NestingFrame::units`).
+  `ANALYSIS_STACK_BYTES` is the stack a full budget needs; `nah` runs every
+  command on a thread of that size (`run_on_analysis_stack` in
+  `crates/nah-cli/src/dispatch.rs`), as do `effinterp-bench`'s invocation
+  workers, and `nesting::script_chain_stops_at_the_shared_nesting_budget`
+  holds the costliest chain to it.
 - A filesystem call can block without end, as on a File Provider folder
   whose provider does not answer. Every hook-path call into `nah-observe`
   therefore runs on the threads of `crates/nah-observe/src/bounded.rs` and is
@@ -43,9 +104,10 @@
   (`extracts_archive`) or some of (`extracts_from_archive`), renamed as
   `archive_member_components` says, which
   `crates/nah-observe/src/archive_members.rs` lists when
-  `archive_member_queries` asks); an unknown set reaches the program where
-  the host shows it installed (`installed_program_queries`, both in
-  `bridge/guard_host_facts.rs`);
+  `archive_member_queries` in `bridge/guard_host_facts/archives.rs` asks); an
+  unknown set reaches the program where the host shows it installed
+  (`installed_program_queries` in
+  `bridge/guard_host_facts/installed_programs.rs`);
   `annotate/listed_selection.rs`, the
   entries a selection reaches from a listing, the paths a delete's wildcard
   directories reach through the links it lists (`readings_through_links`),
@@ -55,7 +117,8 @@
   `label_propagation.rs` records), and `matched_entries_empty_the_folder`,
   whether a pattern matches some file and no entry holding files below it,
   so deleting its entries empties the folder (`takes_matched_entries_whole` in
-  `bridge/guard_host_facts.rs`, read by `machine/home-folder-modify`). In `bridge/`,
+  `bridge/guard_host_facts/observed_paths.rs`, read by
+  `machine/home-folder-modify`). In `bridge/`,
   `label_propagation.rs` propagates sensitivity, including to a moved
   file's destination, `moved_tree_delete.rs` adds a move's source to the
   reach of a later delete of where it landed (`reach_moved_sources`),
@@ -89,6 +152,17 @@
   re-reading effect attributes; `reads_through_links` has a twin over
   occurrences in `crates/effinterp-matcher/src/evaluate/byte_flow/state_transitions.rs`
   that must stay identical for filesystem reads.
+- The Windows registry is its own resource family (`reg`), never a
+  filesystem path: `ResourceIdentity::RegistryKey { hive, key, value }`
+  with `system.registry_write` and `system.registry_delete`. How a tool
+  spells a key (`HKCU`, `HKEY_CURRENT_USER`) is
+  `crates/effinterp-engine/src/models/system/registry_keys.rs`
+  (`registry_key`, `registry_key_resource`), read by the `reg` model
+  (`models/system/reg_command.rs`, including `.reg` files) and the
+  PowerShell registry provider (`lang/powershell/registry_provider.rs`).
+  `startup_registry_entry` in `crates/nah-proto/src/labels/host_integrity.rs`
+  is the one classifier of logon autorun keys, read by
+  `persistence/startup-item-add` through `QueryQualifier::StartupRegistryEntry`.
 - Startup code is what a write puts in a file a later program start runs: a
   user shell or PowerShell profile, or a `.pth` or `*customize.py` file in a
   Python site directory. `startup_file` in
@@ -114,8 +188,9 @@
 - A dependency a call adds is judged against the packages its project
   already has (`untrusted-code/lookalike-package`). The engine's
   package-manager model states an install's literal operands as
-  `requested_packages` (`requested_package_attrs` in
-  `crates/effinterp-engine/src/models/pkgmgr/package_install.rs`). uv's
+  `requested_packages` (`install_package_attrs` in
+  `crates/effinterp-engine/src/models/pkgmgr/package_install.rs`, using
+  `requested_package_attrs` in `models/pkgmgr.rs`). uv's
   declarative model gains them through `with_uv_requested_packages` in
   `pkgmgr/uv_install.rs`. An installer needs these attributes to be judged.
   `crates/nah-effinterp/src/bridge/lookalike_packages.rs` reads them and the
@@ -123,6 +198,23 @@
   `crates/nah-observe/src/installed_packages.rs` for the project's packages;
   `crates/nah-proto/src/labels/dependency.rs` owns names, manifests and the
   one `lookalike` test.
+- For package removals, `requested_packages` on deletion effects reaches
+  `package_manager_protection_tier` in
+  `crates/nah-effinterp/src/annotate/process_protection.rs`. It uses
+  `nah_package_spec` in `crates/nah-proto/src/labels.rs` to recognize Nah.
+- A read of Nah's own signing key (`~/.nah/nap.key`) is `self/nah-key-read`,
+  the one `self` rule an engine query decides, so it has no switch and holds
+  through every nap. The path is the `NahSigningKey` sensitivity
+  (`NAH_SIGNING_KEY_HOME_PATH` in `crates/nah-proto/src/labels/sensitivity.rs`;
+  a new key file goes there), the query is
+  `crates/nah-policy/src/flow_guards/nah_key_read.rs`, registered in
+  `self_guard_definitions`, and `takes_unlisted_nah_signing_key` in
+  `bridge/label_propagation.rs` reads a whole-folder read of `~/.nah` that no
+  complete listing settles. A read whose unresolved target a listing named
+  (`find ~/.nah | xargs cat`) has no path to label: `bridge/listed_key_reads.rs`
+  traces the target back to the listing (`listed_key_reads`, the
+  `ReadsListedSigningKey` qualifier), and `FindPrintedPaths` in the engine's
+  `models/find/find_printed_paths.rs` applies find's own tests. Its rows are `self-protection.*.signing-key-*`.
 - Nah crates name the engine's plan contract `nah_proto::effinterp_proto`; do
   not alias it. Each runtime adapter is entered as `<runtime>_adapter::run` in
   `crates/nah-cli/src/`, and its hook installation exposes
@@ -182,6 +274,40 @@
   (`GapCheck`) owns the rule for the bridge; in queries, `Coverage { of }`
   scopes a danger check's coverage to a bound effect, and
   `FlowAbsence::Conclusive` marks a route that is itself the excuse.
+  Execution assurance follows the same split. A named launch
+  (`ExecutionAssurance::Named`: `"$d/rm"`, a program word whose name alone
+  is fixed) keeps its model's request assurance and raises dangers; guard
+  selectors read it as `execution_assurance: named`, which also admits
+  `exact`. It never supports an excuse: excuse qualifiers require
+  `CausalPlanIndex::effect_program_identified`, and the bridge's excuse
+  facts `excuse_identity_established`, both over
+  `ExecutionGraph::identified_selections`.
+- Whether the program an effect's model describes is established, in any
+  domain, is decided in the engine where it applies the model
+  (`launch_identity_doubted` in `exec/program_identity.rs`): a spelled path
+  outside `effinterp_proto::standard_program_directory` or with a symbolic
+  directory, a PATH search left unresolved or never run because PATH holds
+  a value Nah cannot read, or one that certified a program outside those
+  directories. The launch and every
+  effect the model states, also through a wrapper it launches, then descend
+  from `UNESTABLISHED_IDENTITY_MODEL` (`unestablished_identity_effects`);
+  such a change joins the resource frontier instead of replacing it. The
+  bridge reads that marker, plus Nah's own path rule
+  (`labels::model_path_untrusted`), once, in
+  `crates/nah-effinterp/src/bridge/model_identity.rs`
+  (`model_identity_unestablished`). Such an effect raises the
+  `model-identity-unestablished` gap and every danger its model states;
+  every excuse refuses it (`GuardHostFacts::model_identity_established`),
+  and no change it makes retires an earlier state. The bridge's
+  `excuse_identity_established` and the policy qualifiers' `identified`
+  require both this and an identified launch chain. The unread answer of
+  the PATH search for a launch's program or one it starts, as
+  `PATH="$p" mv /etc /tmp` or a container's `mv` under `docker run -v`
+  leaves it, and the unread file a launch runs by its spelled path, as
+  `rsync -a remote:d/ tools/; ./tools/mv /etc /tmp` leaves it
+  (`Plan::boundary_doubts_program_of`), likewise doubt only which program
+  a name runs, so the bridge's danger checks (`GapCheck`) do not weigh
+  them.
 - Git discards use one loss check in `crates/nah-effinterp/src/bridge/git_loss.rs`
   (`git_discard_loses_nothing`, with Git state selection in
   `git_loss/discard_states.rs`). The qualifier
@@ -189,9 +315,10 @@
   `discard_loses_nothing` result both read it.
   `crates/nah-observe/src/git_state.rs` composes Git state observations, with
   restore checks in `git_state/restore.rs` and byte comparisons using
-  `hash-object --no-filters` in `git_state/working_copies.rs`. The CLI's
-  `work_discards.rs` matches discards the shipped parts did not name
-  (`with_unmatched`), each under the rule that is on for it.
+  `hash-object --no-filters` in `git_state/working_copies.rs`.
+  `crates/nah-policy/src/git_guards/work_discards.rs`
+  (`ShippedGuards::with_unmatched_git_discards`) matches discards the shipped
+  parts did not name, each under the rule that is on for it.
   `corpus/hook/git-discards.jsonl`
   checks real Git state through the hooks.
 - Session memory is `crates/nah-cli/src/session_memory.rs`, whose module
@@ -233,9 +360,10 @@
   home on a managed machine (`Ctx::account_home`). Per-user records
   (`audit.jsonl`, `sessions/`, `ignored-projects/`) and self-protection
   paths are found under the account home. A managed `live_state::load` reads
-  the rule switches and the nap only from the managed directory; the 1.x
-  import, user naps and pending import reports do not apply there. Only
-  root changes managed authority state: `dispatch::authorize_command` asks
+  the rule switches, the custom rule advice and the nap only from the
+  managed directory; the 1.x import, user naps and pending import reports do
+  not apply there. Only root changes managed authority state:
+  `dispatch::authorize_command` asks
   `crates/nah-cli/src/managed_authority.rs` (`require_managed_root`, codes
   `managed-not-root` and `managed-program-path-writable`) where a user
   install asks for an operator terminal, and every managed writer takes the
@@ -302,8 +430,10 @@
   Compaction and recovery never drop a record: they move it to an archive
   in `old_logs/` (bounded by `MAX_ARCHIVED_BYTES`), which `nah why`
   (`find_decision`) also reads. A message names a decision ID only when its
-  record was written (`DecideOutcome::recorded`, `delegated_failure_message`
-  in `hook_adapter.rs`).
+  record was written (`DecideOutcome::recorded`, `HookDecision::recorded_id`
+  in `hook_adapter.rs`). The hook's stderr diagnostic for an unrecorded
+  delegate is owned by `records::report_unrecorded_delegate` and relayed by
+  `commands/javascript_bridge.rs` for plugins.
   `tests/suite/audit.rs` covers the log end to end.
 - `effinterp-bench` has two verbs over a run record in `bench/runs/<id>/`:
   `measure` records it and prints its verdict, and `publish` makes it the
@@ -404,12 +534,23 @@
 - Subprocess models register in `crates/effinterp-engine/src/models/subprocess.rs`. Shell startup inputs, sudo target PATH, and SSH client commands have their own modules under `models/subprocess/`. The engine suite `subprocess_models` covers launch effects.
 - Wrapper models register in `crates/effinterp-engine/src/models/wrappers.rs` (`wrapper_models`), with command behavior under `models/wrappers/` and plan checks in the engine suites `wrapper_models` and `realms`.
 - System control models dispatch from `crates/effinterp-engine/src/models/system.rs` into `system/`. Plan tests live in the `system_models` engine suite and the `launchctl_*` tests in `runtime_selection`.
+  Windows services (`sc`, `net`) and scheduled tasks (`schtasks`) each emit
+  through one emitter, `emit_windows_service_change` in
+  `system/windows_services.rs` and `emit_scheduled_task_change` in
+  `system/scheduled_tasks.rs`; their cmdlets (`powershell_services.rs`,
+  `powershell_scheduled_tasks.rs`) are entered from the PowerShell walker's
+  `statement`, as `powershell_power` is.
 - For cloud CLI models, start at `crates/effinterp-engine/src/models/cloud/mod.rs`
   (`cloud_models`) for provider registration and `tests/suite/cloud_models.rs`
   for plan checks.
 - The shell frontend is `crates/effinterp-engine/src/shell/`: `mod.rs` holds
   the entry points (`analyze_shell`), limits and shared word values.
   Shell parsing starts at `parse.rs` (`parse_shell_items`) and dispatches in `parse/command_list.rs`.
+  zsh's alternate forms (`for x (a b) cmd`, `repeat`, `foreach`, brace and
+  short `if`/`while` bodies) parse only in `ShellDialect::Zsh`
+  (`parse/zsh_forms.rs`), which `analyze_buffer` picks when the script's
+  interpreter is zsh; a shell that may be zsh walks both readings as arms
+  (`parse_unresolved_shell_items`), and every other parse reads bash's grammar.
   `item_walk.rs` (`walk_items`) is the statement walker, dispatching to one
   module per construct (`pipeline_walk.rs`, `redirected_group_walk.rs`,
   `conditional_walk.rs`, and `loop_values.rs`, which walks each value a
@@ -437,23 +578,34 @@
   `dispatch_argv` (builtin, alias and function dispatch, deliberately one
   function), and each further question has its module (`function_call.rs`,
   `process_execution.rs`, `producer_wiring.rs`, `deferred_process.rs`,
-  `nested_shell_source.rs`, `obfuscated_command.rs`). What a capture's
+  `nested_shell_source.rs`, `obfuscated_command.rs`). Which file
+  `source NAME` or `. NAME` reads for a NAME without a slash is
+  `source_search.rs` (`searched_source`): each shell's order
+  (`SourceSearchOrder`; bash's from the POSIX mode and `sourcepath` states
+  its options may leave, `BashSourceSearch`), and every order of a shell
+  Nah cannot name, each file a reading takes followed in its own arm, a
+  reading that takes none keeping the caller's cwd and name tables. What a
+  capture's
   commands print is read in `command_substitution.rs` (`printed_source`),
   and a function call there or in a pipe prints what its body prints,
   read as if written at the call, up to any `return` (`function_output.rs`).
   A call whose output the reader cannot follow marks the capture's
   execution `function_output_unestablished`, which the program-output
   delete part (`delete_target_from_program_output`) reads as it reads an
-  unmodeled program's stdout. A model that knows the shape of what a
-  program prints, though not its bytes, says so in
-  `CommandModel::printed_shape` (`PrintedShape`): one path segment
+  unmodeled program's stdout. A model states its printed output in
+  `CommandModel::printed_shape` (`PrintedShape`): bounded literal lines
+  (`seq_printed_lines` in `models/registry/model.rs`), which a lone
+  capture in a for list walks as counted members (`literal_lines_capture`);
+  otherwise one path segment
   (`uname -m`, `date +%F`, `git rev-parse --short`), held as
   `ResourceExpr::printed_segment`, which
   `resolve_fs_word_with_cwd_on_platform` (`paths.rs`) reads as the glob with
   `*` in its place, so `rm -rf "build/$(uname -m)"` is judged as `build/*`;
   or a listing's entry names (`ls`), which a lone unquoted capture expands
   to as `*`. The capture trusts the shape only where the name runs that
-  program (`runs_named_program`). The same knowledge for a pipe is the
+  program (`runs_named_program`); exact lines require system selection
+  (`runs_literal_lines_program`) and the sole named launch
+  (`literal_lines_launch`). The same knowledge for a pipe is the
   `PrintedPaths` a model records (`ls`, `ls -d`, `git ls-files` in
   `models/git/git_listed_paths.rs`, `find`); `grep` passes some of them on
   (`filtered`), and `xargs` takes a listing's names in its own directory.
@@ -480,6 +632,15 @@
   For execution order at a syntax node, follow the Oxc visitor hooks in `js/ast_visit.rs` to their handlers and the engine's `tests/suite/js.rs`.
   The summary body walk in `js/summarize/summary_walk.rs` wires call edges, callback expansion and modeled effects.
   For JavaScript callee resolution, dynamic import callbacks, process inputs, and argument or return resources, start at `js/resolve.rs`.
+  A reference to a function- or block-scoped binding is answered by
+  `resolve/local_references.rs` (`bind_js_local_references`,
+  `JsLocalReference`): the module it holds (`const fs = require('fs')`
+  inside a function, arrow or method) or none, which no name-keyed map
+  overrides, in the walk (`callee_base_shadowed_locally`) and in summaries
+  (a member call on such a value is a `dynamic_target` edge). A `require`
+  some scope binds is never Node's (`bound_require_spans`), and summaries
+  read the same module-load classification as the walk
+  (`summary_module_loads`, `JsLoaderUse`).
 - JavaScript API effects enter at `model_js_api_call` in `js/model.rs`. See the engine's `tests/suite/js_models.rs` for invocation checks.
 - Argv launch planning starts at `analyze_exec` in `crates/effinterp-engine/src/exec.rs`. Its `exec/` modules own PATH search, executable scripts, and terminal delivery, covered by the engine suites `runtime_selection`, `invocation_sources`, and `subprocess_models`.
 - Runtime source selection (`resolve_execution_input`, `resolve_execution_search`) lives in
@@ -577,8 +738,9 @@ working state, destruction of recovery paths, raw credential exposure, or
 bypassing checks that prevent substantial loss.
 
 Ship it off when the same operation is routine legitimate work and its
-danger depends on context Nah cannot establish. Whole-stack teardown, for
-example, may be ordinary cleanup of a disposable environment.
+danger depends on context Nah cannot establish. Dropping a database or
+deleting a Kubernetes namespace, for example, may be ordinary reset of a
+local or development environment.
 
 Judge the interruption when the rule matches. Users who never invoke the
 affected operation are not a reason to ship it off. Conversely, severity
@@ -599,7 +761,10 @@ the `self` guard record holds their step, which is an injection step.
 `block_message` in `crates/nah-cli/src/hook_adapter.rs` gives the stop step
 whenever any blocking rule is an injection or `self` rule, and otherwise
 the leading rule's step. A step is advice only: never a spelling or route
-that gets around the rule.
+that gets around the rule. The operator's own text for a rule
+(`crates/nah-cli/src/rule_advice.rs`, `CustomRuleAdvice`) takes the place of
+its step and changes neither which step leads nor any verdict, so a problem
+with it is a warning, never an evaluation failure.
 
 ### Granularity
 
@@ -638,6 +803,10 @@ field.
 Each single-call example names a corpus row and each session example names
 a replay fixture. `crates/nah-corpus/tests/suite/guard_knowledge.rs` checks
 their rule attributions.
+Intent presets live in `crates/nah-cli/guards/presets.toml`, loaded and
+validated against `OFF_BY_DEFAULT` by `crates/nah-cli/src/guard_presets.rs`,
+and feed `nah guards`, `nah guards preset`, the TUI presets overlay,
+`nah docs guards`, and `docs/guard-reference.md`.
 
 ## Learn the tool, not the spelling
 

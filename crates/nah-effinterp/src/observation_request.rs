@@ -9,7 +9,7 @@ use nah_proto::observation::{ObservationQuery, ObservationRequest, SymlinkTraver
 use nah_proto::tool::CallSite;
 
 pub(crate) const CWD_KEY: &str = "effinterp-cwd";
-const ROOTS_KEY: &str = "effinterp-roots";
+pub(crate) const ROOTS_KEY: &str = "effinterp-roots";
 const SEARCH_PATH_KEY: &str = "effinterp-search-path";
 const SEARCH_PATHEXT_KEY: &str = "effinterp-search-pathext";
 const SEARCH_CURRENT_DIR_KEY: &str = "effinterp-search-current-directory";
@@ -85,37 +85,20 @@ pub fn plan_observation_request(plan: &Plan, call_site: &CallSite) -> Observatio
     }
     // An executed path whose arguments would change nah's own state is
     // identified through its host observation (`annotate::executed_identity`).
-    // One the engine found no path for is identified by its PATH search, which
-    // needs the PATH the call inherits. Windows additionally needs PATHEXT
-    // for shells that search extensions. A command
-    // delivered to another terminal runs on that session's PATH, which this
-    // call's does not describe; the engine reads the session's then-unknown
-    // PATH as an unresolvable search that would hide what the delivered
-    // command runs.
-    let delivers_to_terminal = plan.effects.iter().any(|effect| {
-        effect.attributes.get("delivery") == Some(&AttrValue::String("terminal".into()))
-    });
-    let windows = nah_proto::ctx::AbsolutePath::new(
-        nah_proto::ctx::Platform::Windows,
-        call_site.requested_cwd().as_str(),
-    )
-    .is_ok();
-    let mut search_path = false;
-    let mut search_extensions = false;
     let mut identifies_path = false;
     for effect in &plan.effects {
-        let bare = bare_host_command(effect);
-        let cache_only = effect.attributes.get("cache_query_path") == Some(&AttrValue::Bool(true));
-        // Keep ambient PATH requests scoped as on POSIX. A cache-only
-        // lookup still needs Windows extension evidence for its own search.
-        search_extensions |= windows && bare && cache_only;
-        match nah_control_executable(plan, effect) {
-            Some(Some(path)) => {
-                paths.entry(path.to_owned()).or_default();
-                identifies_path = true;
+        if let Some(members) = process_members(effect) {
+            let mut selected = effect.clone();
+            for member in members {
+                selected.resource = member.clone();
+                if let Some(Some(path)) = nah_control_executable(plan, &selected) {
+                    paths.entry(path.to_owned()).or_default();
+                    identifies_path = true;
+                }
             }
-            Some(None) => search_path = true,
-            None => search_path |= unmodeled_bare_command(plan, effect),
+        } else if let Some(Some(path)) = nah_control_executable(plan, effect) {
+            paths.entry(path.to_owned()).or_default();
+            identifies_path = true;
         }
     }
     // A copy puts Nah on such a path only when it lands, which takes an
@@ -136,6 +119,9 @@ pub fn plan_observation_request(plan: &Plan, call_site: &CallSite) -> Observatio
             }
         }
     }
+    for path in crate::bridge::fresh_copy::fresh_copy_observation_paths(plan) {
+        paths.entry(path).or_default();
+    }
     let mut queries = vec![
         ObservationQuery::Cwd {
             key: CWD_KEY.into(),
@@ -146,24 +132,13 @@ pub fn plan_observation_request(plan: &Plan, call_site: &CallSite) -> Observatio
             cwd_key: CWD_KEY.into(),
         },
     ];
-    if search_path && !delivers_to_terminal {
-        queries.push(ObservationQuery::Env {
-            key: SEARCH_PATH_KEY.into(),
-            name: "PATH".into(),
-        });
-    }
-    // A cache query keeps its PATH scoped to that launch, but its Windows
-    // executable search still needs the actual extension order.
-    if windows && (search_path || search_extensions) && !delivers_to_terminal {
-        queries.push(ObservationQuery::Env {
-            key: SEARCH_PATHEXT_KEY.into(),
-            name: "PATHEXT".into(),
-        });
-        queries.push(ObservationQuery::Env {
-            key: SEARCH_CURRENT_DIR_KEY.into(),
-            name: "NoDefaultCurrentDirectoryInExePath".into(),
-        });
-    }
+    queries.extend(search_path_env_queries(
+        &plan.effects,
+        &plan.boundaries,
+        &plan.provenance,
+        &plan.execution_graph.nodes,
+        call_site,
+    ));
     for (index, (requested, (inspect_descendants, follow_links, moved, wildcard_delete))) in
         paths.into_iter().enumerate()
     {
@@ -293,12 +268,83 @@ pub(crate) fn opens_through_links(
         || writes_through_links(effect, resource)
 }
 
+/// Environment queries (`PATH`, and on Windows `PATHEXT` and
+/// `NoDefaultCurrentDirectoryInExePath`) needed to resolve bare host commands
+/// that lack a known path: nah-control launches, unmodeled bare commands, and
+/// Windows cache-only lookups. A command delivered to another terminal runs on
+/// that session's PATH, which this call's does not describe; the engine reads
+/// the session's then-unknown PATH as an unresolvable search that would hide
+/// what the delivered command runs.
+pub(crate) fn search_path_env_queries(
+    effects: &[effinterp_proto::Effect],
+    boundaries: &[effinterp_proto::Boundary],
+    provenance: &[effinterp_proto::ProvenanceNode],
+    execution_nodes: &[effinterp_proto::ExecutionNode],
+    call_site: &CallSite,
+) -> Vec<ObservationQuery> {
+    let delivers_to_terminal = effects.iter().any(|effect| {
+        effect.attributes.get("delivery") == Some(&AttrValue::String("terminal".into()))
+    });
+    let windows = nah_proto::ctx::AbsolutePath::new(
+        nah_proto::ctx::Platform::Windows,
+        call_site.requested_cwd().as_str(),
+    )
+    .is_ok();
+    let mut search_path = false;
+    let mut search_extensions = false;
+    for effect in effects {
+        let bare = bare_host_command(effect);
+        let cache_only = effect.attributes.get("cache_query_path") == Some(&AttrValue::Bool(true));
+        // Keep ambient PATH requests scoped as on POSIX. A cache-only
+        // lookup still needs Windows extension evidence for its own search.
+        search_extensions |= windows && bare && cache_only;
+        match nah_control_executable_from_parts(
+            effects,
+            boundaries,
+            provenance,
+            execution_nodes,
+            effect,
+        ) {
+            Some(Some(_)) => {}
+            Some(None) => search_path = true,
+            None => search_path |= unmodeled_bare_command(boundaries, effect),
+        }
+    }
+    let mut queries = Vec::new();
+    if search_path && !delivers_to_terminal {
+        queries.push(ObservationQuery::Env {
+            key: SEARCH_PATH_KEY.into(),
+            name: "PATH".into(),
+        });
+    }
+    // A cache query keeps its PATH scoped to that launch, but its Windows
+    // executable search still needs the actual extension order.
+    if windows && (search_path || search_extensions) && !delivers_to_terminal {
+        queries.push(ObservationQuery::Env {
+            key: SEARCH_PATHEXT_KEY.into(),
+            name: "PATHEXT".into(),
+        });
+        queries.push(ObservationQuery::Env {
+            key: SEARCH_CURRENT_DIR_KEY.into(),
+            name: "NoDefaultCurrentDirectoryInExePath".into(),
+        });
+    }
+    queries
+}
+
 /// Whether a move states `effect` for what it moves: the same execution
 /// states a `filesystem.move` of the same resource. A move's read is its copy
 /// half and its delete the removal of what it moved away, so either takes a
 /// link, and a directory's contents, as the move does.
 pub(crate) fn stated_by_move(plan: &Plan, effect: &effinterp_proto::Effect) -> bool {
-    plan.effects.iter().any(|moved| {
+    stated_by_move_in_effects(&plan.effects, effect)
+}
+
+pub(crate) fn stated_by_move_in_effects(
+    effects: &[effinterp_proto::Effect],
+    effect: &effinterp_proto::Effect,
+) -> bool {
+    effects.iter().any(|moved| {
         moved.operation.as_str() == "filesystem.move"
             && moved.execution == effect.execution
             && moved.resource == effect.resource
@@ -334,6 +380,22 @@ fn nah_control_executable<'a>(
     plan: &Plan,
     effect: &'a effinterp_proto::Effect,
 ) -> Option<Option<&'a str>> {
+    nah_control_executable_from_parts(
+        &plan.effects,
+        &plan.boundaries,
+        &plan.provenance,
+        &plan.execution_graph.nodes,
+        effect,
+    )
+}
+
+fn nah_control_executable_from_parts<'a>(
+    effects: &[effinterp_proto::Effect],
+    boundaries: &[effinterp_proto::Boundary],
+    provenance: &[effinterp_proto::ProvenanceNode],
+    execution_nodes: &[effinterp_proto::ExecutionNode],
+    effect: &'a effinterp_proto::Effect,
+) -> Option<Option<&'a str>> {
     let ResourceExpr::Concrete {
         identity: ResourceIdentity::Process { path, argv, .. },
     } = &effect.resource
@@ -341,8 +403,7 @@ fn nah_control_executable<'a>(
         return None;
     };
     let argv = if argv.is_empty() {
-        plan.execution_graph
-            .nodes
+        execution_nodes
             .get(effect.execution.0 as usize)
             .map(|node| node.argv.as_slice())
             .unwrap_or_default()
@@ -354,7 +415,10 @@ fn nah_control_executable<'a>(
         && argv
             .iter()
             .all(|argument| matches!(argument, ResourceExpr::Literal { .. }))
-        && crate::annotate::process_protection::nah_control(plan, effect, argv).is_some())
+        && crate::annotate::process_protection::nah_control_from_parts(
+            effects, boundaries, provenance, effect, argv,
+        )
+        .is_some())
     .then_some(path.as_deref())
 }
 
@@ -372,10 +436,13 @@ fn bare_host_command(effect: &effinterp_proto::Effect) -> bool {
 /// script found there as it would `./script`; without PATH the name stays
 /// unmodeled.
 /// Reads only the launch's own boundary, to ask for the evidence a danger check needs.
-fn unmodeled_bare_command(plan: &Plan, effect: &effinterp_proto::Effect) -> bool {
+fn unmodeled_bare_command(
+    boundaries: &[effinterp_proto::Boundary],
+    effect: &effinterp_proto::Effect,
+) -> bool {
     bare_host_command(effect)
         && effect.attributes.get("cache_query_path") != Some(&AttrValue::Bool(true))
-        && plan.boundaries.iter().any(|boundary| {
+        && boundaries.iter().any(|boundary| {
             boundary.reason == effinterp_proto::BoundaryReason::UNMODELED_COMMAND
                 && boundary
                     .provenance
@@ -464,21 +531,46 @@ fn pattern_observation_bound(glob: &str) -> Option<(Cow<'_, str>, &str)> {
     Some((bound, &glob[end..]))
 }
 
-/// A finite path union retains each member without choosing an alternative.
+/// A finite filesystem selection retains each path or pattern alternative.
+/// A subtree selects its root and descendants together.
 pub(crate) fn finite_members(resource: &ResourceExpr) -> Option<&[ResourceExpr]> {
     let ResourceExpr::Union { alternatives } = resource else {
         return None;
     };
     (!alternatives.is_empty()
+        && subtree_root(resource).is_none()
         && alternatives.iter().all(|member| {
             matches!(
                 member,
                 ResourceExpr::Concrete {
                     identity: ResourceIdentity::FsPath { .. }
+                } | ResourceExpr::Pattern {
+                    pattern: effinterp_proto::ResourcePattern::FsPath { .. }
                 }
             )
         }))
     .then_some(alternatives)
+}
+
+/// Executable identities an explicit launch can select through created links.
+pub(crate) fn process_members(effect: &effinterp_proto::Effect) -> Option<&[ResourceExpr]> {
+    if effect.operation.as_str() != "process.exec" || !effect.realm.is_host() {
+        return None;
+    }
+    let ResourceExpr::Union { alternatives } = &effect.resource else {
+        return None;
+    };
+    alternatives
+        .iter()
+        .all(|member| {
+            matches!(
+                member,
+                ResourceExpr::Concrete {
+                    identity: ResourceIdentity::Process { path: Some(_), .. },
+                }
+            )
+        })
+        .then_some(alternatives)
 }
 
 /// What a filesystem selection's producer says it leaves out: the narrowing of
@@ -515,9 +607,16 @@ pub(crate) fn named_subset_reading(resource: &ResourceExpr, glob: &str) -> Optio
 /// holds any entry, so a directory's contents stay where they are. The
 /// removal a move states for what it moved away carries them with it.
 pub(crate) fn removes_entries_only(plan: &Plan, effect: &effinterp_proto::Effect) -> bool {
+    removes_entries_only_in_effects(&plan.effects, effect)
+}
+
+fn removes_entries_only_in_effects(
+    effects: &[effinterp_proto::Effect],
+    effect: &effinterp_proto::Effect,
+) -> bool {
     effect.operation.as_str() == "filesystem.delete"
         && effect.attributes.get("recursive") != Some(&AttrValue::Bool(true))
-        && !stated_by_move(plan, effect)
+        && !stated_by_move_in_effects(effects, effect)
 }
 
 /// Whether an effect on a root-wide selection takes the root's whole tree.
@@ -526,8 +625,15 @@ pub(crate) fn removes_entries_only(plan: &Plan, effect: &effinterp_proto::Effect
 /// selection leaves regular files out (`find . -type d -exec rm -f {} +`,
 /// `find . -type d -exec truncate -s 0 {} +`).
 pub(crate) fn subtree_reached_whole(plan: &Plan, effect: &effinterp_proto::Effect) -> bool {
+    subtree_reached_whole_in_effects(&plan.effects, effect)
+}
+
+pub(crate) fn subtree_reached_whole_in_effects(
+    effects: &[effinterp_proto::Effect],
+    effect: &effinterp_proto::Effect,
+) -> bool {
     subtree_root(&effect.resource).is_some()
-        && !((removes_entries_only(plan, effect)
+        && !((removes_entries_only_in_effects(effects, effect)
             || effect.operation.as_str() == "filesystem.write")
             && selection_narrowing(&effect.resource).is_some_and(|narrowing| {
                 !narrowing.kinds.is_empty()

@@ -1,8 +1,6 @@
 //! Limit refusals and active-node cycles record a widened execution in
 //! the graph before the transition can enter a new frame.
 
-use std::collections::BTreeMap;
-
 use effinterp_proto::{
     Boundary, BoundaryClass, BoundaryReason, BoundaryRef, BoundaryScope, CoverageLevel, Domain,
     ExecutionAssurance, ExecutionEdgeKind, ExecutionNode, ExecutionNodeRef, ExecutionRealm,
@@ -11,6 +9,7 @@ use effinterp_proto::{
 
 use super::{EnvironmentInheritance, Nest, ResolvedTransition, Transition, word_resource};
 use crate::builder::{KNOWN_DOMAINS, PlanBuilder};
+use crate::lang::process_growth::{ProcessGrowth, ProcessGrowthSource, state_process_growth};
 use crate::nest::Charge;
 use crate::word::Word;
 
@@ -242,32 +241,19 @@ impl Nest<'_> {
                     && crate::shell::literal_child_shell_self_launch(&source, &origin, cwd)
             });
         if self_launch {
-            builder.effect(effinterp_proto::Effect {
-                request_assurance: effinterp_proto::RequestAssurance::Conservative,
-                id: Default::default(),
-                operation: effinterp_proto::Operation::new("process.code_execution"),
-                resource: ResourceExpr::Concrete {
-                    identity: crate::paths::process_identity_with_cwd(
+            state_process_growth(
+                builder,
+                ProcessGrowth {
+                    process: crate::paths::process_identity_with_cwd(
                         &[crate::word::Word::literal("sh")],
                         transition.cwd.clone(),
                     ),
+                    realm: transition.realm.clone(),
+                    source: ProcessGrowthSource::Loop,
+                    grows: true,
                 },
-                attributes: BTreeMap::from([
-                    (
-                        "source".into(),
-                        effinterp_proto::AttrValue::String("loop".into()),
-                    ),
-                    (
-                        "process_growth".into(),
-                        effinterp_proto::AttrValue::String("unbounded_background_recursion".into()),
-                    ),
-                ]),
-                modality: effinterp_proto::Modality::May,
-                realm: transition.realm.clone(),
-                condition: None,
-                execution: effinterp_proto::ExecutionNodeRef(0),
-                provenance: provenance.to_vec(),
-            });
+                provenance.to_vec(),
+            );
         }
         builder.execution_edge(target, transition.kind, true, provenance);
         degrade_nested(builder);
@@ -352,6 +338,7 @@ fn execution_node(
         mounts: transition.mounts,
         source_span: builder.source_span(provenance),
         realm: transition.realm,
+        process_table: transition.process_table,
         assurance: transition.assurance,
         evidence,
         input: transition.origin.as_ref().and_then(|path| {

@@ -26,11 +26,10 @@ struct CpuStop {
 }
 
 impl CpuStop {
-    /// Whether the clock, less the `excluded` time no deadline of the budget
-    /// counts, has reached the stop.
-    fn reached(&self, excluded: std::time::Duration) -> bool {
-        // A clock that stops answering mid-run leaves the wall ceiling in charge.
-        (self.clock)().is_some_and(|now| now.saturating_sub(excluded) >= self.stop_at)
+    /// Whether the clock `reading`, less the `excluded` time no deadline of
+    /// the budget counts, has reached the stop.
+    fn reached(&self, reading: std::time::Duration, excluded: std::time::Duration) -> bool {
+        reading.saturating_sub(excluded) >= self.stop_at
     }
 }
 
@@ -249,11 +248,27 @@ impl InvocationDeadline {
             .store(true, std::sync::atomic::Ordering::Relaxed);
     }
 
+    /// Checked at every step the analysis charges, so it reads the budget's
+    /// clock once: a CPU clock reading can cost a system call.
     pub fn expired(&self) -> bool {
-        let (excluded, wall_excluded) = self.excluded();
-        if std::time::Instant::now() >= self.stop_at + wall_excluded
-            || self.cpu.as_ref().is_some_and(|cpu| cpu.reached(excluded))
-        {
+        let reached = match self.cpu {
+            Some(cpu) => {
+                let reading = (cpu.clock)();
+                let excluded = self
+                    .family
+                    .excluded(reading.unwrap_or_else(|| self.family.origin.elapsed()));
+                // A CPU budget's wall stop is the hook's ceiling, which
+                // excluded time never moves. A clock that stops answering
+                // mid-run leaves that ceiling in charge.
+                std::time::Instant::now() >= self.stop_at
+                    || reading.is_some_and(|reading| cpu.reached(reading, excluded))
+            }
+            None => {
+                std::time::Instant::now()
+                    >= self.stop_at + self.family.excluded(self.family.origin.elapsed())
+            }
+        };
+        if reached {
             self.expire();
         }
         self.expired.load(std::sync::atomic::Ordering::Relaxed)
@@ -557,6 +572,9 @@ fn identity_bytes(identity: &ResourceIdentity) -> u64 {
             scheduler.len() as u64 + optional_text_bytes(owner)
         }
         ResourceIdentity::BlockDevice { device } => device.len() as u64,
+        ResourceIdentity::RegistryKey { key, value, .. } => {
+            key.len() as u64 + optional_text_bytes(value)
+        }
         ResourceIdentity::KubernetesResource {
             api_group, kind, ..
         } => {

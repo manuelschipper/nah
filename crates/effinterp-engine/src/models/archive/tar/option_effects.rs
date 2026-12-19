@@ -26,11 +26,23 @@ pub(super) struct TarOptionFiles {
 }
 
 impl TarArguments {
-    pub(super) fn change_directory(&mut self, (index, value): Operand, option: bool) {
-        self.member_cwd = Some(super::super::extraction::extraction_directory(
-            &value,
-            self.member_cwd.take(),
-        ));
+    pub(super) fn change_directory(
+        &mut self,
+        (builder, ctx, model_node): (&mut PlanBuilder, &InvocationCtx, ProvenanceRef),
+        (index, value): Operand,
+        option: bool,
+    ) {
+        // The first -C is spelled from the working directory; each later
+        // relative one from the folder before it.
+        let base = if self.directories.is_empty() {
+            super::super::extraction::ExtractionBase::WorkingDirectory
+        } else {
+            super::super::extraction::ExtractionBase::Folder(self.member_cwd.take())
+        };
+        let folder =
+            super::super::extraction::extraction_directory(builder, ctx, model_node, &value, base);
+        self.member_cwd = Some(folder.resource);
+        self.member_cwd_unwalked = folder.unwalked;
         self.directories.push((index, value.clone(), option));
         self.directory = Some((index, value));
     }
@@ -69,7 +81,8 @@ impl TarArguments {
                 self.mode = Some(mode);
                 self.mode_source = Some((index, name.into()));
             }
-            Action::Silent | Action::Compression => {}
+            Action::Silent => {}
+            Action::Compression => self.decompresses = true,
             Action::Archive => {
                 if self.dialect == TarDialect::Bsd {
                     self.archives.clear();
@@ -91,7 +104,7 @@ impl TarArguments {
                     );
                     return false;
                 }
-                self.change_directory(value, true);
+                self.change_directory((builder, ctx, model_node), value, true);
             }
             Action::MemberList => {
                 if self.dialect == TarDialect::Bsd && !self.member_lists.is_empty() {
@@ -188,6 +201,7 @@ impl TarArguments {
             }
             Action::Compressor | Action::VolumeScript => {
                 self.binding_shape_known = false;
+                self.decompresses |= matches!(action, Action::Compressor);
                 let key = if matches!(action, Action::Compressor) {
                     'I'
                 } else {
@@ -448,6 +462,7 @@ impl TarArguments {
                             filesystem_glob(
                                 &format!("**/{}", escape_fs_glob_path(path)),
                                 Some(root),
+                                ctx.nest.path_platform,
                             )
                         } else {
                             resolve_fs_word_with_cwd(file, Some(root))

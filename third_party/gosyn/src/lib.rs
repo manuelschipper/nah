@@ -16,7 +16,8 @@ use token::Token;
 ///
 /// `start..end` is a half-open range whose offsets are measured in Unicode
 /// scalar values, the same coordinate system used by positions in [`ast`].
-/// Scanner-inserted semicolons are omitted because they have no source range.
+/// [`tokenize_source`] omits scanner-inserted semicolons, which have no
+/// source range; [`tokens_as_parsed`] keeps them with `start == end`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct LexicalToken {
     pub start: usize,
@@ -29,6 +30,24 @@ pub struct LexicalToken {
 /// Whitespace and scanner-inserted semicolons are not returned.
 pub fn tokenize_source<S: AsRef<str>>(source: S) -> anyhow::Result<Vec<LexicalToken>> {
     scanner::Scanner::from(source).tokenize()
+}
+
+/// The tokens the parser reads from Go source, in order, up to the first
+/// lexical error: comments included, and each semicolon the scanner inserts
+/// at a line break as a token with an empty range (`start == end`).
+///
+/// Local addition to the vendored crate. The parser scans lazily, so it reads
+/// (and may recurse through) every one of these before it meets the error;
+/// a caller sizing the parser's recursion reads this stream, not
+/// [`tokenize_source`], which drops inserted semicolons and fails whole.
+pub fn tokens_as_parsed<S: AsRef<str>>(source: S) -> Vec<LexicalToken> {
+    let mut scanner = scanner::Scanner::from(source);
+    let mut tokens = Vec::new();
+    while let Ok(Some((start, token))) = scanner.next_token() {
+        let end = scanner.position();
+        tokens.push(LexicalToken { start, end, token });
+    }
+    tokens
 }
 
 /// parse source code to `ast::File`

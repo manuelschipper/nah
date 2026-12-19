@@ -15,6 +15,7 @@ use crate::dispatch::decide_live_for_runtime;
 use crate::nap::NapMode;
 use crate::pipeline::{DecisionResult, decide_supplied};
 use crate::records::verdict_name;
+use crate::rule_advice::CustomRuleAdvice;
 use crate::runtime::Runtime;
 use crate::session_memory;
 use crate::supplied_state::{ContextFixture, ObservationFixture};
@@ -36,14 +37,33 @@ impl From<String> for TestError {
     }
 }
 
+/// One dry run's decision and what its report shows beside it.
+struct DryRun {
+    result: DecisionResult,
+    /// The session memory rule that decided the call.
+    session_rule: Option<&'static str>,
+    import_reports: Vec<String>,
+    custom_advice: CustomRuleAdvice,
+}
+
 pub(crate) fn test_command(args: &TestArgs) -> Result<(String, Vec<String>), TestError> {
     if let Some(path) = &args.session {
         let text = std::fs::read_to_string(path)
             .map_err(|error| format!("session file {} is unreadable: {error}", path.display()))?;
         return Ok((crate::session_replay::replay(&text)?, Vec::new()));
     }
-    let (result, session_rule, import_reports) = if let Some(platform) = args.platform {
-        (decide_stand_in(args, platform.into())?, None, Vec::new())
+    let DryRun {
+        result,
+        session_rule,
+        import_reports,
+        custom_advice,
+    } = if let Some(platform) = args.platform {
+        DryRun {
+            result: decide_stand_in(args, platform.into())?,
+            session_rule: None,
+            import_reports: Vec::new(),
+            custom_advice: CustomRuleAdvice::default(),
+        }
     } else {
         decide_live_test(args)?
     };
@@ -55,6 +75,7 @@ pub(crate) fn test_command(args: &TestArgs) -> Result<(String, Vec<String>), Tes
             warnings.push(report);
         }
     }
+    let failures = result.check_failures();
     if args.json {
         let value = serde_json::json!({
             "schema": "nah/test/v3",
@@ -62,11 +83,7 @@ pub(crate) fn test_command(args: &TestArgs) -> Result<(String, Vec<String>), Tes
             "producer": result.evidence_provenance().map(|provenance| provenance.producer.as_str()),
             "decision": result.core(),
             "session_rule": session_rule,
-            "failures": result.failures().iter().map(|failure| serde_json::json!({
-                "source": failure.source(),
-                "component": failure.component(),
-                "code": failure.code(),
-            })).collect::<Vec<_>>(),
+            "failures": failures,
             "plan": plan,
         });
         let output = serde_json::to_string_pretty(&value)
@@ -93,6 +110,7 @@ pub(crate) fn test_command(args: &TestArgs) -> Result<(String, Vec<String>), Tes
             crate::hook_adapter::block_message_with_posture(
                 result.core().reason(),
                 result.core().policy_attributions(),
+                &custom_advice,
                 Ok(None),
                 &crate::operator_hint::OperatorHint::Bare,
             )
@@ -100,6 +118,7 @@ pub(crate) fn test_command(args: &TestArgs) -> Result<(String, Vec<String>), Tes
         Verdict::Block => crate::hook_adapter::block_message(
             result.core().reason(),
             result.core().policy_attributions(),
+            &custom_advice,
         ),
         Verdict::Delegate => result.core().reason().to_owned(),
     };
@@ -118,15 +137,13 @@ pub(crate) fn test_command(args: &TestArgs) -> Result<(String, Vec<String>), Tes
         )
         .expect("writing to a string succeeds");
     }
-    if !result.failures().is_empty() {
+    if !failures.is_empty() {
         writeln!(output, "failures:").expect("writing to a string succeeds");
-        for failure in result.failures() {
+        for failure in &failures {
             writeln!(
                 output,
                 "- {}/{}/{}",
-                failure.source(),
-                failure.component(),
-                failure.code()
+                failure.source, failure.component, failure.code
             )
             .expect("writing to a string succeeds");
         }
@@ -150,15 +167,17 @@ fn decide_stand_in(args: &TestArgs, platform: Platform) -> Result<DecisionResult
         Platform::Windows => r"C:\workspace\project",
         Platform::Macos | Platform::Linux => "/workspace/project",
     };
-    let (runtime, inputs, code) = test_tool_call(args, cwd.into(), platform)?;
+    let (runtime, inputs, code) = test_tool_call(args, cwd.into(), platform, ctx.home())?;
     let mut result = None;
     for input in inputs {
         let observations = ObservationFixture::stand_in(&ctx, input.cwd().into());
-        let input = input.with_shell(
-            runtime.command_shell(platform == Platform::Windows, |name| {
-                observations.declared_env(name).flatten().map(str::to_owned)
-            }),
-        );
+        let input = input
+            .with_shell(
+                runtime.command_shell(platform == Platform::Windows, |name| {
+                    observations.declared_env(name).flatten().map(str::to_owned)
+                }),
+            )
+            .with_tool_path_expansion(runtime.tool_path_expansion());
         let sources = observations.sources(ctx.home())?;
         let decided = decide_supplied(
             &input,
@@ -179,15 +198,14 @@ fn decide_stand_in(args: &TestArgs, platform: Platform) -> Result<DecisionResult
     Ok(result.expect("a tool call lowers to at least one call"))
 }
 
-fn decide_live_test(
-    args: &TestArgs,
-) -> Result<(DecisionResult, Option<&'static str>, Vec<String>), TestError> {
+fn decide_live_test(args: &TestArgs) -> Result<DryRun, TestError> {
     let cwd = std::env::current_dir()
         .ok()
         .and_then(|path| path.to_str().map(str::to_owned))
         .ok_or_else(|| "current directory is unavailable".to_owned())?;
-    let (runtime, inputs, code) = test_tool_call(args, cwd, live_state::host_platform())?;
     let state = live_state::load().map_err(|error| format!("context failed: {error}"))?;
+    let (runtime, inputs, code) =
+        test_tool_call(args, cwd, live_state::host_platform(), state.ctx.home())?;
     // A runtime's batch lowers to one call per operation and its hook blocks
     // on the first that blocks, so that call's decision is the one shown.
     // The hook applies session memory to every call it follows, the first of
@@ -223,8 +241,12 @@ fn decide_live_test(
             break;
         }
     }
-    let result = result.expect("a tool call lowers to at least one call");
-    Ok((result, session_rule, state.import_reports))
+    Ok(DryRun {
+        result: result.expect("a tool call lowers to at least one call"),
+        session_rule,
+        import_reports: state.import_reports,
+        custom_advice: state.custom_advice,
+    })
 }
 
 /// The runtime whose hook this input stands for, and the tool calls that hook
@@ -235,6 +257,7 @@ fn test_tool_call(
     args: &TestArgs,
     cwd: String,
     platform: Platform,
+    home: &AbsolutePath,
 ) -> Result<(Runtime, Vec<ToolCallInput>, Option<CodeInput>), TestError> {
     let runtime = args.runtime.unwrap_or(Runtime::Claude);
     if let Some(command) = &args.command {
@@ -246,7 +269,10 @@ fn test_tool_call(
             None,
         )
         .map_err(|error| format!("invalid test input: {error}"))?;
-        return Ok((runtime, vec![input], None));
+        let code = (runtime == Runtime::Codex)
+            .then(|| codex_adapter::windows_shell_code(&input, platform))
+            .flatten();
+        return Ok((runtime, vec![input], code));
     }
     if let Some(tool) = &args.tool {
         let arguments = match (&args.args_json, &args.args_file) {
@@ -264,7 +290,7 @@ fn test_tool_call(
                 runtime.cli_name()
             )));
         }
-        let (input, code) = runtime_tool_call(runtime, tool, arguments, &cwd, platform)
+        let (input, code) = runtime_tool_call(runtime, tool, arguments, &cwd, platform, home)
             .map_err(|error| format!("{} rejects this tool call: {error}", runtime.cli_name()))?;
         return Ok((runtime, input, code));
     }
@@ -325,6 +351,7 @@ pub(crate) fn runtime_tool_call(
     arguments: Value,
     cwd: &str,
     platform: Platform,
+    home: &AbsolutePath,
 ) -> Result<(Vec<ToolCallInput>, Option<CodeInput>), String> {
     let without_code = |input: ToolCallInput| (vec![input], None);
     let with_code = |(input, code): (ToolCallInput, Option<CodeInput>)| (vec![input], code);
@@ -341,17 +368,19 @@ pub(crate) fn runtime_tool_call(
             )
         }
         Runtime::Codex => {
-            codex_adapter::normalize_call(tool, arguments, cwd, platform).map(without_code)
+            codex_adapter::normalize_call(tool, arguments, cwd, platform).map(with_code)
         }
         Runtime::Grok => {
             grok_adapter::normalize_call(tool, arguments, cwd, platform).map(without_code)
         }
-        Runtime::Hermes => hermes_adapter::normalize_call(tool, arguments, cwd).map(with_code),
+        Runtime::Hermes => {
+            hermes_adapter::normalize_call(tool, arguments, cwd, home, platform).map(with_code)
+        }
         Runtime::OpenClaw => openclaw_adapter::normalize_call(tool, arguments, cwd).map(with_code),
         Runtime::OpenCode => {
-            opencode_adapter::normalize_call(tool, arguments, cwd, platform).map(without_code)
+            opencode_adapter::normalize_call(tool, arguments, cwd, platform).map(with_code)
         }
-        Runtime::Pi => pi_adapter::normalize_call(tool, arguments, cwd).map(without_code),
+        Runtime::Pi => pi_adapter::normalize_call(tool, arguments, cwd).map(with_code),
     }
 }
 

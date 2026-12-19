@@ -89,7 +89,7 @@ fn record_process_name_comparisons(
 
     let dialect = ctx.utility_dialect(builder);
     let (kind, case_flag, value_flags, known_flags): (&str, &str, &[&str], &[&str]) =
-        match crate::models::utility_name(ctx.argv) {
+        match crate::models::utility_name(ctx.argv, ctx.os_dialect(builder)).as_ref() {
             "pkill" if dialect != OsDialect::Windows => (
                 "pkill_ignore_case",
                 "-i",

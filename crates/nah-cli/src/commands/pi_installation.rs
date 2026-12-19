@@ -13,7 +13,7 @@ use super::hook_paths::{
     write_hook_file_atomically,
 };
 use super::javascript_bridge::{
-    javascript_hook_program, javascript_report_bridge, unrecorded_delegated_failure_message,
+    javascript_decision_bridge, javascript_hook_program, javascript_report_bridge,
 };
 use super::runtime::previous_hook_programs;
 use super::{RuntimeHookInspection, RuntimeHookStatus, RuntimeMutation};
@@ -203,14 +203,10 @@ fn pi_extension_source(executable: &Path, policy: FailurePolicy) -> Result<Strin
         .ok_or_else(|| "invalid-nah-executable-path".to_owned())?;
     let executable =
         serde_json::to_string(executable).map_err(|_| "invalid-nah-executable-path".to_owned())?;
-    let failure_arg = if policy == FailurePolicy::Block {
-        r#", "--fail-closed""#
-    } else {
-        ""
-    };
+    let bridge = javascript_decision_bridge(&executable, "pi", policy);
     let report = javascript_report_bridge(&executable, "pi");
     // What happens when nah dies or times out before answering follows the
-    // policy. In fail-closed mode the handler throws, so Pi blocks.
+    // policy. In fail-closed mode the handler returns a block.
     let failure = if policy == FailurePolicy::Block {
         let message = serde_json::to_string(hook_adapter::BLOCK_FAILURE_MESSAGE)
             .expect("a string serializes");
@@ -223,21 +219,12 @@ fn pi_extension_source(executable: &Path, policy: FailurePolicy) -> Result<Strin
       return {{ block: true, reason: {message} }};"#
         )
     } else {
-        let message = unrecorded_delegated_failure_message();
-        format!(
-            r#"if (context.hasUI) {{
-        try {{
-          context.ui.notify({message}, "warning");
-        }} catch {{}}
-      }}
-      return undefined;"#
-        )
+        "reportUnrecordedDelegate(); return;".to_owned()
     };
     Ok(format!(
         r#"{MARKER}
 const {{ spawn }} = require("node:child_process");
-const nahExecutable = {executable};
-const maxOutputBytes = 65536;
+{bridge}
 
 function sessionId(context) {{
   try {{
@@ -247,72 +234,18 @@ function sessionId(context) {{
   }}
 }}
 
-function decide(event, context) {{
-  return new Promise((resolve, reject) => {{
-    const child = spawn(nahExecutable, ["hook", "pi", "run"{failure_arg}], {{
-      stdio: ["pipe", "pipe", "pipe"],
-    }});
-    let stdout = "";
-    let stderr = "";
-    let settled = false;
-    let timer;
-    const cleanup = () => {{
-      clearTimeout(timer);
-      context.signal?.removeEventListener("abort", abort);
-    }};
-    const fail = (error) => {{
-      if (settled) return;
-      settled = true;
-      cleanup();
-      child.kill();
-      reject(error);
-    }};
-    const append = (current, chunk) => {{
-      const next = current + chunk.toString();
-      if (Buffer.byteLength(next) > maxOutputBytes) {{
-        fail(new Error("nah output limit exceeded"));
-      }}
-      return next;
-    }};
-    const abort = () => fail(new Error("nah decision cancelled"));
-    timer = setTimeout(() => fail(new Error("nah decision timed out")), 5000);
-    if (context.signal?.aborted) return fail(new Error("nah decision cancelled"));
-    context.signal?.addEventListener("abort", abort, {{ once: true }});
-    child.on("error", fail);
-    child.stdout.on("data", (chunk) => {{ stdout = append(stdout, chunk); }});
-    child.stderr.on("data", (chunk) => {{ stderr = append(stderr, chunk); }});
-    child.on("close", (code) => {{
-      if (settled) return;
-      settled = true;
-      cleanup();
-      if (code !== 0) return reject(new Error("nah decision failed"));
-      try {{
-        const result = JSON.parse(stdout);
-        if (typeof result.block !== "boolean") throw new Error("invalid nah decision");
-        if (typeof result.evaluation_failed !== "boolean") throw new Error("invalid nah failure state");
-        if ((result.block || result.evaluation_failed) && typeof result.reason !== "string") throw new Error("invalid nah reason");
-        resolve(result);
-      }} catch (error) {{
-        reject(error);
-      }}
-    }});
-    child.stdin.on("error", fail);
-    child.stdin.end(JSON.stringify({{
-      tool_name: event.toolName,
-      tool_input: event.input,
-      cwd: context.cwd,
-      session_id: sessionId(context),
-      tool_use_id: event.toolCallId,
-    }}));
-  }});
-}}
-
 {report}
 module.exports = function nahPiExtension(pi) {{
   pi.on("tool_call", async (event, context) => {{
     try {{
-      const result = await decide(event, context);
-      if (result.evaluation_failed && context.hasUI) {{
+      const result = await decide({{
+        tool_name: event.toolName,
+        tool_input: event.input,
+        cwd: context.cwd,
+        session_id: sessionId(context),
+        tool_use_id: event.toolCallId,
+      }}, context.signal);
+      if (result.block && result.evaluation_failed && context.hasUI) {{
         try {{
           context.ui.notify(
             result.reason,

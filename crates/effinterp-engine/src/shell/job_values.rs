@@ -150,17 +150,14 @@ pub(super) fn wait_operands(argv: &[super::Converted]) -> Option<(usize, Option<
 }
 
 pub(super) fn fixed_output_redirections(command: &super::ShellSimpleCommand) -> bool {
-    use super::lex::{RedirKind, Seg};
+    use super::lex::RedirKind;
     command.redirs.iter().all(|redir| {
         redir.named_fd.is_none()
             && match redir.kind {
                 RedirKind::Dup => redir.dup.is_some(),
                 RedirKind::Out | RedirKind::Append | RedirKind::ReadWrite => {
                     redir.target.as_ref().is_some_and(|target| {
-                        target.segs.iter().all(|segment| {
-                            matches!(segment, Seg::Literal { text, quoted }
-                            if *quoted || !text.contains(['*', '?', '[', '{', '~']))
-                        })
+                        super::is_fixed_literal_word(target, super::WordExpansions::COMMAND_WORD)
                     })
                 }
                 _ => true,

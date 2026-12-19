@@ -5,7 +5,7 @@ use super::lexical_path::{
     lexically_contains, lexically_normalized, same_path,
 };
 use super::system_tree::SYSTEM_TREES;
-use super::{runtime_terminal_information, selects_known_path};
+use super::{is_terminal_information_word, selects_known_path};
 use crate::action::FilesystemOperation;
 use crate::ctx::{AbsolutePath, Platform};
 use crate::observation::Root;
@@ -20,61 +20,162 @@ pub enum NahProtectionTier {
     Permanent,
 }
 
-/// The tier of Nah's own control command, from its arguments (after the
-/// program). The engine's model of a launched `nah` states the change on the
-/// effects it gives that launch (`nah_control`); this table is the fallback
-/// where it cannot: text typed into another terminal, a launch the engine did
-/// not model as Nah, and arguments it reports it could not recognize.
-fn nah_command_tier(words: &[String]) -> Option<NahProtectionTier> {
-    if runtime_terminal_information(words) {
+/// Token classification for one argument word of a `nah` control command.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum NahWord {
+    InfoFlag,
+    DoubleDash,
+    BareOption,
+    EqOption,
+    Nap,
+    Tui,
+    GuardOrRule,
+    Guards,
+    TamperEvidence,
+    Hook,
+    On,
+    Off,
+    Advice,
+    SetOrClear,
+    StrictOrReset,
+    HookRuntime,
+    InstallOrUninstall,
+    Other,
+}
+
+impl NahWord {
+    fn classify(word: &str) -> Self {
+        if is_terminal_information_word(word) {
+            Self::InfoFlag
+        } else if word == "--" {
+            Self::DoubleDash
+        } else if word.starts_with('-') {
+            if word.contains('=') {
+                Self::EqOption
+            } else {
+                Self::BareOption
+            }
+        } else if word == "nap" {
+            Self::Nap
+        } else if word == "tui" {
+            Self::Tui
+        } else if matches!(word, "guard" | "rule") {
+            Self::GuardOrRule
+        } else if word == "guards" {
+            Self::Guards
+        } else if word == "tamper-evidence" {
+            Self::TamperEvidence
+        } else if word == "hook" {
+            Self::Hook
+        } else if word == "on" {
+            Self::On
+        } else if word == "off" {
+            Self::Off
+        } else if word == "advice" {
+            Self::Advice
+        } else if matches!(word, "set" | "clear") {
+            Self::SetOrClear
+        } else if matches!(word, "strict" | "reset") {
+            Self::StrictOrReset
+        } else if HOOK_RUNTIME_NAMES.contains(&word) {
+            Self::HookRuntime
+        } else if matches!(word, "install" | "uninstall") {
+            Self::InstallOrUninstall
+        } else {
+            Self::Other
+        }
+    }
+
+    const fn is_option(self) -> bool {
+        matches!(
+            self,
+            Self::InfoFlag | Self::DoubleDash | Self::BareOption | Self::EqOption
+        )
+    }
+}
+
+/// Combines two candidate protection tiers from ambiguous flag parsing:
+/// `Permanent` always dominates `Critical` and `None`.
+const fn combine_tier(
+    alone: Option<NahProtectionTier>,
+    valued: Option<NahProtectionTier>,
+) -> Option<NahProtectionTier> {
+    match (alone, valued) {
+        (Some(NahProtectionTier::Permanent), _) | (_, Some(NahProtectionTier::Permanent)) => {
+            Some(NahProtectionTier::Permanent)
+        }
+        (Some(tier), _) | (_, Some(tier)) => Some(tier),
+        (None, None) => None,
+    }
+}
+
+fn tokens_have_terminal_info(tokens: &[NahWord]) -> bool {
+    let mut i = 0;
+    while i < tokens.len() {
+        match tokens[i] {
+            NahWord::DoubleDash => return false,
+            NahWord::InfoFlag => return true,
+            _ => i += 1,
+        }
+    }
+    false
+}
+
+fn match_nah_subcommand(tokens: &[NahWord]) -> Option<NahProtectionTier> {
+    match tokens {
+        [NahWord::Nap, ..] => Some(NahProtectionTier::Permanent),
+        [NahWord::Tui, ..] => Some(NahProtectionTier::Critical),
+        [NahWord::GuardOrRule, NahWord::On | NahWord::Off, ..] => Some(NahProtectionTier::Critical),
+        [
+            NahWord::GuardOrRule,
+            NahWord::Advice,
+            NahWord::SetOrClear,
+            ..,
+        ] => Some(NahProtectionTier::Critical),
+        [NahWord::Guards, NahWord::StrictOrReset, ..] => Some(NahProtectionTier::Critical),
+        [NahWord::TamperEvidence, NahWord::Off, ..] => Some(NahProtectionTier::Critical),
+        [
+            NahWord::Hook,
+            NahWord::HookRuntime,
+            NahWord::InstallOrUninstall,
+            ..,
+        ] => Some(NahProtectionTier::Critical),
+        _ => None,
+    }
+}
+
+/// Pure token-level parser for `nah` control command tiers.
+fn nah_command_tier_tokens(mut tokens: &[NahWord]) -> Option<NahProtectionTier> {
+    if tokens_have_terminal_info(tokens) {
         return None;
     }
     // Nah has no global options: an unknown one before the command stands
     // alone or takes the next word, and a control command either reading
     // selects counts.
-    if let [option, rest @ ..] = words
-        && option.starts_with('-')
-        && option != "--"
+    let mut best = None;
+    while let [option, rest @ ..] = tokens
+        && matches!(option, NahWord::BareOption | NahWord::EqOption)
     {
-        let valued = match rest {
-            [value, tail @ ..] if !option.contains('=') && !value.starts_with('-') => {
-                nah_command_tier(tail)
-            }
-            _ => None,
-        };
-        return match (nah_command_tier(rest), valued) {
-            (Some(NahProtectionTier::Permanent), _) | (_, Some(NahProtectionTier::Permanent)) => {
-                Some(NahProtectionTier::Permanent)
-            }
-            (alone, valued) => alone.or(valued),
-        };
+        if matches!(option, NahWord::BareOption)
+            && let [value, tail @ ..] = rest
+            && !value.is_option()
+        {
+            best = combine_tier(best, match_nah_subcommand(rest));
+            tokens = tail;
+        } else {
+            tokens = rest;
+        }
     }
-    match words {
-        [command, ..] if command == "nap" => Some(NahProtectionTier::Permanent),
-        [command, ..] if command == "tui" => Some(NahProtectionTier::Critical),
-        [kind, command, ..]
-            if matches!(kind.as_str(), "guard" | "rule")
-                && matches!(command.as_str(), "on" | "off") =>
-        {
-            Some(NahProtectionTier::Critical)
-        }
-        [kind, command, ..]
-            if kind == "guards" && matches!(command.as_str(), "strict" | "reset") =>
-        {
-            Some(NahProtectionTier::Critical)
-        }
-        [kind, command, ..] if kind == "tamper-evidence" && command == "off" => {
-            Some(NahProtectionTier::Critical)
-        }
-        [kind, runtime, action, ..]
-            if kind == "hook"
-                && HOOK_RUNTIME_NAMES.contains(&runtime.as_str())
-                && matches!(action.as_str(), "install" | "uninstall") =>
-        {
-            Some(NahProtectionTier::Critical)
-        }
-        _ => None,
-    }
+    combine_tier(best, match_nah_subcommand(tokens))
+}
+
+/// Pure token-level prefix classifier matching [`nah_prefix_protection_tier`].
+fn nah_prefix_protection_tier_tokens(
+    prefix: &[NahWord],
+    known: &[NahWord],
+) -> Option<NahProtectionTier> {
+    let tier = nah_command_tier_tokens(prefix)?;
+    (nah_command_tier_tokens(known) == Some(tier)).then_some(tier)
 }
 
 /// Classifies terminal input that runs `nah` with arguments only partly
@@ -83,10 +184,16 @@ fn nah_command_tier(words: &[String]) -> Option<NahProtectionTier> {
 /// operation. The literal arguments after it can still veto that operation
 /// (`--help`), but never change it.
 pub fn nah_prefix_protection_tier(words: &[Option<String>]) -> Option<NahProtectionTier> {
-    let prefix = words.iter().map_while(Clone::clone).collect::<Vec<_>>();
-    let known = words.iter().flatten().cloned().collect::<Vec<_>>();
-    let tier = nah_command_tier(&prefix)?;
-    (nah_command_tier(&known) == Some(tier)).then_some(tier)
+    let prefix = words
+        .iter()
+        .map_while(|word| word.as_deref().map(NahWord::classify))
+        .collect::<Vec<_>>();
+    let known = words
+        .iter()
+        .flatten()
+        .map(|word| NahWord::classify(word))
+        .collect::<Vec<_>>();
+    nah_prefix_protection_tier_tokens(&prefix, &known)
 }
 
 /// Classifies the Nah protection tier a filesystem mutation of `resolved` or
@@ -400,3 +507,6 @@ mod tests {
         }
     }
 }
+
+#[cfg(kani)]
+mod kani_proofs;

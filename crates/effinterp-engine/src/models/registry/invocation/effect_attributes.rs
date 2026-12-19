@@ -66,6 +66,13 @@ impl ParsedInvocation {
                         None => Some(AttrValue::String("unknown".into())),
                     }
                 }
+                AttributeDeclaration::PositionalLiterals { name } => {
+                    let values = self
+                        .positional_literals(name)
+                        .map(|(_, value)| AttrValue::String(value.into()))
+                        .collect::<Vec<_>>();
+                    (!values.is_empty()).then_some(AttrValue::List(values))
+                }
                 AttributeDeclaration::FlagPresent { .. }
                 | AttributeDeclaration::FlagAbsent { .. } => None,
             };
@@ -74,5 +81,21 @@ impl ParsedInvocation {
             }
         }
         attributes
+    }
+
+    pub(super) fn positional_literals(&self, name: &str) -> impl Iterator<Item = (u32, &str)> {
+        self.captures
+            .get(name)
+            .into_iter()
+            .flatten()
+            .filter_map(|(index, word)| {
+                let literal = word.as_literal()?;
+                let may_be_option_value = self
+                    .unknown_flags
+                    .iter()
+                    .any(|(unknown, flag)| unknown + 1 == *index && !flag.contains('='))
+                    && self.dashdash.is_none_or(|separator| *index < separator);
+                (!may_be_option_value && !literal.is_empty()).then_some((*index, literal))
+            })
     }
 }

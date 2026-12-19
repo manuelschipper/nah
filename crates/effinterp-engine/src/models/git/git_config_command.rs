@@ -11,6 +11,7 @@ use crate::paths::resolve_fs_word_with_cwd;
 use crate::word::Word;
 
 use super::git_options::{git_operands_known, git_option_values_known, git_options_known};
+use super::git_push_remote_source::remote_repointing_attributes;
 use super::git_repository::{git_dir_resource, selects_by_discovery, worktree_resource};
 use super::{SubCtx, string_list};
 
@@ -159,6 +160,14 @@ pub(super) fn record_config_write(builder: &mut PlanBuilder, s: &SubCtx) -> Attr
         }
     };
     let mut attributes = written_key(key.as_deref(), value.as_deref(), unset, value_known);
+    if let Some(key) = key.as_deref().filter(|_| !unset) {
+        attributes.extend(remote_repointing_attributes(
+            builder,
+            s,
+            key,
+            value.as_deref(),
+        ));
+    }
     if key
         .as_deref()
         .is_some_and(|key| key.eq_ignore_ascii_case("core.hooksPath"))

@@ -30,10 +30,10 @@ pub use declarative::{
     NegativeTestDeclaration, NestedInvocationDeclaration, NestedSourceDeclaration,
     NestedSourceFrom, OperandKind, OperandSelection, PermissionGrant, PinnedSource,
     PlatformPredicate, PositionalDeclaration, RawMutuallyExclusiveConditionDeclaration,
-    RealmDeclaration, ResourceDeclaration, RuleConditionDeclaration, SubcommandDeclaration,
-    TailOptionExceptDeclaration, TailOptionsDeclaration, TransferDeclaration,
-    TransferEndpointDeclaration, UnsupportedArgumentsDeclaration, UrlComponent, ValueDeclaration,
-    ValueMultiplicityConditionDeclaration, VersionPredicate,
+    RealmDeclaration, ResourceDeclaration, RuleConditionDeclaration, StdinReadDeclaration,
+    SubcommandDeclaration, TailOptionExceptDeclaration, TailOptionsDeclaration,
+    TransferDeclaration, TransferEndpointDeclaration, UnsupportedArgumentsDeclaration,
+    UrlComponent, ValueDeclaration, ValueMultiplicityConditionDeclaration, VersionPredicate,
 };
 pub use fact_assertion::{
     FACT_ASSERTION_FIXTURE_SCHEMA_V1, FactAssertionCase, FactAssertionFixture,

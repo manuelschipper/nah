@@ -25,6 +25,7 @@ use inert::InertUtilities;
 use line_editors::{Ed, Ex};
 use openssl::OpenSsl;
 use pager::Pager;
+pub(crate) use pager::windows_more_causal_bindings;
 use sort::Sort;
 pub(crate) use sort::sort_file_operands;
 use tree_search::{ACK_TREE_SEARCH, AG_TREE_SEARCH};

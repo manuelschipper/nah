@@ -138,19 +138,17 @@ impl ControlFlow {
                         } else {
                             EdgeKind::Throw
                         }
-                    } else if from.blocks || !call_returns[*predecessor as usize] {
-                        continue;
-                    } else if proven[*predecessor as usize] && call_succeeds[*predecessor as usize]
-                    {
-                        EdgeKind::Proven
-                    } else if maybe[*predecessor as usize] || !call_succeeds[*predecessor as usize]
-                    {
-                        EdgeKind::Maybe
                     } else {
-                        // An uncaught throw that entered cleanup is not itself
-                        // success, but a later return from that cleanup is a
-                        // real normal completion.
-                        EdgeKind::Proven
+                        let Some(kind) = classify_normal_edge(
+                            from.blocks,
+                            call_returns[*predecessor as usize],
+                            proven[*predecessor as usize],
+                            maybe[*predecessor as usize],
+                            call_succeeds[*predecessor as usize],
+                        ) else {
+                            continue;
+                        };
+                        kind
                     };
                     let facts = if node.exceptional {
                         &from.throw_facts
@@ -254,13 +252,15 @@ impl ControlFlow {
                 // A site that only maybe returns cannot witness a successful
                 // completion at its own exit either, exactly as it cannot
                 // prove one for the paths that leave it.
-                _ if proven[*node as usize] && call_succeeds[*node as usize] => {
-                    proven_exits.push((state, facts, exit))
-                }
-                _ if proven[*node as usize] || maybe[*node as usize] => {
-                    maybe_exits.push((state, facts, exit))
-                }
-                _ => {}
+                _ => match classify_exit_reach(
+                    proven[*node as usize],
+                    maybe[*node as usize],
+                    call_succeeds[*node as usize],
+                ) {
+                    ExitReach::Proven => proven_exits.push((state, facts, exit)),
+                    ExitReach::Maybe => maybe_exits.push((state, facts, exit)),
+                    ExitReach::Unreachable => {}
+                },
             }
         }
         requirements.may_return = !proven_exits.is_empty() || !maybe_exits.is_empty();
@@ -379,11 +379,55 @@ impl ControlFlow {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum EdgeKind {
     Proven,
     Maybe,
     Throw,
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExitReach {
+    Proven,
+    Maybe,
+    Unreachable,
+}
+
+/// Classifies a normal (non-exceptional, non-catch) predecessor edge.
+fn classify_normal_edge(
+    from_blocks: bool,
+    call_returns: bool,
+    pred_proven: bool,
+    pred_maybe: bool,
+    call_succeeds: bool,
+) -> Option<EdgeKind> {
+    if from_blocks || !call_returns {
+        None
+    } else if pred_proven && call_succeeds {
+        Some(EdgeKind::Proven)
+    } else if pred_maybe || !call_succeeds {
+        Some(EdgeKind::Maybe)
+    } else {
+        // An uncaught throw that entered cleanup is not itself success, but a
+        // later return from that cleanup is a real normal completion.
+        Some(EdgeKind::Proven)
+    }
+}
+
+/// Classifies whether a normal exit node can witness a proven completion, only
+/// a maybe completion, or neither.
+fn classify_exit_reach(proven: bool, maybe: bool, call_succeeds: bool) -> ExitReach {
+    if proven && call_succeeds {
+        ExitReach::Proven
+    } else if proven || maybe {
+        ExitReach::Maybe
+    } else {
+        ExitReach::Unreachable
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs;
 
 fn intersect(
     target: &mut Option<BTreeSet<ControlFact>>,

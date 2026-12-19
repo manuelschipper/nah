@@ -144,48 +144,92 @@ pub(crate) fn matched_entries_empty_the_folder(
     observed: &PathObservation,
     platform: Platform,
 ) -> bool {
-    if platform == Platform::Windows
-        || !pattern_suffix.starts_with('/')
-        || pattern_suffix.split('/').any(|segment| segment == "**")
-    {
-        return false;
+    listed_matches(pattern_suffix, observed, platform).is_some_and(|matches| {
+        matches
+            .files()
+            .any(|file| matches.glob.matches(file) == Ok(true))
+            && matches.no_matched_directory_holds_a_file()
+    })
+}
+
+/// Whether every entry a pattern matches below its observed bound holds no
+/// file, as a complete listing of the files below the bound shows: what it
+/// matches is files, links, special files or empty directories, never a
+/// directory holding a file. A recursive delete of `lib/*.o` then takes
+/// files named as by-products and no folder that merely shares their
+/// suffix. A pattern with a `**` component, and a listing that is
+/// incomplete, establish nothing.
+pub(crate) fn matched_entries_hold_no_file(
+    pattern_suffix: &str,
+    observed: &PathObservation,
+    platform: Platform,
+) -> bool {
+    listed_matches(pattern_suffix, observed, platform)
+        .is_some_and(|matches| matches.no_matched_directory_holds_a_file())
+}
+
+/// A pattern beside the complete listing of the files below its observed
+/// bound.
+struct ListedMatches<'o> {
+    glob: effinterp_proto::FsGlob,
+    root: &'o str,
+    listed: &'o [AbsolutePath],
+}
+
+impl<'o> ListedMatches<'o> {
+    fn files(&self) -> impl Iterator<Item = &'o str> + '_ {
+        let root = self.root;
+        self.listed
+            .iter()
+            .map(AbsolutePath::as_str)
+            .filter(move |file| {
+                file.strip_prefix(root)
+                    .is_some_and(|rest| rest.starts_with('/'))
+            })
     }
-    let Some(descendants) = observed
-        .descendants()
-        .filter(|descendants| descendants.complete())
-    else {
-        return false;
-    };
-    let root = observed.resolved().as_str().trim_end_matches('/');
-    let glob = effinterp_proto::FsGlob::new(&(literal_glob(root) + pattern_suffix));
-    let below_root = |file: &&AbsolutePath| {
-        file.as_str()
-            .strip_prefix(root)
-            .is_some_and(|rest| rest.starts_with('/'))
-    };
-    let mut files = descendants.paths().iter().filter(below_root);
-    files
-        .clone()
-        .any(|file| glob.matches(file.as_str()) == Ok(true))
-        && files.all(|file| {
-            let file = file.as_str();
+
+    fn no_matched_directory_holds_a_file(&self) -> bool {
+        self.files().all(|file| {
             // Each directory between the bound and the file holds it.
             let mut directory = file;
             while let Some(end) = directory.rfind('/')
-                && end > root.len()
+                && end > self.root.len()
             {
                 directory = &directory[..end];
-                if glob.matches(directory) != Ok(false) {
+                if self.glob.matches(directory) != Ok(false) {
                     return false;
                 }
             }
             true
         })
+    }
+}
+
+fn listed_matches<'o>(
+    pattern_suffix: &str,
+    observed: &'o PathObservation,
+    platform: Platform,
+) -> Option<ListedMatches<'o>> {
+    if platform == Platform::Windows
+        || !pattern_suffix.starts_with('/')
+        || pattern_suffix.split('/').any(|segment| segment == "**")
+    {
+        return None;
+    }
+    let descendants = observed
+        .descendants()
+        .filter(|descendants| descendants.complete())?;
+    let root = observed.resolved().as_str().trim_end_matches('/');
+    Some(ListedMatches {
+        glob: effinterp_proto::FsGlob::new(&(literal_glob(root) + pattern_suffix)),
+        root,
+        listed: descendants.paths(),
+    })
 }
 
 /// A path as a glob that matches only itself: its wildcard characters and
 /// backslashes escaped.
-fn literal_glob(path: &str) -> String {
+pub(crate) fn literal_glob(path: &str) -> String {
     let mut glob = String::new();
     for character in path.chars() {
         if matches!(character, '*' | '?' | '[' | ']' | '\\') {
@@ -233,11 +277,12 @@ pub(crate) fn leaves_tree_through_link(
     trees: &[&str],
     platform: Platform,
 ) -> bool {
+    // Strictly below, compared as the host spells paths: on Windows with
+    // either separator and without case.
     let below = |ancestor: &str, path: &str| {
-        path.strip_prefix(ancestor)
-            .is_some_and(|rest| rest.starts_with('/'))
+        nah_proto::labels::lexically_contains(ancestor, path, platform)
+            && !nah_proto::labels::lexical_path::same_path(ancestor, path, platform)
     };
-    let root = root.trim_end_matches('/');
     links.iter().any(|(visible, target)| {
         below(root, visible.as_str())
             && selected
@@ -268,25 +313,29 @@ pub struct LinkOut {
 /// it with the path it leads to; `None` where the state declares no folder.
 pub type FolderLinks<'a> = dyn Fn(&str) -> Option<(Vec<String>, Vec<(String, String)>)> + 'a;
 
-/// The links a recursive filesystem read `effect` of `plan` meets that lead
-/// out of the folder it takes, when what it reads is archived, copied or
-/// uploaded (`kept_by_write_or_upload`), from the links `listing` declares
-/// below the read's bound: the bound's own spellings and each link with
-/// where it leads. Every declared link counts, whether the read follows it
-/// or not and whatever its filters leave out, since the listing is the
+/// The links the recursive filesystem read at `read` in `plan.effects` meets
+/// that lead out of the folder it takes, when what it reads is archived,
+/// copied or uploaded (`kept_by_write_or_upload`), from the links `listing`
+/// declares below the read's bound: the bound's own spellings and each link
+/// with where it leads. Every declared link counts, whether the read follows
+/// it or not and whatever its filters leave out, since the listing is the
 /// host's state, not what the read selects. A folder that is itself a link
 /// is what the command names, so a link a glob matches is not one inside
 /// its folder.
+///
+/// `interactions` indexes `plan`'s interactions, once for every read asked.
 pub fn links_leading_out(
     plan: &effinterp_proto::Plan,
-    effect: &effinterp_proto::Effect,
+    interactions: &effinterp_proto::EffectInteractions<'_>,
+    read: usize,
     listing: &FolderLinks,
     platform: Platform,
 ) -> Vec<LinkOut> {
+    let effect = &plan.effects[read];
     if effect.operation.as_str() != "filesystem.read"
         || !effect.realm.is_host()
         || effect.attributes.get("recursive") != Some(&effinterp_proto::AttrValue::Bool(true))
-        || !kept_by_write_or_upload(plan, effect)
+        || !kept_by_write_or_upload(plan, interactions.node(read))
     {
         return Vec::new();
     }
@@ -345,13 +394,17 @@ pub fn links_leading_out(
         .collect()
 }
 
-/// Whether what `effect` reads reaches a file write or an upload in the
-/// plan's causal graph, through the value it feeds or a transfer it is the
-/// source of: an archive or copy it writes itself (`zip -r`, `cp -r`), an
-/// upload (`scp -r`, `aws s3 sync`), or its output sent on to one
-/// (`tar -cf - DIR | curl -T -`, `grep -R ... > FILE`). A search or
-/// listing whose output reaches only the terminal keeps nothing.
-fn kept_by_write_or_upload(plan: &effinterp_proto::Plan, effect: &effinterp_proto::Effect) -> bool {
+/// Whether what a read takes, from its interaction `read`, reaches a file
+/// write or an upload in the plan's causal graph, through the value it feeds
+/// or a transfer it is the source of: an archive or copy it writes itself
+/// (`zip -r`, `cp -r`), an upload (`scp -r`, `aws s3 sync`), or its output
+/// sent on to one (`tar -cf - DIR | curl -T -`, `grep -R ... > FILE`). A
+/// search or listing whose output reaches only the terminal keeps nothing,
+/// and a read without an interaction keeps nothing the graph shows.
+fn kept_by_write_or_upload(
+    plan: &effinterp_proto::Plan,
+    read: Option<&effinterp_proto::OccurrenceNode>,
+) -> bool {
     use effinterp_proto::{CausalReason, OccurrenceKind};
     let Some(graph) = &plan.causality.graph else {
         return false;
@@ -360,17 +413,8 @@ fn kept_by_write_or_upload(plan: &effinterp_proto::Plan, effect: &effinterp_prot
         matches!(&node.occurrence, OccurrenceKind::ResourceInteraction { operation, .. }
             if operations.contains(&operation.as_str()))
     };
-    let mut pending: Vec<&effinterp_proto::OccurrenceId> = graph
-        .nodes
-        .iter()
-        .filter(|node| {
-            node.execution == Some(effect.execution)
-                && matches!(&node.occurrence, OccurrenceKind::ResourceInteraction {
-                    operation, resource, ..
-                } if *operation == effect.operation && *resource == effect.resource)
-        })
-        .map(|node| &node.id)
-        .collect();
+    let mut pending: Vec<&effinterp_proto::OccurrenceId> =
+        read.map(|node| &node.id).into_iter().collect();
     let mut seen: std::collections::BTreeSet<&effinterp_proto::OccurrenceId> =
         pending.iter().copied().collect();
     while let Some(id) = pending.pop() {

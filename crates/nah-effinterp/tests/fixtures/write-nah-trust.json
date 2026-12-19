@@ -145,6 +145,7 @@
               "max": null,
               "min": 0
             },
+            "effect": 0,
             "execution": 0,
             "id": "occurrence:blake3:5bdee839d2a9bc29412a94a561de5b804a407b86c62a58ad49f08d264af5d2e4",
             "kind": "resource_interaction",
@@ -168,6 +169,7 @@
               "max": null,
               "min": 1
             },
+            "effect": 1,
             "execution": 0,
             "id": "occurrence:blake3:9eed35baa92025cd57967fb844e9041924985e4352cd8225a301fbc5f3e5a616",
             "kind": "resource_interaction",
@@ -298,7 +300,7 @@
         "start": 0
       }
     ],
-    "schema": "effinterp/plan/v1",
+    "schema": "effinterp/plan/v2",
     "subject": {
       "context": {
         "env": {

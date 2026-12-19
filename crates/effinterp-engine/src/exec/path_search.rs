@@ -1,7 +1,7 @@
 use effinterp_proto::{
     Boundary, BoundaryClass, BoundaryReason, BoundaryScope, Condition, CoverageLevel, Domain,
-    ExecutionInputReason, ExecutionInputRole, ExecutionPhase, ExecutionSelector, PathPlatform,
-    ProvenanceKind, ProvenanceRef, ResourceExpr,
+    Effect, ExecutionInputReason, ExecutionInputRole, ExecutionPhase, ExecutionSelector,
+    PathPlatform, ProvenanceKind, ProvenanceNode, ProvenanceRef, ResourceExpr,
 };
 
 use crate::SourcePurpose;
@@ -31,6 +31,13 @@ pub(super) struct PathSelection {
     /// left in doubt keeps what the program prints, as the command typed
     /// alone does, where PATH goes unsearched.
     pub(super) limit_cut: bool,
+    /// PATH, or PATHEXT where Windows reads it, holds a value Nah cannot
+    /// read at all, as one the call reads at run time (`read p;
+    /// PATH="$p"`), so no entry was searched: which program holds the name
+    /// is unknown (`program_identity::launch_identity_doubted`). A search
+    /// that read the entries the call spells, and left only an inherited
+    /// tail unread, does not set it.
+    pub(super) search_path_unreadable: bool,
 }
 
 pub(super) struct CertifiedPath {
@@ -40,6 +47,31 @@ pub(super) struct CertifiedPath {
 }
 
 pub use effinterp_proto::PATH_SEARCH_MODEL;
+
+/// A PATH search that certified a binary with every earlier entry observed
+/// absent and nothing in doubt, kept so that a later launch of the same
+/// command word, over the same absolute candidates, takes its observations
+/// instead of searching again where the plan reads the same
+/// (`PlanBuilder::plan_reads_as_at`): the sibling arms of a
+/// working-directory choice (`cd a || cd b; tool`), whose candidates no
+/// directory changes. A search with a script, a possible launch, a gap or an
+/// entry in doubt is never kept: each launch reads those again.
+pub(crate) struct SharedPathSearch {
+    /// The command word's launch site (`PlanBuilder::launch_site`), which
+    /// every reading of one launch shares; each reading has an `arg0` node
+    /// of its own.
+    site: Vec<ProvenanceRef>,
+    command: String,
+    candidates: Vec<String>,
+    shell_text_executable: bool,
+    unread_steps: usize,
+    mark: crate::builder::PlanReadingMark,
+    entry: String,
+    path: String,
+    /// The candidates' host observations, which a reading's certificate
+    /// cites beside its own `arg0`.
+    observations: Vec<ProvenanceRef>,
+}
 
 /// The PATH a launcher gives its target from host configuration this
 /// analysis does not observe, such as sudoers `secure_path`. A search on it
@@ -52,9 +84,42 @@ pub(crate) fn host_configured_search_path() -> ResourceExpr {
     }
 }
 
-/// The marker a basename model applies through when the PATH search left the
-/// executable's identity unresolved.
-pub const UNRESOLVED_IDENTITY_MODEL: &str = "process/unresolved-identity@v0";
+/// The marker a model applies through when the program it describes is not
+/// established (`program_identity::launch_identity_doubted`, or a PATH search
+/// that ended unresolved): the name raises the model's dangers, but nothing
+/// shows what the program does.
+pub const UNESTABLISHED_IDENTITY_MODEL: &str = "process/unestablished-identity@v0";
+
+/// Which of `effects` a model stated without establishing the program: they
+/// descend from `UNESTABLISHED_IDENTITY_MODEL`, also through a wrapper whose
+/// own identity was not established. Such an effect raises the name's
+/// dangers, but it never shows what the program changed: it undoes no
+/// earlier step and excuses nothing. Indexed like `effects`.
+pub fn unestablished_identity_effects(
+    provenance: &[ProvenanceNode],
+    effects: &[Effect],
+) -> Vec<bool> {
+    let mut marked = Vec::with_capacity(provenance.len());
+    for node in provenance {
+        marked.push(
+            matches!(&node.kind, ProvenanceKind::ModelApplication { model }
+                if model == UNESTABLISHED_IDENTITY_MODEL)
+                || node
+                    .antecedents
+                    .iter()
+                    .any(|antecedent| marked.get(antecedent.0 as usize) == Some(&true)),
+        );
+    }
+    effects
+        .iter()
+        .map(|effect| {
+            effect
+                .provenance
+                .iter()
+                .any(|reference| marked.get(reference.0 as usize) == Some(&true))
+        })
+        .collect()
+}
 
 /// The Windows launcher determines the list of file names searched in each
 /// directory. Native Windows PATH uses `;` and Windows path components.
@@ -235,13 +300,10 @@ impl SearchPathSyntax {
     fn extension_selects_file(self, path: &str) -> bool {
         match self {
             Self::Posix => false,
-            Self::Windows(WindowsSearchShell::Bash) => {
-                path.rsplit(['/', '\\']).next().is_some_and(|name| {
-                    [".exe", ".com", ".bat", ".cmd"]
-                        .iter()
-                        .any(|ext| name.to_ascii_lowercase().ends_with(ext))
-                })
-            }
+            Self::Windows(WindowsSearchShell::Bash) => path
+                .rsplit(['/', '\\'])
+                .next()
+                .is_some_and(|name| crate::models::windows_executable_stem(name).is_some()),
             Self::Windows(_) => true,
         }
     }
@@ -261,6 +323,7 @@ pub(super) fn select_path_executable(
         certified: None,
         judged_by_name: false,
         limit_cut: false,
+        search_path_unreadable: false,
     };
     // A path runs as written rather than through `PATH`, and a Windows host
     // also writes one with `\`.
@@ -279,6 +342,13 @@ pub(super) fn select_path_executable(
     // A wrapper can supply a PATH for a foreign launch. The caller's ambient
     // PATH only describes host launches.
     let host = builder.is_host_realm();
+    // cmd searches its current directory before PATH, unless
+    // NoDefaultCurrentDirectoryInExePath is set, whatever PATH holds.
+    let cmd_searches_current_directory = windows
+        && windows_search_shell == WindowsSearchShell::Cmd
+        && ctx
+            .environment_value("NoDefaultCurrentDirectoryInExePath")
+            .is_none();
     let (path, mut unread_tail) = match command_search_path.or_else(|| {
         if host {
             ctx.environment_value("PATH")
@@ -293,6 +363,7 @@ pub(super) fn select_path_executable(
                 certified: None,
                 judged_by_name: ctx.nest.search_path_unread_at_limit.get(),
                 limit_cut: ctx.nest.search_path_unread_at_limit.get(),
+                search_path_unreadable: false,
             };
         }
         // A host PATH Nah cannot read in full, as after a sourced file it
@@ -302,6 +373,9 @@ pub(super) fn select_path_executable(
         // is judged by the name it spells.
         Some(path) if host => match leading_search_entries(&path, syntax) {
             Some(leading) if builder.budget().observations.is_some() => (leading, true),
+            // cmd still searches its current directory first; past it the
+            // command is judged by its name.
+            _ if cmd_searches_current_directory => (String::new(), true),
             _ => {
                 unread_search_path(builder, ctx, command);
                 return PathSelection {
@@ -309,6 +383,7 @@ pub(super) fn select_path_executable(
                     certified: None,
                     judged_by_name: true,
                     limit_cut: false,
+                    search_path_unreadable: true,
                 };
             }
         },
@@ -324,6 +399,9 @@ pub(super) fn select_path_executable(
             );
             return unsearched(None);
         }
+        // With no PATH cmd's current directory is still searched; past it
+        // the command is judged by its name, as after an unread PATH.
+        None if cmd_searches_current_directory => (String::new(), true),
         None => return unsearched(None),
     };
     let pathext = if windows
@@ -340,6 +418,7 @@ pub(super) fn select_path_executable(
                     certified: None,
                     judged_by_name: true,
                     limit_cut: false,
+                    search_path_unreadable: true,
                 };
             }
             None if windows_search_shell == WindowsSearchShell::Cmd
@@ -364,9 +443,7 @@ pub(super) fn select_path_executable(
             .saturating_add(ctx.nest.limits.max_resolved_source_files) as usize;
     let current_directory = !windows
         || windows_search_shell != WindowsSearchShell::Cmd
-        || ctx
-            .environment_value("NoDefaultCurrentDirectoryInExePath")
-            .is_none();
+        || cmd_searches_current_directory;
     let mut candidates = syntax.candidates(
         &path,
         command,
@@ -402,6 +479,7 @@ pub(super) fn select_path_executable(
                 certified: None,
                 judged_by_name: true,
                 limit_cut: false,
+                search_path_unreadable: false,
             };
         };
         resolved
@@ -433,6 +511,7 @@ pub(super) fn select_path_executable(
             certified: None,
             judged_by_name: true,
             limit_cut: false,
+            search_path_unreadable: false,
         };
     }
     unsearched((host || outcome == RuntimeSourceOutcome::Selected).then_some(outcome))
@@ -516,7 +595,56 @@ fn certified_path_search(
     let mut limit_cut = false;
     // A step Nah cannot read may have put a program in any host PATH folder,
     // ahead of the one this search finds or in its place.
-    let unread_step_before = builder.budget().unread_steps() > 0;
+    let unread_steps = builder.budget().unread_steps();
+    let unread_step_before = unread_steps > 0;
+    // Candidates every one of which names an absolute file are the same in
+    // any working directory, so another reading of this launch may share
+    // the search.
+    let shareable = matches!(syntax, SearchPathSyntax::Posix)
+        && !unread_tail
+        && candidates
+            .iter()
+            .all(|candidate| syntax.resolve(None, candidate).is_some());
+    let site = builder.launch_site(&ctx.arg_antecedents(0));
+    let shareable = shareable && !site.is_empty();
+    if shareable
+        && let Some(shared) = builder.budget().find_shared_path_search(|search| {
+            (search.site == site
+                && search.command == command
+                && search.candidates == candidates
+                && search.shell_text_executable == shell_text_executable
+                && search.unread_steps == unread_steps
+                && builder.plan_reads_as_at(&search.mark))
+            .then(|| {
+                (
+                    search.entry.clone(),
+                    search.path.clone(),
+                    search.observations.clone(),
+                )
+            })
+        })
+    {
+        let (entry, path, observations) = shared;
+        let mut proof = vec![arg0];
+        proof.extend(observations);
+        let certified = CertifiedPath {
+            entry,
+            path,
+            certificate: builder.node(
+                ProvenanceKind::ModelApplication {
+                    model: PATH_SEARCH_MODEL.to_string(),
+                },
+                &proof,
+            ),
+        };
+        return PathSelection {
+            outcome: None,
+            certified: Some(certified),
+            judged_by_name: false,
+            limit_cut: false,
+            search_path_unreadable: false,
+        };
+    }
     let mut unstated_program = false;
     let mut prefetched_through = 0;
     for (index, candidate) in candidates.iter().enumerate() {
@@ -578,13 +706,95 @@ fn certified_path_search(
         let extension_selects = syntax.extension_selects_file(&path);
         let bash_permissions =
             matches!(syntax, SearchPathSyntax::Windows(WindowsSearchShell::Bash));
+        if let Some(alternatives) = builder.created_source_alternatives(&path) {
+            use crate::builder::CreatedSourceAlternatives;
+            let provenance = match &alternatives {
+                CreatedSourceAlternatives::Bounded { provenance, .. }
+                | CreatedSourceAlternatives::Unbounded(provenance) => provenance,
+            };
+            proof.extend(provenance.iter().copied());
+            let mut may_execute = matches!(
+                alternatives,
+                CreatedSourceAlternatives::Bounded {
+                    incomplete: true,
+                    ..
+                } | CreatedSourceAlternatives::Unbounded(_)
+            );
+            builder.for_created_source_target(&path, &alternatives, |builder, target| {
+                let Some(target) = target else {
+                    if matches!(alternatives, CreatedSourceAlternatives::Unbounded(_)) {
+                        // Judge the named launch of the unbounded link itself
+                        // so its process and read effects carry the bound.
+                        possible_launch(
+                            builder,
+                            ctx,
+                            arg0,
+                            command,
+                            &path,
+                            Some(&path),
+                            &proof,
+                            shell_text_executable,
+                            source_purpose,
+                        );
+                    }
+                    return;
+                };
+                let mut mode_proof = Vec::new();
+                let mode = builder
+                    .written_executable_mode(target, &mut mode_proof)
+                    .unwrap_or_else(|| {
+                        let outcome = observe_candidate(builder, target);
+                        mode_proof.push(builder.node(
+                            ProvenanceKind::HostObservation {
+                                query: ObservationQuery::Path {
+                                    path: target.to_string(),
+                                },
+                                outcome: outcome.clone(),
+                            },
+                            &[arg0],
+                        ));
+                        match outcome {
+                            ObservationOutcome::Path(fact) if fact.kind == PathKind::Missing => {
+                                (!bash_permissions).then_some(false)
+                            }
+                            ObservationOutcome::Path(fact) => fact.executable,
+                            _ => None,
+                        }
+                    });
+                proof.extend(mode_proof);
+                if mode != Some(false) || extension_selects {
+                    may_execute = true;
+                    possible_launch(
+                        builder,
+                        ctx,
+                        arg0,
+                        command,
+                        target,
+                        None,
+                        &proof,
+                        shell_text_executable,
+                        source_purpose,
+                    );
+                }
+            });
+            if may_execute {
+                unresolved_search(builder, &proof, &path, "changed before the lookup", None);
+                alternative_launch = true;
+                written_candidate = true;
+                unstated_program = true;
+            }
+            continue;
+        }
         let alias = builder.created_alias_path(&path);
         let relinked = alias.is_some();
+        // A chain the kernel fails with ELOOP holds no bytes the plan knows;
+        // the candidate stays relinked, so its spelling's bytes are only one
+        // possible launch.
         let source_path = alias.map_or_else(
             || path.clone(),
             |(target, provenance)| {
                 proof.extend(provenance);
-                target
+                target.unwrap_or_else(|| path.clone())
             },
         );
         let written = written_at(builder, &source_path);
@@ -612,24 +822,24 @@ fn certified_path_search(
             unresolved_search(builder, &proof, &path, "changed before the lookup", None);
             // A host entry the plan only relinked or changed the mode of runs
             // as it stands now: as a script when its bytes are source, else
-            // as the program its basename model describes.
-            let program = matches!(written, WrittenSource::Host)
-                .then(|| {
-                    let outcome = observe_candidate(builder, &path);
-                    match outcome {
-                        ObservationOutcome::Path(fact)
-                            if fact.executable == Some(true)
-                                || extension_selects && fact.kind == PathKind::File =>
-                        {
-                            match fact.followed {
-                                Fact::Known(target) => Some(target.path),
-                                Fact::Unavailable(_) => Some(fact.entry),
-                            }
+            // as the program its basename model describes. An entry an earlier
+            // step named and wrote bytes the walk cannot state into (a
+            // download, a decode) runs those bytes, as a launch by its path
+            // would: the possible launch reads and executes the file there
+            // (`cmd /c "certutil -decode p.b64 p.cmd && p.cmd"`).
+            let program = match written {
+                WrittenSource::Host => match observe_candidate(builder, &path) {
+                    ObservationOutcome::Path(fact)
+                        if fact.executable == Some(true)
+                            || extension_selects && fact.kind == PathKind::File =>
+                    {
+                        match fact.followed {
+                            Fact::Known(target) => Some(target.path),
+                            Fact::Unavailable(_) => Some(fact.entry),
                         }
-                        _ => None,
                     }
-                })
-                .flatten()
+                    _ => None,
+                }
                 .filter(|_| {
                     !matches!(
                         ctx.nest.observe_source_search(
@@ -640,7 +850,13 @@ fn certified_path_search(
                         crate::nest::SourceSearchObservation::Found { bytes, .. }
                             if std::str::from_utf8(&bytes).is_ok()
                     )
-                });
+                }),
+                WrittenSource::Stale {
+                    named_path: Some(ref written),
+                    ..
+                } => Some(written.clone()),
+                _ => None,
+            };
             possible_launch(
                 builder,
                 ctx,
@@ -650,6 +866,7 @@ fn certified_path_search(
                 program.as_deref(),
                 &proof,
                 shell_text_executable,
+                source_purpose,
             );
             alternative_launch = true;
             // Bytes an earlier step may have replaced with ones the walk
@@ -726,6 +943,7 @@ fn certified_path_search(
                 None,
                 &proof,
                 shell_text_executable,
+                source_purpose,
             );
             alternative_launch = true;
             written_candidate = true;
@@ -764,13 +982,24 @@ fn certified_path_search(
                 limit_cut |= limit.is_some();
                 unresolved_search(builder, &proof, &path, refusal.code(), limit);
                 alternative_launch = true;
-                if *refusal == ObservationRefusal::Unobserved && !unread_step_before {
-                    // This entry may be absent or non-executable. Keep the
-                    // program a later entry can run without certifying the
-                    // original search through this unobserved candidate.
-                    // After a step Nah cannot read, the entry is in doubt
-                    // like any other unanswered one, and the command is
-                    // judged by its name.
+                // This entry may be absent or non-executable. Keep the
+                // program a later entry can run without certifying the
+                // original search through this unobserved candidate. After a
+                // step Nah cannot read, which leaves every entry stale, the
+                // entry is in doubt like any other unanswered one, and the
+                // command is judged by its name; a folder that may be the
+                // call's own (`may_be_call_search_folder`) stays an
+                // unresolved identity, whose changes undo nothing.
+                let unresolved_entry = match refusal {
+                    ObservationRefusal::Unobserved => {
+                        !unread_step_before || may_be_call_search_folder(ctx, &path, syntax)
+                    }
+                    ObservationRefusal::Stale => {
+                        unread_step_before && may_be_call_search_folder(ctx, &path, syntax)
+                    }
+                    _ => false,
+                };
+                if unresolved_entry {
                     unobserved_candidate = true;
                 } else {
                     judged_by_name = true;
@@ -830,6 +1059,7 @@ fn certified_path_search(
                     None,
                     &proof,
                     shell_text_executable,
+                    source_purpose,
                 );
             }
             // A shell's search passes over an entry it cannot execute: a file
@@ -865,6 +1095,7 @@ fn certified_path_search(
                 None,
                 &proof,
                 shell_text_executable,
+                source_purpose,
             );
             alternative_launch = true;
             written_candidate |= !matches!(
@@ -920,6 +1151,7 @@ fn certified_path_search(
                     None,
                     &proof,
                     shell_text_executable,
+                    source_purpose,
                 );
             }
             if uncertified {
@@ -928,6 +1160,7 @@ fn certified_path_search(
                     certified: None,
                     judged_by_name: false,
                     limit_cut: false,
+                    search_path_unreadable: false,
                 };
             }
             break;
@@ -960,7 +1193,7 @@ fn certified_path_search(
                     .nest
                     .catalog
                     .find(command)
-                    .is_some_and(|model| model.applies_under_unresolved_identity(ctx));
+                    .is_some_and(|model| model.keeps_unanswered_path_candidate(ctx));
             if outcome.is_none() {
                 let archive_find = forwarding_archive_paths(builder, ctx, command, &identity);
                 let homebrew_tar = command == "tar"
@@ -985,6 +1218,7 @@ fn certified_path_search(
                         Some(&identity),
                         &proof,
                         shell_text_executable,
+                        source_purpose,
                     );
                 } else {
                     let mut argv = ctx.argv.to_vec();
@@ -1001,7 +1235,24 @@ fn certified_path_search(
                 certified: None,
                 judged_by_name: false,
                 limit_cut: false,
+                search_path_unreadable: false,
             };
+        }
+        if shareable
+            && outcome.is_none()
+            && let Some(mark) = builder.plan_reading_mark()
+        {
+            builder.budget().share_path_search(SharedPathSearch {
+                site: site.clone(),
+                command: command.to_string(),
+                candidates: candidates.clone(),
+                shell_text_executable,
+                unread_steps,
+                mark,
+                entry: path.clone(),
+                path: identity.clone(),
+                observations: proof[1..].to_vec(),
+            });
         }
         return PathSelection {
             outcome,
@@ -1012,6 +1263,7 @@ fn certified_path_search(
             }),
             judged_by_name: false,
             limit_cut: false,
+            search_path_unreadable: false,
         };
     }
     if unread_tail && !judged_by_name {
@@ -1041,14 +1293,16 @@ fn certified_path_search(
         certified: None,
         judged_by_name,
         limit_cut,
+        search_path_unreadable: false,
     }
 }
 
 /// Analyze a PATH candidate that may or may not be what the search runs, as
 /// one possible launch at this depth rather than a child of the earlier
 /// candidates: its source at `path`, or the binary `program` names through
-/// its basename model. The usual source, execution and observation budgets
-/// still bound every alternative.
+/// its basename model. Either is read under `source_purpose`, the purpose
+/// the search reads sources under. The usual source, execution and
+/// observation budgets still bound every alternative.
 #[allow(clippy::too_many_arguments)]
 fn possible_launch(
     builder: &mut PlanBuilder,
@@ -1059,6 +1313,7 @@ fn possible_launch(
     program: Option<&str>,
     proof: &[ProvenanceRef],
     shell_text_executable: bool,
+    source_purpose: SourcePurpose,
 ) {
     let mut condition = Condition::from_source(
         path,
@@ -1081,7 +1336,18 @@ fn possible_launch(
         let stdout_from = builder.stdout_path_record_count();
         let mut argv = ctx.argv.to_vec();
         argv[0] = Word::literal(program);
+        // The relaunch spells the candidate's path only to run its basename
+        // model at that path. A script there is still one this search
+        // selects: it is read as the search reads it, as a certified lookup
+        // of the same candidate reads it, never under the wider admission of
+        // an explicit launch. Reading it that way walked a script the search
+        // may not read (Homebrew's `brew` under a prefix outside the trusted
+        // directories) beside the model on every possible launch.
+        builder
+            .budget()
+            .mark_relaunched_path_candidate(Some((program.to_string(), source_purpose)));
         ctx.nest_exec(builder, &argv, ctx.cwd, ctx.argv_provenance, proof);
+        builder.budget().mark_relaunched_path_candidate(None);
         if archive_find {
             builder.forward_possible_stdout_paths(stdout_from);
         }
@@ -1147,6 +1413,22 @@ fn unresolved_search(
         },
         CoverageLevel::Partial,
     );
+}
+
+/// Whether the folder holding a PATH candidate may be one the call put on
+/// PATH: it is not among the host's own PATH folders, or the host's PATH is
+/// unknown, where a literal PATH can only be the call's. The reading that
+/// keeps a candidate's identity unresolved, beside `call_set_search_folder`,
+/// the one that certifies.
+fn may_be_call_search_folder(
+    ctx: &InvocationCtx<'_>,
+    candidate: &str,
+    syntax: SearchPathSyntax,
+) -> bool {
+    ctx.nest
+        .host_environment_context()
+        .is_none_or(|context| !context.env.contains_key("PATH"))
+        || call_set_search_folder(ctx, candidate, syntax)
 }
 
 /// Whether the folder holding a PATH candidate is one the call put on PATH
@@ -1368,12 +1650,142 @@ mod tests {
             } else if path == "d:/tools/demotool.cmd" {
                 assert_eq!(request.purpose, SourcePurpose::LaunchedExecutable);
                 SourceResponse::Source(b"@echo off".to_vec())
+            } else if path == "d:/tools/npm.cmd" {
+                SourceResponse::Source(b"echo checked>batch-marker.txt".to_vec())
             } else if path == "d:/tools/demotool.ps1" {
                 assert_eq!(request.purpose, SourcePurpose::LaunchedExecutable);
                 SourceResponse::Source(b"Write-Output 'ok'".to_vec())
             } else {
                 SourceResponse::Refused(SourceRefusal::Unavailable(UnavailableReason::Missing))
             }
+        }
+    }
+
+    #[test]
+    fn batch_launcher_model_keeps_the_cmd_script() {
+        for (language, source) in [
+            ("powershell", r#"& "D:\Tools\npm.CMD" publish"#),
+            ("powershell", "npm.cmd publish"),
+            ("cmd", "npm.cmd publish"),
+        ] {
+            let subject = Subject::Source {
+                language: language.into(),
+                dialect: None,
+                source: source.into(),
+                cwd: Some(r"C:\Work".into()),
+                context: HostContext {
+                    os_dialect: OsDialect::Windows,
+                    env: BTreeMap::from([
+                        ("PATH".into(), r"D:\Tools".into()),
+                        ("PATHEXT".into(), ".CMD;.EXE".into()),
+                    ]),
+                    ..Default::default()
+                },
+            };
+            let observations = Arc::new(WindowsPathFacts {
+                files: vec!["D:/Tools/npm.cmd".into()],
+                requests: Mutex::new(Vec::new()),
+            });
+            let plan = Engine::new()
+                .analyze_with_observations(
+                    &subject,
+                    None,
+                    Some(&WindowsScriptSources),
+                    Some(observations),
+                )
+                .unwrap();
+            effinterp_proto::validate_plan(&plan).unwrap();
+            assert!(
+                plan.execution_graph.nodes.iter().any(|node| matches!(&node.subject,
+                    Subject::Source { language, source, .. } if language == "cmd" && source.contains("batch-marker")
+                )),
+                "{language}: {source}",
+            );
+            assert!(
+                plan.effects
+                    .iter()
+                    .any(|effect| effect.operation.0 == "artifact.publish_request"),
+                "{language}: {source}",
+            );
+            assert!(
+                plan.effects.iter().any(|effect| matches!(&effect.resource,
+                    ResourceExpr::Concrete { identity: ResourceIdentity::FsPath { path } }
+                        if effect.operation.0 == "filesystem.write" && path == "C:/Work/batch-marker.txt"
+                )),
+                "{language}: {source}",
+            );
+        }
+    }
+
+    #[test]
+    fn windows_batch_launchers_do_not_establish_binary_model_behavior() {
+        for (source, selected) in [
+            ("ls.CMD", None),
+            ("ls.bat", None),
+            ("cargo.cmd test", None),
+            ("pytest.cmd", None),
+            ("ls", Some("D:/Tools/ls.cmd")),
+        ] {
+            let context = HostContext {
+                os_dialect: OsDialect::Windows,
+                env: selected.map_or_else(BTreeMap::new, |_| {
+                    BTreeMap::from([
+                        ("PATH".into(), r"D:\Tools".into()),
+                        ("PATHEXT".into(), ".CMD;.EXE".into()),
+                    ])
+                }),
+                ..Default::default()
+            };
+            let cwd = Some(r"C:\Work".into());
+            let subject = if selected.is_some() {
+                Subject::Source {
+                    language: "cmd".into(),
+                    dialect: None,
+                    source: source.into(),
+                    cwd,
+                    context,
+                }
+            } else {
+                Subject::Shell {
+                    source: source.into(),
+                    cwd,
+                    context,
+                }
+            };
+            let facts = selected.map(|path| {
+                Arc::new(WindowsPathFacts {
+                    files: vec![path.into()],
+                    requests: Mutex::new(Vec::new()),
+                }) as Arc<dyn ObservationResolver>
+            });
+            let plan = Engine::new()
+                .analyze_with_observations(&subject, None, None, facts)
+                .unwrap();
+            effinterp_proto::validate_plan(&plan).unwrap();
+            let launch = plan
+                .effects
+                .iter()
+                .find(|effect| effect.operation.as_str() == "process.exec")
+                .unwrap_or_else(|| panic!("missing process launch for {source}"));
+            assert!(
+                !launch.attributes.contains_key("environment_output"),
+                "{source}"
+            );
+            if let Some(expected) = selected {
+                assert!(matches!(
+                    &launch.resource,
+                    ResourceExpr::Concrete {
+                        identity: ResourceIdentity::Process { path: Some(path), .. }
+                    } if path == expected
+                ));
+            }
+            assert!(
+                !plan
+                    .effects
+                    .iter()
+                    .any(|effect| effect.operation.as_str() == "process.code_execution"),
+                "{source}",
+            );
         }
     }
 

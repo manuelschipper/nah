@@ -98,6 +98,15 @@ pub fn display_identity(identity: &ResourceIdentity) -> String {
             display_resource(instance)
         ),
         ResourceIdentity::ServiceUnit { name, .. } => format!("svc:{name}"),
+        ResourceIdentity::RegistryKey { hive, key, value } => format!(
+            "reg:{}{}{key}{}",
+            hive.abbreviation(),
+            if key.is_empty() { "" } else { "\\" },
+            value
+                .as_ref()
+                .map(|value| format!("[{value}]"))
+                .unwrap_or_default()
+        ),
         ResourceIdentity::ScheduledJob { scheduler, owner } => format!(
             "job:{scheduler}{}",
             owner.as_ref().map(|o| format!("@{o}")).unwrap_or_default()

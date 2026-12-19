@@ -191,6 +191,7 @@ fn every_shipped_rule_blocks_end_to_end() {
         "secrets/key-files-access",
         "secrets/vault-secrets-read",
         "exfiltration/lookalike-host-request",
+        "exfiltration/new-remote-push",
         "persistence/privileged-command-shadow",
         "persistence/setuid-setgid",
     ]

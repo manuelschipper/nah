@@ -1,5 +1,6 @@
 //! Engine integration tests, one module per feature.
 
+mod apt_fetch_models;
 mod archive_models;
 mod artifact_models;
 mod backup_models;

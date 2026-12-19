@@ -17,6 +17,8 @@ use super::{CallFacts, MAX_SELECTED_PATHS, World, argv_literal, concrete_path};
 #[derive(Serialize)]
 pub(in crate::session_memory) struct GitStaging {
     #[serde(skip)]
+    plan_index: usize,
+    #[serde(skip)]
     effect: usize,
     pub(in crate::session_memory) worktree: String,
     /// The paths it takes from the working tree: those the plan shows `git
@@ -38,6 +40,7 @@ pub(in crate::session_memory) struct GitStaging {
 /// invocation's pathspecs for `git commit`.
 pub(super) fn project_git_staging(
     plan: &Plan,
+    plan_index: usize,
     index: usize,
     world: &dyn World,
 ) -> Option<GitStaging> {
@@ -94,6 +97,7 @@ pub(super) fn project_git_staging(
                 }
             });
         return Some(GitStaging {
+            plan_index,
             effect: index,
             worktree,
             unnamed: reads.is_empty(),
@@ -124,6 +128,7 @@ pub(super) fn project_git_staging(
             spec.is_none_or(|spec| spec.starts_with(':') || spec.contains(['*', '?', '[']))
         });
     Some(GitStaging {
+        plan_index,
         effect: index,
         worktree,
         paths: pathspecs
@@ -442,7 +447,7 @@ impl CallFacts {
     /// The session rules still use the paths spelled in the original call.
     pub(crate) fn export_git_staging(
         &self,
-        plan: &Plan,
+        plans: &[&Plan],
         observation: Option<&Observation>,
         ctx: &Ctx,
         export: &mut serde_json::Value,
@@ -458,6 +463,9 @@ impl CallFacts {
                 _ => None,
             });
         for (index, staging) in self.staging.iter().enumerate() {
+            let Some(plan) = plans.get(staging.plan_index) else {
+                continue;
+            };
             let effect = &plan.effects[staging.effect];
             let (key, purpose) = GIT_STAGING_PURPOSE;
             let (name, kind) = if staging.commit {

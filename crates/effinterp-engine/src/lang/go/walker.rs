@@ -13,6 +13,7 @@ use crate::builder::PlanBuilder;
 use crate::control_flow::SiteFacts;
 use crate::lang::frontend::MAX_WALK_DEPTH;
 use crate::module_summary::DispatchContract;
+use crate::nesting_budget::{NESTING_BUDGET_STOP, NestingFrame, NestingGuard};
 use crate::summary::Summary;
 use crate::value::unresolved_resource;
 use crate::{ScopeKey, SemanticValue, SemanticValueKind, ValueOrigin, join_branches};
@@ -201,7 +202,7 @@ fn expression_pos(expr: &Expression) -> (u32, u32) {
     (start, start.saturating_add(1))
 }
 
-impl GoWalker<'_, '_> {
+impl<'b> GoWalker<'_, 'b> {
     /// Walk Go statements in order and restore bindings shadowed by the block.
     pub(super) fn walk_go_block(&mut self, block: &BlockStmt) {
         let condition_depth = self.conditions.len();
@@ -344,9 +345,44 @@ impl GoWalker<'_, '_> {
             self.partial_walk();
             return;
         }
+        let Ok(_frame) = self.enter_nesting_frame() else {
+            return;
+        };
         self.walk_depth += 1;
         self.walk_stmt_inner(stmt);
         self.walk_depth -= 1;
+    }
+
+    /// Charge the shared nesting budget until this Go statement or call
+    /// returns. Summary capture uses only the local walk depth bound.
+    pub(super) fn enter_nesting_frame(&mut self) -> Result<Option<NestingGuard<'b>>, ()> {
+        let GoWalkOutput::Plan { nest, builder, .. } = &mut self.out else {
+            return Ok(None);
+        };
+        if let Some(frame) = nest.budget.nesting().enter(NestingFrame::GoWalk) {
+            return Ok(Some(frame));
+        }
+        // The unread interior is a cut in control flow, as at the depth bound.
+        builder.control_widen();
+        builder.note_nesting_limit();
+        if std::mem::replace(&mut self.truncated, true) {
+            return Err(());
+        }
+        self.out_boundary(Boundary {
+            reason: BoundaryReason::PARTIAL_ANALYSIS,
+            class: BoundaryClass::Limit,
+            scope: BoundaryScope::Invocation,
+            affected_resource: None,
+            callee: None,
+            domains: GO_DOMAINS.iter().map(|d| Domain::new(*d)).collect(),
+            provenance: self.scope.as_slice().to_vec(),
+            limit: None,
+            detail: Some(NESTING_BUDGET_STOP.to_string()),
+        });
+        for d in GO_DOMAINS {
+            self.out_coverage(Domain::new(d), CoverageLevel::Partial);
+        }
+        Err(())
     }
 
     pub(super) fn partial_walk(&mut self) {

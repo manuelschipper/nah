@@ -12,7 +12,7 @@ use effinterp_proto::{
     ResourceIdentity,
 };
 
-use crate::builder::PlanBuilder;
+use crate::builder::{DirectoryCreation, PlanBuilder};
 use crate::models::InvocationCtx;
 use crate::word::Word;
 
@@ -312,6 +312,12 @@ pub(super) fn apply_effect_rules(
                     });
                 let mut attributes =
                     parsed.evaluate_effect_attributes(&declaration.attributes, operand);
+                // A trailing slash requires directory traversal through the
+                // final component even when the transfer otherwise preserves
+                // symbolic links, as in `rsync -a source-link/ destination`.
+                if declaration.operation == "filesystem.read" && trailing_slash {
+                    attributes.insert("follow_final_link".into(), AttrValue::Bool(true));
+                }
                 // Download models declare the output directory by its
                 // invocation spelling; only a concrete, resolved directory
                 // is evidence for an unnamed download's byte flow.
@@ -368,11 +374,9 @@ pub(super) fn apply_effect_rules(
                 // entry named after the source directory.
                 if declaration.operation == "filesystem.read"
                     && attributes.get("recursive") == Some(&AttrValue::Bool(true))
-                    && ctx
-                        .argv
-                        .first()
-                        .and_then(crate::exec::dispatch_program_name)
-                        == Some("cp")
+                    && ctx.argv.first().and_then(|word| {
+                        crate::exec::dispatch_program_name(word, ctx.os_dialect(builder))
+                    }) == Some("cp")
                     && operand.as_literal().map(crate::models::args::basename) == Some(".")
                 {
                     attributes.insert("copies_source_contents".into(), AttrValue::Bool(true));
@@ -458,21 +462,31 @@ pub(super) fn apply_effect_rules(
                 // Keep the folder-level transfer for policy, and record that
                 // the transfer writes inside the folder. Where the operands
                 // give the entries' names, only those can change.
-                let directory_placement = directory_form
-                    && !directory_copy
-                    && operand.as_literal().is_some()
-                    && matches!(&resource, ResourceExpr::Concrete {
+                let destination = resource.clone();
+                let destination_directory = match &resource {
+                    ResourceExpr::Concrete {
                         identity: ResourceIdentity::FsPath { path },
-                    } if trailing_slash || observed_directory(
-                        builder,
-                        ctx,
-                        path,
-                        // `ln -n` treats a link to a directory as the file
-                        // to replace, not as the directory to link into.
-                        !(declaration.operation == "filesystem.create"
-                            && parsed.has(&["-n".into(), "--no-dereference".into()])),
-                        &[arg, model_node],
-                    ));
+                    } if directory_form && !directory_copy && operand.as_literal().is_some() => {
+                        if trailing_slash {
+                            DestinationDirectory::Directory
+                        } else {
+                            observed_directory(
+                                builder,
+                                ctx,
+                                path,
+                                // `ln -n` treats a link to a directory as the
+                                // file to replace, not as the directory to
+                                // link into.
+                                !(declaration.operation == "filesystem.create"
+                                    && parsed.has(&["-n".into(), "--no-dereference".into()])),
+                                &[arg, model_node],
+                            )
+                        }
+                    }
+                    _ => DestinationDirectory::NotDirectory,
+                };
+                let directory_placement =
+                    destination_directory != DestinationDirectory::NotDirectory;
                 let placed_entries = if directory_placement
                     && let Some((_, sources)) = parsed.operands.split_last()
                     && !sources.is_empty()
@@ -610,6 +624,25 @@ pub(super) fn apply_effect_rules(
                     _ => vec![resource],
                 };
                 for resource in resources {
+                    // A path operand spelled from an unknown working
+                    // directory keeps that spelling, as every model's does.
+                    let attributes = if filesystem_resource
+                        && matches!(
+                            declaration.resource,
+                            ResourceDeclaration::Filesystem {
+                                path: ValueDeclaration::Current
+                            }
+                        ) {
+                        crate::models::common::with_operand_cwd_spelling(
+                            builder,
+                            ctx,
+                            operand,
+                            &resource,
+                            attributes.clone(),
+                        )
+                    } else {
+                        attributes.clone()
+                    };
                     let slot = builder.effect(Effect {
                         request_assurance: request_assurance(
                             declaration.request_assurance,
@@ -618,7 +651,7 @@ pub(super) fn apply_effect_rules(
                         id: Default::default(),
                         operation: Operation::new(declaration.operation.clone()),
                         resource,
-                        attributes: attributes.clone(),
+                        attributes,
                         modality: declaration.modality,
                         realm: effinterp_proto::ExecutionRealm::Host,
                         condition: None,
@@ -627,7 +660,20 @@ pub(super) fn apply_effect_rules(
                     });
                     if let Some(slot) = slot {
                         if directory_placement {
-                            builder.note_directory_placement(slot, &placed_entries);
+                            builder.note_directory_placement(
+                                slot,
+                                &placed_entries,
+                                destination_directory == DestinationDirectory::Directory,
+                            );
+                        }
+                        // Where the destination only may be a directory, a
+                        // link placed inside it stands at the destination's
+                        // own name in the alternative where it is none.
+                        if destination_directory == DestinationDirectory::MaybeDirectory
+                            && declaration.operation == "filesystem.create"
+                            && let [_] = placed_entries.as_slice()
+                        {
+                            builder.note_uncertain_link_landing(slot as usize, destination.clone());
                         }
                         // A temporary name is one no file held: the
                         // create cannot reach an existing file.
@@ -662,13 +708,25 @@ pub(super) fn apply_effect_rules(
     (names_nothing, emitted)
 }
 
+/// Whether a copy, move or link destination is a directory the operation
+/// puts its entry into ([`observed_directory`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DestinationDirectory {
+    Directory,
+    /// A directory only in some alternatives of the call: one an earlier
+    /// step that may not have run made, where the host shows nothing.
+    MaybeDirectory,
+    NotDirectory,
+}
+
 /// Whether the destination `path` is a directory the operation puts its
 /// entry into, as the host shows it or as this call left it. A link to a
 /// directory counts when `follows_link`: `cp`, `mv` and `ln` resolve the
 /// destination before they test it (GNU and BSD alike), unless `ln -n` asks
 /// them not to. A name this call changed is answered from the change: a
-/// directory `mkdir` made (`Budget::observe_created_directory`), or a link
-/// it surely made before this step to a directory the host shows
+/// directory `mkdir` made (`Budget::observe_created_directory`), only maybe
+/// where that `mkdir` may not have run before this step, or a link it
+/// surely made before this step to a directory the host shows
 /// (`PlanBuilder::surely_created_link_target`).
 fn observed_directory(
     builder: &mut PlanBuilder,
@@ -676,15 +734,30 @@ fn observed_directory(
     path: &str,
     follows_link: bool,
     use_site: &[ProvenanceRef],
-) -> bool {
-    if !path.starts_with('/') || !builder.is_host_realm() || builder.budget().observations.is_none()
-    {
-        return false;
+) -> DestinationDirectory {
+    if !path.starts_with('/') || builder.budget().observations.is_none() {
+        return DestinationDirectory::NotDirectory;
     }
-    let mut query = path.to_string();
-    let mut made_directory = false;
-    let outcome = if let Some(initial) = builder.budget().observe_created_directory(path) {
-        made_directory = true;
+    let observed_path = if builder.is_host_realm() {
+        path.to_string()
+    } else {
+        let Some(host_path) = ctx.nest.mounted_host_path(builder, path) else {
+            return DestinationDirectory::NotDirectory;
+        };
+        host_path
+    };
+    let mut query = observed_path.clone();
+    let mut made_directory = DirectoryCreation::None;
+    let outcome = if let Some(initial) = builder
+        .budget()
+        .observe_mapped_created_directory(path, &observed_path)
+    {
+        // The walk's filesystem record holds every arm's work; a creation
+        // in an arm this command never runs with made nothing it finds, so
+        // the host's own fact stands.
+        made_directory = builder
+            .directory_creation_before_current_use(path)
+            .unwrap_or(DirectoryCreation::Surely);
         initial
     } else {
         if follows_link && let Some(target) = builder.surely_created_link_target(path) {
@@ -697,23 +770,30 @@ fn observed_directory(
             }),
             crate::builder::WrittenSource::Host
         ) {
-            return false;
+            return DestinationDirectory::NotDirectory;
         }
-        builder.budget().observe_path(&query)
+        builder.budget().observe_mapped_path(path, &query)
     };
     let directory = match &outcome {
         ObservationOutcome::Path(fact) => match (fact.kind, &fact.followed) {
-            (PathKind::Directory, _) => true,
-            (PathKind::Missing, _) => made_directory,
-            (PathKind::Symlink, effinterp_proto::Fact::Known(target)) => {
-                follows_link && target.kind == effinterp_proto::Fact::Known(PathKind::Directory)
+            (PathKind::Directory, _) => DestinationDirectory::Directory,
+            (PathKind::Missing, _) => match made_directory {
+                DirectoryCreation::Surely => DestinationDirectory::Directory,
+                DirectoryCreation::Maybe => DestinationDirectory::MaybeDirectory,
+                DirectoryCreation::None => DestinationDirectory::NotDirectory,
+            },
+            (PathKind::Symlink, effinterp_proto::Fact::Known(target))
+                if follows_link
+                    && target.kind == effinterp_proto::Fact::Known(PathKind::Directory) =>
+            {
+                DestinationDirectory::Directory
             }
-            _ => false,
+            _ => DestinationDirectory::NotDirectory,
         },
-        _ => false,
+        _ => DestinationDirectory::NotDirectory,
     };
-    if !directory {
-        return false;
+    if directory == DestinationDirectory::NotDirectory {
+        return directory;
     }
     builder.node(
         ProvenanceKind::HostObservation {
@@ -722,7 +802,7 @@ fn observed_directory(
         },
         use_site,
     );
-    true
+    directory
 }
 
 fn classify_path_or_url(operand: &str) -> Option<OperandKind> {

@@ -7,6 +7,7 @@ use crate::models::common::{
     ARCHIVE_MEMBER_INCLUDES, ARCHIVE_MEMBER_MATCH, ARCHIVE_PATH_MODE, archive_member_output_attrs,
     arg_effect, fs_arg_effect,
 };
+use crate::models::stream_decode::{stream_transform, unpacked_from_files_attr};
 use crate::paths::{filesystem_glob, resolve_fs_word_with_cwd};
 use crate::word::Word;
 
@@ -36,6 +37,18 @@ pub(super) fn emit_tar_extraction(
         return (None, false);
     }
     let archive_effect = emit_tar_archive_read(builder, ctx, model_node, endpoint);
+    // Whether tar's own decompression reads a file on disk, asked before its
+    // member writes join the plan: they are not earlier steps of the call.
+    let decompressed_from = arguments
+        .decompresses
+        .then(|| {
+            let input = match (archive_effect, &endpoint.archive) {
+                (Some(_), Some((_, word))) => word.clone(),
+                _ => Word::literal("-"),
+            };
+            unpacked_from_files_attr(builder, ctx, [&input])
+        })
+        .flatten();
     // Libarchive marks an inclusion as found, then checks exclusions before
     // extracting it. A literal exclusion of the same name covers its subtree
     // too. Keep patterns and renamed selections in the broader model.
@@ -80,6 +93,7 @@ pub(super) fn emit_tar_extraction(
         binding_shape_known,
         tar_options_empty,
         may_unlink_existing,
+        decompresses,
         ..
     } = *arguments;
     let TarArchiveEndpoint {
@@ -107,7 +121,9 @@ pub(super) fn emit_tar_extraction(
             .clone()
             .unwrap_or_else(|| resolve_fs_word_with_cwd(target_word, ctx.cwd_resource()));
         let target = match scope {
-            ExtractionScope::Children => filesystem_glob("*", Some(target_directory.clone())),
+            ExtractionScope::Children => {
+                filesystem_glob("*", Some(target_directory.clone()), ctx.nest.path_platform)
+            }
             ExtractionScope::Descendants => extraction_scope(target_directory.clone()),
         };
         // Named members bound what is extracted whatever the
@@ -158,6 +174,14 @@ pub(super) fn emit_tar_extraction(
             });
         let mut writes = Vec::new();
         let mut attributes = archive_member_output_attrs();
+        if member_cwd.as_ref() == Some(&target_directory)
+            && let Some(unwalked) = &arguments.member_cwd_unwalked
+        {
+            attributes.insert(
+                effinterp_proto::UNWALKED_SPELLING.into(),
+                AttrValue::String(unwalked.clone()),
+            );
+        }
         attributes.insert("recursive".into(), effinterp_proto::AttrValue::Bool(true));
         attributes.insert(
             "archive_extraction".into(),
@@ -372,28 +396,49 @@ pub(super) fn emit_tar_extraction(
         // The extracted files are decoded from the archive's
         // bytes: a named local or remote archive, or standard
         // input for `-f -`. Without `-f` the archive is TAPE or a
-        // compiled default, which is standard input in the usual
-        // builds, so it may be too; that choice keeps its boundary.
+        // compiled default, which common builds set to standard input,
+        // so it may be; that choice keeps its boundary.
         let archive_end = match (archive_effect, archive) {
             (Some(read), _) => Some(BindEnd::Effect(read)),
             (None, None) => Some(BindEnd::Port(Port::Stdin)),
             (None, Some(_)) => stdio_archive.then_some(BindEnd::Port(Port::Stdin)),
         };
         if let Some(from) = archive_end.filter(|_| !writes.is_empty()) {
+            // Tar's own decompression decodes the archive as a decompressor
+            // piped into it would, and says so for a file on disk the same
+            // way, so `printf ... | tar -xz` is judged as `| gunzip | tar -x`.
+            let decode = decompresses
+                .then(|| {
+                    let mut attributes = vec![("transform", "decode")];
+                    attributes.extend(decompressed_from);
+                    stream_transform(builder, ctx, model_node, &attributes)
+                })
+                .flatten();
+            let binding = |from: BindEnd, to: BindEnd| PortBinding {
+                assurance: CausalAssurance::Conservative,
+                from,
+                to,
+            };
+            let mut bindings = writes
+                .iter()
+                .map(|write| binding(from.clone(), BindEnd::Effect(*write)))
+                .collect::<Vec<_>>();
+            if let Some(decode) = decode {
+                bindings.push(binding(from.clone(), BindEnd::Effect(decode)));
+                bindings.extend(
+                    writes
+                        .iter()
+                        .map(|write| binding(BindEnd::Effect(decode), BindEnd::Effect(*write))),
+                );
+            }
             builder.flow_stage(FlowStage {
                 execution: Some(builder.current_execution()),
                 effects: archive_effect
                     .into_iter()
+                    .chain(decode)
                     .chain(writes.iter().copied())
                     .collect(),
-                bindings: writes
-                    .iter()
-                    .map(|write| PortBinding {
-                        assurance: CausalAssurance::Conservative,
-                        from: from.clone(),
-                        to: BindEnd::Effect(*write),
-                    })
-                    .collect(),
+                bindings,
                 provenance: vec![model_node],
             });
         }

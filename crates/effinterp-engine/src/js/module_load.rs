@@ -17,8 +17,10 @@
 //! (`crate::nest::dependency_sources`), which finds the file by a modeled
 //! path search whose limits it states; a repository module summary
 //! (`summary_load_sites::LoadSites`) records each named module as an import
-//! and each unnamed load as a gap; and effect-API resolution reads
-//! `loaded_literals`, so `require.call(null, 'fs').rmSync` is `fs`.
+//! and each unnamed load as a gap, and its body walk takes every
+//! `loader_uses` call as a load rather than a call edge; and effect-API
+//! resolution, in the walk and in summaries, reads `loaded_literals`, so
+//! `require.call(null, 'fs').rmSync` is `fs`.
 //!
 //! Narrower recognizers of a literal load remain outside this owner:
 //! `resolve::require_module` names the API module a value is bound to,
@@ -45,7 +47,7 @@ mod loader_values;
 mod static_loads;
 
 pub(crate) use loader_base::{decode_file_url_path, file_url_path};
-pub(super) use loader_bindings::global_require_spans;
+pub(super) use loader_bindings::{bound_require_spans, global_require_spans};
 pub(super) use static_loads::{
     import_equals_specifier, static_export_all, static_export_named, static_import, static_load,
 };
@@ -96,6 +98,17 @@ pub(super) struct JsModuleLoads {
     stored_gaps: HashSet<(u32, u32)>,
 }
 
+/// What a call the loader owner classified does, for a reader that records
+/// modules elsewhere and only needs to know the call is a loader use.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum JsLoaderUse {
+    /// `createRequire(...)`, `loader.bind(...)` or `loader.resolve(...)`:
+    /// builds a loader or names a path, and loads nothing itself.
+    Builds,
+    /// A module load, with the canonical module when its specifier is a literal.
+    Loads(Option<String>),
+}
+
 /// A loader handed to another call, such as `Promise.resolve(path).then(require)`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum JsLoaderEscape {
@@ -114,6 +127,21 @@ impl JsModuleLoads {
         span: (u32, u32),
     ) -> Option<&JsLoaderSpecifierSource> {
         self.calls.get(&span)
+    }
+
+    /// Every call span this owner classifies, and what each does.
+    pub(super) fn loader_uses(&self) -> HashMap<(u32, u32), JsLoaderUse> {
+        let builds = (self.factories.iter())
+            .chain(&self.binds)
+            .chain(self.resolves.keys())
+            .map(|span| (*span, JsLoaderUse::Builds));
+        let loads = self.calls.keys().map(|span| {
+            (
+                *span,
+                JsLoaderUse::Loads(self.loaded_literals.get(span).cloned()),
+            )
+        });
+        builds.chain(loads).collect()
     }
 
     /// `createRequire(...)` at this span builds a loader and loads nothing.

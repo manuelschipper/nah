@@ -655,6 +655,7 @@ fn destructive_git_guards_are_semantic_end_to_end() {
                     ),
                     ("git push origin main", vec!["protected"]),
                     ("git push --force origin main", vec!["force", "protected"]),
+                    ("git push origin --delete main", vec!["force"]),
                     (
                         "git push --force-with-lease=feature origin main",
                         vec!["lease", "protected"],
@@ -725,6 +726,27 @@ fn destructive_git_guards_are_semantic_end_to_end() {
                 }
             }
         }
+    }
+
+    let force_only = support::settings_ctx(&root, support::only_rules(&[(FORCE, true)]));
+    for (command, deletes_default_branch) in [
+        ("git push origin --delete main", true),
+        ("git push origin +feature :main", true),
+        ("git push --force origin feature", false),
+        ("git push --force-with-lease origin main", false),
+    ] {
+        let result = decide_with(
+            &call("Bash", json!({"command": command}), &repo),
+            &force_only,
+            observe_git_fixture,
+        );
+        assert_eq!(result.core().verdict(), Verdict::Block, "{command}");
+        assert_eq!(result.core().policy_attributions()[0].name(), FORCE);
+        assert_eq!(
+            nah_policy::force_push_deletes_remote_default_branch(result.core().reason()),
+            deletes_default_branch,
+            "{command}"
+        );
     }
 
     let ref_delete_only = support::settings_ctx(

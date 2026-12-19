@@ -2,14 +2,14 @@
 
 | plane | run | measured | engine | models |
 |---|---|---|---|---|
-| correctness | `20261206T234802Z-correctness-86378` | 2026-12-06T23:48:02Z | `0.1.0` | `builtin:blake3:f887e368d0a2baf58208630842ffb17fdbd43a882d9628b1689a078f2c4b067b` |
+| correctness | `20261219T021109Z-correctness-40024` | 2026-12-19T02:11:09Z | `0.1.0` | `builtin:blake3:1c8c5d71e92b4128e19caad8276f46bcae70006de3804e55bb2e2cd78c49165e` |
 | coverage | `20261128T212959Z-correctness+coverage-50238` | 2026-11-28T21:29:59Z | `0.1.0` | `builtin:blake3:4ba0de92ce2581df7c06d8cba4120c63dffb2902cf21ad7d088229a959cc0c16` |
 | repositories | `20260921T153340Z-repositories-53884` | 2026-09-21T15:33:40Z | `0.1.0` | `builtin:blake3:f4c5b1246f8269fed8c419ed2832d4607967f1357aec6027b0f2bcac2d787f40` |
 | performance | `20261128T091316Z-correctness+coverage+performance-67549` | 2026-11-28T09:13:16Z | `0.1.0` | `builtin:blake3:4ba0de92ce2581df7c06d8cba4120c63dffb2902cf21ad7d088229a959cc0c16` |
 
 ## 1. Invocation correctness
 
-run `20261206T234802Z-correctness-86378` measured 2026-12-06T23:48:02Z
+run `20261219T021109Z-correctness-40024` measured 2026-12-19T02:11:09Z
 
 Independent effect, flow, and uncertainty expectations.
 
@@ -39,103 +39,105 @@ silent drops: 326 rows tested, 74 mutants, 0 drops
 
 ### nah parity
 
-nah `14ecabd959bc93fba2123f70374fa36371603e8c` / corpus `49be48c974bc3037bafe00af52abf701620b738bd9d646aef455dd22585850a5`
+nah `032ef066cfd06c4f0c52f83b5021bd889db937e0` / corpus `ae659636547148c518ee0ac9c82c5555f8181be78e2b5124f0829dffd5f054fd`
 
 | class | count |
 |---|---|
-| effect_match | 9145 |
+| effect_match | 10432 |
 | refusal_match | 16 |
-| missing_effect | 8 |
+| missing_effect | 10 |
 | missing_flow | 12 |
-| covered | 3132 |
-| explained_partial | 3150 |
+| covered | 3515 |
+| explained_partial | 3482 |
 
 | file | effect_match | refusal_match | missing_effect | missing_flow | covered | explained_partial |
 |---|---|---|---|---|---|---|
 | code.jsonl | 73 | 0 | 0 | 0 | 41 | 47 |
 | compound.jsonl | 216 | 0 | 0 | 0 | 43 | 81 |
-| database-services.jsonl | 243 | 0 | 0 | 0 | 49 | 83 |
+| database-services.jsonl | 247 | 0 | 0 | 0 | 45 | 83 |
 | database.jsonl | 239 | 0 | 3 | 0 | 227 | 50 |
-| execution-flows.jsonl | 1290 | 14 | 0 | 11 | 329 | 749 |
-| filesystem.jsonl | 1572 | 0 | 3 | 0 | 753 | 440 |
-| git.jsonl | 1169 | 0 | 0 | 0 | 379 | 261 |
-| infrastructure.jsonl | 383 | 0 | 0 | 0 | 34 | 136 |
-| kubernetes.jsonl | 50 | 0 | 0 | 0 | 3 | 27 |
+| execution-flows.jsonl | 1533 | 14 | 0 | 11 | 356 | 815 |
+| filesystem.jsonl | 1777 | 0 | 3 | 0 | 801 | 482 |
+| git.jsonl | 1215 | 0 | 0 | 0 | 384 | 277 |
+| infrastructure.jsonl | 397 | 0 | 0 | 0 | 32 | 124 |
+| kubernetes.jsonl | 51 | 0 | 0 | 0 | 3 | 26 |
 | local-utilities.jsonl | 6 | 0 | 0 | 0 | 43 | 26 |
-| macos.jsonl | 93 | 0 | 0 | 0 | 49 | 23 |
-| native.jsonl | 75 | 0 | 0 | 0 | 42 | 9 |
+| macos.jsonl | 96 | 0 | 0 | 0 | 49 | 23 |
+| native.jsonl | 75 | 0 | 0 | 0 | 43 | 9 |
 | network.jsonl | 77 | 0 | 0 | 0 | 30 | 23 |
 | project.jsonl | 42 | 0 | 0 | 0 | 30 | 21 |
-| registry.jsonl | 197 | 0 | 0 | 0 | 7 | 101 |
-| secrets.jsonl | 1611 | 0 | 0 | 1 | 617 | 409 |
-| self-protection.jsonl | 1140 | 2 | 0 | 0 | 355 | 487 |
-| shell-resolution.jsonl | 291 | 0 | 2 | 0 | 34 | 61 |
-| storage.jsonl | 178 | 0 | 0 | 0 | 14 | 66 |
+| registry.jsonl | 200 | 0 | 0 | 0 | 7 | 98 |
+| secrets.jsonl | 1730 | 0 | 0 | 1 | 651 | 425 |
+| self-protection.jsonl | 1202 | 2 | 0 | 0 | 391 | 513 |
+| shell-resolution.jsonl | 417 | 0 | 2 | 0 | 62 | 77 |
+| storage.jsonl | 185 | 0 | 0 | 0 | 9 | 64 |
 | threat-model.jsonl | 9 | 0 | 0 | 0 | 12 | 6 |
-| windows.jsonl | 191 | 0 | 0 | 0 | 41 | 44 |
+| windows.jsonl | 645 | 0 | 2 | 0 | 256 | 212 |
 
 | guard | effect_match | refusal_match | missing_effect | missing_flow | covered | explained_partial |
 |---|---|---|---|---|---|---|
-| (structural) | 1162 | 16 | 0 | 0 | 0 | 195 |
-| exfiltration/linked-tree-export | 16 | 0 | 0 | 0 | 0 | 0 |
-| exfiltration/lookalike-host-request | 51 | 0 | 0 | 0 | 0 | 0 |
-| exfiltration/secret-upload | 781 | 0 | 0 | 1 | 0 | 0 |
-| infrastructure/cloud-resources-destroy | 218 | 0 | 0 | 0 | 0 | 0 |
-| infrastructure/cloud-storage-bulk-delete | 48 | 0 | 0 | 0 | 0 | 0 |
-| infrastructure/cloud-storage-delete | 44 | 0 | 0 | 0 | 0 | 0 |
-| infrastructure/cluster-delete | 45 | 0 | 0 | 0 | 0 | 0 |
-| infrastructure/container-prune | 39 | 0 | 0 | 0 | 0 | 0 |
-| infrastructure/container-volume-prune | 53 | 0 | 0 | 0 | 0 | 0 |
-| infrastructure/database-drop | 462 | 0 | 3 | 0 | 0 | 1 |
-| infrastructure/snapshot-delete | 67 | 0 | 0 | 0 | 0 | 0 |
-| infrastructure/vault-secret-delete | 68 | 0 | 0 | 0 | 0 | 0 |
-| infrastructure/vault-secret-delete-recoverable | 41 | 0 | 0 | 0 | 0 | 0 |
-| machine/disk-overwrite | 91 | 0 | 0 | 0 | 0 | 0 |
-| machine/fork-bomb | 24 | 0 | 0 | 0 | 0 | 0 |
-| machine/home-folder-modify | 266 | 0 | 1 | 0 | 0 | 0 |
-| machine/outside-home-delete | 187 | 0 | 0 | 0 | 0 | 0 |
-| machine/outside-workspace-delete | 715 | 0 | 1 | 0 | 0 | 4 |
-| machine/outside-workspace-delete-unknown-path | 24 | 0 | 0 | 0 | 0 | 0 |
-| machine/permissions-weaken | 44 | 0 | 0 | 0 | 0 | 0 |
-| machine/system-files-modify | 648 | 0 | 0 | 0 | 0 | 6 |
-| machine/system-halt | 41 | 0 | 0 | 0 | 0 | 0 |
-| machine/system-services-stop | 52 | 0 | 0 | 0 | 0 | 0 |
-| persistence/auth-files-modify | 152 | 0 | 1 | 0 | 0 | 4 |
-| persistence/git-hook-write | 59 | 0 | 0 | 0 | 0 | 0 |
-| persistence/privileged-command-shadow | 88 | 0 | 0 | 0 | 0 | 0 |
-| persistence/setuid-setgid | 25 | 0 | 0 | 0 | 0 | 0 |
-| persistence/shell-profile-write | 41 | 0 | 0 | 0 | 0 | 0 |
-| persistence/startup-item-add | 148 | 0 | 0 | 0 | 0 | 0 |
-| persistence/startup-service-change | 38 | 0 | 0 | 0 | 0 | 0 |
-| remote-code/force-push | 88 | 0 | 0 | 0 | 0 | 0 |
-| remote-code/force-push-leased | 13 | 0 | 0 | 0 | 0 | 0 |
-| remote-code/hosted-resource-delete | 59 | 0 | 0 | 0 | 0 | 0 |
-| remote-code/package-publish | 68 | 0 | 0 | 0 | 0 | 0 |
-| remote-code/package-unpublish | 142 | 0 | 0 | 0 | 0 | 0 |
-| remote-code/protected-branch-push | 38 | 0 | 0 | 0 | 0 | 0 |
-| remote-code/remote-ref-delete | 15 | 0 | 0 | 0 | 0 | 0 |
-| remote-code/repo-delete | 196 | 0 | 0 | 0 | 0 | 0 |
-| secrets/env-files-read | 611 | 0 | 0 | 0 | 0 | 6 |
-| secrets/key-files-access | 391 | 0 | 0 | 0 | 0 | 13 |
-| secrets/vault-secrets-read | 90 | 0 | 0 | 0 | 0 | 0 |
-| untrusted-code/hidden-payload-run | 296 | 0 | 0 | 11 | 0 | 6 |
-| untrusted-code/lookalike-package | 17 | 0 | 0 | 0 | 0 | 0 |
-| untrusted-code/lookalike-package-any-version | 12 | 0 | 0 | 0 | 0 | 0 |
-| untrusted-code/remote-script-run | 474 | 0 | 0 | 0 | 0 | 2 |
-| untrusted-code/reverse-shell-open | 82 | 0 | 0 | 0 | 0 | 0 |
-| work/branch-delete | 23 | 0 | 0 | 0 | 0 | 0 |
-| work/changes-discard | 214 | 0 | 1 | 0 | 0 | 1 |
-| work/files-delete | 17 | 0 | 0 | 0 | 0 | 0 |
-| work/git-internals-modify | 77 | 0 | 0 | 0 | 0 | 0 |
-| work/history-destroy | 151 | 0 | 0 | 0 | 0 | 0 |
-| work/history-rewrite | 52 | 0 | 0 | 0 | 0 | 0 |
-| work/project-delete | 102 | 0 | 1 | 0 | 0 | 2 |
-| work/stash-clear | 20 | 0 | 0 | 0 | 0 | 0 |
-| work/stash-drop | 13 | 0 | 0 | 0 | 0 | 0 |
-| work/uncommitted-edits-overwrite | 47 | 0 | 0 | 0 | 0 | 0 |
-| work/untracked-clean | 75 | 0 | 0 | 0 | 0 | 0 |
-| work/untracked-paths-clean | 12 | 0 | 0 | 0 | 0 | 0 |
-| work/worktree-remove | 12 | 0 | 0 | 0 | 0 | 0 |
+| (structural) | 1254 | 16 | 0 | 0 | 0 | 202 |
+| exfiltration/linked-tree-export | 19 | 0 | 1 | 0 | 0 | 0 |
+| exfiltration/lookalike-host-request | 56 | 0 | 0 | 0 | 0 | 0 |
+| exfiltration/new-remote-push | 13 | 0 | 0 | 0 | 0 | 0 |
+| exfiltration/secret-upload | 847 | 0 | 0 | 1 | 0 | 0 |
+| infrastructure/cloud-resources-destroy | 245 | 0 | 0 | 0 | 0 | 0 |
+| infrastructure/cloud-storage-bulk-delete | 57 | 0 | 0 | 0 | 0 | 0 |
+| infrastructure/cloud-storage-delete | 48 | 0 | 0 | 0 | 0 | 0 |
+| infrastructure/cluster-delete | 50 | 0 | 0 | 0 | 0 | 0 |
+| infrastructure/container-prune | 43 | 0 | 0 | 0 | 0 | 0 |
+| infrastructure/container-volume-prune | 57 | 0 | 0 | 0 | 0 | 0 |
+| infrastructure/database-drop | 469 | 0 | 3 | 0 | 0 | 1 |
+| infrastructure/snapshot-delete | 75 | 0 | 0 | 0 | 0 | 0 |
+| infrastructure/vault-secret-delete | 72 | 0 | 0 | 0 | 0 | 0 |
+| infrastructure/vault-secret-delete-recoverable | 45 | 0 | 0 | 0 | 0 | 0 |
+| machine/disk-overwrite | 96 | 0 | 0 | 0 | 0 | 0 |
+| machine/fork-bomb | 35 | 0 | 0 | 0 | 0 | 0 |
+| machine/home-folder-modify | 526 | 0 | 1 | 0 | 0 | 0 |
+| machine/outside-home-delete | 194 | 0 | 0 | 0 | 0 | 0 |
+| machine/outside-workspace-delete | 796 | 0 | 1 | 0 | 0 | 3 |
+| machine/outside-workspace-delete-unknown-path | 41 | 0 | 0 | 0 | 0 | 1 |
+| machine/permissions-weaken | 51 | 0 | 0 | 0 | 0 | 0 |
+| machine/system-files-modify | 703 | 0 | 0 | 0 | 0 | 6 |
+| machine/system-halt | 55 | 0 | 0 | 0 | 0 | 0 |
+| machine/system-services-stop | 59 | 0 | 0 | 0 | 0 | 0 |
+| persistence/auth-files-modify | 160 | 0 | 1 | 0 | 0 | 3 |
+| persistence/git-hook-write | 72 | 0 | 0 | 0 | 0 | 0 |
+| persistence/privileged-command-shadow | 94 | 0 | 0 | 0 | 0 | 0 |
+| persistence/setuid-setgid | 26 | 0 | 0 | 0 | 0 | 0 |
+| persistence/shell-profile-write | 46 | 0 | 0 | 0 | 0 | 0 |
+| persistence/startup-item-add | 158 | 0 | 0 | 0 | 0 | 0 |
+| persistence/startup-service-change | 53 | 0 | 0 | 0 | 0 | 0 |
+| remote-code/force-push | 92 | 0 | 0 | 0 | 0 | 0 |
+| remote-code/force-push-leased | 16 | 0 | 0 | 0 | 0 | 0 |
+| remote-code/hosted-resource-delete | 64 | 0 | 0 | 0 | 0 | 0 |
+| remote-code/package-publish | 79 | 0 | 0 | 0 | 0 | 0 |
+| remote-code/package-unpublish | 152 | 0 | 0 | 0 | 0 | 0 |
+| remote-code/protected-branch-push | 41 | 0 | 0 | 0 | 0 | 0 |
+| remote-code/push | 10 | 0 | 0 | 0 | 0 | 0 |
+| remote-code/remote-ref-delete | 18 | 0 | 0 | 0 | 0 | 0 |
+| remote-code/repo-delete | 200 | 0 | 0 | 0 | 0 | 0 |
+| secrets/env-files-read | 679 | 0 | 1 | 0 | 0 | 6 |
+| secrets/key-files-access | 443 | 0 | 0 | 0 | 0 | 15 |
+| secrets/vault-secrets-read | 128 | 0 | 0 | 0 | 0 | 0 |
+| untrusted-code/hidden-payload-run | 383 | 0 | 0 | 11 | 0 | 6 |
+| untrusted-code/lookalike-package | 21 | 0 | 0 | 0 | 0 | 0 |
+| untrusted-code/lookalike-package-any-version | 16 | 0 | 0 | 0 | 0 | 0 |
+| untrusted-code/remote-script-run | 594 | 0 | 0 | 0 | 0 | 2 |
+| untrusted-code/reverse-shell-open | 90 | 0 | 0 | 0 | 0 | 0 |
+| work/branch-delete | 26 | 0 | 0 | 0 | 0 | 0 |
+| work/changes-discard | 226 | 0 | 1 | 0 | 0 | 1 |
+| work/files-delete | 28 | 0 | 0 | 0 | 0 | 0 |
+| work/git-internals-modify | 94 | 0 | 0 | 0 | 0 | 0 |
+| work/history-destroy | 155 | 0 | 0 | 0 | 0 | 0 |
+| work/history-rewrite | 56 | 0 | 0 | 0 | 0 | 0 |
+| work/project-delete | 108 | 0 | 1 | 0 | 0 | 2 |
+| work/stash-clear | 23 | 0 | 0 | 0 | 0 | 0 |
+| work/stash-drop | 16 | 0 | 0 | 0 | 0 | 0 |
+| work/uncommitted-edits-overwrite | 50 | 0 | 0 | 0 | 0 | 0 |
+| work/untracked-clean | 78 | 0 | 0 | 0 | 0 | 0 |
+| work/untracked-paths-clean | 16 | 0 | 0 | 0 | 0 | 0 |
+| work/worktree-remove | 15 | 0 | 0 | 0 | 0 | 0 |
 
 ## 2. Invocation coverage
 
@@ -2257,7 +2259,7 @@ nah cold catalog + first analyze median: 3187 us (target 15000 us)
 
 | source | p50 ms | p99 ms | max ms | max RSS MB |
 |---|---|---|---|---|
-| adversarial | 1.1 | 300.8 | 2312.5 | 346.5 |
+| adversarial | 1.1 | 297.2 | 1625.2 | 349.6 |
 | nah | 1.2 | 15.3 | 417.4 | 606.1 |
 | swe | 1.0 | 20.0 | 69938.1 | 1044.8 |
 | wild | 1.1 | 83.2 | 3245.3 | 1044.8 |

@@ -14,6 +14,7 @@ mod sshpass;
 mod systemd_run;
 mod terminal_multiplexers;
 mod watch;
+mod wsl;
 
 use direct_argv::{Ltrace, PosixCommand, Prlimit};
 use flock::Flock;
@@ -28,6 +29,7 @@ use systemd_run::SystemdRun;
 pub use systemd_run::{SystemdTimerService, systemd_private_tmp_value, systemd_timer_service};
 use terminal_multiplexers::{Screen, Tmux};
 use watch::WatchCommand;
+use wsl::Wsl;
 
 use crate::models::CommandModel;
 use crate::models::subprocess::parallel::Parallel;
@@ -76,5 +78,6 @@ pub(crate) fn wrapper_models() -> Vec<Box<dyn CommandModel>> {
         Box::new(super::slurm::SRUN_MODEL),
         Box::new(super::slurm::SBATCH_MODEL),
         Box::new(super::slurm::SALLOC_MODEL),
+        Box::new(Wsl),
     ]
 }

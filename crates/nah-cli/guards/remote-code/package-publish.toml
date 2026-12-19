@@ -21,8 +21,10 @@ not modeled.
 '''
 
 default_reason = '''
-It is off by default because publishing is the routine end of a release the
-user usually asked for.
+It is on by default because a published release reaches downstream users at
+once and registries limit or forbid taking it back, so an unasked-for publish
+cannot be cleanly undone and warrants a human handoff.
+`remote-code/package-unpublish` covers unpublishing and ownership changes.
 '''
 
 kind = "mistake"

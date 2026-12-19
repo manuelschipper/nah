@@ -78,7 +78,7 @@ fn head_tail_scan(
     argv: &[Word],
     dialect: effinterp_proto::OsDialect,
 ) -> crate::models::args::Scanned<'_> {
-    let tail = crate::models::utility_name(argv) == "tail";
+    let tail = crate::models::utility_name(argv, dialect) == "tail";
     let names = match (dialect, tail) {
         (effinterp_proto::OsDialect::Macos, false) => BSD_HEAD_OPTIONS,
         (effinterp_proto::OsDialect::Macos, true) => BSD_TAIL_OPTIONS,

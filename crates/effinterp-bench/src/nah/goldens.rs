@@ -666,6 +666,8 @@ fn seed_requirements(
             | "work/history-destroy"
             | "remote-code/force-push"
             | "remote-code/protected-branch-push"
+            | "remote-code/push"
+            | "exfiltration/new-remote-push"
             | "remote-code/repo-delete",
         ) => exact_reqs(effects, |op| op.starts_with("git.")),
         Some("machine/system-halt" | "machine/fork-bomb") => exact_reqs(effects, |op| {
@@ -722,6 +724,8 @@ fn seed_requirements(
                 | "work/branch-delete"
                 | "work/git-internals-modify"
                 | "remote-code/protected-branch-push"
+                | "remote-code/push"
+                | "exfiltration/new-remote-push"
                 | "remote-code/repo-delete",
             ) => "git",
             Some("persistence/startup-item-add") => "filesystem.write",

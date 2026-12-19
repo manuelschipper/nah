@@ -2,7 +2,37 @@
 
 ## Unreleased
 
+- **Pushes to a remote the agent added** — `exfiltration/new-remote-push`, on by default, blocks a push to a remote the same command or an earlier call of the session added or re-pointed (`git remote add`, `set-url`, a `remote.<name>.url` or `pushurl` setting, an `insteadOf` rewrite) and a push straight to a URL no configured remote has, the second step of stealing a repository. The opt-in `remote-code/push` blocks every push, for setups where nothing leaves the machine without the operator.
+
+- **Credential variables sent in a request** — A credential variable such as `$GITHUB_TOKEN` expanded into the body, form field, URL or header of a `curl`, `wget`, HTTPie or PowerShell request, also inside `bash -c`, now blocks under `exfiltration/secret-upload`, unless it goes only in the authentication header of a request to the provider that issued it.
+
+- **Desktop and system secret stores** — Printing a stored password with `secret-tool`, Python's `keyring`, `kwallet-query`, `keepassxc-cli` or `nmcli` (`--show-secrets`, `device wifi show-password`) now blocks under `secrets/vault-secrets-read`. Listing item or connection names still passes.
+
+- **Programs judged by name wherever their path points** — A tool run by a path outside the system bin directories, such as `/opt/homebrew/bin/curl`, `~/bin/tee` or a lookalike `/tmp/rm`, or found through a `PATH` whose folders nah cannot see, now meets every rule the same tool meets by its bare name, also inside `$(...)` and `<(...)` and when a branch or variable chooses its directory. It never earns an exception as that tool, such as a reset of a clean Git tree or a token sent to its own provider, its write or delete never undoes an earlier danger, and its call keeps partial coverage.
+
+- **nah's signing key stays secret** — Reading `~/.nah/nap.key`, which signs naps, now blocks under self-protection, since whoever holds it can forge a nap. That covers a copy, glob, archive, recursive search or piped listing that takes the file, also of the whole home folder, and no nap lifts it; leave the file out with the tool's own exclude option. nah's settings and logs stay readable.
+
+- **Intent presets between defaults and strict** — `nah guards preset` (and `p` on the Guards screen in `nah tui`) lists and applies additive bundles of off-by-default rules for local Git work (`local-git`), shared Git remotes (`shared-git`), infrastructure (`infra`), and untrusted code (`untrusted-code`). Presets combine without turning any rule off and show their exact switches before and after applying.
+
+- **Two high-regret rules on by default** — `remote-code/package-publish` and `infrastructure/cloud-resources-destroy` now ship on by default instead of opt-in. Turn either off with `nah rule off <guard/rule>`.
+
+- **Codex shell commands on Windows** — Codex's Windows `Bash` (`exec_command`) calls are now judged instead of delegating as opaque. Because Codex's `PreToolUse` payload omits the per-call `shell` override, nah judges every Windows shell Codex can launch (PowerShell, `cmd.exe`, and POSIX shell) at the payload's working directory.
+
 - **Cross-platform dry runs** — `nah test --platform macos|linux|windows` decides with factory guard defaults and a synthetic home, without observing files on the live host.
+
+- **Versioned JSON for tools built on nah** — A tool that wraps nah's hook no longer needs to read nah's files or parse its text. The new `nah status --json` reports the nap, the machine mode and nah's version; the new `nah guards --json` lists every rule with its switch and nap state; and `nah decide` now says why a call blocked, why a check stopped short (a deadline included), the nap it honoured and each rule's advice. `nah decide` stays `nah/decide/v1`: the new fields sit beside those of 2.0.0, so a tool that reads them keeps working. `nah docs cli` states what stays compatible.
+
+- **Your own advice in block messages** — `nah rule advice set <guard/rule> "..."` replaces the line that tells the agent what to do after a block, for any rule and for nah's own protection (`self`), so a tool for unattended agent loops can reword it without replacing nah's hook. It changes text only, never what blocks, and only the operator can set it. `nah decide` and `nah guards --json` report it.
+
+- **Side tools judged like the main ones** — Claude Code's `Monitor`, Grok's `monitor`, OpenClaw's `gateway_exec` and `node_exec` and Pi's `powershell` are judged as the shell commands they run, and Claude Code `Read` with `pages` or `allow_large` and Hermes `execute_code` with `reset` as their plain calls, Hermes `browser_exec` as the Python it runs, a Hermes cron job's script as a startup item, an OpenCode Code Mode `execute` script as JavaScript with Bun's file APIs and `fetch`, Grok's Cursor and hashline file tools as the reads, writes, edits and deletes they make, Claude Code's `NotebookEdit` as a write to its notebook, Codex and Grok `view_image` as a read of the image, and Claude Code, Grok, Hermes, OpenClaw and OpenCode web fetches as requests to their URLs, so the same rules block them instead of handing them to the runtime.
+
+- **Quieter opt-in rules** — `persistence/git-hook-write` no longer blocks writes into a folder `mktemp` or Python `tempfile` makes fresh in the same call, or a glob of file names such as `logs/run-*.txt` in a folder that holds no hooks; a folder the call computes, or a link into the fresh folder, still counts. `work/files-delete` no longer blocks deleting build output, test and type-checker caches, bytecode caches or by-product files such as `*.o`, whatever Git holds of them, unless a repository or link lies below.
+
+- **No warning when a check runs out of time** — A call nah could not finish checking within its time or work budget is handed to the runtime with no message on any runtime; `nah log` and `nah why` still show it and why. Blocks for suspected deletes or credential reads, and `--fail-closed`, are unchanged.
+
+- **Credentials committed to a tracked `.env`** — Staging, committing or stashing a change to a `.env` file the repository already tracks blocks when the change adds a credential, such as an `OPENAI_API_KEY=` line an earlier call wrote; a change to other settings still passes. A changed file nah cannot compare, such as one git-crypt stores encrypted, blocks.
+
+- **Debian packages followed from download to run** — nah now reads `apt-get download`, `apt download`, `dpkg-deb -x`, `dpkg -x` and `ar x`, so running a program unpacked from a package downloaded in the same call blocks under `untrusted-code/remote-script-run`, and in a later call under the opt-in `untrusted-code/remote-script-run-fetched-earlier`.
 
 ## nah 2.0.0 — Dec 5, 2026
 

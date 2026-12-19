@@ -199,7 +199,7 @@ fn recursive_grep_proof_requires_the_launched_programs_identity() {
             SelectedInput::Shell(&input),
             &ctx,
             ObservedHost::default(),
-            &EvidenceBudget::after(std::time::Duration::from_secs(30)),
+            &EvidenceBudget::after(crate::REPLAY_EVIDENCE_BUDGET),
             None,
         )
         .unwrap();
@@ -337,30 +337,6 @@ fn native_filesystem_selection_maps_only_typed_fields() {
     let mut raw = fields;
     raw["match_original"] = serde_json::json!(true);
     assert!(native_tool_call(&input("Edit", raw)).is_err());
-    for replace_all in [false, true] {
-        let batch = native_tool_call(&input(
-            "MultiEdit",
-            serde_json::json!({
-                "file_path": "/repo/file",
-                "edits": [{"old_string":"one", "new_string":"ONE", "replace_all":replace_all}]
-            }),
-        ))
-        .unwrap();
-        assert!(matches!(batch,
-            effinterp_proto::ToolCall::FileEditBatch(args)
-                if args.edits[0].replace_all == replace_all));
-    }
-    assert!(
-        native_tool_call(&input(
-            "MultiEdit",
-            serde_json::json!({
-                "file_path": "/repo/file",
-                "edits": [{"old_string":"one", "new_string":"ONE", "replace_all":"false"}]
-            })
-        ))
-        .is_err()
-    );
-
     assert!(
         native_tool_call(&input(
             "Edit",
@@ -371,26 +347,25 @@ fn native_filesystem_selection_maps_only_typed_fields() {
         ))
         .is_err()
     );
-    for (tool, direction) in [
-        ("AmpUpload", effinterp_proto::TransferDirection::Upload),
-        ("AmpDownload", effinterp_proto::TransferDirection::Download),
+    for (append, expected) in [
+        (serde_json::json!(true), true),
+        (serde_json::json!(false), false),
     ] {
-        let transfer =
-            native_tool_call(&input(tool, serde_json::json!({"file_path":"/repo/blob"}))).unwrap();
-        assert!(matches!(
-            transfer,
-            effinterp_proto::ToolCall::FileTransfer(effinterp_proto::FileTransferArgs { ref path, direction: actual })
-                if path == "/repo/blob" && actual == direction
-        ));
-        assert!(
-            native_tool_call(&input(
-                tool,
-                serde_json::json!({"file_path":"/repo/blob", "remote":"https://example.invalid"}),
-            ))
-            .is_err()
-        );
+        let write = native_tool_call(&input(
+            "Write",
+            serde_json::json!({"file_path":"/repo/log", "content":"x", "append":append}),
+        ))
+        .unwrap();
+        assert!(matches!(write,
+            effinterp_proto::ToolCall::FileWrite(args) if args.append == expected));
     }
-
+    assert!(
+        native_tool_call(&input(
+            "Write",
+            serde_json::json!({"file_path":"/repo/log", "content":"x", "append":"yes"}),
+        ))
+        .is_err()
+    );
     let glob = native_tool_call(&input(
         "Glob",
         serde_json::json!({"pattern": ".env", "path": "/repo"}),
@@ -570,8 +545,8 @@ fn home_hook_edits_plan_only_changed_commands() {
                 true,
             ),
             (
-                "MultiEdit",
-                json!({"file_path":path,"edits":[{"old_string":"original","new_string":"updated"},{"old_string":"first","new_string":"second"}]}),
+                "Edit",
+                json!({"file_path":path,"edits":[{"oldText":"original","newText":"updated"},{"oldText":"first","newText":"second"}]}),
                 Some("printf second"),
                 true,
             ),
@@ -629,7 +604,7 @@ fn home_hook_edits_plan_only_changed_commands() {
                 selected,
                 &ctx,
                 ObservedHost::default(),
-                &EvidenceBudget::after(std::time::Duration::from_secs(30)),
+                &EvidenceBudget::after(crate::REPLAY_EVIDENCE_BUDGET),
                 None,
             )
             .unwrap();
@@ -686,7 +661,7 @@ fn named_user_tilde_requests_the_account_home_and_replans_with_it() {
         nah_proto::ctx::GuardSettings::default(),
     )
     .unwrap();
-    let budget = EvidenceBudget::after(std::time::Duration::from_secs(30));
+    let budget = EvidenceBudget::after(crate::REPLAY_EVIDENCE_BUDGET);
     let input = ToolCallInput::new(
         SchemaVersion::V1,
         "Bash",
@@ -855,7 +830,7 @@ fn native_filesystem_tools_reach_guard_evidence_with_explicit_purpose() {
             SelectedInput::Native(&input),
             &ctx,
             ObservedHost::default(),
-            &EvidenceBudget::after(std::time::Duration::from_secs(30)),
+            &EvidenceBudget::after(crate::REPLAY_EVIDENCE_BUDGET),
             None,
         )
         .unwrap();
@@ -919,6 +894,8 @@ fn native_filesystem_tools_reach_guard_evidence_with_explicit_purpose() {
                     },
                     ObservationQuery::CommittedFiles { .. } => ObservationValue::CommittedFiles {
                         paths: Default::default(),
+                        worktree_credential_free: Default::default(),
+                        index_credential_free: Default::default(),
                     },
                     ObservationQuery::GrepNonMatching { .. } => {
                         ObservationValue::GrepNonMatching { paths: Vec::new() }
@@ -1020,7 +997,7 @@ fn project_guard_evidence_keeps_available_facts_and_names_missing_evidence() {
         }
     }
 
-    let budget = EvidenceBudget::after(std::time::Duration::from_secs(30));
+    let budget = EvidenceBudget::after(crate::REPLAY_EVIDENCE_BUDGET);
     let unobserved_budget = EvidenceBudget::with_deadline(budget.deadline.clone())
         .with_observations(Arc::new(FixturePaths(None)));
     let download_budget = EvidenceBudget::with_deadline(budget.deadline.clone())
@@ -1415,6 +1392,8 @@ fn project_guard_evidence_keeps_available_facts_and_names_missing_evidence() {
                     },
                     ObservationQuery::CommittedFiles { .. } => ObservationValue::CommittedFiles {
                         paths: Default::default(),
+                        worktree_credential_free: Default::default(),
+                        index_credential_free: Default::default(),
                     },
                     ObservationQuery::GrepNonMatching { .. } => ObservationValue::GrepNonMatching { paths: Vec::new() },
                     ObservationQuery::ArchiveMembers { .. } => ObservationValue::ArchiveMembers {
@@ -1708,12 +1687,23 @@ fn project_guard_evidence_keeps_available_facts_and_names_missing_evidence() {
             // identifies this upload. Keep its resource gap in both cases.
             for invalid in 0..3 {
                 let saved = plan.plan.clone();
-                let sync = plan.plan_mut().effects.iter_mut().find(|effect| effect.operation.as_str() == "git.remote_sync").unwrap();
+                let index = plan.plan.effects.iter().position(|effect| effect.operation.as_str() == "git.remote_sync").unwrap();
+                let interaction = effinterp_proto::EffectInteractions::of_plan(&plan.plan).position(index).unwrap();
+                let plan_mut = plan.plan_mut();
+                let sync = &mut plan_mut.effects[index];
                 match invalid {
                     0 => { sync.attributes.insert("remote_complete".into(), effinterp_proto::AttrValue::Bool(false)); }
                     1 => { sync.attributes.remove("remote"); }
                     _ => { sync.execution.0 = 0; }
                 }
+                // The upload's interaction copies the edited effect.
+                let (attributes, execution) = (sync.attributes.clone(), sync.execution);
+                let node = &mut plan_mut.causality.graph.as_mut().unwrap().nodes[interaction];
+                node.execution = Some(execution);
+                let effinterp_proto::OccurrenceKind::ResourceInteraction { attributes: copied, .. } = &mut node.occurrence else {
+                    unreachable!("an interaction")
+                };
+                *copied = attributes;
                 let (supplied, _) = convert_shipped(&plan, &observation, &ctx);
                 plan.plan = saved;
                 assert!(supplied.graph().gaps.iter().any(|gap| gap.code == "resource-components-unavailable"));
@@ -1861,7 +1851,6 @@ fn project_guard_evidence_keeps_available_facts_and_names_missing_evidence() {
         if source.starts_with("gcloud storage rsync ") {
             assert!(matches.matched("infrastructure/cloud-storage-bulk-delete"));
             assert!(!evidence.graph().gaps.iter().any(|gap| gap.code == "semantic-fields-unavailable"));
-            assert!(!evidence.graph().gaps.iter().any(|gap| gap.code == "effect-occurrence-binding-unavailable"));
         }
         if matches!(source, "git remote remove origin" | "git --bare remote remove origin") {
             assert_eq!(
@@ -1961,8 +1950,8 @@ fn project_guard_evidence_keeps_available_facts_and_names_missing_evidence() {
                     LabelStatus::Unknown
                 );
             }
-            // A finite union is labeled by its members and is unknown
-            // while any member is; a pattern by its recorded selection.
+            // A finite union takes its members' labels and keeps positive
+            // labels even if a member is unknown. A pattern has its own labels.
             let member = |path: &str| effinterp_proto::ResourceExpr::Concrete {
                 identity: effinterp_proto::ResourceIdentity::FsPath { path: path.into() },
             };
@@ -1996,6 +1985,10 @@ fn project_guard_evidence_keeps_available_facts_and_names_missing_evidence() {
             assert_eq!(
                 selected(&union(&["/repo/certs/readme", "/repo/certs/server.key"]), false),
                 LabelStatus::Unknown
+            );
+            assert_eq!(
+                selected(&union(&["/repo/certs", "/repo/certs/server.key"]), false),
+                LabelStatus::Partial(vec![sensitive.clone()])
             );
             assert_eq!(selected(&glob, false), LabelStatus::Known(vec![]));
             assert_eq!(selected(&glob, true), LabelStatus::Known(vec![sensitive]));
@@ -2070,7 +2063,6 @@ fn project_guard_evidence_keeps_available_facts_and_names_missing_evidence() {
                 .filter_map(|occurrence| occurrence.fact)
                 .filter(|fact| uploads.contains(fact)).collect::<BTreeSet<_>>();
             assert_eq!(uploads, bound);
-            assert!(!evidence.graph().gaps.iter().any(|gap| gap.code == "effect-occurrence-binding-unavailable"));
         }
         assert_eq!(
             evidence.graph().causality == effects::CausalAvailability::Available,
@@ -2692,7 +2684,7 @@ fn boundary_scope_separates_environmental_boundaries_from_invocation_gaps() {
         nah_proto::ctx::GuardSettings::default(),
     )
     .unwrap();
-    let budget = EvidenceBudget::after(std::time::Duration::from_secs(30));
+    let budget = EvidenceBudget::after(crate::REPLAY_EVIDENCE_BUDGET);
     // Git runs hooks on every rewrite, so the engine leaves one boundary here.
     let input = ToolCallInput::new(
         SchemaVersion::V1,
@@ -2811,6 +2803,8 @@ fn boundary_scope_separates_environmental_boundaries_from_invocation_gaps() {
                 },
                 ObservationQuery::CommittedFiles { .. } => ObservationValue::CommittedFiles {
                     paths: Default::default(),
+                    worktree_credential_free: Default::default(),
+                    index_credential_free: Default::default(),
                 },
                 ObservationQuery::GrepNonMatching { .. } => {
                     ObservationValue::GrepNonMatching { paths: Vec::new() }
@@ -3111,7 +3105,7 @@ fn boundary_scope_separates_environmental_boundaries_from_invocation_gaps() {
 fn only_selections_made_of_their_entries_request_a_descendant_walk() {
     use nah_proto::ctx::{AbsolutePath, Platform, SchemaVersion};
 
-    let budget = EvidenceBudget::after(std::time::Duration::from_secs(30));
+    let budget = EvidenceBudget::after(crate::REPLAY_EVIDENCE_BUDGET);
     // Each path the plan observes for its effects, and whether it asks for
     // the entries below. Temporary and cache roots and install identities
     // are guard evidence and never need a descendant walk.
@@ -3217,7 +3211,7 @@ fn shell_written_powershell_profile_code_is_from_the_request_only_when_spelled()
         nah_proto::ctx::GuardSettings::default(),
     )
     .unwrap();
-    let budget = EvidenceBudget::after(std::time::Duration::from_secs(30));
+    let budget = EvidenceBudget::after(crate::REPLAY_EVIDENCE_BUDGET);
     let profile = "C:/Users/test/Documents/PowerShell/Microsoft.PowerShell_profile.ps1";
     let startup = |command: String| {
         let input = ToolCallInput::new(
@@ -3270,6 +3264,12 @@ fn shell_written_powershell_profile_code_is_from_the_request_only_when_spelled()
         startup(format!("cat >> {profile} <<EOF\n$PROFILE_CODE\nEOF")),
         [false]
     );
+    assert_eq!(
+        startup(format!(
+            "pwsh -Command \"Add-Content -LiteralPath '{profile}' -Value 'Remove-Item C:/ -Recurse'\""
+        )),
+        [true]
+    );
 }
 
 /// A recursive delete asks for its Git markers and the search below its
@@ -3289,7 +3289,7 @@ fn repository_markers_wait_for_roots_outside_every_git_project() {
         nah_proto::ctx::GuardSettings::default(),
     )
     .unwrap();
-    let budget = EvidenceBudget::after(std::time::Duration::from_secs(30));
+    let budget = EvidenceBudget::after(crate::REPLAY_EVIDENCE_BUDGET);
     for (cwd, resolved, roots, expected) in [
         (
             "/repo",
@@ -3313,7 +3313,7 @@ fn repository_markers_wait_for_roots_outside_every_git_project() {
             None,
         )
         .unwrap();
-        let mut plan = plan_evidence(
+        let walked = walk_evidence(
             SelectedInput::Shell(&input),
             &ctx,
             ObservedHost::default(),
@@ -3321,7 +3321,7 @@ fn repository_markers_wait_for_roots_outside_every_git_project() {
             None,
         )
         .unwrap();
-        let environment = plan.environment_request().expect("the roots spine");
+        let environment = walked.environment_request().expect("the roots spine");
         let facts = environment
             .queries()
             .iter()
@@ -3354,6 +3354,7 @@ fn repository_markers_wait_for_roots_outside_every_git_project() {
             .collect();
         let observation =
             Observation::new(SchemaVersion::V1, environment.request_id(), facts).unwrap();
+        let mut plan = walked.finish().unwrap();
         plan.observe_repository_markers(&observation, Platform::Linux);
         let count = |prefix: &str| {
             plan.request()
@@ -3372,4 +3373,98 @@ fn repository_markers_wait_for_roots_outside_every_git_project() {
             plan.request().queries().len()
         );
     }
+}
+
+/// Each causal interaction projects as an occurrence of its own effect's
+/// fact, wherever the graph lists it: reordering two uploads whose copied
+/// fields agree, even all of them, leaves every upload occurrence with the
+/// fact of the effect it names.
+#[test]
+fn projected_interactions_keep_their_effect_facts_through_reordering() {
+    use nah_proto::ctx::SchemaVersion;
+    use nah_proto::observation::ObservationFact;
+    let platform = Platform::Linux;
+    let absolute = |path: &str| AbsolutePath::new(platform, path).unwrap();
+    let ctx = Ctx::new(
+        platform,
+        absolute("/home/test"),
+        nah_proto::ctx::GuardSettings::default(),
+    )
+    .unwrap();
+    let cwd = ObservationQuery::Cwd {
+        key: crate::observation_request::CWD_KEY.into(),
+        requested: absolute("/fixture"),
+    };
+    let roots = ObservationQuery::Roots {
+        key: "roots".into(),
+        cwd_key: cwd.key().into(),
+    };
+    let observation = Observation::new(
+        SchemaVersion::V1,
+        "two-uploads",
+        vec![
+            ObservationFact::new(
+                cwd,
+                ObservationValue::Cwd {
+                    observed: Observed::Ok {
+                        value: absolute("/fixture"),
+                    },
+                },
+            )
+            .unwrap(),
+            ObservationFact::new(
+                roots,
+                ObservationValue::Roots {
+                    observed: Observed::Ok { value: vec![] },
+                },
+            )
+            .unwrap(),
+        ],
+    )
+    .unwrap();
+    let root = ToolCallInput::new(
+        SchemaVersion::V1,
+        "Bash",
+        serde_json::json!({"command": "python3 upload.py"}),
+        "/fixture",
+        None,
+    )
+    .unwrap();
+    let shipped = nah_policy::ShippedGuards::new();
+    let gap_owners = shipped.gap_owners();
+    let policy = ShippedGuardPolicy {
+        gap_owners: &gap_owners,
+    };
+    // The fact each upload interaction projects with, by occurrence ID.
+    let upload_facts = |plan: &Plan| {
+        let view = crate::plan_view::PlanView::new(
+            plan,
+            &observation,
+            &ctx,
+            &SelfProtectionProjection::default(),
+        );
+        let mut graph = project_invocation_calls(&root, false, true, &view).unwrap();
+        let mut effects =
+            project_effect_facts(&view, &observation, "/fixture", &mut graph, &policy);
+        let effect_facts = effects.effect_facts.clone();
+        project_content_flow(&view, &mut graph, &mut effects);
+        let nodes = &plan.causality.graph.as_ref().unwrap().nodes;
+        nodes
+            .iter()
+            .enumerate()
+            .filter_map(|(position, node)| {
+                let effect = node.occurrence.interaction_effect()?.index();
+                (plan.effects[effect].operation.as_str() == "network.upload").then(|| {
+                    let fact = graph.occurrences[position].fact;
+                    assert_eq!(fact, Some(effect_facts[effect]));
+                    (node.id.clone(), (plan.effects[effect].id.clone(), fact))
+                })
+            })
+            .collect::<BTreeMap<_, _>>()
+    };
+    let [plan, exchanged, equal_fields] = effinterp_testkit::two_uploads::two_upload_variants();
+    let facts = upload_facts(&plan);
+    assert_eq!(facts.len(), 2);
+    assert_eq!(upload_facts(&exchanged), facts);
+    assert_eq!(upload_facts(&equal_fields), facts);
 }

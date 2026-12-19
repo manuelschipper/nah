@@ -636,6 +636,44 @@ fn the_defaults_and_strict_stage_the_diff_from_what_is_stored() {
 }
 
 #[test]
+fn staging_intent_presets_is_additive_and_never_turns_rules_off() {
+    let mut app = App::fixture();
+    let presets = crate::guard_presets::guard_presets();
+    let local_git = presets.iter().find(|p| p.id == "local-git").unwrap();
+    let shared_git = presets.iter().find(|p| p.id == "shared-git").unwrap();
+
+    // `secrets/env-files-read` is stored off in App::fixture(), and we also
+    // stage a manual toggle on `untrusted-code/remote-script-run` off; staging
+    // presets must preserve both and add only the preset's off members.
+    app.toggle_guard();
+    assert_eq!(
+        staged(&app),
+        [("untrusted-code/remote-script-run".to_owned(), false)]
+    );
+
+    app.stage_preset(local_git);
+    for member in &local_git.rules {
+        assert!(app.rule_on(&member.rule), "{}", member.rule);
+        assert!(app.is_rule_pending(&member.rule), "{}", member.rule);
+    }
+    assert!(!app.rule_on("secrets/env-files-read"));
+    assert!(!app.rule_on("untrusted-code/remote-script-run"));
+    assert_eq!(app.pending_count(), 1 + local_git.rules.len());
+
+    // Combining a second preset adds its members without dropping the first.
+    app.stage_preset(shared_git);
+    for member in local_git.rules.iter().chain(&shared_git.rules) {
+        assert!(app.rule_on(&member.rule), "{}", member.rule);
+    }
+    assert!(!app.rule_on("secrets/env-files-read"));
+    assert!(!app.rule_on("untrusted-code/remote-script-run"));
+    assert_eq!(
+        app.pending_count(),
+        1 + local_git.rules.len() + shared_git.rules.len()
+    );
+}
+
+#[test]
 fn screen_navigation_wraps() {
     let mut app = App::fixture();
     app.previous_screen();

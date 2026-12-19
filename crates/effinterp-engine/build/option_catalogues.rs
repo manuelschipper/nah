@@ -10,14 +10,20 @@ mod bash_options;
 mod coreutils_options;
 #[path = "find_options.rs"]
 mod find_options;
+#[path = "findstr_options.rs"]
+mod findstr_options;
 #[path = "gh_options.rs"]
 mod gh_options;
+#[path = "package_manager_options.rs"]
+mod package_manager_options;
 #[path = "python_options.rs"]
 mod python_options;
 pub(super) use bash_options::generate_bash;
 pub(super) use coreutils_options::{generate_cat, generate_rm};
 pub(super) use find_options::generate_find;
+pub(super) use findstr_options::generate_findstr;
 pub(super) use gh_options::generate_gh_options;
+pub(super) use package_manager_options::generate_package_manager_options;
 pub(super) use python_options::generate_python;
 
 pub(super) fn generate_git(out_dir: &Path, source: &str) {

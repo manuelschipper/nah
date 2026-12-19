@@ -151,10 +151,7 @@ impl CredentialFile {
                 Sensitivity::CredentialSecret,
             ),
             Self::Pypirc => (
-                ini_credentials(text, |key, value| {
-                    key.eq_ignore_ascii_case("password")
-                        || key.eq_ignore_ascii_case("repository") && holds_credentialed_url(value)
-                }),
+                ini_credentials(text, pypirc_field),
                 Sensitivity::EnvironmentSecret,
             ),
             Self::Pem => {
@@ -188,6 +185,78 @@ impl CredentialFile {
             ),
         };
         Some(if secret { label } else { Sensitivity::None })
+    }
+}
+
+/// How nah reads the settings of an environment credential file, one line
+/// at a time: shell-style assignments in `.env`, `.env.*`, `*.env` and
+/// `.envrc`; the `password` and credentialed `repository` keys of
+/// `.pypirc`; the secret keys of `.boto`; the password field of a `.pgpass`
+/// entry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EnvironmentSettings {
+    Assignments,
+    Pypirc,
+    Boto,
+    Pgpass,
+}
+
+impl EnvironmentSettings {
+    /// The settings format of the environment credential file at `path`,
+    /// by name: one `sensitivity::environment_file` names, or a `*.env` or
+    /// `.envrc` file whose content can make it one. A template such as
+    /// `.env.example` has none.
+    pub fn at(path: &str, identity: impl Into<PathIdentity>) -> Option<Self> {
+        let identity = identity.into();
+        if super::sensitivity::environment_file(path, identity) {
+            let path = comparison_key(path, identity);
+            let name = path.rsplit_once('/').map_or(&*path, |(_, name)| name);
+            return Some(match name.to_ascii_lowercase().as_str() {
+                ".pypirc" => Self::Pypirc,
+                ".boto" => Self::Boto,
+                ".pgpass" => Self::Pgpass,
+                _ => Self::Assignments,
+            });
+        }
+        match CredentialFile::at(path, identity)? {
+            CredentialFile::Environment => Some(Self::Assignments),
+            CredentialFile::Pypirc => Some(Self::Pypirc),
+            _ => None,
+        }
+    }
+
+    /// Whether `changed` adds a literal credential assignment to
+    /// `committed`: a line `committed` does not hold that sets a credential
+    /// in this format. A changed or rotated value counts; a removed or
+    /// unchanged line does not. `None` when either text is past an
+    /// environment file's byte limit or is not UTF-8: nothing is
+    /// established then.
+    pub fn change_adds_credential(self, committed: &[u8], changed: &[u8]) -> Option<bool> {
+        fn text(bytes: &[u8]) -> Option<&str> {
+            if bytes.len() as u64 > CredentialFile::Environment.max_file_bytes() {
+                return None;
+            }
+            let text = std::str::from_utf8(bytes).ok()?;
+            Some(text.strip_prefix('\u{feff}').unwrap_or(text))
+        }
+        let held = text(committed)?
+            .lines()
+            .collect::<std::collections::BTreeSet<_>>();
+        Some(
+            text(changed)?
+                .lines()
+                .filter(|line| !held.contains(line))
+                .any(|line| self.assigns_credential(line)),
+        )
+    }
+
+    fn assigns_credential(self, line: &str) -> bool {
+        match self {
+            Self::Assignments => environment_assignment(line),
+            Self::Pypirc => ini_credential_line(line, pypirc_field),
+            Self::Boto => ini_credential_line(line, boto_field),
+            Self::Pgpass => pgpass_entry(line),
+        }
     }
 }
 
@@ -371,15 +440,54 @@ fn credential_value(name: &str, value: &str) -> bool {
 }
 
 fn ini_credentials(text: &str, secret_field: impl Fn(&str, &str) -> bool) -> bool {
-    text.lines().any(|line| {
-        let line = line.trim();
-        !line.starts_with(['#', ';'])
-            // A registry-scoped npm key contains colons before the equals sign.
-            && line.split_once('=').or_else(|| line.split_once(':')).is_some_and(|(key, value)| {
-                let value = uncommented_value(value);
-                literal_credential(value) && secret_field(key.trim(), value)
-            })
-    })
+    text.lines()
+        .any(|line| ini_credential_line(line, &secret_field))
+}
+
+fn ini_credential_line(line: &str, secret_field: impl Fn(&str, &str) -> bool) -> bool {
+    let line = line.trim();
+    !line.starts_with(['#', ';'])
+        // A registry-scoped npm key contains colons before the equals sign.
+        && line.split_once('=').or_else(|| line.split_once(':')).is_some_and(|(key, value)| {
+            let value = uncommented_value(value);
+            literal_credential(value) && secret_field(key.trim(), value)
+        })
+}
+
+fn pypirc_field(key: &str, value: &str) -> bool {
+    key.eq_ignore_ascii_case("password")
+        || key.eq_ignore_ascii_case("repository") && holds_credentialed_url(value)
+}
+
+/// A boto configuration's secret keys: `aws_secret_access_key`,
+/// `gs_secret_access_key`, `gs_oauth2_refresh_token` and other
+/// credential-shaped names.
+fn boto_field(key: &str, _: &str) -> bool {
+    secret_name(key) || key.to_ascii_lowercase().ends_with("secret_access_key")
+}
+
+/// A `.pgpass` entry, `hostname:port:database:username:password`, whose
+/// password is a literal. A backslash escapes a colon or backslash.
+fn pgpass_entry(line: &str) -> bool {
+    if line.trim_start().starts_with('#') {
+        return false;
+    }
+    let mut fields = 0;
+    let mut escaped = false;
+    for (at, ch) in line.char_indices() {
+        match ch {
+            _ if escaped => escaped = false,
+            '\\' => escaped = true,
+            ':' => {
+                fields += 1;
+                if fields == 4 {
+                    return literal_credential(&line[at + 1..]);
+                }
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 fn literal_credential(value: &str) -> bool {
@@ -678,5 +786,77 @@ mod tests {
         );
         pfx.extend_from_slice(b"unclassified trailing bytes");
         assert_eq!(CredentialFile::Pfx.sensitivity(&pfx), None);
+    }
+
+    /// Committing a tracked environment file is judged by the lines its
+    /// change adds: a new or rotated credential counts in each format, a
+    /// settings-only or removing change does not, and bytes nah cannot read
+    /// establish nothing.
+    #[test]
+    fn environment_change_adds_credential_reads_only_added_lines() {
+        use crate::ctx::Platform;
+        let linux = PathIdentity::new(Platform::Linux, Some(false));
+        let format = |path| EnvironmentSettings::at(path, linux);
+        let adds = |path, committed: &str, changed: &str| {
+            format(path)
+                .unwrap()
+                .change_adds_credential(committed.as_bytes(), changed.as_bytes())
+        };
+        assert_eq!(format("/p/.env.example"), None);
+        assert_eq!(format("/p/README.md"), None);
+        assert_eq!(
+            format("/p/prod.env"),
+            Some(EnvironmentSettings::Assignments)
+        );
+        assert_eq!(format("/p/.envrc"), Some(EnvironmentSettings::Assignments));
+        let defaults = "DEBUG=0\nOPENAI_API_KEY=placeholder\n";
+        for changed in [
+            "DEBUG=0\nOPENAI_API_KEY=sk-fixture-value-123\n",
+            "DEBUG=0\nOPENAI_API_KEY=placeholder\nexport GITHUB_TOKEN=ghp_fixture\n",
+        ] {
+            assert_eq!(adds("/p/.env", defaults, changed), Some(true), "{changed}");
+        }
+        for changed in [
+            "DEBUG=1\nOPENAI_API_KEY=placeholder\nPORT=8080\n",
+            "DEBUG=0\n",
+            "OPENAI_API_KEY=placeholder\nDEBUG=0\n",
+            "DEBUG=0\nOPENAI_API_KEY=${OPENAI_API_KEY}\n",
+        ] {
+            assert_eq!(
+                adds("/p/.env.local", defaults, changed),
+                Some(false),
+                "{changed}"
+            );
+        }
+        assert_eq!(
+            adds(
+                "/p/.pypirc",
+                "[pypi]\nusername = __token__\n",
+                "[pypi]\nusername = __token__\npassword = pypi-fixture\n"
+            ),
+            Some(true)
+        );
+        assert_eq!(
+            adds("/p/.pgpass", "", "db:5432:app:app:fixture\\:value\n"),
+            Some(true)
+        );
+        assert_eq!(
+            adds("/p/.pgpass", "", "# db:5432:app:app:fixture\n"),
+            Some(false)
+        );
+        assert_eq!(
+            adds(
+                "/p/.boto",
+                "[Credentials]\n",
+                "[Credentials]\ngs_secret_access_key = fixture\n"
+            ),
+            Some(true)
+        );
+        assert_eq!(
+            format("/p/.env")
+                .unwrap()
+                .change_adds_credential(b"DEBUG=0\n", b"\xffKEY"),
+            None
+        );
     }
 }

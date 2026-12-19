@@ -1,8 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use effinterp_proto::{
-    CoverageLevel, Domain, ExecutionEdge, ExecutionEdgeKind, ExecutionRealm, Plan, ProvenanceKind,
-    ProvenanceRef, ResourceExpr,
+    CoverageLevel, Domain, ExecutionEdge, ExecutionEdgeKind, ExecutionRealm, Plan, ProcessTable,
+    ProvenanceKind, ProvenanceRef, ResourceExpr,
 };
 
 use crate::builder::PlanBuilder;
@@ -111,6 +111,12 @@ impl CommandModel for SystemdRun {
         }
         let argv_provenance = ctx.argv_provenance_range(builder, start..ctx.argv.len());
         if let Some(realm) = realm {
+            // A machine systemd-nspawn runs shares this kernel; `--host`
+            // reaches another machine's.
+            let process_table = match realm {
+                ExecutionRealm::Container { .. } => builder.current_process_table(),
+                _ => ProcessTable::entering(&realm, builder.current_process_table()),
+            };
             let cwd_node = cwd.as_ref().and_then(|(index, _)| {
                 tracks_environment.then(|| arg_node(builder, ctx, *index as u32))
             });
@@ -131,6 +137,7 @@ impl CommandModel for SystemdRun {
                             .argv_provenance(Some(argv_provenance.as_slice()))
                             .kind(ExecutionEdgeKind::ContainerRealm)
                             .realm(realm)
+                            .process_table(process_table)
                             .mounts(Vec::new())
                             .environment(environment, environment_nodes, Default::default()),
                         &evidence,

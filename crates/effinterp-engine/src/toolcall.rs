@@ -1,9 +1,10 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use effinterp_proto::{
     AttrValue, Boundary, BoundaryClass, BoundaryReason, BoundaryScope, CoverageLevel, Domain,
-    Effect, ExecutionNodeRef, ExecutionRealm, HostContext, McpServerIdentity, Modality, Operation,
-    PatchFormat, ProvenanceKind, ProvenanceRef, ResourceExpr, Subject, ToolCall,
+    Effect, ExecutionNodeRef, ExecutionRealm, HostContext, McpServerIdentity, Modality,
+    ObservationQuery, Operation, PatchFormat, ProvenanceKind, ProvenanceRef, ResourceExpr, Subject,
+    ToolCall,
 };
 
 use crate::builder::PlanBuilder;
@@ -11,7 +12,7 @@ use crate::nest::Nest;
 use crate::paths::{
     resolve_literal_tool_path, resolve_literal_tool_path_under_root, resolve_literal_tool_pattern,
 };
-use crate::value::unresolved_resource;
+use crate::value::url_endpoint_resource;
 
 mod original_edit;
 pub(crate) mod patch;
@@ -21,6 +22,7 @@ use patch::{
 };
 
 const FILESYSTEM: &str = "filesystem";
+const NETWORK: &str = "network";
 const MAX_FILE_EDIT_BATCH: usize = 64;
 
 pub(crate) fn analyze_tool_call(
@@ -34,9 +36,12 @@ pub(crate) fn analyze_tool_call(
     };
     let cwd = cwd.as_deref();
     let context = nest.context.filter(|_| builder.is_host_realm());
+    let mut env_reads_emitted = BTreeSet::new();
     match call {
         ToolCall::FileRead(args) => {
-            let path = resolve_literal_tool_path(&args.path, cwd, context);
+            let path = resolve_literal_tool_path(&args.path, cwd, context, &mut |p| {
+                builder.budget().observe_path(p)
+            });
             let mut provenance = vec![tool_argument(builder, "path")];
             let mut attributes =
                 BTreeMap::from([("follow_links".to_string(), AttrValue::Bool(true))]);
@@ -50,7 +55,7 @@ pub(crate) fn analyze_tool_call(
                 );
                 provenance.push(tool_argument(builder, "range"));
             }
-            let path = tool_path_resource(path);
+            let path = tool_path_resource(builder, path, &mut provenance, &mut env_reads_emitted);
             add_effect(
                 builder,
                 "filesystem.read",
@@ -61,98 +66,46 @@ pub(crate) fn analyze_tool_call(
             declare_path_coverage(builder, [(path, provenance)]);
         }
         ToolCall::FileWrite(args) => {
-            let path = resolve_literal_tool_path(&args.path, cwd, context);
-            let provenance = vec![
-                tool_argument(builder, "path"),
-                tool_argument(builder, "content"),
-            ];
-            let path = tool_path_resource(path);
+            let path = resolve_literal_tool_path(&args.path, cwd, context, &mut |p| {
+                builder.budget().observe_path(p)
+            });
+            let mut provenance = vec![tool_argument(builder, "path")];
+            let mut attributes = BTreeMap::from([
+                ("create".to_string(), AttrValue::String("may".to_string())),
+                ("truncate".to_string(), AttrValue::Bool(!args.append)),
+            ]);
+            // A write with no stated content leaves bytes the plan cannot
+            // name, so it states neither their size nor the content.
+            if let Some(content) = &args.content {
+                provenance.push(tool_argument(builder, "content"));
+                attributes.insert("bytes".to_string(), byte_count(content.len()));
+                attributes.insert(
+                    "written_content".to_string(),
+                    AttrValue::String(content.clone()),
+                );
+            }
+            // An append adds `content` after the bytes the file holds, as a
+            // shell `>>` does.
+            if args.append {
+                attributes.insert("append".to_string(), AttrValue::Bool(true));
+                provenance.push(tool_argument(builder, "append"));
+            }
+            let path = tool_path_resource(builder, path, &mut provenance, &mut env_reads_emitted);
             add_effect(
                 builder,
                 "filesystem.write",
                 path.clone(),
-                BTreeMap::from([
-                    ("bytes".to_string(), byte_count(args.content.len())),
-                    ("create".to_string(), AttrValue::String("may".to_string())),
-                    ("truncate".to_string(), AttrValue::Bool(true)),
-                    (
-                        "written_content".to_string(),
-                        AttrValue::String(args.content.clone()),
-                    ),
-                ]),
+                attributes,
                 provenance.clone(),
             );
             declare_path_coverage(builder, [(path, provenance)]);
         }
-        ToolCall::FileTransfer(args) => {
-            let path = resolve_literal_tool_path(&args.path, cwd, context);
-            let direction = match args.direction {
-                effinterp_proto::TransferDirection::Upload => {
-                    ("upload", "network.upload", "filesystem.read")
-                }
-                effinterp_proto::TransferDirection::Download => {
-                    ("download", "network.download", "filesystem.write")
-                }
-            };
-            let local_provenance = vec![tool_argument(builder, "path")];
-            let local_path = tool_path_resource(path);
-            let local_slot = add_effect(
-                builder,
-                direction.2,
-                local_path.clone(),
-                BTreeMap::from([(
-                    "transfer_direction".to_string(),
-                    AttrValue::String(direction.0.to_string()),
-                )]),
-                local_provenance.clone(),
-            );
-            declare_path_coverage(builder, [(local_path, local_provenance)]);
-
-            let network_provenance = vec![
-                tool_argument_in_domain(builder, "path", "network"),
-                tool_argument_in_domain(builder, "direction", "network"),
-            ];
-            let remote = unresolved_resource("net");
-            let network_slot = add_network_effect(
-                builder,
-                direction.1,
-                remote.clone(),
-                BTreeMap::from([(
-                    "transfer_direction".to_string(),
-                    AttrValue::String(direction.0.to_string()),
-                )]),
-                network_provenance.clone(),
-            );
-            let binding = match args.direction {
-                effinterp_proto::TransferDirection::Upload => (local_slot, network_slot),
-                effinterp_proto::TransferDirection::Download => (network_slot, local_slot),
-            };
-            if let (Some(source), Some(destination)) = binding {
-                builder.transfer_binding(crate::resource_transfer::TransferBinding::exact(
-                    source,
-                    destination,
-                ));
-            }
-            builder.boundary_with_coverage_in_domain(
-                Boundary {
-                    reason: BoundaryReason::UNRESOLVED_TRANSFER_TARGET,
-                    class: BoundaryClass::Unresolved,
-                    scope: BoundaryScope::Invocation,
-                    domains: vec![Domain::new("network")],
-                    affected_resource: Some(remote),
-                    callee: None,
-                    provenance: network_provenance,
-                    limit: None,
-                    detail: None,
-                },
-                CoverageLevel::Partial,
-                "network",
-            );
-        }
         ToolCall::FileDelete(args) => {
-            let path = resolve_literal_tool_path(&args.path, cwd, context);
-            let provenance = vec![tool_argument(builder, "path")];
-            let path = tool_path_resource(path);
+            let path = resolve_literal_tool_path(&args.path, cwd, context, &mut |p| {
+                builder.budget().observe_path(p)
+            });
+            let mut provenance = vec![tool_argument(builder, "path")];
+            let path = tool_path_resource(builder, path, &mut provenance, &mut env_reads_emitted);
             add_effect(
                 builder,
                 "filesystem.delete",
@@ -163,7 +116,9 @@ pub(crate) fn analyze_tool_call(
             declare_path_coverage(builder, [(path, provenance)]);
         }
         ToolCall::FileEdit(args) => {
-            let path = resolve_literal_tool_path(&args.path, cwd, context);
+            let path = resolve_literal_tool_path(&args.path, cwd, context, &mut |p| {
+                builder.budget().observe_path(p)
+            });
             let mut provenance = vec![
                 tool_argument(builder, "path"),
                 tool_argument(builder, "old"),
@@ -186,7 +141,7 @@ pub(crate) fn analyze_tool_call(
                     AttrValue::String(args.new.clone()),
                 ),
             ]);
-            let path = tool_path_resource(path);
+            let path = tool_path_resource(builder, path, &mut provenance, &mut env_reads_emitted);
             if !args.old.is_empty()
                 && let ResourceExpr::Concrete {
                     identity: effinterp_proto::ResourceIdentity::FsPath { path },
@@ -226,9 +181,17 @@ pub(crate) fn analyze_tool_call(
             declare_path_coverage(builder, [(path, provenance)]);
         }
         ToolCall::FileEditBatch(args) => {
+            let resolved_path = resolve_literal_tool_path(&args.path, cwd, context, &mut |p| {
+                builder.budget().observe_path(p)
+            });
+            let mut path_provenance = vec![tool_argument(builder, "path")];
+            let target = tool_path_resource(
+                builder,
+                resolved_path,
+                &mut path_provenance,
+                &mut env_reads_emitted,
+            );
             if args.edits.len() > MAX_FILE_EDIT_BATCH {
-                let path = resolve_literal_tool_path(&args.path, cwd, context);
-                let provenance = vec![tool_argument(builder, "path")];
                 let attributes = BTreeMap::from([
                     ("batch".to_string(), AttrValue::Bool(true)),
                     ("in_place".to_string(), AttrValue::Bool(true)),
@@ -237,22 +200,20 @@ pub(crate) fn analyze_tool_call(
                         AttrValue::String("unknown".to_string()),
                     ),
                 ]);
-                let target = tool_path_resource(path);
                 add_effect(
                     builder,
                     "filesystem.read",
                     target.clone(),
                     attributes.clone(),
-                    provenance.clone(),
+                    path_provenance.clone(),
                 );
                 add_effect(
                     builder,
                     "filesystem.write",
-                    target,
+                    target.clone(),
                     attributes,
-                    provenance.clone(),
+                    path_provenance.clone(),
                 );
-                let path_provenance = tool_argument(builder, "path");
                 builder.boundary_with_coverage(
                     Boundary {
                         reason: BoundaryReason::LIMIT_SATURATED,
@@ -261,20 +222,18 @@ pub(crate) fn analyze_tool_call(
                         domains: vec![Domain::new(FILESYSTEM)],
                         affected_resource: None,
                         callee: None,
-                        provenance: vec![path_provenance],
+                        provenance: path_provenance.clone(),
                         limit: Some("file_edit_batch_entries".into()),
                         detail: None,
                     },
                     CoverageLevel::Partial,
                 );
-                let path = resolve_literal_tool_path(&args.path, cwd, context);
-                declare_path_coverage(builder, [(path.resource, vec![path_provenance])]);
+                declare_path_coverage(builder, [(target, path_provenance)]);
                 return;
             }
-            let path = resolve_literal_tool_path(&args.path, cwd, context);
             let mut content = if let ResourceExpr::Concrete {
                 identity: effinterp_proto::ResourceIdentity::FsPath { path },
-            } = &path.resource
+            } = &target
                 && let crate::nest::SourceResolution::Source { source, .. } =
                     nest.resolve_data_file(builder, path, crate::SourceNamespace::Host)
             {
@@ -325,13 +284,12 @@ pub(crate) fn analyze_tool_call(
                 }
             }
             for (index, edit) in args.edits.iter().enumerate() {
-                let path = resolve_literal_tool_path(&args.path, cwd, context);
-                let provenance = vec![
-                    tool_argument(builder, "path"),
+                let mut provenance = path_provenance.clone();
+                provenance.extend([
                     tool_argument(builder, &format!("edits[{index}].old")),
                     tool_argument(builder, &format!("edits[{index}].new")),
                     tool_argument(builder, &format!("edits[{index}].replace_all")),
-                ];
+                ]);
                 let mut attributes = BTreeMap::from([
                     ("batch".to_string(), AttrValue::Bool(true)),
                     ("batch_index".to_string(), AttrValue::Int(index as i64)),
@@ -362,7 +320,6 @@ pub(crate) fn analyze_tool_call(
                         AttrValue::String(content.clone()),
                     );
                 }
-                let target = tool_path_resource(path);
                 add_effect(
                     builder,
                     "filesystem.read",
@@ -370,23 +327,41 @@ pub(crate) fn analyze_tool_call(
                     attributes.clone(),
                     provenance.clone(),
                 );
-                add_effect(builder, "filesystem.write", target, attributes, provenance);
+                add_effect(
+                    builder,
+                    "filesystem.write",
+                    target.clone(),
+                    attributes,
+                    provenance,
+                );
             }
-            let path = resolve_literal_tool_path(&args.path, cwd, context);
-            let path_provenance = tool_argument(builder, "path");
-            declare_path_coverage(builder, [(path.resource, vec![path_provenance])]);
+            declare_path_coverage(builder, [(target, path_provenance)]);
         }
         ToolCall::FilePatch(args) => {
-            analyze_patch(builder, nest, args.format, &args.text, cwd, context);
+            analyze_patch(
+                builder,
+                nest,
+                args.format,
+                &args.text,
+                cwd,
+                context,
+                &mut env_reads_emitted,
+            );
         }
         ToolCall::FsGlob(args) => {
-            let resource =
-                resolve_literal_tool_pattern(&args.pattern, args.root.as_deref(), cwd, context);
+            let resource = resolve_literal_tool_pattern(
+                &args.pattern,
+                args.root.as_deref(),
+                cwd,
+                context,
+                &mut |p| builder.budget().observe_path(p),
+            );
             let mut provenance = vec![tool_argument(builder, "pattern")];
             if args.root.is_some() {
                 provenance.push(tool_argument(builder, "root"));
             }
-            let resource = tool_path_resource(resource);
+            let resource =
+                tool_path_resource(builder, resource, &mut provenance, &mut env_reads_emitted);
             // A glob returns the names it matches, never their contents.
             add_effect(
                 builder,
@@ -398,7 +373,9 @@ pub(crate) fn analyze_tool_call(
             declare_path_coverage(builder, [(resource, provenance)]);
         }
         ToolCall::FsFind(args) => {
-            let resource = resolve_literal_tool_path(&args.root, cwd, context);
+            let resource = resolve_literal_tool_path(&args.root, cwd, context, &mut |p| {
+                builder.budget().observe_path(p)
+            });
             let mut provenance = vec![tool_argument(builder, "root")];
             let mut attributes = BTreeMap::from([("recursive".to_string(), AttrValue::Bool(true))]);
             attributes.insert(
@@ -413,7 +390,8 @@ pub(crate) fn analyze_tool_call(
                     AttrValue::Int(i64::from(limit)),
                 );
             }
-            let resource = tool_path_resource(resource);
+            let resource =
+                tool_path_resource(builder, resource, &mut provenance, &mut env_reads_emitted);
             add_effect(
                 builder,
                 "filesystem.read",
@@ -459,8 +437,16 @@ pub(crate) fn analyze_tool_call(
             let mut targets = Vec::new();
             for (index, path) in searched {
                 let resource = args.root.as_deref().map_or_else(
-                    || resolve_literal_tool_path(path, cwd, context),
-                    |root| resolve_literal_tool_path_under_root(path, root, cwd, context),
+                    || {
+                        resolve_literal_tool_path(path, cwd, context, &mut |p| {
+                            builder.budget().observe_path(p)
+                        })
+                    },
+                    |root| {
+                        resolve_literal_tool_path_under_root(path, root, cwd, context, &mut |p| {
+                            builder.budget().observe_path(p)
+                        })
+                    },
                 );
                 let mut provenance = Vec::new();
                 if let Some(index) = index {
@@ -470,7 +456,8 @@ pub(crate) fn analyze_tool_call(
                 if args.root.is_some() {
                     provenance.push(tool_argument(builder, "root"));
                 }
-                let resource = tool_path_resource(resource);
+                let resource =
+                    tool_path_resource(builder, resource, &mut provenance, &mut env_reads_emitted);
                 add_effect(
                     builder,
                     "filesystem.read",
@@ -483,9 +470,11 @@ pub(crate) fn analyze_tool_call(
             declare_path_coverage(builder, targets);
         }
         ToolCall::FsList(args) => {
-            let path = resolve_literal_tool_path(&args.path, cwd, context);
-            let provenance = vec![tool_argument(builder, "path")];
-            let path = tool_path_resource(path);
+            let path = resolve_literal_tool_path(&args.path, cwd, context, &mut |p| {
+                builder.budget().observe_path(p)
+            });
+            let mut provenance = vec![tool_argument(builder, "path")];
+            let path = tool_path_resource(builder, path, &mut provenance, &mut env_reads_emitted);
             add_effect(
                 builder,
                 "filesystem.read",
@@ -494,6 +483,55 @@ pub(crate) fn analyze_tool_call(
                 provenance.clone(),
             );
             declare_path_coverage(builder, [(path, provenance)]);
+        }
+        ToolCall::NetFetch(args) => {
+            let mut resolved = true;
+            for url in &args.urls {
+                let provenance = vec![builder.node_in_domain(
+                    ProvenanceKind::ToolArgument {
+                        name: "urls".to_string(),
+                    },
+                    &[],
+                    NETWORK,
+                )];
+                let endpoint = url_endpoint_resource(url);
+                builder.effect_in_domain(
+                    Effect {
+                        request_assurance: effinterp_proto::RequestAssurance::Conservative,
+                        id: Default::default(),
+                        operation: Operation::new("network.request"),
+                        resource: endpoint.clone(),
+                        attributes: BTreeMap::new(),
+                        modality: Modality::May,
+                        condition: None,
+                        realm: ExecutionRealm::Host,
+                        execution: ExecutionNodeRef(0),
+                        provenance: provenance.clone(),
+                    },
+                    NETWORK,
+                );
+                // A URL with no host names no endpoint to judge the fetch by.
+                if is_symbolic(&endpoint) {
+                    resolved = false;
+                    builder.boundary_in_domain(
+                        Boundary {
+                            reason: BoundaryReason::UNRESOLVED_TRANSFER_TARGET,
+                            class: BoundaryClass::Unresolved,
+                            scope: BoundaryScope::Invocation,
+                            domains: vec![Domain::new(NETWORK)],
+                            affected_resource: Some(endpoint),
+                            callee: None,
+                            provenance,
+                            limit: None,
+                            detail: None,
+                        },
+                        NETWORK,
+                    );
+                }
+            }
+            if resolved {
+                builder.declare_coverage(Domain::new(NETWORK), CoverageLevel::Full);
+            }
         }
         ToolCall::McpCall(args) => {
             let model = match &args.server {
@@ -546,7 +584,79 @@ fn unsupported_tool(builder: &mut PlanBuilder, provenance: Vec<ProvenanceRef>, d
     );
 }
 
-fn tool_path_resource(path: crate::paths::ToolPath) -> ResourceExpr {
+fn tool_path_resource(
+    builder: &mut PlanBuilder,
+    path: crate::paths::ToolPath,
+    provenance: &mut Vec<ProvenanceRef>,
+    env_reads_emitted: &mut BTreeSet<&'static str>,
+) -> ResourceExpr {
+    for env_name in path.env_reads {
+        if env_reads_emitted.insert(env_name) {
+            builder.effect_in_domain(
+                Effect {
+                    request_assurance: effinterp_proto::RequestAssurance::Conservative,
+                    id: Default::default(),
+                    operation: Operation::new("environment.read"),
+                    resource: ResourceExpr::Concrete {
+                        identity: effinterp_proto::ResourceIdentity::EnvironmentVariable {
+                            name: env_name.to_owned(),
+                        },
+                    },
+                    attributes: BTreeMap::new(),
+                    modality: Modality::May,
+                    condition: None,
+                    realm: ExecutionRealm::Host,
+                    execution: ExecutionNodeRef(0),
+                    provenance: provenance.clone(),
+                },
+                "environment",
+            );
+            builder.declare_coverage(Domain::new("environment"), CoverageLevel::Full);
+        }
+    }
+    for bound_env in path.bound_envs {
+        let host_node = builder.node_in_domain(
+            ProvenanceKind::HostContext {
+                name: format!("env.{bound_env}"),
+            },
+            &[],
+            FILESYSTEM,
+        );
+        provenance.push(host_node);
+    }
+    for (observed_path, outcome) in path.path_observations {
+        let obs_node = builder.node_in_domain(
+            ProvenanceKind::HostObservation {
+                query: ObservationQuery::Path {
+                    path: observed_path,
+                },
+                outcome,
+            },
+            &[],
+            FILESYSTEM,
+        );
+        provenance.push(obs_node);
+    }
+    if let Some(user) = path.unresolved_user {
+        builder.boundary_in_domain(
+            Boundary {
+                reason: BoundaryReason::UNRESOLVED_SOURCE,
+                class: BoundaryClass::Unresolved,
+                scope: BoundaryScope::Invocation,
+                domains: vec![Domain::new(FILESYSTEM)],
+                affected_resource: Some(ResourceExpr::Concrete {
+                    identity: effinterp_proto::ResourceIdentity::UserHome { user: user.clone() },
+                }),
+                callee: None,
+                provenance: provenance.clone(),
+                limit: None,
+                detail: Some(format!(
+                    "tilde expansion requires the passwd home for user {user:?}"
+                )),
+            },
+            FILESYSTEM,
+        );
+    }
     path.resource
 }
 
@@ -555,20 +665,12 @@ fn byte_count(bytes: usize) -> AttrValue {
 }
 
 fn tool_argument(builder: &mut PlanBuilder, name: &str) -> ProvenanceRef {
-    tool_argument_in_domain(builder, name, FILESYSTEM)
-}
-
-fn tool_argument_in_domain(
-    builder: &mut PlanBuilder,
-    name: &str,
-    domain: &'static str,
-) -> ProvenanceRef {
     builder.node_in_domain(
         ProvenanceKind::ToolArgument {
             name: name.to_string(),
         },
         &[],
-        domain,
+        FILESYSTEM,
     )
 }
 
@@ -606,30 +708,6 @@ fn add_effect(
             provenance,
         },
         FILESYSTEM,
-    )
-}
-
-fn add_network_effect(
-    builder: &mut PlanBuilder,
-    operation: &str,
-    resource: ResourceExpr,
-    attributes: BTreeMap<String, AttrValue>,
-    provenance: Vec<ProvenanceRef>,
-) -> Option<u32> {
-    builder.effect_in_domain(
-        Effect {
-            request_assurance: effinterp_proto::RequestAssurance::Conservative,
-            id: Default::default(),
-            operation: Operation::new(operation),
-            resource,
-            attributes,
-            modality: Modality::May,
-            condition: None,
-            realm: ExecutionRealm::Host,
-            execution: ExecutionNodeRef(0),
-            provenance,
-        },
-        "network",
     )
 }
 
@@ -701,6 +779,7 @@ fn analyze_patch(
     text: &str,
     cwd: Option<&str>,
     context: Option<&HostContext>,
+    env_reads_emitted: &mut BTreeSet<&'static str>,
 ) {
     let limits = nest.limits;
     let text_node = tool_argument(builder, "text");
@@ -783,12 +862,22 @@ fn analyze_patch(
                 hunks,
                 written_content,
             } => {
-                let source = resolve_literal_tool_path(&from, cwd, context);
-                let destination = resolve_literal_tool_path(&to, cwd, context);
-                let provenance = vec![text_node];
-                let source = tool_path_resource(source);
-                let destination_provenance = vec![text_node];
-                let destination = tool_path_resource(destination);
+                let source = resolve_literal_tool_path(&from, cwd, context, &mut |p| {
+                    builder.budget().observe_path(p)
+                });
+                let destination = resolve_literal_tool_path(&to, cwd, context, &mut |p| {
+                    builder.budget().observe_path(p)
+                });
+                let mut provenance = vec![text_node];
+                let source =
+                    tool_path_resource(builder, source, &mut provenance, env_reads_emitted);
+                let mut destination_provenance = vec![text_node];
+                let destination = tool_path_resource(
+                    builder,
+                    destination,
+                    &mut destination_provenance,
+                    env_reads_emitted,
+                );
                 add_effect(
                     builder,
                     "filesystem.move",
@@ -818,9 +907,11 @@ fn analyze_patch(
         if let Some(content) = written_content {
             attributes.insert("written_content".into(), AttrValue::String(content));
         }
-        let resource = resolve_literal_tool_path(&path, cwd, context);
-        let provenance = vec![text_node];
-        let resource = tool_path_resource(resource);
+        let resource = resolve_literal_tool_path(&path, cwd, context, &mut |p| {
+            builder.budget().observe_path(p)
+        });
+        let mut provenance = vec![text_node];
+        let resource = tool_path_resource(builder, resource, &mut provenance, env_reads_emitted);
         if operation == "filesystem.write"
             && !apply_hunks.is_empty()
             && let ResourceExpr::Concrete {

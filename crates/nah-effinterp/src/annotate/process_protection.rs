@@ -25,7 +25,7 @@ pub(crate) fn annotate_process_with_authority(
     let control = if nah_proto::labels::normalized_program(executable) == "nah" {
         nah_control(plan, effect, argv)
     } else {
-        stated_control(plan, effect)
+        stated_control(&plan.effects, effect)
     };
     runtime_cli::recognize_runtime_cli(executable, &literal, control.is_some(), managed_runtimes)
         .map(str::to_owned)
@@ -37,11 +37,13 @@ const NAH_MODEL: &str = "cli/nah@v1";
 
 /// The provenance nodes where the engine applied its model of Nah's CLI to
 /// this launch's program argument; empty when it analyzed the launch without it.
-fn nah_model_applications(plan: &Plan, effect: &Effect) -> Vec<usize> {
+fn nah_model_applications(
+    provenance: &[effinterp_proto::ProvenanceNode],
+    effect: &Effect,
+) -> Vec<usize> {
     use effinterp_proto::ProvenanceKind::{Argument, Execution, ModelApplication};
-    let node =
-        |reference: &effinterp_proto::ProvenanceRef| plan.provenance.get(reference.0 as usize);
-    plan.provenance
+    let node = |reference: &effinterp_proto::ProvenanceRef| provenance.get(reference.0 as usize);
+    provenance
         .iter()
         .enumerate()
         .filter(|(_, application)| {
@@ -62,35 +64,13 @@ fn nah_model_applications(plan: &Plan, effect: &Effect) -> Vec<usize> {
         .collect()
 }
 
-/// Whether the engine stated this effect through a model it applied although
-/// PATH left the launched executable's identity unresolved. Self-protection
-/// still reads such an effect's typed facts, but it does not establish what
-/// the program touches for the other guards.
-pub(crate) fn model_identity_unresolved(plan: &Plan, effect: &Effect) -> bool {
-    let mut marked = Vec::with_capacity(plan.provenance.len());
-    for node in &plan.provenance {
-        marked.push(
-            matches!(&node.kind, effinterp_proto::ProvenanceKind::ModelApplication { model }
-                if model == effinterp_engine::UNRESOLVED_IDENTITY_MODEL)
-                || node
-                    .antecedents
-                    .iter()
-                    .any(|antecedent| marked.get(antecedent.0 as usize) == Some(&true)),
-        );
-    }
-    effect
-        .provenance
-        .iter()
-        .any(|reference| marked.get(reference.0 as usize) == Some(&true))
-}
-
 /// The change to Nah's own state or hook wiring that the engine's model of a
 /// launched program states on the effects it gives that launch, as their
 /// `nah_control` attribute. A nap suspends protection and is Permanent;
 /// every other change is Critical.
-fn stated_control(plan: &Plan, effect: &Effect) -> Option<NahProtectionTier> {
+fn stated_control(effects: &[Effect], effect: &Effect) -> Option<NahProtectionTier> {
     use NahProtectionTier::{Critical, Permanent};
-    plan.effects
+    effects
         .iter()
         .filter(|candidate| candidate.execution == effect.execution && candidate.realm.is_host())
         .filter_map(|candidate| match candidate.attributes.get("nah_control") {
@@ -117,19 +97,36 @@ pub(crate) fn nah_control(
     effect: &Effect,
     argv: &[ResourceExpr],
 ) -> Option<NahProtectionTier> {
-    let applications = nah_model_applications(plan, effect);
+    nah_control_from_parts(
+        &plan.effects,
+        &plan.boundaries,
+        &plan.provenance,
+        effect,
+        argv,
+    )
+}
+
+/// Same as [`nah_control`], over pre-finalization plan slices.
+pub(crate) fn nah_control_from_parts(
+    effects: &[Effect],
+    boundaries: &[effinterp_proto::Boundary],
+    provenance: &[effinterp_proto::ProvenanceNode],
+    effect: &Effect,
+    argv: &[ResourceExpr],
+) -> Option<NahProtectionTier> {
+    let applications = nah_model_applications(provenance, effect);
     let table = || nah_protection_tier::nah_prefix_protection_tier(&literal_words(argv));
     if applications.is_empty() {
         return table();
     }
-    let unrecognized = plan.boundaries.iter().any(|boundary| {
+    let unrecognized = boundaries.iter().any(|boundary| {
         boundary.reason == effinterp_proto::BoundaryReason::UNRECOGNIZED_ARGUMENTS
             && boundary
                 .provenance
                 .iter()
                 .any(|node| applications.contains(&(node.0 as usize)))
     });
-    let stated = stated_control(plan, effect);
+    let stated = stated_control(effects, effect);
     // A command the model states nothing for still takes the table's tier.
     if unrecognized || stated.is_none() {
         strongest_protection(stated, table())
@@ -148,8 +145,8 @@ pub(crate) fn nah_control(
 /// Each tier comes with the `self` rule its evidence falls under: a runtime
 /// model's change to the hook wiring is the agent's configuration; a launch
 /// that would run an agent without the hook (settings that disable hooks, a
-/// bypass flag or environment) is an unguarded launch; Cargo replacing the
-/// binary and Nah's own control commands are Nah's configuration.
+/// bypass flag or environment) is an unguarded launch; a package manager
+/// removing the binary and Nah's own control commands are Nah's configuration.
 pub(crate) fn process_protection_tier(
     view: &PlanView<'_>,
     effect: &Effect,
@@ -162,14 +159,16 @@ pub(crate) fn process_protection_tier(
     let executable =
         nah_proto::labels::package_launch_program(executable, launched_package(view, effect));
     let authority = view.authority();
-    // Runtime and cargo invocations are recognized by the program they name.
+    // Runtime and package-manager invocations are recognized by the program they name.
     // A `nah` spelling is excluded here: Nah's control commands own it.
     let spelled_nah = nah_proto::labels::normalized_program(executable) == "nah";
     let literal = literal_argv(argv);
     if !spelled_nah
-        && let Some(tier) = stated_control(plan, effect)
+        && let Some(tier) = stated_control(&plan.effects, effect)
             .map(|tier| (tier, AgentConfigChange))
-            .or_else(|| cargo_protection_tier(view, effect).map(|tier| (tier, NahConfigChange)))
+            .or_else(|| {
+                package_manager_protection_tier(view, effect).map(|tier| (tier, NahConfigChange))
+            })
             .or_else(|| {
                 (nah_proto::labels::normalized_program(executable) == "crontab")
                     .then(|| scheduled_home_mutation(view, effect))
@@ -378,7 +377,9 @@ fn path_search_certified(plan: &Plan, effect: &Effect) -> bool {
     })
 }
 
-/// Cargo replacing or removing Nah's binary. An uninstall removes it when it
+/// A package manager replacing or removing Nah's binary. A removal can name
+/// the package it was asked to remove without knowing its installed path.
+/// A Cargo uninstall removes Nah when it
 /// selects Nah's package or a binary named `nah`, and one that asks for either
 /// still counts when the install root's registry does not record it, a
 /// `--config` leaves that root unknown, or an option the model does not read
@@ -390,7 +391,10 @@ fn path_search_certified(plan: &Plan, effect: &Effect) -> bool {
 /// as `/usr/local/bin/nah` under `--root /usr/local`), which the install
 /// replaces even though that directory was never observed. Cargo's model
 /// states the selection on each binary it writes or removes.
-fn cargo_protection_tier(view: &PlanView<'_>, effect: &Effect) -> Option<NahProtectionTier> {
+fn package_manager_protection_tier(
+    view: &PlanView<'_>,
+    effect: &Effect,
+) -> Option<NahProtectionTier> {
     use nah_proto::labels::lexical_path::{
         installed_binary_paths, join_lexical_path, lexically_normalized, same_path,
     };
@@ -412,10 +416,19 @@ fn cargo_protection_tier(view: &PlanView<'_>, effect: &Effect) -> Option<NahProt
         .effects
         .iter()
         .any(|candidate| {
-            if candidate.execution != effect.execution
-                || !candidate.realm.is_host()
-                || attr_text(candidate, "package_manager") != Some("cargo")
-            {
+            if candidate.execution != effect.execution || !candidate.realm.is_host() {
+                return false;
+            }
+            let removes_nah = matches!(
+                candidate.attributes.get("requested_packages"),
+                Some(AttrValue::List(packages)) if packages.iter().any(|package| {
+                    matches!(package, AttrValue::String(name) if nah_proto::labels::nah_package_spec(name))
+                })
+            );
+            if candidate.operation.as_str() == "filesystem.delete" && removes_nah {
+                return true;
+            }
+            if attr_text(candidate, "package_manager") != Some("cargo") {
                 return false;
             }
             let path = match &candidate.resource {
@@ -426,14 +439,14 @@ fn cargo_protection_tier(view: &PlanView<'_>, effect: &Effect) -> Option<NahProt
             };
             // The binary directory, when the selection is Nah's binary.
             let selection = attr_text(candidate, "selection");
+            if candidate.operation.as_str() == "filesystem.read" && selection == Some("requested") {
+                // Cargo still states the request if the root is unknown or Cargo will refuse it.
+                return removes_nah || attr_text(candidate, "binary") == Some("nah");
+            }
             let directory = match selection {
                 Some("package_binaries" | "installed_binaries") => attr_text(candidate, "package")
                     .is_some_and(nah_proto::labels::nah_package_spec)
                     .then_some(path),
-                Some("requested") => (attr_text(candidate, "package")
-                    .is_some_and(nah_proto::labels::nah_package_spec)
-                    || attr_text(candidate, "binary") == Some("nah"))
-                .then_some(path),
                 Some("manifest_binaries") => attr_text(candidate, "source_path")
                     .is_some_and(nah_proto::labels::nah_source_path)
                     .then_some(path),
@@ -448,9 +461,6 @@ fn cargo_protection_tier(view: &PlanView<'_>, effect: &Effect) -> Option<NahProt
             };
             match candidate.operation.as_str() {
                 "filesystem.delete" => true,
-                // An uninstall asked to remove Nah counts even when Cargo will
-                // refuse it or the root it removes from is unknown.
-                "filesystem.read" => selection == Some("requested"),
                 "filesystem.write" => directory.is_some_and(|directory| {
                     nah_proto::labels::protected_path_ancestor(
                         directory,
@@ -494,13 +504,46 @@ fn environment_protection_tier(
     }
     let plan = view.plan();
     let node = view.execution(effect.execution);
-    let configured = |name: &str| match node.environment.get(name) {
-        Some(Some(ResourceExpr::Literal { value })) => Knowledge::Known(Some(value.as_str())),
-        Some(Some(_)) => Knowledge::Unknown,
-        Some(None) | None => Knowledge::Known(None),
+    // A Windows program reads `codex_home` as `CODEX_HOME`, so names compare
+    // in their canonical spelling there and exactly elsewhere.
+    let path_platform = if view.authority().platform() == nah_proto::ctx::Platform::Windows {
+        effinterp_proto::PathPlatform::Windows
+    } else {
+        effinterp_proto::PathPlatform::Posix
+    };
+    let same_name = |key: &str, name: &str| {
+        effinterp_proto::canonical_environment_name(key, path_platform)
+            == effinterp_proto::canonical_environment_name(name, path_platform)
+    };
+    let configured = |name: &str| {
+        let mut stated = node
+            .environment
+            .iter()
+            .filter(|(key, _)| same_name(key, name))
+            .map(|(_, value)| value);
+        match (stated.next(), stated.next()) {
+            (Some(Some(ResourceExpr::Literal { value })), None) => {
+                Knowledge::Known(Some(value.as_str()))
+            }
+            // Case variants the launch states apart may disagree.
+            (Some(Some(_)), None) | (Some(_), Some(_)) => Knowledge::Unknown,
+            (Some(None), None) | (None, _) => Knowledge::Known(None),
+        }
     };
     let inherited = |name: &str| {
-        subject_context(&plan.subject).and_then(|context| context.env.get(name).map(String::as_str))
+        subject_context(&plan.subject).and_then(|context| {
+            context
+                .env
+                .get(name)
+                .or_else(|| {
+                    context
+                        .env
+                        .iter()
+                        .find(|(key, _)| same_name(key, name))
+                        .map(|(_, value)| value)
+                })
+                .map(String::as_str)
+        })
     };
     let cwd = match &effect.resource {
         ResourceExpr::Concrete {

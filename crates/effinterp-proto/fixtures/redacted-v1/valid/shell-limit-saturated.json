@@ -204,7 +204,7 @@
         "start": 0
       }
     ],
-    "schema": "effinterp/plan-redacted/v1",
+    "schema": "effinterp/plan-redacted/v2",
     "subject": {
       "digest": "blake3:053761b284b2ca78242ae81753814dcafdbfb9c4886a992e0218b70e49c86267",
       "kind": "shell"
@@ -421,7 +421,7 @@
         "start": 0
       }
     ],
-    "schema": "effinterp/plan/v1",
+    "schema": "effinterp/plan/v2",
     "subject": {
       "context": {
         "env": {

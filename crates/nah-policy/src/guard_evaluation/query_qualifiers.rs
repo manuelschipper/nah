@@ -34,6 +34,16 @@ pub enum QueryQualifier {
     /// ([`GuardHostFacts::reads_missing_file`]). The matcher cannot see
     /// whether a host file exists.
     BeyondMissingFile,
+    /// The effect opens a file a listing named, and the names may include
+    /// Nah's signing key ([`GuardHostFacts::reads_listed_signing_key`]).
+    /// Queries cannot state it: no selector follows causal edges back from an
+    /// effect to the listing that named its target.
+    ReadsListedSigningKey,
+    /// The effect is not a literal read-back, a read of a file the call has
+    /// just written whole from its own literal text with nothing else able
+    /// to change it first ([`GuardHostFacts::reads_back_literal_write`]).
+    /// The matcher cannot see the host file or prove the script's order.
+    BeyondLiteralReadback,
     /// The effect is not a Git staging read that takes only environment
     /// files the repository's `HEAD` commit already holds
     /// ([`GuardHostFacts::stages_only_committed_environment_files`]). The
@@ -52,16 +62,11 @@ pub enum QueryQualifier {
     },
     /// A whole-folder operation covers every subtree its path selects.
     WholeTreeSelection,
-    /// A glob delete or emptying write that does not recurse takes each
-    /// entry it matches whole and empties its folder, because the listing
-    /// shows it matching a file and none of its entries holding one
-    /// ([`GuardHostFacts::takes_matched_entries_whole`]). The matcher cannot
-    /// see a host listing.
-    MatchedEntriesTakenWhole,
     /// Moving an observed regular file cannot relocate a whole tree.
     BeyondObservedFileMove,
-    /// The deletion can reach data other than Git metadata from its own clone.
-    BeyondFreshClone,
+    /// The deletion can reach data other than its own fresh clone's output
+    /// or an entry of its own fresh copy.
+    BeyondFreshCloneOrCopy,
     /// Git and the nested-repository search cannot prove the delete disposable.
     BeyondIgnoredBuildOutput,
     /// The effect is not a read this query establishes as a copy that keeps
@@ -91,10 +96,10 @@ pub enum QueryQualifier {
     /// Queries cannot state it: the matcher's text predicates cannot split a
     /// URL path into segments.
     MetadataCredentials,
-    /// The chmod's mode grants its group or other users read
+    /// The mode or ACL grants other users read access
     /// ([`crate::secret_guards::read_granted_to_others_qualifies`]). Queries
     /// cannot state it: whether a mode grants a bit depends on the mode's own
-    /// grammar, which the engine states only for write and the special bits.
+    /// grammar, which the chmod model states only for write and the special bits.
     ReadGrantedToOthers,
     /// The recursive change's target folder holds a listed private key or
     /// credential ([`crate::secret_guards::tree_holds_credentials_qualifies`]).
@@ -125,7 +130,8 @@ pub enum QueryQualifier {
     /// Queries cannot state it, for the same reason.
     GitHistoryLossPossible,
     /// The effect recursively deletes paths inside the call's project
-    /// ([`GuardHostFacts::project_delete`]), short of the whole project.
+    /// ([`GuardHostFacts::project_delete`]), short of the whole project and
+    /// other than output tools rebuild.
     ProjectFilesDeleted,
     /// The effect deletes recursively, or removes a whole tree, and the engine
     /// left its target unresolved ([`crate::filesystem_guards::unresolved_tree_delete`]).
@@ -159,6 +165,11 @@ pub enum QueryQualifier {
     RemoteWrittenContent,
     /// A recognized auto-run config will execute remote or hidden code.
     UnsafeAutorunCommand,
+    /// The registry effect changes a key or value Windows reads to start
+    /// programs at logon ([`crate::filesystem_guards::startup_registry_entry_qualifies`]).
+    /// Queries cannot state it: key names compare without case, the 32-bit
+    /// view adds a segment, and a key delete reaches every key below it.
+    StartupRegistryEntry,
     /// The call types out a credential value the hook's environment holds
     /// ([`GuardHostFacts::call_retypes_credential`]). Queries cannot state it:
     /// the plan carries neither the values nor, for a typed value, any read.
@@ -180,6 +191,21 @@ pub(crate) enum Qualification {
     Indeterminate,
 }
 
+/// Combines two qualifier results on one effect: `NoMatch` annihilates, then
+/// `Indeterminate` dominates `Match`.
+pub(crate) const fn combine_qualification(
+    acc: Qualification,
+    next: Qualification,
+) -> Qualification {
+    match (acc, next) {
+        (Qualification::NoMatch, _) | (_, Qualification::NoMatch) => Qualification::NoMatch,
+        (Qualification::Indeterminate, _) | (_, Qualification::Indeterminate) => {
+            Qualification::Indeterminate
+        }
+        (Qualification::Match, Qualification::Match) => Qualification::Match,
+    }
+}
+
 /// Applies a clause's qualifiers to the plan effect at `effect`: any `NoMatch`
 /// wins, then any `Indeterminate`.
 pub(super) fn qualify_guard_effect(
@@ -190,17 +216,26 @@ pub(super) fn qualify_guard_effect(
 ) -> Qualification {
     let effect_index = effect;
     let effect = &index.plan.effects[effect_index];
+    // Every exemption below is an excuse check: it holds only where the
+    // program that requests the effect is established. A named launch
+    // (`"$d/rm"`) may be any program of that name, so its effects meet each
+    // danger without the excuses that would clear the same request from an
+    // exact launch. Nor does a program the engine left unestablished
+    // (`GuardHostFacts::model_identity_established`), whatever its domain.
+    let identified = index.effect_program_identified(effect_index)
+        && host.model_identity_established(effect_index);
     let mut outcome = Qualification::Match;
     for qualifier in qualifiers {
         let current = match qualifier {
             QueryQualifier::BeyondPrivateCredentialUse
-                if only_private_credential_use(index, host, effect_index) =>
+                if identified && only_private_credential_use(index, host, effect_index) =>
             {
                 Qualification::NoMatch
             }
             QueryQualifier::BeyondPrivateCredentialUse => Qualification::Match,
             QueryQualifier::BeyondCount => {
-                if crate::secret_guards::only_counted(index.plan, effect_index) {
+                if identified && crate::secret_guards::only_counted(index.plan, host, effect_index)
+                {
                     Qualification::NoMatch
                 } else {
                     Qualification::Match
@@ -210,35 +245,51 @@ pub(super) fn qualify_guard_effect(
             // a clause carries it.
             QueryQualifier::BeyondKeptCopy(_) => Qualification::Match,
             QueryQualifier::BeyondNonDisclosingSearch => {
-                if host.search_discloses_no_environment_file(effect_index) {
+                if identified && host.search_discloses_no_environment_file(effect_index) {
                     Qualification::NoMatch
                 } else {
                     Qualification::Match
                 }
             }
+            QueryQualifier::ReadsListedSigningKey => {
+                if host.reads_listed_signing_key(effect_index) {
+                    Qualification::Match
+                } else {
+                    Qualification::NoMatch
+                }
+            }
             QueryQualifier::BeyondMissingFile => {
-                if host.reads_missing_file(effect_index) {
+                if identified && host.reads_missing_file(effect_index) {
+                    Qualification::NoMatch
+                } else {
+                    Qualification::Match
+                }
+            }
+            QueryQualifier::BeyondLiteralReadback => {
+                if identified && host.reads_back_literal_write(effect_index) {
                     Qualification::NoMatch
                 } else {
                     Qualification::Match
                 }
             }
             QueryQualifier::BeyondCommittedStaging => {
-                if host.stages_only_committed_environment_files(effect_index) {
+                if identified && host.stages_only_committed_environment_files(effect_index) {
                     Qualification::NoMatch
                 } else {
                     Qualification::Match
                 }
             }
             QueryQualifier::BeyondNewKeyFile => {
-                if host.creates_missing_key_file(effect_index) {
+                if identified && host.creates_missing_key_file(effect_index) {
                     Qualification::NoMatch
                 } else {
                     Qualification::Match
                 }
             }
             QueryQualifier::BeyondMissingTree { include_patterns } => {
-                if (*include_patterns || !matches!(effect.resource, ResourceExpr::Pattern { .. }))
+                if identified
+                    && (*include_patterns
+                        || !matches!(effect.resource, ResourceExpr::Pattern { .. }))
                     && host.deletes_missing_tree(effect_index)
                 {
                     Qualification::NoMatch
@@ -253,29 +304,25 @@ pub(super) fn qualify_guard_effect(
                     Qualification::NoMatch
                 }
             }
-            QueryQualifier::MatchedEntriesTakenWhole => {
-                if host.takes_matched_entries_whole(effect_index) {
-                    Qualification::Match
-                } else {
-                    Qualification::NoMatch
-                }
-            }
             QueryQualifier::BeyondObservedFileMove => {
-                if host.moves_observed_regular_file(effect_index) {
+                if identified && host.moves_observed_regular_file(effect_index) {
                     Qualification::NoMatch
                 } else {
                     Qualification::Match
                 }
             }
-            QueryQualifier::BeyondFreshClone => {
-                if host.removes_fresh_clone_output(effect_index) {
+            QueryQualifier::BeyondFreshCloneOrCopy => {
+                if identified
+                    && (host.removes_fresh_clone_output(effect_index)
+                        || host.removes_fresh_copy_entry(effect_index))
+                {
                     Qualification::NoMatch
                 } else {
                     Qualification::Match
                 }
             }
             QueryQualifier::BeyondIgnoredBuildOutput => {
-                if host.deletes_ignored_build_output(effect_index) {
+                if identified && host.deletes_ignored_build_output(effect_index) {
                     Qualification::NoMatch
                 } else {
                     Qualification::Match
@@ -298,6 +345,9 @@ pub(super) fn qualify_guard_effect(
                 direct_path_restoration_qualifies(index, host, effect)
             }
             QueryQualifier::GithubRelease => github_release_qualifies(effect),
+            QueryQualifier::StartupRegistryEntry => {
+                crate::filesystem_guards::startup_registry_entry_qualifies(effect)
+            }
             QueryQualifier::LookalikeHost => {
                 crate::network_guards::lookalike_host_qualifies(effect)
             }
@@ -311,7 +361,8 @@ pub(super) fn qualify_guard_effect(
                 crate::secret_guards::tree_holds_credentials_qualifies(effect, host)
             }
             QueryQualifier::ReachesFileContents => {
-                if effect.attributes.get("recursive") == Some(&AttrValue::Bool(true))
+                if !identified
+                    || effect.attributes.get("recursive") == Some(&AttrValue::Bool(true))
                     || !host.targets_observed_directory(effect_index)
                 {
                     Qualification::Match
@@ -320,7 +371,9 @@ pub(super) fn qualify_guard_effect(
                 }
             }
             QueryQualifier::MayGrantExecutablePrivilege => {
-                let grants = if effect.attributes.contains_key("tar_permissions_archive") {
+                let grants = if !identified {
+                    true
+                } else if effect.attributes.contains_key("tar_permissions_archive") {
                     host.archive_grants_executable_privilege(effect_index)
                 } else {
                     !(matches!(effect.attributes.get("spec"), Some(AttrValue::String(spec))
@@ -342,7 +395,7 @@ pub(super) fn qualify_guard_effect(
                 }
             }
             QueryQualifier::HiddenCharacters => {
-                if host.command_has_hidden_characters() {
+                if !host.command_hidden_characters().is_empty() {
                     Qualification::Match
                 } else {
                     Qualification::NoMatch
@@ -370,8 +423,9 @@ pub(super) fn qualify_guard_effect(
                         effect.attributes.get("action"),
                         Some(AttrValue::String(action)) if action == "chgrp"
                     );
-                if (!group_changes && group_only)
-                    || host.permission_change_keeps_owner_access(effect_index)
+                if identified
+                    && ((!group_changes && group_only)
+                        || host.permission_change_keeps_owner_access(effect_index))
                 {
                     Qualification::NoMatch
                 } else {
@@ -390,6 +444,10 @@ pub(super) fn qualify_guard_effect(
                 if crate::filesystem_guards::delete_target_from_program_output(
                     index.plan,
                     effect_index,
+                    &|effect| {
+                        index.effect_program_identified(effect)
+                            && host.model_identity_established(effect)
+                    },
                 ) {
                     Qualification::Match
                 } else {
@@ -407,6 +465,8 @@ pub(super) fn qualify_guard_effect(
                 }
             }
             QueryQualifier::ProjectFilesDeleted => {
+                // Not an excuse: a delete the project-root rule owns still
+                // blocks under that rule.
                 if host.project_delete(effect_index).is_some_and(|delete| {
                     !covered_by_project_delete(index.plan, host, effect_index, &delete.project)
                 }) {
@@ -415,12 +475,16 @@ pub(super) fn qualify_guard_effect(
                     Qualification::NoMatch
                 }
             }
+            QueryQualifier::GitLossPossible if !identified => Qualification::Match,
             QueryQualifier::GitLossPossible => {
                 git_discard_loss_qualifies(host, effect_index, effect)
             }
+            QueryQualifier::GitHistoryLossPossible if !identified => Qualification::Match,
             QueryQualifier::GitHistoryLossPossible => {
                 git_history_loss_qualifies(host, effect_index, effect)
             }
+            // Not an excuse about the program: where the launch sits in the
+            // script decides whether it can run, whichever program it names.
             QueryQualifier::FeasibleCondition => {
                 if host.condition_reach(effect_index) == Reach::No {
                     Qualification::NoMatch
@@ -429,10 +493,9 @@ pub(super) fn qualify_guard_effect(
                 }
             }
         };
-        match current {
-            Qualification::NoMatch => return Qualification::NoMatch,
-            Qualification::Indeterminate => outcome = Qualification::Indeterminate,
-            Qualification::Match => {}
+        outcome = combine_qualification(outcome, current);
+        if outcome == Qualification::NoMatch {
+            return Qualification::NoMatch;
         }
     }
     outcome
@@ -442,7 +505,7 @@ pub(super) fn qualify_guard_effect(
 /// no effect: a qualifier about an effect holds of no call.
 pub(super) fn qualify_guard_call(host: &dyn GuardHostFacts, qualifiers: &[QueryQualifier]) -> bool {
     qualifiers.iter().all(|qualifier| match qualifier {
-        QueryQualifier::HiddenCharacters => host.command_has_hidden_characters(),
+        QueryQualifier::HiddenCharacters => !host.command_hidden_characters().is_empty(),
         QueryQualifier::RetypedCredential => host.call_retypes_credential(),
         QueryQualifier::LookalikePackage { same_version } => {
             host.call_adds_lookalike_dependency(*same_version)
@@ -460,15 +523,31 @@ pub(super) fn binding_clause_qualifiers_hold(
     effect: usize,
     qualifiers: &[QueryQualifier],
 ) -> bool {
+    // What the clause is about, not an exemption from it.
+    if qualifiers
+        .iter()
+        .any(|qualifier| matches!(qualifier, QueryQualifier::ReadsListedSigningKey))
+        && !host.reads_listed_signing_key(effect)
+    {
+        return false;
+    }
+    // As in `qualify_guard_effect`, every exemption is an excuse check and
+    // holds only for an effect whose program is established.
+    if !index.effect_program_identified(effect) || !host.model_identity_established(effect) {
+        return true;
+    }
     qualifiers.iter().all(|qualifier| match qualifier {
         QueryQualifier::BeyondPrivateCredentialUse => {
             !only_private_credential_use(index, host, effect)
         }
-        QueryQualifier::BeyondCount => !crate::secret_guards::only_counted(index.plan, effect),
+        QueryQualifier::BeyondCount => {
+            !crate::secret_guards::only_counted(index.plan, host, effect)
+        }
         QueryQualifier::BeyondNonDisclosingSearch => {
             !host.search_discloses_no_environment_file(effect)
         }
         QueryQualifier::BeyondMissingFile => !host.reads_missing_file(effect),
+        QueryQualifier::BeyondLiteralReadback => !host.reads_back_literal_write(effect),
         QueryQualifier::BeyondCommittedStaging => {
             !host.stages_only_committed_environment_files(effect)
         }

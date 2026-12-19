@@ -7,7 +7,6 @@ use effinterp_proto::{
 use oxc_ast::ast::Expression;
 use oxc_span::Span;
 
-use super::model::runtime_bindings::js_callee_base_name;
 use super::walker::JsWalker;
 use super::{JS_DOMAINS, resolve};
 use crate::builder::KNOWN_DOMAINS;
@@ -23,13 +22,7 @@ impl<'a> JsWalker<'_, 'a> {
     ) {
         let node = self.span_node(span);
         let callee = callee
-            .filter(|callee| {
-                !js_callee_base_name(callee).is_some_and(|name| {
-                    self.active_bodies
-                        .last()
-                        .is_some_and(|body| body.local_names.contains(name))
-                })
-            })
+            .filter(|callee| !self.callee_base_shadowed_locally(callee))
             .and_then(|callee| resolve::resolve_js_imported_callee(callee, self.bindings))
             .map(|callee| CalleeReference {
                 module: callee.module,

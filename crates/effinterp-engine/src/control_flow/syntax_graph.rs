@@ -239,20 +239,7 @@ impl ControlGraph {
     /// Find whether every path to the later site's attempt passes through
     /// the first site's successful completion.
     pub(crate) fn requires_success_before(&self, first: Span, later: Span) -> bool {
-        if self.flow.saturated {
-            return false;
-        }
-        let site = |span, phase| {
-            let mut sites = self
-                .sites
-                .iter()
-                .filter(|site| site.span == span && site.phase == phase);
-            let node = sites.next()?.node;
-            sites.next().is_none().then_some(node)
-        };
-        let (Some(success), Some(attempt)) =
-            (site(first, Phase::Success), site(later, Phase::Evaluate))
-        else {
+        let Some((success, attempt)) = self.success_and_attempt(first, later) else {
             return false;
         };
         let mut seen = vec![false; self.flow.nodes.len()];
@@ -266,6 +253,44 @@ impl ControlGraph {
             }
         }
         true
+    }
+
+    /// Find whether no path to the later site's attempt passes through the
+    /// first site's successful completion, so the later site is reached
+    /// only where the first did not run or failed.
+    pub(crate) fn success_excludes(&self, first: Span, later: Span) -> bool {
+        let Some((success, attempt)) = self.success_and_attempt(first, later) else {
+            return false;
+        };
+        let mut seen = vec![false; self.flow.nodes.len()];
+        let mut pending = vec![attempt];
+        while let Some(node) = pending.pop() {
+            if node == success {
+                return false;
+            }
+            if !std::mem::replace(&mut seen[node as usize], true) {
+                pending.extend(&self.flow.nodes[node as usize].predecessors);
+            }
+        }
+        true
+    }
+
+    /// The nodes of the first site's successful completion and the later
+    /// site's attempt, where each span names exactly one such site of an
+    /// unsaturated graph.
+    fn success_and_attempt(&self, first: Span, later: Span) -> Option<(u32, u32)> {
+        if self.flow.saturated {
+            return None;
+        }
+        let site = |span, phase| {
+            let mut sites = self
+                .sites
+                .iter()
+                .filter(|site| site.span == span && site.phase == phase);
+            let node = sites.next()?.node;
+            sites.next().is_none().then_some(node)
+        };
+        Some((site(first, Phase::Success)?, site(later, Phase::Evaluate)?))
     }
 
     fn site_in_phase(&mut self, at: Frontier, span: Span, phase: Phase, opaque: bool) -> Frontier {

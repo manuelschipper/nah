@@ -14,7 +14,7 @@ use crate::shell::captured_file::external_program;
 use crate::shell::lex::{Op, RedirKind, Seg, ShellSpan, Tok, WordTok};
 use crate::shell::parse::{ShellItem, ShellSimpleCommand};
 use crate::shell::shell_env::ShellEnv;
-use crate::shell::{CapturedName, Converted, Shell, lex, parse};
+use crate::shell::{CapturedName, Converted, Shell, WordExpansions, lex, parse};
 use crate::word::{Word, WordPart};
 
 use super::command_substitution::heredoc_body_expands;
@@ -118,7 +118,13 @@ impl Shell<'_> {
                 .any(|part| matches!(part, WordPart::Unknown))
         });
         let pattern_in_head = head_segs.iter().any(|seg| {
-            matches!(seg, Seg::Literal { text, quoted: false } if text.contains(['*', '?', '[']))
+            matches!(seg, Seg::Literal { .. })
+                && !crate::shell::is_fixed_literal_segment_at(
+                    seg,
+                    WordExpansions::PATHNAME_ONLY,
+                    false,
+                    false,
+                )
         });
         let proved_paths = proved_head_paths(builder, env, &cmd.words[0], variants);
         let proved_head = proved_paths.is_some_and(|paths| {
@@ -350,31 +356,6 @@ pub(super) fn proved_head_paths(
     .then_some(paths)
 }
 
-/// Whether a word is text already visible in the source: every segment is a
-/// literal and no glob or brace metacharacter can expand it to something else.
-/// A command substitution, parameter expansion, arithmetic, or process
-/// substitution segment makes the word's value depend on runtime state. When
-/// the substitution's output is consumed by a quoted head (`"$(printf '%s'
-/// {l,s})"`), that head is one word no expansion can split or rewrite, so a
-/// metacharacter there is delivered verbatim and stays source-visible.
-fn word_is_source_literal(tok: &WordTok, head_quoted: bool) -> bool {
-    tok.segs.iter().all(|seg| match seg {
-        Seg::Literal { text, quoted } => {
-            head_quoted || *quoted || !text.contains(['*', '?', '[', '{', '}'])
-        }
-        _ => false,
-    })
-}
-
-/// Whether a command substitution used as a program name hides that name
-/// behind a transformation. The only transparent producers pass a
-/// source-visible literal through unchanged: `echo`/`printf` with literal
-/// argument words, or `cat` of a here-string or heredoc literal. A file read
-/// (`cat FILE`, `cat < FILE`), a nested substitution, a multi-stage pipeline,
-/// `rev`, `tr`, `which`, `command -v`, or any other producer conceals the name.
-/// An unparseable or unrecognized producer is treated as hiding. `head_quoted`
-/// is the quoting of the substitution where it is consumed: under a quoted head
-/// a producer metacharacter cannot expand, so it does not conceal the name.
 /// Whether a substitution is a path query whose output is one directory the
 /// environment supplies rather than text the source chooses.
 fn prints_one_path(source: &str) -> bool {
@@ -775,22 +756,12 @@ fn system_lookup_program(
 }
 
 /// Quote removal keeps a literal argument's text. An expansion or an
-/// unquoted glob or brace can supply an option whose spelling is unknown.
+/// unquoted glob, brace or tilde can supply an option whose spelling is unknown.
 fn decodes_stored_bytes(program: &str, arguments: &[WordTok]) -> bool {
     // Each word's text after quote removal, `None` where it is unknown.
-    let arguments = arguments.iter().map(|word| {
-        word.segs
-            .iter()
-            .map(|seg| match seg {
-                Seg::Literal { text, quoted }
-                    if *quoted || !text.contains(['*', '?', '[', '{']) =>
-                {
-                    Some(text.as_str())
-                }
-                _ => None,
-            })
-            .collect::<Option<String>>()
-    });
+    let arguments = arguments
+        .iter()
+        .map(|word| crate::shell::fixed_literal_word_text(word, WordExpansions::COMMAND_WORD));
     crate::program_roles::decoder::decodes(program, arguments)
 }
 
@@ -913,6 +884,19 @@ pub(super) fn unmodeled_printer(
     .then_some(name)
 }
 
+/// Whether a command substitution used as a program name hides that name
+/// behind a transformation. The only transparent producers pass a
+/// source-visible literal through unchanged: `echo`/`printf` with literal
+/// argument words, or `cat` of a here-string or heredoc literal. A file read
+/// (`cat FILE`, `cat < FILE`), a nested substitution, a multi-stage pipeline,
+/// `rev`, `tr`, `which`, `command -v`, or any other producer conceals the name.
+/// An unparseable or unrecognized producer is treated as hiding. `head_quoted`
+/// is the quoting of the substitution where it is consumed: under a quoted head
+/// finite brace expansion in `echo`/`printf` stays one source-visible word and
+/// a here-string undergoes neither brace nor pathname expansion, while an
+/// unquoted head still applies pathname expansion to its output. A tilde prefix
+/// only inserts `$HOME` (which Nah resolves concretely) and does not conceal
+/// the program name.
 pub(super) fn substitution_hides_name(source: &str, head_quoted: bool) -> bool {
     let lexed = lex::lex(source);
     if lexed.error.is_some() {
@@ -939,20 +923,33 @@ pub(super) fn substitution_hides_name(source: &str, head_quoted: bool) -> bool {
     };
     let transparent = match name.as_str() {
         // Only literal argument words are visible; a nested `$(...)` or a
-        // parameter expansion in an argument hides what is printed.
-        "echo" | "printf" => cmd.words[1..]
-            .iter()
-            .all(|word| word_is_source_literal(word, head_quoted)),
+        // parameter expansion in an argument hides what is printed. Under a
+        // quoted head (`"$(printf '%s' {l,s})"`), finite brace expansion in
+        // the producer still produces one source-visible word, while pathname
+        // expansion still depends on the filesystem. Tilde expansion is not
+        // concealment (`~/bin/tool` resolves through `$HOME`).
+        "echo" | "printf" => {
+            let expansions = WordExpansions::PATHNAME_ONLY.with_brace(!head_quoted);
+            cmd.words[1..]
+                .iter()
+                .all(|word| crate::shell::is_fixed_literal_word(word, expansions))
+        }
         // A here-string or heredoc body is source text; a file operand or an
-        // input redirection reads bytes the source never shows.
+        // input redirection reads bytes the source never shows. A here-string
+        // itself gets no brace or pathname expansion, while an unquoted
+        // consuming head still applies pathname expansion to its output.
         "cat" => {
+            let here_string_expansions = if head_quoted {
+                WordExpansions::NONE
+            } else {
+                WordExpansions::PATHNAME_ONLY
+            };
             cmd.words.len() == 1
                 && !cmd.redirs.is_empty()
                 && cmd.redirs.iter().all(|redir| match redir.kind {
-                    RedirKind::HereString => redir
-                        .target
-                        .as_ref()
-                        .is_some_and(|target| word_is_source_literal(target, head_quoted)),
+                    RedirKind::HereString => redir.target.as_ref().is_some_and(|target| {
+                        crate::shell::is_fixed_literal_word(target, here_string_expansions)
+                    }),
                     // A heredoc body is source-visible only when it cannot
                     // expand: a quoted delimiter, or a body whose `$`/backtick
                     // are all backslash-escaped. `cat <<EOF\n$(which rm)\nEOF`

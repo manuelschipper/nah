@@ -20,7 +20,7 @@ impl Evaluator<'_> {
         &self,
         source: &Endpoint,
         destination: &Endpoint,
-        traversal: Traversal,
+        traversal: &Traversal,
         provenance: RouteProvenance,
         effect_bindings: &BTreeMap<String, usize>,
         budget: &mut Budget,
@@ -111,7 +111,12 @@ impl Evaluator<'_> {
                     }
                 }
             }
-            Traversal::ByteFlow { assurance, edges } => {
+            Traversal::ByteFlow {
+                assurance,
+                edges,
+                avoiding,
+            } => {
+                let (assurance, avoiding) = (*assurance, avoiding.as_deref());
                 let destinations =
                     self.flow_endpoint_candidates(destination, effect_bindings, budget)?;
                 // With nothing to reach, no source is searched.
@@ -121,14 +126,14 @@ impl Evaluator<'_> {
                     self.flow_endpoint_candidates(source, effect_bindings, budget)?
                 };
                 for (from, from_truth) in &sources {
-                    let reached = self.byte_flow_reach(from, assurance, &edges);
+                    let reached = self.byte_flow_reach(from, assurance, edges, avoiding);
                     for (to, to_truth) in &destinations {
                         if !reached.contains(*to) {
                             continue;
                         }
                         budget.charge()?;
                         let Some((route, route_truth)) =
-                            self.byte_flow_path(from, to, assurance, &edges)?
+                            self.byte_flow_path(from, to, assurance, edges, avoiding)?
                         else {
                             continue;
                         };
@@ -160,11 +165,19 @@ impl Evaluator<'_> {
                 sources: incomplete,
             });
         }
-        Ok(if unknowns.is_empty() {
-            Outcome::NoMatch
-        } else {
-            Outcome::Indeterminate(unknowns)
-        })
+        Ok(
+            if !flow_absence_is_indeterminate(
+                true,
+                false,
+                !unknowns.is_empty(),
+                self.plan.causality.coverage.level,
+                false,
+            ) {
+                Outcome::NoMatch
+            } else {
+                Outcome::Indeterminate(unknowns)
+            },
+        )
     }
 
     fn route(&self, provenance: RouteProvenance, route: &[OccurrenceId]) -> Truth {
@@ -179,5 +192,60 @@ impl Evaluator<'_> {
                 })
                 .into(),
         }
+    }
+}
+
+/// Whether a flow search with no matching witness must report `Indeterminate`
+/// rather than `NoMatch`: only full causal coverage with a graph, available
+/// endpoints, complete source traversals, and zero unknown witnesses can
+/// disprove a route.
+pub(super) const fn flow_absence_is_indeterminate(
+    has_graph: bool,
+    any_endpoint_unavailable: bool,
+    has_unknowns: bool,
+    coverage_level: CoverageLevel,
+    has_incomplete_sources: bool,
+) -> bool {
+    !has_graph
+        || any_endpoint_unavailable
+        || has_unknowns
+        || !matches!(coverage_level, CoverageLevel::Full)
+        || has_incomplete_sources
+}
+
+/// Compact outcome classification for flow assertions (without witness payload).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum FlowOutcomeKind {
+    Match,
+    NoMatch,
+    Indeterminate,
+}
+
+/// Pure `FlowAbsence` transformation on an outcome kind.
+pub(super) const fn apply_flow_absence_kind(
+    absence: crate::query::FlowAbsence,
+    outcome: FlowOutcomeKind,
+) -> FlowOutcomeKind {
+    match (absence, outcome) {
+        (crate::query::FlowAbsence::Conclusive, FlowOutcomeKind::Indeterminate) => {
+            FlowOutcomeKind::NoMatch
+        }
+        (_, outcome) => outcome,
+    }
+}
+
+/// Applies `FlowAbsence` to a flow-assertion outcome: `Conclusive` treats an
+/// indeterminate absence as `NoMatch`, while `CausalCoverage` preserves it; a
+/// proven `Match` is never altered.
+pub(super) fn apply_flow_absence(absence: crate::query::FlowAbsence, outcome: Outcome) -> Outcome {
+    let kind = match &outcome {
+        Outcome::Match(_) => FlowOutcomeKind::Match,
+        Outcome::NoMatch => FlowOutcomeKind::NoMatch,
+        Outcome::Indeterminate(_) => FlowOutcomeKind::Indeterminate,
+        Outcome::Refused(_) => return outcome,
+    };
+    match apply_flow_absence_kind(absence, kind) {
+        FlowOutcomeKind::NoMatch => Outcome::NoMatch,
+        _ => outcome,
     }
 }

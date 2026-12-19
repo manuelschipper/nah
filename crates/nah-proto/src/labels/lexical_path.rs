@@ -95,6 +95,15 @@ pub fn slash_path_spelling(path: &str, platform: Platform) -> Cow<'_, str> {
     }
 }
 
+/// Whether two spellings name the same path once Windows separators are
+/// normalized (`slash_path_spelling`): the engine's plan spells a Windows
+/// path `C:/Users/me`, while the host's answers, labels and home spell it
+/// `C:\Users\me`. Case and trailing separators count, as the host answered
+/// the spelling it was asked; on Linux and macOS this is plain equality.
+pub fn same_slash_path_spelling(left: &str, right: &str, platform: Platform) -> bool {
+    slash_path_spelling(left, platform) == slash_path_spelling(right, platform)
+}
+
 /// The spelling two paths are compared by: normalized separators on Windows,
 /// with case folded only according to their directory's case rule.
 pub fn fold_path_spelling(path: &str, identity: impl Into<PathIdentity>) -> String {

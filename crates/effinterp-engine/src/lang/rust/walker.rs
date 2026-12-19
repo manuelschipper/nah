@@ -11,8 +11,9 @@ use syn::{Block, Expr, Item, Local, Stmt};
 
 use crate::builder::{KNOWN_DOMAINS, PlanBuilder};
 use crate::control_flow::SiteFacts;
-use crate::lang::frontend::{FrontendInput, WalkOutcome};
+use crate::lang::frontend::{FrontendInput, WalkOutcome, record_walk_nesting_stop};
 use crate::nest::{Nest, Transition, word_resource};
+use crate::nesting_budget::NestingFrame;
 use crate::paths::fs_resource_uses_cwd;
 use crate::resource_transfer::TransferBinding;
 use crate::summary::{bind_positional, substitute_resource_expr};
@@ -116,6 +117,7 @@ pub(super) fn walk_rust_file(
             receiver_fields: HashMap::new(),
             value_facts: value_facts_or_default(&value_facts, "main"),
             all_value_facts: &value_facts,
+            nesting_stopped: false,
         };
         ex.builder.control_enter(source, false, |graph| {
             control::build(graph, main.body, has_drop_impl(file));
@@ -161,6 +163,8 @@ struct RustWalker<'a> {
     receiver_fields: HashMap<String, HashMap<String, ResourceExpr>>,
     value_facts: &'a RustValueFacts,
     all_value_facts: &'a HashMap<String, RustValueFacts>,
+    /// The shared nesting budget refused a frame and the stop is recorded.
+    nesting_stopped: bool,
 }
 
 impl RustWalker<'_> {
@@ -254,6 +258,16 @@ impl RustWalker<'_> {
         root_awaited: bool,
         root_arguments_evaluated: bool,
     ) {
+        // Every recursion of this walk (an awaited async block, a closure, a
+        // local call, a bound future) re-enters here, so each level holds
+        // the shared nesting budget while it is on the stack.
+        let nest = self.nest;
+        let Some(_frame) = nest.budget.nesting().enter(NestingFrame::Walk) else {
+            if !std::mem::replace(&mut self.nesting_stopped, true) {
+                record_walk_nesting_stop(self.builder, &RUST_DOMAINS, self.scope);
+            }
+            return;
+        };
         let depth = self.builder.condition_depth();
         self.walk_guarded_exprs(
             expr,

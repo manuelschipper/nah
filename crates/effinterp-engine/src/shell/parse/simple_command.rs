@@ -7,7 +7,8 @@ use super::{
 };
 
 /// Keywords that only appear inside constructs; loose ones are misplaced.
-const INNER_KEYWORDS: [&str; 8] = ["then", "else", "elif", "do", "done", "fi", "esac", "in"];
+pub(super) const INNER_KEYWORDS: [&str; 8] =
+    ["then", "else", "elif", "do", "done", "fi", "esac", "in"];
 
 pub(super) enum SimpleCommandParse {
     Cmd(ShellSimpleCommand),
@@ -39,6 +40,12 @@ impl ShellParser<'_> {
 
         loop {
             match self.peek() {
+                // zsh reads `}` as a reserved word in any position, so in a
+                // brace body it closes the body after this command.
+                Some(Tok::Word(w)) if start.is_some() && self.closes_zsh_brace(w) => {
+                    self.zsh_forms = true;
+                    break;
+                }
                 Some(Tok::Word(w)) => {
                     let w = w.clone();
                     start.get_or_insert(w.span.start);

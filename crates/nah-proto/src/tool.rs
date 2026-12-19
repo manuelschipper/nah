@@ -8,7 +8,7 @@ use serde::Deserialize;
 use serde::Serialize;
 use serde_json::Value;
 
-use crate::effinterp_proto::CommandShell;
+use crate::effinterp_proto::{CommandShell, ToolPathExpansion};
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct ToolCallInput {
@@ -30,6 +30,9 @@ pub struct ToolCallInput {
     /// The shell the runtime runs a shell command in, as far as it says.
     #[serde(skip_serializing_if = "CommandShell::is_bash")]
     shell: CommandShell,
+    /// How the runtime expands a leading home prefix in native file-tool paths.
+    #[serde(default, skip_serializing_if = "ToolPathExpansion::is_literal")]
+    tool_path_expansion: ToolPathExpansion,
     #[serde(skip_serializing_if = "Option::is_none")]
     session: Option<String>,
 }
@@ -58,6 +61,7 @@ impl ToolCallInput {
             cwd,
             project_dirs: Vec::new(),
             shell: CommandShell::Bash,
+            tool_path_expansion: ToolPathExpansion::Literal,
             session,
         })
     }
@@ -102,6 +106,16 @@ impl ToolCallInput {
 
     pub const fn shell(&self) -> CommandShell {
         self.shell
+    }
+
+    /// How the runtime expands native file-tool paths; see `tool_path_expansion`.
+    pub fn with_tool_path_expansion(mut self, tool_path_expansion: ToolPathExpansion) -> Self {
+        self.tool_path_expansion = tool_path_expansion;
+        self
+    }
+
+    pub const fn tool_path_expansion(&self) -> ToolPathExpansion {
+        self.tool_path_expansion
     }
 
     pub const fn edits_match_original(&self) -> bool {
@@ -158,6 +172,8 @@ struct RawToolCallInput {
     #[serde(default)]
     shell: CommandShell,
     #[serde(default)]
+    tool_path_expansion: ToolPathExpansion,
+    #[serde(default)]
     session: Option<String>,
 }
 
@@ -208,7 +224,8 @@ impl<'de> Deserialize<'de> for ToolCallInput {
                 };
                 let input = input
                     .with_project_dirs(raw.project_dirs)
-                    .with_shell(raw.shell);
+                    .with_shell(raw.shell)
+                    .with_tool_path_expansion(raw.tool_path_expansion);
                 if raw.match_original {
                     input.with_original_file_edits()
                 } else {

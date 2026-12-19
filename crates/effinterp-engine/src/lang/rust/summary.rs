@@ -4,7 +4,9 @@ mod function_summaries;
 use effinterp_proto::{BoundaryClass, BoundaryReason};
 use syn::Item;
 
+use crate::lang::frontend::nesting_budget_stop_boundary;
 use crate::module_summary::{FunctionEntry, ImportBinding, ModuleSummary};
+use crate::nesting_budget::NestingBudget;
 use crate::summary::Summary;
 
 use super::call_resolution::dispatch_types::{rust_dispatch_contracts, rust_dispatch_type_aliases};
@@ -21,6 +23,7 @@ pub(super) fn summarize_ast(
     source: &str,
     file: &syn::File,
     value_limits: crate::ValueLimits,
+    nesting: &NestingBudget,
 ) -> ModuleSummary {
     let uses = RustUseResolver::from_file(file, source);
     let fns = collect_rust_functions(file, &uses);
@@ -30,7 +33,8 @@ pub(super) fn summarize_ast(
         &uses,
         value_limits,
     );
-    let mut summaries = infer_rust_function_summaries(&fns, &uses, &value_facts, value_limits);
+    let mut summaries =
+        infer_rust_function_summaries(&fns, &uses, &value_facts, value_limits, nesting);
     if has_drop_impl(file) {
         for summary in summaries.values_mut() {
             summary.control_flow = crate::control_flow::ControlFlow::widened();
@@ -52,10 +56,22 @@ pub(super) fn summarize_ast(
         let (Some(summary), Some(f)) = (summaries.get(name), fns.get(name)) else {
             continue;
         };
-        let (edges, sites) =
-            collect_rust_function_call_edges(f, &fns, &value_facts, name, &mut synthetic_imports);
+        let collected = collect_rust_function_call_edges(
+            f,
+            &fns,
+            &value_facts,
+            name,
+            &mut synthetic_imports,
+            nesting,
+        );
+        let edges = collected.edges;
         let mut summary = summary.clone();
-        summary.control_flow.bind_calls(&sites);
+        summary.control_flow.bind_calls(&collected.sites);
+        if collected.nesting_stopped {
+            summary
+                .boundaries
+                .push(nesting_budget_stop_boundary(&RUST_DOMAINS, None));
+        }
         functions.push(FunctionEntry {
             name: name.clone(),
             visibility: crate::CallableVisibility::Public,
@@ -88,8 +104,20 @@ pub(super) fn summarize_ast(
     // composition follows across files (as with the Java/Go frontends). Static
     // and const initializers (`Lazy::new(|| ...)` closures included) run when
     // the module is used, so their calls join the module roots as may-effects.
-    let mut module_calls =
-        collect_rust_module_call_edges(file, &uses, &fns, &value_facts, &mut synthetic_imports);
+    let collected_module_calls = collect_rust_module_call_edges(
+        file,
+        &uses,
+        &fns,
+        &value_facts,
+        &mut synthetic_imports,
+        nesting,
+    );
+    let mut module_calls = collected_module_calls.edges;
+    let module_boundaries = if collected_module_calls.nesting_stopped {
+        vec![nesting_budget_stop_boundary(&RUST_DOMAINS, None)]
+    } else {
+        Vec::new()
+    };
 
     // `foo::bin!(crate_ident)` (and `main!`/`entry!`) writes `fn main` only
     // after expansion. With no source `fn main`, the handoff is the file's
@@ -175,6 +203,7 @@ pub(super) fn summarize_ast(
         functions,
         module_calls,
         module_control_flow,
+        module_boundaries,
         imports,
         exports: uses.exports(),
         exported_definitions,

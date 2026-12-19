@@ -1,4 +1,4 @@
-//! Host service, scheduling, power, and clock effects.
+//! Host service, scheduling, power, clock, and Windows registry effects.
 
 mod at_jobs;
 mod clock;
@@ -6,10 +6,18 @@ mod crontab;
 mod launchd_programs;
 mod launchd_property_list;
 mod powershell_power;
+mod powershell_scheduled_tasks;
+mod powershell_services;
+mod powershell_storage;
+mod reg_command;
+mod registry_keys;
+mod rundll32_power;
+mod scheduled_tasks;
 mod shutdown;
 mod systemctl;
 mod sysv_service;
 mod visudo;
+mod windows_services;
 
 use crate::builder::PlanBuilder;
 use crate::models::common::{Attrs, fs_full_no_spawn, system_full};
@@ -23,7 +31,15 @@ use effinterp_proto::{
 
 pub(super) use launchd_programs::with_launchd_programs;
 pub(crate) use powershell_power::powershell_power;
+pub(crate) use powershell_scheduled_tasks::powershell_scheduled_task_cmdlet;
+pub(crate) use powershell_services::powershell_service_cmdlet;
+pub(crate) use powershell_storage::powershell_storage;
+pub(crate) use registry_keys::{
+    REGISTRY_DELETE, REGISTRY_WRITE, registry_effect, registry_key_resource,
+};
+use scheduled_tasks::ScheduledTaskControl;
 use visudo::Visudo;
+use windows_services::WindowsServiceControl;
 
 pub(crate) const SERVICE_START: &str = "system.service_start";
 pub(crate) const SERVICE_STOP: &str = "system.service_stop";
@@ -38,7 +54,13 @@ pub(crate) const CLOCK_SET: &str = "system.clock_set";
 pub(crate) const KERNEL_TRIGGER: &str = "system.kernel_trigger";
 
 pub(crate) fn system_models() -> Vec<Box<dyn CommandModel>> {
-    vec![Box::new(SystemControl), Box::new(Visudo)]
+    vec![
+        Box::new(SystemControl),
+        Box::new(Visudo),
+        Box::new(rundll32_power::Rundll32Power),
+        Box::new(WindowsServiceControl),
+        Box::new(ScheduledTaskControl),
+    ]
 }
 
 struct SystemControl;
@@ -67,21 +89,31 @@ impl CommandModel for SystemControl {
             "date",
             "timedatectl",
             "hwclock",
+            "reg",
+            "reg.exe",
         ]
     }
     fn printed_shape(&self, argv: &[Word]) -> Option<PrintedShape> {
-        (crate::models::utility_name(argv) == "date")
+        (crate::models::utility_name(argv, effinterp_proto::OsDialect::Unknown) == "date")
             .then(|| clock::date_printed_shape(argv))
             .flatten()
     }
     fn apply(&self, builder: &mut PlanBuilder, ctx: &InvocationCtx, node: ProvenanceRef) {
         fs_full_no_spawn(builder);
         system_full(builder);
-        let command = crate::models::utility_name(ctx.argv);
+        let command = crate::models::utility_name(ctx.argv, ctx.os_dialect(builder));
+        let command = command.as_ref();
+        // Windows finds `reg.exe` whatever the case of the name.
+        if command.eq_ignore_ascii_case("reg") || command.eq_ignore_ascii_case("reg.exe") {
+            return reg_command::model_reg(builder, ctx, node);
+        }
         match command {
             "systemctl" => systemctl::model_systemctl(builder, ctx, node),
             "service" => sysv_service::model_sysv_service(builder, ctx, node),
             "init" | "telinit" => sysv_service::model_sysv_runlevel(builder, ctx, node),
+            "shutdown" if ctx.runs_windows_tool(builder, "shutdown.exe") => {
+                shutdown::model_windows_shutdown(builder, ctx, node)
+            }
             "shutdown" | "reboot" | "halt" | "poweroff" => {
                 shutdown::model_shutdown(command, builder, ctx, node)
             }
@@ -90,7 +122,13 @@ impl CommandModel for SystemControl {
             "date" => clock::model_date(builder, ctx, node),
             "timedatectl" => clock::model_timedatectl(builder, ctx, node),
             "hwclock" => clock::model_hwclock(builder, ctx, node),
-            _ => unreachable!(),
+            // Lookup and this dispatch read one name (`utility_name`); were
+            // they ever to disagree, the call stays unmodeled, never a crash.
+            other => crate::exec::unmodeled(
+                builder,
+                node,
+                &format!("no system control model for program {other:?}"),
+            ),
         }
     }
 }

@@ -47,7 +47,7 @@ pub(super) fn setuid_setgid() -> GuardDefinition {
                     resource_family("filesystem"),
                     vec![present_attr("tar_permissions_archive")],
                     None,
-                    Some(ExecutionAssurance::Exact),
+                    Some(ExecutionAssurance::Named),
                 )),
                 host: Some(HostRule {
                     feasible_condition: true,
@@ -64,8 +64,9 @@ pub(super) fn permission_change_action() -> AttributePredicate {
     string_one_of("action", &["chmod", "chown", "chgrp", "setfacl"])
 }
 
-/// An exactly executed chmod whichever host files it changes, including one
-/// the engine could not name, such as Node's `fchmod` of an open descriptor.
+/// A chmod by a launch that names its program, whichever host files it
+/// changes, including one the engine could not name, such as Node's `fchmod`
+/// of an open descriptor.
 /// A proven grant is the loss whichever file receives it, so only this guard
 /// reads it; every other filesystem guard needs the path.
 fn executed_chmod(attributes: Vec<AttributePredicate>) -> Assertion {
@@ -74,7 +75,7 @@ fn executed_chmod(attributes: Vec<AttributePredicate>) -> Assertion {
         resource_family("filesystem"),
         attributes,
         None,
-        Some(ExecutionAssurance::Exact),
+        Some(ExecutionAssurance::Named),
     )
 }
 

@@ -234,6 +234,56 @@ fn pager_reads_stdin(scanned: &Scanned<'_>) -> bool {
             .any(|(_, operand)| operand.as_literal() == Some("-"))
 }
 
+/// Windows `more` accepts slash switches before either its file operands or
+/// stdin. Its grammar is separate from util-linux `more`: a token such as
+/// `/s` squeezes blank lines and never names a file on the current drive.
+#[derive(Default)]
+struct WindowsMoreArguments<'a> {
+    help: bool,
+    files: Vec<(u32, &'a Word)>,
+    unknown: Vec<(u32, String)>,
+}
+
+fn windows_more_arguments(argv: &[Word]) -> WindowsMoreArguments<'_> {
+    let mut arguments = WindowsMoreArguments::default();
+    for (index, word) in argv.iter().enumerate().skip(1) {
+        let Some(text) = word.as_literal() else {
+            arguments.files.push((index as u32, word));
+            continue;
+        };
+        let lower = text.to_ascii_lowercase();
+        let tab_width = lower.strip_prefix("/t").is_some_and(|width| {
+            !width.is_empty() && width.bytes().all(|byte| byte.is_ascii_digit())
+        });
+        let start_line = lower
+            .strip_prefix('+')
+            .is_some_and(|line| !line.is_empty() && line.bytes().all(|byte| byte.is_ascii_digit()));
+        match lower.as_str() {
+            "/?" => arguments.help = true,
+            "/c" | "/p" | "/s" => {}
+            _ if tab_width || start_line => {}
+            _ if lower.starts_with('/') || lower.starts_with('+') => {
+                arguments.unknown.push((index as u32, text.to_string()));
+            }
+            _ => arguments.files.push((index as u32, word)),
+        }
+    }
+    arguments
+}
+
+/// Causal bindings for the Microsoft `more` grammar used by cmd.exe.
+pub(crate) fn windows_more_causal_bindings(argv: &[Word]) -> Vec<ModelCausalBinding> {
+    let arguments = windows_more_arguments(argv);
+    if arguments.help || !arguments.unknown.is_empty() {
+        return Vec::new();
+    }
+    if arguments.files.is_empty() {
+        vec![stdin_stdout_binding()]
+    } else {
+        vec![filesystem_read_stdout_binding()]
+    }
+}
+
 impl CommandModel for Pager {
     fn domains(&self) -> &'static [&'static str] {
         &["filesystem", "process"]
@@ -266,6 +316,37 @@ impl CommandModel for Pager {
     }
 
     fn apply(&self, builder: &mut PlanBuilder, ctx: &InvocationCtx, model_node: ProvenanceRef) {
+        if ctx.utility_dialect(builder) == effinterp_proto::OsDialect::Windows
+            && crate::models::utility_name(ctx.argv, effinterp_proto::OsDialect::Windows) == "more"
+        {
+            let arguments = windows_more_arguments(ctx.argv);
+            if arguments.help {
+                fs_full_no_spawn(builder);
+                return;
+            }
+            if arguments.files.is_empty() {
+                builder.note_stdin_consumed();
+            }
+            for (index, file) in arguments.files {
+                operand_effect(
+                    builder,
+                    ctx,
+                    model_node,
+                    index,
+                    file,
+                    "filesystem.read",
+                    program_input_attrs(),
+                );
+            }
+            fs_full_no_spawn(builder);
+            unrecognized_arguments_boundary(
+                builder,
+                model_node,
+                &["filesystem"],
+                &arguments.unknown,
+            );
+            return;
+        }
         let (scanned, exits) = pager_options(ctx.argv, ctx.tracks_host_context_environment());
         if exits {
             fs_full_no_spawn(builder);

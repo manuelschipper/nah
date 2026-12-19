@@ -30,7 +30,7 @@
         "kind": "fact_assertions",
         "name": "p18b/cloud/pulumi@v1",
         "path": "../../tests/fixtures/model_tranche/pulumi.json",
-        "digest": "blake3:715413f4505db3db9bfa1548720b0fee54104d69cb404bbe9129714e3cdb6e81"
+        "digest": "blake3:1788177f1db0b61b182ddec83163eb37fef8e3341c046cc2c3171c3a64d64b4a"
       }
     ],
     "negative_tests": [

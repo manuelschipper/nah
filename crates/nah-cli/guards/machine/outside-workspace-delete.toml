@@ -26,10 +26,15 @@ protected where they fall within the rule, including through links. Rebuildable 
 be removed whole. A tree the same call moved there is judged as the folder it
 came from.
 
-Unresolved program output, as in `cat dirs.txt | xargs rm -rf`, and inherited
-`~-` also block. nah uses observed `cat FILE` output, preserving spaces when
-quoted. A missing or empty file prints nothing. Unread bytes leave the target
-unknown.
+Unresolved output of a program nah does not model, as in
+`list-build-dirs | xargs rm -rf`, and inherited `~-` also block. A file's
+listed folders are judged from its observed bytes however the shell delivers
+them: `cat FILE`, `cat < FILE`, `< FILE`, `$(< FILE)`, `xargs -a FILE`,
+`while read` or `mapfile`, preserving spaces when quoted. A missing or empty
+file prints nothing; unread bytes leave the target unknown. Other output
+blocks: an unidentified `cat` (`./cat`, a changed `PATH`), `cat -n`, `grep`, a
+subshell, `sh -c` or `<(...)` in between, and a file the call wrote from
+program output or a download.
 '''
 
 limits = '''
@@ -50,7 +55,9 @@ Temporary globs are judged at their links' destinations. An incomplete
 listing below home may still block. A glob below a tree the call moved
 (`rm -rf /tmp/p/*`) is judged at its own path.
 
-An untrusted lookalike or unidentified path can delegate.
+An unidentified path can delegate. A lookalike binary outside a system bin
+directory is judged as the tool its name says, and the exceptions above do
+not clear its deletes.
 `machine/outside-workspace-delete-unknown-path` also covers input and
 script arguments. nah can resolve project paths read by `cat`, `<`,
 `jq -r` or Python's `json.load`.

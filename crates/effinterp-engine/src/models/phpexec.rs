@@ -10,10 +10,9 @@ use effinterp_proto::{
     Subject,
 };
 
-use crate::SourcePurpose;
 use crate::builder::PlanBuilder;
 use crate::models::common::{
-    RuntimeSourceLanguage, arg_node, code_execution, opaque_source, operand_effect,
+    RuntimeSourceLanguage, arg_node, code_execution, executed_file_read, opaque_source,
     runtime_selected_source, runtime_unobserved_input, syntax_check_operand,
 };
 use crate::models::registry::launcher::{LauncherArgument, LauncherInvocation};
@@ -401,49 +400,47 @@ fn nest_script(
         "file",
         BTreeMap::new(),
     );
-    operand_effect(
+    executed_file_read(
         builder,
         ctx,
         model_node,
         index as u32,
         script,
-        "filesystem.read",
         BTreeMap::new(),
     );
-    let resolved = ctx
-        .script_operand_path(script)
-        .map_or(SourceResolution::Unavailable, |path| {
-            ctx.resolve_source_operand(builder, &path, SourcePurpose::LaunchedScript)
-        });
-    match resolved {
-        SourceResolution::Source {
-            origin: path,
-            source,
-        } => {
-            let arg = arg_node(builder, ctx, index as u32);
-            let subject = Subject::Source {
-                dialect: None,
-                language: "php".to_string(),
+    ctx.for_launched_script_source(
+        builder,
+        ctx.script_operand_path(script).as_deref(),
+        |builder, resolved| match resolved {
+            SourceResolution::Source {
+                origin: path,
                 source,
-                // The script's directory: what `__DIR__` means inside it.
-                cwd: Some(parent_dir(&path)),
-                context: Default::default(),
-            };
-            ctx.nest_file_subject(builder, subject, &[model_node, arg], path);
-        }
-        SourceResolution::Refused(refusal) => {
-            if let Some(detail) =
-                source_refusal_detail(builder, refusal, "php script source unavailable")
-            {
-                opaque_source(builder, model_node, &detail);
+            } => {
+                let arg = arg_node(builder, ctx, index as u32);
+                let subject = Subject::Source {
+                    dialect: None,
+                    language: "php".to_string(),
+                    source,
+                    // The script's directory: what `__DIR__` means inside it.
+                    cwd: Some(parent_dir(&path)),
+                    context: Default::default(),
+                };
+                ctx.nest_file_subject(builder, subject, &[model_node, arg], path);
             }
-        }
-        SourceResolution::UnsupportedEncoding => {
-            opaque_source(builder, model_node, "php script source is not valid UTF-8")
-        }
-        SourceResolution::AlreadySelected => (),
-        SourceResolution::Unavailable => {
-            opaque_source(builder, model_node, "php script source unavailable")
-        }
-    }
+            SourceResolution::Refused(refusal) => {
+                if let Some(detail) =
+                    source_refusal_detail(builder, refusal, "php script source unavailable")
+                {
+                    opaque_source(builder, model_node, &detail);
+                }
+            }
+            SourceResolution::UnsupportedEncoding => {
+                opaque_source(builder, model_node, "php script source is not valid UTF-8")
+            }
+            SourceResolution::AlreadySelected => (),
+            SourceResolution::Unavailable => {
+                opaque_source(builder, model_node, "php script source unavailable")
+            }
+        },
+    );
 }

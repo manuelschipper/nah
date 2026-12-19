@@ -23,7 +23,7 @@ impl CommandModel for Gtar {
         Tar(TarDialect::Gnu, ExtractionScope::Children).domains()
     }
 
-    fn applies_under_unresolved_identity(&self, _ctx: &InvocationCtx) -> bool {
+    fn keeps_unanswered_path_candidate(&self, _ctx: &InvocationCtx) -> bool {
         true
     }
 

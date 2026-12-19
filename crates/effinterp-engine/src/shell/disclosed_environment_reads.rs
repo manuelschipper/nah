@@ -5,7 +5,8 @@
 use std::collections::HashMap;
 
 use effinterp_proto::{
-    BoundaryReason, CausalAssurance, ExecutionStream, Port, ResourceExpr, ResourceIdentity,
+    BoundaryReason, CausalAssurance, ExecutionNodeRef, ExecutionStream, Port, ResourceExpr,
+    ResourceIdentity,
 };
 
 use crate::builder::PlanBuilder;
@@ -13,7 +14,7 @@ use crate::flow::{BindEnd, Descriptor, DupTarget, FlowRef, FlowStage, PortBindin
 use crate::models::{CurlTraceOutput, ModelBindingEnd};
 use crate::word::Word;
 
-use super::eval::producer_wiring::{RequestInvocation, request_invocations};
+use super::eval::producer_wiring::{RequestInvocation, SentUrlPrefix, request_invocations};
 use super::shell_env::{FiledValue, ShellEnv};
 
 /// Where the operands begin that a builtin copies to standard output, as
@@ -490,6 +491,10 @@ pub(super) fn mark_disclosed_environment_reads(
             spec.effect_start as usize,
             spec.effect_end as usize,
         ) {
+            mark_sent_environment_reads(
+                builder,
+                &request_sent_values(builder, spec, &request, &stdin),
+            );
             if let Some((sink, terminal, values)) =
                 curl_trace(builder, spec, request, &sinks, &stdin)
             {
@@ -554,38 +559,29 @@ fn program_environment_output(
     let Some(execution) = spec.execution else {
         return Vec::new();
     };
-    (spec.effect_start..spec.effect_end)
-        .filter_map(|read| {
-            if builder.effect_string_attribute(read as usize, "output") != Some("program_stdout")
-                || !builder
-                    .effect_execution(read as usize)
-                    .is_some_and(|read_execution| {
-                        builder.execution_inherits_output(
-                            execution,
-                            read_execution,
-                            ExecutionStream::Stdout,
-                        )
-                    })
-            {
-                return None;
-            }
+    let reads: Vec<_> = builder
+        .inherited_program_environment_output(
+            execution,
+            spec.effect_start as usize..spec.effect_end as usize,
+        )
+        .collect();
+    reads
+        .into_iter()
+        .map(|read| {
             let stage = builder.pending_flow_stage(FlowStage {
-                execution: builder.effect_execution(read as usize),
-                effects: vec![read],
+                execution: builder.effect_execution(read),
+                effects: vec![read as u32],
                 bindings: vec![PortBinding {
                     assurance: CausalAssurance::Exact,
-                    from: BindEnd::Effect(read),
+                    from: BindEnd::Effect(read as u32),
                     to: BindEnd::Port(Port::Value),
                 }],
-                provenance: builder
-                    .effect_provenance(read as usize)
-                    .unwrap_or_default()
-                    .to_vec(),
+                provenance: builder.effect_provenance(read).unwrap_or_default().to_vec(),
             });
-            Some(FlowRef {
+            FlowRef {
                 stage: stage as u32,
                 port: Port::Value,
-            })
+            }
         })
         .collect()
 }
@@ -603,6 +599,84 @@ fn route_trace(
         StdoutSink::Capture | StdoutSink::Pipe => relay(values),
         _ => {}
     }
+}
+
+/// The values a request this stage runs sends over the network: those its
+/// sent arguments carry, and its standard input when it sends that.
+fn request_sent_values(
+    builder: &PlanBuilder,
+    spec: &crate::flow::StageSpec,
+    request: &RequestInvocation,
+    stdin: &[FlowRef],
+) -> Vec<FlowRef> {
+    let (Some(root), Some(execution)) = (spec.execution, request.execution) else {
+        return Vec::new();
+    };
+    if !(spec.effect_start..spec.effect_end).any(|effect| {
+        builder.effect_execution(effect as usize) == Some(execution)
+            && matches!(
+                builder.effect_operation(effect as usize),
+                Some("network.request" | "network.upload" | "network.download")
+            )
+    }) {
+        return Vec::new();
+    }
+    let sends_stdin = request.sends_stdin && builder.reads_launch_stdin(root, execution);
+    let mut sent = request
+        .sent
+        .iter()
+        .filter_map(|argument| spec.argument_producers.get(*argument as usize))
+        .flatten()
+        .chain(stdin.iter().filter(|_| sends_stdin))
+        .cloned()
+        .collect::<Vec<_>>();
+    for prefix in &request.sent_before {
+        sent.extend(url_prefix_sent_values(builder, spec, execution, prefix));
+    }
+    sent
+}
+
+/// The values a URL argument sends before its fragment. The launch's
+/// recorded value ranges place each read in the word; a read it holds at no
+/// recorded offset (an outer argument a wrapper forwarded, a value the
+/// shell could not place) counts as sent.
+fn url_prefix_sent_values(
+    builder: &PlanBuilder,
+    spec: &crate::flow::StageSpec,
+    execution: ExecutionNodeRef,
+    prefix: &SentUrlPrefix,
+) -> Vec<FlowRef> {
+    let ranges = builder.launch_argument_source_values(execution, prefix.argument);
+    let ranged_reads = |producer: &FlowRef| {
+        builder
+            .pending_flow_stage_effects(producer.stage)
+            .iter()
+            .copied()
+            .filter(|effect| builder.effect_operation(*effect as usize) == Some("environment.read"))
+            .collect::<Vec<_>>()
+    };
+    let placed = ranges
+        .iter()
+        .flat_map(|value| ranged_reads(&value.producer))
+        .collect::<std::collections::BTreeSet<_>>();
+    let mut sent = ranges
+        .iter()
+        .filter(|value| value.bytes.start < prefix.before)
+        .map(|value| value.producer.clone())
+        .collect::<Vec<_>>();
+    sent.extend(
+        prefix
+            .outer
+            .and_then(|argument| spec.argument_producers.get(argument as usize))
+            .into_iter()
+            .flatten()
+            .filter(|producer| {
+                let reads = ranged_reads(producer);
+                reads.is_empty() || reads.iter().any(|read| !placed.contains(read))
+            })
+            .cloned(),
+    );
+    sent
 }
 
 fn curl_trace(
@@ -742,6 +816,25 @@ fn forget_replaced_files(
 /// State that the environment values `printed` expanded from reached stdout.
 pub(super) fn mark_printed_environment_reads(builder: &mut PlanBuilder, printed: &[FlowRef]) {
     mark_environment_output(builder, printed, "stdout");
+}
+
+/// State that the environment values `sent` expanded from leave in a
+/// request (`sent_in_request`), which a guard following a credential to a
+/// request reads as its source.
+fn mark_sent_environment_reads(builder: &mut PlanBuilder, sent: &[FlowRef]) {
+    for producer in sent.iter().filter(|producer| producer.port == Port::Value) {
+        for effect in builder.pending_flow_stage_effects(producer.stage).to_vec() {
+            if builder.effect_operation(effect as usize) == Some("environment.read")
+                && !crate::flow::environment_stdout_effect(builder, effect)
+            {
+                builder.set_effect_attribute(
+                    effect as usize,
+                    "sent_in_request",
+                    effinterp_proto::AttrValue::Bool(true),
+                );
+            }
+        }
+    }
 }
 
 fn mark_environment_output(builder: &mut PlanBuilder, printed: &[FlowRef], output: &str) {

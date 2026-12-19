@@ -68,6 +68,94 @@ fn decide_json_has_an_exact_independent_v1_contract() {
     assert_golden(&value, include_str!("../golden/decide-v1.json"));
 }
 
+/// A `self` block carries its rule ID and the advice of its record, beside a
+/// shipped rule's, so a wrapper never maps it to a generic hint.
+/// `policy_attributions` keeps its 2.0.0 meaning: matched shipped rules only.
+#[test]
+fn decide_json_names_self_rules_with_their_kind_and_next_step() {
+    let home = tempfile::tempdir().unwrap();
+    let project = repo(home.path());
+    let decide = |tool: &str, input: Value| -> Value {
+        let payload = serde_json::json!({
+            "v": 1, "tool": tool, "input": input, "cwd": project,
+        })
+        .to_string();
+        let output = nah(home.path(), &project, &["decide"], Some(&payload));
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        serde_json::from_slice(&output.stdout).unwrap()
+    };
+    let state = std::fs::canonicalize(home.path())
+        .unwrap()
+        .join(".nah/built-ins.json");
+    for (tool, input, id, kind) in [
+        (
+            "Write",
+            serde_json::json!({"file_path": state, "content": "{}"}),
+            "self/nah-config-change",
+            "injection",
+        ),
+        (
+            "Bash",
+            serde_json::json!({"command": "rm -rf /"}),
+            "machine/home-folder-modify",
+            "mistake",
+        ),
+    ] {
+        let decision = decide(tool, input);
+        assert_eq!(decision["cause"], "rules", "{decision}");
+        let mut shipped = decision["rules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|rule| rule["id"].as_str().unwrap())
+            .filter(|id| !id.starts_with("self/"))
+            .collect::<Vec<_>>();
+        shipped.sort_unstable();
+        assert_eq!(shipped.is_empty(), id.starts_with("self/"), "{decision}");
+        let attributions = shipped
+            .iter()
+            .map(|name| serde_json::json!({"kind": "shipped", "name": name}))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            decision["policy_attributions"],
+            Value::Array(attributions),
+            "{decision}"
+        );
+        // The rule that leads the reason comes first.
+        let rule = &decision["rules"][0];
+        assert_eq!(rule["id"], id, "{decision}");
+        assert_eq!(rule["kind"], kind, "{decision}");
+        assert!(
+            rule["next_step"]
+                .as_str()
+                .is_some_and(|step| !step.is_empty()),
+            "{decision}"
+        );
+    }
+    // Each rule keeps the advice for its own match, also when another rule
+    // leads the reason and the two decisions are otherwise the same.
+    let force_push_step = |push: &str| {
+        let command = format!("{push}; git stash clear");
+        let decision = decide("Bash", serde_json::json!({"command": command}));
+        assert_eq!(decision["rules"][0]["id"], "work/stash-clear", "{decision}");
+        let rule = &decision["rules"][1];
+        assert_eq!(rule["id"], "remote-code/force-push", "{decision}");
+        rule["next_step"].as_str().unwrap().to_owned()
+    };
+    let record = nah_cli::guard_knowledge()
+        .iter()
+        .find(|record| record.name == "remote-code/force-push")
+        .unwrap();
+    assert_eq!(
+        force_push_step("git push origin :main"),
+        record.default_branch_delete_next_step.as_deref().unwrap()
+    );
+    assert_eq!(
+        force_push_step("git push origin +feature:topic"),
+        record.next_step.trim()
+    );
+}
+
 #[test]
 fn test_json_has_an_exact_independent_v3_contract() {
     let home = tempfile::tempdir().unwrap();
@@ -87,7 +175,7 @@ fn test_json_has_an_exact_independent_v3_contract() {
     replace_producer(&mut value);
     // The plan is the engine's own document, pinned by its schema; its model
     // digests and occurrence ids move with every engine change.
-    assert_eq!(value["plan"]["schema"], "effinterp/plan/v1");
+    assert_eq!(value["plan"]["schema"], "effinterp/plan/v2");
     value["plan"] = Value::String("<plan>".into());
     assert_golden(&value, include_str!("../golden/test-v3.json"));
 }

@@ -2,7 +2,7 @@
 //! write through one alias reaches every other. Propagates, projects,
 //! clears and restores aggregate alias paths.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 
 use oxc_ast::ast::{AssignmentTarget, BindingPattern, ChainElement, Expression};
 
@@ -96,10 +96,15 @@ pub(super) fn aggregate_alias_binding_names(
         return HashSet::new();
     }
     let mut expanded = names.clone();
-    let mut pending: Vec<_> = names.iter().cloned().collect();
+    let mut pending: VecDeque<_> = {
+        let mut initial: Vec<_> = names.iter().cloned().collect();
+        initial.sort_unstable();
+        initial.into()
+    };
     // Recursive aggregates can keep adding a member suffix without visiting
-    // another AST node. Charge each new name inside that expansion loop.
-    while let Some(binding) = pending.pop() {
+    // another AST node. Charge each new name inside that expansion loop, in a
+    // total name order so budget saturation never depends on hash order.
+    while let Some(binding) = pending.pop_front() {
         if let Some(canonical) = canonical_global_builtin_binding(&binding)
             && !expanded.contains(&canonical)
         {
@@ -107,16 +112,20 @@ pub(super) fn aggregate_alias_binding_names(
                 return HashSet::new();
             }
             expanded.insert(canonical.clone());
-            pending.push(canonical);
+            pending.push_back(canonical);
         }
-        for (alias, targets) in aliases {
-            let Some(suffix) = binding.strip_prefix(alias) else {
-                continue;
-            };
-            if !suffix.is_empty() && !suffix.starts_with('.') {
-                continue;
-            }
-            for target in targets {
+        let mut matching_aliases: Vec<_> = aliases
+            .iter()
+            .filter_map(|(alias, targets)| {
+                let suffix = binding.strip_prefix(alias)?;
+                (suffix.is_empty() || suffix.starts_with('.')).then_some((alias, suffix, targets))
+            })
+            .collect();
+        matching_aliases.sort_unstable_by(|left, right| left.0.cmp(right.0));
+        for (_, suffix, targets) in matching_aliases {
+            let mut sorted_targets: Vec<_> = targets.iter().collect();
+            sorted_targets.sort_unstable();
+            for target in sorted_targets {
                 let candidate = format!("{target}{suffix}");
                 if !expanded.contains(&candidate) {
                     if !budget.try_charge_bytes(crate::limits::NODE_BYTES + candidate.len() as u64)
@@ -124,7 +133,7 @@ pub(super) fn aggregate_alias_binding_names(
                         return HashSet::new();
                     }
                     expanded.insert(candidate.clone());
-                    pending.push(candidate);
+                    pending.push_back(candidate);
                 }
             }
         }
@@ -154,7 +163,7 @@ pub(super) fn aggregate_alias_binding_paths(
         String::new(),
         aggregate_alias_binding_names(budget, aliases, &HashSet::from([name.to_string()])),
     )]);
-    let bindings: HashSet<_> = aliases
+    let bindings: BTreeSet<_> = aliases
         .iter()
         .flat_map(|(alias, targets)| std::iter::once(alias).chain(targets))
         .filter(|binding| {

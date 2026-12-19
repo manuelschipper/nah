@@ -53,6 +53,13 @@ pub(crate) fn present_attr(name: &str) -> AttributePredicate {
     }
 }
 
+/// The engine only marks accesses that exceeded the created link target bound.
+/// An absent marker rules out this clause instead of making it indeterminate.
+pub(crate) fn unbounded_created_link_attributes() -> Vec<AttributePredicate> {
+    let marker = effinterp_proto::CREATED_LINK_TARGETS_UNBOUNDED;
+    vec![present_attr(marker), bool_attr(marker, true)]
+}
+
 /// An assertion that one effect of exactly `operation` holds on the success path.
 pub(crate) fn success_path_effect(
     operation: &str,

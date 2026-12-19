@@ -46,8 +46,8 @@ pub(crate) const MANAGED_RULE_SWITCHES_FILE: &str = "built-ins.json";
 /// The machine-wide nap, naming the agent accounts it pauses (`nap.rs`).
 pub(crate) const MANAGED_NAP_FILE: &str = "nap.json";
 /// The locks root writers of the managed directory take; readers take none.
-/// The rule switch and nap writers take theirs beside the file they write
-/// (`built-ins.lock`, `nap.lock`).
+/// The rule switch, rule advice and nap writers take theirs beside the file
+/// they write (`built-ins.lock`, `rule-advice.lock`, `nap.lock`).
 #[allow(dead_code)]
 pub(crate) const MANAGED_RULE_SWITCHES_LOCK: &str = "built-ins.lock";
 #[allow(dead_code)]
@@ -135,6 +135,12 @@ impl ManagedInstall {
     /// ([`Self::state_file_path`]).
     pub(crate) fn rule_switches_path(&self) -> Result<PathBuf, OwnedPathError> {
         self.state_file_path(MANAGED_RULE_SWITCHES_FILE)
+    }
+
+    /// The machine-wide custom rule advice to read or write
+    /// ([`Self::state_file_path`], `crate::rule_advice`).
+    pub(crate) fn rule_advice_path(&self) -> Result<PathBuf, OwnedPathError> {
+        self.state_file_path(crate::rule_advice::RULE_ADVICE_FILE)
     }
 
     /// The machine-wide nap to read or write ([`Self::state_file_path`]).

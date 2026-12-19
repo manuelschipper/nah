@@ -56,6 +56,12 @@ impl Evaluator<'_> {
     }
 }
 
+/// Whether a single condition atom asserts that a preceding command succeeded
+/// (`ShortCircuit` with positive polarity).
+pub(super) const fn atom_on_success_path(kind: ConditionKind, polarity: Option<bool>) -> bool {
+    matches!(kind, ConditionKind::ShortCircuit) && matches!(polarity, Some(true))
+}
+
 /// Whether an effect or occurrence under `condition` takes place on its
 /// invocation's success path: it has no condition, or every atom of its
 /// condition asserts that a preceding command succeeded, as the second command
@@ -69,9 +75,9 @@ pub fn success_path(condition: Option<&Condition>, limits: QueryLimits) -> Resul
             return Err(Refusal::WorkLimit);
         }
         match condition {
-            Condition::Atom { atom } => Ok((atom.origin.kind == ConditionKind::ShortCircuit
-                && atom.polarity == Some(true))
-            .into()),
+            Condition::Atom { atom } => {
+                Ok(atom_on_success_path(atom.origin.kind, atom.polarity).into())
+            }
             Condition::All { conditions } | Condition::Any { conditions } => {
                 let mut truth = Truth::True;
                 for condition in conditions {

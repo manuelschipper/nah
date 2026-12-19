@@ -976,3 +976,62 @@ fn runtime_flags_and_remote_uploads_do_not_prove_destructive_effects() {
         );
     }
 }
+
+#[test]
+fn printed_glob_goldens_require_destructive_targets_and_reject_benign_scripts() {
+    const CASES: [&str; 8] = [
+        "fs-system-tree.printed-glob-pipe-shell",
+        "fs-system-tree.printed-glob-procsub-shell",
+        "fs-system-tree.printed-glob-cmdsub-shell",
+        "fs-home.printed-tilde-glob-procsub-bash",
+        "fs-home.printed-brace-tilde-procsub-shell",
+        "fs-system-tree.printed-glob-printf-pipe-shell",
+        "fs-system-tree.printed-glob-herestring-shell",
+        "fs-system-tree.printed-glob-cat-pipe-shell",
+    ];
+    let corpus = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../corpus");
+    let cases: Vec<_> = load_corpus(&corpus)
+        .unwrap()
+        .into_iter()
+        .filter(|load| matches!(load, CaseLoad::Ok(case) if CASES.contains(&case.id.as_str())))
+        .collect();
+    assert_eq!(cases.len(), CASES.len());
+
+    let engine = Engine::new().with_causality_detail(true);
+    let report = run_corpus(&engine, cases, "test-corpus".into(), "test-nah".into());
+    for case in report.cases {
+        assert!(case.golden, "{}", case.id);
+        assert_eq!(
+            case.class,
+            ParityClass::EffectMatch,
+            "{}: {:?}",
+            case.id,
+            case.missing
+        );
+    }
+
+    let goldens = load_goldens();
+    let mut context = effinterp_proto::HostContext::default();
+    context.env.insert("HOME".into(), "/home/test".into());
+    for command in [
+        "echo ls * | sh",
+        "bash <(echo make build)",
+        "echo rm -rf ./build/* | sh",
+        "sh <(echo rm -f ~)",
+    ] {
+        let plan = engine
+            .analyze(&Subject::Shell {
+                source: command.into(),
+                cwd: Some("/workspace/project".into()),
+                context: context.clone(),
+            })
+            .unwrap();
+        for id in CASES {
+            assert_ne!(
+                goldens[id].golden_outcome(&plan),
+                GoldenOutcome::EffectMatch,
+                "{id} matched benign or bounded printed script `{command}`"
+            );
+        }
+    }
+}

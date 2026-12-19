@@ -40,20 +40,24 @@ mod name_tables;
 mod observed_producers;
 mod parse;
 mod pipeline_walk;
+mod positional_arguments;
 mod race_probe;
 mod redirected_group_walk;
 mod referenced_inputs;
 mod saturation_memos;
 mod shell_env;
+mod source_places;
 mod working_directory;
 
 pub use capture_use::{ShellCaptureUse, shell_capture_use};
 pub use command_definitions::{ShellLeftState, shell_command_rebindings, shell_left_state};
 pub use command_order::ShellCommandOrder;
+pub(crate) use eval::printed_pattern::{contains_printed_pattern, printed_pattern_script_text};
 pub use jobs::{shell_disowned_commands, shell_reported_background_pid};
 pub use loop_values::literal_for_body_precedes;
 pub use parse::bash_initial_syntax_error;
 pub(crate) use race_probe::LaterWrites;
+pub use source_places::{ShellSourcePlace, shell_source_places};
 
 /// Prove the decoded ranges are whole data words of visible commands in a
 /// pipeline. Each range must belong to an argument of its own stage.
@@ -107,15 +111,13 @@ fn decoded_arguments_in_command(
     }
     let sort_operands = match parse::command_name_text(head).as_deref() {
         Some("sort") => {
-            let argv = command.words.iter().map(|word| {
-                // The literal-text reader excludes other shell expansions.
-                if word.segs.iter().any(|segment| {
-                    matches!(segment, Seg::Literal { text, quoted: false } if text.contains(['{', '}']))
-                }) {
-                    return None;
-                }
-                eval::command_substitution::spelled_text(word).map(Word::literal)
-            }).collect::<Option<Vec<_>>>();
+            let argv = command
+                .words
+                .iter()
+                .map(|word| {
+                    fixed_literal_word_text(word, WordExpansions::COMMAND_WORD).map(Word::literal)
+                })
+                .collect::<Option<Vec<_>>>();
             let Some(operands) = argv
                 .as_deref()
                 .and_then(crate::models::coreutils::sort_file_operands)
@@ -397,10 +399,11 @@ use crate::builder::{PlanBuilder, ScriptInterpreter};
 use crate::flow::{Descriptor, FlowRef};
 use crate::models::StdinValue;
 use crate::nest::Nest;
+use crate::nesting_budget::{NESTING_BUDGET_STOP, NestingFrame};
 use crate::word::{Word, WordPart};
 use function_definition::{bash_function_name, defined_functions, imported_function};
 use launching_shell_options::{
-    inherited_alias_mode, inherited_set_option, inherited_shopt, inherited_source_search_changed,
+    inherited_alias_mode, inherited_bash_source_search, inherited_set_option, inherited_shopt,
     launching_bash_options,
 };
 use lex::{RedirKind, Seg, ShellDupTarget, ShellSpan, WordTok};
@@ -475,7 +478,9 @@ fn shell_builtin(name: &str) -> bool {
 }
 
 const OPAQUE_DOMAINS: [&str; 4] = ["environment", "filesystem", "network", "process"];
-/// Bound on recursive group walks. Well below an 8MiB stack.
+/// Bound on recursive group walks within one execution level. Across
+/// levels, the walk frames share the nesting budget
+/// (`crate::nesting_budget`).
 const MAX_WALK_DEPTH: u32 = 256;
 
 /// The environment variables that select where an agent runtime reads its
@@ -573,12 +578,12 @@ struct Shell<'a> {
     depth: u64,
 }
 
-/// A literal parameter default whose assignment is applied by its consumer.
+/// A parameter default or arithmetic expansion assignment applied by its consumer.
 #[derive(Clone, PartialEq, Eq)]
 struct PendingAssign {
     name: String,
-    /// `None` where the walk cannot tell the value stored.
-    value: Option<String>,
+    /// The value stored, including a finite choice across shell alternatives.
+    word: Word,
     span: ShellSpan,
 }
 
@@ -867,6 +872,8 @@ pub(crate) fn analyze_shell(
                     earlier_producers: Vec::new(),
                     script_set: false,
                     script_may_set: false,
+                    may_be_unset: false,
+                    spelled_by_call: false,
                     captured_name: CapturedName::Visible,
                     transparent_writes: Vec::new(),
                 },
@@ -908,6 +915,8 @@ pub(crate) fn analyze_shell(
                     earlier_producers: Vec::new(),
                     script_set: false,
                     script_may_set: false,
+                    may_be_unset: false,
+                    spelled_by_call: false,
                     captured_name: CapturedName::Visible,
                     transparent_writes: Vec::new(),
                 },
@@ -945,6 +954,8 @@ pub(crate) fn analyze_shell(
                 earlier_producers: Vec::new(),
                 script_set: false,
                 script_may_set: false,
+                may_be_unset: true,
+                spelled_by_call: false,
                 captured_name: CapturedName::Visible,
                 transparent_writes: Vec::new(),
             },
@@ -1016,6 +1027,8 @@ pub(crate) fn analyze_shell(
                 // symbolic host pass-through values from container launches.
                 script_set: shell_local_unknown,
                 script_may_set: shell_local_unknown,
+                may_be_unset: false,
+                spelled_by_call: false,
                 captured_name,
                 transparent_writes: Vec::new(),
             },
@@ -1114,6 +1127,8 @@ pub(crate) fn analyze_shell(
                     earlier_producers: Vec::new(),
                     script_set: false,
                     script_may_set: false,
+                    may_be_unset: false,
+                    spelled_by_call: false,
                     captured_name: CapturedName::Visible,
                     transparent_writes: Vec::new(),
                 },
@@ -1163,7 +1178,8 @@ pub(crate) fn analyze_shell(
             pending_assigns: Vec::new(),
         })
     });
-    let positional = arguments.map(Iterator::collect);
+    let positional =
+        arguments.map(|args| positional_arguments::PositionalArguments::new(args.collect()));
     let (expand_aliases, bash) =
         inherited_alias_mode(builder, launch_options, source, &vars, &unset, os);
     let allexport = inherited_set_option(builder, launch_options, &vars, Some('a'), "allexport");
@@ -1187,7 +1203,7 @@ pub(crate) fn analyze_shell(
     let nocasematch = inherited_shopt(launch_options, &vars, "nocasematch");
     let nullglob = inherited_shopt(launch_options, &vars, "nullglob");
     let failglob = inherited_shopt(launch_options, &vars, "failglob");
-    let source_search_changed = inherited_source_search_changed(launch_options, &vars);
+    let bash_source_search = inherited_bash_source_search(launch_options, &vars);
     let xtrace = inherited_set_option(builder, launch_options, &vars, Some('x'), "xtrace");
     let observes_later_bindings =
         xtrace || inherited_set_option(builder, launch_options, &vars, Some('v'), "verbose");
@@ -1212,6 +1228,7 @@ pub(crate) fn analyze_shell(
         export_conditions: HashMap::new(),
         unexported,
         readonly: BTreeSet::new(),
+        readonly_unsure: BTreeSet::new(),
         attributed: BTreeMap::new(),
         value_attributes: HashMap::new(),
         attribute_frames: Vec::new(),
@@ -1239,7 +1256,7 @@ pub(crate) fn analyze_shell(
         for_list_shell: effinterp_proto::CommandShell::Unknown,
         zsh_word_split: Some(false),
         zsh_glob_subst: Some(false),
-        source_search_changed,
+        bash_source_search,
         lastpipe: false,
         job_control,
         noclobber,
@@ -1306,6 +1323,7 @@ pub(crate) fn analyze_shell(
         sourced: false,
         sourced_assignments: None,
         local_frames: Vec::new(),
+        conditional_regions: 0,
         function_heads_only: false,
         saturated_substitution_recorded: false,
         saturation_memos: Rc::new(RefCell::new(SaturationMemos::default())),
@@ -1420,6 +1438,20 @@ fn analyze_buffer(
         depth,
     };
 
+    // This buffer's level holds its budget units until its walk returns.
+    let Some(_execution_level) = nest.budget.nesting().enter(NestingFrame::ExecutionLevel) else {
+        if let Some(cut) = whole_buffer_cut {
+            builder.note_command_walk_cut(cut);
+        }
+        let whole = ShellSpan {
+            start: 0,
+            end: source.len() as u32,
+        };
+        shell.record_nesting_stop(builder, Some(whole), NESTING_BUDGET_STOP);
+        env.script = prior_script;
+        nest.current_script.replace(prior_source);
+        return None;
+    };
     if source.len() as u64 > nest.limits.max_source_bytes {
         if let Some(cut) = whole_buffer_cut {
             builder.note_command_walk_cut(cut);
@@ -1449,7 +1481,23 @@ fn analyze_buffer(
             nest.current_script.replace(prior_source);
             return None;
         }
-        let items = parse::parse_shell_items(&lexed.toks, source.len() as u32);
+        let source_end = source.len() as u32;
+        let items = match builder.script_interpreter() {
+            ScriptInterpreter::Program("zsh") => {
+                parse::parse_shell_items_in(&lexed.toks, source_end, parse::ShellDialect::Zsh)
+            }
+            ScriptInterpreter::Unresolved => {
+                let (items, both_readings) =
+                    parse::parse_unresolved_shell_items(&lexed.toks, source_end);
+                // The readings are arms of one alternative that the status
+                // left before the buffer does not select.
+                if both_readings {
+                    env.status = None;
+                }
+                items
+            }
+            _ => parse::parse_shell_items(&lexed.toks, source_end),
+        };
 
         let functions = defined_functions(&items, env);
         builder.control_enter(source, false, |graph| {
@@ -1627,6 +1675,29 @@ impl Shell<'_> {
         }
     }
 
+    /// A walk the shell does not enter, at its own walk depth bound or at
+    /// the nesting budget shared across execution levels
+    /// ([`NESTING_BUDGET_STOP`]). The unread interior must not look like a
+    /// finished plan: it is a nesting-limit refusal, which the default
+    /// policy blocks on, with a limit boundary over what was left unread.
+    fn record_nesting_stop(
+        &self,
+        builder: &mut PlanBuilder,
+        unread: Option<ShellSpan>,
+        detail: &'static str,
+    ) {
+        builder.note_nesting_limit();
+        if let Some(span) = unread {
+            self.opaque_boundary(
+                builder,
+                BoundaryReason::PARTIAL_ANALYSIS,
+                BoundaryClass::Limit,
+                detail,
+                span,
+            );
+        }
+    }
+
     fn opaque_boundary(
         &self,
         builder: &mut PlanBuilder,
@@ -1674,6 +1745,194 @@ impl Shell<'_> {
             detail: Some(detail.to_string()),
         });
     }
+}
+
+/// Where an unquoted `~` triggers bash tilde expansion at a word site.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::shell) enum TildeExpansion {
+    /// Tilde expansion is ignored at this site (for example, concealment
+    /// checks where a leading `~` only inserts `$HOME`, which Nah resolves).
+    None,
+    /// Ordinary shell word: only an unquoted `~` at the start of the word
+    /// expands (bash's tilde-prefix rule).
+    WordStart,
+    /// Variable assignment value (`NAME=VALUE`, `local NAME=VALUE`): an
+    /// unquoted `~` expands at the start of the value or immediately after an
+    /// unquoted `:`.
+    AssignmentValue,
+}
+
+/// Unquoted literal shell expansions that apply at a word site, in bash's
+/// expansion order: brace expansion (`{`), tilde expansion (`TildeExpansion`),
+/// and pathname expansion (`*`, `?`, `[` when a bracket expression can form,
+/// and extglob `(` — the only way an unquoted `(` enters a lexed literal word).
+/// Callers name which expansions apply at their site instead of listing
+/// metacharacters inline.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::shell) struct WordExpansions {
+    pub(in crate::shell) brace: bool,
+    pub(in crate::shell) tilde: TildeExpansion,
+    pub(in crate::shell) pathname: bool,
+    /// When `pathname` is set and the caller has proved the word has no closing
+    /// `]`, clearing this keeps an unquoted `[` (such as the `[` test builtin)
+    /// as an ordinary character.
+    pub(in crate::shell) bracket_expression: bool,
+}
+
+impl WordExpansions {
+    /// Ordinary shell command word before brace expansion: brace, leading-tilde
+    /// and pathname expansion all apply.
+    pub(in crate::shell) const COMMAND_WORD: Self = Self {
+        brace: true,
+        tilde: TildeExpansion::WordStart,
+        pathname: true,
+        bracket_expression: true,
+    };
+
+    /// Shell word after brace expansion has run (or where brace expansion does
+    /// not apply, such as a parameter default word): leading-tilde and pathname
+    /// expansion apply.
+    pub(in crate::shell) const POST_BRACE: Self = Self {
+        brace: false,
+        tilde: TildeExpansion::WordStart,
+        pathname: true,
+        bracket_expression: true,
+    };
+
+    /// Here-string word (`<<< WORD`): bash performs leading-tilde expansion
+    /// (plus parameter/command/arithmetic expansion, already non-literal
+    /// segments), with no brace or pathname expansion.
+    pub(in crate::shell) const HERE_STRING: Self = Self {
+        brace: false,
+        tilde: TildeExpansion::WordStart,
+        pathname: false,
+        bracket_expression: false,
+    };
+
+    /// Plain variable assignment value (`NAME=VALUE`): bash performs tilde
+    /// expansion at the start of the value and after unquoted `:`, with no
+    /// brace or pathname expansion.
+    pub(in crate::shell) const ASSIGNMENT_VALUE: Self = Self {
+        brace: false,
+        tilde: TildeExpansion::AssignmentValue,
+        pathname: false,
+        bracket_expression: false,
+    };
+
+    /// Pathname expansion only (standard globs and extglob `(`), with no brace
+    /// or tilde expansion.
+    pub(in crate::shell) const PATHNAME_ONLY: Self = Self {
+        brace: false,
+        tilde: TildeExpansion::None,
+        pathname: true,
+        bracket_expression: true,
+    };
+
+    /// No unquoted literal expansions apply: any `Seg::Literal` segment is
+    /// fixed literal text.
+    pub(in crate::shell) const NONE: Self = Self {
+        brace: false,
+        tilde: TildeExpansion::None,
+        pathname: false,
+        bracket_expression: false,
+    };
+
+    /// Returns a copy with brace expansion enabled or disabled (for example,
+    /// `local NAME=VALUE` arguments undergo brace expansion before declaration
+    /// assignment rules suppress pathname expansion).
+    pub(in crate::shell) const fn with_brace(mut self, brace: bool) -> Self {
+        self.brace = brace;
+        self
+    }
+
+    /// Returns a copy with bracket-expression matching active only when
+    /// `has_bracket_expression` is true and pathname expansion applies.
+    pub(in crate::shell) const fn with_bracket_expression(
+        mut self,
+        has_bracket_expression: bool,
+    ) -> Self {
+        self.bracket_expression = self.pathname && has_bracket_expression;
+        self
+    }
+}
+
+/// Whether unquoted literal text at `(at_word_start, after_colon)` is free of
+/// the shell expansion characters active under `expansions`.
+pub(in crate::shell) fn is_fixed_literal_text_at(
+    text: &str,
+    expansions: WordExpansions,
+    at_word_start: bool,
+    after_colon: bool,
+) -> bool {
+    let has_tilde = match expansions.tilde {
+        TildeExpansion::None => false,
+        TildeExpansion::WordStart => at_word_start && text.starts_with('~'),
+        TildeExpansion::AssignmentValue => {
+            (at_word_start || after_colon) && text.starts_with('~') || text.contains(":~")
+        }
+    };
+    !has_tilde
+        && !text.chars().any(|ch| match ch {
+            '{' => expansions.brace,
+            '*' | '?' | '(' => expansions.pathname,
+            '[' => expansions.pathname && expansions.bracket_expression,
+            _ => false,
+        })
+}
+
+/// Whether one segment of a shell word at `(at_word_start, after_colon)` is
+/// fixed literal text that bash leaves unchanged under `expansions`: a quoted
+/// literal, or an unquoted literal free of the expansion characters active at
+/// that position.
+pub(in crate::shell) fn is_fixed_literal_segment_at(
+    seg: &Seg,
+    expansions: WordExpansions,
+    at_word_start: bool,
+    after_colon: bool,
+) -> bool {
+    matches!(
+        seg,
+        Seg::Literal { text, quoted }
+            if *quoted || is_fixed_literal_text_at(text, expansions, at_word_start, after_colon)
+    )
+}
+
+/// Whether a segment ends with an unquoted `:`, which opens a tilde prefix in
+/// the following unquoted segment of an assignment value.
+pub(in crate::shell) fn segment_ends_unquoted_colon(seg: &Seg) -> bool {
+    matches!(seg, Seg::Literal { text, quoted: false } if text.ends_with(':'))
+}
+
+/// Whether every segment of a shell word is fixed literal text under
+/// `is_fixed_literal_segment_at`, tracking word-start and unquoted `:` state.
+pub(in crate::shell) fn is_fixed_literal_word(word: &WordTok, expansions: WordExpansions) -> bool {
+    let mut after_colon = false;
+    word.segs.iter().enumerate().all(|(index, seg)| {
+        let fixed = is_fixed_literal_segment_at(seg, expansions, index == 0, after_colon);
+        after_colon = segment_ends_unquoted_colon(seg);
+        fixed
+    })
+}
+
+/// The text of a shell word when every segment satisfies
+/// `is_fixed_literal_segment_at`, tracking word-start and unquoted `:` state.
+pub(in crate::shell) fn fixed_literal_word_text(
+    word: &WordTok,
+    expansions: WordExpansions,
+) -> Option<String> {
+    let mut after_colon = false;
+    word.segs
+        .iter()
+        .enumerate()
+        .map(|(index, seg)| {
+            let fixed = is_fixed_literal_segment_at(seg, expansions, index == 0, after_colon);
+            after_colon = segment_ends_unquoted_colon(seg);
+            match seg {
+                Seg::Literal { text, .. } if fixed => Some(text.as_str()),
+                _ => None,
+            }
+        })
+        .collect()
 }
 
 fn literal_word_text(word: &WordTok) -> Option<String> {

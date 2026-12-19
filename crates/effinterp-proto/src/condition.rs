@@ -292,14 +292,14 @@ impl Condition {
                             .chain(excerpt.iter())
                             .all(|s| redaction_digest(s)),
                     };
-                    digest(&origin.source_digest)
-                        && origin.span.start <= origin.span.end
-                        && origin.call_instance.as_ref().is_none_or(|s| digest(s))
+                    origin.span.start <= origin.span.end
                         && atom.arms >= 1
                         && atom.arm < atom.arms
                         && atom
                             .polarity
                             .is_none_or(|p| atom.arms == 2 && p == (atom.arm == 0))
+                        && digest(&origin.source_digest)
+                        && origin.call_instance.as_ref().is_none_or(|s| digest(s))
                         && evidence_valid
                 }
                 Condition::All { conditions } | Condition::Any { conditions } => {
@@ -325,7 +325,7 @@ impl Condition {
     }
 
     pub fn identity_key(&self) -> String {
-        crate::canonical_json(&self.identity())
+        serde_json::to_string(&IdentityCondition(self)).expect("condition serializes")
     }
 
     pub fn rebind(&mut self, call_site: &str) {
@@ -423,10 +423,7 @@ impl Condition {
                 .iter()
                 .any(|condition| condition.excludes_valid(other, counts)),
             (Self::Atom { atom: left }, Self::Atom { atom: right }) => {
-                left.origin == right.origin
-                    && left.arm != right.arm
-                    && counts(left)
-                    && counts(right)
+                atoms_exclude(left, right, counts)
             }
             _ => false,
         }
@@ -470,23 +467,54 @@ impl Condition {
         Self::combine(conditions, false)
     }
 
+    fn max_depth_within(&self, remaining: usize) -> bool {
+        if remaining == 0 {
+            return false;
+        }
+        match self {
+            Self::All { conditions } | Self::Any { conditions } => conditions
+                .iter()
+                .all(|child| child.max_depth_within(remaining - 1)),
+            Self::Atom { .. } | Self::Widened => true,
+        }
+    }
+
     fn combine<'a>(conditions: impl IntoIterator<Item = &'a Condition>, all: bool) -> Option<Self> {
         let conditions = conditions.into_iter().collect::<Vec<_>>();
-        // Copies of one condition that is not flattened combine to it, as a
-        // causal edge between two occurrences under the same condition asks:
-        // this spares serializing each copy for its identity key.
+        // Copies of an already-canonical condition combine to it, as a causal
+        // edge between two occurrences under the same condition asks: this
+        // avoids allocating a map or re-flattening identical compound guards.
         if let Some((first, rest)) = conditions.split_first()
             && rest.iter().all(|condition| condition == first)
-            && !matches!(first, Self::All { .. } if all)
-            && !matches!(first, Self::Any { .. } if !all)
         {
-            return Some(if first.is_valid() && !first.is_widened() {
-                (*first).clone()
-            } else {
-                Self::Widened
-            });
+            let already_canonical = match first {
+                Self::All { conditions } if all => {
+                    conditions
+                        .iter()
+                        .all(|child| !matches!(child, Self::All { .. } | Self::Widened))
+                        && conditions
+                            .windows(2)
+                            .all(|pair| IdentityRef(&pair[0]) < IdentityRef(&pair[1]))
+                }
+                Self::Any { conditions } if !all => {
+                    conditions
+                        .iter()
+                        .all(|child| !matches!(child, Self::Any { .. } | Self::Widened))
+                        && conditions
+                            .windows(2)
+                            .all(|pair| IdentityRef(&pair[0]) < IdentityRef(&pair[1]))
+                }
+                _ => true,
+            };
+            if already_canonical {
+                return Some(if first.is_valid() && !first.is_widened() {
+                    (*first).clone()
+                } else {
+                    Self::Widened
+                });
+            }
         }
-        let mut terms = std::collections::BTreeMap::new();
+        let mut terms = std::collections::BTreeMap::<IdentityRef<'a>, &'a Condition>::new();
         let mut nodes = 0;
         for condition in conditions {
             if !condition.is_valid() || condition.is_widened() {
@@ -498,36 +526,155 @@ impl Condition {
                 _ => std::slice::from_ref(condition),
             };
             for child in children {
-                let key = child.identity_key();
+                let key = IdentityRef(child);
                 if !terms.contains_key(&key) {
                     nodes += child.node_count();
                     if nodes + usize::from(!terms.is_empty()) > MAX_CONDITION_NODES {
                         return Some(Self::Widened);
                     }
-                    terms.insert(key, child.clone());
+                    terms.insert(key, child);
                 }
                 if terms.len() >= MAX_CONDITION_NODES {
                     return Some(Self::Widened);
                 }
             }
         }
-        let mut conditions: Vec<_> = terms.into_values().collect();
-        if conditions.is_empty() {
+        if terms.is_empty() {
             return None;
         }
-        if conditions.len() == 1 {
-            return conditions.pop();
+        if terms.len() == 1 {
+            return terms.into_values().next().cloned();
         }
+        let conditions: Vec<_> = terms.into_values().cloned().collect();
         let result = if all {
             Self::All { conditions }
         } else {
             Self::Any { conditions }
         };
-        Some(if result.is_valid() {
+        Some(if result.max_depth_within(MAX_CONDITION_DEPTH) {
             result
         } else {
             Self::Widened
         })
+    }
+}
+
+/// Zero-allocation structural ordering key for [`Condition`] with source
+/// evidence stripped, used to deduplicate and order terms in `Condition::combine`.
+#[derive(Clone, Copy)]
+struct IdentityRef<'a>(&'a Condition);
+
+impl IdentityRef<'_> {
+    fn tag(self) -> u8 {
+        match self.0 {
+            Condition::Atom { .. } => 0,
+            Condition::All { .. } => 1,
+            Condition::Any { .. } => 2,
+            Condition::Widened => 3,
+        }
+    }
+}
+
+impl PartialEq for IdentityRef<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other).is_eq()
+    }
+}
+
+impl Eq for IdentityRef<'_> {}
+
+impl PartialOrd for IdentityRef<'_> {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for IdentityRef<'_> {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        match (self.0, other.0) {
+            (Condition::Atom { atom: a }, Condition::Atom { atom: b }) => (
+                &a.origin,
+                a.arm,
+                a.arms,
+                a.exhaustive,
+                a.polarity,
+            )
+                .cmp(&(&b.origin, b.arm, b.arms, b.exhaustive, b.polarity)),
+            (Condition::All { conditions: a }, Condition::All { conditions: b })
+            | (Condition::Any { conditions: a }, Condition::Any { conditions: b }) => {
+                a.iter().map(IdentityRef).cmp(b.iter().map(IdentityRef))
+            }
+            (Condition::Widened, Condition::Widened) => std::cmp::Ordering::Equal,
+            _ => self.tag().cmp(&other.tag()),
+        }
+    }
+}
+
+/// Zero-clone serializer for [`Condition::identity_key`], emitting compact
+/// JSON equivalent to `serde_json::to_string(&condition.identity())`.
+struct IdentityCondition<'a>(&'a Condition);
+
+impl Serialize for IdentityCondition<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        match self.0 {
+            Condition::Atom { atom } => {
+                let mut map = serializer.serialize_map(Some(2))?;
+                map.serialize_entry("kind", "atom")?;
+                map.serialize_entry("atom", &IdentityAtom(atom))?;
+                map.end()
+            }
+            Condition::All { conditions } => {
+                let mut map = serializer.serialize_map(Some(2))?;
+                map.serialize_entry("kind", "all")?;
+                map.serialize_entry("conditions", &IdentityConditions(conditions))?;
+                map.end()
+            }
+            Condition::Any { conditions } => {
+                let mut map = serializer.serialize_map(Some(2))?;
+                map.serialize_entry("kind", "any")?;
+                map.serialize_entry("conditions", &IdentityConditions(conditions))?;
+                map.end()
+            }
+            Condition::Widened => {
+                let mut map = serializer.serialize_map(Some(1))?;
+                map.serialize_entry("kind", "widened")?;
+                map.end()
+            }
+        }
+    }
+}
+
+struct IdentityConditions<'a>(&'a [Condition]);
+
+impl Serialize for IdentityConditions<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeSeq;
+        let mut seq = serializer.serialize_seq(Some(self.0.len()))?;
+        for condition in self.0 {
+            seq.serialize_element(&IdentityCondition(condition))?;
+        }
+        seq.end()
+    }
+}
+
+struct IdentityAtom<'a>(&'a ConditionAtom);
+
+impl Serialize for IdentityAtom<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        const EMPTY_EVIDENCE: ConditionEvidence = ConditionEvidence::Source {
+            path: None,
+            excerpt: None,
+        };
+        let mut state = serializer.serialize_struct("ConditionAtom", 6)?;
+        state.serialize_field("origin", &self.0.origin)?;
+        state.serialize_field("arm", &self.0.arm)?;
+        state.serialize_field("arms", &self.0.arms)?;
+        state.serialize_field("exhaustive", &self.0.exhaustive)?;
+        state.serialize_field("polarity", &self.0.polarity)?;
+        state.serialize_field("evidence", &EMPTY_EVIDENCE)?;
+        state.end()
     }
 }
 
@@ -583,6 +730,17 @@ impl std::fmt::Display for Condition {
     }
 }
 
+/// Base case of [`Condition::excludes`]: two atoms exclude each other iff they
+/// come from the same construct origin, select different arms, and `counts`
+/// certifies that the construct runs at most once.
+fn atoms_exclude(
+    left: &ConditionAtom,
+    right: &ConditionAtom,
+    counts: &impl Fn(&ConditionAtom) -> bool,
+) -> bool {
+    left.origin == right.origin && left.arm != right.arm && counts(left) && counts(right)
+}
+
 fn digest(value: &str) -> bool {
     value.strip_prefix("blake3:").is_some_and(|hex| {
         hex.len() == 64
@@ -599,6 +757,9 @@ fn redaction_digest(value: &str) -> bool {
                 .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
     })
 }
+
+#[cfg(kani)]
+mod kani_proofs;
 
 #[cfg(test)]
 mod source_identity_tests {

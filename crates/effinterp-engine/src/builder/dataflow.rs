@@ -1,7 +1,10 @@
 use std::collections::BTreeSet;
 
+use std::ops::Range;
+
 use effinterp_proto::{
-    Effect, ExecutionNodeRef, ProvenanceRef, ResourceExpr, ResourceIdentity, Subject,
+    Effect, ExecutionNodeRef, ExecutionStream, ProvenanceRef, ResourceExpr, ResourceIdentity,
+    Subject,
 };
 
 use super::PlanBuilder;
@@ -31,12 +34,67 @@ impl PlanBuilder {
                 identity: ResourceIdentity::EnvironmentVariable { .. },
             })
         ) {
-            let output = if self.current_execution() == ExecutionNodeRef(0) {
-                "stdout"
+            if self.current_execution() == ExecutionNodeRef(0) {
+                self.set_effect_string_attribute(read as usize, "output", "stdout");
             } else {
-                "program_stdout"
-            };
-            self.set_effect_string_attribute(read as usize, "output", output);
+                self.note_program_environment_output(read);
+            }
+        }
+    }
+
+    /// This environment read reaches the program's own stdout before shell routing.
+    pub(crate) fn note_program_environment_output(&mut self, read: u32) {
+        self.set_effect_string_attribute(read as usize, "output", "program_stdout");
+        self.program_environment_output_executions
+            .insert(read, self.current_execution());
+    }
+
+    /// Environment reads printed to the stdout inherited by `execution`.
+    /// Its caller still decides where that stream goes.
+    pub(crate) fn inherited_program_environment_output(
+        &self,
+        execution: ExecutionNodeRef,
+        effects: Range<usize>,
+    ) -> impl Iterator<Item = usize> + '_ {
+        effects
+            .map(|read| read as u32)
+            .chain(self.program_environment_output_executions.keys().copied())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .map(|read| read as usize)
+            .filter(move |&read| {
+                self.effect_string_attribute(read, "output") == Some("program_stdout")
+                    && self
+                        .program_environment_output_executions
+                        .get(&(read as u32))
+                        .copied()
+                        .or_else(|| self.effect_execution(read))
+                        .is_some_and(|owner| {
+                            self.execution_inherits_output(
+                                execution,
+                                owner,
+                                ExecutionStream::Stdout,
+                            )
+                        })
+            })
+    }
+
+    /// Route a Windows shell command's inherited stdout. Nested shells leave
+    /// forwarded reads for their caller to route through its own redirections.
+    pub(crate) fn route_program_environment_output(&mut self, start: usize, forwards: bool) {
+        let output = match (forwards, self.current_execution()) {
+            (true, ExecutionNodeRef(0)) => "stdout",
+            (true, _) => return,
+            (false, _) => "none",
+        };
+        let reads: Vec<_> = self
+            .inherited_program_environment_output(
+                self.current_execution(),
+                start..self.effects_len(),
+            )
+            .collect();
+        for read in reads {
+            self.set_effect_string_attribute(read, "output", output);
         }
     }
 
@@ -98,6 +156,66 @@ impl PlanBuilder {
         self.pending_flow_stages
             .get(stage as usize)
             .map_or(&[], |stage| stage.effects.as_slice())
+    }
+
+    /// The pending value produced by an environment read. Frontends use it
+    /// when they expand a value before handing an argv word to another
+    /// frontend, so an inline program assembled from that word keeps the
+    /// read as its byte source.
+    pub(crate) fn environment_read_value_producer(
+        &mut self,
+        effect: u32,
+        provenance: ProvenanceRef,
+    ) -> crate::flow::FlowRef {
+        use crate::flow::{BindEnd, FlowRef, FlowStage, PortBinding};
+        use effinterp_proto::Port;
+
+        let stage = self.pending_flow_stage(FlowStage {
+            execution: None,
+            effects: vec![effect],
+            bindings: vec![PortBinding {
+                assurance: effinterp_proto::CausalAssurance::Exact,
+                from: BindEnd::Effect(effect),
+                to: BindEnd::Port(Port::Value),
+            }],
+            provenance: vec![provenance],
+        });
+        FlowRef {
+            stage: stage as u32,
+            port: Port::Value,
+        }
+    }
+
+    /// Exact value ranges carried by argv provenance into nested source.
+    pub(crate) fn nested_source_value_producers(
+        &self,
+        provenance: &[ProvenanceRef],
+    ) -> Vec<crate::nest::SourceValueProducer> {
+        provenance
+            .iter()
+            .filter_map(|node| self.argument_source_values.get(node))
+            .flatten()
+            .cloned()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect()
+    }
+
+    /// Whether an environment value producer came from an execution outside
+    /// the one now consuming nested source text.
+    pub(crate) fn environment_value_producer_crosses_execution(
+        &self,
+        producer: &crate::flow::FlowRef,
+        execution: ExecutionNodeRef,
+    ) -> bool {
+        producer.port == effinterp_proto::Port::Value
+            && self
+                .pending_flow_stage_effects(producer.stage)
+                .iter()
+                .any(|effect| {
+                    self.effect_operation(*effect as usize) == Some("environment.read")
+                        && self.effect_execution(*effect as usize) != Some(execution)
+                })
     }
 
     /// Carry an exact resource selection emitted on stdout into the effect
@@ -391,6 +509,43 @@ impl PlanBuilder {
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect()
+    }
+
+    /// Associate exact byte ranges of an argv word with the values that
+    /// supplied them before a wrapper or child environment can change them.
+    pub(crate) fn register_argument_source_values(
+        &mut self,
+        node: ProvenanceRef,
+        values: &[crate::nest::SourceValueProducer],
+    ) {
+        if !values.is_empty() && (node.0 as u64) < self.limits.max_provenance_nodes {
+            self.argument_source_values.insert(node, values.to_vec());
+        }
+    }
+
+    /// Record where in each argv word of `execution`'s launch the shell
+    /// expanded a value: one entry per argv position.
+    pub(crate) fn register_launch_argument_source_values(
+        &mut self,
+        execution: ExecutionNodeRef,
+        values: Vec<Vec<crate::nest::SourceValueProducer>>,
+    ) {
+        if values.iter().any(|values| !values.is_empty()) {
+            self.launch_argument_source_values.insert(execution, values);
+        }
+    }
+
+    /// The value ranges a shell recorded for one argv word of `execution`'s
+    /// launch, relative to the word's text. Empty where none was recorded.
+    pub(crate) fn launch_argument_source_values(
+        &self,
+        execution: ExecutionNodeRef,
+        argument: u32,
+    ) -> &[crate::nest::SourceValueProducer] {
+        self.launch_argument_source_values
+            .get(&execution)
+            .and_then(|values| values.get(argument as usize))
+            .map_or(&[], Vec::as_slice)
     }
 
     /// Feed a disclosed value into its read effect, whose owning stage routes stdout.

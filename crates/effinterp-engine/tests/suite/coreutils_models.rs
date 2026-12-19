@@ -417,6 +417,406 @@ fn resources(plan: &Plan, op: &str) -> Vec<String> {
         .collect()
 }
 
+#[test]
+fn created_link_alternatives_keep_their_selection_and_operation() {
+    let cases = [
+        (
+            "if test -e choice; then ln -s left link; else ln -s right link; fi; cat link",
+            "filesystem.read",
+            ["/work/left", "/work/right"],
+        ),
+        (
+            "test -e choice && ln -sf left link || ln -sT right link; cat link",
+            "filesystem.read",
+            ["/work/left", "/work/right"],
+        ),
+        (
+            "case \"$choice\" in left) ln -s left link;; *) ln -s right link;; esac; cat link/nested/*",
+            "filesystem.read",
+            ["/work/left/nested/*", "/work/right/nested/*"],
+        ),
+        (
+            "case \"$choice\" in relative) ln -s notes link;; *) ln -s /work/notes link;; esac; mv -T link archive/selected; cat archive/selected/*",
+            "filesystem.read",
+            ["/work/archive/notes/*", "/work/notes/*"],
+        ),
+        (
+            "if test -e choice; then ln -s left link; else ln -s right link; fi; chgrp staff link",
+            "filesystem.metadata",
+            ["/work/left", "/work/right"],
+        ),
+        (
+            "if test -e choice; then ln -s / link; else ln -s src link; fi; mv -T link moved; chmod 777 moved",
+            "filesystem.metadata",
+            ["/", "/work/src"],
+        ),
+        (
+            "if test -e choice; then ln -s / link; else ln -s src link; fi; mv -T link moved; chmod 700 moved/etc/passwd",
+            "filesystem.metadata",
+            ["/etc/passwd", "/work/src/etc/passwd"],
+        ),
+        (
+            "if test -e choice; then ln -sf left link; else ln -sT right link; fi; printf sample > link",
+            "filesystem.write",
+            ["/work/left", "/work/right"],
+        ),
+        (
+            "if test -e choice; then ln -s left link; else ln -s right link; fi; ./link",
+            "process.exec",
+            ["/work/left", "/work/right"],
+        ),
+    ];
+    for (source, operation, expected) in cases {
+        let plan = analyze_shell(source, Some("/work"));
+        let found = plan
+            .effects
+            .iter()
+            .filter(|effect| effect.operation.as_str() == operation)
+            .find_map(|effect| match &effect.resource {
+                ResourceExpr::Union { alternatives } => Some(alternatives),
+                _ => None,
+            })
+            .expect("use carries the target alternatives");
+        let paths = found
+            .iter()
+            .map(|resource| match resource {
+                ResourceExpr::Concrete {
+                    identity:
+                        ResourceIdentity::FsPath { path }
+                        | ResourceIdentity::Process {
+                            path: Some(path), ..
+                        },
+                } => path.as_str(),
+                ResourceExpr::Pattern {
+                    pattern: effinterp_proto::ResourcePattern::FsPath { glob, .. },
+                } => glob.as_str(),
+                other => panic!("expected a filesystem or executable target, got {other:?}"),
+            })
+            .collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(paths, expected.into_iter().collect());
+    }
+}
+
+#[test]
+fn transferred_created_links_keep_every_name_state_alternative() {
+    let cases: &[(&str, &[&str], bool)] = &[
+        (
+            "if [ -e c ]; then mkdir h; fi; ln -s /outside tmp; mv tmp h; rm -rf h/Documents",
+            &["/outside/Documents", "/work/h/Documents"],
+            false,
+        ),
+        (
+            "if [ -e c ]; then mkdir h; else ln -s /outside tmp; mv tmp h; rm -rf h/Documents; fi",
+            &["/outside/Documents"],
+            false,
+        ),
+        (
+            "mkdir h; rmdir h; ln -s /outside tmp; mv tmp h; rm -rf h/Documents",
+            &["/outside/Documents"],
+            false,
+        ),
+        (
+            "if [ -e c ]; then ln -s src1 h; else ln -s src2 h; fi; ln -s /outside tmp; mv -T tmp h; rm -rf h/Documents",
+            &["/outside/Documents"],
+            false,
+        ),
+        (
+            "mkdir e; ln -s /outside tmp; mv tmp e; ln -s src e/tmp; rm -rf e/tmp/Documents",
+            &["/outside/Documents"],
+            false,
+        ),
+        (
+            "mkdir d; ln -s /outside d/tmp; mv -T d e; ln -s src e/tmp; rm -rf e/tmp/Documents",
+            &["/outside/Documents"],
+            false,
+        ),
+        (
+            "mkdir d; ln -s /outside d/tmp; if [ -e c ]; then mv -T d e; fi; ln -s src e/tmp; rm -rf e/tmp/Documents",
+            &["/outside/Documents", "/work/e/src/Documents"],
+            false,
+        ),
+        (
+            "ln -s /work/src evil; if [ -e c ]; then mv -T evil /outside/sub; fi; rm -rf /outside/sub/file",
+            &["/outside/sub/file", "/work/src/file"],
+            false,
+        ),
+        (
+            "if [ -e c ]; then ln -s /work/src /outside/sub; fi; rm -rf /outside/sub/file",
+            &["/outside/sub/file", "/work/src/file"],
+            false,
+        ),
+        (
+            "if [ -e c ]; then ln -s d1 p; else ln -s d2 p; fi; ln -s /outside tmp; mv -T tmp p/h; rm -rf d1/h/Documents",
+            &["/outside/Documents", "/work/d1/h/Documents"],
+            false,
+        ),
+        (
+            "if [ -e c ]; then ln -s d1 p; else ln -s d2 p; fi; ln -s /outside d1/tmp; mv -T p/tmp h; rm -rf h/Documents",
+            &["/outside/Documents"],
+            false,
+        ),
+        (
+            "ln -s /outside h; ln -s src safe; mv -nT safe h; rm -rf h/Documents",
+            &["/outside/Documents"],
+            false,
+        ),
+        (
+            "ln -s src h; ln -s /outside tmp; mv -T tmp h; rm -rf src/Documents",
+            &["/work/src/Documents"],
+            true,
+        ),
+        (
+            "ln -s /outside tmp; cp -P tmp h; rm -rf h/Documents",
+            &["/outside/Documents", "/work/h/Documents"],
+            false,
+        ),
+        (
+            "ln -s /outside tmp; cp -a tmp h; rm -rf h/Documents",
+            &["/outside/Documents", "/work/h/Documents"],
+            false,
+        ),
+        (
+            "mkdir h; ln -s /outside tmp; cp -P tmp h; rm -rf h/tmp/Documents",
+            &["/outside/Documents"],
+            false,
+        ),
+        (
+            "mkdir out; ln -s ../src tmp; cp -P tmp out/h; rm -rf out/h/Documents",
+            &["/work/src/Documents"],
+            false,
+        ),
+        (
+            "ln -s /outside tmp; cp tmp h; rm -rf h/Documents",
+            &["/work/h/Documents"],
+            true,
+        ),
+        (
+            "mkdir -p src/sub; ln -s /outside src/sub/h; mv -T src mid; mv -T mid/sub dst; rm -rf dst/h/Documents",
+            &["/outside/Documents"],
+            true,
+        ),
+        (
+            "mkdir -p src/sub; ln -s /outside src/sub/h; cp -a src mid; cp -a mid/sub dst; rm -rf dst/h/Documents",
+            &["/outside/Documents"],
+            false,
+        ),
+    ];
+    for (source, expected, exact) in cases {
+        let plan = analyze_shell(source, Some("/work"));
+        let access = plan
+            .effects
+            .iter()
+            .find(|effect| {
+                effect.operation.as_str() == "filesystem.delete"
+                    && effect.attributes.get("recursive") == Some(&AttrValue::Bool(true))
+            })
+            .expect("the recursive delete");
+        let found = match &access.resource {
+            ResourceExpr::Concrete {
+                identity: ResourceIdentity::FsPath { path },
+            } => std::collections::BTreeSet::from([path.as_str()]),
+            ResourceExpr::Union { alternatives } => alternatives
+                .iter()
+                .map(|resource| match resource {
+                    ResourceExpr::Concrete {
+                        identity: ResourceIdentity::FsPath { path },
+                    } => path.as_str(),
+                    other => panic!("expected a concrete transfer target, got {other:?}"),
+                })
+                .collect(),
+            other => panic!("{source}: expected concrete transfer targets, got {other:?}"),
+        };
+        let expected = expected
+            .iter()
+            .copied()
+            .collect::<std::collections::BTreeSet<_>>();
+        assert!(expected.is_subset(&found), "{source}: {found:?}");
+        if *exact {
+            assert_eq!(found, expected, "{source}");
+        }
+    }
+}
+
+#[test]
+fn non_link_transfer_does_not_enter_created_link_history() {
+    let plan = analyze_shell(
+        "rm -f child; printf x > child; mv child \"out-$(cat name)\"; cat other",
+        Some("/work"),
+    );
+    let read = plan
+        .effects
+        .iter()
+        .find(|effect| {
+            effect.operation.as_str() == "filesystem.read"
+                && matches!(&effect.resource, ResourceExpr::Concrete {
+                    identity: ResourceIdentity::FsPath { path }
+                } if path == "/work/other")
+        })
+        .expect("the unrelated read remains concrete");
+    assert!(
+        !read
+            .attributes
+            .contains_key(effinterp_proto::CREATED_LINK_TARGETS_UNBOUNDED)
+    );
+
+    let plan = analyze_shell(
+        "ln -s /outside a; rm -f b; printf x > b; mv -T b a; cat a",
+        Some("/work"),
+    );
+    let reads = resources(&plan, "filesystem.read");
+    assert!(reads.iter().any(|path| path == "/work/a"));
+    assert!(!reads.iter().any(|path| path == "/outside"));
+}
+
+#[test]
+fn independent_transfers_do_not_exhaust_created_link_history() {
+    let moves = (0..8)
+        .map(|index| format!("mv a{index} b{index};"))
+        .collect::<String>();
+    let plan = analyze_shell(&format!("{moves} cat /outside"), Some("/work"));
+    assert!(
+        resources(&plan, "filesystem.read")
+            .iter()
+            .any(|path| path == "/outside")
+    );
+    assert!(
+        !plan
+            .boundaries
+            .iter()
+            .any(|boundary| { boundary.limit.as_deref() == Some("max_analysis_steps") })
+    );
+}
+
+#[test]
+fn moved_created_link_endpoints_fail_closed_when_they_cannot_be_enumerated() {
+    for source in [
+        "ln -s /outside tmp; mv t* h; rm -rf h/Documents",
+        "ln -s /outside tmp; mv -T tmp \"$(cat f)\"; rm -rf h/Documents",
+        "ln -s /outside tmp; mv -T \"$(cat f)\" h; rm -rf h/Documents",
+        "mkdir -p src/sub; ln -s /outside src/sub/h; mv -T src mid; mv -T mid/sub \"$(cat f)\"; rm -rf h/Documents",
+    ] {
+        let plan = analyze_shell(source, Some("/work"));
+        let access = plan
+            .effects
+            .iter()
+            .find(|effect| {
+                effect.operation.as_str() == "filesystem.delete"
+                    && effect.attributes.get("recursive") == Some(&AttrValue::Bool(true))
+            })
+            .expect("the recursive delete");
+        assert_eq!(
+            access
+                .attributes
+                .get(effinterp_proto::CREATED_LINK_TARGETS_UNBOUNDED),
+            Some(&AttrValue::Bool(true)),
+            "{source}"
+        );
+    }
+}
+
+#[test]
+fn created_link_metadata_names_the_operand_selected_by_the_options() {
+    for (source, selected) in [
+        ("ln -s notes link; chmod u+x link", "/work/notes"),
+        ("ln -s notes link; chown team link", "/work/notes"),
+        ("ln -s notes link; chown -h team link", "/work/link"),
+        ("ln -s notes link; touch link", "/work/notes"),
+        ("ln -s notes link; touch -h link", "/work/link"),
+        ("ln -s / link; mv -T link moved; chmod -R 700 moved", "/"),
+    ] {
+        let plan = analyze_shell(source, Some("/work"));
+        assert_eq!(
+            resources(&plan, "filesystem.metadata"),
+            [selected],
+            "{source}"
+        );
+    }
+}
+
+#[test]
+fn cp_symbolic_link_creation_is_followed() {
+    for invocation in [
+        "cp -s sample link",
+        "cp --symbolic-link sample link",
+        "cp -s --remove-destination sample link",
+        "cp -s --verbose --update --interactive sample link",
+    ] {
+        let plan = analyze_shell(&format!("{invocation}; cat link"), Some("/work"));
+        assert_eq!(
+            attr_for(&plan, "filesystem.create", "/work/link", "symlink"),
+            Some(AttrValue::Bool(true))
+        );
+        assert_eq!(resources(&plan, "filesystem.read"), ["/work/sample"]);
+        assert!(resources(&plan, "filesystem.write").is_empty());
+    }
+}
+
+#[test]
+fn created_link_alternative_limit_is_stated_on_the_access() {
+    for count in [15, 16, 17] {
+        let choices = (0..count - 1)
+            .map(|index| format!("{index}) ln -s sample-{index} selected;;"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        for (command, operation, adds_as_spelled) in [
+            ("cat selected", "filesystem.read", false),
+            ("chmod u+x selected", "filesystem.metadata", false),
+            (
+                "mv -T selected renamed; chgrp staff renamed",
+                "filesystem.metadata",
+                false,
+            ),
+            (
+                "[ -e marker ] && mv -T selected renamed; chgrp staff renamed",
+                "filesystem.metadata",
+                true,
+            ),
+        ] {
+            let source = format!(
+                "case \"$choice\" in {choices} *) ln -s sample-last selected;; esac; {command}"
+            );
+            let plan = analyze_shell(&source, Some("/work"));
+            let access = plan
+                .effects
+                .iter()
+                .find(|effect| effect.operation.as_str() == operation)
+                .expect("the modeled access");
+            if count + usize::from(adds_as_spelled) <= 16 {
+                assert!(
+                    matches!(&access.resource, ResourceExpr::Union { alternatives }
+                    if alternatives.len() == count + usize::from(adds_as_spelled)),
+                    "{command}"
+                );
+            } else {
+                assert_eq!(
+                    access
+                        .attributes
+                        .get(effinterp_proto::CREATED_LINK_TARGETS_UNBOUNDED),
+                    Some(&AttrValue::Bool(true)),
+                    "{command}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn created_link_hop_limit_preserves_the_other_target_and_its_gap() {
+    let mut source = (0..33)
+        .map(|index| format!("ln -s sample-{} sample-{index}; ", index + 1))
+        .collect::<String>();
+    source.push_str(
+        "if test -e choice; then ln -s sample-0 selected; else ln -s fixture-note selected; fi; cat selected",
+    );
+    let plan = analyze_shell(&source, Some("/work"));
+    assert_eq!(resources(&plan, "filesystem.read"), ["/work/fixture-note"]);
+    assert!(plan.boundaries.iter().any(|boundary| {
+        boundary.reason == effinterp_proto::BoundaryReason::OBSERVATION_UNAVAILABLE
+            && boundary.detail.as_deref()
+                == Some("created link target unresolved in an alternative")
+    }));
+}
+
 fn has_effect(plan: &Plan, op: &str, resource: &str) -> bool {
     resources(plan, op).iter().any(|r| r == resource)
 }
@@ -2613,12 +3013,35 @@ fn cp_program_input_requires_a_content_copy_grammar() {
     );
 
     for argv in [
-        &["cp", "-l", "a", "b"][..],
-        &["cp", "--symbolic-link", "a", "b"],
+        &["cp", "--symbolic-link", "a", "b"][..],
         &["cp", "--attributes-only", "a", "b"],
     ] {
         let plan = analyze(argv, Some("/w"));
         assert!(resources(&plan, "filesystem.read").is_empty(), "{argv:?}");
+        assert!(!has_boundary(&plan, "unrecognized_arguments"), "{argv:?}");
+    }
+    // `cp -l` makes a hard link, as `ln` does: it stats each source and
+    // reads none of its bytes.
+    for (argv, source) in [
+        (&["cp", "-l", "a", "b"][..], "/w/a"),
+        (&["cp", "--link", "-t", "d", "a"], "/w/a"),
+    ] {
+        let plan = analyze(argv, Some("/w"));
+        assert_eq!(
+            resources(&plan, "filesystem.read"),
+            vec![source],
+            "{argv:?}"
+        );
+        assert_eq!(
+            attr_for(&plan, "filesystem.read", source, "metadata"),
+            Some(AttrValue::Bool(true)),
+            "{argv:?}"
+        );
+        assert_eq!(
+            attr_for(&plan, "filesystem.read", source, "access_purpose"),
+            None,
+            "{argv:?}"
+        );
         assert!(!has_boundary(&plan, "unrecognized_arguments"), "{argv:?}");
     }
 
@@ -3502,7 +3925,7 @@ mod direct_command_effects {
     #![allow(clippy::disallowed_methods)]
 
     use crate::command_model_assertions::{analyze, attr, has_boundary, has_effect, ops};
-    use effinterp_engine::Engine;
+    use effinterp_engine::{Engine, ObservationBudget, ObservationResolver};
     use effinterp_proto::{
         AttrValue, CoverageLevel, Domain, HostContext, OccurrenceKind, Subject, display_resource,
         validate_plan,
@@ -4080,6 +4503,63 @@ mod direct_command_effects {
         assert_eq!(
             attr(&plan, "filesystem.read", "access_purpose"),
             Some(AttrValue::String("program_input".into()))
+        );
+    }
+
+    #[test]
+    fn sed_in_place_lists_windows_backslash_glob_members() {
+        struct Listing;
+        impl ObservationResolver for Listing {
+            fn observe(
+                &self,
+                query: &effinterp_proto::ObservationQuery,
+                _: ObservationBudget,
+            ) -> effinterp_proto::ObservationOutcome {
+                match query {
+                    effinterp_proto::ObservationQuery::Listing { path, depth }
+                        if path == "C:/Users/test" =>
+                    {
+                        effinterp_proto::ObservationOutcome::Listing(
+                            effinterp_proto::ListingFact::of_entries(
+                                path,
+                                [(
+                                    "C:/Users/test/Documents",
+                                    effinterp_proto::PathKind::Directory,
+                                )],
+                                *depth,
+                            )
+                            .unwrap(),
+                        )
+                    }
+                    _ => effinterp_proto::ObservationOutcome::Refused(
+                        effinterp_proto::ObservationRefusal::Unobserved,
+                    ),
+                }
+            }
+        }
+
+        let source = r"sed -i.bak 's/a/b/' 'C:\Users\test\'*";
+        let plan = Engine::new()
+            .analyze_with_observations(
+                &Subject::Shell {
+                    source: source.into(),
+                    cwd: Some("C:/workspace/project".into()),
+                    context: HostContext {
+                        os_dialect: effinterp_proto::OsDialect::Windows,
+                        ..Default::default()
+                    },
+                },
+                None,
+                None,
+                Some(std::sync::Arc::new(Listing)),
+            )
+            .unwrap();
+        validate_plan(&plan).unwrap();
+        assert!(
+            has_effect(&plan, "filesystem.write", "C:/Users/test/Documents.bak"),
+            "effects: {:?}, boundaries: {:?}",
+            plan.effects,
+            plan.boundaries
         );
     }
 

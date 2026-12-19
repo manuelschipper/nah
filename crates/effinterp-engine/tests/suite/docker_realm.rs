@@ -3,11 +3,37 @@
 //! Compose service names use the same realm label as container names because
 //! both are the operator's label for the selected container.
 
-use effinterp_engine::Engine;
+use effinterp_engine::{Engine, ObservationBudget, ObservationResolver};
 use effinterp_proto::{
-    AttrValue, CoverageLevel, Domain, Effect, ExecutionRealm, Plan, ResourceExpr, ResourceFamily,
-    ResourceIdentity, Subject, validate_plan,
+    AttrValue, CoverageLevel, Domain, Effect, ExecutionRealm, Fact, ObservationOutcome,
+    ObservationQuery, ObservationRefusal, PathFact, PathKind, PathTarget, Plan, ResourceExpr,
+    ResourceFamily, ResourceIdentity, Subject, validate_plan,
 };
+use std::sync::Arc;
+
+struct DirectoryObservation(&'static str);
+
+impl ObservationResolver for DirectoryObservation {
+    fn observe(&self, query: &ObservationQuery, _budget: ObservationBudget) -> ObservationOutcome {
+        let ObservationQuery::Path { path } = query else {
+            return ObservationOutcome::Refused(ObservationRefusal::Unobserved);
+        };
+        if path != self.0 {
+            return ObservationOutcome::Refused(ObservationRefusal::Unobserved);
+        }
+        ObservationOutcome::Path(PathFact {
+            entry: path.clone(),
+            kind: PathKind::Directory,
+            followed: Fact::Known(PathTarget {
+                path: path.clone(),
+                kind: Fact::Known(PathKind::Directory),
+            }),
+            link_text: None,
+            executable: None,
+            folds_case: None,
+        })
+    }
+}
 
 fn analyze(argv: &[&str]) -> Plan {
     let plan = Engine::new()
@@ -30,6 +56,35 @@ fn analyze(argv: &[&str]) -> Plan {
         effinterp_proto::canonical_json(&plan),
         effinterp_proto::canonical_json(&repeated)
     );
+    plan
+}
+
+fn analyze_shell(source: &str) -> Plan {
+    let plan = Engine::new()
+        .analyze(&Subject::Shell {
+            source: source.to_string(),
+            cwd: Some("/w".to_string()),
+            context: Default::default(),
+        })
+        .unwrap();
+    validate_plan(&plan).unwrap();
+    plan
+}
+
+fn analyze_shell_with_directory(source: &str, directory: &'static str) -> Plan {
+    let plan = Engine::new()
+        .analyze_with_observations(
+            &Subject::Shell {
+                source: source.to_string(),
+                cwd: Some("/w".to_string()),
+                context: Default::default(),
+            },
+            None,
+            None,
+            Some(Arc::new(DirectoryObservation(directory))),
+        )
+        .unwrap();
+    validate_plan(&plan).unwrap();
     plan
 }
 
@@ -205,6 +260,117 @@ fn bind_mount_projection_respects_container_path_boundaries_and_shadowing() {
                 effect.operation.0 == "filesystem.delete" && effect.realm.is_host()
             }),
             "{argv:?}"
+        );
+    }
+}
+
+#[test]
+fn bind_mount_projected_links_rewrite_later_host_uses() {
+    let reads = |command: &str, expected: &str| {
+        let plan = analyze_shell(command);
+        let reaches = |resource: &ResourceExpr| match resource {
+            ResourceExpr::Concrete {
+                identity: ResourceIdentity::FsPath { path },
+            } => path == expected,
+            ResourceExpr::Union { alternatives } => alternatives.iter().any(|resource| {
+                matches!(resource, ResourceExpr::Concrete {
+                    identity: ResourceIdentity::FsPath { path },
+                } if path == expected)
+            }),
+            _ => false,
+        };
+        assert!(
+            plan.effects.iter().any(|effect| {
+                effect.operation.0 == "filesystem.read"
+                    && effect.realm.is_host()
+                    && reaches(&effect.resource)
+            }),
+            "{command}"
+        );
+    };
+    let plan = analyze_shell(
+        "docker run -v /host:/work alpine ln -s /home/me/.ssh/id_rsa /work/k; \
+         cat /host/k; /host/k",
+    );
+    assert!(plan.effects.iter().any(|effect| {
+        effect.operation.0 == "filesystem.read"
+            && effect.realm.is_host()
+            && matches!(&effect.resource, ResourceExpr::Concrete {
+                identity: ResourceIdentity::FsPath { path }
+            } if path == "/home/me/.ssh/id_rsa")
+    }));
+    assert!(plan.effects.iter().any(|effect| {
+        effect.operation.0 == "process.exec"
+            && matches!(&effect.resource, ResourceExpr::Concrete {
+                identity: ResourceIdentity::Process { path: Some(path), .. }
+            } if path == "/home/me/.ssh/id_rsa")
+    }));
+
+    let relative = analyze_shell(
+        "docker run -v /srv/host:/work alpine ln -s ../secret /work/k; cat /srv/host/k",
+    );
+    assert!(relative.effects.iter().any(|effect| {
+        effect.operation.0 == "filesystem.read"
+            && effect.realm.is_host()
+            && matches!(&effect.resource, ResourceExpr::Concrete {
+                identity: ResourceIdentity::FsPath { path }
+            } if path == "/srv/secret")
+    }));
+
+    let hard = analyze_shell(
+        "docker run -v /srv/host:/work alpine ln /work/source /work/k; cat /srv/host/k",
+    );
+    assert!(hard.effects.iter().any(|effect| {
+        effect.operation.0 == "filesystem.read"
+            && effect.realm.is_host()
+            && matches!(&effect.resource, ResourceExpr::Concrete {
+                identity: ResourceIdentity::FsPath { path }
+            } if path == "/srv/host/source")
+    }));
+
+    reads(
+        "docker run -v /tmp:/a/b/c alpine ln -sr /a/b/etc/shadow /a/b/c/k; cat /tmp/k",
+        "/etc/shadow",
+    );
+    reads(
+        "docker run -v /tmp:/work alpine sh -c 'ln -s /work /a && ln -s /home/me/.ssh/id_rsa /a/k'; cat /tmp/k",
+        "/home/me/.ssh/id_rsa",
+    );
+    for transfer in ["mv", "cp -P", "cp -a"] {
+        reads(
+            &format!(
+                "docker run -v /tmp:/work alpine sh -c 'ln -s /home/me/.ssh/id_rsa /a && {transfer} /a /work/k'; cat /tmp/k"
+            ),
+            "/home/me/.ssh/id_rsa",
+        );
+    }
+
+    for link in [
+        "ln -s /home/me/.ssh/id_rsa /work",
+        "ln -s -t /work /home/me/.ssh/id_rsa",
+        "ln -s /home/me/.aws/config /home/me/.ssh/id_rsa /work",
+    ] {
+        let command = format!("docker run -v /host:/work alpine {link}; cat /host/id_rsa");
+        let plan = analyze_shell_with_directory(&command, "/host");
+        assert!(
+            plan.effects.iter().any(|effect| {
+                effect.operation.0 == "filesystem.create"
+                    && effect.realm.is_host()
+                    && matches!(&effect.resource, ResourceExpr::Concrete {
+                    identity: ResourceIdentity::FsPath { path }
+                } if path == "/host/id_rsa")
+            }),
+            "{command}"
+        );
+        assert!(
+            plan.effects.iter().any(|effect| {
+                effect.operation.0 == "filesystem.read"
+                    && effect.realm.is_host()
+                    && matches!(&effect.resource, ResourceExpr::Concrete {
+                    identity: ResourceIdentity::FsPath { path }
+                } if path == "/home/me/.ssh/id_rsa")
+            }),
+            "{command}"
         );
     }
 }
@@ -1060,7 +1226,7 @@ fn compose_down_records_container_remove_with_volumes() {
     );
 
     // A wrapper at an arbitrary path is not established as Compose.
-    let plan = analyze(&["/usr/local/bin/docker-compose", "down", "-v"]);
+    let plan = analyze(&["/opt/tools/docker-compose", "down", "-v"]);
     assert!(
         !plan
             .effects

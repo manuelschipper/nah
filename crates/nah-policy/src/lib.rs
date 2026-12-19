@@ -32,6 +32,9 @@ mod structural;
 mod system_guards;
 
 pub use effinterp_matcher::QueryLimits;
+pub use git_guards::{
+    NEW_REMOTE_PUSH_REASON, NEW_REMOTE_PUSH_RULE, force_push_deletes_remote_default_branch,
+};
 pub use guard_evaluation::ShippedGuards;
 pub use legacy_guards::LEGACY_GUARDS;
 pub use registry::{GuardDefinition, OFF_BY_DEFAULT, remote_script_run_fetched_earlier};
@@ -85,7 +88,8 @@ mod kani_proofs;
 /// Shipped guards and self-protection meet only at this reducer. Incomplete analysis is evidence, not a block: a call blocks
 /// only when a guard or self-protection positively identifies it. `coverage` is
 /// the selected public analysis; `matches` are the shipped guard matches
-/// `shipped.evaluate` found for the same evidence. `rules_paused` means a
+/// `shipped.evaluate` found for the same evidence, with the `self` rules a
+/// query decides, which hold in every mode. `rules_paused` means a
 /// nap of named rules is already running, so a self-protection block must
 /// not suggest a bare nap, which would wake those rules. `operator_command`
 /// spells the nah command a self-protection block tells the operator to
@@ -107,6 +111,12 @@ pub fn reduce_policy_decision(
     // `Critical` is named beside a `Permanent` one only while
     // self-protection runs.
     let mut blocks = structural::permanent_blocks(evidence);
+    blocks.extend(
+        matches
+            .self_rules
+            .iter()
+            .map(|&rule| structural::SelfBlock { rule, reason: None }),
+    );
     let has_permanent = !blocks.is_empty();
     let critical = match mode {
         EnforcementMode::Normal => structural::critical_blocks(evidence),
@@ -151,8 +161,9 @@ pub fn reduce_policy_decision(
 }
 
 /// One contribution per rule that is on and has a matched part, named by the
-/// rule ID, in the order of the rule's first matched part; its reason is
-/// that part's. A matched part of a rule that is off contributes nothing.
+/// rule ID, in the order of the rule's first matched part; its reason and
+/// finding are that part's. A matched part of a rule that is off
+/// contributes nothing.
 fn shipped_contributions(
     shipped: &ShippedGuards,
     matches: &nah_proto::guard_host::ShippedGuardMatches,
@@ -168,7 +179,12 @@ fn shipped_contributions(
         rules.push(matched.rule);
         let guard = GuardAttribution::shipped(matched.rule)?;
         let reason = matched.reason.as_deref().unwrap_or(definition.reason);
-        contributions.push(GuardContribution::new(guard, reason)?);
+        let contribution = GuardContribution::new(guard, reason)?
+            .with_advice(git_guards::rule_advice(matched.rule, reason));
+        contributions.push(match &matched.finding {
+            Some(finding) => contribution.with_finding(finding)?,
+            None => contribution,
+        });
     }
     Ok(contributions)
 }

@@ -10,9 +10,9 @@ use crate::builder::PlanBuilder;
 use crate::models::common::{
     CodeInput, arg_node, declare_code_input, opaque_source, operand_effect, program_input_attrs,
 };
-use crate::models::subprocess::shell_invocation::names_stdin_descriptor;
 use crate::models::{CommandModel, InvocationCtx};
 use crate::nest::SourceResolution;
+use crate::process_paths::names_stdin_descriptor;
 use crate::word::{Word, WordPart};
 
 pub(super) struct Expect;
@@ -119,10 +119,11 @@ impl CommandModel for Expect {
             );
             declare_code_input(builder, ctx, model_node, CodeInput::File(read));
         }
+        let mut file_sources = Vec::new();
         if let Some((index, path)) =
             file.and_then(|index| Some((index, ctx.argv.get(index)?.as_literal()?)))
         {
-            if path == "-" || names_stdin_descriptor(path) {
+            if path == "-" || names_stdin_descriptor(path, builder.proc_filesystem_here()) {
                 declare_code_input(builder, ctx, model_node, CodeInput::Stdin);
                 if let Some(source) = ctx.stdin_source(builder) {
                     let mut provenance = vec![model_node];
@@ -140,14 +141,17 @@ impl CommandModel for Expect {
                     program_input_attrs(),
                 );
                 declare_code_input(builder, ctx, model_node, CodeInput::File(read));
-                if let SourceResolution::Source { source, .. } =
-                    ctx.resolve_source_operand(builder, path, crate::SourcePurpose::LaunchedScript)
-                {
-                    sources.push((
-                        source,
-                        vec![model_node, arg_node(builder, ctx, index as u32)],
-                    ));
-                }
+                let arg = arg_node(builder, ctx, index as u32);
+                let condition_depth = builder.condition_depth();
+                ctx.for_launched_script_source(builder, Some(path), |builder, resolved| {
+                    if let SourceResolution::Source { source, .. } = resolved {
+                        file_sources.push((
+                            source,
+                            vec![model_node, arg],
+                            builder.condition_since(condition_depth),
+                        ));
+                    }
+                });
             }
         } else if file.is_none() && reads_stdin && sources.is_empty() {
             declare_code_input(builder, ctx, model_node, CodeInput::Stdin);
@@ -158,37 +162,56 @@ impl CommandModel for Expect {
             }
         }
         for (source, provenance) in sources {
-            let mut queue = literal_commands(&source);
-            let mut index = 0;
-            while index < queue.len() {
-                let command = queue[index].clone();
-                index += 1;
-                if command.first().and_then(Word::as_literal) == Some("eval") {
-                    let rest = &command[1..];
-                    // Tcl joins every argument with a space and parses that
-                    // again, so `eval spawn {chmod 000 path}` is `spawn chmod`.
-                    if !rest.is_empty() && rest.iter().all(|word| word.as_literal().is_some()) {
-                        let body = rest
-                            .iter()
-                            .filter_map(Word::as_literal)
-                            .collect::<Vec<_>>()
-                            .join(" ");
-                        for (offset, parsed) in literal_commands(&body).into_iter().enumerate() {
-                            queue.insert(index + offset, parsed);
-                        }
-                    } else if !rest.is_empty() {
-                        queue.insert(index, rest.to_vec());
-                    }
-                    continue;
-                }
-                let Some(argv) = spawn_argv(&command) else {
-                    continue;
-                };
-                let argv = concrete_env(ctx, &argv);
-                ctx.without_stdin()
-                    .nest_exec(builder, &argv, ctx.cwd, None, &provenance);
+            analyze_expect_source(builder, ctx, &source, &provenance);
+        }
+        for (source, provenance, condition) in file_sources {
+            if let Some(condition) = &condition {
+                builder.push_condition(condition.clone());
+            }
+            analyze_expect_source(builder, ctx, &source, &provenance);
+            if condition.is_some() {
+                builder.pop_condition();
             }
         }
+    }
+}
+
+/// Walk the literal command portions of an Expect program at its selection site.
+fn analyze_expect_source(
+    builder: &mut PlanBuilder,
+    ctx: &InvocationCtx,
+    source: &str,
+    provenance: &[ProvenanceRef],
+) {
+    let mut queue = literal_commands(source);
+    let mut index = 0;
+    while index < queue.len() {
+        let command = queue[index].clone();
+        index += 1;
+        if command.first().and_then(Word::as_literal) == Some("eval") {
+            let rest = &command[1..];
+            // Tcl joins every argument with a space and parses that
+            // again, so `eval spawn {chmod 000 path}` is `spawn chmod`.
+            if !rest.is_empty() && rest.iter().all(|word| word.as_literal().is_some()) {
+                let body = rest
+                    .iter()
+                    .filter_map(Word::as_literal)
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                for (offset, parsed) in literal_commands(&body).into_iter().enumerate() {
+                    queue.insert(index + offset, parsed);
+                }
+            } else if !rest.is_empty() {
+                queue.insert(index, rest.to_vec());
+            }
+            continue;
+        }
+        let Some(argv) = spawn_argv(&command) else {
+            continue;
+        };
+        let argv = concrete_env(ctx, &argv);
+        ctx.without_stdin()
+            .nest_exec(builder, &argv, ctx.cwd, None, provenance);
     }
 }
 

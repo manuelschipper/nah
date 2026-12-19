@@ -57,7 +57,7 @@ impl<'a> Visit<'a> for JsWalker<'_, 'a> {
         {
             self.retain_exception_source_state(it.span());
         }
-        self.walk_depth -= 1;
+        self.leave_walk();
     }
 
     fn visit_statement(&mut self, it: &Statement<'a>) {
@@ -81,7 +81,7 @@ impl<'a> Visit<'a> for JsWalker<'_, 'a> {
         self.statement_depth -= u32::from(nests);
         (self.own_statement, self.direct_statement) = enclosing;
         self.observe_state_budget(it.span());
-        self.walk_depth -= 1;
+        self.leave_walk();
     }
 
     fn visit_variable_declaration(&mut self, it: &VariableDeclaration<'a>) {

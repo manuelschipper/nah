@@ -165,10 +165,6 @@ pub(super) fn render_runtimes(
                     lines.push(Line::from("[u] Uninstall wiring"));
                 }
             }
-            if let Some(notice) = runtime.coverage_notice {
-                lines.push(Line::from(""));
-                lines.push(Line::from(notice));
-            }
             if let Some(decision) = &runtime.last_managed_decision {
                 lines.push(Line::from(""));
                 lines.push(Line::from(decision.status_line()));

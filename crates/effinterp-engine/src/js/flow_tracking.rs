@@ -300,6 +300,13 @@ impl<'a> JsWalker<'_, 'a> {
         init: &Expression<'a>,
     ) {
         use oxc_ast::ast::BindingPattern;
+        if matches!(
+            pattern,
+            BindingPattern::ObjectPattern(_) | BindingPattern::ArrayPattern(_)
+        ) && self.bind_parsed_json_pattern(pattern, init)
+        {
+            return;
+        }
         match pattern {
             BindingPattern::BindingIdentifier(id) => {
                 self.bind_flow_name(id.name.as_str(), init);
@@ -346,6 +353,9 @@ impl<'a> JsWalker<'_, 'a> {
         match pattern {
             BindingPattern::BindingIdentifier(id) => {
                 let target = id.name.as_str();
+                if self.bind_parsed_json_property(target, source, id.span) {
+                    return;
+                }
                 self.kill_flow_name(target);
                 self.copy_flow_prefix(source, target, true);
             }
@@ -416,9 +426,11 @@ impl<'a> JsWalker<'_, 'a> {
         if let Some(stage) = self
             .init_producer(init)
             .or_else(|| self.built_text_producer(init))
+            .or_else(|| self.parsed_json_stage(init, init.span()))
         {
             self.flow_vars.insert(name.to_string(), stage);
         }
+        self.note_parsed_json_binding(name, init);
         if let Some(response) = self.fetch_response_kind(init) {
             self.response_vars.insert(name.to_string(), response);
         }
@@ -525,9 +537,24 @@ impl<'a> JsWalker<'_, 'a> {
                                         ))
                                     })
                                     .collect();
+                                // Order by array index (source position), element before its
+                                // properties, nesting depth, property suffix, then full key so
+                                // parent kills never wipe children and cap saturation is total.
                                 slots.sort_by(|left, right| {
-                                    (left.0, left.1.matches('.').count())
-                                        .cmp(&(right.0, right.1.matches('.').count()))
+                                    (
+                                        left.0,
+                                        !left.1.is_empty(),
+                                        left.1.matches('.').count(),
+                                        left.1.as_str(),
+                                        left.2.as_str(),
+                                    )
+                                        .cmp(&(
+                                            right.0,
+                                            !right.1.is_empty(),
+                                            right.1.matches('.').count(),
+                                            right.1.as_str(),
+                                            right.2.as_str(),
+                                        ))
                                 });
                                 for (index, rest, source_key) in slots {
                                     let target_key = if rest.is_empty() {
@@ -641,7 +668,20 @@ impl<'a> JsWalker<'_, 'a> {
                 }
             })
             .collect();
-        copied.sort_by_key(|(key, _)| key.matches('.').count());
+        // Order by nesting depth (parents before children), then key so
+        // `kill_flow_name` + `insert_flow_slot` saturation never depends on HashSet order.
+        copied.sort_by(|left, right| {
+            (
+                left.0.matches('.').count(),
+                left.0.as_str(),
+                left.1.as_str(),
+            )
+                .cmp(&(
+                    right.0.matches('.').count(),
+                    right.0.as_str(),
+                    right.1.as_str(),
+                ))
+        });
         for (target_key, source_key) in copied {
             self.kill_flow_name(&target_key);
             if !self.insert_flow_slot(target_key.clone()) {
@@ -680,6 +720,9 @@ impl<'a> JsWalker<'_, 'a> {
 pub(super) enum FlowShape {
     Object,
     Array(usize),
+    /// Data `JSON.parse` returned: every property carries its text's bytes
+    /// (see `parsed_json.rs`).
+    ParsedJson,
 }
 
 /// What a local holding a response object is: a fetch `Response`, which
@@ -835,6 +878,9 @@ impl<'a> JsWalker<'_, 'a> {
                     Expression::Identifier(object) => object.name.as_str(),
                     _ => "",
                 };
+                if let Some(text) = self.json_parse_input(call) {
+                    return Some(vec![text]);
+                }
                 if name == "JSON" && method == "stringify" && self.bindings.is_runtime_text(object)
                 {
                     let value = arguments.next()?;
@@ -923,17 +969,25 @@ impl<'a> JsWalker<'_, 'a> {
             Expression::Identifier(id) => {
                 let name = id.name.as_str();
                 let prefix = format!("{name}.");
-                for stage in self
+                // Order matched stages by stage id (source creation order) so
+                // join ports and causal edges never depend on HashMap order.
+                let mut stages: Vec<usize> = self
                     .flow_vars
                     .iter()
                     .filter(|(key, _)| *key == name || key.starts_with(&prefix))
                     .map(|(_, stage)| *stage)
-                {
+                    .collect();
+                stages.sort_unstable();
+                stages.dedup();
+                for stage in stages {
                     push_unique(out, stage);
                 }
             }
-            // A length is a count, not the value's bytes.
-            Expression::StaticMemberExpression(member) if member.property.name == "length" => {}
+            // A length is a count, not the value's bytes, except on parsed
+            // JSON, whose `length` may be any value the text gives it.
+            Expression::StaticMemberExpression(member) if member.property.name == "length" => {
+                self.parsed_json_producers(expr, out);
+            }
             Expression::StaticMemberExpression(member) => {
                 if let Some(&stage) = self.stage_by_span.get(&member.span.start) {
                     push_unique(out, stage);
@@ -941,6 +995,8 @@ impl<'a> JsWalker<'_, 'a> {
                     && let Some(&stage) = self.flow_vars.get(&name)
                 {
                     push_unique(out, stage);
+                } else {
+                    self.parsed_json_producers(expr, out);
                 }
             }
             Expression::ComputedMemberExpression(member) => {
@@ -950,6 +1006,8 @@ impl<'a> JsWalker<'_, 'a> {
                     && let Some(&stage) = self.flow_vars.get(&name)
                 {
                     push_unique(out, stage);
+                } else {
+                    self.parsed_json_producers(expr, out);
                 }
             }
             Expression::AwaitExpression(awaited) => self.collect_producers(&awaited.argument, out),

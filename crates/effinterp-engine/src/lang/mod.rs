@@ -11,10 +11,14 @@ pub(crate) mod go;
 pub(crate) mod java;
 mod julia;
 mod lua;
+mod parse_stack;
 pub(crate) mod perl;
 pub(crate) mod php;
 mod powershell;
+pub(crate) mod process_growth;
+pub use powershell::powershell_command_definitions;
 pub(crate) use powershell::ps_words::{PsWord, ps_statement_words};
+pub(crate) use powershell::{Cmdlet, PsBoundParameters, read_cmdlet_parameters};
 mod r;
 pub(crate) mod ruby;
 pub(crate) mod rust;
@@ -39,7 +43,7 @@ pub fn scope_rust_branch_groups(value: &crate::SemanticValue, scope: &str) -> cr
 
 use effinterp_proto::{ProvenanceRef, SourceDialect};
 
-use crate::builder::PlanBuilder;
+use crate::builder::{KNOWN_DOMAINS, PlanBuilder};
 use crate::nest::Nest;
 
 /// Analyze validated inline source in the named language.
@@ -56,6 +60,21 @@ pub(crate) fn analyze(
     scope: Option<ProvenanceRef>,
     depth: u64,
 ) {
+    // These languages' analyzers do not go through `frontend::run`, which
+    // admits the others' levels to the nesting budget.
+    let direct = matches!(
+        language,
+        "perl" | "powershell" | "lua" | "r" | "julia" | "cmd" | "swift"
+    );
+    let _execution_level = if direct {
+        let Some(level) = frontend::enter_execution_level(builder, nest, &KNOWN_DOMAINS, scope)
+        else {
+            return;
+        };
+        Some(level)
+    } else {
+        None
+    };
     match language {
         "perl" => {
             perl::analyze(

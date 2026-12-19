@@ -73,6 +73,39 @@ impl<T> ArtifactReference<T> {
     }
 }
 
+/// A root key of the Windows registry, as `reg.exe` abbreviates it (`HKCU`,
+/// `HKLM`, `HKCR`, `HKU`, `HKCC`) and the registry API names it
+/// (`HKEY_CURRENT_USER`, ...). Each hive is its own namespace: the same key
+/// path under two hives names two keys.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum RegistryHive {
+    /// `HKEY_CURRENT_USER`: the invoking user's own settings.
+    CurrentUser,
+    /// `HKEY_LOCAL_MACHINE`: settings for every user of the machine.
+    LocalMachine,
+    /// `HKEY_CLASSES_ROOT`: the merged view of file associations and COM
+    /// classes from the user's and the machine's `Software\Classes`.
+    ClassesRoot,
+    /// `HKEY_USERS`: every loaded user profile, keyed by SID.
+    Users,
+    /// `HKEY_CURRENT_CONFIG`: the current hardware profile.
+    CurrentConfig,
+}
+
+impl RegistryHive {
+    /// The abbreviation `reg.exe` prints and display renders (`HKCU`).
+    pub fn abbreviation(self) -> &'static str {
+        match self {
+            Self::CurrentUser => "HKCU",
+            Self::LocalMachine => "HKLM",
+            Self::ClassesRoot => "HKCR",
+            Self::Users => "HKU",
+            Self::CurrentConfig => "HKCC",
+        }
+    }
+}
+
 /// A typed resource identity with explicit namespace uncertainty. Fields that
 /// can remain symbolic use ResourceExpr rather than a rendered approximation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -108,6 +141,22 @@ pub enum ResourceIdentity {
         path: Option<String>,
     },
     HostSystem {},
+    /// A Windows registry key, or one value in it. The registry is a store of
+    /// its own, not a filesystem: its keys are not files, path labels (home,
+    /// project, protected folders) say nothing about them, and a key path
+    /// read as a file path would be relative and land in the working
+    /// directory. `key` is the path below the hive, its segments joined by
+    /// `\` with no leading or trailing separator; empty names the hive's
+    /// root. Key and value names compare case-insensitively, and the spelling
+    /// the invocation used is kept. `value` names one value of the key, `""`
+    /// being its unnamed default value; absent, the effect acts on the key
+    /// itself (creating it, or deleting it with every key below it).
+    RegistryKey {
+        hive: RegistryHive,
+        key: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        value: Option<String>,
+    },
     FsPath {
         path: String,
     },

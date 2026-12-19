@@ -23,6 +23,7 @@ mod find_expression;
 mod find_listed_matches;
 mod find_path_observation;
 mod find_patterns;
+mod find_printed_paths;
 mod find_regex;
 mod find_xargs_paths;
 
@@ -40,6 +41,7 @@ use find_path_observation::find_type_letter;
 pub(super) use find_patterns::{
     anchored_exclusion_drops, find_fnmatch_with_slash, find_name_globs, unanchored_exclusion_drops,
 };
+pub use find_printed_paths::FindPrintedPaths;
 pub(crate) use find_xargs_paths::listed_names_survive_splitting;
 use find_xargs_paths::record_find_printed_paths;
 
@@ -126,7 +128,7 @@ impl CommandModel for Find {
         &["find"]
     }
 
-    fn applies_under_unresolved_identity(&self, ctx: &InvocationCtx) -> bool {
+    fn keeps_unanswered_path_candidate(&self, ctx: &InvocationCtx) -> bool {
         ctx.argv[0].as_literal() == Some("find")
             && ctx
                 .nest
@@ -778,6 +780,9 @@ impl CommandModel for Find {
                     };
                 if traversal == FindTraversal::Logical {
                     read_attrs.insert("follow_links".into(), AttrValue::Bool(true));
+                }
+                if !builder.stdout_unconsumed {
+                    FindPrintedPaths::new(ctx, root, &tests, depths).add_to(&mut read_attrs);
                 }
                 builder.budget().through_removals(|| {
                     operand_effect(

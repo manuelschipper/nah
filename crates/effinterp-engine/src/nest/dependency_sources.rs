@@ -350,6 +350,9 @@ impl Nest<'_> {
             },
             &builder.current_execution_component(),
         );
+        // A Ruby load path an unknown entry stops may still reach a feature
+        // this call writes. JavaScript keeps the search's gap alone.
+        let possible = (language == "ruby").then(|| (paths.clone(), input.clone()));
         let (resolved, exhausted) = self.resolve_execution_search(
             builder,
             paths,
@@ -357,8 +360,16 @@ impl Nest<'_> {
             input,
             record_missing,
         );
-        if let SourceResolution::Source { origin, source } = resolved {
-            self.nest_dependency_source(builder, language, specifier, origin, source);
+        match resolved {
+            SourceResolution::Source { origin, source } => {
+                self.nest_dependency_source(builder, language, specifier, origin, source);
+            }
+            SourceResolution::Unavailable | SourceResolution::Refused(_) if !exhausted => {
+                if let Some((paths, input)) = possible {
+                    self.record_possible_written_modules(builder, &paths, &input);
+                }
+            }
+            _ => {}
         }
         !exhausted
     }

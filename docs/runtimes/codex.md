@@ -27,9 +27,9 @@ nah hook codex uninstall
 The installer preserves unrelated `~/.codex/hooks.json` content and installs
 the native `nah hook codex run` command without a copied script or interpreter.
 
-On Windows, install, status, reinstall, uninstall, and typed filesystem tools
-are supported natively. Codex's native Windows `Bash` payloads delegate
-without shell effects in either failure mode.
+On Windows, install, status, reinstall, uninstall, typed file tools, and `Bash`
+commands are supported natively. Because the hook omits Codex's shell choice,
+nah judges PowerShell, `cmd.exe`, and POSIX shell.
 
 ## Managed install
 
@@ -111,8 +111,7 @@ disable all hooks with `features.hooks = false`. Administrators can require
 plugins load alongside other sources. Multiple matching hooks start
 concurrently, so nah cannot stop a sibling hook from acting. Unsupported hook
 output, hook errors, and timeouts do not provide a nah block and can fail open
-into Codex's normal flow. By default, a failed evaluation that yields
-no block delegates with at most a fixed `systemMessage`.
+into Codex's normal flow. A delegated evaluation failure appears in `nah log`.
 
 While active, this adapter blocks visible lifecycle commands, mutations to
 `hooks.json` or the global `config.toml` hook setting, and child launches using

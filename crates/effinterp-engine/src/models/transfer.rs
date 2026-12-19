@@ -343,6 +343,12 @@ fn emit_transfer_target(
             "follow_links".to_string(),
             AttrValue::Bool(options.follow_links),
         );
+        if ctx.argv[index as usize]
+            .as_literal()
+            .is_some_and(|path| path.ends_with('/'))
+        {
+            attributes.insert("follow_final_link".into(), AttrValue::Bool(true));
+        }
     } else if !options.source && local {
         attributes.extend(program_output_attrs());
         // A recursive copy writes the destination's children. The concrete

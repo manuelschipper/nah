@@ -2,8 +2,8 @@
 //! `-Recurse`, wildcards and the `-Include`, `-Exclude` and `-Filter` filters.
 
 use effinterp_proto::{
-    ObservationOutcome, ProvenanceKind, ProvenanceRef, ResourceExpr, ResourceIdentity,
-    ResourcePattern,
+    Boundary, BoundaryClass, BoundaryReason, BoundaryScope, Domain, ObservationOutcome,
+    ProvenanceKind, ProvenanceRef, ResourceExpr, ResourceIdentity, ResourcePattern,
 };
 
 use crate::builder::PlanBuilder;
@@ -11,11 +11,13 @@ use crate::nest::Nest;
 
 use super::cmdlet_parameters::{REMOVE_ITEM, bind_cmdlet_parameters};
 use super::path_resolution::{
-    binds_single_path, filesystem_effect, names_location_or_ancestor, resolved_path,
+    binds_single_path, expanded_path_word, filesystem_effect, names_location_or_ancestor,
+    resolved_word_path,
 };
-use super::ps_words::PsWord;
+use super::ps_words::{PsExpansion, PsWord};
 use super::wildcards::{admitted_entries, filters_admit, glob_components_below, wildcard_root};
 use super::{Session, powershell_boundary};
+use crate::value::unresolved_resource;
 
 /// `Remove-Item`: a delete of each path it binds, relative to the session
 /// `location`. Returns whether the removal was fully understood.
@@ -36,7 +38,28 @@ pub(super) fn remove_item(
     };
     let (paths, wildcards) = match bound.paths("Path") {
         Ok(Some(paths)) => paths,
-        Ok(None) if bound.has_unknown() => return false,
+        Ok(None) if bound.has_unknown() => {
+            let path = bound
+                .word("Path")
+                .or_else(|| bound.word("LiteralPath"))
+                .and_then(|index| arguments.get(index));
+            if path.is_some_and(super::unestablished_session_word) {
+                builder.boundary(unestablished_path_boundary(node));
+                filesystem_effect(
+                    builder,
+                    "filesystem.delete",
+                    unresolved_resource("filesystem"),
+                    [(
+                        "recursive".into(),
+                        effinterp_proto::AttrValue::Bool(bound.switch("Recurse")),
+                    )]
+                    .into(),
+                    node,
+                    "powershell/remove-item@v1",
+                );
+            }
+            return false;
+        }
         Ok(None) => {
             powershell_boundary(builder, node, "PowerShell Remove-Item has no literal path");
             return false;
@@ -45,6 +68,9 @@ pub(super) fn remove_item(
             powershell_boundary(builder, node, detail);
             return false;
         }
+    };
+    let Ok(path_word) = expanded_path_word(builder, node, arguments, &bound, "Path", true) else {
+        return false;
     };
     let what_if = bound.switch("WhatIf");
     // Removing an item of the alias or function drive deletes that
@@ -97,9 +123,20 @@ pub(super) fn remove_item(
     let unmodeled_before = builder.budget().unmodeled_steps();
     let mut removed = Vec::new();
     for path in paths {
-        let Some(resource) = resolved_path(
+        // A variable the analysis does not establish names a path it cannot:
+        // the removal reaches whatever its value is.
+        if path_word.is_some_and(|word| word.expansion == PsExpansion::Unestablished) {
+            complete = false;
+            if path_word.is_some_and(super::unestablished_session_word) {
+                builder.boundary(unestablished_path_boundary(node));
+                removed.push(unresolved_resource("filesystem"));
+            }
+            continue;
+        }
+        let Some(resource) = resolved_word_path(
             builder,
             nest,
+            path_word,
             path,
             wildcards,
             location,
@@ -178,4 +215,24 @@ pub(super) fn remove_item(
         );
     }
     complete
+}
+
+/// The boundary for a removal whose path is a variable the analysis does not
+/// establish, such as `$target` or a script argument `$args[0]`: its value
+/// comes from the session or the script's caller.
+fn unestablished_path_boundary(node: ProvenanceRef) -> Boundary {
+    Boundary {
+        reason: BoundaryReason::UNMODELED_DYNAMIC,
+        class: BoundaryClass::Unresolved,
+        scope: BoundaryScope::Invocation,
+        affected_resource: Some(unresolved_resource("filesystem")),
+        callee: None,
+        domains: vec![Domain::new("filesystem")],
+        provenance: vec![node],
+        limit: None,
+        detail: Some(
+            "PowerShell Remove-Item path is a variable whose value the call does not establish"
+                .into(),
+        ),
+    }
 }

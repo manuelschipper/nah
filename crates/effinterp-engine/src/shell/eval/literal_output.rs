@@ -1,6 +1,11 @@
 //! Exact output for shell producers whose arguments are all literal.
 
+use effinterp_proto::{PathPlatform, ResourceExpr};
+
+use crate::models::{PrintedPathDelimiter, PrintedPaths, StdinValue};
 use crate::word::{Word, WordPart};
+
+use super::printed_pattern::{is_carryable_printed_pattern, is_plain_pattern_literal};
 
 /// Builtins that never write to stdout, only a status: what a capture or a
 /// pipe holds of them is nothing, whatever their arguments.
@@ -69,6 +74,441 @@ pub(super) fn render_pid_words(
         }
     }
     Some(Word::new(parts))
+}
+
+enum PatternArg<'a> {
+    Literal(&'a str),
+    Glob(String),
+}
+
+/// Collapse a `Word` carrying at least one `WordPart::Glob` and only plain
+/// literal pieces (such as `[Literal("/home/me"), Glob("/*")]` from `~/*` in
+/// `eval_simple_command`) into one carryable glob pattern string.
+fn carryable_glob_word(word: &Word, platform: PathPlatform) -> Option<String> {
+    let mut combined = String::new();
+    let mut has_glob = false;
+    for part in &word.parts {
+        match part {
+            WordPart::Literal(text) => {
+                if !is_plain_pattern_literal(text, platform) {
+                    return None;
+                }
+                combined.push_str(&crate::paths::escape_fs_glob_path(text));
+            }
+            WordPart::Glob(pattern) => {
+                has_glob = true;
+                combined.push_str(pattern);
+            }
+            _ => return None,
+        }
+    }
+    let combined = crate::paths::shell_glob_path(&combined, platform).into_owned();
+    (has_glob && is_carryable_printed_pattern(&combined)).then_some(combined)
+}
+
+fn parse_pattern_arguments<'a>(
+    arguments: &[&'a Word],
+    platform: PathPlatform,
+) -> Option<Vec<PatternArg<'a>>> {
+    let mut parsed = Vec::with_capacity(arguments.len());
+    let mut has_glob = false;
+    for word in arguments {
+        if let Some(text) = word.as_literal() {
+            if text.contains('\0') {
+                return None;
+            }
+            parsed.push(PatternArg::Literal(text));
+        } else if let Some(pattern) = carryable_glob_word(word, platform) {
+            has_glob = true;
+            parsed.push(PatternArg::Glob(pattern));
+        } else {
+            return None;
+        }
+    }
+    has_glob.then_some(parsed)
+}
+
+fn is_gnu_echo_option(arg: &str) -> bool {
+    arg.len() > 1
+        && arg.starts_with('-')
+        && arg[1..]
+            .chars()
+            .all(|option| matches!(option, 'n' | 'e' | 'E'))
+}
+
+/// Whether a carryable glob in `echo`'s first non-option operand position could
+/// expand to an `echo` option (`-[neE]+`, or `--help`/`--version` for an
+/// external `/bin/echo`), which would suppress output or enable `-e` escapes.
+fn glob_may_match_echo_option(glob: &str, is_twin: bool) -> bool {
+    let Some(first) = glob.chars().next() else {
+        return true;
+    };
+    if !matches!(first, '-' | '*' | '?' | '[') {
+        return false;
+    }
+    #[derive(Clone, Copy)]
+    enum BracketState {
+        Outside,
+        Start,
+        AfterNegation,
+        Inside,
+    }
+    let mut bracket = BracketState::Outside;
+    let mut has_non_short_opt_char = false;
+    let mut has_non_twin_opt_char = false;
+    for ch in glob.chars() {
+        match bracket {
+            BracketState::Outside => match ch {
+                '[' => bracket = BracketState::Start,
+                '*' | '?' | '-' | 'n' | 'e' | 'E' => {}
+                'h' | 'l' | 'p' | 'v' | 'r' | 's' | 'i' | 'o' => {
+                    has_non_short_opt_char = true;
+                }
+                _ => {
+                    has_non_short_opt_char = true;
+                    has_non_twin_opt_char = true;
+                }
+            },
+            BracketState::Start => {
+                bracket = if matches!(ch, '!' | '^') {
+                    BracketState::AfterNegation
+                } else {
+                    BracketState::Inside
+                };
+            }
+            BracketState::AfterNegation => {
+                bracket = BracketState::Inside;
+            }
+            BracketState::Inside => {
+                if ch == ']' {
+                    bracket = BracketState::Outside;
+                }
+            }
+        }
+    }
+    if is_twin {
+        !has_non_twin_opt_char
+    } else {
+        !has_non_short_opt_char
+    }
+}
+
+/// Parse `echo` options over pattern arguments, returning `(newline, operands)`
+/// or `None` when escape decoding is enabled, an external `echo` receives
+/// ambiguous options/backslashes, or the first operand glob could match an option.
+fn parse_echo_pattern_operands<'a, 'b>(
+    parsed: &'b [PatternArg<'a>],
+    is_twin: bool,
+) -> Option<(bool, &'b [PatternArg<'a>])> {
+    let (newline, words) = if is_twin {
+        if matches!(parsed, [PatternArg::Literal("--help" | "--version")]) {
+            return None;
+        }
+        let (newline, rest) = match parsed {
+            [PatternArg::Literal("-n"), rest @ ..] => (false, rest),
+            rest => (true, rest),
+        };
+        if matches!(rest.first(), Some(PatternArg::Literal(w)) if is_gnu_echo_option(w))
+            || rest
+                .iter()
+                .any(|arg| matches!(arg, PatternArg::Literal(w) if w.contains('\\')))
+        {
+            return None;
+        }
+        (newline, rest)
+    } else {
+        let mut newline = true;
+        let mut escapes = false;
+        let mut offset = 0;
+        while let Some(PatternArg::Literal(arg)) = parsed.get(offset)
+            && is_gnu_echo_option(arg)
+        {
+            for option in arg[1..].chars() {
+                match option {
+                    'n' => newline = false,
+                    'e' => escapes = true,
+                    'E' => escapes = false,
+                    _ => unreachable!(),
+                }
+            }
+            offset += 1;
+        }
+        if escapes {
+            return None;
+        }
+        (newline, &parsed[offset..])
+    };
+    match words.first() {
+        None => return None,
+        Some(PatternArg::Glob(glob)) if glob_may_match_echo_option(glob, is_twin) => return None,
+        _ => {}
+    }
+    Some((newline, words))
+}
+
+/// Output of `echo`, `printf`, or pass-through `cat` when at least one
+/// argument is a pathname-expansion pattern (`WordPart::Glob`), carrying each
+/// pattern as [`ResourceExpr::printed_pattern`] so a shell running the output
+/// or an unquoted capture/variable under default IFS can judge the pattern's
+/// reach while quoted or non-default-IFS consumers keep it opaque.
+pub(super) fn render_pattern_words(
+    name: Option<&str>,
+    arguments: &[&Word],
+    stdin: Option<&Word>,
+    cwd: Option<&str>,
+    platform: PathPlatform,
+    max_bytes: u64,
+) -> Option<Word> {
+    let raw_name = name?;
+    let utility = system_twin(raw_name).unwrap_or(raw_name);
+    if utility == "cat" && arguments.is_empty() {
+        let stdin = stdin?;
+        if word_has_only_literal_and_printed_patterns(stdin) {
+            return Some(stdin.clone());
+        }
+        return None;
+    }
+    let parsed = parse_pattern_arguments(arguments, platform)?;
+    let make_pattern = |glob: &str| {
+        WordPart::Value(ResourceExpr::printed_pattern(
+            glob.to_owned(),
+            cwd.map(str::to_owned),
+        ))
+    };
+    let mut parts = Vec::new();
+    let mut total_bytes: u64 = 0;
+    let push_lit = |parts: &mut Vec<WordPart>, total_bytes: &mut u64, text: &str| -> Option<()> {
+        if text.is_empty() {
+            return Some(());
+        }
+        *total_bytes = total_bytes.saturating_add(text.len() as u64);
+        if *total_bytes > max_bytes {
+            return None;
+        }
+        parts.push(WordPart::Literal(text.to_owned()));
+        Some(())
+    };
+    let push_glob = |parts: &mut Vec<WordPart>, total_bytes: &mut u64, glob: &str| -> Option<()> {
+        *total_bytes = total_bytes.saturating_add(glob.len() as u64);
+        if *total_bytes > max_bytes {
+            return None;
+        }
+        parts.push(make_pattern(glob));
+        Some(())
+    };
+    let is_twin = system_twin(raw_name).is_some();
+    match utility {
+        "echo" => {
+            let (newline, words) = parse_echo_pattern_operands(&parsed, is_twin)?;
+            for (index, arg) in words.iter().enumerate() {
+                if index > 0 {
+                    push_lit(&mut parts, &mut total_bytes, " ")?;
+                }
+                match arg {
+                    PatternArg::Literal(text) => push_lit(&mut parts, &mut total_bytes, text)?,
+                    PatternArg::Glob(glob) => push_glob(&mut parts, &mut total_bytes, glob)?,
+                }
+            }
+            if newline {
+                push_lit(&mut parts, &mut total_bytes, "\n")?;
+            }
+            Some(Word::new(parts))
+        }
+        "printf" => {
+            if is_twin
+                && matches!(
+                    parsed.as_slice(),
+                    [PatternArg::Literal("--help" | "--version")]
+                )
+            {
+                return None;
+            }
+            let (separated, rest) = match parsed.as_slice() {
+                [PatternArg::Literal("--"), rest @ ..] => (true, rest),
+                rest => (false, rest),
+            };
+            let [PatternArg::Literal(format), values @ ..] = rest else {
+                return None;
+            };
+            if !separated && format.starts_with('-')
+                || is_twin && !shared_printf_escapes(format)
+                || values.is_empty()
+            {
+                return None;
+            }
+            let (prefix, suffix) = single_percent_s_format(format, false)?;
+            let is_hspace = |c: char| matches!(c, ' ' | '\t');
+            let word_sep = prefix.chars().all(is_hspace)
+                && suffix.chars().all(is_hspace)
+                && (!prefix.is_empty() || !suffix.is_empty());
+            let cmd_sep = suffix.trim_end_matches(is_hspace).ends_with(['\n', ';']);
+            if !word_sep && !cmd_sep {
+                return None;
+            }
+            for arg in values {
+                push_lit(&mut parts, &mut total_bytes, &prefix)?;
+                match arg {
+                    PatternArg::Literal(text) => push_lit(&mut parts, &mut total_bytes, text)?,
+                    PatternArg::Glob(glob) => push_glob(&mut parts, &mut total_bytes, glob)?,
+                }
+                push_lit(&mut parts, &mut total_bytes, &suffix)?;
+            }
+            Some(Word::new(parts))
+        }
+        _ => None,
+    }
+}
+
+/// Output of `echo`, `printf`, or argumentless `cat` as [`PrintedPaths`] for
+/// pipe consumers (`xargs`, `grep`, `while read`), preserving whether the
+/// stream separates items by NUL (`printf '%s\0'`), one per line (`printf '%s\n'`),
+/// or whitespace (`echo`, `printf '%s '`, `printf '%s\t'`).
+pub(super) fn render_printed_paths(
+    name: Option<&str>,
+    arguments: &[&Word],
+    stdin: Option<&StdinValue>,
+    platform: PathPlatform,
+    max_bytes: u64,
+) -> Option<PrintedPaths> {
+    let raw_name = name?;
+    let utility = system_twin(raw_name).unwrap_or(raw_name);
+    if utility == "cat" && arguments.is_empty() {
+        return stdin?.paths.clone();
+    }
+    let parsed = parse_pattern_arguments(arguments, platform)?;
+    let is_twin = system_twin(raw_name).is_some();
+    let (delimiter, operands) = match utility {
+        "echo" => {
+            let (_, words) = parse_echo_pattern_operands(&parsed, is_twin)?;
+            (PrintedPathDelimiter::Whitespace, words)
+        }
+        "printf" => {
+            if is_twin
+                && matches!(
+                    parsed.as_slice(),
+                    [PatternArg::Literal("--help" | "--version")]
+                )
+            {
+                return None;
+            }
+            let (separated, rest) = match parsed.as_slice() {
+                [PatternArg::Literal("--"), rest @ ..] => (true, rest),
+                rest => (false, rest),
+            };
+            let [PatternArg::Literal(format), values @ ..] = rest else {
+                return None;
+            };
+            if !separated && format.starts_with('-')
+                || is_twin && !shared_printf_escapes(format)
+                || values.is_empty()
+            {
+                return None;
+            }
+            let (prefix, suffix) = single_percent_s_format(format, true)?;
+            let delimiter = if prefix.is_empty() && suffix == "\0" {
+                PrintedPathDelimiter::Nul
+            } else if prefix.is_empty() && suffix == "\n" {
+                PrintedPathDelimiter::Newline
+            } else if prefix.chars().all(|c| matches!(c, ' ' | '\t' | '\n'))
+                && suffix.chars().all(|c| matches!(c, ' ' | '\t' | '\n'))
+                && (!prefix.is_empty() || !suffix.is_empty())
+            {
+                PrintedPathDelimiter::Whitespace
+            } else {
+                return None;
+            };
+            (delimiter, values)
+        }
+        _ => return None,
+    };
+    let mut paths = Vec::with_capacity(operands.len());
+    let mut total_bytes: u64 = 0;
+    for arg in operands {
+        match arg {
+            PatternArg::Literal(text) => {
+                // Non-NUL xargs splits on whitespace and parses quotes/backslashes,
+                // so a literal carrying them cannot certify adjacent items' boundaries.
+                if delimiter != PrintedPathDelimiter::Nul
+                    && (text.is_empty()
+                        || text
+                            .chars()
+                            .any(|c| c.is_whitespace() || matches!(c, '\'' | '"' | '\\')))
+                {
+                    return None;
+                }
+                total_bytes = total_bytes.saturating_add(text.len() as u64);
+                if total_bytes > max_bytes {
+                    return None;
+                }
+                paths.push(Word::literal(*text));
+            }
+            PatternArg::Glob(glob) => {
+                total_bytes = total_bytes.saturating_add(glob.len() as u64);
+                if total_bytes > max_bytes {
+                    return None;
+                }
+                paths.push(Word::new(vec![WordPart::Glob(glob.clone())]));
+            }
+        }
+    }
+    Some(PrintedPaths {
+        paths,
+        delimiter,
+        condition: None,
+        under: None,
+        filtered: false,
+    })
+}
+
+fn word_has_only_literal_and_printed_patterns(word: &Word) -> bool {
+    let mut has_pattern = false;
+    fn check_expr(expr: &ResourceExpr, has_pattern: &mut bool) -> bool {
+        match expr {
+            ResourceExpr::Literal { value } => !value.contains('\0'),
+            ResourceExpr::Join { parts } => parts.iter().all(|part| check_expr(part, has_pattern)),
+            expr if expr.printed_pattern_parts().is_some() => {
+                *has_pattern = true;
+                true
+            }
+            _ => false,
+        }
+    }
+    let ok = word.parts.iter().all(|part| match part {
+        WordPart::Literal(text) => !text.contains('\0'),
+        WordPart::Value(expr) => check_expr(expr, &mut has_pattern),
+        _ => false,
+    });
+    ok && has_pattern
+}
+
+/// Split a printf format containing exactly one plain `%s` conversion into its
+/// decoded literal prefix and suffix. Rejects `%b`, `%c`, or multiple
+/// conversions where a multi-match glob would recycle into different slots.
+fn single_percent_s_format(format: &str, allow_nul: bool) -> Option<(String, String)> {
+    let mut chars = format.chars().peekable();
+    let mut prefix = String::new();
+    let mut suffix = String::new();
+    let mut seen_s = false;
+    while let Some(character) = chars.next() {
+        let target = if seen_s { &mut suffix } else { &mut prefix };
+        match character {
+            '%' => match chars.next()? {
+                '%' => target.push('%'),
+                's' if !seen_s => seen_s = true,
+                _ => return None,
+            },
+            '\\' => {
+                let decoded = decode_escape(&mut chars, PrintfEscapeContext::Format)?;
+                if decoded == '\0' && !allow_nul {
+                    return None;
+                }
+                target.push(decoded);
+            }
+            '\0' => return None,
+            character => target.push(character),
+        }
+    }
+    seen_s.then_some((prefix, suffix))
 }
 
 /// Stands in an argument for text the shell supplies at run time, so that

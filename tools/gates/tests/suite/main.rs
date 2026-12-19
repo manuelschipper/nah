@@ -12,3 +12,4 @@ mod release;
 mod shipped_data_has_reader;
 mod test_layout;
 mod tool_knowledge;
+mod trajectory_surveys;

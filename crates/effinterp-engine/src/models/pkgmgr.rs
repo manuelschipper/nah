@@ -1,7 +1,9 @@
 //! Package-manager dispatch. Installs write paths the model cannot enumerate
 //! and may run maintainer or setup scripts behind an explicit boundary.
 
+mod apt_fetch;
 mod bun_cwd;
+mod chocolatey;
 mod composer_plugins;
 pub(super) mod npm_cache;
 pub(super) mod npm_project;
@@ -11,14 +13,17 @@ mod package_install;
 mod package_lifecycle;
 mod package_options;
 mod package_publication;
+mod package_removal;
 mod package_runners;
 mod package_scripts;
 pub(super) mod pip_cache;
 mod pip_install;
 pub(super) mod pnpm_store;
 mod remote_package;
+mod scoop;
 pub(super) mod uv_cache;
 mod uv_install;
+mod winget;
 pub(super) mod yarn_cache;
 mod yarn_generation;
 
@@ -31,10 +36,11 @@ pub(crate) use self::remote_package::{remote_package_execution, remote_package_s
 pub(super) use self::uv_install::with_uv_requested_packages;
 
 use effinterp_proto::{
-    Boundary, BoundaryClass, BoundaryReason, BoundaryScope, CoverageLevel, Domain,
+    AttrValue, Boundary, BoundaryClass, BoundaryReason, BoundaryScope, CoverageLevel, Domain,
     ExecutionInputReason, ExecutionInputRole, ExecutionPhase, ExecutionSelector, ProvenanceRef,
 };
 
+use self::apt_fetch::apt_fetch_dispatch;
 use self::bun_cwd::bun_cwd_dispatch;
 pub(super) use self::package_index::record_runner_option_downloads;
 use self::package_index::{node_install_registry, record_package_index_download};
@@ -45,18 +51,40 @@ pub(super) use self::package_options::pnpm_boolean_option;
 use self::package_publication::{
     bun_pack, mark_package_publication_access, npm_publication_dispatch,
 };
+use self::package_removal::{
+    node_global_package_removal, npm_global_package_removal, pip_uninstall_command,
+};
 use self::package_runners::{bun_x_dispatch, package_runner_dispatch};
 pub(super) use self::package_scripts::package_script_subject;
 use self::package_scripts::{package_script_dispatch, yarn_run_script};
 pub(super) use self::pip_install::local_python_project_inputs;
 use self::yarn_generation::{YarnGeneration, yarn_generation};
 use crate::builder::PlanBuilder;
+use crate::models::common::Attrs;
 use crate::models::{CommandModel, InvocationCtx};
 use crate::program_roles::package_manager::{model_ecosystem, runs_manifest_scripts};
 use crate::word::Word;
 
 pub(crate) fn pkgmgr_models() -> Vec<Box<dyn CommandModel>> {
-    vec![Box::new(PkgMgr)]
+    vec![
+        Box::new(PkgMgr),
+        Box::new(winget::Winget),
+        Box::new(chocolatey::Chocolatey),
+        Box::new(scoop::Scoop),
+    ]
+}
+
+/// Lists the literal package operands a manager was asked to act on.
+pub(super) fn requested_package_attrs<'a>(operands: impl IntoIterator<Item = &'a str>) -> Attrs {
+    let packages = operands
+        .into_iter()
+        .filter(|operand| !operand.is_empty())
+        .map(|operand| AttrValue::String(operand.to_owned()))
+        .collect::<Vec<_>>();
+    if packages.is_empty() {
+        return Attrs::new();
+    }
+    Attrs::from([("requested_packages".to_owned(), AttrValue::List(packages))])
 }
 
 struct PkgMgr;
@@ -105,6 +133,12 @@ fn npm_subcommand<'a>(
                 "ic",
                 "install-clean",
                 "version",
+                "uninstall",
+                "unlink",
+                "remove",
+                "rm",
+                "r",
+                "un",
             ],
         )
         .or_else(|| {
@@ -127,7 +161,8 @@ impl CommandModel for PkgMgr {
     }
 
     fn apply(&self, builder: &mut PlanBuilder, ctx: &InvocationCtx, model_node: ProvenanceRef) {
-        let mgr = crate::exec::dispatch_program_name(&ctx.argv[0]).unwrap_or("");
+        let mgr =
+            crate::exec::dispatch_program_name(&ctx.argv[0], ctx.os_dialect(builder)).unwrap_or("");
         // A case-folded or `.exe` spelling (`BUN`, `bun.exe`) reads the manifest
         // and keeps the script effects the same as `bun`; only a recognized
         // manager name folds, the launcher identity stays the original argv.
@@ -166,18 +201,26 @@ impl CommandModel for PkgMgr {
             self.apply(builder, &ctx, model_node);
             return;
         }
+        if matches!(mgr, "apt" | "apt-get") && apt_fetch_dispatch(builder, ctx, model_node) {
+            return;
+        }
         if mgr == "pnpm" && package_runner_dispatch(builder, ctx, model_node, mgr) {
             return;
         }
-        if package_manager_prefix(self, builder, ctx, model_node, mgr) {
-            return;
-        }
         // Bun's runtime inputs analyze `bun -e CODE` and `bun run -`; neither
-        // names a package script.
+        // names a package script or removal.
         if mgr == "bun"
             && (super::nodeexec::bun_eval_source(ctx).is_some()
                 || super::nodeexec::bun_stdin_program(ctx))
         {
+            return;
+        }
+        if matches!(mgr, "pnpm" | "yarn" | "bun")
+            && node_global_package_removal(builder, ctx, model_node, mgr)
+        {
+            return;
+        }
+        if package_manager_prefix(self, builder, ctx, model_node, mgr) {
             return;
         }
         if mgr == "bun" && bun_cwd_dispatch(self, builder, ctx, model_node) {
@@ -252,12 +295,17 @@ impl CommandModel for PkgMgr {
                 return;
             }
         }
-        // For npm, nopt leaves the subcommand among the operands.
+        // npm and pip can consume option values before the subcommand.
         let mut sub_index = 1;
         let mut sub = "";
         if let Some(found) = npm
             .as_ref()
             .and_then(|options| npm_subcommand(ctx, options))
+            .or_else(|| {
+                (model_ecosystem(mgr) == Some("pypi"))
+                    .then(|| pip_uninstall_command(ctx))
+                    .flatten()
+            })
         {
             (sub_index, sub) = found;
         } else {
@@ -294,6 +342,11 @@ impl CommandModel for PkgMgr {
             }
         }
 
+        if let Some(options) = &npm
+            && npm_global_package_removal(builder, ctx, model_node, options, sub, sub_index)
+        {
+            return;
+        }
         if mgr != "npm" && matches!(sub, "publish" | "unpublish") {
             builder.boundary(Boundary {
                 reason: BoundaryReason::UNMODELED_SUBCOMMAND,

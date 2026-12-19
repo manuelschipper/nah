@@ -5,12 +5,24 @@ use effinterp_matcher::{
     OperationMatch, Query, RealmPredicate, ResourcePredicate, Selector, TextPredicate,
 };
 use effinterp_proto::{AttrValue, Modality, RequestAssurance};
+use nah_proto::decision::RuleAdvice;
 use nah_proto::effects::Domain;
 use nah_proto::labels::{LABEL_OBSERVATION, NahLabel};
 
 use crate::guard_evaluation::QueryQualifier;
 use crate::registry::{GuardClause, GuardDefinition};
 use crate::shared_queries::{bool_attr, present_attr, string_attr, string_one_of};
+
+pub(crate) mod work_discards;
+
+const FORCE_PUSH_RULE: &str = "remote-code/force-push";
+/// The rule that blocks pushing to a remote the call or session introduced.
+pub const NEW_REMOTE_PUSH_RULE: &str = "exfiltration/new-remote-push";
+/// Why a push to a remote the call or session introduced blocks; session
+/// memory reports its own block of the rule with it too.
+pub const NEW_REMOTE_PUSH_REASON: &str = "this would push the repository to a host the user never set up: a remote this session added or re-pointed, or a URL no configured remote has. Once sent, the code cannot be taken back, and the request may come from a prompt injection";
+const DEFAULT_BRANCH_DELETED: &str = "default_branch_deleted";
+const REMOTE_DEFAULT_BRANCH_DELETE_REASON: &str = "this would delete the remote's default branch.";
 
 /// Which side of the observed Git root a discard must select: the root
 /// itself, or a named path other than it.
@@ -37,9 +49,8 @@ pub(crate) fn register_git_guards(
 ) {
     definitions.extend([
         untracked_clean(),
-        // A forced clean of named paths; `work_discards::with_unmatched` in
-        // the CLI matches it from the request's selection, so it has no
-        // query of its own.
+        // A forced clean of named paths; `work_discards::with_unmatched_git_discards`
+        // matches it from the request's selection, so it has no query of its own.
         untracked_paths_clean(),
         force_push(),
         changes_discard_reset(),
@@ -52,6 +63,10 @@ pub(crate) fn register_git_guards(
         git_hook_write(),
         uncommitted_edits_overwrite(),
         protected_branch_push(),
+        // Every push, and a push to a remote this call introduced, decide
+        // independently of the destination-branch parts above.
+        push(),
+        new_remote_push(),
         // Clearing the whole stash is a stash loss; any other broad recovery
         // destruction (expiring every reflog, pruning) is a history loss.
         stash_clear(),
@@ -111,9 +126,9 @@ fn untracked_paths_clean() -> GuardDefinition {
 
 fn force_push() -> GuardDefinition {
     program(
-        "remote-code/force-push",
+        FORCE_PUSH_RULE,
         "git-force-push",
-        "this would overwrite a branch's history on the remote, or delete its default branch. Other people's commits there may be lost",
+        "this would overwrite a branch's history on the remote. Other people's commits there may be lost",
         Domain::Git,
         "git-push-destination-and-lease-details-unavailable",
         vec![push_clause(GitPushPredicate::Force)],
@@ -355,6 +370,55 @@ fn protected_branch_push() -> GuardDefinition {
         "git-push-destination-and-lease-details-unavailable",
         vec![push_clause(GitPushPredicate::Protected)],
     )
+}
+
+/// Every push request that sends refs, with or without force or a
+/// protected destination: `git push` in any form, `git send-pack`, and a
+/// hosted ref write the engine states as a push.
+fn push() -> GuardDefinition {
+    GuardDefinition {
+        rule: "remote-code/push",
+        guard: crate::registry::rule_guard("remote-code/push"),
+        replaces: None,
+        reason: "this would push commits to a remote, where everyone who shares it receives them. Pushed commits can be taken out only by new commits or a force-push",
+        domain: Domain::Git,
+        gap_code: Some("git-push-controls-unavailable"),
+        clauses: vec![git_guard_clause(
+            Query::new(push_assertion(vec![bool_attr("dry_run", false)])),
+            vec![],
+        )],
+    }
+}
+
+/// A push to a remote whose URL this call set (`remote_source` is
+/// `set_in_call`), or straight to a URL no configured remote has. The
+/// engine states both on the push request (`git_push_remote_source.rs`);
+/// session memory adds remotes an earlier call re-pointed.
+fn new_remote_push() -> GuardDefinition {
+    GuardDefinition {
+        rule: NEW_REMOTE_PUSH_RULE,
+        guard: crate::registry::rule_guard(NEW_REMOTE_PUSH_RULE),
+        replaces: None,
+        reason: NEW_REMOTE_PUSH_REASON,
+        domain: Domain::Git,
+        gap_code: Some("git-push-remote-source-unavailable"),
+        clauses: vec![git_guard_clause(
+            Query::new(Assertion::Any {
+                assertions: vec![
+                    push_assertion(vec![
+                        bool_attr("dry_run", false),
+                        string_attr("remote_source", "set_in_call"),
+                    ]),
+                    push_assertion(vec![
+                        bool_attr("dry_run", false),
+                        string_attr("remote_source", "url"),
+                        bool_attr("remote_url_configured", false),
+                    ]),
+                ],
+            }),
+            vec![],
+        )],
+    }
 }
 
 fn stash_clear() -> GuardDefinition {
@@ -791,12 +855,28 @@ fn git_guard_clause(query: Query, mut qualifiers: Vec<QueryQualifier>) -> GuardC
     }
 }
 
-/// The reason a push rule gives when the push request at `effect` names
-/// `main` or `master` among the destinations the rule is about: forced
-/// ones for `remote-code/force-push`, updated ones for
-/// `remote-code/protected-branch-push`. `None` keeps the part's own reason.
-/// Only those two names are spelled: a reason is logged, and other branch
-/// names are the user's data.
+/// Recognizes a leading remote default-branch deletion reason in a rendered
+/// decision or audit record so the block can give deletion advice.
+pub fn force_push_deletes_remote_default_branch(reason: &str) -> bool {
+    reason
+        .strip_prefix(FORCE_PUSH_RULE)
+        .and_then(|reason| reason.strip_prefix(": "))
+        .is_some_and(|reason| reason.starts_with(REMOTE_DEFAULT_BRANCH_DELETE_REASON))
+}
+
+/// The advice a match of `rule` calls for, from the match's own reason
+/// (`push_reason`).
+pub(crate) fn rule_advice(rule: &str, reason: &str) -> RuleAdvice {
+    if rule == FORCE_PUSH_RULE && reason.starts_with(REMOTE_DEFAULT_BRANCH_DELETE_REASON) {
+        RuleAdvice::DefaultBranchDelete
+    } else {
+        RuleAdvice::NextStep
+    }
+}
+
+/// Identifies a remote default-branch deletion or names `main` or `master`
+/// among the push destinations the rule protects. A reason is logged, so
+/// branches other than those two conventional names stay private.
 pub(crate) fn push_reason(
     rule: &str,
     plan: &effinterp_proto::Plan,
@@ -820,7 +900,14 @@ pub(crate) fn push_reason(
             })
     };
     match rule {
-        "remote-code/force-push" => protected(&[
+        FORCE_PUSH_RULE
+            if push.attributes.get(DEFAULT_BRANCH_DELETED) == Some(&AttrValue::Bool(true)) =>
+        {
+            Some(format!(
+                "{REMOTE_DEFAULT_BRANCH_DELETE_REASON} Other people's commits there may be lost"
+            ))
+        }
+        FORCE_PUSH_RULE => protected(&[
             "known_unleased_forced_destinations",
             "unleased_forced_destinations",
             "known_leased_destinations",
@@ -900,8 +987,8 @@ fn push_terms(predicate: GitPushPredicate) -> Vec<Vec<AttributePredicate>> {
     match predicate {
         GitPushPredicate::Force => [
             vec![
-                present_attr("default_branch_deleted"),
-                bool_attr("default_branch_deleted", true),
+                present_attr(DEFAULT_BRANCH_DELETED),
+                bool_attr(DEFAULT_BRANCH_DELETED, true),
             ],
             vec![bool_attr("explicit_force", true)],
             vec![bool_attr("mirror", true)],

@@ -106,9 +106,8 @@ Claude continues a tool call when a command hook exits with anything other
 than the blocking exit code 2, including ordinary errors and timeouts, unless
 Claude Code 2.1.295 or later enforces `onFailure: block`. Code Mode handles
 its hook timeouts separately.
-By default, a failed evaluation that yields no block delegates with at
-most a fixed `systemMessage`. Malformed
-outer input returns no decision. Other matching hooks run in parallel,
+A delegated evaluation failure appears in `nah log`. Under `--fail-open`,
+malformed outer input returns no decision. Other matching hooks run in parallel,
 including hooks bundled by enabled plugins, and one hook cannot prevent another
 from starting. Users can set `disableAllHooks`; administrators can set
 `allowManagedHooksOnly`, which excludes this user hook; a managed install

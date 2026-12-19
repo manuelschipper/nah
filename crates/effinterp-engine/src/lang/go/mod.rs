@@ -45,8 +45,12 @@ use gosyn::ast::BlockStmt;
 
 use crate::builder::PlanBuilder;
 use crate::control_flow::{ControlExit, SiteFacts};
-use crate::lang::frontend::{Frontend, FrontendInput, ParseFailure, ParseOutcome, WalkOutcome};
+use crate::lang::frontend::{
+    Frontend, FrontendInput, ParseFailure, ParseNesting, ParseOutcome, WalkOutcome,
+};
+use crate::lang::parse_stack::go_parse_units;
 use crate::nest::Nest;
+use crate::nesting_budget::{NestingBudget, NestingFrame};
 
 use callable_declarations::{collect_go_callables, declared_go_callable_names, go_init_names};
 use cobra_registrations::cobra_registrations;
@@ -73,6 +77,14 @@ pub(crate) fn registrations(
     path: &str,
     max_bytes: u64,
 ) -> Result<Vec<crate::Registration>, &'static str> {
+    // The scan runs outside any analysis, so the parse takes units of a
+    // budget of its own, as `module_summaries` does.
+    let nesting = NestingBudget::new();
+    let Some(_parse_frame) = nesting.enter(NestingFrame::Parse {
+        units: go_parse_units(source),
+    }) else {
+        return Err("nesting_budget: registration scan");
+    };
     let file = gosyn::parse_source(source).map_err(|_| "parse_error: registration scan")?;
     let imports = collect_go_imports(&file);
     let mut funcs = collect_go_callables(&file);
@@ -90,6 +102,9 @@ impl Frontend for GoFrontend {
     const LANGUAGE: &'static str = "go";
     const DOMAINS: &'static [&'static str] = &GO_DOMAINS;
     type Ast<'a> = gosyn::ast::File;
+    fn parse_nesting(&self, source: &str) -> ParseNesting {
+        ParseNesting::Units(go_parse_units(source))
+    }
     fn parse<'a>(&'a self, source: &'a str) -> ParseOutcome<Self::Ast<'a>> {
         match gosyn::parse_source(source) {
             Ok(ast) => ParseOutcome {
@@ -327,6 +342,7 @@ impl Frontend for GoFrontend {
         file: &str,
         scope: crate::ScopeKey,
         value_limits: crate::ValueLimits,
+        _nesting: &crate::nesting_budget::NestingBudget,
     ) -> crate::module_summary::ModuleSummary {
         summary::summarize_ast(source, ast, file, scope, value_limits)
     }

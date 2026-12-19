@@ -222,15 +222,32 @@
           "query": {
             "assertion": {
               "boundary": {
+                "class": "unresolved",
                 "detail": {
-                  "equals": "no model for command \"rustc\""
+                  "equals": "execution input unobserved: ResolverUnavailable"
                 },
-                "reason": "unmodeled_command"
+                "domains": {
+                  "all_of": [
+                    "artifact",
+                    "filesystem",
+                    "process",
+                    "environment",
+                    "network",
+                    "database",
+                    "container",
+                    "git",
+                    "cloud",
+                    "messaging",
+                    "system",
+                    "credential"
+                  ]
+                },
+                "reason": "unrecoverable_source"
               }
             },
             "schema_version": 2
           },
-          "class": "unmodeled",
+          "class": "unresolved",
           "domains": [
             "artifact",
             "filesystem",
@@ -243,95 +260,82 @@
             "cloud",
             "messaging",
             "system",
-            "credential",
-            "dataflow"
+            "credential"
           ]
         }
       ],
       "coverage": {
         "artifact": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "cloud": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "container": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "credential": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "database": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "environment": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "filesystem": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "git": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "messaging": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "network": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "process": {
-          "level": "partial",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "system": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         }
       }
     },
@@ -356,15 +360,32 @@
           "query": {
             "assertion": {
               "boundary": {
+                "class": "unresolved",
                 "detail": {
-                  "equals": "no model for command \"rustc\""
+                  "equals": "execution input unobserved: ResolverUnavailable"
                 },
-                "reason": "unmodeled_command"
+                "domains": {
+                  "all_of": [
+                    "artifact",
+                    "filesystem",
+                    "process",
+                    "environment",
+                    "network",
+                    "database",
+                    "container",
+                    "git",
+                    "cloud",
+                    "messaging",
+                    "system",
+                    "credential"
+                  ]
+                },
+                "reason": "unrecoverable_source"
               }
             },
             "schema_version": 2
           },
-          "class": "unmodeled",
+          "class": "unresolved",
           "domains": [
             "artifact",
             "filesystem",
@@ -377,95 +398,82 @@
             "cloud",
             "messaging",
             "system",
-            "credential",
-            "dataflow"
+            "credential"
           ]
         }
       ],
       "coverage": {
         "artifact": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "cloud": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "container": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "credential": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "database": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "environment": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "filesystem": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "git": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "messaging": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "network": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "process": {
-          "level": "partial",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "system": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         }
       }
     },

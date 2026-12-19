@@ -2,11 +2,40 @@
 
 use std::time::Duration;
 
-/// CPU time this process has consumed, across all its threads. Child
-/// processes such as `git` are not included: nah waits on them under their
-/// own timeouts and the analysis wall ceiling.
+/// How long one reading of the process CPU clock stands for the next ones.
+/// The analysis checks its deadline at every step it charges, and on macOS
+/// each reading is a system call that sums every thread's time: read every
+/// time, it cost about a seventh of a long command's CPU budget. A reading
+/// this old lags the clock by at most this much per busy thread, a small
+/// share of the 100 ms analysis budget.
+#[cfg(all(unix, not(target_os = "redox")))]
+const CPU_READING_LIFETIME: Duration = Duration::from_micros(250);
+
+/// CPU time this process has consumed, across all its threads, read at
+/// most once per [`CPU_READING_LIFETIME`] of wall time. Child processes such
+/// as `git` are not included: nah waits on them under their own timeouts and
+/// the analysis wall ceiling.
 #[cfg(all(unix, not(target_os = "redox")))]
 pub(crate) fn process_cpu_time() -> Option<Duration> {
+    use std::sync::Mutex;
+    use std::time::Instant;
+    static LAST_READING: Mutex<Option<(Instant, Duration)>> = Mutex::new(None);
+    let now = Instant::now();
+    let mut last = LAST_READING
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    if let Some((read_at, spent)) = *last
+        && now.saturating_duration_since(read_at) < CPU_READING_LIFETIME
+    {
+        return Some(spent);
+    }
+    let spent = read_process_cpu_clock()?;
+    *last = Some((now, spent));
+    Some(spent)
+}
+
+#[cfg(all(unix, not(target_os = "redox")))]
+fn read_process_cpu_clock() -> Option<Duration> {
     let spent = rustix::time::clock_gettime(rustix::time::ClockId::ProcessCPUTime);
     let seconds = u64::try_from(spent.tv_sec).ok()?;
     let nanos = u32::try_from(spent.tv_nsec).ok()?;

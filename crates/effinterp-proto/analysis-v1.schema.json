@@ -733,15 +733,16 @@
         "user_homes": { "type": "object", "additionalProperties": { "type": "string" } },
         "absent_users": { "type": "array", "uniqueItems": true, "items": { "type": "string" } },
         "os_dialect": { "enum": ["unknown", "linux", "macos", "windows"], "default": "unknown" },
-        "shell": { "enum": ["bash", "zsh", "unknown"], "default": "bash" }
+        "shell": { "enum": ["bash", "zsh", "unknown"], "default": "bash" },
+        "javascript_runtime": { "enum": ["node", "bun"], "default": "node", "$comment": "Only a js source subject may name bun." }
       }
     },
     "subject_descriptor": {
       "oneOf": [
-        { "type": "object", "additionalProperties": false, "required": ["kind", "argv"], "properties": { "kind": { "const": "exec" }, "argv": { "type": "array", "items": { "type": "string" } }, "cwd": { "type": "string" }, "context": { "$ref": "#/$defs/host_context" } } },
-        { "type": "object", "additionalProperties": false, "required": ["kind", "source"], "properties": { "kind": { "const": "shell" }, "source": { "type": "string" }, "cwd": { "type": "string" }, "context": { "$ref": "#/$defs/host_context" } } },
+        { "type": "object", "additionalProperties": false, "required": ["kind", "argv"], "properties": { "kind": { "const": "exec" }, "argv": { "type": "array", "items": { "type": "string" } }, "cwd": { "type": "string" }, "context": { "$ref": "#/$defs/host_context", "properties": { "javascript_runtime": { "const": "node" } } } } },
+        { "type": "object", "additionalProperties": false, "required": ["kind", "source"], "properties": { "kind": { "const": "shell" }, "source": { "type": "string" }, "cwd": { "type": "string" }, "context": { "$ref": "#/$defs/host_context", "properties": { "javascript_runtime": { "const": "node" } } } } },
         { "type": "object", "additionalProperties": false, "required": ["kind", "source", "dialect"], "properties": { "kind": { "const": "sql" }, "source": { "type": "string" }, "dialect": { "enum": ["postgres", "mysql", "sqlite", "generic", "tsql", "snowflake", "bigquery", "clickhouse", "cql"] }, "connection": { "type": "object", "additionalProperties": false, "properties": { "server": { "type": "string" }, "database": { "type": "string" } } } } },
-        { "type": "object", "additionalProperties": false, "required": ["kind", "language", "source"], "properties": { "kind": { "const": "source" }, "language": { "enum": ["python", "js", "go", "ruby", "php", "java", "rust"] }, "source": { "type": "string" }, "cwd": { "type": "string" }, "context": { "$ref": "#/$defs/host_context" }, "dialect": { "enum": ["js", "ts", "ipython"] } }, "if": { "properties": { "language": { "const": "js" } } }, "then": { "required": ["dialect"], "properties": { "dialect": { "enum": ["js", "ts"] } } }, "else": { "if": { "properties": { "language": { "const": "python" } } }, "then": { "properties": { "dialect": { "enum": ["ipython"] } } }, "else": { "not": { "required": ["dialect"] } } } }
+        { "type": "object", "additionalProperties": false, "required": ["kind", "language", "source"], "properties": { "kind": { "const": "source" }, "language": { "enum": ["python", "js", "go", "ruby", "php", "java", "rust"] }, "source": { "type": "string" }, "cwd": { "type": "string" }, "context": { "$ref": "#/$defs/host_context" }, "dialect": { "enum": ["js", "ts", "ipython"] } }, "if": { "properties": { "language": { "const": "js" } } }, "then": { "required": ["dialect"], "properties": { "dialect": { "enum": ["js", "ts"] } } }, "else": { "properties": { "context": { "properties": { "javascript_runtime": { "const": "node" } } } }, "if": { "properties": { "language": { "const": "python" } } }, "then": { "properties": { "dialect": { "enum": ["ipython"] } } }, "else": { "not": { "required": ["dialect"] } } } }
       ]
     },
     "subject": {

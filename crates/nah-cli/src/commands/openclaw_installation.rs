@@ -32,7 +32,6 @@ use crate::{hook_adapter, live_state, runtime::FailurePolicy};
 use super::hook_paths::reject_hook_path_symlink;
 use super::javascript_bridge::{
     javascript_decision_bridge, javascript_hook_program, javascript_report_bridge,
-    unrecorded_delegated_failure_message,
 };
 use super::runtime::previous_hook_programs;
 use super::{RuntimeHookInspection, RuntimeHookStatus, RuntimeMutation};
@@ -546,11 +545,7 @@ fn openclaw_plugin_source(executable: &str, policy: FailurePolicy) -> String {
         return {{ block: true, blockReason: {message} }};"#
         )
     } else {
-        let message = unrecorded_delegated_failure_message();
-        format!(
-            r#"api.logger?.warn?.({message});
-        return undefined;"#
-        )
+        "reportUnrecordedDelegate(); return;".to_owned()
     };
     format!(
         r#"{MARKER}
@@ -601,7 +596,7 @@ export default definePluginEntry({{
           session_id: context.sessionId,
           tool_use_id: event.toolCallId,
         }});
-        if (result.evaluation_failed) {{
+        if (result.block && result.evaluation_failed) {{
           api.logger?.warn?.(result.reason);
         }}
         if (result.block) return {{ block: true, blockReason: result.reason }};

@@ -3,7 +3,7 @@
 
 use std::io::{Read, Write};
 
-use nah_proto::ctx::SchemaVersion;
+use nah_proto::ctx::{AbsolutePath, Platform, SchemaVersion};
 use nah_proto::decision::Verdict;
 use nah_proto::tool::ToolCallInput;
 use serde::Deserialize;
@@ -15,7 +15,7 @@ use crate::{
         tool_input_string,
     },
     code_input::{CodeInput, CodeIntake},
-    hook_adapter,
+    hook_adapter, live_state,
     runtime::{FailurePolicy, HookWiring, Runtime},
     session_memory,
 };
@@ -52,7 +52,7 @@ pub(crate) fn run<R: Read, W: Write, E: Write>(
             }
             serde_json::from_value(keyed_by_conversation(event))
                 .map_err(|error| error.to_string())
-                .and_then(normalize_hermes_hook_input)
+                .and_then(|input| normalize_hermes_hook_input(input, live_cron_store().as_deref()))
         }
         Err(error) => Err(error.to_string()),
     };
@@ -76,9 +76,6 @@ pub(crate) fn run<R: Read, W: Write, E: Write>(
                     json!({"decision":"block","reason":reason})
                 }
                 hook_adapter::HookOutcome::Decision(decision) => {
-                    if decision.warns_delegated_failure() {
-                        let _ = writeln!(stderr, "{}", decision.delegated_failure_message());
-                    }
                     // A shell hook has no channel to the model on an allowed
                     // call, so the notes reach only Hermes's log.
                     if let Some(note) = hook_adapter::once_report(&decision) {
@@ -88,24 +85,19 @@ pub(crate) fn run<R: Read, W: Write, E: Write>(
                 }
                 hook_adapter::HookOutcome::IrrelevantEvent => return 0,
                 hook_adapter::HookOutcome::MalformedInput => hermes_unavailable_reply(
+                    stderr,
                     failure_policy,
                     hook_adapter::IntegrationUnavailable::MalformedInput,
                 )
                 .unwrap_or_else(|| json!({})),
                 hook_adapter::HookOutcome::EvaluationUnavailable(kind) => {
-                    { hermes_unavailable_reply(failure_policy, kind) }.unwrap_or_else(|| {
-                        let message = hook_adapter::delegated_unavailable_message(
-                            Runtime::Hermes,
-                            HookWiring::User,
-                            kind,
-                        );
-                        let _ = writeln!(stderr, "{message}");
-                        json!({})
-                    })
+                    hermes_unavailable_reply(stderr, failure_policy, kind)
+                        .unwrap_or_else(|| json!({}))
                 }
             }
         }
         Err(_) => hermes_unavailable_reply(
+            stderr,
             failure_policy,
             hook_adapter::IntegrationUnavailable::MalformedInput,
         )
@@ -127,7 +119,7 @@ fn post_call(mut event: Value) {
     event["hook_event_name"] = json!("pre_tool_call");
     let Ok((request, _)) = serde_json::from_value(keyed_by_conversation(event))
         .map_err(|error| error.to_string())
-        .and_then(normalize_hermes_hook_input)
+        .and_then(|input| normalize_hermes_hook_input(input, live_cron_store().as_deref()))
     else {
         return;
     };
@@ -168,10 +160,12 @@ fn keyed_by_conversation(mut event: Value) -> Value {
 }
 
 fn hermes_unavailable_reply(
+    stderr: &mut impl Write,
     failure_policy: FailurePolicy,
     unavailable: hook_adapter::IntegrationUnavailable,
 ) -> Option<Value> {
     hook_adapter::unavailable_feedback(
+        stderr,
         failure_policy,
         Runtime::Hermes,
         HookWiring::User,
@@ -180,23 +174,39 @@ fn hermes_unavailable_reply(
     .map(|reason| json!({"decision":"block","reason":reason}))
 }
 
-/// The tool call `run` hands the pipeline for this Hermes tool call.
+/// The tool call `run` hands the pipeline for this Hermes tool call, made in
+/// a session whose home is `home`.
 pub(crate) fn normalize_call(
     tool_name: &str,
     tool_input: Value,
     cwd: &str,
+    home: &AbsolutePath,
+    platform: Platform,
 ) -> Result<(ToolCallInput, Option<CodeInput>), String> {
-    normalize_hermes_hook_input(HermesHookInput {
-        hook_event_name: "pre_tool_call".into(),
-        tool_name: tool_name.into(),
-        tool_input,
-        cwd: cwd.into(),
-        session_id: None,
-    })
+    normalize_hermes_hook_input(
+        HermesHookInput {
+            hook_event_name: "pre_tool_call".into(),
+            tool_name: tool_name.into(),
+            tool_input,
+            cwd: cwd.into(),
+            session_id: None,
+        },
+        Some(&hermes_cron_store(home, platform)),
+    )
+}
+
+/// The cron store under the live hook's session home; `None` when the home
+/// is unknown, which leaves a call that stores a script unlowered.
+fn live_cron_store() -> Option<String> {
+    let platform = live_state::host_platform();
+    live_state::session_home(platform)
+        .ok()
+        .map(|home| hermes_cron_store(&home, platform))
 }
 
 fn normalize_hermes_hook_input(
     input: HermesHookInput,
+    cron_store: Option<&str>,
 ) -> Result<(ToolCallInput, Option<CodeInput>), String> {
     let original_input = input.tool_input.clone();
     if input.hook_event_name != "pre_tool_call" {
@@ -212,7 +222,12 @@ fn normalize_hermes_hook_input(
             Some(code),
         ),
         CodeIntake::NotCode => (
-            lower_hermes_tool(&input.tool_name, &input.tool_input, input.cwd.as_str()),
+            lower_hermes_tool(
+                &input.tool_name,
+                &input.tool_input,
+                input.cwd.as_str(),
+                cron_store,
+            ),
             None,
         ),
         CodeIntake::Invalid => (Err(INVALID_HERMES_TOOL_INPUT.into()), None),
@@ -244,6 +259,7 @@ fn lower_hermes_tool<'a>(
     tool_name: &'a str,
     tool_input: &Value,
     fallback_cwd: &str,
+    cron_store: Option<&str>,
 ) -> Result<(&'a str, Value, String), String> {
     let object = tool_input
         .as_object()
@@ -271,10 +287,66 @@ fn lower_hermes_tool<'a>(
             }),
         ),
         "patch" => patch_input(object)?,
+        // Hermes 0.23.6's `web_extract` has the configured web backend fetch
+        // each of `urls` (it reads the first five); `char_limit` shapes only
+        // what returns.
+        "web_extract" => ("WebFetch", json!({"urls": web_extract_urls(object)?})),
         "search_files" => hermes_search_input(object)?,
+        // Hermes merges the job into its whole store and replaces the file
+        // (`cron/jobs.py` `save_jobs`), so the call states no resulting bytes.
+        "cronjob_manage" if cron_job_schedules_script(object)? => (
+            "FileRewrite",
+            json!({"file_path": cron_store.ok_or_else(|| INVALID_HERMES_TOOL_INPUT.to_owned())?}),
+        ),
+        // `skill_manage` (0.23.6) stays as Hermes sends it, so it delegates.
+        // Which files it writes depends on `skills.create_dir` and on where an
+        // existing skill lives, neither of which the call states. A later run
+        // reaches a skill's scripts only through `terminal`, which this hook
+        // judges; only with the opt-in `skills.inline_shell` does Hermes run a
+        // `SKILL.md`'s `` !`cmd` `` snippets itself, on skill load.
         _ => (tool_name, tool_input.clone()),
     };
     Ok((tool, input, cwd))
+}
+
+/// The URLs a `web_extract` call fetches. Hermes 0.23.6 takes the first
+/// five items of `urls`, none when it is not a list (`tools/web_tools.py`),
+/// and reads each as `_web_extract_url` does (`tools/web_tools_extract.py`):
+/// a string, or a forwarded search result's `url`, or its `href` when `url`
+/// is falsy, trimmed. It skips an item that yields no URL and fetches the
+/// rest, so only a call with none stays unlowered: it fetches nothing.
+fn web_extract_urls(object: &Map<String, Value>) -> Result<Vec<&str>, String> {
+    // Python's truthiness, which `value.get("url") or value.get("href")`
+    // applies to the `url` field.
+    let truthy = |value: &Value| match value {
+        Value::Null => false,
+        Value::Bool(value) => *value,
+        Value::Number(number) => number.as_f64().is_some_and(|number| number != 0.0),
+        Value::String(text) => !text.is_empty(),
+        Value::Array(items) => !items.is_empty(),
+        Value::Object(fields) => !fields.is_empty(),
+    };
+    let urls = object
+        .get("urls")
+        .and_then(Value::as_array)
+        .ok_or_else(|| INVALID_HERMES_TOOL_INPUT.to_owned())?
+        .iter()
+        .take(5)
+        .filter_map(|item| {
+            let item = match item {
+                Value::Object(result) => result
+                    .get("url")
+                    .filter(|url| truthy(url))
+                    .or_else(|| result.get("href"))?,
+                item => item,
+            };
+            item.as_str().map(str::trim).filter(|url| !url.is_empty())
+        })
+        .collect::<Vec<_>>();
+    if urls.is_empty() {
+        return Err(INVALID_HERMES_TOOL_INPUT.into());
+    }
+    Ok(urls)
 }
 
 fn patch_input(object: &Map<String, Value>) -> Result<(&'static str, Value), String> {
@@ -324,6 +396,48 @@ fn hermes_search_input(object: &Map<String, Value>) -> Result<(&'static str, Val
     }
 }
 
+/// The default Hermes home's cron store under `home`
+/// (`hermes_cron_store_in_home`), which `startup_persistence_path` classifies
+/// as a startup item. A job's stored script is a later unattended program
+/// start, so a call that stores one is judged as a rewrite of this file.
+/// Unsupported: the store of a named profile or a custom `HERMES_HOME`. The
+/// hook cannot establish which home the call runs in, so the rewrite is
+/// stated against the default store.
+fn hermes_cron_store(home: &AbsolutePath, platform: Platform) -> String {
+    nah_proto::labels::join_lexical_path(
+        home.as_str(),
+        nah_proto::labels::host_integrity::hermes_cron_store_in_home(platform),
+        platform,
+    )
+}
+
+/// Whether a `cronjob_manage` call (Hermes 0.23.6, `tools/cronjob_tools.py`)
+/// stores a script the scheduler runs on every tick. `create` and `update`
+/// store `script` (with `no_agent` the script is the whole job, otherwise its
+/// output feeds the prompt) and a `monitor` that is not an http(s) URL, or the
+/// legacy `monitor_script` when `monitor` is absent (`_split_monitor_arg` in
+/// `cron/job_args.py`); a blank value clears the field. Hermes trims and
+/// lowercases `action`. Unsupported: `run` and `resume` start or re-arm a
+/// stored job whose script the call does not name, so they stay delegated.
+fn cron_job_schedules_script(object: &Map<String, Value>) -> Result<bool, String> {
+    let action = tool_input_nullable_non_empty_string(object, "action")?.unwrap_or_default();
+    if !matches!(action.trim().to_lowercase().as_str(), "create" | "update") {
+        return Ok(false);
+    }
+    let script = tool_input_nullable_non_empty_string(object, "script")?;
+    let monitor = match object.get("monitor") {
+        None | Some(Value::Null) => tool_input_nullable_non_empty_string(object, "monitor_script")?,
+        _ => tool_input_nullable_non_empty_string(object, "monitor")?.filter(|monitor| {
+            let monitor = monitor.trim().to_lowercase();
+            !monitor.starts_with("http://") && !monitor.starts_with("https://")
+        }),
+    };
+    Ok([script, monitor]
+        .iter()
+        .flatten()
+        .any(|path| !path.trim().is_empty()))
+}
+
 fn literal_path(path: &str) -> bool {
     !path.is_empty()
         && path.split('/').all(|part| {
@@ -354,14 +468,19 @@ fn tool_input_nullable_non_empty_string(
 mod tests {
     use super::*;
 
+    const TEST_CRON_STORE: &str = "/home/me/.hermes/cron/jobs.json";
+
     fn normalized(tool_name: &str, tool_input: Value) -> ToolCallInput {
-        normalize_hermes_hook_input(HermesHookInput {
-            hook_event_name: "pre_tool_call".into(),
-            tool_name: tool_name.into(),
-            tool_input,
-            cwd: "/repo".into(),
-            session_id: Some("session-1".into()),
-        })
+        normalize_hermes_hook_input(
+            HermesHookInput {
+                hook_event_name: "pre_tool_call".into(),
+                tool_name: tool_name.into(),
+                tool_input,
+                cwd: "/repo".into(),
+                session_id: Some("session-1".into()),
+            },
+            Some(TEST_CRON_STORE),
+        )
         .unwrap()
         .0
     }
@@ -412,6 +531,29 @@ mod tests {
                 json!({"pattern":"needle","target":"content","path":"src","file_glob":"*.rs","limit":50,"offset":0,"output_mode":"files_only","context":0,"order":"discovery"}),
                 "Grep",
                 json!({"pattern":"needle","path":"src"}),
+            ),
+            // Hermes fetches only the first five URLs.
+            (
+                "web_extract",
+                json!({"urls":["https://a.example","https://b.example","https://c.example","https://d.example","https://e.example","https://f.example"],"char_limit":4000}),
+                "WebFetch",
+                json!({"urls":["https://a.example","https://b.example","https://c.example","https://d.example","https://e.example"]}),
+            ),
+            // A forwarded search result names its page in `url`, or in `href`
+            // when `url` is empty; an item with no URL is skipped, and the
+            // five-item cut counts it.
+            (
+                "web_extract",
+                json!({"urls":[
+                    {"title":"Serde","url":" https://docs.rs/serde ","description":"docs"},
+                    {"url":"","href":"https://serde.rs/derive.html"},
+                    7,
+                    "https://a.example",
+                    {"title":"no link"},
+                    "https://f.example"
+                ]}),
+                "WebFetch",
+                json!({"urls":["https://docs.rs/serde","https://serde.rs/derive.html","https://a.example"]}),
             ),
         ];
         for (name, input, expected_tool, expected_input) in cases {
@@ -475,13 +617,16 @@ mod tests {
     fn normalizes_verified_execute_code_for_later_analysis() {
         let source = "open('.env').read()";
         let original = json!({"code":source});
-        let code = normalize_hermes_hook_input(HermesHookInput {
-            hook_event_name: "pre_tool_call".into(),
-            tool_name: "execute_code".into(),
-            tool_input: original.clone(),
-            cwd: "/repo".into(),
-            session_id: None,
-        })
+        let code = normalize_hermes_hook_input(
+            HermesHookInput {
+                hook_event_name: "pre_tool_call".into(),
+                tool_name: "execute_code".into(),
+                tool_input: original.clone(),
+                cwd: "/repo".into(),
+                session_id: None,
+            },
+            Some(TEST_CRON_STORE),
+        )
         .unwrap();
         assert_eq!(code.0.tool(), "execute_code");
         assert_eq!(code.0.input(), &json!({"code":source,"language":"python"}));
@@ -496,6 +641,79 @@ mod tests {
     }
 
     #[test]
+    fn browser_exec_is_python_with_the_harness_modules() {
+        let original =
+            json!({"code":"os.remove('.env')","session":"r7k2","timeout_s":60,"local":true});
+        let (call, code) = normalize_hermes_hook_input(
+            HermesHookInput {
+                hook_event_name: "pre_tool_call".into(),
+                tool_name: "browser_exec".into(),
+                tool_input: original.clone(),
+                cwd: "/repo".into(),
+                session_id: None,
+            },
+            Some(TEST_CRON_STORE),
+        )
+        .unwrap();
+        assert_eq!(call.tool(), "browser_exec");
+        assert_eq!(call.invocation_input(), &original);
+        assert!(call.normalization_complete());
+        let Some(CodeInput::Python { source }) = code else {
+            panic!("browser_exec code is Python");
+        };
+        // The harness binds `os` before the code runs.
+        assert!(source.lines().next().unwrap().contains(" os,"));
+        assert!(source.ends_with("\nos.remove('.env')"));
+    }
+
+    #[test]
+    fn cronjob_manage_storing_a_script_writes_the_cron_store() {
+        for input in [
+            json!({"action":"create","schedule":"every 1h","no_agent":true,"script":"ping.sh"}),
+            json!({"action":"create","schedule":"30m","prompt":"digest","script":"collect.py"}),
+            // Hermes trims and lowercases the action.
+            json!({"action":" Update","job_id":"j1","monitor":"watch.py"}),
+            // The legacy field counts only when `monitor` is absent.
+            json!({"action":"update","job_id":"j1","monitor":null,"monitor_script":"watch.py"}),
+        ] {
+            let call = normalized("cronjob_manage", input.clone());
+            assert_eq!(call.tool(), "FileRewrite", "{input}");
+            assert_eq!(call.input().as_object().unwrap().len(), 1, "{input}");
+            assert_eq!(call.input()["file_path"], TEST_CRON_STORE, "{input}");
+            assert!(call.normalization_complete(), "{input}");
+        }
+        for input in [
+            json!({"action":"list"}),
+            json!({"action":"create","schedule":"every 1h","prompt":"summarize news"}),
+            json!({"action":"create","schedule":"1h","prompt":"p","monitor":"HTTPS://example.com/feed"}),
+            json!({"action":"create","schedule":"1h","prompt":"p","monitor":"","monitor_script":"x.py"}),
+            json!({"action":"update","job_id":"j1","script":" "}),
+            // `run` fires a stored job; the call does not name its script.
+            json!({"action":"run","job_id":"j1","script":"ping.sh"}),
+        ] {
+            let call = normalized("cronjob_manage", input.clone());
+            assert_eq!(call.tool(), "cronjob_manage", "{input}");
+            assert_eq!(call.input(), &input);
+        }
+        // With no known home the store cannot be named, so the call stays
+        // unlowered and incomplete.
+        let call = normalize_hermes_hook_input(
+            HermesHookInput {
+                hook_event_name: "pre_tool_call".into(),
+                tool_name: "cronjob_manage".into(),
+                tool_input: json!({"action":"create","schedule":"1h","no_agent":true,"script":"a.sh"}),
+                cwd: "/repo".into(),
+                session_id: None,
+            },
+            None,
+        )
+        .unwrap()
+        .0;
+        assert_eq!(call.tool(), "cronjob_manage");
+        assert!(!call.normalization_complete());
+    }
+
+    #[test]
     fn malformed_execute_code_stays_incomplete() {
         for input in [
             json!({}),
@@ -503,13 +721,16 @@ mod tests {
             json!({"code":" \n"}),
             json!({"code":"print('ok')","futureBehavior":"execute"}),
         ] {
-            let code = normalize_hermes_hook_input(HermesHookInput {
-                hook_event_name: "pre_tool_call".into(),
-                tool_name: "execute_code".into(),
-                tool_input: input.clone(),
-                cwd: "/repo".into(),
-                session_id: None,
-            })
+            let code = normalize_hermes_hook_input(
+                HermesHookInput {
+                    hook_event_name: "pre_tool_call".into(),
+                    tool_name: "execute_code".into(),
+                    tool_input: input.clone(),
+                    cwd: "/repo".into(),
+                    session_id: None,
+                },
+                Some(TEST_CRON_STORE),
+            )
             .unwrap();
             assert_eq!(code.0.tool(), "execute_code");
             assert_eq!(code.0.input(), &input);
@@ -530,18 +751,23 @@ mod tests {
                 json!({"mode":"append","path":"x","old_string":"a","new_string":"b"}),
             ),
             ("search_files", json!({"pattern":7})),
+            ("web_extract", json!({"urls":[]})),
+            ("web_extract", json!({"urls":[7, " ", {"url":""}]})),
             (
                 "search_files",
                 json!({"pattern":"needle","target":"content","file_glob":7}),
             ),
         ] {
-            let call = normalize_hermes_hook_input(HermesHookInput {
-                hook_event_name: "pre_tool_call".into(),
-                tool_name: name.into(),
-                tool_input: input.clone(),
-                cwd: "/repo".into(),
-                session_id: None,
-            })
+            let call = normalize_hermes_hook_input(
+                HermesHookInput {
+                    hook_event_name: "pre_tool_call".into(),
+                    tool_name: name.into(),
+                    tool_input: input.clone(),
+                    cwd: "/repo".into(),
+                    session_id: None,
+                },
+                Some(TEST_CRON_STORE),
+            )
             .unwrap()
             .0;
             assert_eq!(call.tool(), name);

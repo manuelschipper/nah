@@ -2,26 +2,44 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use nah_proto::observation::{EnvObservation, ObservationFailure, Observed};
 
+use nah_proto::ctx::Platform;
+
 use super::ObservationFixture;
 
 impl ObservationFixture {
     /// The variable `name`: `Some(None)` when declared unset, `None` when
-    /// not declared.
+    /// not declared. A Windows host's environment names match without regard
+    /// to case, as `GetEnvironmentVariable` reads them for a live observation,
+    /// so there `userprofile` finds a declared `USERPROFILE`.
     pub fn declared_env(&self, name: &str) -> Option<Option<&str>> {
-        self.env.get(name).map(Option::as_deref)
+        self.declared_env_entry(name).map(Option::as_deref)
+    }
+
+    fn declared_env_entry(&self, name: &str) -> Option<&Option<String>> {
+        self.env.get(name).or_else(|| {
+            (self.platform == Platform::Windows)
+                .then(|| {
+                    self.env
+                        .iter()
+                        .find(|(declared, _)| declared.eq_ignore_ascii_case(name))
+                        .map(|(_, value)| value)
+                })
+                .flatten()
+        })
     }
 
     /// An omitted PATH or locale variable is unavailable; other omitted variables are unset.
     pub(super) fn observe_fixture_env(&self, name: &str) -> Observed<EnvObservation> {
+        let declared = self.declared_env_entry(name);
         if matches!(name, "PATH" | "LC_ALL" | "LC_CTYPE" | "LC_COLLATE" | "LANG")
-            && !self.env.contains_key(name)
+            && declared.is_none()
         {
             return Observed::Error {
                 error: ObservationFailure::Unavailable,
             };
         }
         Observed::Ok {
-            value: match self.env.get(name).and_then(Option::as_ref) {
+            value: match declared.and_then(Option::as_ref) {
                 Some(text) => EnvObservation::Value { text: text.clone() },
                 None => EnvObservation::Unset,
             },

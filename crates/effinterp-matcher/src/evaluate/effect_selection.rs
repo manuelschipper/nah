@@ -1,8 +1,8 @@
 use std::collections::BTreeMap;
 
 use effinterp_proto::{
-    Bindings, CoverageLevel, Domain, EffectId, EffectTarget, ExecutionNodeRef, ResourceExpr,
-    ResourceIdentity, ResourcePattern,
+    Bindings, CoverageLevel, Domain, EffectId, EffectTarget, ExecutionAssurance, ExecutionNodeRef,
+    ResourceExpr, ResourceIdentity, ResourcePattern,
 };
 
 use crate::query::{
@@ -219,6 +219,7 @@ impl Evaluator<'_> {
                 request_assurance: Some(effect.request_assurance),
                 condition: Some(&effect.condition),
                 execution_assurance: execution.map(|node| node.assurance),
+                process_table: execution.map(|node| node.process_table),
             },
             Some(effect.execution),
             self.bindings.get(&effect.execution),
@@ -264,12 +265,13 @@ impl Evaluator<'_> {
         };
         let execution_assurance = match (selector.execution_assurance, target.execution_assurance) {
             (None, _) => Truth::True,
+            (Some(ExecutionAssurance::Named), Some(actual)) => actual.names_program().into(),
             (Some(expected), Some(actual)) => (actual == expected).into(),
             (Some(_), None) => Truth::Unknown(vec![Unknown::ExecutionAssuranceUnavailable]),
         };
         let realm = match selector.realm {
             None => Truth::True,
-            Some(expected) => expected.matches(target.realm).into(),
+            Some(expected) => expected.test(target.realm, target.process_table),
         };
         let resource = self.match_resource_predicate(
             &selector.resource,

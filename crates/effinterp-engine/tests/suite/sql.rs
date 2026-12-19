@@ -77,6 +77,7 @@ fn render(expr: &ResourceExpr) -> String {
             | ResourceIdentity::BlockDevice { .. }
             | ResourceIdentity::CredentialStore { .. }
             | ResourceIdentity::HostSystem {}
+            | ResourceIdentity::RegistryKey { .. }
             | ResourceIdentity::KubernetesResource { .. }
             | ResourceIdentity::ManagedInfrastructure { .. } => {
                 effinterp_proto::display_identity(identity)

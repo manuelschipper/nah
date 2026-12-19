@@ -40,56 +40,62 @@ pub(super) fn descriptor_word(descriptor: Descriptor) -> Word {
     }
 }
 
-/// `/dev/fd/N` and `/proc/self/fd/N` name one of this shell's descriptors.
-/// `/proc/self/root` and `/proc/thread-self/root` are the root directory, so
-/// a descriptor path may follow them.
-pub(in crate::shell) fn descriptor_path(word: &Word, env: &ShellEnv) -> Option<Descriptor> {
-    let [WordPart::Literal(prefix), rest @ ..] = word.parts.as_slice() else {
-        return None;
-    };
-    let mut prefix = prefix.as_str();
-    while let Some(inner) = prefix
-        .strip_prefix("/proc/self/root")
-        .or_else(|| prefix.strip_prefix("/proc/thread-self/root"))
-        .filter(|inner| inner.starts_with('/'))
-    {
-        prefix = inner;
-    }
-    // `/proc/self/cwd` is the directory the opening command runs in, which is
-    // the shell's own when the shell knows it exactly.
-    if let Some(inner) = prefix
-        .strip_prefix("/proc/self/cwd")
-        .or_else(|| prefix.strip_prefix("/proc/thread-self/cwd"))
-        .filter(|inner| inner.starts_with('/'))
-        && let Some(ResourceExpr::Concrete {
-            identity: ResourceIdentity::FsPath { path: cwd },
-        }) = &env.cwd_resource
-        && !cwd.starts_with("/proc/")
-    {
-        let mut parts = vec![WordPart::Literal(format!(
-            "{}{inner}",
-            cwd.trim_end_matches('/')
-        ))];
-        parts.extend(rest.iter().cloned());
-        return descriptor_path(&Word::new(parts), env);
-    }
-    let number = prefix
-        .strip_prefix("/dev/fd/")
-        .or_else(|| prefix.strip_prefix("/proc/self/fd/"))
-        .or_else(|| prefix.strip_prefix("/proc/thread-self/fd/"))?;
+/// The shell descriptor a path word names: `/dev/fd/N`, `/dev/stdin` and
+/// their per-process spellings, as `crate::process_paths::named_descriptor`
+/// reads them. `proc_filesystem` says the host has `/proc`; there
+/// `/proc/self/cwd` is the directory the opening command runs in, the
+/// shell's own when the shell knows it exactly.
+pub(in crate::shell) fn descriptor_path(
+    word: &Word,
+    env: &ShellEnv,
+    proc_filesystem: bool,
+) -> Option<Descriptor> {
+    let (number, rest) = spelled_descriptor_number(word, env, proc_filesystem)?;
     let mut parts = Vec::new();
     if !number.is_empty() {
-        parts.push(WordPart::Literal(number.to_string()));
+        parts.push(WordPart::Literal(number));
     }
     parts.extend(rest.iter().cloned());
     word_descriptor(&Word::new(parts), env)
 }
 
+/// Whether a path word is spelled as a descriptor of its opener, even one
+/// whose number the shell cannot read (`/dev/fd/$fd`), as
+/// [`descriptor_path`] reads the spelling.
+pub(in crate::shell) fn spells_descriptor_path(
+    word: &Word,
+    env: &ShellEnv,
+    proc_filesystem: bool,
+) -> bool {
+    spelled_descriptor_number(word, env, proc_filesystem).is_some()
+}
+
+/// The text of the descriptor number a path word's literal start spells,
+/// and the parts of the word after it.
+fn spelled_descriptor_number<'a>(
+    word: &'a Word,
+    env: &ShellEnv,
+    proc_filesystem: bool,
+) -> Option<(String, &'a [WordPart])> {
+    let [WordPart::Literal(prefix), rest @ ..] = word.parts.as_slice() else {
+        return None;
+    };
+    let cwd = match &env.cwd_resource {
+        Some(ResourceExpr::Concrete {
+            identity: ResourceIdentity::FsPath { path: cwd },
+        }) if !cwd.starts_with("/proc/") => Some(cwd.as_str()),
+        _ => None,
+    };
+    let number = crate::process_paths::named_descriptor(prefix, cwd, proc_filesystem)?;
+    Some((number, rest))
+}
+
 /// Whether segment `at` of `/proc/$$/fd/N`, `/proc/$BASHPID/cwd`, and the
 /// like names the shell's own process, so the path is `/proc/self/...` for
-/// the command it runs: that command inherits the shell's descriptor table and
-/// working directory. Other `/proc/PID` entries (`environ`, `exe`, `cmdline`)
-/// differ between the shell and its command, so only these two stay aliased.
+/// the command it runs: that command inherits the shell's descriptor table,
+/// working directory and root. Other `/proc/PID` entries (`environ`, `exe`,
+/// `cmdline`) differ between the shell and its command, so only these three
+/// stay aliased.
 /// A command's own redirections change only its descriptor table, so its
 /// `/proc/$$/fd/N` stays the shell's descriptor and is left unresolved when
 /// one of them may redirect N.
@@ -106,7 +112,7 @@ pub(super) fn names_own_process_entry(tok: &WordTok, at: usize, env: &ShellEnv) 
     own && at == 1
         && matches!(&tok.segs[0], Seg::Literal { text, .. } if text == "/proc/")
         && matches!(tok.segs.get(2), Some(Seg::Literal { text, .. })
-        if ["/fd", "/cwd"].iter().any(|entry| {
+        if ["/fd", "/cwd", "/root"].iter().any(|entry| {
             text.strip_prefix(entry).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
                 && !(*entry == "/fd" && redirects_named_descriptor(tok, env))
         }))
@@ -134,22 +140,8 @@ pub(in crate::shell) fn redirected_file(
 /// A redirection target spelled only from text that no expansion changes:
 /// quoted text, or unquoted text without a glob, brace or tilde.
 pub(super) fn static_path_text(w: &WordTok) -> Option<String> {
-    let mut text = String::new();
-    for seg in &w.segs {
-        match seg {
-            Seg::Literal { text: part, quoted } => {
-                if !quoted
-                    && (part.contains(['*', '?', '[', '{'])
-                        || text.is_empty() && part.starts_with('~'))
-                {
-                    return None;
-                }
-                text.push_str(part);
-            }
-            _ => return None,
-        }
-    }
-    (!text.is_empty()).then_some(text)
+    crate::shell::fixed_literal_word_text(w, crate::shell::WordExpansions::COMMAND_WORD)
+        .filter(|text| !text.is_empty())
 }
 
 /// The descriptors a command's redirections change: each redirected number,
@@ -947,7 +939,7 @@ pub(super) fn copied_file_source(
     let gnu_install = install && (spelling != name || !apple);
     if !(converted
         .first()
-        .is_some_and(|head| crate::exec::established_program(&head.word))
+        .is_some_and(|head| crate::exec::established_program(&head.word, nest.os_dialect(builder)))
         && !env.functions.contains_key(spelling)
         && !env.aliases.contains_key(spelling)
         && !env.function_alternatives.contains_key(spelling)
@@ -1604,14 +1596,10 @@ impl Shell<'_> {
             flows[index].fd = fd;
             // `/dev/stdin`, `/dev/stdout` and `/dev/stderr` name the shell's
             // own standard descriptors, like `/dev/fd/0` through 2.
-            let path_descriptor = converted_target.as_ref().and_then(|target| {
-                descriptor_path(&target.word, env).or(match target.word.as_literal() {
-                    Some("/dev/stdin") => Some(Descriptor::Number(0)),
-                    Some("/dev/stdout") => Some(Descriptor::Number(1)),
-                    Some("/dev/stderr") => Some(Descriptor::Number(2)),
-                    _ => None,
-                })
-            });
+            let proc_filesystem = builder.proc_filesystem_here();
+            let path_descriptor = converted_target
+                .as_ref()
+                .and_then(|target| descriptor_path(&target.word, env, proc_filesystem));
             if path_descriptor.is_some() {
                 kind = RedirKind::Dup;
                 flows[index].role = crate::flow::RedirRole::Dup;
@@ -1897,12 +1885,16 @@ impl Shell<'_> {
                     .then(|| crate::paths::bound_shell_path(&converted.word, cwd))
                     .flatten()
                     .unwrap_or_else(|| {
-                        crate::paths::resolve_fs_word_with_cwd(&converted.word, cwd.cloned())
+                        crate::paths::resolve_fs_word_with_cwd_on_platform(
+                            &converted.word,
+                            cwd.cloned(),
+                            self.nest.path_platform,
+                        )
                     })
             };
             let cwd_alternatives = match env.cwd_resource.as_ref() {
                 Some(ResourceExpr::Union { alternatives })
-                    if crate::paths::fs_word_uses_cwd(&converted.word)
+                    if crate::paths::fs_word_uses_cwd(&converted.word, self.nest.path_platform)
                         && crate::paths::directory_alternatives(alternatives) =>
                 {
                     alternatives.as_slice()
@@ -2031,11 +2023,27 @@ impl Shell<'_> {
                             effinterp_proto::AttrValue::String("contents".into()),
                         );
                     }
+                    // A file named relative to a cwd whose path is unknown
+                    // keeps that spelling, as a model's operand does.
+                    if !separate_cwds
+                        && let Some(text) = converted.word.as_literal()
+                        && let Some(spelling) = builder.unknown_cwd_spelling(
+                            env.cwd_resource.as_ref(),
+                            env.cwd_node,
+                            self.nest.path_platform,
+                            text,
+                        )
+                    {
+                        attributes.insert(
+                            effinterp_proto::UNWALKED_SPELLING.to_string(),
+                            effinterp_proto::AttrValue::String(spelling),
+                        );
+                    }
                     let mut provenance = vec![node];
                     provenance.extend(observation.iter().copied());
                     provenance.extend(selection_node);
                     provenance.extend(&converted.assign_nodes);
-                    if crate::paths::fs_word_uses_cwd(&converted.word) {
+                    if crate::paths::fs_word_uses_cwd(&converted.word, self.nest.path_platform) {
                         provenance.extend(env.cwd_node);
                     }
                     let before = builder.effects_len();

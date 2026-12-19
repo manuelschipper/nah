@@ -105,8 +105,9 @@ pub(crate) enum Seg {
         name: String,
         quoted: bool,
     },
-    /// ${NAME[SUBSCRIPT]}: one element of array NAME. The subscript is
-    /// arithmetic, evaluated when the word expands.
+    /// ${NAME[SUBSCRIPT]}: one element of array NAME. The subscript, as
+    /// written, is arithmetic or an associative key, read when the word
+    /// expands.
     ArrayIndex {
         name: String,
         subscript: String,
@@ -145,18 +146,29 @@ pub(crate) enum Seg {
     },
 }
 
-/// The subscript of `[SUBSCRIPT]` when it can only be arithmetic over
-/// constants and variables: no nested subscript, quote, substitution or
-/// assignment.
-fn arithmetic_subscript(modifier: &str) -> Option<&str> {
+/// The subscript of `[SUBSCRIPT]` when reading the element runs and assigns
+/// nothing: arithmetic over constants and variables, or an associative key
+/// spelled from literal text, balanced quotes and parameter expansions. No
+/// nested subscript, backslash, command substitution, assignment or
+/// increment.
+fn element_subscript(modifier: &str) -> Option<&str> {
     let subscript = modifier.strip_prefix('[')?.strip_suffix(']')?;
+    let balanced = |quote: char| {
+        subscript
+            .chars()
+            .filter(|ch| *ch == quote)
+            .count()
+            .is_multiple_of(2)
+    };
     (!subscript.trim().is_empty()
         && !subscript.contains("$(")
         && !subscript.contains("++")
         && !subscript.contains("--")
+        && balanced('"')
+        && balanced('\'')
         && subscript
             .chars()
-            .all(|ch| ch.is_ascii_alphanumeric() || " _$#{}+-*/%()".contains(ch)))
+            .all(|ch| ch.is_ascii_alphanumeric() || " _$#{}+-*/%()\"'.:,@<>!~^|&?".contains(ch)))
     .then_some(subscript)
 }
 
@@ -248,6 +260,8 @@ pub(crate) enum Tok {
 
 pub(crate) struct LexOutput {
     pub toks: Vec<Tok>,
+    /// The `#` comments between tokens, each up to its line's end.
+    pub comments: Vec<ShellSpan>,
     /// Tokenization stopped here; `toks` covers only the source before it.
     pub error: Option<(String, u32)>,
 }
@@ -307,6 +321,7 @@ pub(super) fn is_name_char(ch: char) -> bool {
 pub(crate) fn lex(src: &str) -> LexOutput {
     let mut c = Cursor { src, pos: 0 };
     let mut toks = Vec::new();
+    let mut comments = Vec::new();
     let mut pending = Vec::new();
     let error = loop {
         loop {
@@ -334,6 +349,7 @@ pub(crate) fn lex(src: &str) -> LexOutput {
                 while c.peek().is_some_and(|ch| ch != '\n') {
                     c.bump();
                 }
+                comments.push(c.span_from(start));
             }
             ';' => {
                 if c.eat(";;&") {
@@ -447,7 +463,11 @@ pub(crate) fn lex(src: &str) -> LexOutput {
             },
         }
     };
-    LexOutput { toks, error }
+    LexOutput {
+        toks,
+        comments,
+        error,
+    }
 }
 
 fn lex_redirect(c: &mut Cursor, start: usize, fd: Option<u32>) -> Result<Tok, (String, u32)> {
@@ -1564,9 +1584,9 @@ fn braced_seg(inner: &str, quoted: bool) -> Seg {
             name: name.to_string(),
             quoted,
         },
-        m if !prefixed && arithmetic_subscript(m).is_some() => Seg::ArrayIndex {
+        m if !prefixed && element_subscript(m).is_some() => Seg::ArrayIndex {
             name: name.to_string(),
-            subscript: arithmetic_subscript(m).unwrap().to_string(),
+            subscript: element_subscript(m).unwrap().to_string(),
             quoted,
         },
         // Element 0 is the scalar, so `${NAME[0]:=WORD}` reads and assigns
@@ -2000,6 +2020,17 @@ mod tests {
             &words("${arr[$i+1]}")[0].segs[0],
             Seg::ArrayIndex { subscript, .. } if subscript == "$i+1"
         ));
+        // A quoted or punctuated associative key is one element too; an
+        // assignment in the subscript is not.
+        assert!(matches!(
+            &words(r#""${tools["$os"]}""#)[0].segs[0],
+            Seg::ArrayIndex { subscript, quoted: true, .. } if subscript == r#""$os""#
+        ));
+        assert!(matches!(
+            &words("${tools[linux.x64]}")[0].segs[0],
+            Seg::ArrayIndex { subscript, .. } if subscript == "linux.x64"
+        ));
+        assert!(matches!(&words("${arr[i=1]}")[0].segs[0], Seg::Special));
         assert!(matches!(
             &words("${#VAR}")[0].segs[0],
             Seg::Param {

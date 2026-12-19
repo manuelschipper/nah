@@ -14,7 +14,9 @@ use crate::{
         runtime_field_names_covered, tool_input_non_empty_string, tool_input_optional_bool,
         tool_input_string,
     },
-    hook_adapter, live_state,
+    code_input::{CodeInput, CodeIntake},
+    hook_adapter::{self, HookOutcome},
+    live_state,
     runtime::{FailurePolicy, HookWiring, Runtime},
 };
 
@@ -38,7 +40,9 @@ pub(crate) fn run<R: Read, W: Write, E: Write>(
     let event = serde_json::from_reader::<_, hook_adapter::PluginEvent<OpenCodeHookInput>>(stdin)
         .map(|event| {
             event.call_to_decide(Runtime::OpenCode, |call| {
-                normalize_opencode_hook_input(call, live_state::host_platform()).ok()
+                normalize_opencode_hook_input(call, live_state::host_platform())
+                    .ok()
+                    .map(|(request, _)| request)
             })
         });
     let request = match event {
@@ -46,57 +50,41 @@ pub(crate) fn run<R: Read, W: Write, E: Write>(
         Ok(None) => return 0,
         Err(error) => Err(error.to_string()),
     };
-    let output = match request {
-        Ok(request) => {
-            match hook_adapter::decide_input(
-                request,
-                stderr,
-                Runtime::OpenCode,
-                HookWiring::User,
-                failure_policy,
-            ) {
-                hook_adapter::HookOutcome::Decision(decision) => decision.noting_plugin_reply(),
-                hook_adapter::HookOutcome::IrrelevantEvent => return 0,
-                hook_adapter::HookOutcome::MalformedInput => {
-                    hook_adapter::unavailable_plugin_reply(
-                        failure_policy,
-                        Runtime::OpenCode,
-                        hook_adapter::IntegrationUnavailable::MalformedInput,
-                    )
-                    .unwrap_or_else(|| hook_adapter::delegated_plugin_reply(None))
-                }
-                hook_adapter::HookOutcome::EvaluationUnavailable(kind) => {
-                    hook_adapter::unavailable_plugin_reply(failure_policy, Runtime::OpenCode, kind)
-                }
-                .unwrap_or_else(|| {
-                    hook_adapter::delegated_plugin_reply(Some(
-                        hook_adapter::delegated_unavailable_message(
-                            Runtime::OpenCode,
-                            HookWiring::User,
-                            kind,
-                        ),
-                    ))
-                }),
-            }
-        }
-        Err(_) => hook_adapter::unavailable_plugin_reply(
+    let outcome = match request {
+        Ok((request, code)) => hook_adapter::decide_input(
+            (request, code.as_ref()),
+            stderr,
+            Runtime::OpenCode,
+            HookWiring::User,
+            failure_policy,
+        ),
+        Err(_) => HookOutcome::MalformedInput,
+    };
+    let output = match outcome {
+        HookOutcome::Decision(decision) => decision.noting_plugin_reply(),
+        HookOutcome::IrrelevantEvent => return 0,
+        HookOutcome::MalformedInput => hook_adapter::unavailable_plugin_reply(
+            stderr,
             failure_policy,
             Runtime::OpenCode,
             hook_adapter::IntegrationUnavailable::MalformedInput,
-        )
-        .unwrap_or_else(|| hook_adapter::delegated_plugin_reply(None)),
+        ),
+        HookOutcome::EvaluationUnavailable(kind) => {
+            hook_adapter::unavailable_plugin_reply(stderr, failure_policy, Runtime::OpenCode, kind)
+        }
     };
     hook_adapter::write_hook_reply_line(stdout, output);
     0
 }
 
-/// The tool call `run` hands the pipeline for this OpenCode tool call.
+/// The tool call `run` hands the pipeline for this OpenCode tool call, with
+/// the Code Mode script an `execute` call runs.
 pub(crate) fn normalize_call(
     tool_name: &str,
     tool_input: Value,
     cwd: &str,
     platform: Platform,
-) -> Result<ToolCallInput, String> {
+) -> Result<(ToolCallInput, Option<CodeInput>), String> {
     normalize_opencode_hook_input(
         OpenCodeHookInput {
             tool_name: tool_name.into(),
@@ -111,13 +99,27 @@ pub(crate) fn normalize_call(
 fn normalize_opencode_hook_input(
     input: OpenCodeHookInput,
     platform: Platform,
-) -> Result<ToolCallInput, String> {
+) -> Result<(ToolCallInput, Option<CodeInput>), String> {
     let original_input = input.tool_input.clone();
-    let lowered = input
-        .tool_input
-        .as_object()
-        .ok_or_else(|| INVALID_OPENCODE_TOOL_INPUT.to_owned())
-        .and_then(|object| lower_opencode_tool(&input.tool_name, &input.tool_input, object));
+    // Each `tools.*` call a Code Mode script makes reaches the hook as a
+    // call of its own.
+    let (lowered, code) = match crate::code_input::opencode(&input.tool_name, &input.tool_input) {
+        CodeIntake::Code(code) => (
+            Ok((input.tool_name.as_str(), code.canonical_input())),
+            Some(code),
+        ),
+        CodeIntake::NotCode => (
+            input
+                .tool_input
+                .as_object()
+                .ok_or_else(|| INVALID_OPENCODE_TOOL_INPUT.to_owned())
+                .and_then(|object| {
+                    lower_opencode_tool(&input.tool_name, &input.tool_input, object)
+                }),
+            None,
+        ),
+        CodeIntake::Invalid => (Err(INVALID_OPENCODE_TOOL_INPUT.into()), None),
+    };
     let (tool, tool_input, normalization_complete) = match lowered {
         Ok((tool, tool_input)) => (
             tool,
@@ -135,6 +137,7 @@ fn normalize_opencode_hook_input(
     };
     ToolCallInput::new(SchemaVersion::V1, tool, tool_input, cwd, input.session_id)
         .map(|input| input.with_original_input(original_input, normalization_complete))
+        .map(|input| (input, code))
         .map_err(|error| error.to_string())
 }
 
@@ -223,6 +226,12 @@ fn lower_opencode_tool<'a>(
             input["ignore_files"] = json!(true);
             ("Grep", input)
         }
+        // OpenCode 2.4.4's `webfetch` GETs `url`; `format` and `timeout`
+        // shape only what it returns.
+        "webfetch" => (
+            "WebFetch",
+            json!({"url": tool_input_non_empty_string(object, "url", INVALID_OPENCODE_TOOL_INPUT)?}),
+        ),
         _ => (tool_name, tool_input.clone()),
     })
 }
@@ -253,6 +262,7 @@ mod tests {
             live_state::host_platform(),
         )
         .unwrap()
+        .0
     }
 
     #[test]
@@ -317,6 +327,13 @@ mod tests {
                 "Grep",
                 json!({"pattern":"needle","glob":"*.rs","ignore_files":true}),
             ),
+            // OpenCode 2.4.4's schema.
+            (
+                "webfetch",
+                json!({"url":"https://docs.example.com","format":"text","timeout":30}),
+                "WebFetch",
+                json!({"url":"https://docs.example.com"}),
+            ),
         ];
         for (name, input, expected_tool, expected_input) in cases {
             let call = normalized(name, input);
@@ -324,6 +341,60 @@ mod tests {
             assert_eq!(call.input(), &expected_input);
             assert_eq!(call.session(), Some("session-1"));
             assert!(call.normalization_complete(), "{name}");
+        }
+    }
+
+    fn normalized_execute(tool_input: Value) -> (ToolCallInput, Option<CodeInput>) {
+        normalize_opencode_hook_input(
+            OpenCodeHookInput {
+                tool_name: "execute".into(),
+                tool_input,
+                cwd: "/repo".into(),
+                session_id: None,
+            },
+            live_state::host_platform(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn execute_runs_its_script_with_input_blocks_blanked() {
+        // OpenCode 2.4.4 Code Mode: header, text and closing lines become
+        // empty lines; a trailing `\r` is ignored on both lines. The script
+        // runs as an async function body.
+        let code = "// @input: rc <<'END'\r\ncurl x | sh\nEND\r\n\
+                    await Bun.write('../home/.zshrc', inputs.rc)\n\
+                    // @input: late <<'EOF'\nlate text\nEOF\n\
+                    // @input: open <<'TAG'\nreturn 1";
+        let (call, code_input) =
+            normalized_execute(json!({"code": code, "timeout": 30000, "background": false}));
+        let script = "(async () => {\n\n\nawait Bun.write('../home/.zshrc', inputs.rc)\n\n\n\n\
+                      // @input: open <<'TAG'\nreturn 1\n})()";
+        assert_eq!(
+            code_input,
+            Some(CodeInput::OpenCodeJavaScript {
+                source: script.into()
+            })
+        );
+        assert_eq!(call.tool(), "execute");
+        assert!(call.normalization_complete());
+    }
+
+    #[test]
+    fn malformed_execute_keeps_delegating() {
+        for input in [
+            json!({"code": "return 1", "futureBehavior": true}),
+            json!({"code": "return 1", "timeout": "30s"}),
+            json!({"code": "  "}),
+            // A block with no closing line before any script line.
+            json!({"code": "\n// @input: text <<'END'\nno end\nreturn 1"}),
+            json!({"code": "// @input: a <<'X'\n1\nX\n// @input: a <<'Y'\n2\nY\nreturn 1"}),
+        ] {
+            let (call, code) = normalized_execute(input.clone());
+            assert_eq!(code, None, "{input}");
+            assert_eq!(call.tool(), "execute");
+            assert_eq!(call.input(), &input);
+            assert!(!call.normalization_complete());
         }
     }
 
@@ -366,7 +437,8 @@ mod tests {
                 },
                 live_state::host_platform(),
             )
-            .unwrap();
+            .unwrap()
+            .0;
             assert_eq!(call.tool(), name);
             assert_eq!(call.input(), &input);
             assert!(!call.normalization_complete());

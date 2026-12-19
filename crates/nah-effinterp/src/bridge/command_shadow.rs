@@ -6,9 +6,11 @@ use effinterp_proto::{
     AttrValue, Effect, ObservationOutcome, PathFact, PathKind, Plan, ResourceExpr, ResourceIdentity,
 };
 use nah_proto::ctx::Platform;
-use nah_proto::labels::host_integrity::{PRIVILEGED_COMMANDS, privileged_command_path};
+use nah_proto::labels::host_integrity::{
+    PRIVILEGED_COMMANDS, WINDOWS_COMMAND_EXTENSIONS, privileged_command_path,
+};
 use nah_proto::labels::lexical_path::{PathIdentity, join_lexical_path, same_path};
-use nah_proto::labels::standard_executable_directory;
+use nah_proto::labels::spells_standard_program_directory;
 
 pub(super) const PATH_KEY: &str = "effinterp-privileged-command-path";
 
@@ -22,6 +24,20 @@ pub(super) fn privileged_command_rebindings(
         all_profile_writes_scanned,
         forwarding_options,
     )
+}
+
+/// Whether code a PowerShell profile runs defines a privileged command's
+/// name as a function, filter or alias. Every later PowerShell session then
+/// runs the definition where the user types the name, so any such
+/// definition counts, one that forwards to the program included.
+pub(super) fn powershell_profile_defines_privileged_command(source: &str) -> bool {
+    effinterp_engine::powershell_command_definitions(source).is_some_and(|names| {
+        names.iter().any(|name| {
+            PRIVILEGED_COMMANDS
+                .iter()
+                .any(|known| known.eq_ignore_ascii_case(name))
+        })
+    })
 }
 
 fn forwarding_options(command: &str, args: &[String], trailing_blank: bool) -> bool {
@@ -137,7 +153,12 @@ pub(super) fn shadowing_effects(
     path: &str,
     mut observe: impl FnMut(&str) -> ObservationOutcome,
 ) -> BTreeSet<usize> {
-    let directories = path.split(':').take(64).collect::<Vec<_>>();
+    let separator = if platform == Platform::Windows {
+        ';'
+    } else {
+        ':'
+    };
+    let directories = path.split(separator).take(64).collect::<Vec<_>>();
     plan.effects
         .iter()
         .enumerate()
@@ -164,9 +185,13 @@ pub(super) fn shadowing_effects(
             }
             let linked =
                 executable_link_target(plan, effect, path, &target, platform, &mut observe);
-            if linked.is_none()
-                && !leaves_executable(plan, effect, path, &target, platform, &mut observe)
-            {
+            let executable = if platform == Platform::Windows {
+                places_windows_file(effect)
+            } else {
+                linked.is_some()
+                    || leaves_executable(plan, effect, path, &target, platform, &mut observe)
+            };
+            if !executable {
                 return None;
             }
             shadows_system_command(
@@ -199,7 +224,7 @@ fn executable_link_target(
         return None;
     }
     let execution = &plan.execution_graph.nodes[effect.execution.0 as usize];
-    let source = effinterp_engine::ln_target(effect, execution, &|operand| {
+    let source = effinterp_engine::created_link_target(effect, execution, &|operand| {
         concrete_path(operand)
             .is_some_and(|operand| same_path(operand, path, platform))
             .then(|| effect.resource.clone())
@@ -223,10 +248,16 @@ fn shadows_system_command(
     identity: PathIdentity,
     observe: &mut impl FnMut(&str) -> ObservationOutcome,
 ) -> bool {
+    let windows = identity.platform() == Platform::Windows;
     let mut reached = false;
     for entry in directories {
         // A relative PATH entry depends on where the later shell starts.
-        if !entry.starts_with('/') {
+        let absolute = if windows {
+            nah_proto::ctx::AbsolutePath::new(Platform::Windows, *entry).is_ok()
+        } else {
+            entry.starts_with('/')
+        };
+        if !absolute {
             if !reached {
                 return false;
             }
@@ -236,12 +267,16 @@ fn shadows_system_command(
             reached = true;
             continue;
         }
-        if reached && !standard_executable_directory(entry.trim_end_matches('/'), identity) {
+        if reached && !spells_standard_program_directory(entry, identity) {
             continue;
         }
-        let candidate = join_lexical_path(entry, name, identity.platform());
-        match observe(&candidate) {
-            ObservationOutcome::Path(fact) if reached && fact.executable == Some(true) => {
+        let found = if windows {
+            windows_command_in(entry, name, observe)
+        } else {
+            posix_command_in(entry, name, identity, observe)
+        };
+        match found {
+            CommandInDirectory::Found(fact) if reached => {
                 // An alias of the same filesystem entry is the same command.
                 return fact
                     .followed
@@ -251,16 +286,92 @@ fn shadows_system_command(
                         !same_path(&system.path, &written.path, identity)
                     });
             }
-            ObservationOutcome::Path(fact)
-                if fact.executable == Some(false)
-                    || matches!(
-                        fact.kind,
-                        PathKind::Missing | PathKind::Directory | PathKind::Fifo | PathKind::Other
-                    ) => {}
-            _ => return false,
+            CommandInDirectory::Absent => {}
+            CommandInDirectory::Found(_) | CommandInDirectory::Unknown => return false,
         }
     }
     false
+}
+
+/// What a PATH directory holds under a command's name.
+enum CommandInDirectory {
+    /// A program a shell runs for the name.
+    Found(PathFact),
+    /// Nothing a shell would run for the name.
+    Absent,
+    /// The observation could not say.
+    Unknown,
+}
+
+/// The executable file named `name` in a POSIX PATH directory.
+fn posix_command_in(
+    entry: &str,
+    name: &str,
+    identity: PathIdentity,
+    observe: &mut impl FnMut(&str) -> ObservationOutcome,
+) -> CommandInDirectory {
+    match observe(&join_lexical_path(entry, name, identity.platform())) {
+        ObservationOutcome::Path(fact) if fact.executable == Some(true) => {
+            CommandInDirectory::Found(fact)
+        }
+        ObservationOutcome::Path(fact)
+            if fact.executable == Some(false)
+                || matches!(
+                    fact.kind,
+                    PathKind::Missing | PathKind::Directory | PathKind::Fifo | PathKind::Other
+                ) =>
+        {
+            CommandInDirectory::Absent
+        }
+        _ => CommandInDirectory::Unknown,
+    }
+}
+
+/// The file a Windows shell runs for `name` in a PATH directory: the name with
+/// one of [`WINDOWS_COMMAND_EXTENSIONS`], where any file counts, since
+/// Windows decides what runs by the extension. One found file settles it
+/// whatever the observation says of the others.
+fn windows_command_in(
+    entry: &str,
+    name: &str,
+    observe: &mut impl FnMut(&str) -> ObservationOutcome,
+) -> CommandInDirectory {
+    let mut unknown = false;
+    for extension in WINDOWS_COMMAND_EXTENSIONS {
+        let candidate = join_lexical_path(entry, &format!("{name}{extension}"), Platform::Windows);
+        match observe(&candidate) {
+            ObservationOutcome::Path(fact)
+                if fact.kind == PathKind::File
+                    || fact
+                        .followed
+                        .known()
+                        .is_some_and(|target| target.kind.known() == Some(&PathKind::File)) =>
+            {
+                return CommandInDirectory::Found(fact);
+            }
+            ObservationOutcome::Path(fact)
+                if matches!(fact.kind, PathKind::Missing | PathKind::Directory) => {}
+            _ => unknown = true,
+        }
+    }
+    if unknown {
+        CommandInDirectory::Unknown
+    } else {
+        CommandInDirectory::Absent
+    }
+}
+
+/// Whether an effect places a file at its path on Windows. Windows runs a
+/// file by its name's extension, which `privileged_command_path` already
+/// required, and has no execution permission: a write, or a create of a file
+/// or link, leaves a program there, while a metadata change (`icacls`) or a
+/// new directory does not.
+fn places_windows_file(effect: &Effect) -> bool {
+    match effect.operation.as_str() {
+        "filesystem.write" => true,
+        "filesystem.create" => effect.attributes.get("directory") != Some(&AttrValue::Bool(true)),
+        _ => false,
+    }
 }
 
 fn leaves_executable(

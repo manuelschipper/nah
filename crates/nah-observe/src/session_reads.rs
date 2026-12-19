@@ -9,7 +9,7 @@ use std::collections::BTreeSet;
 use std::io;
 use std::path::Path;
 use std::process::Command;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use nah_proto::effinterp_proto::content_digest;
 
@@ -72,34 +72,49 @@ pub fn modified_ns(path: &str) -> Option<u128> {
 
 /// Whether `git check-ignore` run in `folder` says Git ignores `path`;
 /// `None` when Git could not be run.
-pub fn git_check_ignore(folder: &str, path: &str, deadline: Instant) -> Option<bool> {
-    git_status(folder, &["check-ignore", "-q", "--", path], deadline)
+pub fn git_check_ignore(folder: &str, path: &str, wait: SessionReadWait) -> Option<bool> {
+    git_status(folder, &["check-ignore", "-q", "--", path], wait)
 }
 
 /// Whether the index of the work tree at `worktree` tracks `path`; `None`
 /// when Git could not be run.
-pub fn git_tracked(worktree: &str, path: &str, deadline: Instant) -> Option<bool> {
-    git_status(
-        worktree,
-        &["ls-files", "--error-unmatch", "--", path],
-        deadline,
-    )
+pub fn git_tracked(worktree: &str, path: &str, wait: SessionReadWait) -> Option<bool> {
+    git_status(worktree, &["ls-files", "--error-unmatch", "--", path], wait)
 }
 
-fn wait(deadline: Instant) -> GitWait {
-    GitWait {
-        per_spawn: GIT_TIMEOUT,
-        deadline: Some(deadline),
+/// How long a session read waits for each subprocess it starts (Git, `ps`,
+/// `crontab`): a per-subprocess timeout, cut short at the session check's
+/// deadline.
+#[derive(Clone, Copy, Debug)]
+pub struct SessionReadWait(GitWait);
+
+impl SessionReadWait {
+    /// The shipped per-subprocess timeout, ending at `deadline`.
+    pub fn until(deadline: Instant) -> Self {
+        Self(GitWait {
+            per_spawn: GIT_TIMEOUT,
+            deadline: Some(deadline),
+        })
+    }
+
+    /// This wait with each subprocess given `per_spawn`, still ending at the
+    /// deadline. A debug hook a test harness runs on a loaded host passes
+    /// [`crate::TEST_GIT_TIMEOUT`].
+    pub fn with_per_spawn(self, per_spawn: Duration) -> Self {
+        Self(GitWait {
+            per_spawn,
+            ..self.0
+        })
     }
 }
 
-fn git_status(folder: &str, args: &[&str], deadline: Instant) -> Option<bool> {
+fn git_status(folder: &str, args: &[&str], wait: SessionReadWait) -> Option<bool> {
     let (status, _) = git_exit_and_output(
         Path::new("git"),
         folder,
         args,
         MAX_SESSION_FILE_BYTES,
-        wait(deadline),
+        wait.0,
         &[],
     )
     .ok()?;
@@ -114,7 +129,7 @@ pub fn index_holds_label(
     worktree: &str,
     path: &str,
     label_digests: &BTreeSet<String>,
-    deadline: Instant,
+    wait: SessionReadWait,
 ) -> bool {
     let Some(relative) = path
         .strip_prefix(worktree)
@@ -128,7 +143,7 @@ pub fn index_holds_label(
             worktree,
             args,
             MAX_SESSION_FILE_BYTES,
-            wait(deadline),
+            wait.0,
             input,
         )
         .ok()?;
@@ -167,14 +182,14 @@ pub fn index_holds_label(
 
 /// The command lines of the running processes; `None` when `ps` could not
 /// list them.
-pub fn running_commands(deadline: Instant) -> Option<String> {
+pub fn running_commands(wait: SessionReadWait) -> Option<String> {
     let mut command = Command::new("ps");
     command.args(["-axww", "-o", "command="]);
     let (status, bytes) = command_exit_and_output(
         Path::new("ps"),
         command,
         MAX_SESSION_FILE_BYTES,
-        wait(deadline),
+        wait.0,
         &[],
     )
     .ok()?;
@@ -183,14 +198,14 @@ pub fn running_commands(deadline: Instant) -> Option<String> {
 
 /// The user's crontab as `crontab -l` prints it, empty for none; `None`
 /// when `crontab` could not be run.
-pub fn crontab(deadline: Instant) -> Option<String> {
+pub fn crontab(wait: SessionReadWait) -> Option<String> {
     let mut command = Command::new("crontab");
     command.arg("-l");
     let (_, bytes) = command_exit_and_output(
         Path::new("crontab"),
         command,
         MAX_SESSION_FILE_BYTES,
-        wait(deadline),
+        wait.0,
         &[],
     )
     .ok()?;

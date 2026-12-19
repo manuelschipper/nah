@@ -46,6 +46,21 @@ impl ShellParser<'_> {
                 _ => break,
             }
         }
+        self.nest_if_arms(group, cond, bodies, elifs, otherwise)
+    }
+
+    /// The `if` item: `cond`, then the arms nested from the inside out so
+    /// each `elif` test is exclusive with the bodies before it only. `bodies`
+    /// holds one body per test, the first condition's and then each of
+    /// `elifs`, whose entries pair a test with the offset of its `elif`.
+    pub(super) fn nest_if_arms(
+        &self,
+        group: u32,
+        cond: Vec<ShellItem>,
+        mut bodies: Vec<Vec<ShellItem>>,
+        mut elifs: Vec<(u32, Vec<ShellItem>)>,
+        mut otherwise: Option<Vec<ShellItem>>,
+    ) -> ShellItem {
         let mut nested: Option<ShellItem> = None;
         while let Some(body) = bodies.pop() {
             let mut arms = vec![body];

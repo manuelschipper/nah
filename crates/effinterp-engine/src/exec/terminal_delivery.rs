@@ -43,7 +43,12 @@ pub(super) fn terminal_carrier(
     command: &str,
     arg0: ProvenanceRef,
 ) -> bool {
-    if command != "herdr" || !ctx.argv.first().is_some_and(established_program) {
+    if command != "herdr"
+        || !ctx
+            .argv
+            .first()
+            .is_some_and(|word| established_program(word, ctx.os_dialect(builder)))
+    {
         return false;
     }
     let mut unknown = Vec::new();
@@ -452,7 +457,11 @@ pub(crate) fn terminal_delivery(
     arg0: ProvenanceRef,
 ) {
     let mut unknown = Vec::new();
-    let selected = if ctx.argv.first().is_some_and(established_program) {
+    let selected = if ctx
+        .argv
+        .first()
+        .is_some_and(|word| established_program(word, ctx.os_dialect(builder)))
+    {
         tmux_terminal_payload(ctx.argv, &mut unknown)
     } else {
         Err("the executable is not the installed multiplexer")

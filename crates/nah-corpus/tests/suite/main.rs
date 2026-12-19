@@ -6,6 +6,7 @@
 // one module with `cargo test -p nah-corpus --test suite <module>::`.
 
 // These tests use Unix shell and Git fixtures with Nah's real hook.
+mod created_links;
 #[cfg(unix)]
 mod false_block_rate;
 mod guard_floor;
@@ -18,4 +19,6 @@ mod machine_wide_folders;
 mod pytest_collection;
 #[cfg(unix)]
 mod session_replay;
+mod stale_script_launch;
 mod unread_step_invariant;
+mod windows_coverage;

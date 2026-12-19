@@ -251,21 +251,52 @@ impl PlanBuilder {
     /// Whether two effects name the same argument of the same invocation and
     /// share all other provenance. A filesystem argument also records the cwd
     /// that anchored it; that ancestry does not make it a different selector.
+    /// Nor does the evidence of following a link the call made
+    /// ([`Self::argument_provenance`]): the read of `sh out/run` beneath a
+    /// made link follows it while the interpreter's code execution names no
+    /// path to follow, yet both are the one script operand.
     pub(crate) fn effects_share_argument(&self, left: usize, right: usize) -> bool {
-        let left = &self.effects[left];
-        let right = &self.effects[right];
-        left.execution == right.execution
-            && left.provenance.len() == right.provenance.len()
-            && left.provenance.iter().zip(&right.provenance).all(|(a, b)| {
-                a == b
-                    || matches!(
-                        (&self.provenance[a.0 as usize].kind, &self.provenance[b.0 as usize].kind),
-                        (ProvenanceKind::Argument { index: a }, ProvenanceKind::Argument { index: b })
-                            if a == b
-                    ) && self.argument_owner(*a).is_some_and(|owner| {
-                        self.argument_owner(*b) == Some(owner)
-                    })
+        let (left_effect, right_effect) = (&self.effects[left], &self.effects[right]);
+        if left_effect.execution != right_effect.execution {
+            return false;
+        }
+        let left = self.argument_provenance(&left_effect.provenance);
+        let right = self.argument_provenance(&right_effect.provenance);
+        left.len() == right.len() && left.iter().zip(&right).all(|(a, b)| {
+            a == b
+                || matches!(
+                    (&self.provenance[a.0 as usize].kind, &self.provenance[b.0 as usize].kind),
+                    (ProvenanceKind::Argument { index: a }, ProvenanceKind::Argument { index: b })
+                        if a == b
+                ) && self
+                    .argument_owner(*a)
+                    .is_some_and(|owner| self.argument_owner(*b) == Some(owner))
+        })
+    }
+
+    /// An effect's provenance without the evidence of following links the
+    /// call made: each followed-created-link model node
+    /// ([`crate::FOLLOWED_CREATED_LINK_MODEL`]) and the link creations it
+    /// cites. Effects of one operand follow such a link to different depths
+    /// (a read reaches the target's file, a code execution may name no path),
+    /// so that evidence says nothing about which operand they select.
+    fn argument_provenance(&self, provenance: &[ProvenanceRef]) -> Vec<ProvenanceRef> {
+        let followed = provenance
+            .iter()
+            .filter_map(|reference| {
+                let node = self.provenance.get(reference.0 as usize)?;
+                matches!(&node.kind, ProvenanceKind::ModelApplication { model }
+                    if model == crate::FOLLOWED_CREATED_LINK_MODEL
+                        || model == crate::UNBOUNDED_CREATED_LINK_MODEL)
+                .then_some((*reference, node.antecedents.as_slice()))
             })
+            .flat_map(|(model, cited)| std::iter::once(model).chain(cited.iter().copied()))
+            .collect::<std::collections::BTreeSet<_>>();
+        provenance
+            .iter()
+            .filter(|reference| !followed.contains(reference))
+            .copied()
+            .collect()
     }
 
     pub(crate) fn effect_has_argument(&self, effect: usize, argument: u32) -> bool {

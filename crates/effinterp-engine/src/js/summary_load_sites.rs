@@ -27,29 +27,35 @@ pub(super) struct LoadSites {
     gaps: Vec<(u32, bool)>,
 }
 
+/// The loader owner's classification of a summarized file. A summarized
+/// file is a source file, never `deno eval` code or a direct `eval`, so only
+/// a module-scope binding replaces `require` here (`require_shadowed`). The
+/// summary's bindings and its load sites both read this one classification.
+pub(super) fn summary_module_loads(
+    program: &Program<'_>,
+    semantic: &oxc_semantic::Semantic<'_>,
+    require_shadowed: bool,
+) -> JsModuleLoads {
+    module_load::collect_js_module_loads(
+        program,
+        semantic,
+        require_shadowed,
+        true,
+        &module_load::global_require_spans(semantic),
+        None,
+    )
+}
+
 impl LoadSites {
-    /// Every load in one file, by the loader owner's classification. A
-    /// summarized file is a source file, never `deno eval` code or a direct
-    /// `eval`, so only a module-scope binding replaces `require` here.
+    /// Every load in one file, by the loader owner's classification
+    /// ([`summary_module_loads`]).
     pub(super) fn collect(
         program: &Program<'_>,
-        semantic: &oxc_semantic::Semantic<'_>,
+        loads: &JsModuleLoads,
         dynamic_imports: &resolve::JsDynamicImportFacts,
     ) -> Self {
-        let require_shadowed = semantic
-            .scoping()
-            .get_root_binding("require".into())
-            .is_some();
-        let loads = module_load::collect_js_module_loads(
-            program,
-            semantic,
-            require_shadowed,
-            true,
-            &module_load::global_require_spans(semantic),
-            None,
-        );
         let mut walk = LoadSiteWalk {
-            loads: &loads,
+            loads,
             dynamic_imports,
             sites: LoadSites::default(),
             function_depth: 0,

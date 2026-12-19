@@ -11,6 +11,25 @@ use crate::guard_evaluation::QueryQualifier;
 use crate::registry::{GuardClause, GuardDefinition};
 use crate::shared_queries::bool_attr;
 
+/// Bounds host mutations through created links whose targets cannot be enumerated.
+pub(super) fn system_files_modify_unbounded_created_link() -> GuardDefinition {
+    GuardDefinition {
+        rule: "machine/system-files-modify",
+        guard: Guard::Machine,
+        replaces: Some("fs-system-tree"),
+        reason: "this would change files through a link with too many possible targets to check. It could damage system files and require restoring them from a backup",
+        domain: Domain::Filesystem,
+        gap_code: None,
+        clauses: vec![super::unbounded_created_link_clause(&[
+            "filesystem.create",
+            "filesystem.delete",
+            "filesystem.metadata",
+            "filesystem.move",
+            "filesystem.write",
+        ])],
+    }
+}
+
 /// The project-root reach shared with outside-workspace delete attribution.
 pub(crate) const PROJECT_DELETE_HOST_RULE: HostRule = HostRule {
     feasible_condition: true,
@@ -83,22 +102,23 @@ pub(super) fn home_folder_modify() -> GuardDefinition {
         domain: Domain::Filesystem,
         gap_code: None,
         clauses: vec![
-            recursive_tree_change_clause(destructive_tree_change(), PathRule::Home),
+            recursive_tree_change_clause(
+                destructive_tree_change(),
+                PathRule::Home {
+                    matched_entries_taken_whole: false,
+                },
+            ),
             // A glob of every entry deleted or emptied without recursing,
             // where every entry it matches holds no file: `rm -f
             // ~/Documents/*` empties a folder of files as `rm -rf` would.
-            {
-                let mut clause = filesystem_guard_clause(
-                    destructive_tree_change(),
-                    ReachEndpoint::Selected,
-                    false,
-                    PathRule::Home,
-                );
-                clause
-                    .qualifiers
-                    .push(QueryQualifier::MatchedEntriesTakenWhole);
-                clause
-            },
+            filesystem_guard_clause(
+                destructive_tree_change(),
+                ReachEndpoint::Selected,
+                false,
+                PathRule::Home {
+                    matched_entries_taken_whole: true,
+                },
+            ),
         ],
     }
 }
@@ -130,7 +150,9 @@ fn outside_tree_delete(rule: &'static str, under_home: bool) -> GuardDefinition 
             clause
                 .qualifiers
                 .push(QueryQualifier::BeyondIgnoredBuildOutput);
-            clause.qualifiers.push(QueryQualifier::BeyondFreshClone);
+            clause
+                .qualifiers
+                .push(QueryQualifier::BeyondFreshCloneOrCopy);
             clause
         }],
     }

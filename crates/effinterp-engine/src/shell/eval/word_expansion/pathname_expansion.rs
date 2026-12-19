@@ -2,11 +2,11 @@
 
 use crate::program_roles::{ProgramCapability, shell_has_capability};
 use effinterp_proto::{
-    BoundaryClass, BoundaryReason, Fact, ObservationOutcome, PathKind, ResourceExpr,
+    BoundaryClass, BoundaryReason, Fact, ObservationOutcome, PathKind, PathPlatform, ResourceExpr,
 };
 
 use crate::builder::{PlanBuilder, ScriptInterpreter};
-use crate::paths::join_cwd;
+use crate::paths::{join_cwd, shell_glob_path};
 use crate::shell::lex::ShellSpan;
 use crate::shell::shell_env::ShellEnv;
 use crate::shell::{Converted, Shell};
@@ -86,7 +86,7 @@ pub(in crate::shell::eval) fn dotglob_patterns(pattern: &str) -> Option<Vec<Stri
 /// `pattern` as `nocaseglob` matches it: each component with a wildcard,
 /// the ones bash matches against the names its directory holds, folded by
 /// `fold_case`; the others as spelled.
-fn fold_wildcard_components(pattern: &str) -> String {
+pub(in crate::shell::eval) fn fold_wildcard_components(pattern: &str) -> String {
     pattern
         .split('/')
         .map(|component| {
@@ -236,11 +236,24 @@ pub(super) fn leaves_glob_bracket_open(parts: &[WordPart]) -> bool {
 /// finite alternatives so each bound value retains its own wildcard syntax.
 /// Inside a pattern, all unquoted expansion bytes (including escapes and class
 /// delimiters) participate in that syntax, even without their own wildcard.
-pub(super) fn expand_unquoted_globs(parts: &mut [WordPart], in_pattern: bool) {
+pub(super) fn expand_unquoted_globs(
+    parts: &mut [WordPart],
+    in_pattern: bool,
+    platform: PathPlatform,
+) {
     for part in parts {
         match part {
             WordPart::Literal(value) if in_pattern || value.contains(['*', '?', '[']) => {
-                *part = WordPart::Glob(std::mem::take(value));
+                // An unquoted expansion's bytes participate in the shell's
+                // glob grammar. Git Bash treats every backslash in a Windows
+                // path fragment as a separator, including HOMEPATH and a
+                // relative fragment joined to a drive or MSYS mount.
+                let value = if platform == PathPlatform::Windows {
+                    value.replace('\\', "/")
+                } else {
+                    std::mem::take(value)
+                };
+                *part = WordPart::Glob(value);
             }
             // A descriptor number is one digit string: it never splits into
             // fields and holds no pattern character.
@@ -260,7 +273,7 @@ pub(super) fn expand_unquoted_globs(parts: &mut [WordPart], in_pattern: bool) {
             WordPart::Value(_) => *part = WordPart::Unknown,
             WordPart::Union(alternatives) => {
                 for alternative in alternatives {
-                    expand_unquoted_globs(&mut alternative.parts, in_pattern);
+                    expand_unquoted_globs(&mut alternative.parts, in_pattern, platform);
                 }
             }
             _ => {}
@@ -317,14 +330,17 @@ impl Shell<'_> {
             // Under `dotglob` the pattern stays one word here, and
             // `expand_words` reads it as the fields `dotglob_patterns` names.
             let spelled = match word.parts.as_slice() {
-                [WordPart::Glob(pattern)]
-                    if !env.dotglob || dotglob_patterns(pattern).is_some() =>
-                {
-                    Some(Word::new(vec![WordPart::Glob(if env.nocaseglob {
-                        fold_wildcard_components(pattern)
+                [WordPart::Glob(pattern)] => {
+                    let pattern = shell_glob_path(pattern, self.nest.path_platform);
+                    if env.dotglob && dotglob_patterns(&pattern).is_none() {
+                        None
                     } else {
-                        pattern.clone()
-                    })]))
+                        Some(Word::new(vec![WordPart::Glob(if env.nocaseglob {
+                            fold_wildcard_components(&pattern)
+                        } else {
+                            pattern.into_owned()
+                        })]))
+                    }
                 }
                 _ => None,
             };
@@ -367,7 +383,9 @@ impl Shell<'_> {
                     .into_iter()
                     .flat_map(|converted| {
                         let patterns = match converted.word.parts.as_slice() {
-                            [WordPart::Glob(pattern)] => dotglob_patterns(pattern),
+                            [WordPart::Glob(pattern)] => {
+                                dotglob_patterns(&shell_glob_path(pattern, self.nest.path_platform))
+                            }
                             _ => None,
                         };
                         match patterns {

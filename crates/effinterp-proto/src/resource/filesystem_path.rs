@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 
 use super::{ResourceExpr, ResourceIdentity};
 
@@ -10,6 +11,15 @@ use super::{ResourceExpr, ResourceIdentity};
 pub enum PathPlatform {
     Posix,
     Windows,
+}
+
+/// The lexical spelling used when comparing paths on `platform`.
+/// Windows comparisons fold ASCII case and accept either directory separator.
+pub fn path_comparison_text(path: &str, platform: PathPlatform) -> Cow<'_, str> {
+    match platform {
+        PathPlatform::Posix => Cow::Borrowed(path),
+        PathPlatform::Windows => Cow::Owned(path.replace('\\', "/").to_ascii_lowercase()),
+    }
 }
 
 /// Compose filesystem segments and verbatim text before lexical normalization.
@@ -180,21 +190,59 @@ fn normal_posix_path(path: &str) -> bool {
                 .all(|segment| !matches!(segment, b"" | b"." | b".."))
 }
 
+/// Lexical segment kind for [`normalize_slash_path`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum SegmentKind {
+    Empty,
+    Dot,
+    DotDot,
+    Name,
+}
+
+/// Stack transition for one lexical segment.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum SegmentAction {
+    Ignore,
+    Pop,
+    Push,
+}
+
+/// Pure stack transition rule for [`normalize_slash_path`]:
+/// `root_depth` is `2` for UNC `//server/share` and `0` otherwise.
+const fn segment_action(
+    kind: SegmentKind,
+    depth: usize,
+    last_is_dotdot: bool,
+    absolute: bool,
+    root_depth: usize,
+) -> SegmentAction {
+    match kind {
+        SegmentKind::Empty | SegmentKind::Dot => SegmentAction::Ignore,
+        SegmentKind::DotDot if depth > root_depth && !last_is_dotdot => SegmentAction::Pop,
+        SegmentKind::DotDot if !absolute => SegmentAction::Push,
+        SegmentKind::DotDot => SegmentAction::Ignore,
+        SegmentKind::Name => SegmentAction::Push,
+    }
+}
+
 fn normalize_slash_path(path: &str, absolute: bool, prefix: &str) -> String {
     let mut segments: Vec<&str> = Vec::new();
     // The server and share form the UNC root, not traversable directories.
     let root_depth = if prefix == "//" { 2 } else { 0 };
     for segment in path.split('/') {
-        match segment {
-            "" | "." => {}
-            ".." if segments.len() > root_depth
-                && segments.last().is_some_and(|segment| *segment != "..") =>
-            {
+        let kind = match segment {
+            "" => SegmentKind::Empty,
+            "." => SegmentKind::Dot,
+            ".." => SegmentKind::DotDot,
+            _ => SegmentKind::Name,
+        };
+        let last_is_dotdot = segments.last().is_some_and(|last| *last == "..");
+        match segment_action(kind, segments.len(), last_is_dotdot, absolute, root_depth) {
+            SegmentAction::Ignore => {}
+            SegmentAction::Pop => {
                 segments.pop();
             }
-            ".." if !absolute => segments.push(segment),
-            ".." => {}
-            segment => segments.push(segment),
+            SegmentAction::Push => segments.push(segment),
         }
     }
     let body = segments.join("/");
@@ -208,6 +256,9 @@ fn normalize_slash_path(path: &str, absolute: bool, prefix: &str) -> String {
         (prefix, false, false) => format!("{prefix}{body}"),
     }
 }
+
+#[cfg(kani)]
+mod kani_proofs;
 
 /// Test whether the path is rooted in the given syntax without consulting the host.
 pub fn is_absolute_path(path: &str, platform: PathPlatform) -> bool {

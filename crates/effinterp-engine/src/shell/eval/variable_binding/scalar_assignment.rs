@@ -2,18 +2,19 @@
 
 use effinterp_proto::{BoundaryClass, BoundaryReason};
 
-use crate::builder::PlanBuilder;
+use crate::builder::{PlanBuilder, ScriptInterpreter};
 use crate::shell::lex::Seg;
 use crate::shell::saturation_memos::variable_saturation_key;
-use crate::shell::shell_env::ShellEnv;
+use crate::shell::shell_env::{ArrayValue, ShellEnv};
 use crate::shell::{CapturedName, Converted, Shell, literal_word_text, parse};
 use crate::word::{ShellFile, Word, WordPart};
 
 use super::super::word_expansion::field_splitting::printed_segment_or_nothing;
 use super::super::word_expansion::parameter_expansion::shell_sets_initial_value;
 use super::super::word_expansion::variable_expansion::variable_provenance_node;
+use super::array_assignment::bind_array_variable;
 use super::transparent_writes::record_transparent_write;
-use super::{bind_scalar_variable, captured_literal};
+use super::{bind_scalar_variable, captured_literal, settle_covering_branch_writes};
 
 impl Shell<'_> {
     /// A retained short-circuit condition preserves the assigned word for
@@ -47,6 +48,25 @@ impl Shell<'_> {
         if env.readonly.contains(&assign.name) {
             return;
         }
+        let conditional = conditional || env.readonly_unsure.contains(&assign.name);
+        // `NAME+=WORD` on an array: zsh appends an element, where bash
+        // extends element 0 (the append literal below).
+        if assign.append
+            && !env.vars.contains_key(&assign.name)
+            && env.arrays.contains_key(&assign.name)
+            && builder.script_interpreter() == ScriptInterpreter::Program("zsh")
+        {
+            bind_array_variable(
+                builder,
+                env,
+                assign.name.clone(),
+                vec![vec![converted]],
+                true,
+                conditional || guarded,
+                self.nest.limits.max_shell_words,
+            );
+            return;
+        }
         // A plain assignment copies the scalar before field splitting or
         // pathname expansion. Its next use selects from the original binding.
         if !assign.append
@@ -71,14 +91,21 @@ impl Shell<'_> {
             literal = captured_literal(&converted.word);
         }
         if assign.append {
-            literal = match (
-                env.vars.get(&assign.name).and_then(|entry| {
-                    entry
-                        .literal_in_condition(builder, &env.chain_held)
-                        .map(str::to_string)
-                }),
-                literal,
-            ) {
+            // bash appends to an array's element 0.
+            let previous = match env.vars.get(&assign.name) {
+                Some(entry) => entry
+                    .literal_in_condition(builder, &env.chain_held)
+                    .map(str::to_string),
+                None => env
+                    .arrays
+                    .get(&assign.name)
+                    .and_then(ArrayValue::definite)
+                    .and_then(|elements| match elements.first() {
+                        Some(first) => first.word.as_literal().map(str::to_string),
+                        None => Some(String::new()),
+                    }),
+            };
+            literal = match (previous, literal) {
                 (Some(prev), Some(next)) => Some(prev + &next),
                 _ => None,
             };
@@ -107,28 +134,7 @@ impl Shell<'_> {
                 .vars
                 .get(&assign.name)
                 .is_some_and(|entry| !entry.script_may_set && entry.value.as_deref() == Some(""));
-        let previous_word = env
-            .vars
-            .get(&assign.name)
-            .map(|entry| {
-                entry
-                    .word_in_condition(builder)
-                    .cloned()
-                    .unwrap_or_else(|| match &entry.value {
-                        Some(value) => Word::literal(value.clone()),
-                        // No definite value, but earlier conditional writes
-                        // left literal candidates. They are alternatives of
-                        // this name just as the unknown path is, so the union
-                        // this assignment extends must carry them; collapsing
-                        // them to `Unknown` drops every earlier branch.
-                        None => Word::new(vec![WordPart::Union(
-                            std::iter::once(Word::new(vec![WordPart::Unknown]))
-                                .chain(entry.may.iter().cloned().map(Word::literal))
-                                .collect(),
-                        )]),
-                    })
-            })
-            .unwrap_or_else(|| Word::new(vec![WordPart::Unknown]));
+        let previous_word = prior_scalar_word(builder, env, &assign.name);
         // A conditional or guarded write may not run, so a prior concealed
         // capture can still reach a later head; a definite write replaces it.
         let prior_capture = env
@@ -172,6 +178,12 @@ impl Shell<'_> {
                 converted.captured_name
             };
         if let Some(entry) = env.vars.get_mut(&assign.name) {
+            // `X=` or `X=" "` spells its value; `X=$Y` or `X=${Y:-}` takes
+            // one the walk may only have read (`VarEntry::spelled_by_call`).
+            entry.spelled_by_call = !conditional
+                && !guarded
+                && !assign.append
+                && literal_word_text(&assign.value).is_some();
             entry.captured_name = if preserves_lookup {
                 CapturedName::ObservedPathLookup
             } else {
@@ -224,6 +236,8 @@ impl Shell<'_> {
             }
             if !assign.append
                 && (self.nest.resolver.is_some()
+                    || matches!(converted.word.parts.as_slice(), [WordPart::Union(words)]
+                        if words.iter().any(|word| word.model_argument_choice))
                     || rejected_declaration && converted.word.as_literal().is_some())
                 && !converted
                     .word
@@ -232,27 +246,12 @@ impl Shell<'_> {
                     .any(|part| matches!(part, WordPart::Value(_)))
                 && (converted.word.as_literal().is_none() || conditional)
             {
-                let mut words = Vec::new();
-                if conditional {
-                    let previous = previous_word;
-                    if let [WordPart::Union(alternatives)] = previous.parts.as_slice() {
-                        words.extend(alternatives.clone());
-                    } else {
-                        words.push(previous);
-                    }
-                }
-                if !words.contains(&converted.word) {
-                    words.push(converted.word.clone());
-                }
-                if words.len() as u64 > self.nest.limits.max_value_cardinality {
-                    words = vec![Word::new(vec![WordPart::Unknown])];
-                    builder.note_saturated("max_value_cardinality");
-                }
-                entry.word = Some(if words.len() == 1 {
-                    words.remove(0)
-                } else {
-                    Word::new(vec![WordPart::Union(words)])
-                });
+                entry.word = Some(join_scalar_words(
+                    builder,
+                    conditional.then_some(previous_word),
+                    converted.word.clone(),
+                    self.nest.limits.max_value_cardinality,
+                ));
                 entry.word_condition = None;
             }
             let definite = !conditional && !guarded && !assign.append;
@@ -274,20 +273,7 @@ impl Shell<'_> {
             }
             // These recorded arms reach their ends and overwrite the incoming
             // value, so it is no longer an alternative of their literals.
-            if let Some(effinterp_proto::Condition::Atom { atom }) =
-                entry.branches.first().map(|branch| &branch.condition)
-                && entry.branches.len() == atom.arms as usize
-                && entry.branches.len() as u64 <= self.nest.limits.max_value_cardinality
-            {
-                entry.word = Some(Word::new(vec![WordPart::Union(
-                    entry
-                        .branches
-                        .iter()
-                        .map(|branch| Word::literal(&branch.value))
-                        .collect(),
-                )]));
-                entry.word_condition = None;
-            }
+            settle_covering_branch_writes(entry, self.nest.limits.max_value_cardinality);
             // A skip reads the observed empty inherited value. Keep that
             // alternative through expansion: adjacent text can make it a path.
             if prior_is_empty
@@ -331,6 +317,52 @@ impl Shell<'_> {
             env.unexported.remove(&assign.name);
             env.unexported_nodes.remove(&assign.name);
         }
+    }
+}
+
+/// Read the scalar value that a skipped write leaves in place.
+pub(super) fn prior_scalar_word(builder: &PlanBuilder, env: &ShellEnv, name: &str) -> Word {
+    let Some(entry) = env.vars.get(name) else {
+        return Word::new(vec![WordPart::Unknown]);
+    };
+    if let Some(word) = entry.word_in_condition(builder) {
+        return word.clone();
+    }
+    if let Some(value) = &entry.value {
+        return Word::literal(value);
+    }
+    Word::new(vec![WordPart::Union(
+        std::iter::once(Word::new(vec![WordPart::Unknown]))
+            .chain(entry.may.iter().map(Word::literal))
+            .collect(),
+    )])
+}
+
+/// A scalar write's finite values, including the incoming word when the write may be skipped.
+pub(super) fn join_scalar_words(
+    builder: &mut PlanBuilder,
+    previous: Option<Word>,
+    written: Word,
+    max_cardinality: u64,
+) -> Word {
+    let mut words = Vec::new();
+    for word in previous.into_iter().chain([written]) {
+        if let [WordPart::Union(alternatives)] = word.parts.as_slice() {
+            for alternative in alternatives {
+                Word::push_alternative(&mut words, alternative.clone());
+            }
+        } else {
+            Word::push_alternative(&mut words, word);
+        }
+    }
+    if words.len() as u64 > max_cardinality {
+        builder.note_saturated("max_value_cardinality");
+        return Word::new(vec![WordPart::Unknown]);
+    }
+    if words.len() == 1 {
+        words.pop().unwrap()
+    } else {
+        Word::new(vec![WordPart::Union(words)])
     }
 }
 

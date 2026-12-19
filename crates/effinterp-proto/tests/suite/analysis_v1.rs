@@ -168,6 +168,95 @@ fn source_subject_schema_keeps_language_dialects_closed() {
             "{language:?} {dialect:?}"
         );
     }
+
+    // Only JavaScript source runs with Bun's globals, in the schema as in
+    // `validate_subject`.
+    for (subject, valid) in [
+        (
+            json!({"kind": "source", "language": "js", "dialect": "js", "source": "x",
+                   "context": {"javascript_runtime": "bun"}}),
+            true,
+        ),
+        (
+            json!({"kind": "source", "language": "js", "dialect": "ts", "source": "x",
+                   "context": {"javascript_runtime": "node"}}),
+            true,
+        ),
+        (
+            json!({"kind": "source", "language": "python", "source": "x",
+                   "context": {"javascript_runtime": "bun"}}),
+            false,
+        ),
+        (
+            json!({"kind": "source", "language": "ruby", "source": "x",
+                   "context": {"javascript_runtime": "bun"}}),
+            false,
+        ),
+        (
+            json!({"kind": "shell", "source": "x", "context": {"javascript_runtime": "bun"}}),
+            false,
+        ),
+        (
+            json!({"kind": "exec", "argv": ["bun"], "context": {"javascript_runtime": "bun"}}),
+            false,
+        ),
+    ] {
+        let mut value = serde_json::to_value(&envelope).unwrap();
+        value["subjects"][0]["subject"] = subject.clone();
+        assert_eq!(validator.validate(&value).is_ok(), valid, "{subject}");
+        let decoded: effinterp_proto::Subject = serde_json::from_value(subject.clone()).unwrap();
+        assert_eq!(
+            effinterp_proto::validate_subject(&decoded).is_ok(),
+            valid,
+            "{subject}"
+        );
+    }
+
+    // Only native tool calls may set a non-literal `tool_path_expansion`.
+    for (subject, valid) in [
+        (
+            effinterp_proto::Subject::ToolCall {
+                call: effinterp_proto::ToolCall::FileRead(effinterp_proto::FileReadArgs {
+                    path: "~/a".into(),
+                    range: None,
+                }),
+                cwd: Some("/work".into()),
+                context: effinterp_proto::HostContext {
+                    tool_path_expansion: effinterp_proto::ToolPathExpansion::TildeNative,
+                    ..Default::default()
+                },
+            },
+            true,
+        ),
+        (
+            effinterp_proto::Subject::Shell {
+                source: "echo hi".into(),
+                cwd: None,
+                context: effinterp_proto::HostContext {
+                    tool_path_expansion: effinterp_proto::ToolPathExpansion::TildeSlash,
+                    ..Default::default()
+                },
+            },
+            false,
+        ),
+        (
+            effinterp_proto::Subject::Exec {
+                argv: vec!["cat".into(), "a".into()],
+                cwd: None,
+                context: effinterp_proto::HostContext {
+                    tool_path_expansion: effinterp_proto::ToolPathExpansion::TildeHermes,
+                    ..Default::default()
+                },
+            },
+            false,
+        ),
+    ] {
+        assert_eq!(
+            effinterp_proto::validate_subject(&subject).is_ok(),
+            valid,
+            "{subject:?}"
+        );
+    }
 }
 
 #[test]

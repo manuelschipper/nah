@@ -623,7 +623,7 @@ fn shell_deep_groups() {
 #[allow(clippy::disallowed_types)]
 fn analyze_on_hook_stack(source: String) -> Plan {
     std::thread::Builder::new()
-        .stack_size(8 * 1024 * 1024)
+        .stack_size(effinterp_engine::ANALYSIS_STACK_BYTES)
         .spawn(move || {
             analyze(Subject::Shell {
                 source,
@@ -634,6 +634,17 @@ fn analyze_on_hook_stack(source: String) -> Plan {
         .expect("spawn")
         .join()
         .expect("nest walk")
+}
+
+/// Analyze on the stack a hook analysis gets.
+#[allow(clippy::disallowed_types)]
+fn analyze_subject_on_hook_stack(subject: Subject) -> Plan {
+    std::thread::Builder::new()
+        .stack_size(effinterp_engine::ANALYSIS_STACK_BYTES)
+        .spawn(move || analyze(subject))
+        .expect("spawn")
+        .join()
+        .expect("analysis on the hook stack")
 }
 
 /// 129 nested groups used to be skipped at the parser's stack bound and the
@@ -764,7 +775,7 @@ fn shell_nest_past_parser_limit_keeps_the_inner_command() {
         let mut limits = effinterp_engine::default_limits();
         *limits.get_mut("max_analysis_steps").expect("steps limit") = steps;
         std::thread::Builder::new()
-            .stack_size(8 * 1024 * 1024)
+            .stack_size(effinterp_engine::ANALYSIS_STACK_BYTES)
             .spawn(move || {
                 Engine::with_limits(limits)
                     .expect("limits")
@@ -1055,11 +1066,12 @@ fn ruby_deep_right_nested_chains() {
     );
 }
 
-/// The pre-scan over-counts by design, so it must not mistake ordinary
-/// siblings for depth: a false boundary would drop the planted delete along
-/// with the rest of the source, and padding a file would hide its effects.
+/// The pre-scans over-count by design, so they must not mistake ordinary
+/// siblings for depth: a false boundary or nesting-limit refusal would drop
+/// the planted delete along with the rest of the source, and padding a file
+/// would hide its effects.
 #[test]
-fn long_flat_sources_stay_inside_the_walk_limit() {
+fn long_flat_sources_stay_inside_the_nesting_bounds() {
     let statements =
         "if (a) { f(x).g(y)[0]; } else if (b) { h(`${x}`, /[)]/); } else { k = c ? (1) : 2; }\n\
                       function m(p) { return p }\nclass K { a() {} b() {} }\n"
@@ -1067,6 +1079,12 @@ fn long_flat_sources_stay_inside_the_walk_limit() {
     let comparisons = format!("const a = [{}];\n", "x<1,".repeat(NEST));
     let classes: String = (0..NEST).map(|n| format!("class C{n} {{}}\n")).collect();
     let line_chain = format!("let s = 1{};\n", "\n+1".repeat(NEST - 32));
+    let rust_delete = "fn main() { let _ = std::fs::remove_file(\"/data\"); }\n";
+    let rust_supertraits = (0..FLAT / 8)
+        .map(|n| format!("T{n}<u8, Output = u8>"))
+        .collect::<Vec<_>>()
+        .join(" + ");
+    let go_delete = "package main\nimport \"os\"\nfunc main() { os.Remove(\"/data\") }\n";
     for (language, delete, padding) in [
         ("js", "require('fs').unlinkSync('/data');\n", statements),
         ("js", "require('fs').unlinkSync('/data');\n", comparisons),
@@ -1077,15 +1095,89 @@ fn long_flat_sources_stay_inside_the_walk_limit() {
             "File.delete('/data')\n",
             format!("a = [{}]\n", "x < 1, ".repeat(NEST)),
         ),
+        // Doc comments are attributes; or-patterns, range patterns and
+        // trait bounds are flat lists; each `if` arm nests one level.
+        (
+            "rust",
+            rust_delete,
+            format!(
+                "{}const DOCUMENTED: u8 = 1;\n",
+                "/// A documented constant.\n".repeat(FLAT)
+            ),
+        ),
+        (
+            "rust",
+            rust_delete,
+            format!(
+                "fn class(c: char) -> u8 {{ match c {{ {} => 1, _ => 0 }} }}\n",
+                "'a'..='b' | ".repeat(FLAT) + "'c'"
+            ),
+        ),
+        (
+            "rust",
+            rust_delete,
+            format!("trait Wide: {rust_supertraits} {{}}\n"),
+        ),
+        (
+            "rust",
+            rust_delete,
+            format!(
+                "fn arms(x: u8) {{ {}{{}} }}\n",
+                "if x == 1 && x != 2 {} else ".repeat(NEST)
+            ),
+        ),
+        (
+            "rust",
+            rust_delete,
+            format!(
+                "fn steps(a: bool) {{ {} }}\n",
+                "if a { f(); } ".repeat(FLAT)
+            ),
+        ),
+        (
+            "rust",
+            rust_delete,
+            format!("const TABLE: [i32; {FLAT}] = [{}];\n", "-1, ".repeat(FLAT)),
+        ),
+        // A comparison table is flat whatever its last comparison is: a
+        // `<` after an operand outside a type compares.
+        (
+            "rust",
+            rust_delete,
+            format!(
+                "fn table(x: i32) -> [bool; {}] {{ [{}x > 1] }}\n",
+                FLAT + 1,
+                "x < 1, ".repeat(FLAT)
+            ),
+        ),
+        (
+            "go",
+            go_delete,
+            format!(
+                "func arms(x int) {{\n{}{{}}\n}}\n",
+                "if x == 1 && x != 2 {} else ".repeat(NEST)
+            ),
+        ),
+        (
+            "go",
+            go_delete,
+            format!("func steps(x int) {{\n{}}}\n", "x = -x\n".repeat(FLAT / 4)),
+        ),
+        (
+            "go",
+            go_delete,
+            format!("var table = []int{{{}}}\n", "-1, ".repeat(FLAT)),
+        ),
     ] {
-        let plan = analyze(Subject::Source {
+        let subject = Subject::Source {
             dialect: (language == "js").then_some(SourceDialect::Js),
             language: language.into(),
             source: format!("{delete}{padding}"),
             cwd: Some("/w".into()),
             context: Default::default(),
-        });
+        };
         let head = &padding[..padding.len().min(24)];
+        let plan = analyze_subject_on_hook_stack(subject);
         assert!(has_delete(&plan, "/data"), "{head:?} dropped the delete");
         assert!(
             !plan.boundaries.iter().any(|b| {
@@ -1094,6 +1186,11 @@ fn long_flat_sources_stay_inside_the_walk_limit() {
                     .is_some_and(|detail| detail.contains("nesting exceeds the walk limit"))
             }),
             "{head:?} reached the walk limit"
+        );
+        assert_eq!(
+            plan.analysis.outcome,
+            effinterp_proto::AnalysisOutcome::Complete,
+            "{head:?} was refused"
         );
     }
 }

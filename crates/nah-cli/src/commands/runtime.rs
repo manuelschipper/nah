@@ -112,7 +112,6 @@ pub(crate) struct RuntimeMutation {
     subject: &'static str,
     path: PathBuf,
     follow_up: Option<&'static str>,
-    pub(super) coverage_notice: Option<&'static str>,
     failure_policy: Option<FailurePolicy>,
     pub(super) replaced_programs: Vec<String>,
 }
@@ -133,7 +132,6 @@ impl RuntimeMutation {
             subject,
             path,
             follow_up: if installed { follow_up } else { None },
-            coverage_notice: None,
             failure_policy: None,
             replaced_programs: Vec::new(),
         }
@@ -157,9 +155,6 @@ impl RuntimeMutation {
         if let Some(follow_up) = self.follow_up {
             lines.push(follow_up.to_owned());
         }
-        if let Some(notice) = self.coverage_notice {
-            lines.push(notice.to_owned());
-        }
         lines
     }
 
@@ -179,7 +174,6 @@ pub(crate) struct RuntimeEntry {
     pub(crate) previous_programs: Vec<String>,
     /// Present only when the machine's managed marker names this runtime.
     pub(crate) managed: Option<ManagedRuntimeStatus>,
-    pub(crate) coverage_notice: Option<&'static str>,
     /// Set only on a managed machine whose managed marker names the runtime.
     pub(crate) last_managed_decision: Option<LastManagedDecision>,
     /// Why a user-level Nah hook of this runtime never decides here, whatever
@@ -366,15 +360,6 @@ pub(crate) fn runtime_entry(runtime: Runtime, marker: Option<&ManagedMarker>) ->
         Ok(inspection) => (Ok(inspection.status), inspection.previous_programs),
         Err(error) => (Err(error), Vec::new()),
     };
-    let coverage_notice = if runtime == Runtime::Codex
-        && status
-            .as_ref()
-            .is_ok_and(|status| *status != RuntimeHookStatus::NotConfigured)
-    {
-        super::codex_installation::codex_coverage_notice(crate::live_state::host_platform())
-    } else {
-        None
-    };
     RuntimeEntry {
         runtime,
         name: runtime.display_name(),
@@ -382,7 +367,6 @@ pub(crate) fn runtime_entry(runtime: Runtime, marker: Option<&ManagedMarker>) ->
         status,
         previous_programs,
         managed: managed_runtime_status(runtime, marker),
-        coverage_notice,
         last_managed_decision: last_managed_decision(runtime, marker),
         user_wiring_ignored: user_wiring_ignored_reason(runtime, marker),
     }

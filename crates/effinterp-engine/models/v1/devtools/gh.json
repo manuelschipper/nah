@@ -42,7 +42,7 @@
         "kind": "fact_assertions",
         "name": "p18b/devtools/gh@v1",
         "path": "../../tests/fixtures/model_tranche/gh.json",
-        "digest": "blake3:2aa898c030520ad17eb06f13448da987ce99c2b1b650c47b21916b77938098d1"
+        "digest": "blake3:af891155df4585aa3212f84d8aa769a80b88276dd90bc8bcfc461422e630b919"
       }
     ],
     "negative_tests": [

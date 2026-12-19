@@ -56,10 +56,8 @@ fn install_runs_the_plugin_and_uninstall_preserves_other_plugins() {
     let installed_again = nah(home, &["hook", "opencode", "install"]);
     assert!(installed_again.status.success(), "{installed_again:?}");
     assert_eq!(std::fs::read(&plugin).unwrap(), first_bytes);
-    // A plugin installed before the prefix was `nah · ` is still ours, and
-    // install rewrites it.
-    let stale = source.replace("nah · ", "nah - ");
-    assert_ne!(stale, source);
+    // An older generated plugin with Nah's ownership markers is refreshed.
+    let stale = format!("{source}\n// Older generated source.\n");
     std::fs::write(&plugin, &stale).unwrap();
     let refreshed = nah(home, &["hook", "opencode", "install"]);
     assert!(refreshed.status.success(), "{refreshed:?}");
@@ -73,18 +71,10 @@ fn install_runs_the_plugin_and_uninstall_preserves_other_plugins() {
                 &plugin,
                 "read",
                 json!({"path":"src/lib.rs"}),
-                false
             ),
             Value::Null
         );
-        let blocked = run_plugin(
-            home,
-            &project,
-            &plugin,
-            "read",
-            json!({"path":".env"}),
-            false,
-        );
+        let blocked = run_plugin(home, &project, &plugin, "read", json!({"path":".env"}));
         assert!(blocked["error"].as_str().unwrap().starts_with("nah · "));
         let workdir = run_plugin(
             home,
@@ -92,7 +82,6 @@ fn install_runs_the_plugin_and_uninstall_preserves_other_plugins() {
             &plugin,
             "shell",
             json!({"command":"cat .env","workdir":"nested"}),
-            false,
         );
         assert!(workdir["error"].as_str().unwrap().starts_with("nah · "));
         assert_eq!(
@@ -102,7 +91,6 @@ fn install_runs_the_plugin_and_uninstall_preserves_other_plugins() {
                 &plugin,
                 "websearch",
                 json!({"query":"example"}),
-                false
             ),
             Value::Null
         );
@@ -136,7 +124,6 @@ fn run_plugin(
     plugin: &std::path::Path,
     tool_name: &str,
     tool_input: Value,
-    reject_notice: bool,
 ) -> Value {
     const HARNESS: &str = r#"
 import { pathToFileURL } from "node:url";
@@ -147,10 +134,7 @@ await mod.default.setup({
   tool: { hook: async (name, handler) => { if (name === "execute.before") hook = handler; } },
   session: {
     get: async () => ({ location: { directory: process.argv[2] } }),
-    synthetic: async (notice) => {
-      notices.push(notice);
-      if (process.argv[5] === "true") throw new Error("notice request failed");
-    },
+    synthetic: async (notice) => { notices.push(notice); },
   },
 });
 try {
@@ -173,7 +157,6 @@ try {
             project.to_str().unwrap(),
             tool_name,
             &tool_input.to_string(),
-            if reject_notice { "true" } else { "false" },
         ])
         .env("HOME", home)
         .env("USERPROFILE", home)
@@ -276,39 +259,20 @@ fn plugin_follows_the_failure_policy_when_the_adapter_is_unavailable() {
             );
         }
         std::fs::write(&plugin, source).unwrap();
-        for reject_notice in [false, true] {
-            let observed = run_plugin(
-                home,
-                &project,
-                &plugin,
-                "read",
-                json!({"path":"src/lib.rs"}),
-                reject_notice,
-            );
-            // Under fail-closed a hook that fails to answer blocks; under
-            // fail-open it delegates, as in 1.x, and so does a failure nah
-            // itself reports.
-            if fail_closed && name != "failed-delegate" {
-                assert_eq!(
-                    observed["error"], "nah · evaluation was incomplete; this call was blocked",
-                    "{name}: {observed}"
-                );
-                continue;
-            }
-            assert!(
-                observed.get("error").is_none(),
-                "notice failure must delegate: {fail_closed} {name}: {observed}"
-            );
-            let notices = observed["notices"].as_array().expect("failure notice");
-            assert_eq!(notices.len(), 1, "{name}: {observed}");
-            assert_eq!(notices[0]["sessionID"], "subagent-session");
-            // Only a failure nah reported has a record to look up; a nah
-            // that died or timed out recorded none.
+        let observed = run_plugin(
+            home,
+            &project,
+            &plugin,
+            "read",
+            json!({"path":"src/lib.rs"}),
+        );
+        if fail_closed && name != "failed-delegate" {
             assert_eq!(
-                notices[0]["text"].as_str().unwrap().contains("nah why"),
-                name == "failed-delegate",
+                observed["error"], "nah · evaluation was incomplete; this call was blocked",
                 "{name}: {observed}"
             );
+        } else {
+            assert!(observed.is_null(), "{fail_closed} {name}: {observed}");
         }
     }
 }

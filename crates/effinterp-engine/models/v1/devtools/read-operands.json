@@ -30,7 +30,7 @@
         "kind": "fact_assertions",
         "name": "p18b/devtools/read-operands@v1",
         "path": "../../tests/fixtures/model_tranche/read-operands.json",
-        "digest": "blake3:1f24eb68dafce00e8c2c8c39c9a242e6a7d1616bae5e685f4069cad2d1496de3"
+        "digest": "blake3:b5c851e6a3e5c1dc3165a0e47dcd9f13159cb9945288a1c0ab0c993aaee3891b"
       }
     ],
     "negative_tests": [

@@ -4,6 +4,8 @@
 use std::fs;
 use std::path::PathBuf;
 
+use super::effect_edits::restamp_edited_effects;
+
 use effinterp_proto::{
     CoverageLevel, DOMAINS, Domain, Operation, Plan, ResourceExpr, ResourceFamily,
     ResourceIdentity, ValidationError, canonical_json, from_plan_json, validate_effect_resource,
@@ -41,7 +43,7 @@ fn plan_with_target(operation: &str, resource: ResourceExpr) -> Plan {
     );
     plan.effects[1].operation = Operation::new(operation);
     plan.effects[1].resource = resource;
-    plan.stamp_effect_ids().unwrap();
+    restamp_edited_effects(&mut plan);
     plan
 }
 
@@ -200,7 +202,8 @@ fn tool_call_subjects_have_a_closed_typed_wire_shape() {
         serde_json::json!({"kind":"tool_call","tool":"file.edit","args":{"path":"x","old":"a","new":"b","count":0}}),
         serde_json::json!({"kind":"tool_call","tool":"fs.grep","args":{"pattern":"x","paths":[]}}),
         serde_json::json!({"kind":"tool_call","tool":"runtime.read","args":{"path":"x"}}),
-        serde_json::json!({"kind":"tool_call","tool":"file.write","args":{"path":"x"}}),
+        // A write may leave its bytes unstated; an append cannot.
+        serde_json::json!({"kind":"tool_call","tool":"file.write","args":{"path":"x","append":true}}),
         serde_json::json!({"kind":"tool_call","tool":"file.delete","args":{"path":""}}),
         serde_json::json!({"kind":"tool_call","tool":"file.delete","args":{"path":"x","recursive":true}}),
     ] {
@@ -250,7 +253,7 @@ fn unknown_tool_args_remain_opaque_and_subject_validation_is_semantic() {
 
 #[test]
 fn native_batch_edit_and_find_validate_their_complete_fields() {
-    use effinterp_proto::{Subject, ToolCall, TransferDirection};
+    use effinterp_proto::{Subject, ToolCall};
 
     let batch: Subject = serde_json::from_value(serde_json::json!({
         "kind": "tool_call",
@@ -296,10 +299,6 @@ fn native_batch_edit_and_find_validate_their_complete_fields() {
             "args":{"pattern":"*.rs","root":""}
         }),
         serde_json::json!({
-            "kind":"tool_call", "tool":"file.transfer",
-            "args":{"path":"/work/file","direction":"upload","remote":"https://example.invalid"}
-        }),
-        serde_json::json!({
             "kind":"tool_call", "tool":"mcp.call",
             "args":{"server":{"kind":"unknown"},"tool":"","arguments":{}}
         }),
@@ -314,18 +313,6 @@ fn native_batch_edit_and_find_validate_their_complete_fields() {
     ] {
         assert!(serde_json::from_value::<Subject>(invalid).is_err());
     }
-
-    let transfer: Subject = serde_json::from_value(serde_json::json!({
-        "kind": "tool_call",
-        "tool": "file.transfer",
-        "args": {"path":"/work/file","direction":"download"}
-    }))
-    .unwrap();
-    assert!(matches!(
-        transfer,
-        Subject::ToolCall { call: ToolCall::FileTransfer(args), .. }
-            if args.path == "/work/file" && args.direction == TransferDirection::Download
-    ));
 }
 
 #[test]
@@ -730,7 +717,7 @@ fn rejects_empty_concrete_identity() {
             path: String::new(),
         },
     };
-    plan.stamp_effect_ids().unwrap();
+    restamp_edited_effects(&mut plan);
     let errors = validate_plan(&plan).unwrap_err();
     assert!(
         errors
@@ -748,7 +735,7 @@ fn accepts_a_canonical_windows_unc_resource() {
             path: "//server/share/data".into(),
         },
     };
-    plan.stamp_effect_ids().unwrap();
+    restamp_edited_effects(&mut plan);
     assert!(validate_plan(&plan).is_ok());
 }
 
@@ -766,7 +753,7 @@ fn rejects_incompatible_operation_resource_family() {
             table: "users".into(),
         },
     };
-    plan.stamp_effect_ids().unwrap();
+    restamp_edited_effects(&mut plan);
     let errors = validate_plan(&plan).unwrap_err();
     assert!(errors.iter().any(|e| matches!(
         e,
@@ -979,7 +966,7 @@ fn rejects_forward_antecedent() {
 fn rejects_effect_in_uncovered_domain() {
     let mut plan = load("exec-rm-recursive.json");
     plan.effects[1].operation = effinterp_proto::Operation::new("database.write");
-    plan.stamp_effect_ids().unwrap();
+    restamp_edited_effects(&mut plan);
     let errors = validate_plan(&plan).unwrap_err();
     assert!(matches!(
         errors[0],
@@ -992,7 +979,7 @@ fn rejects_malformed_operation() {
     let mut plan = load("exec-rm-recursive.json");
     for bad in ["delete", "Filesystem.Delete", "filesystem..delete", ""] {
         plan.effects[1].operation = effinterp_proto::Operation::new(bad);
-        plan.stamp_effect_ids().unwrap();
+        restamp_edited_effects(&mut plan);
         let errors = validate_plan(&plan).unwrap_err();
         assert!(
             errors
@@ -1036,7 +1023,7 @@ fn rejects_effect_realm_different_from_execution_node() {
         runtime: "docker".to_string(),
         name: "worker".to_string(),
     };
-    plan.stamp_effect_ids().unwrap();
+    restamp_edited_effects(&mut plan);
     let errors = validate_plan(&plan).unwrap_err();
     assert!(
         errors
@@ -1075,11 +1062,53 @@ fn causal_edge(from: &str, to: &str, order: u32) -> effinterp_proto::CausalEdge 
     }
 }
 
+/// The resource interaction of `plan.effects[effect]`, copying its fields.
+fn interaction(
+    plan: &Plan,
+    effect: usize,
+    id: &str,
+    order: u32,
+) -> effinterp_proto::OccurrenceNode {
+    let owner = &plan.effects[effect];
+    effinterp_proto::OccurrenceNode {
+        id: effinterp_proto::OccurrenceId(id.to_string()),
+        occurrence: effinterp_proto::OccurrenceKind::ResourceInteraction {
+            effect: effinterp_proto::EffectRef(effect as u32),
+            operation: owner.operation.clone(),
+            resource: owner.resource.clone(),
+            attributes: owner.attributes.clone(),
+        },
+        execution: Some(owner.execution),
+        realm: owner.realm.clone(),
+        modality: owner.modality,
+        condition: owner.condition.clone(),
+        order,
+        cardinality: effinterp_proto::CausalCardinality::from_modality(owner.modality),
+        provenance: owner.provenance.clone(),
+    }
+}
+
+/// The fixture plan with this graph, completed with an interaction for each
+/// effect no supplied node names, appended after the supplied nodes.
 fn with_causality(
     edges: Vec<effinterp_proto::CausalEdge>,
-    nodes: Vec<effinterp_proto::OccurrenceNode>,
+    mut nodes: Vec<effinterp_proto::OccurrenceNode>,
 ) -> Plan {
     let mut plan = load("exec-rm-recursive.json");
+    for effect in 0..plan.effects.len() {
+        if !nodes
+            .iter()
+            .any(|node| node.occurrence.interaction_effect().map(|e| e.index()) == Some(effect))
+        {
+            let order = nodes.len() as u32;
+            nodes.push(interaction(
+                &plan,
+                effect,
+                &format!("occurrence:effect-{effect}"),
+                order,
+            ));
+        }
+    }
     plan.causality = effinterp_proto::Causality {
         graph: Some(effinterp_proto::CausalityGraph { nodes, edges }),
         coverage: effinterp_proto::CoverageClaim {
@@ -1237,18 +1266,10 @@ fn causal_reason_and_assurance_are_required_and_retained() {
 /// is rejected rather than read as a weaker claim.
 #[test]
 fn rejects_transfer_edge_without_resource_interaction_endpoints() {
+    let fixture = load("exec-rm-recursive.json");
     let mut edge = causal_edge("occurrence:a", "occurrence:b", 0);
     edge.reason = effinterp_proto::CausalReason::ResourceTransfer;
-    let mut source = occurrence("occurrence:a", 0);
-    source.occurrence = effinterp_proto::OccurrenceKind::ResourceInteraction {
-        operation: effinterp_proto::Operation::new("filesystem.read"),
-        resource: ResourceExpr::Concrete {
-            identity: ResourceIdentity::FsPath {
-                path: "/w/a.txt".into(),
-            },
-        },
-        attributes: Default::default(),
-    };
+    let source = interaction(&fixture, 0, "occurrence:a", 0);
     let port = occurrence("occurrence:b", 1);
     let plan = with_causality(vec![edge.clone()], vec![source.clone(), port]);
     let errors = validate_plan(&plan).unwrap_err();
@@ -1258,19 +1279,160 @@ fn rejects_transfer_edge_without_resource_interaction_endpoints() {
             .any(|e| matches!(e, ValidationError::CausalTransferEndpoint { edge: 0 }))
     );
 
-    let mut destination = source.clone();
-    destination.id = effinterp_proto::OccurrenceId("occurrence:b".to_string());
-    destination.order = 1;
-    destination.occurrence = effinterp_proto::OccurrenceKind::ResourceInteraction {
-        operation: effinterp_proto::Operation::new("filesystem.write"),
-        resource: ResourceExpr::Concrete {
-            identity: ResourceIdentity::FsPath {
-                path: "/w/b.txt".into(),
-            },
-        },
-        attributes: Default::default(),
-    };
+    let destination = interaction(&fixture, 1, "occurrence:b", 1);
     assert!(validate_plan(&with_causality(vec![edge], vec![source, destination])).is_ok());
+}
+
+/// Each causal resource interaction names the effect it is the occurrence
+/// of. The reference survives serialization and redaction, both directions
+/// look it up, and validation holds the relation partial and one-to-one: a
+/// dangling, repeated or disagreeing reference fails, and an effect may lack
+/// its interaction only where the graph is omitted or declares a node-limit
+/// loss.
+#[test]
+fn interactions_name_their_effects_one_to_one() {
+    use effinterp_proto::{
+        CAUSAL_GRAPH_LIMIT, EffectInteractions, EffectRef, OccurrenceKind, RedactedOccurrenceKind,
+        redact_plan, validate_redacted,
+    };
+    let plan = load("exec-rm-recursive.json");
+    validate_plan(&plan).unwrap();
+    let graph = plan.causality.graph.as_ref().unwrap();
+    let interactions = EffectInteractions::of_plan(&plan);
+    for effect in 0..plan.effects.len() {
+        let node = interactions.node(effect).unwrap();
+        assert_eq!(
+            node.occurrence.interaction_effect(),
+            Some(EffectRef(effect as u32))
+        );
+        assert!(std::ptr::eq(
+            node,
+            &graph.nodes[interactions.position(effect).unwrap()]
+        ));
+    }
+    assert_eq!(interactions.node(plan.effects.len()), None);
+    let [first, second] = [0, 1].map(|effect| interactions.position(effect).unwrap());
+
+    assert_eq!(from_plan_json(&canonical_json(&plan)).unwrap(), plan);
+    let mut json = serde_json::to_value(&plan).unwrap();
+    json["causality"]["graph"]["nodes"][second]
+        .as_object_mut()
+        .unwrap()
+        .remove("effect");
+    assert!(serde_json::from_value::<Plan>(json).is_err());
+    let redacted = redact_plan(&plan);
+    validate_redacted(&redacted).unwrap();
+    assert!(matches!(
+        redacted.causality.graph.as_ref().unwrap().nodes[second].occurrence,
+        RedactedOccurrenceKind::ResourceInteraction {
+            effect: EffectRef(1),
+            ..
+        }
+    ));
+
+    let rejected = |plan: &Plan| {
+        assert!(validate_redacted(&redact_plan(plan)).is_err());
+        validate_plan(plan).unwrap_err()
+    };
+    let name = |plan: &mut Plan, node: usize, to: u32| {
+        let OccurrenceKind::ResourceInteraction { effect, .. } =
+            &mut plan.causality.graph.as_mut().unwrap().nodes[node].occurrence
+        else {
+            unreachable!("an interaction")
+        };
+        *effect = EffectRef(to);
+    };
+    let mut dangling = plan.clone();
+    name(&mut dangling, second, 2);
+    assert_eq!(
+        rejected(&dangling),
+        [
+            ValidationError::CausalInteractionEffectDangling {
+                node: second,
+                effect: 2
+            },
+            ValidationError::CausalInteractionMissing { effect: 1 },
+        ]
+    );
+    let mut repeated = plan.clone();
+    name(&mut repeated, second, 0);
+    assert!(
+        rejected(&repeated).contains(&ValidationError::CausalInteractionEffectDuplicate {
+            node: second,
+            effect: 0
+        })
+    );
+    // Exchanged references keep the relation one-to-one, but each node now
+    // disagrees with the effect it names.
+    let mut exchanged = plan.clone();
+    name(&mut exchanged, first, 1);
+    name(&mut exchanged, second, 0);
+    assert_eq!(
+        rejected(&exchanged),
+        [
+            ValidationError::CausalInteractionEffectMismatch {
+                node: first,
+                effect: 1
+            },
+            ValidationError::CausalInteractionEffectMismatch {
+                node: second,
+                effect: 0
+            },
+        ]
+    );
+    let mut disagreeing = plan.clone();
+    disagreeing.causality.graph.as_mut().unwrap().nodes[second].provenance = Vec::new();
+    assert_eq!(
+        rejected(&disagreeing),
+        [ValidationError::CausalInteractionEffectMismatch {
+            node: second,
+            effect: 1
+        }]
+    );
+
+    // The second effect's interaction is gone: a complete graph is invalid,
+    // one that kept more nodes than its limit declares the loss, and a
+    // boundary alone (edge saturation names the same limit) does not.
+    let mut missing = plan.clone();
+    let graph = missing.causality.graph.as_mut().unwrap();
+    graph.nodes[second].occurrence = OccurrenceKind::Port {
+        port: effinterp_proto::Port::Value,
+    };
+    let mut boundary = occurrence("occurrence:saturated", graph.nodes.len() as u32);
+    boundary.occurrence = OccurrenceKind::Boundary {
+        reason: effinterp_proto::BoundaryReason::LIMIT_SATURATED,
+        limit: Some(CAUSAL_GRAPH_LIMIT.to_string()),
+        detail: None,
+    };
+    boundary.execution = None;
+    boundary.cardinality = effinterp_proto::CausalCardinality::WIDENED;
+    assert_eq!(
+        rejected(&missing),
+        [ValidationError::CausalInteractionMissing { effect: 1 }]
+    );
+    missing
+        .causality
+        .graph
+        .as_mut()
+        .unwrap()
+        .nodes
+        .push(boundary);
+    let node_count = missing.causality.graph.as_ref().unwrap().nodes.len() as u64;
+    for (max_nodes, declared) in [(node_count, false), (node_count - 1, true)] {
+        missing
+            .analysis
+            .limits
+            .insert("max_causal_nodes".into(), max_nodes);
+        assert_eq!(validate_plan(&missing).is_ok(), declared);
+        assert_eq!(validate_redacted(&redact_plan(&missing)).is_ok(), declared);
+    }
+    assert_eq!(EffectInteractions::of_plan(&missing).node(1), None);
+
+    let mut compact = plan.clone();
+    compact.causality.graph = None;
+    validate_plan(&compact).unwrap();
+    validate_redacted(&redact_plan(&compact)).unwrap();
+    assert_eq!(EffectInteractions::of_plan(&compact).node(0), None);
 }
 
 #[test]
@@ -1282,7 +1444,7 @@ fn unknown_operations_are_retained() {
             name: "FUTURE".into(),
         },
     };
-    plan.stamp_effect_ids().unwrap();
+    restamp_edited_effects(&mut plan);
     assert!(validate_plan(&plan).is_ok());
     let reparsed = from_plan_json(&canonical_json(&plan)).unwrap();
     assert_eq!(reparsed.effects[1].operation.0, "filesystem.future_op");
@@ -1372,6 +1534,72 @@ fn system_identity_operations_validate_without_accepting_other_families() {
     assert!(!Operation::new("system.service_stop").is_destructive());
 }
 
+/// A registry key or value is a `reg` resource of the system domain, never a
+/// filesystem path, and its key path is a run of names below its hive.
+#[test]
+fn registry_identities_validate_as_system_resources_with_well_formed_keys() {
+    use effinterp_proto::RegistryHive;
+    let run_value = |key: &str, value: Option<&str>| ResourceExpr::Concrete {
+        identity: ResourceIdentity::RegistryKey {
+            hive: RegistryHive::CurrentUser,
+            key: key.into(),
+            value: value.map(str::to_string),
+        },
+    };
+    let run = r"Software\Microsoft\Windows\CurrentVersion\Run";
+    for operation in ["system.registry_write", "system.registry_delete"] {
+        assert!(Operation::new(operation).is_destructive());
+        for resource in [
+            run_value(run, Some("Updater")),
+            run_value(run, Some("")),
+            run_value(run, None),
+            run_value("", Some("AtTheRoot")),
+            ResourceExpr::Unresolved {
+                family: ResourceFamily::new("reg"),
+            },
+        ] {
+            assert!(effect_resource_errors(operation, resource).is_empty());
+        }
+    }
+    assert!(
+        effect_resource_errors("filesystem.write", run_value(run, Some("Updater")))
+            .iter()
+            .any(|error| matches!(
+                error,
+                ValidationError::IncompatibleResourceFamily { identity, .. }
+                    if *identity == "registry-key"
+            ))
+    );
+    assert!(
+        !effect_resource_errors(
+            "system.registry_write",
+            ResourceExpr::Concrete {
+                identity: ResourceIdentity::FsPath {
+                    path: format!("C:/{run}")
+                }
+            }
+        )
+        .is_empty()
+    );
+    // The value name survives the wire, and a key-wide effect carries none.
+    let plan = plan_with_target("system.registry_write", run_value(run, Some("Updater")));
+    validate_plan(&plan).unwrap();
+    let text = canonical_json(&plan);
+    assert!(text.contains(r#""family": "registry_key""#));
+    assert!(text.contains(r#""hive": "current-user""#));
+    assert!(text.contains(r#""value": "Updater""#));
+    assert_eq!(from_plan_json(&text).unwrap(), plan);
+    let plan = plan_with_target("system.registry_delete", run_value(run, None));
+    assert_eq!(
+        serde_json::to_value(&plan.effects[1].resource).unwrap()["identity"].get("value"),
+        None
+    );
+    for malformed in [r"\Software", r"Software\", r"Software\\Run"] {
+        let plan = plan_with_target("system.registry_write", run_value(malformed, Some("X")));
+        assert!(validate_plan(&plan).is_err(), "{malformed}");
+    }
+}
+
 #[test]
 fn coverage_requires_explicit_nonempty_domain_requirements() {
     use effinterp_proto::{Coverage, CoverageClaim};
@@ -1451,7 +1679,7 @@ fn coverage_gaps_exactly_reference_each_domains_boundaries() {
     {
         node.realm = realm.clone();
     }
-    plan.stamp_effect_ids().unwrap();
+    restamp_edited_effects(&mut plan);
     validate_plan(&plan).unwrap();
     for domain in ["network", "dataflow", "network"] {
         plan.boundaries.push(Boundary {
@@ -1486,7 +1714,7 @@ fn coverage_gaps_exactly_reference_each_domains_boundaries() {
         level: CoverageLevel::Partial,
         gaps: vec![BoundaryRef(1)],
     };
-    plan.stamp_effect_ids().unwrap();
+    restamp_edited_effects(&mut plan);
     validate_plan(&plan).unwrap();
     assert!(plan.coverage.is_full(&filesystem));
     assert_eq!(from_plan_json(&canonical_json(&plan)).unwrap(), plan);
@@ -1519,7 +1747,7 @@ fn coverage_gaps_exactly_reference_each_domains_boundaries() {
     invalid.causality.coverage.gaps = vec![BoundaryRef(0)];
     assert!(validate_plan(&invalid).is_err());
     plan.coverage.0.get_mut(&network).unwrap().level = CoverageLevel::None;
-    plan.stamp_effect_ids().unwrap();
+    restamp_edited_effects(&mut plan);
     validate_plan(&plan).unwrap();
     assert!(serde_json::from_str::<CoverageClaim>(r#"{"level":"full","extra":true}"#).is_err());
     assert!(serde_json::from_str::<CoverageClaim>(r#""full""#).is_err());
@@ -1665,7 +1893,7 @@ fn effect_ids_reject_tampering_and_assign_duplicate_ordinals_across_nodes() {
     // Moving the third duplicate into the first node leaves its ordinal unchanged.
     plan.effects.last_mut().unwrap().execution = original.execution;
     assert_eq!(plan.expected_effect_ids().unwrap(), ids);
-    plan.stamp_effect_ids().unwrap();
+    restamp_edited_effects(&mut plan);
     plan.effects[0].id = plan.effects[1].id.clone();
     let errors = validate_plan(&plan).unwrap_err();
     assert!(errors.contains(&ValidationError::InvalidEffectId { effect: 0 }));

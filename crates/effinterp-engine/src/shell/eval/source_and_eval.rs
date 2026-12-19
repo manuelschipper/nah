@@ -15,9 +15,11 @@ use crate::flow::{BindEnd, Descriptor, FlowRef, FlowStage, PortBinding};
 use crate::models::StdinValue;
 use crate::nest::{SourceResolution, Transition};
 use crate::paths::{join_source_path, process_identity_with_cwd};
-use crate::shell::captured_file::substitution_capture;
+use crate::shell::captured_file::{process_substitution_capture, substitution_capture};
 use crate::shell::lex::{Seg, ShellSpan, Tok, WordTok};
+use crate::shell::name_tables::{NameTables, merge_name_tables};
 use crate::shell::parse::{ShellItem, ShellSimpleCommand};
+use crate::shell::positional_arguments::PositionalArguments;
 use crate::shell::saturation_memos::variable_saturation_key;
 use crate::shell::shell_env::ShellEnv;
 use crate::shell::{
@@ -37,6 +39,17 @@ use super::variable_binding::captured_literal;
 /// registered without an option table.
 fn zsh_builtin_operand(converted: &[Converted]) -> usize {
     1 + usize::from(converted.get(1).and_then(|arg| arg.word.as_literal()) == Some("--"))
+}
+
+fn positional_words_agree(
+    first: &Option<PositionalArguments>,
+    second: &Option<PositionalArguments>,
+) -> bool {
+    match (first, second) {
+        (Some(first), Some(second)) => first.same_words(second),
+        (None, None) => true,
+        _ => false,
+    }
 }
 
 impl Shell<'_> {
@@ -135,7 +148,7 @@ impl Shell<'_> {
         span: ShellSpan,
         body: impl FnOnce(&mut PlanBuilder, &mut ShellEnv) -> T,
     ) -> T {
-        let saved = args.map(|args| env.positional.replace(args));
+        let saved = args.map(|args| env.positional.replace(PositionalArguments::new(args)));
         let saved_revision = env.positional_discard_revision;
         env.positional_set_changed = Some(false);
         let result = body(builder, env);
@@ -198,7 +211,7 @@ impl Shell<'_> {
             });
         } else {
             // The child takes the caller's list; the caller's own stays as it was.
-            let caller = args.map(|args| env.positional.replace(args));
+            let caller = args.map(|args| env.positional.replace(PositionalArguments::new(args)));
             self.nested_shell_source(
                 builder,
                 env,
@@ -393,7 +406,24 @@ impl Shell<'_> {
                 }
             })
             .collect::<Option<Vec<_>>>();
-        let source = source_words.as_ref().map(|words| words.join(" "));
+        let source = source_words
+            .as_ref()
+            .map(|words| words.join(" "))
+            .or_else(|| {
+                let mut parts = Vec::new();
+                for (index, word) in converted[source_start..].iter().enumerate() {
+                    if index > 0 {
+                        parts.push(WordPart::Literal(" ".into()));
+                    }
+                    parts.extend(word.word.parts.iter().cloned());
+                }
+                let text = crate::shell::printed_pattern_script_text(
+                    &Word::new(parts),
+                    env.cwd.as_deref(),
+                )?;
+                authored = false;
+                Some(text)
+            });
         match source {
             Some(source) if !source.is_empty() => {
                 builder.declare_coverage(Domain::new("process"), CoverageLevel::Full);
@@ -403,23 +433,23 @@ impl Shell<'_> {
                 // (a dispatcher or non-literal head, a redirection, a command
                 // operator, or an alias-expanded head) keeps the fact.
                 let mut offset = 0;
-                for (word, text) in converted[source_start..]
-                    .iter()
-                    .zip(source_words.as_ref().unwrap())
-                {
-                    let len = text.len();
-                    let transformed = !observed_captures.contains(&word.span) && cmd.words.iter().any(|tok| {
-                        tok.span == word.span
-                            && matches!(tok.segs.as_slice(), [Seg::CommandSub { source, quoted, .. }]
-                                if substitution_hides_name(source, *quoted))
-                    });
-                    if transformed
-                        && !transform_is_pure_argument(env, &source, offset..offset + len)
-                    {
-                        self.emit_hidden_program_effect(builder, env, word.span, None);
-                        break;
+                if let Some(source_words) = source_words.as_ref() {
+                    for (word, text) in converted[source_start..].iter().zip(source_words) {
+                        let len = text.len();
+                        let transformed = !observed_captures.contains(&word.span)
+                            && cmd.words.iter().any(|tok| {
+                                tok.span == word.span
+                                    && matches!(tok.segs.as_slice(), [Seg::CommandSub { source, quoted, .. }]
+                                        if substitution_hides_name(source, *quoted))
+                            });
+                        if transformed
+                            && !transform_is_pure_argument(env, &source, offset..offset + len)
+                        {
+                            self.emit_hidden_program_effect(builder, env, word.span, None);
+                            break;
+                        }
+                        offset += len + 1;
                     }
-                    offset += len + 1;
                 }
                 self.nested_shell_source(
                     builder,
@@ -563,7 +593,7 @@ impl Shell<'_> {
         };
         // A `/dev/fd/N` operand reads whatever process substitution is open on N.
         let mut producers = target.producers.clone();
-        if let Some(producer) = descriptor_path(&target.word, env)
+        if let Some(producer) = descriptor_path(&target.word, env, builder.proc_filesystem_here())
             .and_then(|descriptor| descriptor_read_producer(env.redirections.iter(), descriptor))
             && !producers.contains(&producer)
         {
@@ -613,10 +643,13 @@ impl Shell<'_> {
         }
         // `source /dev/fd/N` reads the bytes `exec` left open on N; they are
         // this shell's own here-document, not a file admitted from the host.
-        if let Some(content) = descriptor_path(&target.word, env)
+        if let Some(content) = descriptor_path(&target.word, env, builder.proc_filesystem_here())
             .and_then(|descriptor| env.descriptors.get(&descriptor))
-            .and_then(|content| content.as_literal())
-            .map(str::to_string)
+            .and_then(|content| {
+                content.as_literal().map(str::to_string).or_else(|| {
+                    crate::shell::printed_pattern_script_text(content, env.cwd.as_deref())
+                })
+            })
         {
             self.source_recovered(
                 builder,
@@ -632,7 +665,7 @@ impl Shell<'_> {
         // The `cat` runs beside the rest of the command, so a write the
         // command makes to FILE after starting it, such as a prefix
         // assignment's, races its read: what is sourced is not known.
-        if descriptor_path(&target.word, env).is_some()
+        if descriptor_path(&target.word, env, builder.proc_filesystem_here()).is_some()
             && let Some(raw) = self
                 .source
                 .get(target.span.start as usize..target.span.end as usize)
@@ -642,7 +675,7 @@ impl Shell<'_> {
             && let [Seg::ProcSub { .. }] = word.segs.as_slice()
             && let Some(inner) = raw.strip_prefix("<(").and_then(|raw| raw.strip_suffix(')'))
             && let Some(mark) = target.expanded_writes
-            && let Some(capture) = substitution_capture(env, inner, mark)
+            && let Some(capture) = process_substitution_capture(env, inner, mark)
         {
             if capture.written_in(self.nest, builder, mark..builder.source_write_count()) {
                 builder.note_unpinned_source();
@@ -662,21 +695,27 @@ impl Shell<'_> {
         // piped or here-string bytes, or the file redirected to it, are the
         // sourced text.
         if (target.word.as_literal() == Some("/dev/stdin")
-            || descriptor_path(&target.word, env) == Some(Descriptor::Number(0)))
+            || descriptor_path(&target.word, env, builder.proc_filesystem_here())
+                == Some(Descriptor::Number(0)))
             && let Some((content, authorship)) = stdin.and_then(|stdin| {
-                stdin.script_text(self.nest, builder, |builder, file| {
-                    match self.nest.resolve_source_file(
-                        builder,
-                        file.as_literal()?,
-                        SourcePurpose::InvocationInput,
-                        "shell",
-                    ) {
-                        SourceResolution::Source { source, origin } => {
-                            Some((source, self.nest.source_authorship(&origin)))
+                stdin
+                    .script_text(self.nest, builder, |builder, file| {
+                        match self.nest.resolve_source_file(
+                            builder,
+                            file.as_literal()?,
+                            SourcePurpose::InvocationInput,
+                            "shell",
+                        ) {
+                            SourceResolution::Source { source, origin } => {
+                                Some((source, self.nest.source_authorship(&origin)))
+                            }
+                            _ => None,
                         }
-                        _ => None,
-                    }
-                })
+                    })
+                    .or_else(|| {
+                        crate::shell::printed_pattern_script_text(&stdin.word, env.cwd.as_deref())
+                            .map(|source| (source, SourceAuthorship::External))
+                    })
             })
         {
             self.source_recovered(
@@ -721,6 +760,7 @@ impl Shell<'_> {
             // source evidence without enabling the alternative search path.
             let Some(path) = crate::paths::join_relative_file(env.source_cwd.as_deref(), spec)
             else {
+                self.unknown_cwd_source_input(builder, env, target);
                 self.opaque_boundary(
                     builder,
                     BoundaryReason::UNRESOLVED_SOURCE,
@@ -750,48 +790,64 @@ impl Shell<'_> {
         }
         // A source operand without a slash is searched for; an empty one
         // names no file to search for.
-        let mut literal_path = literal_path;
+        let mut literal_paths = literal_path.map(|path| vec![path]);
+        let mut conditional = conditional;
+        let mut search_may_skip = false;
+        let mut unread_search_site = None;
         if let Some(spec) = target
             .word
             .as_literal()
             .filter(|spec| !spec.is_empty() && !spec.contains('/'))
         {
-            match self.searched_source(
+            let search = self.searched_source(
                 builder,
                 env,
                 converted[0].word.as_literal() == Some("source"),
                 spec,
-                literal_path.as_deref(),
+                literal_paths
+                    .as_ref()
+                    .and_then(|paths| paths.first())
+                    .map(String::as_str),
                 target.span,
-            ) {
-                Some(SearchedSource::Path(path)) => literal_path = Some(path),
-                Some(SearchedSource::Cwd) => {}
-                searched => {
-                    let mut input = self.nest.source_input(
-                        builder,
-                        spec,
-                        SourcePurpose::InvocationInput,
-                        effinterp_proto::ExecutionContent::Unobserved {
-                            reason: effinterp_proto::ExecutionInputReason::Ambiguous,
-                        },
-                        "shell",
-                    );
-                    input.selected = None;
-                    let first_boundary = builder.boundaries_len();
-                    self.nest.record_input_boundary(builder, spec, input);
-                    let site = self.span_node(builder, target.span);
-                    builder.anchor_source_boundaries(first_boundary, site);
+            );
+            if search.search_unread || search.files.is_empty() {
+                let mut input = self.nest.source_input(
+                    builder,
+                    spec,
+                    SourcePurpose::InvocationInput,
+                    effinterp_proto::ExecutionContent::Unobserved {
+                        reason: effinterp_proto::ExecutionInputReason::Ambiguous,
+                    },
+                    "shell",
+                );
+                input.selected = None;
+                let first_boundary = builder.boundaries_len();
+                self.nest.record_input_boundary(builder, spec, input);
+                let site = self.span_node(builder, target.span);
+                builder.anchor_source_boundaries(first_boundary, site);
+                // A file read from an unread PATH runs instead of the files
+                // the search names, which start from the caller's bindings:
+                // what it leaves is unknown after them, not before.
+                if search.files.is_empty() {
                     invalidate_unobserved_source_variables(env, site);
-                    // The file the search may take from an unread PATH stays
-                    // that boundary, and the cwd file it falls back to is
-                    // still read. A search with no fallback reads nothing.
-                    searched?;
+                } else {
+                    unread_search_site = Some(site);
                 }
             }
+            // The file a reading may take from an unread PATH stays that
+            // boundary, and every file another reading takes is still read,
+            // each only where its reading runs. A search that takes no file
+            // reads nothing.
+            if search.files.is_empty() {
+                return None;
+            }
+            conditional |= search.may_skip_files();
+            search_may_skip = search.may_skip_files();
+            literal_paths = Some(search.files);
         }
         let mut inventory_unavailable = false;
         let paths = if target.word.as_literal().is_some() {
-            literal_path.map(|path| vec![path])
+            literal_paths
         } else if self.nest.resolver.is_some() {
             crate::SourcePattern::from_word(&target.word, source_cwd.as_deref()).and_then(
                 |pattern| {
@@ -804,6 +860,9 @@ impl Shell<'_> {
             None
         };
         let Some(mut paths) = paths.filter(|paths| !paths.is_empty()) else {
+            if target.word.as_literal().is_some() {
+                self.unknown_cwd_source_input(builder, env, target);
+            }
             self.opaque_boundary(
                 builder,
                 BoundaryReason::UNRESOLVED_SOURCE,
@@ -818,6 +877,34 @@ impl Shell<'_> {
             invalidate_unobserved_source_variables(env, self.span_node(builder, target.span));
             return None;
         };
+        paths = paths
+            .into_iter()
+            .flat_map(|path| {
+                let Some(crate::builder::CreatedSourceAlternatives::Bounded {
+                    paths,
+                    incomplete,
+                    ..
+                }) = builder.created_source_alternatives(&path)
+                else {
+                    return vec![path];
+                };
+                if incomplete {
+                    let node = self.span_node(builder, target.span);
+                    self.opaque_boundary(
+                        builder,
+                        BoundaryReason::UNRESOLVED_SOURCE,
+                        BoundaryClass::Unresolved,
+                        "created link target unresolved in a source alternative",
+                        target.span,
+                    );
+                    unread_search_site = Some(node);
+                    search_may_skip = true;
+                    conditional = true;
+                    self.unfollowed_source_input(builder, &path, target.span);
+                }
+                paths
+            })
+            .collect();
         paths.sort();
         paths.dedup();
         if paths.len() as u64 > self.nest.limits.max_source_alternatives {
@@ -832,8 +919,7 @@ impl Shell<'_> {
             invalidate_unobserved_source_variables(env, self.span_node(builder, target.span));
             return None;
         }
-        let functions = env.functions.clone();
-        let mut candidate_functions = Vec::new();
+        let mut arm_names = SourceArmNames::new(env);
         // A merged operand can include paths that do not resolve to checkout files.
         // Even one admitted file is conditional when another value remains possible.
         fn has_union(word: &Word) -> bool {
@@ -841,9 +927,13 @@ impl Shell<'_> {
                 .iter()
                 .any(|part| matches!(part, WordPart::Union(words) if words.len() > 1))
         }
-        let condition_arms = paths.len().max(if has_union(&target.word) { 2 } else { 1 });
+        // A search reading that takes none of the files is one more arm,
+        // never walked: each file runs only under its own.
+        let condition_arms = paths.len().max(if has_union(&target.word) { 2 } else { 1 })
+            + usize::from(search_may_skip);
         let mut termination = None;
-        let mut all_terminate = !has_union(&target.word);
+        // A search reading that skips every file leaves the shell running.
+        let mut all_terminate = !has_union(&target.word) && !search_may_skip;
         let positional = env.positional.clone();
         let positional_set_changed = env.positional_set_changed;
         let positional_discard_revision = env.positional_discard_revision;
@@ -852,7 +942,7 @@ impl Shell<'_> {
         let mut state = merge_state.then(|| ConditionalShellState::new(env));
         for (ordinal, path) in paths.iter().enumerate() {
             if paths.len() > 1 {
-                env.functions = functions.clone();
+                arm_names.restore_initial(env);
                 env.positional = positional.clone();
                 env.positional_set_changed = positional_set_changed;
                 env.positional_discard_revision = positional_discard_revision;
@@ -891,8 +981,8 @@ impl Shell<'_> {
             }
             all_terminate &= candidate_termination.is_some();
             termination = candidate_termination;
-            if paths.len() > 1 && persist {
-                candidate_functions.push((env.functions.clone(), condition.clone()));
+            if condition.is_some() && persist {
+                arm_names.record_arm(env, condition.clone());
             }
             if condition.is_some() {
                 builder.pop_condition();
@@ -903,50 +993,33 @@ impl Shell<'_> {
                 ));
             }
         }
+        // Each arm binds command names as its file left them; an arm that
+        // walks no file keeps the caller's, and comes last so its bindings
+        // stand where the arms differ, as after an `if` arm: a function a
+        // file defined never hides the command the caller's name runs.
+        if arm_names.walked_any() {
+            let skipped = (paths.len()..condition_arms)
+                .map(|ordinal| {
+                    self.source_condition(
+                        builder,
+                        effinterp_proto::ByteSpan {
+                            start: target.span.start,
+                            end: target.span.end,
+                        },
+                        effinterp_proto::ConditionKind::Branch,
+                        ordinal as u32,
+                        condition_arms as u32,
+                        !has_union(&target.word),
+                        false,
+                    )
+                })
+                .collect();
+            arm_names.merge(env, skipped, persist && paths.len() > 1);
+        }
         if paths.len() > 1 {
-            if persist {
-                env.functions = functions.clone();
-                let changed: BTreeSet<_> = candidate_functions
-                    .iter()
-                    .flat_map(|(candidate, _)| {
-                        candidate
-                            .iter()
-                            .filter(|(name, entry)| {
-                                !functions
-                                    .get(*name)
-                                    .is_some_and(|prior| Rc::ptr_eq(prior, entry))
-                            })
-                            .map(|(name, _)| name.clone())
-                    })
-                    .collect();
-                for name in changed {
-                    let mut entries = Vec::new();
-                    for (candidate, condition) in &candidate_functions {
-                        let Some(entry) = candidate.get(&name) else {
-                            continue;
-                        };
-                        for entry in entry.alternatives.iter().chain(std::iter::once(entry)) {
-                            let mut entry = (**entry).clone();
-                            entry.alternatives.clear();
-                            entry.source_condition = effinterp_proto::Condition::compose(
-                                entry.source_condition.iter().chain(condition.iter()),
-                            );
-                            entries.push(Rc::new(entry));
-                        }
-                    }
-                    let mut entry = (*entries.pop().unwrap()).clone();
-                    entry.alternatives = entries;
-                    env.functions.insert(name, Rc::new(entry));
-                }
-            }
-            let words = |positionals: &Option<Vec<Converted>>| {
-                positionals
-                    .as_ref()
-                    .map(|args| args.iter().map(|arg| arg.word.clone()).collect::<Vec<_>>())
-            };
             env.positional = if candidate_positional
                 .iter()
-                .all(|args| words(&args.0) == words(&candidate_positional[0].0))
+                .all(|args| positional_words_agree(&args.0, &candidate_positional[0].0))
             {
                 candidate_positional[0].0.clone()
             } else {
@@ -976,7 +1049,7 @@ impl Shell<'_> {
             .then(|| builder.current_condition())
             .flatten();
         if let Some(mut state) = state {
-            if has_union(&target.word) {
+            if has_union(&target.word) || search_may_skip {
                 state.include_skipped_directory(self.nest.limits);
             }
             state.merge(env, only_assigned, ran_under);
@@ -987,12 +1060,7 @@ impl Shell<'_> {
             }
             // A path that skips the file keeps the caller's list. When every
             // walked file left that list as it found it, both paths agree.
-            fn words(positionals: &Option<Vec<Converted>>) -> Option<Vec<&Word>> {
-                positionals
-                    .as_ref()
-                    .map(|args| args.iter().map(|arg| &arg.word).collect())
-            }
-            if words(&env.positional) != words(&positional)
+            if !positional_words_agree(&env.positional, &positional)
                 || env.positional_discard_revision != positional_discard_revision
             {
                 env.positional = None;
@@ -1005,138 +1073,10 @@ impl Shell<'_> {
                 );
             }
         }
+        if let Some(site) = unread_search_site {
+            invalidate_unobserved_source_variables(env, site);
+        }
         termination.filter(|_| all_terminate)
-    }
-
-    /// Which file `source NAME` or `. NAME` reads for a NAME without a
-    /// slash. Bash searches PATH and then the cwd; zsh's `source` the cwd and
-    /// then PATH; zsh's `.` and POSIX shells PATH alone. Each candidate is
-    /// the host's answer, in order; `None` when the host, or a shell Nah
-    /// cannot name, leaves the choice open. `cwd_path` is NAME in the cwd.
-    fn searched_source(
-        &self,
-        builder: &mut PlanBuilder,
-        env: &mut ShellEnv,
-        source_builtin: bool,
-        spec: &str,
-        cwd_path: Option<&str>,
-        span: ShellSpan,
-    ) -> Option<SearchedSource> {
-        let node = self.span_node(builder, span);
-        let interpreter = builder.script_interpreter();
-        let bash = matches!(
-            interpreter,
-            ScriptInterpreter::Root | ScriptInterpreter::Program("bash")
-        );
-        // Bash's search under options the script changed, or under the
-        // POSIX mode `POSIXLY_CORRECT` turns on, is not read.
-        if bash
-            && (env.source_search_changed
-                || env
-                    .vars
-                    .get("POSIXLY_CORRECT")
-                    .is_some_and(|entry| entry.script_set || entry.script_may_set))
-        {
-            return None;
-        }
-        let zsh = interpreter == ScriptInterpreter::Program("zsh");
-        // A shell Nah cannot name, such as a runtime's: a choice stands only
-        // where bash and zsh agree.
-        let either = interpreter == ScriptInterpreter::Unresolved;
-        let cwd_first = source_builtin && (zsh || either);
-        if zsh && cwd_first && self.source_candidate_exists(builder, cwd_path?, node)? {
-            return Some(SearchedSource::Cwd);
-        }
-        // The search reads PATH, which also asks the host for its value.
-        self.record_environment_read(builder, env, "PATH", span);
-        let path_value = match env.vars.get("PATH") {
-            // A literal the script assigned or the host reported.
-            Some(entry) if entry.value.is_some() && (entry.script_set || !entry.script_may_set) => {
-                entry.value.clone()
-            }
-            // The script may have set a value the walk cannot spell. The
-            // cwd file is still what the search falls back to, so it is one
-            // possible source.
-            Some(entry) if entry.script_set || entry.script_may_set => {
-                return (bash || cwd_first).then_some(SearchedSource::CwdUnlessSearchUnread);
-            }
-            // A PATH the host has not reported leaves a launched script's
-            // search open. The call's own command takes it to hold no such
-            // file, as its command search does.
-            _ if env.source_uses_runtime_cwd => return None,
-            _ => None,
-        };
-        let mut found = None;
-        for entry in path_value.iter().flat_map(|value| value.split(':')) {
-            let entry = if entry.is_empty() { "." } else { entry };
-            let candidate = crate::paths::join_file(
-                env.cwd.as_deref(),
-                &format!("{}/{spec}", entry.trim_end_matches('/')),
-            )
-            .filter(|path| path.starts_with('/'))?;
-            if self.source_candidate_exists(builder, &candidate, node)? {
-                found = Some(candidate);
-                break;
-            }
-        }
-        match found {
-            // Bash and zsh agree unless the cwd also holds NAME, which zsh's
-            // `source` reads first.
-            Some(path) if either && cwd_first => (!self
-                .source_candidate_exists(builder, cwd_path?, node)?)
-            .then_some(SearchedSource::Path(path)),
-            Some(path) => Some(SearchedSource::Path(path)),
-            None => (bash || cwd_first).then_some(SearchedSource::Cwd),
-        }
-    }
-
-    /// Whether the host shows a file at `path` that a source search takes.
-    /// `None` when it does not answer, the plan changed the path, or it is
-    /// something other than a file or nothing.
-    fn source_candidate_exists(
-        &self,
-        builder: &mut PlanBuilder,
-        path: &str,
-        node: ProvenanceRef,
-    ) -> Option<bool> {
-        use effinterp_proto::{Fact, ObservationOutcome, ObservationQuery, PathKind};
-        if !path.starts_with('/')
-            || !builder.is_host_realm()
-            || builder.budget().observations.is_none()
-            || !matches!(
-                builder.written_source(path, |resource, path| {
-                    self.nest.source_mutation_may_alias(resource, path)
-                }),
-                crate::builder::WrittenSource::Host
-            )
-        {
-            return None;
-        }
-        let outcome = builder.budget().observe_path(path);
-        let ObservationOutcome::Path(fact) = &outcome else {
-            return None;
-        };
-        let exists = match (fact.kind, &fact.followed) {
-            (PathKind::File, _) => true,
-            (PathKind::Missing, _) => false,
-            (PathKind::Symlink, Fact::Known(target)) => match target.kind {
-                Fact::Known(PathKind::File) => true,
-                Fact::Known(PathKind::Missing) => false,
-                _ => return None,
-            },
-            _ => return None,
-        };
-        // The plan records the host fact the selection rests on.
-        builder.node(
-            ProvenanceKind::HostObservation {
-                query: ObservationQuery::Path {
-                    path: path.to_string(),
-                },
-                outcome,
-            },
-            &[node],
-        );
-        Some(exists)
     }
 
     /// A sourced file the analysis cannot follow is still read and run by
@@ -1144,33 +1084,89 @@ impl Shell<'_> {
     /// followed file records, so bytes an earlier command wrote to the path
     /// (`curl -o f && . f`) reach the execution.
     fn unfollowed_source_input(&self, builder: &mut PlanBuilder, path: &str, span: ShellSpan) {
-        let node = self.span_node(builder, span);
-        let effects = [
-            (
-                "filesystem.read",
-                ResourceIdentity::FsPath {
+        self.unfollowed_source_read(
+            builder,
+            ResourceExpr::Concrete {
+                identity: ResourceIdentity::FsPath {
                     path: path.to_string(),
                 },
-                ("access_purpose", "program_input"),
-            ),
+            },
+            None,
+            span,
+        );
+    }
+
+    /// [`Self::unfollowed_source_input`] for a literal path sourced from a
+    /// cwd whose path is unknown (`cd "$(mktemp -d)" && . ./run`): the
+    /// read keeps its spelling from that cwd
+    /// ([`PlanBuilder::unknown_cwd_spelling`]), so what an earlier command
+    /// wrote by the same spelling reaches the execution. `false`, recording
+    /// nothing, for any other operand.
+    fn unknown_cwd_source_input(
+        &self,
+        builder: &mut PlanBuilder,
+        env: &ShellEnv,
+        target: &Converted,
+    ) -> bool {
+        let Some(spelling) = target.word.as_literal().and_then(|text| {
+            builder.unknown_cwd_spelling(
+                env.cwd_resource.as_ref(),
+                env.cwd_node,
+                self.nest.path_platform,
+                text,
+            )
+        }) else {
+            return false;
+        };
+        let resource = crate::paths::resolve_fs_word_with_cwd_on_platform(
+            &target.word,
+            env.cwd_resource.clone(),
+            self.nest.path_platform,
+        );
+        self.unfollowed_source_read(builder, resource, Some(spelling), target.span);
+        true
+    }
+
+    /// The program-input read of `resource`, with its unwalked spelling when
+    /// it has one, and the shell's file execution it feeds.
+    fn unfollowed_source_read(
+        &self,
+        builder: &mut PlanBuilder,
+        resource: ResourceExpr,
+        spelling: Option<String>,
+        span: ShellSpan,
+    ) {
+        let node = self.span_node(builder, span);
+        let mut read_attributes = std::collections::BTreeMap::from([(
+            "access_purpose".to_string(),
+            AttrValue::String("program_input".to_string()),
+        )]);
+        if let Some(spelling) = spelling {
+            read_attributes.insert(
+                effinterp_proto::UNWALKED_SPELLING.to_string(),
+                AttrValue::String(spelling),
+            );
+        }
+        let effects = [
+            ("filesystem.read", resource, read_attributes),
             (
                 "process.code_execution",
-                crate::paths::executable_identity("shell", None),
-                ("source", "file"),
+                ResourceExpr::Concrete {
+                    identity: crate::paths::executable_identity("shell", None),
+                },
+                std::collections::BTreeMap::from([(
+                    "source".to_string(),
+                    AttrValue::String("file".to_string()),
+                )]),
             ),
         ]
-        .map(|(operation, resource, attribute)| {
+        .map(|(operation, resource, attributes)| {
             builder.effect(Effect {
                 request_assurance: effinterp_proto::RequestAssurance::Conservative,
                 id: Default::default(),
                 operation: Operation::new(operation),
-                resource: ResourceExpr::Concrete { identity: resource },
-                attributes: [(
-                    attribute.0.to_string(),
-                    AttrValue::String(attribute.1.to_string()),
-                )]
-                .into_iter()
-                .collect(),
+                resource,
+                attributes,
                 modality: Modality::May,
                 realm: effinterp_proto::ExecutionRealm::Host,
                 condition: None,
@@ -1374,7 +1370,7 @@ impl Shell<'_> {
             let mut child = self.child_env(env);
             child.positional_set_changed = Some(false);
             if let Some(args) = args {
-                child.positional = Some(args);
+                child.positional = Some(PositionalArguments::new(args));
             }
             analyze_shell_with_env(
                 builder,
@@ -1394,6 +1390,87 @@ impl Shell<'_> {
         termination
             .map(|(kind, _)| kind)
             .filter(|kind| *kind != Termination::Return)
+    }
+}
+
+/// The command names each arm of a sourced file's search leaves bound, kept
+/// on the heap: the source walk recurses through nested sources, and its
+/// frame stays small.
+struct SourceArmNames {
+    initial: Box<NameTables>,
+    arms: Vec<(NameTables, Option<effinterp_proto::Condition>)>,
+}
+
+impl SourceArmNames {
+    #[inline(never)]
+    fn new(env: &ShellEnv) -> Self {
+        Self {
+            initial: Box::new(env.name_tables()),
+            arms: Vec::new(),
+        }
+    }
+
+    #[inline(never)]
+    fn restore_initial(&self, env: &mut ShellEnv) {
+        env.restore_name_tables((*self.initial).clone());
+    }
+
+    #[inline(never)]
+    fn record_arm(&mut self, env: &ShellEnv, condition: Option<effinterp_proto::Condition>) {
+        self.arms.push((env.name_tables(), condition));
+    }
+
+    fn walked_any(&self) -> bool {
+        !self.arms.is_empty()
+    }
+
+    /// Join the arms' name tables. An arm that walks no file (`skipped`)
+    /// keeps the caller's, and comes last so its bindings stand where the
+    /// arms differ, as after an `if` arm: a function a file defined never
+    /// hides the command the caller's name runs. Where every arm walks a
+    /// file (`dispatch_walked` and nothing skipped), a function call
+    /// dispatches each file's definition under its own arm
+    /// (`FnEntry::alternatives`).
+    #[inline(never)]
+    fn merge(
+        mut self,
+        env: &mut ShellEnv,
+        skipped: Vec<effinterp_proto::Condition>,
+        dispatch_walked: bool,
+    ) {
+        let dispatch_walked = dispatch_walked && skipped.is_empty();
+        for condition in skipped {
+            self.arms.push(((*self.initial).clone(), Some(condition)));
+        }
+        let walked = dispatch_walked.then(|| self.arms.clone());
+        merge_name_tables(env, self.arms);
+        let Some(arms) = walked else {
+            return;
+        };
+        let changed: BTreeSet<_> = arms
+            .iter()
+            .flat_map(|(tables, _)| tables.functions_changed_from(&self.initial))
+            .collect();
+        env.functions = self.initial.functions().clone();
+        for name in changed {
+            let mut entries = Vec::new();
+            for (tables, condition) in &arms {
+                let Some(entry) = tables.functions().get(&name) else {
+                    continue;
+                };
+                for entry in entry.alternatives.iter().chain(std::iter::once(entry)) {
+                    let mut entry = (**entry).clone();
+                    entry.alternatives.clear();
+                    entry.source_condition = effinterp_proto::Condition::compose(
+                        entry.source_condition.iter().chain(condition.iter()),
+                    );
+                    entries.push(Rc::new(entry));
+                }
+            }
+            let mut entry = (*entries.pop().unwrap()).clone();
+            entry.alternatives = entries;
+            env.functions.insert(name, Rc::new(entry));
+        }
     }
 }
 
@@ -1601,17 +1678,6 @@ pub(super) fn note_launched_command(builder: &mut PlanBuilder, begun: usize) {
             }
         }
     }
-}
-
-/// The file a source search for a name without a slash selects.
-enum SearchedSource {
-    /// A PATH directory's file.
-    Path(String),
-    /// The name in the cwd.
-    Cwd,
-    /// The name in the cwd, which the search takes unless a PATH folder it
-    /// cannot read holds the name first.
-    CwdUnlessSearchUnread,
 }
 
 /// PATH after a limit left a sourced file unread. It lowers to

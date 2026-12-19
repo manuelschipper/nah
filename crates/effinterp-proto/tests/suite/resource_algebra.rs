@@ -483,7 +483,7 @@ fn wildcard_parents_collapse_only_on_request() {
         ("/work/.*/../a", None),
     ] {
         assert_eq!(
-            collapse_wildcard_parents(input).as_deref(),
+            collapse_wildcard_parents(input, effinterp_proto::PathPlatform::Posix).as_deref(),
             expected,
             "{input}"
         );
@@ -844,5 +844,86 @@ fn filesystem_narrowing_is_optional_on_the_wire_and_survives_normalization() {
                 ..Default::default()
             }
         )
+    );
+}
+
+/// A path whose `..` walk the host left unanswered stays unresolved; only
+/// the same spelling from the same working directory and link epoch reaches
+/// it, so `tar -C ../out` connects to `../out/run` and to nothing else. Its
+/// spelling keeps its `..`, which a glob would reject, so a write never
+/// reaches a read through a glob error.
+#[test]
+fn unwalked_spellings_reach_only_the_same_spelling() {
+    use effinterp_proto::{AttrValue, ResourcePattern, UNWALKED_SPELLING, unwalked_spelling};
+    use std::collections::BTreeMap;
+    let unresolved = ResourceExpr::Unresolved {
+        family: ResourceFamily::new("filesystem"),
+    };
+    let marked = |spelled: &str, cwd: &str, links: usize| {
+        BTreeMap::from([(
+            UNWALKED_SPELLING.to_string(),
+            AttrValue::String(unwalked_spelling(cwd, links, spelled)),
+        )])
+    };
+    let extraction = ResourceExpr::Join {
+        parts: vec![
+            unresolved.clone(),
+            ResourceExpr::Pattern {
+                pattern: ResourcePattern::FsPath {
+                    glob: "**".into(),
+                    narrowing: Default::default(),
+                },
+            },
+        ],
+    };
+    let folder = marked("/w/d/../out", "7", 1);
+    let read = |spelled: &str, cwd: &str, links: usize| unwalked_spelling(cwd, links, spelled);
+    assert!(extraction.unwalked_write_reaches(&folder, &read("/w/d/../out/run", "7", 1)));
+    assert!(extraction.unwalked_write_reaches(&folder, &read("/w/d/../out/x/run", "7", 1)));
+    for (spelled, cwd, links) in [
+        ("/w/d/../out2/run", "7", 1),
+        ("/w/d/../out/../x", "7", 1),
+        ("/w/d/../out/run", "8", 1),
+        ("/w/d/../out/run", "7", 2),
+    ] {
+        assert!(
+            !extraction.unwalked_write_reaches(&folder, &read(spelled, cwd, links)),
+            "{spelled} {cwd} {links}"
+        );
+    }
+    let file = marked("/w/d/../f", "7", 1);
+    assert!(unresolved.unwalked_write_reaches(&file, &read("/w/d/../f", "7", 1)));
+    assert!(!unresolved.unwalked_write_reaches(&file, &read("/w/d/../f/g", "7", 1)));
+    // A resolved resource never carries an unwalked spelling.
+    assert_eq!(path("/w/out").unwalked_path_text(&file), None);
+    // From a working directory whose path is unknown (`cd "$(mktemp -d)"`)
+    // the extraction is one flattened join ending in its pattern, and its
+    // spelling is the folder's, relative to that directory.
+    let under_unknown_cwd = ResourceExpr::Join {
+        parts: vec![
+            ResourceExpr::Environment {
+                name: "TMPDIR".into(),
+            },
+            path("/"),
+            ResourceExpr::Pattern {
+                pattern: ResourcePattern::FsPath {
+                    glob: "tmp.*".into(),
+                    narrowing: Default::default(),
+                },
+            },
+            path("out"),
+            ResourceExpr::Pattern {
+                pattern: ResourcePattern::FsPath {
+                    glob: "**".into(),
+                    narrowing: Default::default(),
+                },
+            },
+        ],
+    };
+    let relative_folder = marked("./out", "9", 0);
+    assert!(under_unknown_cwd.unwalked_write_reaches(&relative_folder, &read("./out/run", "9", 0)));
+    assert!(!under_unknown_cwd.unwalked_write_reaches(&relative_folder, &read("./out", "9", 0)));
+    assert!(
+        !under_unknown_cwd.unwalked_write_reaches(&relative_folder, &read("./out/run", "10", 0))
     );
 }

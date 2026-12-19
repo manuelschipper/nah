@@ -117,8 +117,8 @@ pub(super) fn apply_cloud_scope(
             // Azure CLI reads an `@file` value from that file. The managed-
             // database deletes W1d added leave such a scope unresolved; DB-BAK's
             // verbs keep their literal reading.
-            let strict_names =
-                cloud_resource_delete(ctx.argv).is_some_and(|delete| delete.strict_names);
+            let strict_names = cloud_resource_delete(ctx.argv, ctx.os_dialect(builder))
+                .is_some_and(|delete| delete.strict_names);
             for (flags, dimension) in [
                 (&["--subscription"][..], ScopeDimension::Subscription),
                 (
@@ -189,8 +189,8 @@ pub(super) fn apply_cloud_scope(
         );
         scope_boundary(builder, provenance, "cloud");
     }
-    let gsutil_short_options = ctx.argv[0].as_literal().map(crate::models::args::basename)
-        == Some("gsutil")
+    let gsutil_short_options = crate::models::invoked_utility(ctx.argv, ctx.os_dialect(builder))
+        == "gsutil"
         && ctx
             .argv
             .iter()
@@ -282,7 +282,7 @@ pub(super) fn apply_cloud_scope(
         .into_iter()
         .chain(attached_names)
         .chain(
-            cloud_resource_delete(ctx.argv)
+            cloud_resource_delete(ctx.argv, ctx.os_dialect(builder))
                 .map_or_else(Vec::new, |delete| delete.options().collect()),
         )
         .collect::<Vec<_>>();

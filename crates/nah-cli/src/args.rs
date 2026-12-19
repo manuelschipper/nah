@@ -106,7 +106,8 @@ pub(crate) enum Command {
     ///
     /// This is the standalone machine-facing entry point.
     /// It waits for one versioned JSON object and EOF on stdin, then writes one
-    /// `nah/decide/v1` decision JSON object to stdout.
+    /// `nah/decide/v1` decision JSON object to stdout, which
+    /// `nah docs cli` describes.
     ///
     /// Input example:
     /// `{"v":1,"tool":"Bash","input":{"command":"git status"},"cwd":"/repo"}`
@@ -130,6 +131,16 @@ pub(crate) enum Command {
     /// program instead (`sudo <managed program> nap`), from the operator
     /// account, and pauses only the agent accounts it names.
     Nap(NapArgs),
+
+    /// Show whether nah is awake for the hooks of this account.
+    ///
+    /// Read-only, so an agent may run it. Prints the paused scope and the
+    /// time left, or `nah is awake`. Nap state that does not verify reads as
+    /// awake, as the hooks read it, and is named. `--json` prints one
+    /// `nah/status/v1` object with nah's version and the machine mode too
+    /// (`nah docs cli`). Exit 2 means the status is unavailable: the account
+    /// home cannot be resolved, or the managed install is broken.
+    Status(StatusArgs),
 
     /// End the current global nap immediately.
     ///
@@ -188,13 +199,21 @@ pub(crate) enum Command {
     /// to change had they been answered (`true`, `false`, or `"unknown"`).
     Test(TestArgs),
 
-    /// List every rule, on or off, by guard; or switch them all at once.
+    /// List every rule, on or off, by guard; or apply a preset or reset.
     ///
     /// Each rule is on or off and has a default; a guard only groups rules.
-    /// Rules block definite violations. Run `nah docs guards` for built-in
-    /// behavior and examples, plus the live guard catalog. On a managed
-    /// install the switches are machine-wide.
+    /// Intent presets (`nah guards preset`) turn on additive bundles of
+    /// off-by-default rules and never turn a rule off. Rules block definite
+    /// violations. Run `nah docs guards` for built-in behavior and examples,
+    /// plus the live guard catalog. On a managed install the switches are
+    /// machine-wide.
+    #[command(args_conflicts_with_subcommands = true)]
     Guards {
+        /// Emit every rule as one `nah/guards/v1` JSON object
+        /// (`nah docs cli`).
+        #[arg(long)]
+        json: bool,
+
         #[command(subcommand)]
         action: Option<GuardsAction>,
     },
@@ -209,11 +228,11 @@ pub(crate) enum Command {
         action: GuardAction,
     },
 
-    /// Turn one rule on or off.
+    /// Turn one rule on or off, or set your own advice for its block message.
     ///
-    /// Turning a rule off requires an interactive operator terminal. On a
-    /// managed install every change requires root running the managed
-    /// program.
+    /// Turning a rule off or changing its advice requires an interactive
+    /// operator terminal. On a managed install every change requires root
+    /// running the managed program.
     Rule {
         #[command(subcommand)]
         action: RuleAction,
@@ -298,9 +317,10 @@ pub(crate) struct TestArgs {
     #[arg(long)]
     pub(crate) json: bool,
 
-    /// Decide at factory defaults on a stand-in host, user me. Only its home
-    /// and standard personal folders are declared; nothing is observed on disk.
-    /// Uses a synthetic working directory and no live guard or session state.
+    /// Decide at factory defaults on a stand-in host, user me. Only its home,
+    /// standard personal folders, and synthetic working directory with its
+    /// parents are declared, as plain folders; nothing else is observed on
+    /// disk. Uses no live guard or session state.
     #[arg(long, value_enum, conflicts_with = "session")]
     pub(crate) platform: Option<TestPlatform>,
 
@@ -393,6 +413,14 @@ pub(crate) struct NapArgs {
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum GuardsAction {
+    /// List intent presets, or turn on one preset's rules (additive).
+    ///
+    /// Without a name, prints each preset with its rules, reasons, and live
+    /// switches. With a preset name shown by `nah guards preset`, turns its
+    /// rules on and prints every switch; applying a preset never turns a rule
+    /// off, and presets combine. On a managed install applying a preset
+    /// requires root running the managed program.
+    Preset(GuardPresetArgs),
     /// Turn every rule on, including those off by default: the strict
     /// preset.
     ///
@@ -406,6 +434,14 @@ pub(crate) enum GuardsAction {
     /// terminal. On a managed install every reset requires root running the
     /// managed program instead.
     Reset,
+}
+
+#[derive(Debug, Args)]
+pub(crate) struct GuardPresetArgs {
+    /// Intent preset name shown by `nah guards preset`. Omit to list presets
+    /// and their exact switches.
+    #[arg(value_name = "NAME")]
+    pub(crate) name: Option<String>,
 }
 
 #[derive(Debug, Subcommand)]
@@ -439,6 +475,49 @@ pub(crate) enum RuleAction {
     /// Run `nah guards` to find names. Requires an interactive operator
     /// terminal, or on a managed install root running the managed program.
     Off(RuleNameArgs),
+    /// Set, clear or list your own advice for a rule's block message.
+    ///
+    /// It replaces the line that tells the agent what to do next. It is text
+    /// only: it never changes what blocks, and every block still says that
+    /// nah blocked the call and names the rule.
+    Advice {
+        #[command(subcommand)]
+        action: RuleAdviceAction,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum RuleAdviceAction {
+    /// Replace the advice a block of one rule gives the agent.
+    ///
+    /// Requires an interactive operator terminal, or on a managed install
+    /// root running the managed program.
+    Set(RuleAdviceSetArgs),
+    /// Return one rule to its shipped advice.
+    ///
+    /// Requires an interactive operator terminal, or on a managed install
+    /// root running the managed program.
+    Clear(RuleAdviceNameArgs),
+    /// List the rules that have custom advice, with its text.
+    List,
+}
+
+#[derive(Debug, Args)]
+pub(crate) struct RuleAdviceNameArgs {
+    /// A rule (`guard/rule`) shown by `nah guards`, or `self` for the advice
+    /// the `self` rules share.
+    #[arg(value_name = "GUARD/RULE | self")]
+    pub(crate) name: String,
+}
+
+#[derive(Debug, Args)]
+pub(crate) struct RuleAdviceSetArgs {
+    #[command(flatten)]
+    pub(crate) rule: RuleAdviceNameArgs,
+
+    /// The advice as one quoted argument: a whole sentence on one line, at
+    /// most 500 characters, without control characters.
+    pub(crate) advice: String,
 }
 
 #[derive(Debug, Args)]
@@ -555,6 +634,13 @@ pub(crate) struct HookRunArgs {
 }
 
 #[derive(Debug, Args)]
+pub(crate) struct StatusArgs {
+    /// Emit one `nah/status/v1` JSON object.
+    #[arg(long)]
+    pub(crate) json: bool,
+}
+
+#[derive(Debug, Args)]
 pub(crate) struct IdArgs {
     /// Decision identifier.
     pub(crate) id: String,
@@ -627,12 +713,17 @@ mod tests {
             vec!["nah", "nap", "all"],
             vec!["nah", "nap", "work", "machine/system-halt"],
             vec!["nah", "wake"],
+            vec!["nah", "status"],
+            vec!["nah", "status", "--json"],
+            vec!["nah", "guards", "--json"],
             vec!["nah", "test", "--json", "git status"],
             vec!["nah", "test", "--tool", "Write", "--args-json", "{}"],
             vec!["nah", "test", "--tool", "Write", "--args-file", "call.json"],
             vec!["nah", "test", "--source", "python", "-c", "print(1)"],
             vec!["nah", "test", "--source", "ts", "--file", "run.ts"],
             vec!["nah", "guards"],
+            vec!["nah", "guards", "preset"],
+            vec!["nah", "guards", "preset", "work"],
             vec!["nah", "guards", "strict"],
             vec!["nah", "guards", "reset"],
             vec!["nah", "guard", "on", "work"],

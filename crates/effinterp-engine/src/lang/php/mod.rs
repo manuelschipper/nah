@@ -95,6 +95,7 @@ impl Frontend for PhpFrontend<'_> {
         _file: &str,
         _scope: crate::ScopeKey,
         _value_limits: crate::ValueLimits,
+        _nesting: &crate::nesting_budget::NestingBudget,
     ) -> ModuleSummary {
         summarize_ast(source, ast)
     }

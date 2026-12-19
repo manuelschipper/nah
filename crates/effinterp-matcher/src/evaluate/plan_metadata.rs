@@ -19,7 +19,6 @@ impl Evaluator<'_> {
             Subject::ToolCall { call, .. } => SubjectKind::NativeTool(match call {
                 ToolCall::FileRead(_) => NativeTool::FileRead,
                 ToolCall::FileWrite(_) => NativeTool::FileWrite,
-                ToolCall::FileTransfer(_) => NativeTool::FileTransfer,
                 ToolCall::FileDelete(_) => NativeTool::FileDelete,
                 ToolCall::FileEdit(_) => NativeTool::FileEdit,
                 ToolCall::FileEditBatch(_) => NativeTool::FileEditBatch,
@@ -28,6 +27,7 @@ impl Evaluator<'_> {
                 ToolCall::FsFind(_) => NativeTool::FsFind,
                 ToolCall::FsGrep(_) => NativeTool::FsGrep,
                 ToolCall::FsList(_) => NativeTool::FsList,
+                ToolCall::NetFetch(_) => NativeTool::NetFetch,
                 // A typed MCP call is known not to be any native tool.
                 ToolCall::McpCall(_) => return Outcome::NoMatch,
                 ToolCall::Unknown(_) => {

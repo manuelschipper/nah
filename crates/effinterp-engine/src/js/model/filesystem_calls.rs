@@ -20,7 +20,10 @@ use crate::paths::fs_resource_uses_cwd;
 use crate::resource_transfer::TransferBinding;
 use crate::value::unresolved_resource;
 
-/// The `fs` function a Deno or Bun file API performs.
+/// The `fs` function a Deno or Bun file API performs. A `file.` function is
+/// a method of a `Bun.file(path)` receiver, which names the path
+/// (<https://bun.com/docs/api/file-io>): `delete()` removes it, and `text()`,
+/// `json()`, `bytes()`, `arrayBuffer()` and `stream()` read its contents.
 pub(super) fn runtime_fs_function(module: &str, function: &str) -> Option<&'static str> {
     Some(match (module, function) {
         ("deno", "remove") => "rm",
@@ -28,8 +31,17 @@ pub(super) fn runtime_fs_function(module: &str, function: &str) -> Option<&'stat
         ("deno", "writeFile" | "writeTextFile") | ("bun", "write") => "writeFile",
         ("deno", "writeFileSync" | "writeTextFileSync") => "writeFileSync",
         ("bun", "file.delete") => "unlink",
+        ("bun", "file.text" | "file.json" | "file.bytes" | "file.arrayBuffer" | "file.stream") => {
+            "readFile"
+        }
         _ => return None,
     })
+}
+
+/// Whether a Bun file API takes its path from the `Bun.file(path)` receiver
+/// rather than from its own arguments.
+pub(super) fn acts_on_bun_file_receiver(module: &str, function: &str) -> bool {
+    module == "bun" && function.starts_with("file.")
 }
 
 /// The `(operation, appends)` an `fs` API function performs on its first path

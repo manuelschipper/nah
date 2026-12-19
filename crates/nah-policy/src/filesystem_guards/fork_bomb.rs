@@ -1,15 +1,19 @@
 //! The fork bomb part of the filesystem guard family.
 
-use effinterp_matcher::Assertion;
+use effinterp_matcher::{Assertion, RealmPredicate};
 use nah_proto::ctx::Guard;
 use nah_proto::effects::Domain;
 use nah_proto::effinterp_proto::ExecutionAssurance;
 
-use super::filesystem_queries::{eligible_filesystem_clause, host_effect_assertion};
+use super::filesystem_queries::{effect_assertion_in_realm, eligible_filesystem_clause};
 use crate::registry::GuardDefinition;
 use crate::shared_queries::{resource_family, string_attr};
 
-/// Matches unbounded process growth from the engine's abstract execution evidence.
+/// Matches unbounded process growth from the engine's abstract execution
+/// evidence, in any realm whose processes the engine states draw on this
+/// machine's process table without a limit (`ProcessTable::Host`): the host,
+/// a chroot, a local container. A container on a remote daemon, one started
+/// with `--pids-limit`, and a remote host do not exhaust this machine.
 pub(super) fn fork_bomb() -> GuardDefinition {
     // Separate from shutdown: allowing a reboot must not allow a fork bomb.
     GuardDefinition {
@@ -32,12 +36,13 @@ pub(super) fn fork_bomb() -> GuardDefinition {
             ]
             .into_iter()
             .map(|attributes| {
-                host_effect_assertion(
+                effect_assertion_in_realm(
+                    RealmPredicate::HostProcessTable,
                     "process.code_execution",
                     resource_family("proc"),
                     attributes,
                     None,
-                    Some(ExecutionAssurance::Exact),
+                    Some(ExecutionAssurance::Named),
                 )
             })
             .collect(),

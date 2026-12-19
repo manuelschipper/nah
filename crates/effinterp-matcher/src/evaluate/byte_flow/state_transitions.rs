@@ -70,15 +70,31 @@ impl Evaluator<'_> {
             && occurrence_operation(to) == Some("filesystem.read")
             && unnamed_download
             && (occurrence_fs_path(to).is_some()
+                || self.occurrence_read_glob(to).is_some()
                 || occurrence_resource(to)
                     .and_then(ResourceExpr::unread_entry_directory)
                     .is_some())
         {
             return true;
         }
+        // A glob read, such as `dpkg-deb -x curl_*.deb`, may read any path
+        // the earlier write may have written that it matches.
+        if let Some(read) = self.occurrence_read_glob(to) {
+            return match (
+                self.occurrence_path_text(from),
+                self.occurrence_read_glob(from),
+            ) {
+                (Some(written), _) => effinterp_proto::glob_match(&read, &written).unwrap_or(true),
+                (None, Some(written)) => effinterp_proto::globs_may_overlap(&written, &read),
+                (None, None) => false,
+            };
+        }
         // A bound shell path compares like a pathname, by its text, and only
         // with another bound shell path.
-        match (occurrence_path_text(from), occurrence_path_text(to)) {
+        match (
+            self.occurrence_path_text(from),
+            self.occurrence_path_text(to),
+        ) {
             (Some(written), Some(read)) => {
                 written == read
                     || path_is_descendant(&written, &read)
@@ -91,16 +107,38 @@ impl Evaluator<'_> {
             (None, Some(to)) => match occurrence_resource(from) {
                 Some(ResourceExpr::Pattern {
                     pattern: effinterp_proto::ResourcePattern::FsPath { glob, .. },
-                }) => effinterp_proto::glob_match(glob, &to).unwrap_or(true),
+                }) => effinterp_proto::glob_match(
+                    &effinterp_proto::path_comparison_text(
+                        glob,
+                        self.occurrence_path_platform(from),
+                    ),
+                    &to,
+                )
+                .unwrap_or(true),
                 Some(resource) => resource
-                    .bound_shell_path_glob()
+                    .bound_shell_path_glob(self.occurrence_path_platform(from))
                     .is_some_and(|glob| effinterp_proto::glob_match(&glob, &to).unwrap_or(true)),
                 None => false,
             },
-            // Two readings of one entry whose name Nah cannot read.
-            (None, None) => occurrence_resource(from)
-                .filter(|resource| resource.unread_entry_directory().is_some())
-                .is_some_and(|resource| Some(resource) == occurrence_resource(to)),
+            // An unresolved path read by the spelling an earlier write used
+            // from the same working directory, with no link change between
+            // (`tar -C ../out` and `../out/run` where the host left `..`
+            // unanswered); the engine adds only such edges, never a
+            // replacement.
+            (None, None) => match occurrence_unwalked_text(to) {
+                Some(read) => match &from.occurrence {
+                    OccurrenceKind::ResourceInteraction {
+                        resource,
+                        attributes,
+                        ..
+                    } => resource.unwalked_write_reaches(attributes, read),
+                    _ => false,
+                },
+                // Two readings of one entry whose name Nah cannot read.
+                None => occurrence_resource(from)
+                    .filter(|resource| resource.unread_entry_directory().is_some())
+                    .is_some_and(|resource| Some(resource) == occurrence_resource(to)),
+            },
             (Some(_), None) => false,
         }
     }
@@ -151,13 +189,44 @@ impl Evaluator<'_> {
                     occurrence_operation(node) == Some("filesystem.write")
                         && node.execution == first.execution
                         && node.realm == first.realm
-                        && occurrence_fs_path(node) == occurrence_fs_path(first)
+                        && self.occurrence_path_text(node) == self.occurrence_path_text(first)
                 }) {
                     pending.push(&edge.to);
                 }
             }
         }
         false
+    }
+
+    fn occurrence_path_platform(&self, node: &OccurrenceNode) -> effinterp_proto::PathPlatform {
+        node.execution
+            .and_then(|execution| self.bindings.get(&execution))
+            .map_or(effinterp_proto::PathPlatform::Posix, |bindings| {
+                bindings.platform
+            })
+    }
+
+    /// The glob of a path pattern an occurrence names, or of a bound shell
+    /// path with a pattern in it.
+    fn occurrence_read_glob<'a>(&self, node: &'a OccurrenceNode) -> Option<Cow<'a, str>> {
+        let platform = self.occurrence_path_platform(node);
+        match occurrence_resource(node)? {
+            ResourceExpr::Pattern {
+                pattern: effinterp_proto::ResourcePattern::FsPath { glob, .. },
+            } => Some(effinterp_proto::path_comparison_text(glob, platform)),
+            resource => resource.bound_shell_path_glob(platform).map(Cow::Owned),
+        }
+    }
+
+    fn occurrence_path_text<'a>(&self, node: &'a OccurrenceNode) -> Option<Cow<'a, str>> {
+        let platform = self.occurrence_path_platform(node);
+        occurrence_fs_path(node)
+            .map(|path| effinterp_proto::path_comparison_text(path, platform))
+            .or_else(|| {
+                occurrence_resource(node)?
+                    .bound_shell_path_text(platform)
+                    .map(Cow::Owned)
+            })
     }
 }
 
@@ -176,12 +245,17 @@ fn reads_through_links(node: &OccurrenceNode) -> bool {
     }
 }
 
-fn occurrence_path_text(node: &OccurrenceNode) -> Option<Cow<'_, str>> {
-    occurrence_fs_path(node).map(Cow::Borrowed).or_else(|| {
-        occurrence_resource(node)?
-            .bound_shell_path_text()
-            .map(Cow::Owned)
-    })
+/// The [`effinterp_proto::UNWALKED_SPELLING`] of an occurrence on one
+/// unresolved path.
+fn occurrence_unwalked_text(node: &OccurrenceNode) -> Option<&str> {
+    match &node.occurrence {
+        OccurrenceKind::ResourceInteraction {
+            resource,
+            attributes,
+            ..
+        } => resource.unwalked_path_text(attributes),
+        _ => None,
+    }
 }
 
 fn occurrence_resource(node: &OccurrenceNode) -> Option<&ResourceExpr> {

@@ -35,6 +35,9 @@ impl Shell<'_> {
     ) -> Option<(ResourceExpr, bool)> {
         let text = target.word.as_literal().unwrap();
         let node = self.span_node(builder, target.span);
+        // `cd /proc/self/cwd/..` enters the working directory's parent and
+        // `cd /proc/self/root` the root: the cwd keeps the path reached.
+        let lexical = builder.read_path_process_aliases(lexical, env.cwd_resource.as_ref());
         let mut candidates = Vec::new();
         let mut search_unknown = false;
         if searches && searches_cdpath(text) {
@@ -202,8 +205,12 @@ impl Shell<'_> {
 
 pub(super) enum DirectoryChange<'a> {
     Keep,
+    /// The builtin rejects its arguments and leaves the directory unchanged.
+    Failed,
     /// A literal target; `true` when the change resolves symlinks (`cd -P`).
     Target(&'a Converted, bool),
+    /// A version-dependent extra-operand `cd`: enter the first target or stay put.
+    TargetOrKeep(&'a Converted, bool),
     Captured(&'a Converted),
     /// `cd` with no operand, which changes to `$HOME`; `true` under `-P`.
     Home(bool),
@@ -271,6 +278,25 @@ pub(super) fn directory_change<'a>(
             DirectoryChange::Unknown
         };
     };
+    if arguments.len() != index + 1 {
+        // Bash 5 rejects extra operands, while bash 3 enters the first one.
+        // Model the first target as a change that may fail: the directory
+        // outcome machinery retains both entering it and staying put. A
+        // non-literal first word may instead be an option, so its target is
+        // still unknown. pushd does not share cd's version-dependent arity.
+        return match (command, target.word.as_literal()) {
+            ("cd", Some("-")) => DirectoryChange::Unknown,
+            ("cd", Some(text)) if text.starts_with('-') => DirectoryChange::Unknown,
+            ("cd", Some(_)) => match directory_target(target, physical) {
+                DirectoryChange::Target(target, physical) => {
+                    DirectoryChange::TargetOrKeep(target, physical)
+                }
+                change => change,
+            },
+            (_, None) => DirectoryChange::Unknown,
+            _ => DirectoryChange::Failed,
+        };
+    }
     match target.word.as_literal() {
         Some("-") if command == "cd" => DirectoryChange::Previous(physical),
         Some("-") => DirectoryChange::Unknown,

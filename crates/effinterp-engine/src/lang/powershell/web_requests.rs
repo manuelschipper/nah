@@ -1,34 +1,40 @@
 //! PowerShell web requests and the code they carry: `Invoke-WebRequest` and
 //! `Invoke-RestMethod` downloads and uploads, `System.Net.WebClient`
-//! downloads, and remote content run by `Invoke-Expression` or a script block.
+//! downloads, and the remote content a script block compiles. Content that
+//! `Invoke-Expression` runs is `untrusted_code`'s.
 
 use effinterp_proto::{
-    BoundaryClass, BoundaryReason, CoverageLevel, Domain, Effect, Modality, Operation,
-    ProvenanceKind, ProvenanceRef, RequestAssurance, ResourceExpr,
+    AttrValue, BoundaryClass, BoundaryReason, CoverageLevel, Domain, Effect, Modality, Operation,
+    ProvenanceKind, ProvenanceRef, RequestAssurance, ResourceExpr, ResourceIdentity,
 };
 
 use crate::builder::PlanBuilder;
 use crate::nest::Nest;
 use crate::resource_transfer::TransferBinding;
 use crate::value::unresolved_resource;
+use crate::word::{Word, WordPart};
 
 use super::cmdlet_parameters::{
     PsBoundParameters, WEB_REQUEST, bind_cmdlet_parameters, read_cmdlet_parameters,
 };
-use super::path_resolution::{filesystem_effect, resolved_path};
-use super::ps_words::{PsWord, ps_statement_words, ps_word};
+use super::path_resolution::{filesystem_effect, refused_expansion, resolved_path};
+use super::ps_words::{
+    PsExpansion, PsWord, leading_group, parenthesized, ps_statement_words, ps_word,
+};
+use super::subexpression_arguments::{content_subexpression, is_content_subexpression};
 use super::{
     Session, VARIABLE_PARAMETERS, powershell_boundary, powershell_unsupported_boundary,
     session_variable,
 };
 
 /// `Invoke-WebRequest` and `Invoke-RestMethod` with `-OutFile` store the
-/// response body in that file; with `-InFile` or `-Body` and a POST, PUT or
-/// PATCH method they send that file or value to the URI.
+/// response body in that file; with `-InFile` or `-Body` they send that file
+/// or value to the URI, whatever the method. Without `-OutFile` the response
+/// reaches the success stream.
 pub(super) fn web_request(
     builder: &mut PlanBuilder,
     nest: &Nest,
-    session: &Session,
+    session: &mut Session,
     arguments: &[PsWord],
     location: Option<&str>,
     node: ProvenanceRef,
@@ -41,7 +47,8 @@ pub(super) fn web_request(
         }
     };
     // Only -Body and the common variable parameters read a `$name`
-    // argument here; anywhere else its value is unknown.
+    // argument here, and only -Body a subexpression's output; anywhere else
+    // its value is unknown.
     let readable = ["Body"]
         .iter()
         .chain(VARIABLE_PARAMETERS)
@@ -62,16 +69,24 @@ pub(super) fn web_request(
     if bound.bound("InFile") || bound.bound("Body") {
         return upload(builder, nest, session, arguments, &bound, location, node);
     }
-    let (Ok(Some(uri)), Ok(Some(file))) = (bound.value("Uri"), bound.value("OutFile")) else {
+    let (Ok(Some(uri)), Ok(file)) = (bound.value("Uri"), bound.value("OutFile")) else {
         powershell_boundary(
             builder,
             node,
-            "PowerShell web request does not name one URI and one -OutFile",
+            "PowerShell web request does not name one URI and at most one -OutFile",
         );
         return false;
     };
-    let complete = bound.complete(builder, node, "Invoke-WebRequest");
-    download(
+    let complete = web_request_complete(builder, arguments, &bound, node);
+    let Some(file) = file else {
+        let method = bound.value("Method").ok().flatten();
+        if let Some(request) = web_response_request(builder, uri, method, node) {
+            send_expanded_environment(builder, arguments, &bound, request);
+        }
+        return complete;
+    };
+    let start = builder.effects_len();
+    let downloaded = download(
         builder,
         nest,
         uri,
@@ -79,73 +94,273 @@ pub(super) fn web_request(
         location,
         node,
         "powershell/invoke-webrequest@v1",
-    ) && complete
+    );
+    send_with_download(builder, arguments, &bound, start);
+    downloaded && complete
+}
+
+/// The -Body argument whose subexpression the request model walks while it
+/// binds the produced bytes to the upload.
+pub(super) fn content_subexpression_argument(
+    session: &Session,
+    arguments: &[PsWord],
+) -> Option<usize> {
+    let bound = read_cmdlet_parameters(arguments, &WEB_REQUEST).ok()?;
+    let index = bound.word("Body")?;
+    let body = &arguments[index];
+    (!body.runs_nested_statements || is_content_subexpression(session, body)).then_some(index)
+}
+
+/// A request to `uri` whose response the cmdlet writes to its success
+/// stream: a `network.request` with the method `-Method` names, GET by
+/// default. Where the response goes after that is the pipeline's.
+fn web_response_request(
+    builder: &mut PlanBuilder,
+    uri: &str,
+    method: Option<&str>,
+    node: ProvenanceRef,
+) -> Option<u32> {
+    let model = builder.node(
+        ProvenanceKind::ModelApplication {
+            model: "powershell/invoke-webrequest-response@v1".into(),
+        },
+        &[node],
+    );
+    let endpoint = match crate::value::parse_url_endpoint(uri) {
+        Some(identity) => ResourceExpr::Concrete { identity },
+        None => unresolved_resource("network"),
+    };
+    let method = method.map_or_else(|| "GET".to_string(), str::to_ascii_uppercase);
+    let request = builder.effect(Effect {
+        id: Default::default(),
+        operation: Operation::new("network.request"),
+        resource: endpoint,
+        attributes: [("method".to_string(), AttrValue::String(method))].into(),
+        modality: Modality::May,
+        request_assurance: RequestAssurance::Exact,
+        realm: effinterp_proto::ExecutionRealm::Host,
+        condition: None,
+        execution: Default::default(),
+        provenance: vec![node, model],
+    });
+    builder.declare_coverage(Domain::new("network"), CoverageLevel::Full);
+    request
+}
+
+/// Whether a web request's binding is complete: a hashtable literal bound to
+/// `-Body` or `-Headers` is read here, entry by entry, so it is established
+/// when every value is.
+fn web_request_complete(
+    builder: &mut PlanBuilder,
+    arguments: &[PsWord],
+    bound: &PsBoundParameters,
+    node: ProvenanceRef,
+) -> bool {
+    bound.complete_reading(builder, node, "Invoke-WebRequest", |name, index| {
+        matches!(name, "Body" | "Headers") && established_dictionary(&arguments[index])
+    })
+}
+
+/// A hashtable literal whose every value is a word the analysis knows.
+fn established_dictionary(word: &PsWord) -> bool {
+    !word.entries.is_empty()
+        && word.entries.iter().all(|entry| {
+            !matches!(
+                entry.value.expansion,
+                PsExpansion::Unestablished | PsExpansion::Subexpression
+            )
+        })
+}
+
+/// The environment values expanded into a web request's `-Body`, `-Uri` or
+/// `-Headers` leave with the request `sent`: each read is marked
+/// `sent_in_request`, as the shell marks a value it expands into an argument
+/// curl sends, and its bytes are bound to the request. Where the request's
+/// one computed value is an established authentication header to an HTTPS
+/// URI (`request_authentication_header`), the request carries
+/// `authentication_header` and `authentication_bound`.
+fn send_expanded_environment(
+    builder: &mut PlanBuilder,
+    arguments: &[PsWord],
+    bound: &PsBoundParameters,
+    sent: u32,
+) {
+    if let Some(kind) = request_authentication_header(builder, arguments, bound) {
+        builder.set_model_effect_attribute(
+            sent as usize,
+            "authentication_header",
+            AttrValue::String(kind.into()),
+        );
+        builder.set_model_effect_attribute(
+            sent as usize,
+            "authentication_bound",
+            AttrValue::Bool(true),
+        );
+    }
+    for read in ["Body", "Uri", "Headers"]
+        .into_iter()
+        .filter_map(|parameter| bound.word(parameter))
+        .flat_map(|index| arguments[index].environment_reads.clone())
+    {
+        builder.set_effect_attribute(read as usize, "sent_in_request", AttrValue::Bool(true));
+        builder.transfer_binding(TransferBinding::new(read, sent));
+    }
+}
+
+/// The scheme of a request's one computed value when it is an
+/// `Authorization: Bearer` or `token` header written as one `-Headers`
+/// hashtable entry that ends with one environment value, sent to a literal
+/// HTTPS URI. Any other computed value (in the URI, the body or another
+/// header) leaves the request uncertified. The cmdlets follow redirects and
+/// drop only `Authorization` from them, so other authentication headers stay
+/// uncertified.
+fn request_authentication_header(
+    builder: &PlanBuilder,
+    arguments: &[PsWord],
+    bound: &PsBoundParameters,
+) -> Option<&'static str> {
+    let uri = bound.literal_value(arguments, "Uri")?;
+    if !crate::models::certifiable_https_url(uri)
+        || ["Uri", "Body", "InFile"].into_iter().any(|parameter| {
+            bound
+                .word(parameter)
+                .is_some_and(|index| !arguments[index].environment_reads.is_empty())
+        })
+    {
+        return None;
+    }
+    let headers = &arguments[bound.word("Headers")?];
+    if !established_dictionary(headers) {
+        return None;
+    }
+    let mut computed = headers
+        .entries
+        .iter()
+        .filter(|entry| !entry.value.environment_reads.is_empty());
+    let entry = computed.next()?;
+    if computed.next().is_some() {
+        return None;
+    }
+    let [(bytes, read)] = entry.value.environment_value_ranges.as_slice() else {
+        return None;
+    };
+    if bytes.end != entry.value.text.len() || entry.value.environment_reads != [*read] {
+        return None;
+    }
+    let Some(ResourceExpr::Concrete {
+        identity: ResourceIdentity::EnvironmentVariable { name },
+    }) = builder.effect_resource(*read as usize)
+    else {
+        return None;
+    };
+    let header = Word::new(vec![
+        WordPart::Literal(format!(
+            "{}: {}",
+            entry.key,
+            &entry.value.text[..bytes.start]
+        )),
+        WordPart::Env(name.clone()),
+    ]);
+    crate::models::authentication_header_kind(&header)
+        .filter(|kind| matches!(*kind, "bearer" | "token"))
+}
+
+/// A request that saves its response with `-OutFile` sends its `-Uri` and
+/// headers all the same: `send_expanded_environment` reads them for the
+/// download the request states from effect `start` on.
+fn send_with_download(
+    builder: &mut PlanBuilder,
+    arguments: &[PsWord],
+    bound: &PsBoundParameters,
+    start: usize,
+) {
+    if let Some(download) = (start..builder.effects_len())
+        .find(|&effect| builder.effect_operation(effect) == Some("network.download"))
+    {
+        send_expanded_environment(builder, arguments, bound, download as u32);
+    }
 }
 
 /// A web request that sends `-InFile`'s file or `-Body`'s value to its URI.
-/// The body's source is the file `-InFile` reads, or the Get-Content read a
-/// `-Body $name` variable holds; a literal body has none.
+/// The body's sources are the file `-InFile` reads, the Get-Content read a
+/// `-Body $name` variable holds, or every file a `-Body (Get-Content PATH)`
+/// subexpression reads. A literal body has none.
+///
+/// The bytes leave whatever the method: a GET sends a dictionary body as the
+/// URI's query and, in PowerShell 7, any other body as the request content,
+/// and an omitted `-Method` is GET. The response goes to `-OutFile` when the
+/// request names one, otherwise to the success stream.
 fn upload(
     builder: &mut PlanBuilder,
     nest: &Nest,
-    session: &Session,
+    session: &mut Session,
     arguments: &[PsWord],
     bound: &PsBoundParameters,
     location: Option<&str>,
     node: ProvenanceRef,
 ) -> bool {
-    let method = bound.value("Method").ok().flatten();
-    if !method.is_some_and(|method| {
-        ["Post", "Put", "Patch"]
-            .iter()
-            .any(|upload| upload.eq_ignore_ascii_case(method))
-    }) {
-        powershell_boundary(
-            builder,
-            node,
-            "PowerShell web request body is sent without a POST, PUT or PATCH method",
-        );
-        return false;
-    }
-    let (Ok(Some(uri)), Ok(in_file), Ok(body)) = (
+    let (Ok(Some(uri)), Ok(in_file), Ok(out_file)) = (
         bound.value("Uri"),
         bound.value("InFile"),
-        bound.value("Body"),
+        bound.value("OutFile"),
     ) else {
         powershell_boundary(
             builder,
             node,
-            "PowerShell web request does not name one URI and one body",
+            "PowerShell web request does not name one URI, one body and at most one -OutFile",
         );
         return false;
     };
-    if bound.bound("OutFile") || in_file.is_some() && body.is_some() {
+    // PowerShell refuses to bind both: the request is never sent.
+    if bound.bound("InFile") && bound.bound("Body") {
         powershell_boundary(
             builder,
             node,
-            "PowerShell web request combines -InFile, -Body or -OutFile",
+            "PowerShell web request combines -InFile and -Body",
         );
         return false;
     }
-    let mut complete = bound.complete(builder, node, "Invoke-WebRequest");
+    let mut complete = web_request_complete(builder, arguments, bound, node);
     let model = "powershell/invoke-webrequest-upload@v1";
-    let source = match (in_file, body) {
-        (Some(file), _) => {
-            let Some(resource) =
-                resolved_path(builder, nest, file, false, location, node, "upload")
-            else {
-                return false;
-            };
-            filesystem_effect(
-                builder,
-                "filesystem.read",
-                resource,
-                crate::models::common::program_input_attrs(),
-                node,
-                model,
-            )
+    let sources = if bound.bound("InFile") {
+        match in_file {
+            Some(file) => {
+                let Some(resource) =
+                    resolved_path(builder, nest, file, false, location, node, "upload")
+                else {
+                    return false;
+                };
+                filesystem_effect(
+                    builder,
+                    "filesystem.read",
+                    resource,
+                    crate::models::common::program_input_attrs(),
+                    node,
+                    model,
+                )
+                .into_iter()
+                .collect()
+            }
+            None => Vec::new(),
         }
-        (None, Some(_)) => match bound.word("Body").map(|index| &arguments[index]) {
+    } else if bound.bound("Body") {
+        match bound.word("Body").map(|index| &arguments[index]) {
+            // `-Body (Get-Content PATH)` sends what the read returns. Any
+            // other command's output is a body the grammar does not read; the
+            // request is still sent.
+            Some(body) if body.expansion == PsExpansion::Subexpression => {
+                match content_subexpression(builder, nest, session, body, location, node, false) {
+                    Some((read, reads)) => {
+                        complete &= read;
+                        reads
+                    }
+                    None => {
+                        refused_expansion(builder, node, &body.expansion);
+                        complete = false;
+                        Vec::new()
+                    }
+                }
+            }
             // The request is still sent; only what its body carries is
             // unknown.
             Some(body) if session_variable(body) => {
@@ -158,11 +373,12 @@ fn upload(
                     );
                     complete = false;
                 }
-                content
+                content.into_iter().collect()
             }
-            _ => None,
-        },
-        (None, None) => None,
+            _ => Vec::new(),
+        }
+    } else {
+        Vec::new()
     };
     let model = builder.node(
         ProvenanceKind::ModelApplication {
@@ -186,11 +402,34 @@ fn upload(
         execution: Default::default(),
         provenance: vec![node, model],
     });
-    if let (Some(source), Some(sent)) = (source, sent) {
-        builder.transfer_binding(TransferBinding::new(source, sent));
+    if let Some(sent) = sent {
+        for source in sources {
+            builder.transfer_binding(TransferBinding::new(source, sent));
+        }
+        send_expanded_environment(builder, arguments, bound, sent);
     }
     builder.declare_coverage(Domain::new("network"), CoverageLevel::Full);
-    complete
+    match out_file {
+        Some(file) => {
+            let start = builder.effects_len();
+            let downloaded = download(
+                builder,
+                nest,
+                uri,
+                file,
+                location,
+                node,
+                "powershell/invoke-webrequest@v1",
+            );
+            send_with_download(builder, arguments, bound, start);
+            downloaded && complete
+        }
+        None => {
+            let method = bound.value("Method").ok().flatten();
+            web_response_request(builder, uri, method, node);
+            complete
+        }
+    }
 }
 
 /// The `System.Net.WebClient` constructions whose `DownloadFile` call this
@@ -260,43 +499,6 @@ pub(super) enum DownloadExpression {
     Content(Option<String>),
     /// Nested past the unwrap limit; the limit boundary is recorded.
     Saturated,
-}
-
-/// `Invoke-Expression (DOWNLOAD)`: the downloaded content passed as the code
-/// argument.
-pub(super) fn invoked_remote_content(
-    builder: &mut PlanBuilder,
-    nest: &Nest,
-    session: &Session,
-    statement: &str,
-    node: ProvenanceRef,
-) -> Option<DownloadExpression> {
-    let statement = statement.trim();
-    let name_len = statement
-        .find(|character: char| character.is_whitespace() || character == '(')
-        .unwrap_or(statement.len());
-    let (name, argument) = statement.split_at(name_len);
-    if !session.runs_cmdlet(name, "Invoke-Expression") {
-        return None;
-    }
-    let argument = argument.trim();
-    let argument = argument
-        .strip_prefix('-')
-        .and_then(|rest| {
-            let (parameter, value) = rest.split_once(char::is_whitespace)?;
-            "Command"
-                .get(..parameter.len())
-                .is_some_and(|prefix| {
-                    !parameter.is_empty() && prefix.eq_ignore_ascii_case(parameter)
-                })
-                .then_some(value.trim_start())
-        })
-        .unwrap_or(argument);
-    // Only an argument in expression mode is evaluated before it is passed.
-    if !argument.starts_with('(') && !argument.starts_with("$(") {
-        return None;
-    }
-    remote_content(builder, nest, session, argument, node)
 }
 
 /// The value of an expression that is a web response body: a web request
@@ -380,40 +582,6 @@ pub(super) fn remote_content(
     Some(DownloadExpression::Content(
         (!uri.contains('$')).then(|| uri.to_string()),
     ))
-}
-
-/// The inside of `(...)` or `$(...)` when the parentheses enclose the whole
-/// expression.
-fn parenthesized(expression: &str) -> Option<&str> {
-    leading_group(expression)
-        .filter(|(_, rest)| rest.is_empty())
-        .map(|(inner, _)| inner)
-}
-
-/// The inside of the `(...)` or `$(...)` that opens `expression`, and the text
-/// after its closing parenthesis.
-fn leading_group(expression: &str) -> Option<(&str, &str)> {
-    let inner = expression
-        .strip_prefix("$(")
-        .or_else(|| expression.strip_prefix('('))?;
-    let mut depth = 1u32;
-    let mut quote = None;
-    for (index, character) in inner.char_indices() {
-        match (quote, character) {
-            (Some(open), _) if character == open => quote = None,
-            (Some(_), _) => {}
-            (None, '\'' | '"') => quote = Some(character),
-            (None, '(') => depth += 1,
-            (None, ')') => {
-                depth -= 1;
-                if depth == 0 {
-                    return Some((&inner[..index], &inner[index + 1..]));
-                }
-            }
-            _ => {}
-        }
-    }
-    None
 }
 
 /// The spellings of the ScriptBlock type; `System.` is implied in a type name.
@@ -542,66 +710,6 @@ pub(super) fn scriptblock_create(expression: &str) -> Option<(&str, &str)> {
         .trim_start();
     let call = &expression[expression.len() - rest.len()..];
     call.starts_with('(').then(|| leading_group(call))?
-}
-
-/// Code a web response carries, run by `Invoke-Expression` in this session.
-/// The code itself is unknown, so the session is too once it has run.
-pub(super) fn remote_execution(
-    builder: &mut PlanBuilder,
-    url: Option<String>,
-    node: ProvenanceRef,
-) {
-    let model = builder.node(
-        ProvenanceKind::ModelApplication {
-            model: "powershell/invoke-expression-download@v1".into(),
-        },
-        &[node],
-    );
-    let effect = |operation: &str, resource, attributes| Effect {
-        id: Default::default(),
-        operation: Operation::new(operation),
-        resource,
-        attributes,
-        modality: Modality::May,
-        request_assurance: RequestAssurance::Exact,
-        realm: effinterp_proto::ExecutionRealm::Host,
-        condition: None,
-        execution: Default::default(),
-        provenance: vec![node, model],
-    };
-    let endpoint = match url.as_deref().and_then(crate::value::parse_url_endpoint) {
-        Some(identity) => ResourceExpr::Concrete { identity },
-        None => unresolved_resource("network"),
-    };
-    let source = builder.effect(effect("network.download", endpoint, Default::default()));
-    // Invoke-Expression runs the content inside the PowerShell process itself.
-    let interpreter = match builder.launching_command() {
-        Some(command) => ResourceExpr::Concrete {
-            identity: crate::paths::process_identity_with_cwd(
-                &[crate::word::Word::literal(command)],
-                builder.current_execution_cwd(),
-            ),
-        },
-        None => unresolved_resource("process"),
-    };
-    let execution = builder.effect(effect(
-        "process.code_execution",
-        interpreter,
-        [(
-            "source".to_string(),
-            effinterp_proto::AttrValue::String("argument".into()),
-        )]
-        .into_iter()
-        .collect(),
-    ));
-    if let (Some(source), Some(execution)) = (source, execution) {
-        builder.transfer_binding(TransferBinding::new(source, execution));
-    }
-    let mut code = powershell_unsupported_boundary(node);
-    code.reason = BoundaryReason::UNMODELED_DYNAMIC_CODE;
-    code.class = BoundaryClass::Unresolved;
-    code.detail = Some("PowerShell Invoke-Expression runs downloaded code".into());
-    builder.boundary(code);
 }
 
 /// A download of `url` whose body is written to `file`.

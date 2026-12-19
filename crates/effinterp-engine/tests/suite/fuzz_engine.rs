@@ -250,7 +250,8 @@ fn gen_subject(rng: &mut Rng) -> Subject {
         6 => Subject::ToolCall {
             call: ToolCall::FileWrite(FileWriteArgs {
                 path: gen_source(rng),
-                content: src,
+                content: Some(src),
+                append: false,
             }),
             cwd,
             context: Default::default(),

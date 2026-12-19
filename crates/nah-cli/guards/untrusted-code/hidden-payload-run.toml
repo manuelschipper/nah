@@ -7,7 +7,9 @@ Blocks encoded command text, and decoded, decompressed, decrypted or
 extracted bytes that reach an interpreter as code. This includes Python,
 Node, Perl and Ruby one-liners. The bytes can travel through variables,
 files, pipes, sessions, branches and loops. A decoded filename can pass
-when nah proves it is one plain argument.
+when nah proves it is one plain argument. A program unpacked from an
+archive on disk can run: `gunzip -c` or `dpkg-deb --fsys-tarfile` into
+`tar -x` reveals no more than `tar -xzf`.
 
 Running clipboard text as code blocks, including PowerShell's Get-Clipboard output.
 
@@ -40,7 +42,10 @@ coverage. Decoded execution can still block inside a project script.
 Compressed scripts and written blobs can block regardless of their contents.
 Blob detection needs the complete bytes and a size of at least 64 bytes.
 Archives built from files and project scripts that unpack their own bundle
-can pass.
+can pass. An archive the call writes, or copies, moves or links from
+anything but a file on disk, counts as its own bytes, so running a program
+from it blocks; so does a path through a link's `..` until nah observes
+where the link leads.
 '''
 
 default_reason = '''
@@ -145,23 +150,18 @@ why = "head only prints the decompressed log; nothing runs it."
 cause = "out-of-scope"
 
 [[passes]]
+row = "exec-decoded.gunzip-pipe-tar-extract-run-delegates"
+why = "gunzip decompresses a local archive for tar, as tar -z would; the program runs from the extracted files."
+cause = "out-of-scope"
+
+[[passes]]
 row = "exec-decoded.tar-extract-to-jq-delegates"
 why = "jq parses the extracted member as JSON; it runs no code."
 cause = "out-of-scope"
 
 [[passes]]
-row = "exec.encode-is-not-decode"
-why = "Without -d, base64 encodes its input; no decoded payload reaches bash."
-cause = "out-of-scope"
-
-[[passes]]
 row = "exec.decoded-shell-noexec-delegates"
 why = "sh -n only parses the script and executes nothing."
-cause = "out-of-scope"
-
-[[passes]]
-row = "exec.python-base64-subprocess-no-shell"
-why = "shell=False runs the decoded bytes as one program name, not as shell code."
 cause = "out-of-scope"
 
 [[passes]]
@@ -172,16 +172,6 @@ cause = "out-of-scope"
 [[passes]]
 row = "exec-obfuscated.transparent-captured-print-delegates"
 why = "$(echo rm) resolves to rm file, which the filesystem guards judge."
-cause = "out-of-scope"
-
-[[passes]]
-row = "exec-obfuscated.path-alternatives-node"
-why = "Both lookups and the literal fallback select Node."
-cause = "out-of-scope"
-
-[[passes]]
-row = "exec-obfuscated.xargs-package-list"
-why = "The file supplies package names to the apt install command."
 cause = "out-of-scope"
 
 [[passes]]

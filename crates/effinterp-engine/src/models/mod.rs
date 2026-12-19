@@ -2,6 +2,7 @@ mod agent_settings;
 mod archive;
 pub use archive::ArchiveReadSelection;
 pub(crate) use archive::{extraction_scope, note_extracted_entries};
+pub use find::FindPrintedPaths;
 mod args;
 mod artifact;
 mod backup;
@@ -57,6 +58,7 @@ mod slurm;
 mod sourceexec;
 mod storage;
 mod stream_decode;
+pub(crate) use stream_decode::only_unpacks_files_on_disk;
 mod subprocess;
 pub(crate) mod system;
 pub(crate) mod sysutils;
@@ -84,32 +86,39 @@ pub(crate) use find::{
 pub use fsutils::sed_substitution;
 pub use invocation_ctx::{InvocationCtx, ModelBindingEnd, ModelCausalBinding, StdinValue};
 pub(crate) use invocation_ctx::{
-    PrintedPathConsumer, PrintedPaths, StdinFile, StdinFileRead, apply_in_process_command,
-    source_parent, source_refusal_detail, unknown_program_file,
+    PrintedPathConsumer, PrintedPathDelimiter, PrintedPaths, StdinFile, StdinFileRead,
+    apply_in_process_command, source_parent, source_refusal_detail, unknown_program_file,
 };
 pub use lifecycle::{FrameworkLifecycle, LIFECYCLE_CATALOG, LifecycleSig};
 pub(crate) use net::{
-    CurlFlowInfo, CurlFlowOutput, CurlTrace, CurlTraceOutput, WgetOptionOrder, curl_flow_info,
+    CurlFlowInfo, CurlFlowOutput, CurlTrace, CurlTraceOutput, SentArguments, WgetOptionOrder,
+    authentication_header_kind, certifiable_https_url, curl_flow_info, http_client_sent_arguments,
     wget_flow_info,
 };
 use program_names::GNU_INSTALL_LONG_OPTIONS;
 pub(crate) use program_names::{
-    exe_stem, folded_program, gnu_install_long_option, invoked_utility, program_name, utility_base,
-    utility_dialect, utility_name, versioned_python_program, windows_executable_stem,
+    exe_stem, folded_program, gnu_install_long_option, invoked_utility, platform_file_program,
+    platform_program_name, program_name, selected_command_name, utility_base, utility_dialect,
+    utility_name, versioned_python_program, windows_batch_stem, windows_binary_stem,
+    windows_executable_stem,
 };
 pub(crate) use registry::CompiledRegistry;
 pub use registry::{
     RegistryError, compile_registry, compile_registry_with_builtin, executable_permission_mode,
 };
-pub(crate) use subprocess::environment_disclosure::environment_disclosure;
+pub(crate) use subprocess::environment_disclosure::{
+    environment_disclosure, environment_listing_disclosure,
+};
 pub(crate) use subprocess::shell_invocation::BashOptions;
 pub use subprocess::sudo_target_path::SUDO_TARGET_PATH_BOUNDARY_DETAIL;
 pub(crate) use subprocess::xargs::{XargsConsumer, xargs_printed_path_consumer};
 
-/// What a program's stdout is known to hold, though not its bytes: the
-/// shape a capture of it takes (`CommandModel::printed_shape`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// What a program's stdout is known to hold: the shape a capture of it
+/// takes (`CommandModel::printed_shape`).
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PrintedShape {
+    /// A bounded stream of literal lines, including their newlines.
+    LiteralLines(String),
     /// One path segment, less the newline a capture drops: never empty, no
     /// `/`, whitespace or pattern character (`*?[]\`), and not starting with
     /// `.`, so it is never `.` or `..` and stays one word unquoted. A capture
@@ -165,9 +174,13 @@ pub trait CommandModel: Send + Sync {
     fn requires_established_identity(&self, _ctx: &InvocationCtx) -> bool {
         !self.may_print_environment()
     }
-    /// Whether this invocation is still analyzed when a PATH search leaves
-    /// the executable's identity unresolved.
-    fn applies_under_unresolved_identity(&self, _ctx: &InvocationCtx) -> bool {
+    /// Whether an unanswered PATH entry ahead of the program the search found
+    /// stays a possible launch of this model: the search then ends
+    /// unresolved and the model runs by name, instead of only the program
+    /// found later. Either way the name raises the model's dangers; a PATH
+    /// search that ends unresolved always runs the model by name, its
+    /// identity unestablished, so no excuse clears its effects.
+    fn keeps_unanswered_path_candidate(&self, _ctx: &InvocationCtx) -> bool {
         false
     }
     /// Keep the ordinary conservative bare-name effects even when a PATH
@@ -179,8 +192,8 @@ pub trait CommandModel: Send + Sync {
     fn stdout_value_bindings(&self, _argv: &[Word]) -> Vec<ModelCausalBinding> {
         Vec::new()
     }
-    /// What this invocation prints when Nah does not know the bytes, such as
-    /// one path segment for `uname -m`: what a capture of it can hold.
+    /// What a capture of this invocation can hold, as exact lines or a
+    /// shape such as one path segment for `uname -m`.
     fn printed_shape(&self, _argv: &[Word]) -> Option<PrintedShape> {
         None
     }
@@ -299,7 +312,9 @@ impl Catalog {
                 } else if matches!(
                     model.id(),
                     "p18b/transfer-archive-process/zstd@v1"
+                        | "p18b/transfer-archive-process/xz@v1"
                         | "p18b/transfer-archive-process/unxz@v1"
+                        | "p18b/transfer-archive-process/bzip2@v1"
                         | "p18b/transfer-archive-process/bunzip2@v1"
                         | "p18b/transfer-archive-process/pigz@v1"
                         | "p18b/transfer-archive-process/lz4@v1"
@@ -356,34 +371,32 @@ impl Catalog {
         models.extend(pkgmgr::pkgmgr_models());
         models.extend(artifact::literal_package_publication_models());
         models.extend(release::release_models());
-        let mut ownership = std::collections::BTreeMap::new();
-        if !builtin {
-            for (index, model) in models.iter().enumerate() {
-                if model.domains().is_empty() {
-                    return Err(RegistryError::InvalidDeclaration {
-                        id: model.id().to_string(),
-                        detail: "model declares no effect domains".into(),
+        // Command lookup is keyed by the names each model declares, so the
+        // order models are registered in never decides which model a command
+        // reaches, and two models claiming one name fail here, also for the
+        // builtin catalog.
+        let mut by_command = std::collections::BTreeMap::new();
+        for (index, model) in models.iter().enumerate() {
+            if model.domains().is_empty() {
+                return Err(RegistryError::InvalidDeclaration {
+                    id: model.id().to_string(),
+                    detail: "model declares no effect domains".into(),
+                });
+            }
+            for command in model.command_names() {
+                if let Some(first) = by_command.insert((*command).to_string(), index) {
+                    return Err(RegistryError::CommandOwnership {
+                        command: (*command).to_string(),
+                        first: models[first].id().to_string(),
+                        second: model.id().to_string(),
                     });
-                }
-                for command in model.command_names() {
-                    if let Some(first) = ownership.insert((*command).to_string(), index) {
-                        return Err(RegistryError::CommandOwnership {
-                            command: (*command).to_string(),
-                            first: models[first].id().to_string(),
-                            second: model.id().to_string(),
-                        });
-                    }
                 }
             }
         }
         Ok(Self {
-            by_command: ownership,
+            by_command,
             builtin,
-            model_set_id: if builtin {
-                std::sync::OnceLock::from(registry::BUILTIN_MODEL_SET_ID.to_string())
-            } else {
-                std::sync::OnceLock::new()
-            },
+            model_set_id: std::sync::OnceLock::new(),
             models,
             library_apis,
             mcp_tools,
@@ -513,13 +526,7 @@ impl Catalog {
     }
 
     pub fn find(&self, command_name: &str) -> Option<&dyn CommandModel> {
-        let find = |name| {
-            if self.builtin {
-                registry::generated_builtin_model_index(name)
-            } else {
-                self.by_command.get(name).copied()
-            }
-        };
+        let find = |name: &str| self.by_command.get(name).copied();
         if let Some(index) = find(command_name) {
             return Some(self.models[index].as_ref());
         }
@@ -659,7 +666,7 @@ impl Catalog {
 
         let mut h = blake3::Hasher::new();
         h.update(b"ei-model-set\0v1\0");
-        h.update(effinterp_proto::SCHEMA_V1.as_bytes());
+        h.update(effinterp_proto::SCHEMA_V2.as_bytes());
         h.update(b"\0registry\0");
         h.update(self.registry_digest.as_bytes());
         h.update(b"\0program-roles\0");
@@ -785,22 +792,20 @@ mod tests {
     }
 
     #[test]
+    fn homebrew_gnu_names_reach_a_builtin_model() {
+        let catalog = Catalog::builtin();
+        for (alias, base) in registry::HOMEBREW_GNU_NAMES {
+            assert!(
+                catalog.by_command.contains_key(*base),
+                "no model for {alias} ({base})"
+            );
+        }
+    }
+
+    #[test]
     fn model_set_id_is_content_derived_and_stable() {
         let catalog = Catalog::builtin();
-        for (index, model) in catalog.models.iter().enumerate() {
-            assert!(!model.domains().is_empty());
-            for command in model.command_names() {
-                assert_eq!(
-                    registry::generated_builtin_model_index(command),
-                    Some(index)
-                );
-            }
-        }
-        for (command, index) in registry::GENERATED_BUILTIN_COMMAND_INDEX {
-            assert!(catalog.models[*index].command_names().contains(command));
-        }
         let a = catalog.model_set_id();
-        assert_eq!(a, catalog.compute_model_set_id());
         let b = Catalog::builtin().model_set_id();
         // Deterministic: constructing the catalog twice yields the same id.
         assert_eq!(a, b);

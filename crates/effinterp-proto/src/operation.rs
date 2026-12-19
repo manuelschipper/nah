@@ -1,6 +1,8 @@
 use std::borrow::Cow;
 
-use crate::{Operation, ResourceFamily};
+use crate::{
+    AttrValue, Effect, Operation, PathPlatform, ResourceExpr, ResourceFamily, ResourceIdentity,
+};
 
 /// The registered writer vocabulary; readers may retain operations outside this registry.
 #[derive(Debug)]
@@ -648,6 +650,23 @@ pub const OPERATIONS: &[OperationSpec] = &[
         destructive: false,
         outcomes: &[],
     },
+    // A registry write sets a value, or creates a key; a delete removes a
+    // value, or a key with every key below it. Either replaces state other
+    // programs read at their next start.
+    OperationSpec {
+        name: "system.registry_delete",
+        domain: "system",
+        families: &[ResourceFamily(Cow::Borrowed("reg"))],
+        destructive: true,
+        outcomes: &[],
+    },
+    OperationSpec {
+        name: "system.registry_write",
+        domain: "system",
+        families: &[ResourceFamily(Cow::Borrowed("reg"))],
+        destructive: true,
+        outcomes: &[],
+    },
     OperationSpec {
         name: "system.scheduled_job_delete",
         domain: "system",
@@ -715,6 +734,59 @@ impl Operation {
             .binary_search_by(|spec| spec.name.cmp(self.as_str()))
             .ok()
             .map(|index| &OPERATIONS[index])
+    }
+}
+
+impl Effect {
+    /// The filesystem tree under which an effect of this operation, outside
+    /// the filesystem domain, may replace files, read from the effect's
+    /// `resource`. A Git working-tree write or discard (`git pull`, `git
+    /// checkout`, `git reset --hard`, `git stash pop`) rewrites the files
+    /// under its pathspec, which is relative to the worktree, or under the
+    /// whole worktree when the pathspec is absent or a pattern. Filesystem
+    /// operations already carry the paths they change in their resources.
+    pub fn rewritten_filesystem_tree(&self, platform: PathPlatform) -> Option<ResourceExpr> {
+        if !matches!(
+            self.operation.as_str(),
+            "git.worktree_write" | "git.worktree_discard"
+        ) || self.attributes.get("worktree_prune") == Some(&AttrValue::Bool(true))
+        {
+            return None;
+        }
+        let ResourceExpr::Concrete {
+            identity:
+                ResourceIdentity::GitRepository {
+                    worktree: Some(worktree),
+                    pathspec,
+                    ..
+                },
+        } = &self.resource
+        else {
+            return None;
+        };
+        let below = |root: &str, spec: &str| {
+            let joined = if crate::is_absolute_path(spec, platform) {
+                spec.to_string()
+            } else {
+                format!("{root}/{spec}")
+            };
+            crate::normalize_path(&joined, platform)
+        };
+        match (worktree.as_ref(), pathspec.as_deref()) {
+            (
+                ResourceExpr::Concrete {
+                    identity: ResourceIdentity::FsPath { path: root },
+                },
+                Some(ResourceExpr::Concrete {
+                    identity: ResourceIdentity::FsPath { path: spec },
+                }),
+            ) if !spec.contains(['*', '?', '[', ':']) => Some(ResourceExpr::Concrete {
+                identity: ResourceIdentity::FsPath {
+                    path: below(root, spec),
+                },
+            }),
+            (worktree, _) => Some(worktree.clone()),
+        }
     }
 }
 

@@ -123,10 +123,12 @@ fn byte_flow_enforces_edge_assurance_realm_and_success_path() {
     let exact = Traversal::ByteFlow {
         assurance: ByteFlowAssurance::Exact,
         edges: all_byte_edges(),
+        avoiding: None,
     };
     let conservative = Traversal::ByteFlow {
         assurance: ByteFlowAssurance::Conservative,
         edges: all_byte_edges(),
+        avoiding: None,
     };
     assert_eq!(evaluate(&plan, flow(exact.clone())), Outcome::NoMatch);
 
@@ -192,6 +194,7 @@ fn byte_flow_enforces_edge_assurance_realm_and_success_path() {
     let transfer_only = Traversal::ByteFlow {
         assurance: ByteFlowAssurance::Conservative,
         edges: vec![ByteFlowEdgeKind::ContentPreservingTransfer],
+        avoiding: None,
     };
     assert!(matches!(
         evaluate(&plan, flow(transfer_only.clone())),
@@ -285,9 +288,90 @@ fn byte_flow_enforces_edge_assurance_realm_and_success_path() {
         let invalid = Query::new(flow(Traversal::ByteFlow {
             assurance: ByteFlowAssurance::Exact,
             edges,
+            avoiding: None,
         }));
         assert!(matches!(invalid.validate(), Err(Refusal::InvalidInput(_))));
     }
+}
+
+#[test]
+fn byte_flow_avoidance_excludes_routes_through_matching_interactions() {
+    let mut plan = plan();
+    let graph = plan.causality.graph.as_mut().unwrap();
+    let (exec_id, read_id, upload_id) = (
+        graph.nodes[9].id.clone(),
+        graph.nodes[10].id.clone(),
+        graph.nodes[11].id.clone(),
+    );
+    let mut edge = graph.edges[2].clone();
+    edge.reason = CausalReason::ValueDependency;
+    edge.assurance = CausalAssurance::Exact;
+    edge.condition = None;
+    // The read's bytes reach the upload only through the process launch.
+    for (from, to) in [(&read_id, &exec_id), (&exec_id, &upload_id)] {
+        graph.edges.push(effinterp_proto::CausalEdge {
+            from: from.clone(),
+            to: to.clone(),
+            ..edge.clone()
+        });
+    }
+    let flow = |avoiding: &str| Assertion::Flow {
+        source: Endpoint::Interaction(selector("filesystem.read", ResourcePredicate::Any)),
+        destination: Endpoint::Interaction(selector("network.upload", ResourcePredicate::Any)),
+        traversal: Traversal::ByteFlow {
+            assurance: ByteFlowAssurance::Exact,
+            edges: all_byte_edges(),
+            avoiding: Some(Box::new(selector(avoiding, ResourcePredicate::Any))),
+        },
+        provenance: RouteProvenance::Any,
+        absence: FlowAbsence::CausalCoverage,
+    };
+    assert_eq!(evaluate(&plan, flow("process.exec")), Outcome::NoMatch);
+    // The source and destination are never avoided themselves.
+    assert!(matches!(
+        evaluate(&plan, flow("filesystem.read")),
+        Outcome::Match(_)
+    ));
+    // One evaluator answers each query by its own avoided selector, even one
+    // at the address of a selector it evaluated before.
+    let evaluator = Evaluator::new(&plan, BTreeMap::new(), &NO_LABELS, QueryLimits::default());
+    let mut query = Query::new(flow("process.exec"));
+    assert_eq!(evaluator.evaluate(&query), Outcome::NoMatch);
+    let Assertion::Flow {
+        traversal:
+            Traversal::ByteFlow {
+                avoiding: Some(avoiding),
+                ..
+            },
+        ..
+    } = &mut query.assertion
+    else {
+        unreachable!()
+    };
+    **avoiding = selector("filesystem.write", ResourcePredicate::Any);
+    assert!(matches!(evaluator.evaluate(&query), Outcome::Match(_)));
+
+    // A second, direct route avoids the launch.
+    plan.causality
+        .graph
+        .as_mut()
+        .unwrap()
+        .edges
+        .push(effinterp_proto::CausalEdge {
+            from: read_id,
+            to: upload_id,
+            ..edge
+        });
+    assert!(matches!(
+        evaluate(&plan, flow("process.exec")),
+        Outcome::Match(Witness::Flow { route, .. }) if route.len() == 2
+    ));
+
+    let older = Query {
+        schema_version: 6,
+        assertion: flow("process.exec"),
+    };
+    assert!(matches!(older.validate(), Err(Refusal::InvalidInput(_))));
 }
 
 #[test]
@@ -327,6 +411,7 @@ fn byte_flow_qualifies_state_transitions_and_exact_aliases() {
         traversal: Traversal::ByteFlow {
             assurance: ByteFlowAssurance::Exact,
             edges: all_byte_edges(),
+            avoiding: None,
         },
         provenance: RouteProvenance::Any,
         absence: FlowAbsence::CausalCoverage,
@@ -446,6 +531,7 @@ fn effect_bindings_join_flow_endpoints_and_related_effects() {
                     traversal: Traversal::ByteFlow {
                         assurance: ByteFlowAssurance::Conservative,
                         edges: all_byte_edges(),
+                        avoiding: None,
                     },
                     provenance: RouteProvenance::Any,
                     absence: FlowAbsence::CausalCoverage,
@@ -485,9 +571,9 @@ fn effect_bindings_join_flow_endpoints_and_related_effects() {
     assert!(matches!(evaluate(&plan, query()), Outcome::Match(_)));
     plan.effects.pop();
 
-    plan.causality.graph.as_mut().unwrap().nodes[10]
-        .provenance
-        .clear();
+    // A graph past its node limit keeps no interaction for the read.
+    plan.causality.graph.as_mut().unwrap().nodes[10].occurrence =
+        OccurrenceKind::Port { port: Port::Value };
     let read = plan
         .effects
         .iter()
@@ -539,6 +625,7 @@ fn port_endpoints_select_typed_ports_of_the_bound_call() {
             traversal: Traversal::ByteFlow {
                 assurance: ByteFlowAssurance::Exact,
                 edges: all_byte_edges(),
+                avoiding: None,
             },
             provenance: RouteProvenance::Any,
             absence: FlowAbsence::CausalCoverage,
@@ -674,7 +761,9 @@ fn transfer_destinations_count_where_a_bound_move_sends_its_content() {
     *operation = effinterp_proto::Operation::new("filesystem.delete");
     let mut destination = graph.nodes[node_of(graph, "network.upload")].clone();
     destination.id = OccurrenceId("backup".into());
+    // The hand-added destinations name no effect of the plan.
     destination.occurrence = OccurrenceKind::ResourceInteraction {
+        effect: effinterp_proto::EffectRef(u32::MAX),
         operation: effinterp_proto::Operation::new("filesystem.write"),
         resource: filesystem_path("/backup", None, PathPlatform::Posix),
         attributes: BTreeMap::new(),
@@ -740,6 +829,7 @@ fn transfer_destinations_count_where_a_bound_move_sends_its_content() {
     let mut other = destination.clone();
     other.id = OccurrenceId("elsewhere".into());
     other.occurrence = OccurrenceKind::ResourceInteraction {
+        effect: effinterp_proto::EffectRef(u32::MAX),
         operation: effinterp_proto::Operation::new("filesystem.write"),
         resource: filesystem_path("/elsewhere", None, PathPlatform::Posix),
         attributes: BTreeMap::new(),
@@ -779,4 +869,44 @@ fn transfer_destinations_count_where_a_bound_move_sends_its_content() {
         destination: ResourcePredicate::Any,
     });
     assert!(matches!(unbound.validate(), Err(Refusal::InvalidInput(_))));
+}
+
+/// A bound effect's flow endpoint is the interaction the plan names as its
+/// own, wherever the graph lists it: reordering two uploads whose copied
+/// fields agree, even all of them, still finds the upload of `/fixture/a`.
+#[test]
+fn bound_endpoints_follow_named_interactions_through_reordering() {
+    let reads_a = || Assertion::BindEffect {
+        name: "upload".into(),
+        related: None,
+        selector: selector("network.upload", ResourcePredicate::Any),
+        closure: Some(Closure::DomainFullOrBoundaryFree {
+            domain: "network".into(),
+        }),
+        assertion: Arc::new(Assertion::Flow {
+            source: Endpoint::Interaction(selector(
+                "filesystem.read",
+                rendered(
+                    Projection::Resource,
+                    TextPredicate::Equals("/fixture/a".into()),
+                ),
+            )),
+            destination: Endpoint::EffectBinding {
+                name: "upload".into(),
+            },
+            traversal: Traversal::ByteFlow {
+                assurance: ByteFlowAssurance::Conservative,
+                edges: all_byte_edges(),
+                avoiding: None,
+            },
+            provenance: RouteProvenance::Any,
+            absence: FlowAbsence::CausalCoverage,
+        }),
+    };
+    for plan in effinterp_testkit::two_uploads::two_upload_variants() {
+        let Outcome::Match(Witness::BindEffect { effect, .. }) = evaluate(&plan, reads_a()) else {
+            panic!("an upload carries /fixture/a")
+        };
+        assert_eq!(effect, plan.effects[1].id);
+    }
 }

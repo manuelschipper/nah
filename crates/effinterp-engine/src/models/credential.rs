@@ -18,10 +18,15 @@ mod gcloud_secrets;
 mod gopass;
 mod infisical;
 mod jmespath;
+mod keepassxc;
 mod kubernetes_secret;
+mod kwallet;
 mod macos_keychain;
+mod networkmanager;
 mod onepassword;
 mod pass;
+mod python_keyring;
+mod secret_service;
 mod sops;
 mod vault;
 mod vault_kv_destroy;
@@ -59,5 +64,10 @@ pub(super) fn credential_models() -> Vec<Box<dyn CommandModel>> {
         Box::new(pass::Pass),
         Box::new(gopass::Gopass),
         Box::new(sops::Sops),
+        Box::new(secret_service::SecretTool),
+        Box::new(python_keyring::PythonKeyring),
+        Box::new(networkmanager::Nmcli),
+        Box::new(kwallet::KwalletQuery),
+        Box::new(keepassxc::KeepassxcCli),
     ]
 }

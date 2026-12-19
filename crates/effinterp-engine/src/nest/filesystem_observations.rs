@@ -14,7 +14,7 @@ use filesystem_races::{LaneChanges, LaneRegion};
 
 /// What a modeled change does to the topology at its path
 /// ([`Budget::note_topology_mutation`]).
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum TopologyChange {
     /// A plain directory creation, as `mkdir` makes.
     CreatesDirectory,
@@ -44,7 +44,7 @@ pub(super) struct FilesystemState {
     /// `rm -rf build/*.o` makes: the literal directory, the glob that
     /// selects among its entries, and the kind of change. An entry of that
     /// directory the glob cannot match keeps its initial facts.
-    pattern_mutations: Vec<(String, String, TopologyChange)>,
+    pattern_mutations: BTreeSet<(String, String, TopologyChange)>,
     /// A modeled topology change the analysis could not pin to one path.
     topology_unknown: bool,
     /// Concrete paths a modeled write reached. A write can create the entry
@@ -213,7 +213,7 @@ impl Budget {
             {
                 state
                     .pattern_mutations
-                    .push((directory.to_string(), name.to_string(), change));
+                    .insert((directory.to_string(), name.to_string(), change));
             }
             _ => state.topology_unknown = true,
         });
@@ -433,9 +433,30 @@ impl Budget {
     /// retained-byte budgets, and re-checks initial-state validity on every
     /// use. A refusal is a typed reason the answer is absent, never a fact.
     pub(crate) fn observe_path(&self, path: &str) -> ObservationOutcome {
-        self.observe(ObservationQuery::Path {
-            path: path.to_string(),
-        })
+        self.observe_mapped_path(path, path)
+    }
+
+    /// Demand the host fact at `query_path` after validating it against
+    /// modeled changes at `state_path`. A bind mount gives one entry a guest
+    /// path for mutations and a host path for observation.
+    pub(crate) fn observe_mapped_path(
+        &self,
+        state_path: &str,
+        query_path: &str,
+    ) -> ObservationOutcome {
+        let query = ObservationQuery::Path {
+            path: query_path.to_string(),
+        };
+        if !effinterp_proto::valid_observation_query(&query) {
+            return ObservationOutcome::Refused(ObservationRefusal::Invalid);
+        }
+        if let Some(refusal) = self.observation_invalidated_keeping(
+            state_path,
+            self.filesystem_observations.removals_kept.get(),
+        ) {
+            return ObservationOutcome::Refused(refusal);
+        }
+        self.observe_initial(query, self.effect_observation_requests())
     }
 
     /// The host's initial fact about `path` where the only modeled change
@@ -452,21 +473,31 @@ impl Budget {
     /// above it, which a copy can make as a link or a directory before
     /// `mkdir` runs, or an extraction that may have put an entry there.
     pub(crate) fn observe_created_directory(&self, path: &str) -> Option<ObservationOutcome> {
+        self.observe_mapped_created_directory(path, path)
+    }
+
+    /// [`Self::observe_created_directory`] with the initial host fact read at
+    /// `query_path` while changes remain keyed by `state_path`.
+    pub(crate) fn observe_mapped_created_directory(
+        &self,
+        state_path: &str,
+        query_path: &str,
+    ) -> Option<ObservationOutcome> {
         {
             let removals_kept = self.filesystem_observations.removals_kept.get();
             let filesystem = self.filesystem_observations.filesystem.borrow();
             let created = &filesystem.created_directories;
-            let beneath = format!("{}/", path.trim_end_matches('/'));
-            let made = created.contains(path)
-                || !filesystem.topology_mutations.contains(path)
+            let beneath = format!("{}/", state_path.trim_end_matches('/'));
+            let made = created.contains(state_path)
+                || !filesystem.topology_mutations.contains(state_path)
                     && created
                         .iter()
                         .any(|directory| directory.starts_with(&beneath));
             let changed_above = filesystem.topology_mutations.iter().any(|mutated| {
-                mutated != path
+                mutated != state_path
                     && !created.contains(mutated)
                     && !(removals_kept && filesystem.removed_entries.contains(mutated))
-                    && path.starts_with(&format!("{}/", mutated.trim_end_matches('/')))
+                    && state_path.starts_with(&format!("{}/", mutated.trim_end_matches('/')))
             });
             let pattern_reaches =
                 filesystem
@@ -474,23 +505,23 @@ impl Budget {
                     .iter()
                     .any(|(directory, name, change)| {
                         !(removals_kept && *change == TopologyChange::Removes)
-                            && pattern_mutation_reaches(directory, name, path)
+                            && pattern_mutation_reaches(directory, name, state_path)
                     });
             let written = filesystem.written_unknown
                 || filesystem.written_paths.iter().any(|written| {
-                    path == written
-                        || path.starts_with(&format!("{}/", written.trim_end_matches('/')))
+                    state_path == written
+                        || state_path.starts_with(&format!("{}/", written.trim_end_matches('/')))
                 });
             if filesystem.topology_unknown || !made || changed_above || pattern_reaches || written {
                 return None;
             }
         }
-        if self.may_be_extracted(path) {
+        if self.may_be_extracted(state_path) {
             return None;
         }
         Some(self.observe_initial(
             ObservationQuery::Path {
-                path: path.to_string(),
+                path: query_path.to_string(),
             },
             self.effect_observation_requests(),
         ))
@@ -821,19 +852,6 @@ impl Budget {
                 .any(|path| reaches(changed(path)))
     }
 
-    fn observe(&self, query: ObservationQuery) -> ObservationOutcome {
-        let (ObservationQuery::Path { path } | ObservationQuery::Listing { path, .. }) = &query;
-        if !effinterp_proto::valid_observation_query(&query) {
-            return ObservationOutcome::Refused(ObservationRefusal::Invalid);
-        }
-        if let Some(refusal) = self
-            .observation_invalidated_keeping(path, self.filesystem_observations.removals_kept.get())
-        {
-            return ObservationOutcome::Refused(refusal);
-        }
-        self.observe_initial(query, self.effect_observation_requests())
-    }
-
     /// Run `observe` with path facts that a removal leaves standing, for
     /// `find`'s start path: a removal, by an earlier step or by a peer in
     /// its pipeline (`find dir -print0 | xargs -0 rm -rf`), leaves the entry
@@ -970,4 +988,41 @@ fn pattern_mutation_reaches(directory: &str, name: &str, path: &str) -> bool {
     effinterp_proto::glob_match_hidden(name, entry) != Ok(false)
         || effinterp_proto::glob_match_hidden(&name.to_lowercase(), &entry.to_lowercase())
             != Ok(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::limits::AnalysisLimits;
+
+    #[test]
+    fn absorb_clone_keeps_one_pattern_mutation_record() {
+        let mut state = FilesystemState::default();
+        let record = (
+            "/srv/data".to_string(),
+            "p_*".to_string(),
+            TopologyChange::Removes,
+        );
+        state.pattern_mutations.insert(record.clone());
+        let clone = state.clone();
+        state.absorb(clone);
+        assert_eq!(state.pattern_mutations.len(), 1);
+        assert!(state.pattern_mutations.contains(&record));
+
+        // Repeated notes and region-entry walks must not duplicate the record either.
+        let budget = Budget::new(&AnalysisLimits::default());
+        budget.note_pattern_mutation("/srv/data/p_*", TopologyChange::Removes);
+        budget.note_pattern_mutation("/srv/data/p_*", TopologyChange::Removes);
+        let entry = budget.region_entry_filesystem();
+        budget.walk_from_region_entry(&entry, || {});
+        assert_eq!(
+            budget
+                .filesystem_observations
+                .filesystem
+                .borrow()
+                .pattern_mutations
+                .len(),
+            1
+        );
+    }
 }

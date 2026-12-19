@@ -80,15 +80,44 @@ pub(crate) fn content_grep_search(plan: &Plan, effect: &Effect) -> Option<GrepSe
     if node.assurance != ExecutionAssurance::Exact {
         return None;
     }
-    let argv = node
-        .argv
+    let (search, recursive) = parse_grep_search(&literal_argv(node)?)?;
+    recursive.then_some(search)
+}
+
+/// Whether `execution` is a `grep` of its standard input that prints none of
+/// `lines`: names a listing piped into it, as in `find DIR | grep jsonl`.
+/// An option or pattern this does not read drops nothing.
+pub(super) fn stdin_grep_drops(
+    plan: &Plan,
+    execution: effinterp_proto::ExecutionNodeRef,
+    lines: &[String],
+) -> bool {
+    let Some(node) = plan.execution_graph.nodes.get(execution.0 as usize) else {
+        return false;
+    };
+    if node.assurance != ExecutionAssurance::Exact
+        || !matches!(node.environment.get(OPTIONS_VARIABLE), None | Some(None))
+    {
+        return false;
+    }
+    literal_argv(node)
+        .and_then(|argv| parse_grep_search(&argv))
+        .is_some_and(|(search, recursive)| {
+            !recursive
+                && lines
+                    .iter()
+                    .all(|line| search.matches(line.as_bytes()) == Some(false))
+        })
+}
+
+fn literal_argv(node: &ExecutionNode) -> Option<Vec<&str>> {
+    node.argv
         .iter()
         .map(|word| match word {
             ResourceExpr::Literal { value } => Some(value.as_str()),
             _ => None,
         })
-        .collect::<Option<Vec<_>>>()?;
-    grep_search(&argv)
+        .collect()
 }
 
 /// Whether the grep at `index` matches no environment file it reads: its
@@ -110,9 +139,11 @@ pub(super) fn grep_matches_no_environment_file(
     let Some(search) = content_grep_search(plan, effect) else {
         return false;
     };
-    if nah_proto::labels::filesystem_model_untrusted(plan, effect, view.authority().platform())
-        || crate::annotate::process_protection::model_identity_unresolved(plan, effect)
-    {
+    if super::model_identity::model_identity_unestablished(
+        plan,
+        effect,
+        view.authority().platform(),
+    ) {
         return false;
     }
     // BSD grep and older GNU grep prepend these options to argv. A literal
@@ -275,8 +306,9 @@ fn writes_beside_environment_files(
 /// Reject options that change matching, take patterns from a file, or
 /// answer an agent's chosen question silently through output or exit code.
 /// `-o` prints only the matched part of a line that matches anyway; `-w` and
-/// `-x` narrow what a match must span.
-fn grep_search(argv: &[&str]) -> Option<GrepSearch> {
+/// `-x` narrow what a match must span. The flag says whether the search is
+/// recursive.
+fn parse_grep_search(argv: &[&str]) -> Option<(GrepSearch, bool)> {
     let program = *argv.first()?;
     // A relative slash path does not establish that its program is grep.
     // Absolute paths also need the trusted executable check in
@@ -346,9 +378,6 @@ fn grep_search(argv: &[&str]) -> Option<GrepSearch> {
             positional = Some(word);
         }
     }
-    if !recursive {
-        return None;
-    }
     if !explicit {
         patterns.push(positional?.to_owned());
     }
@@ -370,5 +399,5 @@ fn grep_search(argv: &[&str]) -> Option<GrepSearch> {
     } else {
         GrepExtent::Substring
     };
-    GrepSearch::new(patterns, syntax, ignore_case, extent)
+    GrepSearch::new(patterns, syntax, ignore_case, extent).map(|search| (search, recursive))
 }

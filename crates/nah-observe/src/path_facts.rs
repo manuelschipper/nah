@@ -129,8 +129,9 @@ pub fn observe_path(cwd: &AbsolutePath, requested: &str) -> Observed<PathObserva
 
 /// Whether the directory that holds `path`, or its nearest existing ancestor
 /// when that directory is missing, looks names up without regard to case.
-/// `None` when the host cannot say.
-pub(crate) fn parent_folds_case(path: &Path) -> Option<bool> {
+/// `None` when the host cannot say. This is the case rule every observed path
+/// entry carries, and the one a recording of supplied state declares.
+pub fn parent_folds_case(path: &Path) -> Option<bool> {
     let (directory, metadata) = path.ancestors().skip(1).find_map(|ancestor| {
         let metadata = fs::metadata(ancestor).ok()?;
         metadata.is_dir().then_some((ancestor, metadata))

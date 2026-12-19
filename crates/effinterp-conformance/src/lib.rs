@@ -43,7 +43,7 @@ fn parse_error(failure: RepoQueryParseError) -> ConformanceError {
 /// Validate conformance document bytes under the protocol reader for their
 /// `schema`; a failure carries a stable code.
 ///
-/// Dispatches four document families: a plan (`SCHEMA_V1`, code `plan`), a
+/// Dispatches four document families: a plan (`SCHEMA_V2`, code `plan`), a
 /// satisfies case (`SATISFIES_CASE_SCHEMA_V1`, code `satisfies`), a
 /// repository-query envelope (`REPO_QUERY_SCHEMA_V1`, codes from
 /// `RepoQueryParseError`) and a redacted case (`effinterp/redacted-case/v1`,
@@ -60,7 +60,7 @@ pub fn validate_conformance_bytes(input: &[u8]) -> Result<(), ConformanceError> 
     let schema = value.get("schema").and_then(Value::as_str);
     validate_condition_fields(&value)?;
     match schema {
-        Some(effinterp_proto::SCHEMA_V1) => {
+        Some(effinterp_proto::SCHEMA_V2) => {
             let plan =
                 effinterp_proto::from_plan_json(input).map_err(|error| ConformanceError {
                     code: "plan",
@@ -381,8 +381,10 @@ mod tests {
         let mut value: Value = serde_json::from_slice(&detailed).unwrap();
         value["causality"]["graph"]["edges"][0]["to"] = Value::String("missing".into());
         assert!(validate_conformance_bytes(&serde_json::to_vec(&value).unwrap()).is_err());
+        // A detailed graph holds every effect's interaction unless it
+        // declares a node-limit loss; only omitting the graph drops them.
         value["causality"]["graph"] = serde_json::json!({"nodes": [], "edges": []});
-        validate_conformance_bytes(&serde_json::to_vec(&value).unwrap()).unwrap();
+        assert!(validate_conformance_bytes(&serde_json::to_vec(&value).unwrap()).is_err());
         value["causality"].as_object_mut().unwrap().remove("graph");
         validate_conformance_bytes(&serde_json::to_vec(&value).unwrap()).unwrap();
         value["causality"]["coverage"]["gaps"] = serde_json::json!([999]);

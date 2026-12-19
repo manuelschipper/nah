@@ -40,6 +40,7 @@ use crate::lang::frontend::{
     Frontend, FrontendInput, MAX_WALK_DEPTH, ParseFailure, ParseOutcome, WalkOutcome,
 };
 use crate::nest::Nest;
+use crate::nesting_budget::NESTING_BUDGET_STOP;
 use walker::JsWalker;
 
 mod aggregate_alias;
@@ -69,6 +70,7 @@ mod module_load;
 pub(crate) use module_load::{decode_file_url_path, file_url_path};
 mod module_scope;
 mod optional_chain;
+mod parsed_json;
 mod plus_coercion;
 mod printed_environment;
 mod resolve;
@@ -97,8 +99,12 @@ impl Frontend for JsFrontend {
     const LANGUAGE: &'static str = "js";
     const DOMAINS: &'static [&'static str] = &JS_DOMAINS;
     type Ast<'a> = oxc_ast::ast::Program<'a>;
-    fn nesting_exceeds(&self, source: &str) -> bool {
-        crate::lang::depth::js_nesting_exceeds(source)
+    fn parse_nesting(&self, source: &str) -> crate::lang::frontend::ParseNesting {
+        if crate::lang::depth::js_nesting_exceeds(source) {
+            crate::lang::frontend::ParseNesting::PastWalkLimit
+        } else {
+            crate::lang::frontend::ParseNesting::Bounded
+        }
     }
     fn parse<'a>(&'a self, source: &'a str) -> ParseOutcome<Self::Ast<'a>> {
         let source_type = match self.dialect {
@@ -154,6 +160,7 @@ impl Frontend for JsFrontend {
         file: &str,
         scope: crate::ScopeKey,
         _value_limits: crate::ValueLimits,
+        _nesting: &crate::nesting_budget::NestingBudget,
     ) -> crate::module_summary::ModuleSummary {
         summarize::summarize_ast(source, ast, file, scope)
     }
@@ -189,8 +196,35 @@ impl<'a> JsWalker<'_, 'a> {
             });
             return false;
         }
+        if !self.nest.budget.nesting().enter_walk() {
+            if !std::mem::replace(&mut self.depth_stopped, true) {
+                self.builder.note_nesting_limit();
+                for domain in JS_DOMAINS {
+                    self.builder
+                        .declare_coverage(Domain::new(domain), CoverageLevel::Partial);
+                }
+                self.builder.boundary(Boundary {
+                    reason: BoundaryReason::PARTIAL_ANALYSIS,
+                    class: BoundaryClass::Limit,
+                    scope: BoundaryScope::Invocation,
+                    affected_resource: None,
+                    callee: None,
+                    domains: JS_DOMAINS.iter().map(|d| Domain::new(*d)).collect(),
+                    provenance: self.scope.as_slice().to_vec(),
+                    limit: None,
+                    detail: Some(NESTING_BUDGET_STOP.to_string()),
+                });
+            }
+            return false;
+        }
         self.walk_depth += 1;
         true
+    }
+
+    /// Leave the Visit frame [`JsWalker::enter_walk`] admitted.
+    fn leave_walk(&mut self) {
+        self.walk_depth -= 1;
+        self.nest.budget.nesting().leave_walk();
     }
 
     /// Count one node against the frontend cap and the whole-analysis step

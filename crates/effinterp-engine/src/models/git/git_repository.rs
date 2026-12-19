@@ -2,7 +2,7 @@
 //! global options and environment name, discovery from the cwd, and the
 //! submodule a `submodule foreach` command runs in.
 
-use effinterp_proto::{AttrValue, ResourceExpr, ResourceIdentity};
+use effinterp_proto::{AttrValue, PathPlatform, ResourceExpr, ResourceIdentity};
 
 use crate::builder::PlanBuilder;
 use crate::models::InvocationCtx;
@@ -390,21 +390,21 @@ pub(super) fn repo_expr(globals: &Globals, ctx: &InvocationCtx) -> ResourceExpr 
     }
 }
 
-pub(super) fn repo_uses_cwd(globals: &Globals) -> bool {
+pub(super) fn repo_uses_cwd(globals: &Globals, platform: PathPlatform) -> bool {
     let base_uses_cwd = globals
         .repo_dir
         .as_ref()
-        .is_none_or(|repo_dir| fs_word_uses_cwd(&repo_dir.word));
+        .is_none_or(|repo_dir| fs_word_uses_cwd(&repo_dir.word, platform));
     let worktree_uses_cwd = globals
         .work_tree
         .as_ref()
         .map_or(base_uses_cwd, |worktree| {
-            base_uses_cwd && fs_word_uses_cwd(&worktree.word)
+            base_uses_cwd && fs_word_uses_cwd(&worktree.word, platform)
         });
     let git_dir_uses_cwd = globals
         .git_dir
         .as_ref()
-        .is_some_and(|git_dir| base_uses_cwd && fs_word_uses_cwd(&git_dir.word));
+        .is_some_and(|git_dir| base_uses_cwd && fs_word_uses_cwd(&git_dir.word, platform));
     worktree_uses_cwd || git_dir_uses_cwd
 }
 

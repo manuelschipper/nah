@@ -30,6 +30,9 @@ pub(in crate::models) fn requested_operand_effect(
     if !follow_parent_links(builder, ctx, operand, &mut resource, &provenance) {
         return None;
     }
+    let attributes = crate::models::common::with_operand_cwd_spelling(
+        builder, ctx, operand, &resource, attributes,
+    );
     builder.effect(Effect {
         request_assurance,
         id: Default::default(),

@@ -651,24 +651,48 @@ fn test_platform_uses_stand_in_home_and_runtime_dialect() {
             "{value}"
         );
     }
-    for (runtime, tool, normalized) in [
-        ("codex", "Bash", "CodexWindowsShell"),
-        ("grok", "run_terminal_command", "GrokWindowsShell"),
-    ] {
-        let value = check(
-            "windows",
-            &[
-                "--runtime",
-                runtime,
-                "--tool",
-                tool,
-                "--args-json",
-                r#"{"command":"echo hello"}"#,
-            ],
-            "delegate",
-        );
-        assert_eq!(value["plan"]["subject"]["args"]["name"], normalized);
-    }
+    let codex_echo = check(
+        "windows",
+        &[
+            "--runtime",
+            "codex",
+            "--tool",
+            "Bash",
+            "--args-json",
+            r#"{"command":"echo hello"}"#,
+        ],
+        "delegate",
+    );
+    assert_eq!(codex_echo["plan"]["subject"]["kind"], "exec");
+    assert_eq!(
+        codex_echo["plan"]["subject"]["argv"],
+        serde_json::json!(["pwsh.exe", "-Command", "echo hello"])
+    );
+    assert!(
+        !codex_echo["plan"]["boundaries"]
+            .as_array()
+            .is_some_and(|boundaries| boundaries
+                .iter()
+                .any(|boundary| boundary["reason"] == "unsupported_tool")),
+        "{codex_echo}"
+    );
+
+    let grok_echo = check(
+        "windows",
+        &[
+            "--runtime",
+            "grok",
+            "--tool",
+            "run_terminal_command",
+            "--args-json",
+            r#"{"command":"echo hello"}"#,
+        ],
+        "delegate",
+    );
+    assert_eq!(
+        grok_echo["plan"]["subject"]["args"]["name"],
+        "GrokWindowsShell"
+    );
 
     for (runtime, tool, input) in [
         (
@@ -950,4 +974,34 @@ fn test_platform_unobserved_source_keeps_bindings_uncertain() {
             }),
         "{value}"
     );
+}
+
+// PowerShell text has no syntax reader here, so a hidden character in it is
+// placed by its line and column alone; without them the reason would give a
+// count with nowhere to look.
+#[test]
+fn powershell_hidden_character_block_names_its_line_and_column() {
+    let temp = tempfile::tempdir().unwrap();
+    let input = serde_json::json!({ "command": "Write-Output 'a\u{200B}b'" }).to_string();
+    let output = nah(
+        temp.path(),
+        temp.path(),
+        &[
+            "test",
+            "--json",
+            "--platform",
+            "macos",
+            "--tool",
+            "PowerShell",
+            "--args-json",
+            &input,
+        ],
+        None,
+    );
+    assert!(output.status.success(), "{output:?}");
+    let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(value["decision"]["verdict"], "block", "{value}");
+    let reason = value["decision"]["reason"].as_str().unwrap();
+    assert!(reason.contains("U+200B ZERO WIDTH SPACE"), "{reason}");
+    assert!(reason.contains("line 1, column 16"), "{reason}");
 }

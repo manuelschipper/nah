@@ -108,8 +108,8 @@
     {
       "id": "p18b/package-build-vcs/brew@v1",
       "family": "package-build-vcs",
-      "document_identity": "blake3:d30cbb280581f97fcde562a00d4c2777efdd4a345946b1ebd4de37b9d8480880",
-      "revision": "p18b/package-build-vcs/brew@v1#blake3:81ae5d8793005124c5ea1929b9816b7c523723ff68b7ac7581a0ddd239601093",
+      "document_identity": "blake3:21ec403408231d94aeaf903f30a5376c6b61cf11e15ba84f496a9827b4d65209",
+      "revision": "p18b/package-build-vcs/brew@v1#blake3:60b9d51a399ad638f406877d08d210ecee80658004f1158f675eb04ba5332c3c",
       "selection_basis": "cross-fixture-unmodeled-command",
       "p11_observations": []
     },
@@ -1242,8 +1242,8 @@
     {
       "id": "p18b/interpreters/powershell@v1",
       "family": "interpreters",
-      "document_identity": "blake3:1022b41acf23e5202e54862e8f35ca2f48638d55cad3948c63b291a654e365ec",
-      "revision": "p18b/interpreters/powershell@v1#blake3:d47a0e796ee1cd227a465a68a6f299fcbb37a7d78d24a114c52f974b72bba7cc",
+      "document_identity": "blake3:ebf786eaca33c2a2f8b26f023affbd98f00f18b637007540fc06ac0aa4a9f428",
+      "revision": "p18b/interpreters/powershell@v1#blake3:a03e6265ace8d0544b948fb16199103b15dc077217ffb125894baca08a60af76",
       "selection_basis": "representative-declaration-capability",
       "p11_observations": [],
       "observed_p11": {
@@ -1259,8 +1259,8 @@
     {
       "id": "p18b/interpreters/pwsh@v1",
       "family": "interpreters",
-      "document_identity": "blake3:31d71ec98d35f1b5e2a06d23982f05ea653fe2b28ff3356658025a7981abfa2a",
-      "revision": "p18b/interpreters/pwsh@v1#blake3:597d8682d8f68ae7dfad72eaaa1ff7c3660e071b0cb366a6255fd3853a8b27f4",
+      "document_identity": "blake3:b9153e2634fc33f8f237b3df4a0985fffc2eef4ef87f991cfefd586e2edd7b96",
+      "revision": "p18b/interpreters/pwsh@v1#blake3:f5d614d18ee0f1075f4983d6703abf17f93088f7ae61104af7151cc54a35ab11",
       "selection_basis": "representative-declaration-capability",
       "p11_observations": [],
       "observed_p11": {
@@ -2310,8 +2310,8 @@
     {
       "id": "p18b/package-build-vcs/uv@v1",
       "family": "package-build-vcs",
-      "document_identity": "blake3:28f1f68bc459400ec5880136d0938d17806433e97fc80343d183a5a2171727b6",
-      "revision": "p18b/package-build-vcs/uv@v1#blake3:20bc21e53bee62e121af98a943618b3812e9eec5c648a09c8caf3512225004ce",
+      "document_identity": "blake3:b118d7b029bb4490c48ccb794240b394280ab3e0742d731ff6e0a6dab53b5e90",
+      "revision": "p18b/package-build-vcs/uv@v1#blake3:dd52ee8cd17b7cddd148d4df0156eaffd56ecc8cad81a3a793b0f6fd78e3260f",
       "selection_basis": "representative-declaration-capability",
       "p11_observations": [],
       "observed_p11": {
@@ -3449,8 +3449,8 @@
     {
       "id": "p18b/package-build-vcs/pipx@v1",
       "family": "package-build-vcs",
-      "document_identity": "blake3:37629b1926c84daeb0774665d3b6f1c85d402329d7dcbb733c357f866786ea62",
-      "revision": "p18b/package-build-vcs/pipx@v1#blake3:64e0b2360fb0d46cfb91c97a4a4f613d8ee32b077bfba2438acf9a4938b1d8f2",
+      "document_identity": "blake3:b15c6abf89bf129bd56099a834c9c4ef0ea6470076ea8833adb6b464ff302909",
+      "revision": "p18b/package-build-vcs/pipx@v1#blake3:426bb75f705bd2388e7935b7eb9024a358a35ea34f46f28cb5597384578f6664",
       "selection_basis": "representative-declaration-capability",
       "p11_observations": [],
       "observed_p11": {

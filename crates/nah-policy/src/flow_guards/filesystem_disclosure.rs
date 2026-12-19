@@ -8,7 +8,7 @@ use effinterp_matcher::{
     ObservedPathKind, OperationMatch, PortKind, PortScope, ResourcePredicate, ResourceVariant,
     RouteProvenance, SelectionShape, Selector, SubjectKind, Traversal,
 };
-use nah_proto::effinterp_proto::RequestAssurance;
+use nah_proto::effinterp_proto::{ExecutionAssurance, RequestAssurance};
 use nah_proto::labels::{LABEL_OBSERVATION, NahLabel, Sensitivity};
 
 use crate::shared_queries::{bool_attr, present_attr, string_attr};
@@ -53,6 +53,7 @@ pub(crate) fn disclosed_filesystem(
                         traversal: Traversal::ByteFlow {
                             assurance: ByteFlowAssurance::Exact,
                             edges: vec![ByteFlowEdgeKind::StateTransition],
+                            avoiding: None,
                         },
                         provenance: RouteProvenance::Any,
                         absence: FlowAbsence::Conclusive,
@@ -117,6 +118,28 @@ pub(crate) fn disclosed_filesystem(
         }
     }
     assertions
+}
+
+/// A read bound as `SECRET` whose contents the invocation asks for, whatever
+/// it selects: the clause's qualifier says which targets count where the plan
+/// names none. The request is never exact, as its target is open, so the
+/// program need only be named, on any arm that may run (`for f in $(...)`).
+pub(crate) fn disclosed_unnamed_read(then: &Assertion) -> Vec<Assertion> {
+    purposes("filesystem.read")
+        .into_iter()
+        .map(|(attributes, purpose)| {
+            let mut read =
+                on_complete_condition(flow_effect_selector("filesystem.read", attributes));
+            read.execution_assurance = Some(ExecutionAssurance::Named);
+            bind_flow_effect(
+                SECRET,
+                read,
+                Assertion::All {
+                    assertions: purpose.into_iter().chain([then.clone()]).collect(),
+                },
+            )
+        })
+        .collect()
 }
 
 /// How Nah establishes that the invocation asks for a filesystem access's
@@ -338,7 +361,6 @@ fn consumed(operation: &str) -> Assertion {
         kinds: [
             NativeTool::FileRead,
             NativeTool::FileWrite,
-            NativeTool::FileTransfer,
             NativeTool::FileEdit,
             NativeTool::FilePatch,
             NativeTool::FsGrep,

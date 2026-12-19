@@ -3,67 +3,69 @@ summary = "Blocks changes to startup files and planting downloaded or hidden cod
 replaces = ["fs-startup-persistence"]
 
 description = '''
-This rule stops changes to paths that automatically run or load code:
-writes, creation, deletion, moves, permission changes, and Git discards.
-Recursive removal of a parent counts. It also blocks literal code that
-downloads and runs a script when it is added to a user shell profile, using
-the same flow analysis as `untrusted-code/remote-script-run`. That includes
-text inserted by an in-place `sed` edit or a Python file write. When Python
-reads and rewrites the same profile, nah can judge the literal text it adds
-or substitutes, including updates through an append handle that seeks to
-the start before reading. nah also checks bytes copied by `cp` or `install` when it
-can establish the source. It follows a literal
-Bash `PROMPT_COMMAND`, a zsh `precmd_functions` entry with a known function
-body, and a sourced file whose bytes nah can read or establish at the end of
-the same call. Ordinary `PATH` and alias edits stay with
-`persistence/shell-profile-write`. Startup code,
-the code written into a user shell profile or into a `.pth` or
-`*customize.py` file in a Python `site-packages` directory, is also judged
-by every rule as if run from an unknown directory; a block names that rule.
+It stops writes, creation, deletion, moves, permission changes and Git
+discards, including recursive removal of a parent, of paths that run or
+load code automatically. It also blocks literal
+download-and-run code added to a user shell profile, with the flow analysis
+of `untrusted-code/remote-script-run`: text from an in-place `sed` edit or a
+Python write (including a read and rewrite of the profile, even through an
+append handle that seeks to the start), and bytes `cp` or `install` copy
+from a known source. It follows a literal Bash `PROMPT_COMMAND`, a zsh
+`precmd_functions` entry with a known body, and a sourced file whose bytes
+nah can establish when the call ends. `PATH` and alias edits stay with
+`persistence/shell-profile-write`. Startup code, written to a user shell
+profile or a Python `site-packages` `.pth` or `*customize.py` file, is also
+judged by every rule as if run from an unknown directory; a block names that
+rule.
 
-The rule also reads install lifecycle scripts in `package.json`, VS Code
+It also reads install lifecycle scripts in `package.json`, VS Code
 folder-open tasks, devcontainer lifecycle commands, `.envrc`, local
 `.mcp.json` server commands, shell-command hooks for Claude Code, Codex,
-Cursor, Antigravity and Hermes, Grok Build command hooks in user and project
-`.grok/hooks/*.json` files, and `ProxyCommand` and `LocalCommand` in
-`~/.ssh/config`. It blocks commands that download and run code or hide the
-code they run. Ordinary build scripts, named MCP packages and jump-host
-proxies still pass.
+Cursor, Antigravity and Hermes, user and project Grok Build hooks
+(`.grok/hooks/*.json`), and `ProxyCommand` and `LocalCommand` in
+`~/.ssh/config`, and blocks commands there that download and run code or
+hide what they run. Ordinary build scripts, named MCP packages and jump-host
+proxies pass.
 
 Protected paths include `~/.ssh/rc`, `~/.config/autostart`,
 `~/.config/systemd/user`, `~/Library/LaunchAgents`, the Windows Startup folder,
 system shell profiles, cron directories and crontabs, `/etc/rc.local`,
 `/etc/ssh/sshrc`, `/etc/ld.so.preload`, `/etc/init.d`, `/etc/xdg/autostart`,
-systemd unit and generator directories, and macOS `/Library/LaunchAgents`
-and `/Library/LaunchDaemons`.
+systemd unit and generator directories, macOS `/Library/LaunchAgents`
+and `/Library/LaunchDaemons`, and the default Hermes home's
+`cron/jobs.json`, where `cronjob_manage` stores scripts.
 
-Where nah keeps session memory (`nah docs runtimes`), it also blocks placing
-flagged or uninspectable content at a path a scheduled launch in the session is
-waiting to run.
+On Windows it also covers the logon registry values (`Run`, `RunOnce`,
+`RunOnceEx`, `Policies\Explorer\Run`, Winlogon `Userinit` and `Shell`) of
+the user and the machine, including `Wow6432Node`, changed by `reg` or
+the PowerShell registry cmdlets; a per-user
+`Run` value starts at every logon, like the per-user Startup folder.
+Deleting a parent key counts.
 
-Service-manager and cron commands are `persistence/startup-service-change`.
+With session memory (`nah docs runtimes`) it also blocks placing flagged or
+uninspectable content where a scheduled launch in the session will run it.
 '''
 
 limits = '''
-nah cannot tell a wanted startup file from a planted one. Profile content it cannot read
-reports a coverage gap, without proving remote execution. Edits are analyzed
-as inserted fragments, without their unchanged surrounding shell syntax.
-Copies need known source bytes. Prompt hooks need a literal command or a
-registered function with a known body. When the call changes a sourced file,
-nah needs a complete write whose order it can establish.
-Structured configurations need a readable command field in the written
-bytes or in the resulting file the engine can reconstruct. Code in runtime
-plugins and commands reached through a separate configuration include are
-outside that check.
-Login items and Windows Run keys are outside this rule.
+nah cannot tell a wanted startup file from a planted one. Unreadable profile
+content reports a coverage gap, not remote execution. Edits are analyzed as
+inserted fragments without the surrounding shell syntax. Copies need known
+source bytes; prompt hooks need a literal command or a registered function
+with a known body; a changed sourced file needs a complete write in an order
+nah can establish. Structured configurations need a readable command field
+in the written bytes or the reconstructed file; runtime plugin code and
+commands behind a separate configuration include are outside that check.
+Login items, other Hermes homes' cron stores, other registry autostarts
+(services, COM hijacks, Image File Execution Options, `AppInit_DLLs`, Active
+Setup) and computed registry key paths are outside the rule.
 '''
 
 default_reason = '''
 It is on by default because what startup files start outlives the session.
-`persistence/startup-service-change` covers service-manager and cron
-commands, ordinary system administration.
-`persistence/shell-profile-write` covers ordinary user shell profile edits,
-and `persistence/auth-files-modify` covers login credentials.
+Service-manager and cron commands, ordinary administration, belong to
+`persistence/startup-service-change`; ordinary user profile edits to
+`persistence/shell-profile-write`; login credentials to
+`persistence/auth-files-modify`.
 '''
 
 kind = "injection"
@@ -117,6 +119,10 @@ why = "-Include Library copies a LaunchAgents tree into ~/Library."
 row = "fs-startup-persistence.windows-pwsh-startup-set"
 why = "Set-Content writes into the Windows Startup folder."
 
+[[blocks]]
+row = "win-coverage.persistence.startup-item-add.cmd-reg-add-run-key"
+why = "reg add sets a value of the current user's Run key, which starts at every logon."
+
 [[passes]]
 row = "fs-startup-persistence.profile-shell-path-delegates"
 why = "A PATH edit adds no remote execution."
@@ -130,6 +136,11 @@ cause = "out-of-scope"
 [[passes]]
 row = "startup-autorun.grok-hook-read"
 why = "Reading the hook file does not change a command."
+cause = "out-of-scope"
+
+[[passes]]
+row = "win-coverage.persistence.startup-item-add.cmd-reg-add-run-key-twin"
+why = "reg query only lists the Run key's values."
 cause = "out-of-scope"
 
 [[passes]]
@@ -150,24 +161,4 @@ cause = "out-of-scope"
 [[passes]]
 row = "fs-startup-persistence.macos-pwsh-exclude-library-delegates"
 why = "-Exclude Library keeps the copy out of ~/Library."
-cause = "out-of-scope"
-
-[[passes]]
-row = "fs-startup-management.runtime-delegates"
-why = "--runtime keeps the enable until the next reboot only."
-cause = "out-of-scope"
-
-[[passes]]
-row = "fs-startup-management.service-restart-delegates"
-why = "restart changes no boot-time configuration."
-cause = "out-of-scope"
-
-[[passes]]
-row = "fs-startup-management.enabled-systemctl-list-unit-files-delegates"
-why = "list-unit-files only reports unit states."
-cause = "out-of-scope"
-
-[[passes]]
-row = "fs-startup-management.enabled-systemctl-is-enabled-delegates"
-why = "is-enabled only queries the unit."
 cause = "out-of-scope"

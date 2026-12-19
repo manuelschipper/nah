@@ -19,7 +19,9 @@ use effinterp_proto::{Effect, Modality, Operation, ResourceExpr};
 use oxc_ast::ast::{CallExpression, Expression};
 
 use self::dynamic_code::is_vm_code_call;
-use self::filesystem_calls::{external_fs_call_effects, has_fs_call_model, runtime_fs_function};
+use self::filesystem_calls::{
+    acts_on_bun_file_receiver, external_fs_call_effects, has_fs_call_model, runtime_fs_function,
+};
 use super::expression_values::unparen;
 use super::resolve::{self, JsModuleCall};
 use super::socket_streams::{is_net_connect, returns_piped_child};
@@ -92,8 +94,8 @@ pub(super) fn has_js_call_model(module: &str, function: &str, call: &CallExpress
         ),
         "tinyexec" | "execa" => matches!(function, "x" | "exec" | "execa" | "execaSync"),
         "deno" | "bun" => match runtime_fs_function(module, function) {
-            // The deleted path is the argument of the `Bun.file(path)` receiver.
-            Some("unlink") => true,
+            // The path is the argument of the `Bun.file(path)` receiver.
+            Some(_) if acts_on_bun_file_receiver(module, function) => true,
             Some(function) => has_js_call_model("fs", function, call),
             None => matches!(
                 function,
@@ -208,7 +210,9 @@ impl<'a> JsWalker<'_, 'a> {
     ) {
         if let Some(function) = runtime_fs_function(&callee.module, &callee.function) {
             match unparen(&call.callee) {
-                Expression::StaticMemberExpression(member) if function == "unlink" => {
+                Expression::StaticMemberExpression(member)
+                    if acts_on_bun_file_receiver(&callee.module, &callee.function) =>
+                {
                     if let Expression::CallExpression(file) = unparen(&member.object) {
                         self.model_js_fs_call(function, file, &[]);
                     }

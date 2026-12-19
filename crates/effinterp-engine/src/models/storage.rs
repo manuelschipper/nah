@@ -1,5 +1,10 @@
 //! Storage destruction uses system identities; device writers retain their filesystem effects.
 
+mod diskpart;
+mod vssadmin;
+mod windows_format;
+pub(crate) mod windows_storage_targets;
+
 use effinterp_proto::{
     AttrValue, Boundary, BoundaryClass, BoundaryReason, BoundaryScope, CoverageLevel, Domain,
     ProvenanceRef, RequestAssurance, ResourceExpr, ResourceIdentity,
@@ -35,6 +40,9 @@ pub(super) fn storage_models() -> Vec<Box<dyn CommandModel>> {
         Box::new(Zfs),
         Box::new(Btrfs),
         Box::new(PartitionTool),
+        Box::new(windows_format::WindowsFormat),
+        Box::new(diskpart::Diskpart),
+        Box::new(vssadmin::VssAdmin),
     ]
 }
 

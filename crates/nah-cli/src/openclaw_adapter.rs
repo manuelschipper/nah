@@ -50,43 +50,28 @@ pub(crate) fn run<R: Read, W: Write, E: Write>(
         Ok(None) => return 0,
         Err(error) => Err(error.to_string()),
     };
-    let output = match request {
-        Ok((request, code)) => {
-            match hook_adapter::decide_input(
-                (request, code.as_ref()),
-                stderr,
-                Runtime::OpenClaw,
-                HookWiring::User,
-                failure_policy,
-            ) {
-                HookOutcome::Decision(decision) => decision.noting_plugin_reply(),
-                HookOutcome::IrrelevantEvent => return 0,
-                HookOutcome::MalformedInput => hook_adapter::unavailable_plugin_reply(
-                    failure_policy,
-                    Runtime::OpenClaw,
-                    hook_adapter::IntegrationUnavailable::MalformedInput,
-                )
-                .unwrap_or_else(|| hook_adapter::delegated_plugin_reply(None)),
-                HookOutcome::EvaluationUnavailable(kind) => {
-                    hook_adapter::unavailable_plugin_reply(failure_policy, Runtime::OpenClaw, kind)
-                }
-                .unwrap_or_else(|| {
-                    hook_adapter::delegated_plugin_reply(Some(
-                        hook_adapter::delegated_unavailable_message(
-                            Runtime::OpenClaw,
-                            HookWiring::User,
-                            kind,
-                        ),
-                    ))
-                }),
-            }
-        }
-        Err(_) => hook_adapter::unavailable_plugin_reply(
+    let outcome = match request {
+        Ok((request, code)) => hook_adapter::decide_input(
+            (request, code.as_ref()),
+            stderr,
+            Runtime::OpenClaw,
+            HookWiring::User,
+            failure_policy,
+        ),
+        Err(_) => HookOutcome::MalformedInput,
+    };
+    let output = match outcome {
+        HookOutcome::Decision(decision) => decision.noting_plugin_reply(),
+        HookOutcome::IrrelevantEvent => return 0,
+        HookOutcome::MalformedInput => hook_adapter::unavailable_plugin_reply(
+            stderr,
             failure_policy,
             Runtime::OpenClaw,
             hook_adapter::IntegrationUnavailable::MalformedInput,
-        )
-        .unwrap_or_else(|| hook_adapter::delegated_plugin_reply(None)),
+        ),
+        HookOutcome::EvaluationUnavailable(kind) => {
+            hook_adapter::unavailable_plugin_reply(stderr, failure_policy, Runtime::OpenClaw, kind)
+        }
     };
     hook_adapter::write_hook_reply_line(stdout, output);
     0
@@ -140,7 +125,9 @@ fn normalize_openclaw_hook_input(
             tool,
             tool_input,
             code.is_some()
-                || runtime_field_names_covered("openclaw", &input.tool_name, &original_input),
+                || (runtime_field_names_covered("openclaw", &input.tool_name, &original_input)
+                    // A paired node runs it, a host Nah does not observe.
+                    && input.tool_name != "node_exec"),
         ),
         Err(_) => (input.tool_name.as_str(), original_input.clone(), false),
     };
@@ -162,7 +149,10 @@ fn lower_openclaw_tool<'a>(
     object: &Map<String, Value>,
 ) -> Result<(&'a str, Value), String> {
     Ok(match tool_name {
-        "exec" => (
+        // The Codex harness (OpenClaw 2026.12.1) gives Codex `gateway_exec`,
+        // a shell on the Gateway host in its workspace, and `node_exec`, a
+        // shell on a paired node.
+        "exec" | "gateway_exec" | "node_exec" => (
             "Bash",
             json!({"command": tool_input_string(object, "command", INVALID_OPENCLAW_TOOL_INPUT)?}),
         ),
@@ -191,10 +181,22 @@ fn lower_openclaw_tool<'a>(
             "Ls",
             json!({"path":tool_input_optional_non_empty_string(object, "path", INVALID_OPENCLAW_TOOL_INPUT)?.unwrap_or_else(|| ".".into())}),
         ),
+        "plugins" => ("OpenClawPlugins", openclaw_plugins_input(object)?),
+        // OpenClaw 2026.12.1's `web_fetch` GETs `url` (`docs/tools/web-fetch.md`);
+        // `extractMode` and `maxChars` shape only what it returns. Headers an
+        // operator configures under `tools.web.fetch.headers` are not in the
+        // call.
+        "web_fetch" => (
+            "WebFetch",
+            json!({"url": tool_input_non_empty_string(object, "url", INVALID_OPENCLAW_TOOL_INPUT)?}),
+        ),
         "process" => {
             reject_process_input(object)?;
             (tool_name, tool_input.clone())
         }
+        // `code_execution` (2026.12.1, the bundled `xai` plugin) runs its
+        // Python on xAI's servers, with no access to this host's files or
+        // shell, so nothing here can judge it and it delegates.
         _ => (tool_name, tool_input.clone()),
     })
 }
@@ -204,6 +206,26 @@ fn openclaw_search_input(object: &Map<String, Value>) -> Result<Value, String> {
         "pattern":tool_input_string(object, "pattern", INVALID_OPENCLAW_TOOL_INPUT)?,
         "path":tool_input_optional_non_empty_string(object, "path", INVALID_OPENCLAW_TOOL_INPUT)?.unwrap_or_else(|| ".".into())
     }))
+}
+
+/// The fields of OpenClaw's owner-only `plugins` tool that say which plugin
+/// lifecycle change it asks for (OpenClaw 2026.12.1, `PluginsToolSchema`):
+/// `action`, and `pluginId`, which OpenClaw also reads as `plugin_id` when
+/// `pluginId` is absent. OpenClaw trims both values before it acts on them.
+fn openclaw_plugins_input(object: &Map<String, Value>) -> Result<Value, String> {
+    let action = tool_input_string(object, "action", INVALID_OPENCLAW_TOOL_INPUT)?;
+    let plugin_key = if object.contains_key("pluginId") {
+        "pluginId"
+    } else {
+        "plugin_id"
+    };
+    let plugin_id =
+        tool_input_optional_non_empty_string(object, plugin_key, INVALID_OPENCLAW_TOOL_INPUT)?;
+    let mut input = json!({"action": action.trim()});
+    if let Some(plugin_id) = plugin_id {
+        input["pluginId"] = json!(plugin_id.trim());
+    }
+    Ok(input)
 }
 
 fn reject_process_input(object: &Map<String, Value>) -> Result<(), String> {
@@ -237,6 +259,7 @@ mod tests {
     fn normalizes_verified_openclaw_builtins() {
         for (name, input, expected) in [
             ("exec", json!({"command":"echo ok"}), "Bash"),
+            ("gateway_exec", json!({"command":"echo ok"}), "Bash"),
             ("read", json!({"path":"src/lib.rs"}), "Read"),
             (
                 "write",
@@ -256,6 +279,11 @@ mod tests {
             ("grep", json!({"pattern":"needle"}), "Grep"),
             ("find", json!({"pattern":"*.rs","path":"src"}), "Find"),
             ("ls", json!({}), "Ls"),
+            (
+                "web_fetch",
+                json!({"url":"https://docs.example.com","extractMode":"text","maxChars":2000}),
+                "WebFetch",
+            ),
         ] {
             let call = normalized(name, input);
             assert_eq!(call.tool(), expected, "{name}");
@@ -340,6 +368,36 @@ mod tests {
 
         let unknown = normalized("process", json!({"action":"poll","sessionId":"p1"}));
         assert_eq!(unknown.tool(), "process");
+    }
+
+    #[test]
+    fn plugins_names_the_plugin_openclaw_acts_on() {
+        for (input, expected) in [
+            (
+                json!({"action":" disable ","pluginId":" nah ","plugin_id":"other"}),
+                json!({"action":"disable","pluginId":"nah"}),
+            ),
+            (
+                json!({"action":"reload","plugin_id":"nah"}),
+                json!({"action":"reload","pluginId":"nah"}),
+            ),
+            (json!({"action":"list"}), json!({"action":"list"})),
+        ] {
+            let call = normalized("plugins", input);
+            assert_eq!(call.tool(), "OpenClawPlugins");
+            assert_eq!(call.input(), &expected);
+        }
+    }
+
+    #[test]
+    fn gateway_exec_is_complete_and_node_exec_runs_elsewhere() {
+        let gateway = normalized("gateway_exec", json!({"command":"rm -rf build"}));
+        assert_eq!(gateway.input(), &json!({"command":"rm -rf build"}));
+        assert!(gateway.normalization_complete());
+        let node = normalized("node_exec", json!({"command":"rm -rf build"}));
+        assert_eq!(node.tool(), "Bash");
+        assert_eq!(node.input(), &json!({"command":"rm -rf build"}));
+        assert!(!node.normalization_complete());
     }
 
     #[test]

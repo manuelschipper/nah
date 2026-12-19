@@ -5,9 +5,12 @@ replaces = []
 description = '''
 A replacement command can capture credentials or decide what runs with
 elevated privileges. nah checks writes and links that put an executable
-ahead of the system command on the current PATH. It also checks recovered
-shell profile code for functions or aliases that define one of these names,
-including code from copies, appends and in-place edits. When Python reads
+ahead of the system command on the current PATH; on Windows that is a file
+named for the command with a `PATHEXT` extension, such as `ssh.exe` or
+`sudo.cmd`. It also checks recovered shell profile code for functions or
+aliases that define one of these names, including code from copies, appends
+and in-place edits, and PowerShell profile code for a function, filter or
+alias of one of them. When Python reads
 and rewrites the same profile, nah checks the literal text it adds or substitutes.
 It also checks known text written through a newly opened Python file handle,
 including when a simple assignment gives the handle another name.
@@ -15,8 +18,11 @@ including when a simple assignment gives the handle another name.
 
 limits = '''
 PATH checks need observed search order and evidence that the written file
-can execute. A later shell may use a different PATH. Profile checks cover
-visible POSIX shell definitions. An alias or function can pass alongside
+can execute. A later shell may use a different PATH. On Windows nah assumes
+the default `PATHEXT`. Profile checks cover visible POSIX shell definitions
+and top-level PowerShell definitions; a PowerShell definition inside a block
+or through the `Function:` drive is not read. Any PowerShell definition of
+these names blocks, even one that only forwards to the command. An alias or function can pass alongside
 ordinary profile edits if it only forwards to the same command with
 reviewed literal options. Short flags can share one argument when each flag
 is allowed. An alias can use `command NAME` explicitly. A function must

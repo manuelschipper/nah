@@ -56,6 +56,7 @@ fn pi_adapter_maps_builtins_and_preserves_verdicts() {
 
     for (tool, input) in [
         ("bash", json!({"command":"echo ok","timeout":10})),
+        ("powershell", json!({"command":"Get-ChildItem ."})),
         ("read", json!({"path":"src/lib.rs","offset":1})),
         (
             "write",
@@ -85,6 +86,14 @@ fn pi_adapter_maps_builtins_and_preserves_verdicts() {
     let secret = decision(&secret);
     assert_eq!(secret["block"], true);
     assert!(secret["reason"].as_str().unwrap().starts_with("nah · "));
+
+    let powershell = run_adapter(
+        home,
+        &project,
+        "powershell",
+        json!({"command":"Get-Content -LiteralPath .env"}),
+    );
+    assert_eq!(decision(&powershell)["block"], true);
 
     let wiring_edit = run_adapter(
         home,

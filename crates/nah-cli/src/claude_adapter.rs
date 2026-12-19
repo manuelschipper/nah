@@ -3,7 +3,7 @@
 
 use std::io::{Read, Write};
 
-use serde_json::{Value, json};
+use serde_json::Value;
 
 use crate::{
     hook_adapter,
@@ -54,6 +54,7 @@ pub(crate) fn run<R: Read, W: Write, E: Write>(
         hook_adapter::HookOutcome::IrrelevantEvent => {}
         hook_adapter::HookOutcome::MalformedInput => {
             if let Some(reason) = hook_adapter::unavailable_feedback(
+                stderr,
                 failure_policy,
                 Runtime::Claude,
                 wiring,
@@ -66,17 +67,17 @@ pub(crate) fn run<R: Read, W: Write, E: Write>(
             }
         }
         hook_adapter::HookOutcome::EvaluationUnavailable(kind) => {
-            match hook_adapter::unavailable_feedback(failure_policy, Runtime::Claude, wiring, kind)
-            {
-                Some(reason) => hook_adapter::write_hook_reply_line(
+            if let Some(reason) = hook_adapter::unavailable_feedback(
+                stderr,
+                failure_policy,
+                Runtime::Claude,
+                wiring,
+                kind,
+            ) {
+                hook_adapter::write_hook_reply_line(
                     stdout,
                     hook_adapter::pre_tool_use_deny(&reason, false),
-                ),
-                None => {
-                    let message =
-                        hook_adapter::delegated_unavailable_message(Runtime::Claude, wiring, kind);
-                    hook_adapter::write_hook_reply_line(stdout, json!({"systemMessage":message}));
-                }
+                );
             }
         }
     }

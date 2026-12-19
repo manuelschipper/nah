@@ -30,7 +30,7 @@
         "kind": "fact_assertions",
         "name": "p18b/devtools/rust-tools@v1",
         "path": "../../tests/fixtures/model_tranche/rust-tools.json",
-        "digest": "blake3:96659f98496dcc6e1f9aaf6070831b6ba91bc04289d4b19cbfe5051cd5e62c8a"
+        "digest": "blake3:5a15a16c8569df63b9f8c98981e61ccba5119314c91d0398de798f2d240e3e24"
       }
     ],
     "negative_tests": [

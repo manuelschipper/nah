@@ -9,12 +9,12 @@ use effinterp_proto::{
     ProvenanceRef, ResourceExpr, Subject,
 };
 
-use crate::SourcePurpose;
 use crate::builder::PlanBuilder;
 use crate::models::args::{self, FlagSpec};
 use crate::models::common::{
-    RuntimeSourceLanguage, arg_effect, arg_node, code_execution, operand_effect,
-    runtime_selected_source, runtime_unobserved_input, runtime_unobserved_input_scoped,
+    RuntimeSourceLanguage, arg_effect, arg_node, code_execution, executed_file_read,
+    operand_effect, runtime_selected_source, runtime_unobserved_input,
+    runtime_unobserved_input_scoped,
 };
 use crate::models::{CommandModel, InvocationCtx, source_refusal_detail};
 use crate::nest::{SourceResolution, Transition};
@@ -985,15 +985,14 @@ pub(crate) fn nest(
     model_node: ProvenanceRef,
     index: usize,
     script: &Word,
-    subject: impl FnOnce(String) -> Subject,
+    subject: impl Fn(String) -> Subject,
 ) {
-    operand_effect(
+    executed_file_read(
         builder,
         ctx,
         model_node,
         index as u32,
         script,
-        "filesystem.read",
         BTreeMap::new(),
     );
     // The launcher runs the file as its program whether or not its source can
@@ -1007,34 +1006,33 @@ pub(crate) fn nest(
         "file",
         BTreeMap::new(),
     );
-    let resolved = ctx
-        .script_operand_path(script)
-        .map_or(SourceResolution::Unavailable, |path| {
-            ctx.resolve_source_operand(builder, &path, SourcePurpose::LaunchedScript)
-        });
-    match resolved {
-        SourceResolution::Source {
-            origin: path,
-            source,
-        } => {
-            let arg = arg_node(builder, ctx, index as u32);
-            ctx.nest_file_subject(builder, subject(source), &[model_node, arg], path);
-        }
-        SourceResolution::Refused(refusal) => {
-            if let Some(detail) =
-                source_refusal_detail(builder, refusal, "source file is unavailable")
-            {
-                source_unavailable(builder, model_node, &detail);
+    ctx.for_launched_script_source(
+        builder,
+        ctx.script_operand_path(script).as_deref(),
+        |builder, resolved| match resolved {
+            SourceResolution::Source {
+                origin: path,
+                source,
+            } => {
+                let arg = arg_node(builder, ctx, index as u32);
+                ctx.nest_file_subject(builder, subject(source), &[model_node, arg], path);
             }
-        }
-        SourceResolution::UnsupportedEncoding => {
-            source_unavailable(builder, model_node, "source file is not valid UTF-8")
-        }
-        SourceResolution::AlreadySelected => (),
-        SourceResolution::Unavailable => {
-            source_unavailable(builder, model_node, "source file is unavailable")
-        }
-    }
+            SourceResolution::Refused(refusal) => {
+                if let Some(detail) =
+                    source_refusal_detail(builder, refusal, "source file is unavailable")
+                {
+                    source_unavailable(builder, model_node, &detail);
+                }
+            }
+            SourceResolution::UnsupportedEncoding => {
+                source_unavailable(builder, model_node, "source file is not valid UTF-8")
+            }
+            SourceResolution::AlreadySelected => (),
+            SourceResolution::Unavailable => {
+                source_unavailable(builder, model_node, "source file is unavailable")
+            }
+        },
+    );
 }
 
 fn nest_go(
@@ -1045,13 +1043,12 @@ fn nest_go(
     operand: &Word,
     source_path: Option<&str>,
 ) {
-    operand_effect(
+    executed_file_read(
         builder,
         ctx,
         model_node,
         index as u32,
         operand,
-        "filesystem.read",
         BTreeMap::new(),
     );
     code_execution(
@@ -1063,77 +1060,76 @@ fn nest_go(
         "file",
         BTreeMap::new(),
     );
-    let resolved = source_path
-        .or_else(|| operand.as_literal())
-        .map_or(SourceResolution::Unavailable, |path| {
-            ctx.resolve_source_operand(builder, path, SourcePurpose::LaunchedScript)
-        });
-    match resolved {
-        SourceResolution::Source {
-            origin: path,
-            source,
-        } => {
-            if source_path.is_some() {
-                let Some(siblings) = ctx.source_siblings(&path) else {
-                    ctx.nest.record_unsupported_source(builder, &path);
-                    source_unavailable(
-                        builder,
-                        model_node,
-                        "go run package sibling source closure is unavailable",
-                    );
-                    return;
-                };
-                if siblings
-                    .iter()
-                    .any(|sibling| sibling.ends_with(".go") && !sibling.ends_with("_test.go"))
+    ctx.for_launched_script_source(
+        builder,
+        source_path.or_else(|| operand.as_literal()),
+        |builder, resolved| match resolved {
+            SourceResolution::Source {
+                origin: path,
+                source,
+            } => {
+                if source_path.is_some() {
+                    let Some(siblings) = ctx.source_siblings(&path) else {
+                        ctx.nest.record_unsupported_source(builder, &path);
+                        source_unavailable(
+                            builder,
+                            model_node,
+                            "go run package sibling source closure is unavailable",
+                        );
+                        return;
+                    };
+                    if siblings
+                        .iter()
+                        .any(|sibling| sibling.ends_with(".go") && !sibling.ends_with("_test.go"))
+                    {
+                        ctx.nest.record_unsupported_source(builder, &path);
+                        source_unavailable(
+                            builder,
+                            model_node,
+                            "go run package contains unmodeled sibling Go sources",
+                        );
+                        return;
+                    }
+                }
+                let arg = arg_node(builder, ctx, index as u32);
                 {
-                    ctx.nest.record_unsupported_source(builder, &path);
-                    source_unavailable(
+                    let origin = path;
+                    let source_cwd = crate::models::source_parent(&origin).to_string();
+                    ctx.nest.nest(
                         builder,
-                        model_node,
-                        "go run package contains unmodeled sibling Go sources",
+                        Transition::file(Subject::Source {
+                            dialect: None,
+                            language: "go".to_string(),
+                            source,
+                            cwd: ctx.cwd.map(str::to_string),
+                            context: Default::default(),
+                        })
+                        .origin(origin)
+                        .kind(ExecutionEdgeKind::BuildTarget)
+                        .source_cwd(Some(&source_cwd))
+                        .runtime_cwd(ctx.runtime_cwd)
+                        .cwd(ctx.cwd_resource.clone(), ctx.cwd_node),
+                        &[model_node, arg],
+                        ctx.depth,
                     );
-                    return;
+                };
+            }
+            SourceResolution::Refused(refusal) => {
+                if let Some(detail) =
+                    source_refusal_detail(builder, refusal, "source file is unavailable")
+                {
+                    source_unavailable(builder, model_node, &detail);
                 }
             }
-            let arg = arg_node(builder, ctx, index as u32);
-            {
-                let origin = path;
-                let source_cwd = crate::models::source_parent(&origin).to_string();
-                ctx.nest.nest(
-                    builder,
-                    Transition::file(Subject::Source {
-                        dialect: None,
-                        language: "go".to_string(),
-                        source,
-                        cwd: ctx.cwd.map(str::to_string),
-                        context: Default::default(),
-                    })
-                    .origin(origin)
-                    .kind(ExecutionEdgeKind::BuildTarget)
-                    .source_cwd(Some(&source_cwd))
-                    .runtime_cwd(ctx.runtime_cwd)
-                    .cwd(ctx.cwd_resource.clone(), ctx.cwd_node),
-                    &[model_node, arg],
-                    ctx.depth,
-                );
-            };
-        }
-        SourceResolution::Refused(refusal) => {
-            if let Some(detail) =
-                source_refusal_detail(builder, refusal, "source file is unavailable")
-            {
-                source_unavailable(builder, model_node, &detail);
+            SourceResolution::UnsupportedEncoding => {
+                source_unavailable(builder, model_node, "source file is not valid UTF-8")
             }
-        }
-        SourceResolution::UnsupportedEncoding => {
-            source_unavailable(builder, model_node, "source file is not valid UTF-8")
-        }
-        SourceResolution::AlreadySelected => (),
-        SourceResolution::Unavailable => {
-            source_unavailable(builder, model_node, "source file is unavailable")
-        }
-    }
+            SourceResolution::AlreadySelected => (),
+            SourceResolution::Unavailable => {
+                source_unavailable(builder, model_node, "source file is unavailable")
+            }
+        },
+    );
 }
 
 fn source_unavailable(builder: &mut PlanBuilder, model_node: ProvenanceRef, detail: &str) {

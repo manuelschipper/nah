@@ -47,7 +47,7 @@ These integrations have an explicit Windows contract:
 | Runtime | Lifecycle | Analysis on Windows |
 | --- | --- | --- |
 | Claude Code | supported | Bash, PowerShell |
-| Codex | supported | partial |
+| Codex | supported | PowerShell, cmd, POSIX shell |
 | Google Antigravity | outside this matrix | outside this matrix |
 | Grok Build | supported | partial |
 | Hermes | unsupported | not available |
@@ -56,8 +56,8 @@ These integrations have an explicit Windows contract:
 | Pi | outside this matrix | outside this matrix |
 
 Supported lifecycle includes native install, status, reinstall, uninstall,
-typed filesystem tools, self-protection, and failure policy. Codex and Grok
-Build delegate native Windows shell payloads without shell effects in either failure
+typed filesystem tools, self-protection, and failure policy. Grok Build
+delegates native Windows shell payloads without shell effects in either failure
 mode. Typed filesystem tools still receive their usual checks. Hermes and
 OpenCode return `runtime-platform-unsupported` before installation writes and
 report `not configured` in status. Antigravity's session-memory support is
@@ -70,19 +70,17 @@ tell the runtime to stop the intercepted call, or `delegate` to return it to
 the runtime's normal approval, permission, or sandbox flow. nah never approves
 a call.
 
-Unknown valid tool semantics delegate absent understood danger. If an adapter
-cannot produce a valid nah decision, including from malformed outer input, it
-uses its runtime-specific unavailable fallback. Fixed, non-secret feedback is
-sent only when the runtime has a non-blocking channel. A built-in evaluation
-failure that delegates sends that feedback only when what nah evaluated shows
-an operation an enabled rule judges. Redacted details are in `nah log` and
-`nah why`.
+Unknown valid tool semantics delegate absent understood danger. Delegated
+evaluation and adapter failures are silent in the agent conversation. Use
+`nah log` to find the call and `nah why <id>` for details. If the hook cannot
+record the call, it writes one diagnostic line to stderr.
 
-`--fail-closed` blocks calls nah could not finish evaluating, and adapter
-unavailability uses native denial. The default `--fail-open` delegates them,
-except the blocks `nah docs configuration` lists. Ordinary uncertainty
-delegates under either policy; flagless reinstall keeps a known mode. This
-needs nah to respond.
+`--fail-closed` blocks calls nah could not finish evaluating. In that mode,
+an adapter uses the runtime's native denial when it cannot produce a valid
+decision, including from malformed hook input. The default `--fail-open`
+delegates these calls, except the blocks `nah docs configuration` lists.
+Ordinary uncertainty delegates under either policy. Flagless reinstall keeps
+a known mode. This needs nah to respond.
 
 If the nah process crashes or times out, Claude Code 2.1.295 or later,
 Grok Build, Hermes, OpenClaw, OpenCode and Pi can block it in fail-closed mode

@@ -20,9 +20,10 @@ use crate::builder::PlanBuilder;
 use crate::control_flow::SiteFacts;
 use crate::external::{ALL_DOMAINS, Domains};
 use crate::lang::conditions;
-use crate::lang::frontend::{FrontendInput, WalkOutcome};
+use crate::lang::frontend::{FrontendInput, WalkOutcome, record_walk_nesting_stop};
 use crate::lang::tree_sitter_nodes::node_span;
 use crate::nest::Nest;
+use crate::nesting_budget::NestingFrame;
 use crate::paths::fs_resource_uses_cwd;
 use crate::resource_transfer::TransferBinding;
 use crate::value::unresolved_resource;
@@ -81,6 +82,7 @@ pub(super) fn walk_java_execution(
         fallback_boundaries: 0,
         candidate_limit_reported: false,
         truncated: false,
+        nesting_stopped: false,
         source,
         control_applications: Vec::new(),
         control_unknowns: 0,
@@ -278,6 +280,8 @@ struct JavaWalker<'a> {
     fallback_boundaries: u32,
     candidate_limit_reported: bool,
     truncated: bool,
+    /// The shared nesting budget refused a body walk and the stop is recorded.
+    nesting_stopped: bool,
     source: &'a str,
     /// Guarantees of bodies entered since the enclosing call began.
     control_applications: Vec<SiteFacts>,
@@ -369,6 +373,17 @@ impl<'a> JavaWalker<'a> {
         frame: &mut JavaMethodFrame<'a>,
         visiting: &mut HashSet<usize>,
     ) {
+        // Every recursion of this walk (a followed method body, a lambda run
+        // as a callback) re-enters here, so each level holds the shared
+        // nesting budget while it is on the stack.
+        let nest = self.nest;
+        let Some(_frame) = nest.budget.nesting().enter(NestingFrame::JavaWalk) else {
+            if !std::mem::replace(&mut self.nesting_stopped, true) {
+                let site = self.node(builder, n);
+                record_walk_nesting_stop(builder, ALL_DOMAINS, Some(site));
+            }
+            return;
+        };
         let depth = builder.condition_depth();
         self.walk_call_nodes(builder, n, frame, visiting);
         while builder.condition_depth() > depth {

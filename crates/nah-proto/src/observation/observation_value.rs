@@ -77,7 +77,16 @@ pub enum ObservationValue {
     },
     /// Only the paths `HEAD` holds. A path left out is not known to be
     /// committed: one Git could not be asked about is left out too.
-    CommittedFiles { paths: BTreeSet<AbsolutePath> },
+    /// `worktree_credential_free` holds those of `paths` that are environment
+    /// credential files whose working copy adds no literal credential
+    /// assignment to the `HEAD` blob (`EnvironmentSettings`), and
+    /// `index_credential_free` those whose index entry adds none. One whose
+    /// bytes were not read is left out, never assumed free.
+    CommittedFiles {
+        paths: BTreeSet<AbsolutePath>,
+        worktree_credential_free: BTreeSet<AbsolutePath>,
+        index_credential_free: BTreeSet<AbsolutePath>,
+    },
     /// Each package found, by normalized name, with every version the
     /// project has of it. A project with neither an environment nor a lock
     /// file has none.

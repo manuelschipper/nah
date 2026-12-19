@@ -34,13 +34,22 @@
 //! 4. `fetched-code-run`: code fetched this session (a download, a clone,
 //!    an extracted fetched archive, or a copy of one) is blocked when run
 //!    (`untrusted-code/remote-script-run-fetched-earlier`, off by default).
+//! 5. `repointed-remote-push`: a remote a call pointed at another
+//!    repository (`git remote add`, `set-url`, a `remote.<name>.url` write)
+//!    is remembered by the local repository that owns it, its name and the
+//!    repository it now names, and a later push in that local repository
+//!    to it, to a destination the engine could not read, or to the URL it
+//!    now names, is blocked (`exfiltration/new-remote-push`). The push's
+//!    remote is the one the engine states Git selects (`push_remotes`).
+//!    Unsupported: a URL rewrite (`url.<base>.insteadOf`) an earlier call
+//!    set; the engine judges one only in the call that sets it.
 //!
 //! Unsupported: session memory across `--fork-session`. A forked Claude Code
 //! session (`--fork-session`, `/branch`, `/fork`) has a session id of its
 //! own, so `ledger::session_key` gives it a new, empty ledger: the parent's
-//! pending launches, flagged content, fetched code and secret labels stop
-//! counting there. Claude Code's hook
-//! input does not name the parent: SessionStart marks a fork with `source:
+//! pending launches, flagged content, fetched code, secret labels and
+//! re-pointed remotes stop counting there. Claude Code's hook input does
+//! not name the parent: SessionStart marks a fork with `source:
 //! "fork"`, but none of its documented fields gives the parent's session id
 //! or transcript path, and every tool event names the fork's own (hooks
 //! reference, as of 2.1.329). The fork's transcript copies the parent's
@@ -83,7 +92,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 use nah_proto::ctx::{AbsolutePath, Ctx, Platform};
-use nah_proto::decision::{DecisionCore, GuardAttribution, GuardContribution, Verdict};
+use nah_proto::decision::{BlockCause, DecisionCore, GuardAttribution, GuardContribution, Verdict};
 use nah_proto::effinterp_proto::content_digest;
 use nah_proto::tool::ToolCallInput;
 
@@ -190,7 +199,7 @@ pub(crate) fn apply_live(
             .flatten()
             .map(AppendOnlySessionMemory::at);
         nah_observe::observe_within_deadline(deadline, move || {
-            let world = world::Live { deadline };
+            let world = world::Live::until(deadline);
             let decide_shell = |input: &ToolCallInput| {
                 crate::dispatch::decide_live_for_runtime(input, None, &state, Some(Runtime::Claude))
             };
@@ -306,11 +315,11 @@ pub(crate) fn apply(
     let platform = host.ledgers_platform;
     let key = ledger::session_key(runtime.cli_name(), input.session(), input.cwd());
     let path = ledger::log_path(host.ledgers, platform, &key);
-    let facts = CallFacts::of(
+    let facts = CallFacts::of_analyses(
         input.tool(),
         input.input(),
         result
-            .effinterp()
+            .effinterp_analyses()
             .map(|analysis| (analysis.plan(), analysis.annotations())),
         world,
     );
@@ -324,7 +333,7 @@ pub(crate) fn apply(
     let check_injection = !delegated
         && result.core().policy_attributions().iter().any(|guard| {
             crate::guard_knowledge::knowledge_for_rule(guard.name()).kind
-                == crate::guard_knowledge::RuleKind::Mistake
+                == nah_proto::decision::RuleKind::Mistake
         });
     // The files the call writes, the only ones the rules ask a launch
     // waits for.
@@ -407,7 +416,7 @@ pub(crate) fn apply(
                     .and_then(|block| block.guard.as_deref())
                     .is_some_and(|guard| {
                         crate::guard_knowledge::knowledge_for_rule(guard).kind
-                            == crate::guard_knowledge::RuleKind::Mistake
+                            == nah_proto::decision::RuleKind::Mistake
                     })
                 {
                     call.injections_only = true;
@@ -572,7 +581,7 @@ pub(crate) fn record_final_block(
     let input = input.clone();
     let result = result.clone();
     let _ = nah_observe::observe_within_deadline(deadline, move || {
-        let world = world::Live { deadline };
+        let world = world::Live::until(deadline);
         record_final_block_in(&ctx, &input, runtime, &result, &world);
     });
 }
@@ -598,11 +607,11 @@ fn record_final_block_in(
     ) else {
         return;
     };
-    let facts = CallFacts::of(
+    let facts = CallFacts::of_analyses(
         input.tool(),
         input.input(),
         result
-            .effinterp()
+            .effinterp_analyses()
             .map(|analysis| (analysis.plan(), analysis.annotations())),
         world,
     );
@@ -760,13 +769,25 @@ fn replace_with_block(result: &mut DecisionResult, block: &rules::Block) {
 
 fn block_core(core: &DecisionCore, block: &rules::Block) -> DecisionCore {
     let coverage = core.coverage();
-    match &block.guard {
-        Some(guard) => GuardAttribution::shipped(guard)
+    match (&block.guard, &block.self_rule) {
+        (Some(guard), _) => GuardAttribution::shipped(guard)
             .and_then(|guard| GuardContribution::new(guard, &block.reason))
             .and_then(|contribution| {
                 DecisionCore::new_with_coverage(coverage, Verdict::Block, vec![contribution])
             }),
-        None => DecisionCore::structural_block_with_coverage(coverage, None, &block.reason),
+        (None, Some(rule)) => DecisionCore::structural_block_keeping(
+            coverage,
+            Verdict::Block,
+            &[rule.as_str()],
+            &block.reason,
+            vec![],
+        ),
+        (None, None) => DecisionCore::structural_block_with_coverage(
+            coverage,
+            BlockCause::SessionMemory,
+            None,
+            &block.reason,
+        ),
     }
     .expect("a session memory reason is valid decision text")
 }
@@ -837,10 +858,29 @@ pub(crate) fn print_session(session_id: Option<&str>) -> Result<String, String> 
         Change::Label { path, .. } => format!("label {path}"),
         Change::Unlabel { path, .. } => format!("unlabel {path}"),
         Change::Fetched {
-            path, source, tree, ..
+            path,
+            source,
+            tree,
+            pattern,
+            ..
         } => format!(
             "fetched {path} by {source}{}",
-            if *tree { " (folder)" } else { "" }
+            if *tree {
+                " (folder)"
+            } else if *pattern {
+                " (one file the pattern names)"
+            } else {
+                ""
+            }
+        ),
+        Change::RepointedRemote {
+            worktree,
+            remote,
+            repository,
+            ..
+        } => format!(
+            "repointed remote {remote} of {worktree} to {}",
+            repository.as_deref().unwrap_or("an unread URL")
         ),
     };
     let mut out = format!("ledger: {}\n", path.display());
@@ -980,6 +1020,7 @@ mod tests {
             ctx,
             nap: None,
             shipped_state_error: None,
+            custom_advice: Default::default(),
             warnings: Vec::new(),
             import_reports: Vec::new(),
         };
@@ -1001,9 +1042,7 @@ mod tests {
         // Publish the requirement through the real fact projection, not a
         // hard-coded classification of this harmless call.
         let progress = SessionMemoryProgress::default();
-        let world = world::Live {
-            deadline: crate::pipeline::session_memory_deadline(),
-        };
+        let world = world::Live::until(crate::pipeline::session_memory_deadline());
         let host = Host {
             ctx: &state.ctx,
             ledgers: &home,

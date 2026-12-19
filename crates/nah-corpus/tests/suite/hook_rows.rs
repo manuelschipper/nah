@@ -3,7 +3,7 @@
 use std::collections::BTreeSet;
 
 use nah_corpus::{corpus_dir, in_parallel, load_cases, load_hook_cases, run_hook_case};
-use nah_corpus_schema::{HookCase, HookRuntime};
+use nah_corpus_schema::{HookCall, HookCase, HookRuntime};
 
 /// The runtimes every hook row runs in, covering known and unknown shells.
 const EVERY_ROW: [HookRuntime; 3] = [HookRuntime::Claude, HookRuntime::Codex, HookRuntime::Hermes];
@@ -28,6 +28,8 @@ fn every_hook_row_answers_as_expected() {
         if frozen.contains(&case.id) {
             return vec![format!("{}: a frozen row has the same id", case.id)];
         }
+        // A tool call names one runtime's own tool, so only that runtime
+        // decides it.
         let others = EVERY_ROW
             .into_iter()
             .chain(
@@ -37,7 +39,7 @@ fn every_hook_row_answers_as_expected() {
                     .filter(|(offset, _)| index % SAMPLE == offset * SAMPLE / SAMPLED.len())
                     .map(|(_, runtime)| runtime),
             )
-            .filter(|runtime| *runtime != case.runtime)
+            .filter(|runtime| *runtime != case.runtime && matches!(case.call, HookCall::Command(_)))
             .collect::<Vec<_>>();
         let answers = match run_hook_case(case, nah, &others) {
             Ok(answers) => answers,

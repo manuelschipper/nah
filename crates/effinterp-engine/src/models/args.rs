@@ -109,6 +109,32 @@ impl Scanned<'_> {
         self.flags.iter().any(|f| names.contains(&f.name))
     }
 
+    /// An exact standalone switch in a scan whose option positions are known.
+    pub(super) fn proves_literal_switch(&self, argv: &[Word], names: &[&str]) -> bool {
+        self.unknown_flags.is_empty()
+            && self
+                .operands
+                .iter()
+                .all(|(_, word)| word.as_literal().is_some())
+            && self.flags.iter().any(|flag| {
+                names.contains(&flag.name)
+                    && argv[flag.index as usize].as_literal().is_some_and(|word| {
+                        word == flag.name
+                            || word.strip_prefix('/') == Some(flag.name.trim_start_matches('-'))
+                    })
+            })
+    }
+
+    /// The previous argument may be an unknown option taking a separate value.
+    pub(super) fn may_be_unknown_option_value(&self, argv: &[Word], index: u32) -> bool {
+        self.unknown_flags.iter().any(|(unknown, _)| {
+            *unknown + 1 == index
+                && argv[*unknown as usize]
+                    .as_literal()
+                    .is_none_or(|word| !word.contains('='))
+        })
+    }
+
     pub(super) fn informational(&self, argv: &[Word]) -> bool {
         self.flags.iter().any(|flag| {
             matches!(flag.name, "--help" | "--version")
@@ -317,6 +343,7 @@ pub fn scan_case_insensitive<'a>(argv: &'a [Word], spec: &FlagSpec<'a>) -> Scann
 #[derive(Clone, Copy, PartialEq)]
 enum ScanSyntax {
     Attached,
+    SlashOptions,
     Clap,
     OptionsFirst,
     Literal,
@@ -325,6 +352,58 @@ enum ScanSyntax {
     Leading,
     Pflag,
     LeadingPflag,
+}
+
+/// Read Mono.Options slash aliases alongside dashed options. Slash aliases
+/// accept a detached value or one attached with `:` or `=`.
+pub(super) fn scan_with_slash_options<'a>(argv: &'a [Word], spec: &FlagSpec<'a>) -> Scanned<'a> {
+    scan_with_case(argv, spec, false, false, ScanSyntax::SlashOptions, true)
+}
+
+fn slash_option<'a>(
+    argv: &[Word],
+    index: usize,
+    head: &str,
+    spec: &FlagSpec<'a>,
+    parsed: &mut Scanned<'a>,
+) -> Option<usize> {
+    let body = head.strip_prefix('/')?;
+    let name_end = body.find([':', '=']).unwrap_or(body.len());
+    let name = &body[..name_end];
+    if name.is_empty() || name.contains(['/', '\\']) {
+        return None;
+    }
+    let attached = name_end < body.len();
+    let matches_name = |flag: &&str| flag.trim_start_matches('-') == name;
+    let (flag, value, value_index) =
+        if let Some(flag) = spec.value_flags.iter().copied().find(matches_name) {
+            if attached {
+                (
+                    flag,
+                    Some(strip_literal_prefix(&argv[index], name_end + 2)),
+                    Some(index),
+                )
+            } else {
+                let next = argv.get(index + 1);
+                (flag, next.cloned(), next.map(|_| index + 1))
+            }
+        } else if let Some(flag) = spec.known_flags.iter().copied().find(matches_name)
+            && argv[index].as_literal().is_some()
+        {
+            (flag, None, None)
+        } else {
+            parsed
+                .unknown_flags
+                .push((index as u32, format!("/{name}")));
+            return Some(1);
+        };
+    parsed.flags.push(Flag {
+        name: flag,
+        value,
+        index: index as u32,
+        value_index: value_index.map(|index| index as u32),
+    });
+    Some(1 + usize::from(value_index == Some(index + 1)))
 }
 
 /// Clap separates a missing option value from the next option.
@@ -531,11 +610,21 @@ fn scan_with_options<'a>(
         let word = &argv[i];
         let index = i as u32;
         let head = literal_head(word);
+        if !flags_done
+            && syntax == ScanSyntax::SlashOptions
+            && let Some(width) = slash_option(argv, i, head, spec, &mut result)
+        {
+            i += width;
+            continue;
+        }
         let fully_literal = word.as_literal().is_some();
         let option_spelling_known = fully_literal
             || matches!(
                 syntax,
-                ScanSyntax::Attached | ScanSyntax::OptionsFirst | ScanSyntax::Pflag
+                ScanSyntax::Attached
+                    | ScanSyntax::SlashOptions
+                    | ScanSyntax::OptionsFirst
+                    | ScanSyntax::Pflag
             )
             || leading && head.starts_with("--") && head.contains('=');
 
@@ -785,6 +874,25 @@ fn scan_with_options<'a>(
         i += 1 + usize::from(consumed_next && ok);
     }
     result
+}
+
+/// argparse's `^-\d+$|^-\d*\.\d+$`: a negative number stays a value.
+pub(super) fn argparse_negative_number(value: &str) -> bool {
+    let Some(number) = value.strip_prefix('-') else {
+        return false;
+    };
+    let digits = |text: &str| !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit());
+    match number.split_once('.') {
+        Some((whole, fraction)) => (whole.is_empty() || digits(whole)) && digits(fraction),
+        None => digits(number),
+    }
+}
+
+/// Whether argparse reads a dashed word that names none of the parser's
+/// options as a positional: a negative number, or any word with a space. It
+/// holds for a parser with no option that looks like a negative number.
+pub(super) fn argparse_dashed_positional(word: &str) -> bool {
+    argparse_negative_number(word) || word.contains(' ')
 }
 
 pub(crate) fn attached_value(word: &Word, prefix: &str) -> Option<Word> {

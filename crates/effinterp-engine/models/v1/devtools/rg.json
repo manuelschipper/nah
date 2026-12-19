@@ -30,7 +30,7 @@
         "kind": "fact_assertions",
         "name": "p18b/devtools/rg@v1",
         "path": "../../tests/fixtures/model_tranche/rg.json",
-        "digest": "blake3:4d5fbff52e61adec5199a1e022857a304464eb0a4b6485d110cd52476ff2950b"
+        "digest": "blake3:ad4214d30139b3b12d4c6a183d140ff1afdf9c9c80b5968ed2fff1c9e4d5fbf0"
       }
     ],
     "negative_tests": [

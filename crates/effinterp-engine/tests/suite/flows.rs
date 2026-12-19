@@ -12,13 +12,26 @@ fn shell(source: &str) -> Plan {
 }
 
 fn shell_with_limits(source: &str, limits: Limits) -> Plan {
+    shell_on(source, limits, HostContext::default())
+}
+
+/// A plan on a Linux host, where `/proc` names per-process paths.
+fn linux_shell(source: &str) -> Plan {
+    let context = HostContext {
+        os_dialect: effinterp_proto::OsDialect::Linux,
+        ..Default::default()
+    };
+    shell_on(source, default_limits(), context)
+}
+
+fn shell_on(source: &str, limits: Limits, context: HostContext) -> Plan {
     let plan = Engine::with_limits(limits)
         .unwrap()
         .with_causality_detail(true)
         .analyze(&Subject::Shell {
             source: source.into(),
             cwd: Some("/w".into()),
-            context: Default::default(),
+            context,
         })
         .unwrap();
     validate_plan(&plan).unwrap_or_else(|errors| panic!("invalid plan for {source:?}: {errors:?}"));
@@ -166,6 +179,77 @@ pub(crate) fn reaches(plan: &Plan, from: &str, to: &str) -> bool {
     starts
         .into_iter()
         .any(|start| reaches_from(graph, start, &targets))
+}
+
+pub(crate) fn reaches_exact(plan: &Plan, from: &str, to: &str) -> bool {
+    let graph = graph(plan);
+    let starts = graph
+        .nodes
+        .iter()
+        .filter_map(|node| match &node.occurrence {
+            OccurrenceKind::ResourceInteraction { operation, .. } if operation.0 == from => {
+                Some(node.id.clone())
+            }
+            _ => None,
+        });
+    let targets = graph
+        .nodes
+        .iter()
+        .filter_map(|node| match &node.occurrence {
+            OccurrenceKind::ResourceInteraction { operation, .. } if operation.0 == to => {
+                Some(node.id.clone())
+            }
+            _ => None,
+        })
+        .collect::<BTreeSet<_>>();
+    starts.into_iter().any(|start| {
+        let mut seen = BTreeSet::from([start.clone()]);
+        let mut pending = VecDeque::from([start]);
+        while let Some(node) = pending.pop_front() {
+            if targets.contains(&node) {
+                return true;
+            }
+            for edge in graph
+                .edges
+                .iter()
+                .filter(|edge| edge.from == node && edge.assurance == CausalAssurance::Exact)
+            {
+                if seen.insert(edge.to.clone()) {
+                    pending.push_back(edge.to.clone());
+                }
+            }
+        }
+        false
+    })
+}
+
+pub(crate) fn path_reaches(plan: &Plan, from: &str, path: &str, to: &str) -> bool {
+    let graph = graph(plan);
+    let mut starts = graph
+        .nodes
+        .iter()
+        .filter_map(|node| match &node.occurrence {
+            OccurrenceKind::ResourceInteraction {
+                operation,
+                resource:
+                    ResourceExpr::Concrete {
+                        identity: ResourceIdentity::FsPath { path: actual },
+                    },
+                ..
+            } if operation.as_str() == from && actual == path => Some(node.id.clone()),
+            _ => None,
+        });
+    let targets = graph
+        .nodes
+        .iter()
+        .filter_map(|node| match &node.occurrence {
+            OccurrenceKind::ResourceInteraction { operation, .. } if operation.as_str() == to => {
+                Some(node.id.clone())
+            }
+            _ => None,
+        })
+        .collect::<BTreeSet<_>>();
+    starts.any(|start| reaches_from(graph, start, &targets))
 }
 
 fn reaches_from_value(plan: &Plan, value: &str, operation: &str) -> bool {
@@ -2186,7 +2270,7 @@ fn process_substitution_descriptor_reaches_sourced_and_prefixed_exec_code() {
         "command -p command -- exec 3< <(curl example.com); bash <&3",
         "exec 3< <(curl example.com); bash /proc/thread-self/root/proc/self/fd/3",
     ] {
-        let plan = shell(src);
+        let plan = linux_shell(src);
         assert!(
             reaches(&plan, "network.request", "process.code_execution"),
             "{src:?}"
@@ -2513,6 +2597,63 @@ fn declarative_interpreter_sources_drive_code_execution_flows() {
             .iter()
             .any(|boundary| boundary.reason.as_str() == "unmodeled_subcommand")
     );
+}
+
+#[test]
+fn python_file_content_reaches_stdout_consumer() {
+    for source in [
+        "python3 -c 'import json; print(json.load(open(\"records.json\"))[\"title\"])' | cat > titles.txt",
+        "python3 -c 'import json; record = json.load(open(\"records.json\")); print(record[\"title\"])' | cat > titles.txt",
+        "python3 -c 'import json; print(json.loads(open(\"records.json\").read())[\"title\"])' | cat > titles.txt",
+        "python3 -c 'import sys; sys.stdout.write(open(\"records.txt\").read())' | cat > titles.txt",
+        "python3 -c 'print(open(\"records.txt\").read().strip())' | cat > titles.txt",
+        "python3 - <<'PY' | cat > titles.txt\nimport json\nprint(json.load(open('records.json'))['title'])\nPY\n",
+    ] {
+        assert!(
+            reaches(&shell(source), "filesystem.read", "filesystem.write"),
+            "{source}"
+        );
+    }
+    for source in [
+        "python3 -c 'import json; print(len(json.load(open(\"records.json\"))))' | cat > counts.txt",
+        "python3 -c 'import json; json.load(open(\"records.json\")); print(\"done\")' | cat > counts.txt",
+    ] {
+        assert!(
+            !reaches(&shell(source), "filesystem.read", "filesystem.write"),
+            "{source}"
+        );
+    }
+}
+
+#[test]
+fn javascript_parsed_json_reaches_stdout_consumer() {
+    for source in [
+        r#"node -e 'const fs = require("fs"); console.log(JSON.parse(fs.readFileSync("records.json")).title)' | cat > titles.txt"#,
+        r#"node -e 'const fs = require("fs"); const record = JSON.parse(fs.readFileSync("records.json", "utf8")); console.log(record.items[0].title)' | cat > titles.txt"#,
+        r#"node -e 'const fs = require("fs"); process.stdout.write(JSON.parse(fs.readFileSync("records.json", "utf8"))["title"])' | cat > titles.txt"#,
+        r#"node -e 'const fs = require("fs"); const { title } = JSON.parse(fs.readFileSync("records.json", "utf8")); console.log(title)' | cat > titles.txt"#,
+        r#"node --input-type=module -e 'import { readFile } from "node:fs/promises"; const record = JSON.parse(await readFile("records.json", "utf8")); const { title } = record; console.log(`${title}`)' | cat > titles.txt"#,
+        r#"node -e 'const fs = require("fs"); const record = JSON.parse(fs.readFileSync("records.json", "utf8")); record.note = "done"; const { items: [ { title } ] } = record; console.log(title)' | cat > titles.txt"#,
+        r#"node -e 'const fs = require("fs"); console.log(JSON.parse(fs.readFileSync("records.json")).length)' | cat > titles.txt"#,
+        r#"node -e 'const fs = require("fs"); const record = JSON.parse(fs.readFileSync("records.json", "utf8")); console.log(record.items.length)' | cat > titles.txt"#,
+        r#"node -e 'const fs = require("fs"); const { length: count } = JSON.parse(fs.readFileSync("records.json", "utf8")); console.log(count)' | cat > titles.txt"#,
+        r#"node -e 'const fs = require("fs"); const record = JSON.parse(fs.readFileSync("records.json", "utf8")); const { items: { length: count } } = record; console.log(count)' | cat > titles.txt"#,
+    ] {
+        assert!(
+            reaches(&shell(source), "filesystem.read", "filesystem.write"),
+            "{source}"
+        );
+    }
+    for source in [
+        r#"node -e 'const fs = require("fs"); const record = JSON.parse(fs.readFileSync("records.json", "utf8")); record.title = "done"; console.log(record.title)' | cat > counts.txt"#,
+        r#"node -e 'const fs = require("fs"); const record = JSON.parse(fs.readFileSync("records.json", "utf8")); record.title = "done"; const { title } = record; console.log(title)' | cat > counts.txt"#,
+        r#"node -e 'const fs = require("fs"); console.log(Object.keys(JSON.parse(fs.readFileSync("records.json", "utf8"))).length)' | cat > counts.txt"#,
+    ] {
+        assert!(
+            !reaches(&shell(source), "filesystem.read", "filesystem.write"),
+            "{source}"
+        );
+    }
 }
 
 #[test]

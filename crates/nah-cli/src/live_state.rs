@@ -1,13 +1,14 @@
 //! Live context construction: the session home and the account home, the
 //! machine's mode, and the authority state that mode reads.
 
-use nah_proto::ctx::{AbsolutePath, Ctx, Guard, Platform};
+use nah_proto::ctx::{AbsolutePath, Ctx, Platform};
 
-use crate::catalog::{rule_ids, rules_of};
+use crate::catalog::rule_ids;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 use crate::managed_mode::ManagedInstall;
 use crate::managed_mode::{MachineMode, machine_mode};
 use crate::nap::{self, ActiveNap, NapMode};
+use crate::rule_advice::{self, CustomRuleAdvice};
 use crate::shipped_state::{ShippedState, ShippedStateError, state_path};
 use crate::state_protection::ensure_nah_state_directory;
 
@@ -16,6 +17,9 @@ pub(crate) struct LiveState {
     pub(crate) ctx: Ctx,
     pub(crate) nap: Option<ActiveNap>,
     pub(crate) shipped_state_error: Option<ShippedStateError>,
+    /// The operator's own advice for block messages. What of it cannot be
+    /// used is only a warning: text never changes a verdict.
+    pub(crate) custom_advice: CustomRuleAdvice,
     pub(crate) warnings: Vec<String>,
     /// What the 1.x import asks the converting command to print. A decision
     /// records these from the pending file instead, so two first decisions
@@ -89,6 +93,9 @@ fn load_user(platform: Platform, home: AbsolutePath) -> Result<LiveState, String
         }
     };
     warnings.extend(diagnostics);
+    let (custom_advice, ignored_advice) =
+        rule_advice::load_rule_advice(&rule_advice::user_rule_advice_path(&home, platform));
+    warnings.extend(ignored_advice);
     let mut settings = shipped_state.settings().clone();
     pause_napped_rules(&mut settings, nap.as_ref());
     let ctx = Ctx::new(platform, home, settings).map_err(|error| error.to_string())?;
@@ -96,6 +103,7 @@ fn load_user(platform: Platform, home: AbsolutePath) -> Result<LiveState, String
         ctx,
         nap,
         shipped_state_error,
+        custom_advice,
         warnings,
         import_reports,
     })
@@ -109,23 +117,13 @@ fn pause_napped_rules(settings: &mut nah_proto::ctx::GuardSettings, nap: Option<
     let Some(NapMode::Guards(names)) = nap.map(ActiveNap::mode) else {
         return;
     };
-    for name in names {
-        let napped_rules = match Guard::from_name(name) {
-            Some(guard) => rules_of(guard).collect(),
-            None => rule_ids()
-                .iter()
-                .copied()
-                .filter(|rule| rule == name)
-                .collect::<Vec<_>>(),
-        };
-        for rule in napped_rules {
-            settings.pause(rule);
-        }
+    for rule in nap::napped_rules(names) {
+        settings.pause(rule);
     }
 }
 
-/// A managed install's state. The rule switches and the nap come from the
-/// managed directory alone; a switches file there that is unloadable, or
+/// A managed install's state. The rule switches, the custom rule advice and
+/// the nap come from the managed directory alone; a switches file there that is unloadable, or
 /// that an account other than root could have written, falls back to
 /// shipped defaults, and a nap that cannot be read leaves Nah awake. The
 /// nap applies only when it names this account and started after the
@@ -162,6 +160,8 @@ fn load_managed(
             None
         }
     };
+    let (custom_advice, ignored_advice) = rule_advice::load_managed_rule_advice(install);
+    warnings.extend(ignored_advice);
     let mut settings = shipped_state.settings().clone();
     pause_napped_rules(&mut settings, nap.as_ref());
     let ctx = Ctx::new(platform, session_home, settings)
@@ -171,6 +171,7 @@ fn load_managed(
         ctx,
         nap,
         shipped_state_error,
+        custom_advice,
         warnings,
         import_reports: Vec::new(),
     })
@@ -478,7 +479,8 @@ mod tests {
 
     /// A managed machine takes its rule switches from the managed
     /// directory alone: a user install's `built-ins.json`, in either home,
-    /// is neither read nor converted. Records stay under the account home
+    /// is neither read nor converted. Its custom rule advice follows the same
+    /// rule. Records stay under the account home
     /// while `~` stays the session home.
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
@@ -498,6 +500,11 @@ mod tests {
         for home in &homes {
             std::fs::create_dir(home.path().join(".nah")).unwrap();
             std::fs::write(home.path().join(".nah/built-ins.json"), legacy).unwrap();
+            std::fs::write(
+                home.path().join(".nah/rule-advice.json"),
+                format!("{{\"v\":1,\"rules\":{{\"{}\":\"Own.\"}}}}", rule_ids()[1]),
+            )
+            .unwrap();
         }
         let managed = crate::managed_mode::test_fixture_directory();
         let install = crate::managed_mode::test_install(managed.path(), &[]);
@@ -509,8 +516,28 @@ mod tests {
         )
         .unwrap();
         set_mode(&switches, 0o644);
+        let advice = managed.path().join("rule-advice.json");
+        std::fs::write(
+            &advice,
+            format!("{{\"v\":1,\"rules\":{{\"{rule}\":\"Managed.\"}}}}"),
+        )
+        .unwrap();
+        set_mode(&advice, 0o644);
         let state =
             load_managed(host_platform(), &install, session.clone(), account.clone()).unwrap();
+        assert_eq!(
+            state.custom_advice,
+            CustomRuleAdvice::of(&[(rule, "Managed.")])
+        );
+        set_mode(&advice, 0o666);
+        let unsafe_advice =
+            load_managed(host_platform(), &install, session.clone(), account.clone()).unwrap();
+        assert_eq!(unsafe_advice.custom_advice, CustomRuleAdvice::default());
+        assert!(
+            unsafe_advice.warnings[0].contains("unsafe-rule-advice-ownership"),
+            "{:?}",
+            unsafe_advice.warnings
+        );
         assert_eq!(
             state
                 .ctx
@@ -528,7 +555,7 @@ mod tests {
         for home in &homes {
             assert_eq!(
                 std::fs::read_dir(home.path().join(".nah")).unwrap().count(),
-                1,
+                2,
                 "the 1.x import ran"
             );
         }

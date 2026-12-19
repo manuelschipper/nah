@@ -25,20 +25,30 @@ pub(in crate::models) fn listed_glob_members(
         ] => glob,
         _ => return None,
     };
+    let pattern = crate::paths::shell_glob_path(pattern, ctx.nest.path_platform);
     let (spelled, name) = match pattern.rsplit_once('/') {
         Some((directory, name)) => (Some(directory), name),
-        None => (None, pattern.as_str()),
+        None => (None, pattern.as_ref()),
     };
     if spelled.is_some_and(|directory| directory.contains(['*', '?', '['])) || name.is_empty() {
         return None;
     }
+    let query_directory = match spelled {
+        Some("") => "/".to_owned(),
+        Some(directory)
+            if ctx.nest.path_platform == effinterp_proto::PathPlatform::Windows
+                && directory.len() == 2
+                && directory.as_bytes()[0].is_ascii_alphabetic()
+                && directory.as_bytes()[1] == b':' =>
+        {
+            format!("{directory}/")
+        }
+        Some(directory) => directory.to_owned(),
+        None => ".".to_owned(),
+    };
     let ResourceExpr::Concrete {
         identity: effinterp_proto::ResourceIdentity::FsPath { path },
-    } = ctx.resolve_fs_word(&Word::literal(match spelled {
-        Some("") => "/",
-        Some(directory) => directory,
-        None => ".",
-    }))
+    } = ctx.resolve_fs_word(&Word::literal(query_directory))
     else {
         return None;
     };

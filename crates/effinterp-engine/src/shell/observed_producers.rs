@@ -10,10 +10,10 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::rc::Rc;
 
 use crate::builder::PlanBuilder;
+use crate::condition_coverage::branch_arms_cover_paths;
 use crate::flow::FlowRef;
 use crate::nest::RegionEntryFilesystem;
 
-use super::eval::variable_binding::branch_coverage::branch_arms_cover_paths;
 use super::lex::{Seg, ShellSpan};
 use super::parse::{self, ShellGroupKind, ShellItem};
 use super::shell_env::{ArrayValue, ShellEnv, VarEntry};

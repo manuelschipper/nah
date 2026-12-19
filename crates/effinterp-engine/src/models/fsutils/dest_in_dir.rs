@@ -1,4 +1,4 @@
-use effinterp_proto::ResourceExpr;
+use effinterp_proto::{PathPlatform, ResourceExpr};
 
 use crate::models::args::basename;
 use crate::value::unresolved_resource;
@@ -16,7 +16,7 @@ pub(crate) fn dest_in_dir(
     dir: &Word,
     operand: &Word,
     cwd: Option<ResourceExpr>,
-    platform: effinterp_proto::PathPlatform,
+    platform: PathPlatform,
 ) -> ResourceExpr {
     match (dir.as_literal(), operand.as_literal()) {
         (Some(dir_text), Some(op_text)) => {
@@ -37,25 +37,45 @@ pub(crate) fn dest_in_dir(
             )
         }
         (Some(dir_text), None) => match operand.parts.as_slice() {
-            [WordPart::Glob(pattern)] => crate::paths::resolve_fs_word_with_cwd_on_platform(
-                &Word::new(vec![WordPart::Glob(format!(
-                    "{}/{}",
-                    dir_text.trim_end_matches('/'),
-                    basename(pattern)
-                ))]),
-                cwd,
-                platform,
-            ),
+            [WordPart::Glob(pattern)] => {
+                let pattern = crate::paths::shell_glob_path(pattern, platform);
+                resolve_fs_pattern_in_directory(dir_text, basename(&pattern), cwd, platform)
+            }
             _ => unresolved_dest_in_dir(dir, cwd, platform),
         },
         _ => unresolved_dest_in_dir(dir, cwd, platform),
     }
 }
 
+/// Resolve a pattern created inside a literal directory.
+///
+/// The directory is literal shell data, while `pattern` already carries glob
+/// syntax. Escaping the directory before joining keeps metacharacters literal
+/// and lets the shared Windows glob lowering turn its path separators into the
+/// plan's forward-slash spelling.
+pub(crate) fn resolve_fs_pattern_in_directory(
+    directory: &str,
+    pattern: &str,
+    cwd: Option<ResourceExpr>,
+    platform: PathPlatform,
+) -> ResourceExpr {
+    let directory = if platform == PathPlatform::Windows {
+        crate::paths::escape_fs_glob_path(directory.trim_end_matches(['/', '\\']))
+    } else {
+        directory.trim_end_matches('/').to_owned()
+    };
+    let pattern = crate::paths::shell_glob_path(pattern, platform);
+    crate::paths::resolve_fs_word_with_cwd_on_platform(
+        &Word::new(vec![WordPart::Glob(format!("{directory}/{pattern}"))]),
+        cwd,
+        platform,
+    )
+}
+
 fn unresolved_dest_in_dir(
     dir: &Word,
     cwd: Option<ResourceExpr>,
-    platform: effinterp_proto::PathPlatform,
+    platform: PathPlatform,
 ) -> ResourceExpr {
     ResourceExpr::Join {
         parts: vec![

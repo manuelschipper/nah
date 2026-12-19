@@ -4,28 +4,28 @@
 //! function's control-flow guarantees at the call site. A saturated walk
 //! retains the call under its saturation memo key instead.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::rc::Rc;
 
-use effinterp_proto::{
-    AttrValue, Boundary, BoundaryClass, BoundaryReason, Domain, Effect, Modality, Operation,
-    ResourceExpr,
-};
+use effinterp_proto::{Boundary, BoundaryClass, BoundaryReason, Domain};
 
 use crate::builder::{KNOWN_DOMAINS, PlanBuilder};
 use crate::control_flow::{ControlExit, Requirements, SiteFacts};
+use crate::lang::process_growth::{ProcessGrowth, ProcessGrowthSource, state_process_growth};
 use crate::nest::degrade_nested;
+use crate::nesting_budget::{NESTING_BUDGET_STOP, NestingFrame};
 use crate::paths::process_identity_with_cwd;
 use crate::shell::function_definition::{FnEntry, FunctionControl};
 use crate::shell::lex::RedirKind;
-use crate::shell::parse::ShellSimpleCommand;
+use crate::shell::parse::{ShellItem, ShellSimpleCommand};
+use crate::shell::positional_arguments::PositionalArguments;
 use crate::shell::referenced_inputs::{
     expanded_referenced_inputs_bounded, referenced_inputs_with_substitutions,
 };
-use crate::shell::shell_env::{ShellEnv, downgrade_script_set, script_set_names};
+use crate::shell::shell_env::{LocalFrame, ShellEnv, downgrade_script_set, script_set_names};
 use crate::shell::{
     Converted, MAX_SATURATED_COMMAND_HEADS, MAX_SATURATED_FUNCTION_STEPS, MAX_WALK_DEPTH, Shell,
-    Termination, jobs,
+    Termination, jobs, parse,
 };
 use crate::word::Word;
 
@@ -46,6 +46,23 @@ pub(super) fn function_call_facts(requirements: &Requirements) -> SiteFacts {
 }
 
 impl Shell<'_> {
+    /// Walk a called function's body. The call's frames hold their units of
+    /// the nesting budget first; with no room the body is a nesting stop,
+    /// not an empty function.
+    fn walk_function_body(
+        &self,
+        builder: &mut PlanBuilder,
+        env: &mut ShellEnv,
+        body: &[ShellItem],
+        conditional: bool,
+    ) -> Option<(Termination, u32)> {
+        let Some(_call_frame) = self.nest.budget.nesting().enter(NestingFrame::FunctionCall) else {
+            self.record_nesting_stop(builder, parse::shell_items_span(body), NESTING_BUDGET_STOP);
+            return None;
+        };
+        self.walk(builder, env, body, conditional, 0)
+    }
+
     /// Walk a previously defined function's body at this call site with the
     /// call's converted arguments as its positional parameters. Cycles
     /// (the name is already on the walk stack) stop without re-entering but
@@ -70,39 +87,25 @@ impl Shell<'_> {
             // shell re-entering it is new. Only a cycle crossing a background
             // launch through invariant bodies certifies process growth.
             let node = self.span_node(builder, span);
-            let mut attributes = BTreeMap::from([(
-                "source".to_string(),
-                AttrValue::String("function".to_string()),
-            )]);
-            if env.background_depth > env.active[cycle].1
+            let grows = env.background_depth > env.active[cycle].1
                 && env.active[cycle..].iter().all(|frame| {
                     jobs::invariant_recursion(&frame.2, &|name| {
                         env.active[cycle..].iter().any(|frame| frame.0 == name)
                     })
-                })
-            {
-                attributes.insert(
-                    "process_growth".into(),
-                    AttrValue::String("unbounded_background_recursion".into()),
-                );
-            }
-            builder.effect(Effect {
-                request_assurance: effinterp_proto::RequestAssurance::Conservative,
-                id: Default::default(),
-                operation: Operation::new("process.code_execution"),
-                resource: ResourceExpr::Concrete {
-                    identity: process_identity_with_cwd(
+                });
+            state_process_growth(
+                builder,
+                ProcessGrowth {
+                    process: process_identity_with_cwd(
                         &[Word::literal("sh")],
                         env.cwd_resource.clone(),
                     ),
+                    realm: effinterp_proto::ExecutionRealm::Host,
+                    source: ProcessGrowthSource::Function,
+                    grows,
                 },
-                attributes,
-                modality: Modality::May,
-                realm: effinterp_proto::ExecutionRealm::Host,
-                condition: None,
-                execution: effinterp_proto::ExecutionNodeRef(0),
-                provenance: vec![node],
-            });
+                vec![node],
+            );
             degrade_nested(builder);
             builder.boundary(Boundary {
                 reason: BoundaryReason::EXECUTION_CYCLE,
@@ -268,9 +271,15 @@ impl Shell<'_> {
                 env.background_depth,
                 Rc::clone(&entry.body),
             ));
-            env.local_frames.push(HashMap::new());
+            env.local_frames.push(LocalFrame {
+                bindings: HashMap::new(),
+                condition_depth: builder.condition_depth(),
+                conditional_call_regions: conditional.then_some(env.conditional_regions),
+            });
             env.attribute_frames.push(HashMap::new());
-            let saved = env.positional.replace(args.to_vec());
+            let saved = env
+                .positional
+                .replace(PositionalArguments::new(args.to_vec()));
             let saved_changed = env.positional_set_changed;
             env.positional_set_changed = Some(false);
             let saved_aliases = std::mem::replace(&mut env.aliases, entry.aliases.clone());
@@ -284,7 +293,7 @@ impl Shell<'_> {
                     effinterp_proto::CONDITION_SITE_HASH_DOMAIN,
                     &(self.source_digest.as_ref(), span.start, span.end),
                 ));
-                termination = callee.walk(builder, env, &entry.body, true, 0);
+                termination = callee.walk_function_body(builder, env, &entry.body, true);
                 builder.leave_condition_call(previous_call);
                 downgrade_script_set(env, &before);
             } else {
@@ -292,7 +301,7 @@ impl Shell<'_> {
                     effinterp_proto::CONDITION_SITE_HASH_DOMAIN,
                     &(self.source_digest.as_ref(), span.start, span.end),
                 ));
-                termination = callee.walk(builder, env, &entry.body, false, 0);
+                termination = callee.walk_function_body(builder, env, &entry.body, false);
                 builder.leave_condition_call(previous_call);
             }
             // Aliases the body defined or enabled persist in the caller.
@@ -310,24 +319,8 @@ impl Shell<'_> {
                     None => env.value_attributes.remove(&name),
                 };
             }
-            for (name, (scalar, array)) in env.local_frames.pop().unwrap() {
-                match scalar {
-                    Some(entry) => {
-                        env.vars.insert(name.clone(), entry);
-                    }
-                    None => {
-                        env.vars.remove(&name);
-                    }
-                }
-                match array {
-                    Some(value) => {
-                        env.arrays.insert(name, value);
-                    }
-                    None => {
-                        env.arrays.remove(&name);
-                    }
-                }
-            }
+            let frame = env.local_frames.pop().unwrap();
+            self.restore_caller_bindings(builder, env, frame);
             env.positional = saved;
             env.positional_set_changed = if conditional && saved_changed != Some(false) {
                 None
@@ -395,7 +388,7 @@ impl Shell<'_> {
                     env,
                     Some(variables),
                     Some(functions),
-                    Some(args.to_vec()),
+                    Some(PositionalArguments::new(args.to_vec())),
                 ),
                 None => self.child_env(env),
             };
@@ -414,13 +407,13 @@ impl Shell<'_> {
             ));
             child.positional_set_changed = Some(false);
             if referenced_inputs.is_none() {
-                child.positional = Some(args.to_vec());
+                child.positional = Some(PositionalArguments::new(args.to_vec()));
             }
             let previous_call = builder.enter_condition_call(&effinterp_proto::stable_hash(
                 effinterp_proto::CONDITION_SITE_HASH_DOMAIN,
                 &(self.source_digest.as_ref(), span.start, span.end),
             ));
-            callee.walk(builder, &mut child, &entry.body, conditional, 0);
+            callee.walk_function_body(builder, &mut child, &entry.body, conditional);
             builder.leave_condition_call(previous_call);
         }
         if !redirected.is_empty() {

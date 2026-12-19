@@ -1,7 +1,7 @@
 use effinterp_matcher::{QueryLimits, Truth, success_path};
 use nah_proto::effinterp_proto::{
-    CausalAssurance, CausalReason, Effect, ExecutionAssurance, ExecutionNodeRef, OccurrenceKind,
-    Plan, RequestAssurance, ResourceExpr, ResourceIdentity,
+    CausalAssurance, CausalReason, Effect, ExecutionNodeRef, OccurrenceKind, Plan,
+    RequestAssurance, ResourceExpr, ResourceIdentity,
 };
 use nah_proto::guard_host::GuardHostFacts;
 use nah_proto::labels::lexical_path::{PathIdentity, fold_path_spelling};
@@ -47,8 +47,7 @@ pub(super) fn git_path_qualifies(
             | "filesystem.create"
             | "filesystem.delete"
             | "filesystem.metadata"
-    ) || !host.model_identity_established(effect_index)
-        || !git_path_effect_is_exact(index.plan, effect, part)
+    ) || !git_path_effect_is_exact(index.plan, effect, part)
     {
         return Qualification::NoMatch;
     }
@@ -71,7 +70,9 @@ pub(super) fn git_path_qualifies(
             Some(effect.execution),
         ) || matches!(part, GitPath::Code)
             && unresolved_write_from_git_directory(index.plan, host, effect))
-        && !(matches!(part, GitPath::Metadata) && host.removes_fresh_clone_output(effect_index))
+        && !(matches!(part, GitPath::Metadata)
+            && (host.removes_fresh_clone_output(effect_index)
+                || host.removes_fresh_copy_entry(effect_index)))
     {
         return Qualification::Match;
     }
@@ -84,20 +85,7 @@ pub(super) fn git_path_qualifies(
     // Only a proven success path counts: an unknown answer from the matcher's
     // success-path rule, as for a widened condition, collapses to false.
     let mut saw_source = false;
-    for node in causality.nodes.iter().filter(|node| {
-        node.execution == Some(effect.execution)
-            && node.realm == effect.realm
-            && node.condition == effect.condition
-            && node.modality == effect.modality
-            && node.provenance == effect.provenance
-            && matches!(&node.occurrence, OccurrenceKind::ResourceInteraction {
-                operation,
-                resource,
-                attributes,
-            } if operation == &effect.operation
-                && resource == &effect.resource
-                && attributes == &effect.attributes)
-    }) {
+    if let Some(node) = index.effect_interaction(effect_index) {
         saw_source = true;
         for edge in index.outgoing_edges(&node.id).filter(|edge| {
             edge.reason == CausalReason::ResourceTransfer
@@ -152,8 +140,9 @@ fn git_path_effect_is_exact(plan: &Plan, effect: &Effect, part: GitPath) -> bool
     (effect.request_assurance == RequestAssurance::Exact
         && !matches!(effect.resource, ResourceExpr::Unresolved { .. }))
         || (selected
-            && plan.execution_graph.nodes[effect.execution.0 as usize].assurance
-                == ExecutionAssurance::Exact)
+            && plan.execution_graph.nodes[effect.execution.0 as usize]
+                .assurance
+                .names_program())
 }
 
 fn git_path_resource(

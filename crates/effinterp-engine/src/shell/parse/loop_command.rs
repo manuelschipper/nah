@@ -1,8 +1,9 @@
 use crate::shell::lex::{Op, Seg, ShellSpan, Tok, WordTok};
 use crate::shell::{jobs, loop_values};
 
+use super::command_list::{CommandListStop, ListShape};
 use super::header_expansion::{retain_header_expansion, unwalked_header_seg};
-use super::{ShellGroupKind, ShellItem, ShellParser, unquoted_literal_text};
+use super::{ShellDialect, ShellGroupKind, ShellItem, ShellParser, unquoted_literal_text};
 
 impl ShellParser<'_> {
     /// A constant while or until condition marks which loop body can be entered.
@@ -13,10 +14,22 @@ impl ShellParser<'_> {
         start: u32,
     ) -> ShellItem {
         self.pos += 1; // `while`/`until`
-        let (cond, stop) = self.parse_command_list(&["do"], false, depth + 1);
-        self.eat_keyword(&stop);
-        let (body, stop) = self.parse_command_list(&["done"], false, depth + 1);
-        self.eat_keyword(&stop);
+        let zsh = self.dialect == ShellDialect::Zsh;
+        let shape = if zsh {
+            ListShape::ZshCondition
+        } else {
+            ListShape::Whole
+        };
+        let (cond, stop) = self.parse_list(&["do"], false, depth + 1, shape);
+        // zsh's `while [[ c ]] { ... }` and `while [[ c ]] cmd`.
+        let body = if zsh && matches!(stop, CommandListStop::Unseparated) {
+            self.parse_zsh_body(depth, None, start)
+        } else {
+            self.eat_keyword(&stop);
+            let (body, stop) = self.parse_command_list(&["done"], false, depth + 1);
+            self.eat_keyword(&stop);
+            body
+        };
         let body = if jobs::constant_status(&cond) == Some(until) {
             unreachable_body(jobs::condition_head(&cond), body)
         } else {
@@ -52,13 +65,16 @@ impl ShellParser<'_> {
     }
 
     /// Preserve for and select values for the walker, using positional arguments when the list is omitted.
+    /// In zsh, `foreach` names the same loop with a body that ends at `end`.
     pub(super) fn parse_for_or_select(
         &mut self,
         depth: u32,
         select: bool,
         start: u32,
+        foreach: bool,
     ) -> ShellItem {
-        self.pos += 1; // `for`/`select`
+        self.pos += 1; // `for`/`select`/`foreach`
+        let zsh = self.dialect == ShellDialect::Zsh;
         let var = match self.peek() {
             Some(Tok::Word(w)) => unquoted_literal_text(w).map(|name| (name, w.span)),
             _ => None,
@@ -75,14 +91,52 @@ impl ShellParser<'_> {
             _ => None,
         };
         let mut items = Vec::new();
-        let mut found_do = false;
+        let mut found_body = false;
         let mut invalid_header = false;
         let mut redirect_in_list = false;
         let mut header_ended = false;
+        // zsh's `for NAME ( WORD ... )`: the list, newlines allowed, in
+        // parentheses, and no separator needed before the body.
+        if zsh
+            && var.is_some()
+            && values.is_none()
+            && matches!(self.peek(), Some(Tok::Op(Op::LParen, _)))
+        {
+            self.zsh_forms = true;
+            self.pos += 1;
+            let mut listed = Vec::new();
+            loop {
+                match self.peek() {
+                    Some(tok @ Tok::Word(word)) => {
+                        if word.segs.iter().any(unwalked_header_seg) {
+                            retain_header_expansion(tok, &mut items);
+                        }
+                        listed.push(word.clone());
+                    }
+                    Some(Tok::Op(Op::Newline, _)) => {}
+                    Some(Tok::Op(Op::RParen, _)) => {
+                        self.pos += 1;
+                        break;
+                    }
+                    _ => {
+                        invalid_header = true;
+                        redirect_in_list = true;
+                        break;
+                    }
+                }
+                self.pos += 1;
+            }
+            values = Some(listed);
+            header_ended = true;
+        }
         let mut parens = 0u32;
         let arithmetic = var.is_none()
             && matches!(self.peek(), Some(Tok::Op(Op::LParen, _)))
             && matches!(self.toks.get(self.pos + 1), Some(Tok::Op(Op::LParen, _)));
+        let mut arithmetic_closed = false;
+        // A zsh body that is not `do ... done`: `{ ... }`, `... end` after
+        // `foreach`, or a short loop's sublist.
+        let mut zsh_body = false;
         // Token count per `;`-separated section of a `(( INIT; COND; POST ))`
         // header. An empty COND is the loop that never ends.
         let mut sections = vec![0usize];
@@ -92,6 +146,19 @@ impl ShellParser<'_> {
         while let Some(tok) = self.peek() {
             let is_do = parens == 0
                 && matches!(tok, Tok::Word(w) if unquoted_literal_text(w).as_deref() == Some("do"));
+            // In zsh, past a complete header whatever is not `do` (or a
+            // separator before it) starts the body.
+            if zsh
+                && !redirect_in_list
+                && parens == 0
+                && !is_do
+                && !matches!(tok, Tok::Op(Op::Semi | Op::Newline, _))
+                && (header_ended || arithmetic_closed || var.is_some() && values.is_none())
+            {
+                self.zsh_forms = true;
+                zsh_body = true;
+                break;
+            }
             // The walker expands a `for` list's command substitutions itself.
             let walked = values.is_some()
                 && !header_ended
@@ -112,6 +179,7 @@ impl ShellParser<'_> {
                             header.end = span.start;
                         }
                         parens -= 1;
+                        arithmetic_closed |= arithmetic && parens == 0;
                     }
                     // `;;` in `for ((;;))` lexes as one token but separates
                     // two empty header sections.
@@ -139,15 +207,21 @@ impl ShellParser<'_> {
             }
             self.pos += 1;
             if is_do {
-                found_do = true;
+                found_body = true;
                 break;
             }
         }
-        let (body, stop) = self.parse_command_list(&["done"], false, depth + 1);
-        self.eat_keyword(&stop);
-        if !found_do || invalid_header {
+        let body = if zsh_body {
+            found_body = true;
+            self.parse_zsh_body(depth, foreach.then_some("end"), start)
+        } else {
+            let (body, stop) = self.parse_command_list(&["done"], false, depth + 1);
+            self.eat_keyword(&stop);
+            body
+        };
+        if !found_body || invalid_header {
             let error = ShellItem::ParseError {
-                message: if found_do {
+                message: if found_body {
                     "unexpected tokens before loop do"
                 } else {
                     "loop header is missing do"
@@ -220,7 +294,7 @@ impl ShellParser<'_> {
 }
 
 /// `items` as a body nothing enters unless `head` is redefined.
-fn unreachable_body(head: Option<String>, items: Vec<ShellItem>) -> Vec<ShellItem> {
+pub(super) fn unreachable_body(head: Option<String>, items: Vec<ShellItem>) -> Vec<ShellItem> {
     if items.is_empty() {
         return items;
     }
@@ -234,7 +308,7 @@ fn unreachable_body(head: Option<String>, items: Vec<ShellItem>) -> Vec<ShellIte
 /// `continue` never run. Only a bare stop or one with a single decimal loop
 /// count of at least one qualifies: bash runs on past `--help`, zsh past
 /// extra operands, and other operands mean different things per shell.
-fn loop_body(mut items: Vec<ShellItem>) -> Vec<ShellItem> {
+pub(super) fn loop_body(mut items: Vec<ShellItem>) -> Vec<ShellItem> {
     let stop = items.iter().position(|item| {
         matches!(item, ShellItem::Pipeline { cmds, conditional: false, .. }
         if cmds.len() == 1

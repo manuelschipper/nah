@@ -6,6 +6,7 @@ use crate::ScopeKey;
 use crate::builder::{KNOWN_DOMAINS, PlanBuilder};
 use crate::module_summary::ModuleSummary;
 use crate::nest::Nest;
+use crate::nesting_budget::{NESTING_BUDGET_STOP, NestingBudget, NestingFrame, NestingGuard};
 
 /// The arguments a printf-style format prints verbatim: for each `%s`
 /// conversion without a precision, the index of the argument it consumes,
@@ -85,6 +86,22 @@ pub(crate) struct WalkOutcome {
     pub declared_callables: Vec<String>,
 }
 
+/// How deep a frontend's parser recurses on one source
+/// ([`Frontend::parse_nesting`]).
+pub(crate) enum ParseNesting {
+    /// The parser is iterative, or stays within the stack reserve whatever
+    /// the source.
+    Bounded,
+    /// The source nests past the walk limit, by the JS/TS and Ruby pre-scans
+    /// (`lang::depth`): refused with the partial-analysis boundary the
+    /// walkers raise at that depth.
+    PastWalkLimit,
+    /// The parse needs this many units of the nesting budget
+    /// (`lang::parse_stack`): admitted as one frame while the parser runs,
+    /// or refused with the nesting-limit refusal when the budget has no room.
+    Units(u32),
+}
+
 pub(crate) trait Frontend {
     const LANGUAGE: &'static str;
     const DOMAINS: &'static [&'static str];
@@ -99,12 +116,12 @@ pub(crate) trait Frontend {
         self.parse(source).ast
     }
 
-    /// Whether the source nests deeper than the walk limit. Frontends whose
-    /// parser descends recursively (JS/TS, Ruby) override this so [`run`] and
-    /// [`summarize`] refuse the source before the parser overflows the native
-    /// stack; the default assumes an iterative or already-bounded parser.
-    fn nesting_exceeds(&self, _source: &str) -> bool {
-        false
+    /// How deep the parser recurses on `source`, read before it runs.
+    /// Frontends whose parser descends recursively override this so [`run`]
+    /// and [`summarize`] refuse the source before the parser overflows the
+    /// native stack; the default assumes an iterative parser.
+    fn parse_nesting(&self, _source: &str) -> ParseNesting {
+        ParseNesting::Bounded
     }
 
     fn parse_failure(
@@ -142,6 +159,9 @@ pub(crate) trait Frontend {
         ast: &Self::Ast<'a>,
     ) -> WalkOutcome;
 
+    /// Summarize the module's callables. Recursive summary walks hold
+    /// units of `nesting` while on the stack: the analysis's own budget when
+    /// an analysis summarizes a dependency on top of its stack.
     fn summarize<'a>(
         &'a self,
         source: &str,
@@ -149,6 +169,7 @@ pub(crate) trait Frontend {
         file: &str,
         scope: ScopeKey,
         value_limits: crate::ValueLimits,
+        nesting: &NestingBudget,
     ) -> ModuleSummary;
 }
 
@@ -159,12 +180,12 @@ pub(crate) fn run<F: Frontend>(
     nest: &Nest,
     input: FrontendInput<'_>,
 ) {
+    let domains = if F::LANGUAGE == "python" {
+        F::DOMAINS
+    } else {
+        &KNOWN_DOMAINS
+    };
     if input.source.len() as u64 > nest.limits.max_source_bytes {
-        let domains = if F::LANGUAGE == "python" {
-            F::DOMAINS
-        } else {
-            &KNOWN_DOMAINS
-        };
         let detail = match F::LANGUAGE {
             "python" => None,
             "go" => Some("go source too large"),
@@ -191,39 +212,37 @@ pub(crate) fn run<F: Frontend>(
         }
         return;
     }
-    if frontend.nesting_exceeds(input.source) {
-        let domains = if F::LANGUAGE == "python" {
-            F::DOMAINS
-        } else {
-            &KNOWN_DOMAINS
-        };
-        // The same partial-analysis boundary the walkers raise at the walk
-        // limit: a structural stop, not budget exhaustion, so downstream reads
-        // it as partial coverage and the rest of the command still analyzes.
-        builder.boundary(Boundary {
-            reason: BoundaryReason::PARTIAL_ANALYSIS,
-            class: BoundaryClass::Unmodeled,
-            scope: BoundaryScope::Invocation,
-            affected_resource: None,
-            callee: None,
-            domains: domains.iter().map(|d| Domain::new(*d)).collect(),
-            provenance: input.scope.as_slice().to_vec(),
-            limit: None,
-            detail: Some(format!(
-                "{} source nesting exceeds the walk limit",
-                F::LANGUAGE
-            )),
-        });
-        for domain in domains {
-            builder.declare_coverage(Domain::new(*domain), CoverageLevel::Partial);
-        }
+    let Some(_execution_level) = enter_execution_level(builder, nest, domains, input.scope) else {
         return;
-    }
+    };
+    let parse_units = match frontend.parse_nesting(input.source) {
+        ParseNesting::Bounded => None,
+        ParseNesting::Units(units) => Some(units),
+        ParseNesting::PastWalkLimit => {
+            past_walk_limit(builder, domains, input.scope, F::LANGUAGE);
+            return;
+        }
+    };
     if nest.budget.timed_out() {
         builder.note_deadline();
         return;
     }
-    let parsed = frontend.parse(input.source);
+    // The parse frame holds its units only while the parser runs. The AST is
+    // dropped at this same height once the walk has given its own units
+    // back, so those units cover the drop too.
+    let parsed = {
+        let _parse_frame = match parse_units {
+            None => None,
+            Some(units) => match nest.budget.nesting().enter(NestingFrame::Parse { units }) {
+                Some(frame) => Some(frame),
+                None => {
+                    record_unread_nesting_stop(builder, domains, input.scope);
+                    return;
+                }
+            },
+        };
+        frontend.parse(input.source)
+    };
     if nest.budget.timed_out() {
         builder.note_deadline();
         return;
@@ -241,34 +260,151 @@ pub(crate) fn run<F: Frontend>(
     }
 }
 
+/// Refuse a source the JS/TS or Ruby pre-scan found nested past the walk
+/// limit with the same partial-analysis boundary the walkers raise there: a
+/// structural stop, not budget exhaustion, so downstream reads it as partial
+/// coverage and the rest of the command still analyzes.
+fn past_walk_limit(
+    builder: &mut PlanBuilder,
+    domains: &[&str],
+    scope: Option<ProvenanceRef>,
+    language: &str,
+) {
+    builder.boundary(Boundary {
+        reason: BoundaryReason::PARTIAL_ANALYSIS,
+        class: BoundaryClass::Unmodeled,
+        scope: BoundaryScope::Invocation,
+        affected_resource: None,
+        callee: None,
+        domains: domains.iter().map(|d| Domain::new(*d)).collect(),
+        provenance: scope.as_slice().to_vec(),
+        limit: None,
+        detail: Some(format!("{language} source nesting exceeds the walk limit")),
+    });
+    for domain in domains {
+        builder.declare_coverage(Domain::new(*domain), CoverageLevel::Partial);
+    }
+}
+
+/// Admit one program's execution level to the nesting budget shared across
+/// levels; the guard holds its units until the program's walk returns. With
+/// no room the program is left unread: a nesting-limit refusal and a limit
+/// boundary over `domains`, none of which it covers.
+pub(crate) fn enter_execution_level<'n>(
+    builder: &mut PlanBuilder,
+    nest: &'n Nest,
+    domains: &[&str],
+    scope: Option<ProvenanceRef>,
+) -> Option<NestingGuard<'n>> {
+    let admitted = nest.budget.nesting().enter(NestingFrame::ExecutionLevel);
+    if admitted.is_none() {
+        record_unread_nesting_stop(builder, domains, scope);
+    }
+    admitted
+}
+
+/// Record that the nesting budget shared across execution levels had no
+/// room to read a program at all (its execution level, or its parse): a
+/// nesting-limit refusal and a limit boundary over `domains`, none of which
+/// the program covers.
+fn record_unread_nesting_stop(
+    builder: &mut PlanBuilder,
+    domains: &[&str],
+    scope: Option<ProvenanceRef>,
+) {
+    builder.note_nesting_limit();
+    builder.boundary(nesting_budget_stop_boundary(domains, scope));
+    for domain in domains {
+        builder.declare_coverage(Domain::new(*domain), CoverageLevel::None);
+    }
+}
+
+/// Record that the nesting budget shared across execution levels had no
+/// room for one more frame of a walker's own recursion (a Java method body,
+/// a PHP body or a Rust expression walk): a nesting-limit refusal, and a
+/// limit boundary over `domains`, which the walk now covers only in part.
+/// The unread interior is a cut in control flow, as at a depth bound. A
+/// walker records it once and returns without recursing.
+pub(crate) fn record_walk_nesting_stop(
+    builder: &mut PlanBuilder,
+    domains: &[&str],
+    provenance: Option<ProvenanceRef>,
+) {
+    builder.control_widen();
+    builder.note_nesting_limit();
+    builder.boundary_with_coverage(
+        nesting_budget_stop_boundary(domains, provenance),
+        CoverageLevel::Partial,
+    );
+}
+
+/// The limit boundary over `domains` a walk records where the nesting budget
+/// shared across execution levels had no room for its next frame, in a plan
+/// ([`record_walk_nesting_stop`]) or in a summary.
+pub(crate) fn nesting_budget_stop_boundary(
+    domains: &[&str],
+    provenance: Option<ProvenanceRef>,
+) -> Boundary {
+    Boundary {
+        reason: BoundaryReason::PARTIAL_ANALYSIS,
+        class: BoundaryClass::Limit,
+        scope: BoundaryScope::Invocation,
+        affected_resource: None,
+        callee: None,
+        domains: domains.iter().map(|d| Domain::new(*d)).collect(),
+        provenance: provenance.as_slice().to_vec(),
+        limit: None,
+        detail: Some(NESTING_BUDGET_STOP.to_string()),
+    }
+}
+
 pub(crate) fn summarize<F: Frontend>(
     frontend: &F,
     source: &str,
     file: &str,
     scope: ScopeKey,
     value_limits: crate::ValueLimits,
+    nesting: &NestingBudget,
 ) -> ModuleSummary {
-    if frontend.nesting_exceeds(source) {
-        let mut summary = ModuleSummary::default();
-        summary.module_boundaries.push(Boundary {
-            reason: BoundaryReason::PARTIAL_ANALYSIS,
-            class: BoundaryClass::Unmodeled,
-            scope: BoundaryScope::Invocation,
-            affected_resource: None,
-            callee: None,
-            domains: KNOWN_DOMAINS.iter().map(|d| Domain::new(*d)).collect(),
-            provenance: Vec::new(),
-            limit: None,
-            detail: Some(format!(
-                "{} source nesting exceeds the walk limit",
-                F::LANGUAGE
-            )),
-        });
-        return summary;
-    }
-    frontend
-        .parse_summary(source)
-        .as_ref()
-        .map(|ast| frontend.summarize(source, ast, file, scope, value_limits))
+    let parse_units = match frontend.parse_nesting(source) {
+        ParseNesting::Bounded => None,
+        ParseNesting::Units(units) => Some(units),
+        ParseNesting::PastWalkLimit => {
+            let mut summary = ModuleSummary::default();
+            summary.module_boundaries.push(Boundary {
+                reason: BoundaryReason::PARTIAL_ANALYSIS,
+                class: BoundaryClass::Unmodeled,
+                scope: BoundaryScope::Invocation,
+                affected_resource: None,
+                callee: None,
+                domains: KNOWN_DOMAINS.iter().map(|d| Domain::new(*d)).collect(),
+                provenance: Vec::new(),
+                limit: None,
+                detail: Some(format!(
+                    "{} source nesting exceeds the walk limit",
+                    F::LANGUAGE
+                )),
+            });
+            return summary;
+        }
+    };
+    let ast = {
+        let _parse_frame = match parse_units {
+            None => None,
+            Some(units) => match nesting.enter(NestingFrame::Parse { units }) {
+                Some(frame) => Some(frame),
+                None => {
+                    let mut summary = ModuleSummary::default();
+                    summary
+                        .module_boundaries
+                        .push(nesting_budget_stop_boundary(&KNOWN_DOMAINS, None));
+                    return summary;
+                }
+            },
+        };
+        frontend.parse_summary(source)
+    };
+    ast.as_ref()
+        .map(|ast| frontend.summarize(source, ast, file, scope, value_limits, nesting))
         .unwrap_or_default()
 }

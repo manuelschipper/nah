@@ -7,15 +7,15 @@ use crate::program_roles::{ProgramCapability, interpreter_mode};
 use std::collections::{BTreeMap, BTreeSet};
 
 use effinterp_proto::{
-    BoundaryClass, BoundaryReason, Effect, ExecutionNodeRef, Modality, Operation, ProvenanceKind,
-    ProvenanceRef, ResourceExpr,
+    BoundaryClass, BoundaryReason, Effect, ExecutionNodeRef, Modality, Operation, PathPlatform,
+    ProvenanceKind, ProvenanceRef, ResourceExpr, ResourceIdentity,
 };
 
 use crate::builder::PlanBuilder;
 use crate::exec::{UnresolvedHead, analyze_exec};
 use crate::flow::Descriptor;
 use crate::models::StdinValue;
-use crate::nest::{Transition, word_resource};
+use crate::nest::{SourceValueProducer, Transition, word_resource};
 use crate::paths::process_identity_with_cwd;
 use crate::shell::captured_file::{
     CapturedOperands, attached_capture, quoted_capture, stdin_after_assignments,
@@ -25,8 +25,8 @@ use crate::shell::parse::ShellSimpleCommand;
 use crate::shell::saturation_memos::{CommandHeadKey, resource_key, word_key};
 use crate::shell::shell_env::ShellEnv;
 use crate::shell::{
-    CapturedName, Converted, EFFECTLESS_BUILTINS, MAX_SATURATED_COMMAND_HEADS,
-    MAX_SATURATED_UNRESOLVED_HEADS, RUNTIME_HOME_SELECTORS, Shell, parse,
+    CapturedName, Converted, EFFECTLESS_BUILTINS, MAX_ARGV_VARIANTS, MAX_SATURATED_COMMAND_HEADS,
+    MAX_SATURATED_UNRESOLVED_HEADS, RUNTIME_HOME_SELECTORS, Shell, converted_bytes, parse,
 };
 use crate::value::unresolved_resource;
 use crate::word::{Word, WordPart};
@@ -206,15 +206,35 @@ impl Shell<'_> {
             }
             process_antecedents.extend(env.cwd_node);
         }
-        let words: Vec<Word> = converted
+        let mut words: Vec<Word> = converted
             .iter()
             .map(|converted| {
                 let mut word = converted.word.clone();
                 word.depends_on_absence |=
                     builder.value_depends_on_absence(&converted.assign_nodes);
+                word.blank_unestablished = word.blank_text()
+                    && !cmd
+                        .words
+                        .iter()
+                        .find(|token| token.span == converted.span)
+                        .is_some_and(|token| env.spells_word_text(token));
                 word
             })
             .collect();
+        // A token that expanded to no field, unless the call spelled it so,
+        // may be a word in the agent's shell: mark the word before it.
+        for token in &cmd.words {
+            if !converted
+                .iter()
+                .any(|converted| converted.span == token.span)
+                && !env.spells_word_text(token)
+                && let Some(before) = converted
+                    .iter()
+                    .rposition(|converted| converted.span.end <= token.span.start)
+            {
+                words[before].followed_by_vanished = true;
+            }
+        }
         let display_argv: Vec<String> = converted.iter().map(|c| c.raw.clone()).collect();
         if self.structural_saturated(builder, env) {
             // The structural limit stops nested model work, not the command
@@ -268,6 +288,12 @@ impl Shell<'_> {
                         ResourceExpr::Union { alternatives }
                     }
                 });
+            let value = unread_source_environment_value(
+                builder.path_platform(),
+                env.unread_source,
+                value,
+                &entry.may,
+            );
             environment.insert(name.clone(), Some(value));
             environment_nodes.insert(
                 name,
@@ -337,6 +363,13 @@ impl Shell<'_> {
                 value.producers.iter(),
             );
             let value = word_resource(&value.word);
+            self.nest.forget_environment_case_variants(
+                &name,
+                &mut environment,
+                &mut environment_nodes,
+                &mut environment_unsets,
+                &mut environment_concealed,
+            );
             environment.insert(name.clone(), Some(value.clone()));
             environment_nodes.insert(name.clone(), node);
             environment_unsets.remove(&name);
@@ -434,16 +467,33 @@ impl Shell<'_> {
                 name == "sed"
                     || interpreter_mode(name, ProgramCapability::RetainsScriptSpelling).is_some()
             });
+        let argument_source_values = converted
+            .iter()
+            .map(|converted| {
+                cmd.words
+                    .iter()
+                    .find(|token| token.span == converted.span)
+                    .map_or_else(Vec::new, |token| {
+                        self.argument_source_values(builder, token, converted)
+                    })
+            })
+            .collect::<Vec<_>>();
+        builder.register_launch_argument_source_values(execution, argument_source_values.clone());
         let argv_provenance = (tracks_host_context
             || retain_script_spelling
+            || argument_source_values
+                .iter()
+                .any(|values| !values.is_empty())
             || converted.iter().any(|value| {
                 !value.producers.is_empty() && crate::models::assignment(&value.word).is_some()
             }))
         .then(|| {
             converted
                 .iter()
-                .map(|converted| {
+                .zip(&argument_source_values)
+                .map(|(converted, source_values)| {
                     let mut provenance = converted.assign_nodes.clone();
+                    let mut value_node = None;
                     if retain_script_spelling
                         && let Some(token) =
                             cmd.words.iter().find(|token| token.span == converted.span)
@@ -456,11 +506,21 @@ impl Shell<'_> {
                         }
                     }
                     if !converted.producers.is_empty()
-                        && crate::models::assignment(&converted.word).is_some()
+                        && (retain_script_spelling
+                            || crate::models::assignment(&converted.word).is_some())
                     {
                         let node = self.span_node(builder, converted.span);
                         builder.register_environment_value_producers(node, &converted.producers);
+                        value_node = Some(node);
                         provenance.push(node);
+                    }
+                    if !source_values.is_empty() {
+                        let node =
+                            value_node.unwrap_or_else(|| self.span_node(builder, converted.span));
+                        builder.register_argument_source_values(node, source_values);
+                        if !provenance.contains(&node) {
+                            provenance.push(node);
+                        }
                     }
                     provenance
                 })
@@ -499,15 +559,20 @@ impl Shell<'_> {
                     .map(|value| crate::nest::argument_word(&value)),
             )
             .filter_map(|word| {
-                let descriptor = descriptor_path(&word, env)?;
+                let descriptor = descriptor_path(&word, env, builder.proc_filesystem_here())?;
                 let own = cmd.redirs.iter().rev().find(|redir| {
                     redir.named_fd.is_none() && redir.fd.map(Descriptor::Number) == Some(descriptor)
                 });
                 let content = match own {
                     Some(redir) if redir.kind == RedirKind::HereString => {
                         let target = redir.target.as_ref()?;
-                        let text = parse::command_name_text(target)
-                            .or_else(|| self.fixed_word_text(env, target))?;
+                        let text = parse::command_name_text(target).or_else(|| {
+                            self.fixed_word_text(
+                                env,
+                                target,
+                                crate::shell::WordExpansions::HERE_STRING,
+                            )
+                        })?;
                         Word::literal(format!("{text}\n"))
                     }
                     Some(_) => return None,
@@ -676,6 +741,117 @@ impl Shell<'_> {
         (Some(execution), model_eligible)
     }
 
+    /// Exact bytes of one argv word that came from an environment value or
+    /// from source a parent frontend had already expanded. These ranges are
+    /// captured before wrappers or command-local assignments change the
+    /// environment visible to the child.
+    fn argument_source_values(
+        &self,
+        builder: &mut PlanBuilder,
+        token: &crate::shell::lex::WordTok,
+        converted: &Converted,
+    ) -> Vec<SourceValueProducer> {
+        let Some(raw) = converted.word.as_literal() else {
+            return Vec::new();
+        };
+        let token_range = token.span.start as usize..token.span.end as usize;
+        let spelled = &self.source[token_range.clone()];
+        let mut values = self
+            .nest
+            .source_value_producers_in_range(token_range)
+            .into_iter()
+            .map(|mut value| {
+                if spelled != raw {
+                    value.bytes = 0..raw.len();
+                }
+                value
+            })
+            .collect::<Vec<_>>();
+
+        let mut cursor = 0;
+        for (index, segment) in token.segs.iter().enumerate() {
+            match segment {
+                Seg::Literal { text, .. } => {
+                    if !raw[cursor..].starts_with(text) {
+                        return values;
+                    }
+                    cursor += text.len();
+                }
+                Seg::Env { name, .. } => {
+                    let end = token.segs[index + 1..]
+                        .iter()
+                        .find_map(|segment| match segment {
+                            Seg::Literal { text, .. } if !text.is_empty() => {
+                                raw[cursor..].find(text).map(|offset| cursor + offset)
+                            }
+                            _ => None,
+                        })
+                        .unwrap_or(raw.len());
+                    if cursor == end {
+                        continue;
+                    }
+                    for producer in &converted.producers {
+                        let read = builder
+                            .pending_flow_stage_effects(producer.stage)
+                            .iter()
+                            .copied()
+                            .find(|effect| {
+                                matches!(
+                                    builder.effect_resource(*effect as usize),
+                                    Some(ResourceExpr::Concrete {
+                                        identity: ResourceIdentity::EnvironmentVariable {
+                                            name: read,
+                                        },
+                                    }) if read == name
+                                )
+                            });
+                        if let Some(read) = read {
+                            let node = self.span_node(builder, converted.span);
+                            values.push(SourceValueProducer {
+                                bytes: cursor..end,
+                                producer: builder.environment_read_value_producer(read, node),
+                            });
+                        }
+                    }
+                    // A variable that holds a copy of an environment value
+                    // (`t=$GITHUB_TOKEN; ... "$t"`) expands to that value's
+                    // bytes, which keep the read as their source.
+                    if !values.iter().any(|value| value.bytes == (cursor..end)) {
+                        let copied = converted
+                            .producers
+                            .iter()
+                            .flat_map(|producer| builder.pending_flow_stage_effects(producer.stage))
+                            .copied()
+                            .filter(|effect| {
+                                matches!(
+                                    builder.effect_resource(*effect as usize),
+                                    Some(ResourceExpr::Concrete {
+                                        identity: ResourceIdentity::EnvironmentVariable { name: read },
+                                    }) if matches!(
+                                        self.nest.environment_value(read),
+                                        Some(ResourceExpr::Literal { value }) if value == raw[cursor..end]
+                                    )
+                                )
+                            })
+                            .collect::<BTreeSet<_>>();
+                        for read in copied {
+                            let node = self.span_node(builder, converted.span);
+                            values.push(SourceValueProducer {
+                                bytes: cursor..end,
+                                producer: builder.environment_read_value_producer(read, node),
+                            });
+                        }
+                    }
+                    cursor = end;
+                }
+                _ => return values,
+            }
+        }
+        values.sort();
+        values.dedup();
+        values
+    }
+
     // An unresolved interpreter can still expose its embedded language through
     // a self re-read and a shebang. Literal ruby is handled by its command model.
     /// A command given `-x` and the running script's own path reads that script
@@ -839,27 +1015,21 @@ impl Shell<'_> {
         let Some(head) = converted.first() else {
             return (None, false);
         };
-        if head.word.as_literal().is_none() && !head.alts.is_empty() {
-            // A default is a candidate, not proof that the runtime override is absent.
-            let mut last = if head.unresolved_default_override {
-                self.run_command_with_head(builder, env, cmd, converted, stdin)
-            } else {
-                (None, false)
-            };
-            for alt in &head.alts {
-                if EFFECTLESS_BUILTINS.contains(&alt.as_str()) {
-                    continue;
-                }
-                let mut words = converted.to_vec();
-                words[0].word = Word::literal(alt.clone());
-                words[0].raw = alt.clone();
-                let candidate = self.run_command_with_head(builder, env, cmd, &words, stdin);
-                last.0 = candidate.0.or(last.0);
-            }
-            // Multiple possible heads do not establish one selected model for
-            // stage-level bindings, even when each candidate is modeled.
-            last.1 = false;
-            return last;
+        // A lone variable may name one of several programs (`alts`); any
+        // other head may be a finite choice of words. The command walk splits
+        // a choice of program word before dispatch
+        // (`split_program_alternatives`); one that reaches here unsplit is an
+        // operand that walk does not split, such as `exec`'s.
+        let candidates = if head.word.as_literal().is_some() {
+            None
+        } else if !head.alts.is_empty() {
+            Some(head.alts.iter().map(Word::literal).collect())
+        } else {
+            head.word
+                .finite_alternatives(self.nest.limits.max_value_cardinality as usize)
+        };
+        if let Some(candidates) = candidates {
+            return self.run_head_alternatives(builder, env, cmd, converted, &candidates, stdin);
         }
         if head
             .word
@@ -868,6 +1038,175 @@ impl Shell<'_> {
         {
             return (None, false);
         }
-        self.run_command_with_head(builder, env, cmd, converted, stdin)
+        self.run_external_argument_choices(builder, env, cmd, converted, stdin)
     }
+
+    /// Recover literal arguments at the external launch boundary, after
+    /// shell builtins and functions have been resolved. Unmodeled programs
+    /// carry the joined fields, including when a script uses them as parameters.
+    fn run_external_argument_choices(
+        &self,
+        builder: &mut PlanBuilder,
+        env: &mut ShellEnv,
+        cmd: &ShellSimpleCommand,
+        converted: &[Converted],
+        stdin: Option<&StdinValue>,
+    ) -> (Option<ExecutionNodeRef>, bool) {
+        let mut choices = converted
+            .iter()
+            .enumerate()
+            .skip(1)
+            .filter_map(|(index, arg)| {
+                let WordPart::Union(alternatives) = arg.word.parts.first()? else {
+                    return None;
+                };
+                (arg.word.parts.len() == 1
+                    && alternatives.iter().any(|word| word.model_argument_choice))
+                .then_some((index, alternatives))
+            })
+            .peekable();
+        let head = &converted[0].word;
+        let windows = builder.is_host_realm()
+            && self
+                .nest
+                .context
+                .is_some_and(|context| context.os_dialect == effinterp_proto::OsDialect::Windows);
+        let separators: &[char] = if windows { &['/', '\\'] } else { &['/'] };
+        let has_model = || {
+            crate::exec::fixed_program_name(head, separators)
+                .or_else(|| head.as_literal())
+                .is_some_and(|name| self.nest.catalog.find(name).is_some())
+                || head.as_literal().is_some_and(|path| {
+                    crate::models::framework::dispatcher("python", path).is_some()
+                })
+        };
+        if choices.peek().is_none() || self.structural_saturated(builder, env) || !has_model() {
+            return self.run_command_with_head(builder, env, cmd, converted, stdin);
+        }
+
+        let mut variants = vec![converted.to_vec()];
+        for (index, words) in choices {
+            if variants.len().saturating_mul(words.len()) > MAX_ARGV_VARIANTS {
+                self.opaque_boundary(
+                    builder,
+                    BoundaryReason::UNRECOGNIZED_ARGUMENTS,
+                    BoundaryClass::Unresolved,
+                    "argument alternatives exceed bounded argv selection",
+                    cmd.span,
+                );
+                return self.run_command_with_head(builder, env, cmd, converted, stdin);
+            }
+            variants = variants
+                .into_iter()
+                .flat_map(|variant| {
+                    words.iter().map(move |word| {
+                        let mut variant = variant.clone();
+                        variant[index].word = word.clone();
+                        variant[index].raw = word.render_raw();
+                        variant[index].alts.clear();
+                        variant
+                    })
+                })
+                .collect();
+        }
+        if let [argv] = variants.as_slice() {
+            return self.run_command_with_head(builder, env, cmd, argv, stdin);
+        }
+        let span = effinterp_proto::ByteSpan {
+            start: cmd.span.start,
+            end: cmd.span.end,
+        };
+        for (arm, argv) in variants.iter().enumerate() {
+            if !self.charge(
+                builder,
+                argv.len() as u64,
+                argv.iter().map(converted_bytes).sum(),
+                cmd.span,
+            ) {
+                break;
+            }
+            builder.push_condition(self.source_condition(
+                builder,
+                span,
+                effinterp_proto::ConditionKind::Dispatch,
+                arm as u32,
+                variants.len() as u32,
+                false,
+                false,
+            ));
+            self.run_command_with_head(builder, env, cmd, argv, stdin);
+            builder.pop_condition();
+        }
+        (None, false)
+    }
+
+    /// Analyze a command once per program its head can name, each a launch
+    /// of its own: one launch whose program is still a choice is not an
+    /// exact execution, and a guard reads nothing the effects of an inexact
+    /// execution state. An empty name and an effectless builtin launch
+    /// nothing. After more than one launch the command has no one
+    /// execution; the flow builder collects each from the stage's span.
+    fn run_head_alternatives(
+        &self,
+        builder: &mut PlanBuilder,
+        env: &mut ShellEnv,
+        cmd: &ShellSimpleCommand,
+        converted: &[Converted],
+        alternatives: &[Word],
+        stdin: Option<&StdinValue>,
+    ) -> (Option<ExecutionNodeRef>, bool) {
+        let head = &converted[0];
+        let mut launches = Vec::new();
+        // A default is a candidate, not proof that the runtime override is absent.
+        if head.unresolved_default_override {
+            launches.push(self.run_external_argument_choices(builder, env, cmd, converted, stdin));
+        }
+        let mut launched: Vec<&Word> = Vec::new();
+        for alternative in alternatives {
+            if launched.contains(&alternative)
+                || alternative
+                    .as_literal()
+                    .is_some_and(|name| name.is_empty() || EFFECTLESS_BUILTINS.contains(&name))
+            {
+                continue;
+            }
+            launched.push(alternative);
+            let mut words = converted.to_vec();
+            words[0].word = alternative.clone();
+            words[0].raw = alternative.render_raw();
+            launches.push(self.run_external_argument_choices(builder, env, cmd, &words, stdin));
+        }
+        match launches.as_slice() {
+            [only] => *only,
+            // Multiple possible heads do not establish one selected model for
+            // stage-level bindings, even when each candidate is modeled.
+            _ => (None, false),
+        }
+    }
+}
+
+/// Preserve the host literals a Windows child may inherit when an unread
+/// sourced file could either leave the binding alone or replace it. Keep this
+/// outside the recursive launch walker so its bounded stack frame does not
+/// grow with the alternative construction.
+fn unread_source_environment_value(
+    platform: PathPlatform,
+    unread_source: bool,
+    value: ResourceExpr,
+    may: &BTreeSet<String>,
+) -> ResourceExpr {
+    if platform != PathPlatform::Windows
+        || !unread_source
+        || !matches!(value, ResourceExpr::Unresolved { .. })
+        || may.is_empty()
+    {
+        return value;
+    }
+    let mut alternatives = vec![value];
+    alternatives.extend(
+        may.iter()
+            .cloned()
+            .map(|value| ResourceExpr::Literal { value }),
+    );
+    ResourceExpr::Union { alternatives }
 }

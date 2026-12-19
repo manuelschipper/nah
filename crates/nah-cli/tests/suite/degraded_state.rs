@@ -6,7 +6,7 @@ use std::io::Write;
 use std::path::Path;
 use std::process::Stdio;
 
-use nah_proto::decision::{DecisionOutput, Verdict};
+use nah_proto::decision::Verdict;
 use serde_json::json;
 use support::repo;
 
@@ -53,7 +53,7 @@ fn decide(
     cwd: &Path,
     tool: &str,
     input: serde_json::Value,
-) -> (DecisionOutput, String, Option<i32>) {
+) -> (support::DecideReply, String, Option<i32>) {
     let payload = json!({"v": 1, "tool": tool, "input": input, "cwd": cwd}).to_string();
     let output = nah(home, &["decide"], Some(&payload));
     (
@@ -209,9 +209,9 @@ fn invalid_shipped_state_keeps_defaults_and_reports_failure_under_both_policies(
                 }
                 let output = nah(&root, &args, Some(&payload));
                 assert!(output.status.success(), "{contents:?}: {output:?}");
-                let reply: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
                 let guard_blocked = hook_command == "rm -rf /";
                 if fail_closed || guard_blocked {
+                    let reply: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
                     assert_eq!(reply["hookSpecificOutput"]["permissionDecision"], "deny");
                     if guard_blocked {
                         assert!(
@@ -223,12 +223,9 @@ fn invalid_shipped_state_keeps_defaults_and_reports_failure_under_both_policies(
                     }
                 } else {
                     assert!(
-                        reply["systemMessage"]
-                            .as_str()
-                            .unwrap()
-                            .contains("could not finish safety evaluation")
+                        output.stdout.is_empty() && output.stderr.is_empty(),
+                        "{output:?}"
                     );
-                    assert!(reply["hookSpecificOutput"].is_null());
                 }
                 let audit = std::fs::read_to_string(root.join(".nah/audit.jsonl")).unwrap();
                 let record: serde_json::Value =

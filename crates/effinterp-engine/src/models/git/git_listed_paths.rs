@@ -68,7 +68,11 @@ pub(super) fn record_ls_files_printed_paths(builder: &mut PlanBuilder, s: &SubCt
     }
     builder.record_stdout_paths(crate::models::PrintedPaths {
         paths: paths_below_outside_git_dir(),
-        nul,
+        delimiter: if nul {
+            crate::models::PrintedPathDelimiter::Nul
+        } else {
+            crate::models::PrintedPathDelimiter::Newline
+        },
         condition: None,
         under: None,
         filtered: false,

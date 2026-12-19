@@ -35,8 +35,13 @@ Windows shell payloads delegate without shell effects in either failure mode.
 ## Behavior
 
 The hook covers Grok's `run_terminal_command`, `read_file`, `write`,
-`search_replace`, `grep` and `list_dir` tools. Other tools, including MCP,
-subagents, web tools and the hashline file tools, remain opaque and delegate.
+`search_replace`, `grep` and `list_dir` tools, the Cursor preset's `Delete`,
+`Write` and `StrReplace`, and `hashline_read`, judges a `monitor` command
+as a shell call, a `view_image` as a read of its `path` and a `web_fetch`
+as a request to its URL. A `hashline_edit`, or a `search_replace` carrying hashline
+`edits`, is covered only when it rewrites the whole file with one `write` op;
+an edit anchored to line hashes stays opaque. Other tools, including MCP,
+subagents, workflows, `lsp` and web search, remain opaque and delegate.
 A block exits 2 with a deny reply. Every other call answers `{}`: Grok reads
 that as no decision, which never approves a call. Grok's own permission flow
 still asks wherever it would have.

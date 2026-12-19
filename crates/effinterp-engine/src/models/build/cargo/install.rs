@@ -9,6 +9,7 @@ use crate::models::InvocationCtx;
 use crate::models::args::{self, FlagSpec};
 use crate::models::build::target_source::unresolved_build_target;
 use crate::models::common::{arg_effect, arg_node, program_input_attrs, program_output_attrs};
+use crate::models::pkgmgr::requested_package_attrs;
 use crate::value::unresolved_resource;
 use crate::word::Word;
 
@@ -438,6 +439,21 @@ pub(super) fn cargo_install_dispatch(
         if let Some(Some(recorded)) = recorded {
             for bin in recorded {
                 mutates = true;
+                let mut attrs = std::collections::BTreeMap::from([
+                    (
+                        "selection".into(),
+                        AttrValue::String("installed_binaries".into()),
+                    ),
+                    ("package_manager".into(), AttrValue::String("cargo".into())),
+                ]);
+                if install {
+                    attrs.insert(
+                        "package".into(),
+                        AttrValue::String(word.as_literal().unwrap().into()),
+                    );
+                } else {
+                    attrs.extend(requested_package_attrs(word.as_literal()));
+                }
                 arg_effect(
                     builder,
                     ctx,
@@ -449,17 +465,7 @@ pub(super) fn cargo_install_dispatch(
                         Some(directory.clone()),
                         PathPlatform::Posix,
                     ),
-                    std::collections::BTreeMap::from([
-                        (
-                            "selection".into(),
-                            AttrValue::String("installed_binaries".into()),
-                        ),
-                        ("package_manager".into(), AttrValue::String("cargo".into())),
-                        (
-                            "package".into(),
-                            AttrValue::String(word.as_literal().unwrap().into()),
-                        ),
-                    ]),
+                    attrs,
                 );
             }
             continue;
@@ -493,15 +499,19 @@ pub(super) fn cargo_install_dispatch(
             )
         } else {
             if index != 0 {
-                attrs.insert(
-                    if selection == "manifest_binaries" {
+                if install {
+                    let key = if selection == "manifest_binaries" {
                         "source_path"
                     } else {
                         "package"
-                    }
-                    .into(),
-                    AttrValue::String(word.as_literal().unwrap().into()),
-                );
+                    };
+                    attrs.insert(
+                        key.into(),
+                        AttrValue::String(word.as_literal().unwrap().into()),
+                    );
+                } else {
+                    attrs.extend(requested_package_attrs(word.as_literal()));
+                }
             }
             directory.clone()
         };
@@ -534,11 +544,15 @@ pub(super) fn cargo_install_dispatch(
                 attrs.extend([
                     ("selection".into(), AttrValue::String("requested".into())),
                     ("package_manager".into(), AttrValue::String("cargo".into())),
-                    (
-                        if bins.is_empty() { "package" } else { "binary" }.into(),
-                        AttrValue::String(word.as_literal().unwrap().into()),
-                    ),
                 ]);
+                if bins.is_empty() {
+                    attrs.extend(requested_package_attrs(word.as_literal()));
+                } else {
+                    attrs.insert(
+                        "binary".into(),
+                        AttrValue::String(word.as_literal().unwrap().into()),
+                    );
+                }
                 attrs
             },
         );

@@ -81,7 +81,7 @@ pub(super) fn parse_container_storage(
 
 /// Bind mount projection keeps the container effects and appends their host
 /// consequences, using both the inner command and mount arguments as evidence.
-pub(super) fn project_bind_mount_effects(
+pub(crate) fn project_bind_mount_effects(
     builder: &mut PlanBuilder,
     start: usize,
     realm: &effinterp_proto::ExecutionRealm,
@@ -115,6 +115,7 @@ pub(super) fn project_bind_mount_effects(
                     .remove(crate::models::common::SPELLED_PATH);
                 effect.provenance.extend_from_slice(provenance);
                 if let Some(slot) = builder.effect_in_domain(effect, "filesystem") {
+                    builder.note_bind_mount_effect_projection(index, slot as usize);
                     projected.entry(index as u32).or_default().push(slot);
                 }
             }

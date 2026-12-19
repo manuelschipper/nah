@@ -26,7 +26,7 @@ impl CommandModel for GsutilCommandModel {
         &["gsutil"]
     }
     fn causal_bindings(&self, argv: &[Word]) -> Vec<crate::models::ModelCausalBinding> {
-        object_store_stdin_upload(argv)
+        object_store_stdin_upload("gsutil", argv)
     }
     fn apply(&self, builder: &mut PlanBuilder, ctx: &InvocationCtx, model_node: ProvenanceRef) {
         declare_cloud_common(builder, ctx, model_node, false);

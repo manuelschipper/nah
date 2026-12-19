@@ -12,8 +12,10 @@ use effinterp_proto::{
 
 use crate::builder::PlanBuilder;
 use crate::control_flow::{ControlFact, SiteFacts};
-use crate::flow::Descriptor;
-use crate::models::{StdinFile, StdinFileRead, StdinValue};
+use crate::flow::{Descriptor, stage_program_name};
+use crate::models::{
+    PrintedPathConsumer, PrintedPathDelimiter, PrintedPaths, StdinFile, StdinFileRead, StdinValue,
+};
 use crate::shell::disclosed_environment_reads::observe_xtrace_values;
 use crate::shell::lex::{ExpansionBudget, RedirKind, Seg, ShellDupTarget, WordTok};
 use crate::shell::parse::ShellSimpleCommand;
@@ -28,16 +30,18 @@ use super::builtin_options::rejected_builtin_options;
 use super::command_substitution::{
     direct_cache_stdout_program, one_word_quoted_expansion, spelled_text,
 };
+use super::conditional_shell_state::ConditionalShellState;
 use super::obfuscated_command::proved_head_paths;
 use super::redirection::{
     copied_file_source, descriptor_path, mark_embedded_output, predict_copied_output,
     predict_descriptor_output, predict_redirected_output, redirected_descriptors, redirected_file,
-    spelled_output,
+    spelled_output, spells_descriptor_path,
 };
 use super::variable_binding::bind_scalar_variable;
 use super::word_expansion::field_splitting::{effective_ifs, ifs_joined_fields};
 use super::{assigns_default, command_wrapper_operand, exec_operands, literal_output};
 use crate::shell::captured_file::{captured_file_path, here_string_capture};
+use crate::shell::name_tables::merge_name_tables;
 
 /// `literal_output` for a stage whose `echo` or `printf` arguments may hold
 /// text the shell supplies, kept as unknown parts of the output.
@@ -58,6 +62,48 @@ fn literal_output_word(
         stdin.and_then(|stdin| stdin.word.as_literal()),
         max_bytes,
     )
+}
+
+/// `literal_output` for a stage whose `echo`, `printf`, or pass-through `cat`
+/// carries pathname-expansion words (`WordPart::Glob`).
+fn literal_output_pattern_word(
+    name: Option<&str>,
+    converted: &[Converted],
+    stdin: Option<&StdinValue>,
+    cwd: Option<&str>,
+    platform: effinterp_proto::PathPlatform,
+    max_bytes: u64,
+) -> Option<Word> {
+    let args = converted
+        .get(1..)?
+        .iter()
+        .map(|word| &word.word)
+        .collect::<Vec<_>>();
+    literal_output::render_pattern_words(
+        name,
+        &args,
+        stdin.map(|stdin| &stdin.word),
+        cwd,
+        platform,
+        max_bytes,
+    )
+}
+
+/// `literal_output` for a stage whose `echo`, `printf`, or argumentless `cat`
+/// prints pathname-expansion patterns as [`PrintedPaths`] for pipe consumers.
+fn literal_output_printed_paths(
+    name: Option<&str>,
+    converted: &[Converted],
+    stdin: Option<&StdinValue>,
+    platform: effinterp_proto::PathPlatform,
+    max_bytes: u64,
+) -> Option<PrintedPaths> {
+    let args = converted
+        .get(1..)?
+        .iter()
+        .map(|word| &word.word)
+        .collect::<Vec<_>>();
+    literal_output::render_printed_paths(name, &args, stdin, platform, max_bytes)
 }
 
 /// These listing forms print whole lines even when their contents are unknown.
@@ -118,9 +164,14 @@ impl Shell<'_> {
             let mut args_work = 0usize;
             for tok in &cmd.words[1..] {
                 let token_work = match tok.segs.as_slice() {
-                    [Seg::AllArgs { .. }] if env.positional.is_some() => {
-                        env.positional.as_ref().unwrap().len()
-                    }
+                    [Seg::AllArgs { .. }] if env.positional.is_some() => env
+                        .positional
+                        .as_ref()
+                        .unwrap()
+                        .lists()
+                        .map(<[_]>::len)
+                        .max()
+                        .unwrap_or_default(),
                     [Seg::ArrayAll { name, .. }] => {
                         let candidates: &[Vec<Converted>] = env
                             .arrays
@@ -253,6 +304,7 @@ impl Shell<'_> {
                 converted.raw = text;
             }
         }
+        let program_split = self.split_program_alternatives(builder, cmd, &mut variants);
         // Bash keeps what a `:=` default inside a prefix assignment's value
         // assigns, though the prefix binding itself lasts only for the command.
         if persist
@@ -340,6 +392,7 @@ impl Shell<'_> {
                         let mut provenance = vec![self.span_node(builder, heredoc.body_span)];
                         provenance.extend(converted.assign_nodes);
                         stdin = Some(StdinValue {
+                            unpacked_from_files: false,
                             spelled: !truncated
                                 && self.spells_subject()
                                 && spelled_text(&token).is_some(),
@@ -366,6 +419,40 @@ impl Shell<'_> {
                                 guarded,
                             );
                         }
+                        // `<<< "$(cat FILE)"` supplies FILE's text through `captured_file`
+                        // so prefix-assignment races still fail closed; only pure
+                        // `echo`/`printf` captures (no file reads) flatten straight into
+                        // literal stdin bytes.
+                        let captured_file = (fd == 0 && redir.named_fd.is_none())
+                            .then(|| {
+                                here_string_capture(
+                                    env,
+                                    &target.segs,
+                                    redir_index,
+                                    redirections_from,
+                                    converted.expanded_writes,
+                                    self.nest,
+                                    builder,
+                                )
+                                .map(Box::new)
+                            })
+                            .flatten();
+                        let pure_printer_here_string = target.segs.iter().all(|seg| match seg {
+                            Seg::Literal { .. } => true,
+                            Seg::CommandSub { source, .. } => self
+                                .literal_process_output(env, source)
+                                .is_some_and(|(word, _)| word.as_literal().is_some()),
+                            _ => false,
+                        });
+                        if fd == 0
+                            && redir.named_fd.is_none()
+                            && captured_file.is_none()
+                            && pure_printer_here_string
+                            && converted.word.as_literal().is_none()
+                            && let Some(text) = captured_literal_text(&converted.word)
+                        {
+                            converted.word = Word::literal(text);
+                        }
                         match converted.word.parts.last_mut() {
                             Some(WordPart::Literal(literal)) => literal.push('\n'),
                             _ => converted
@@ -377,20 +464,16 @@ impl Shell<'_> {
                             stdin_producers = converted.producers;
                             let mut provenance = vec![self.span_node(builder, target.span)];
                             provenance.extend(converted.assign_nodes);
+                            let printed_paths =
+                                super::printed_pattern::printed_paths_from_pattern_word(
+                                    &converted.word,
+                                    env.cwd.as_deref(),
+                                );
                             stdin = Some(StdinValue {
+                                unpacked_from_files: false,
                                 spelled: self.spells_subject() && spelled_text(target).is_some(),
-                                // `<<< "$(cat FILE)"` supplies FILE's text.
-                                captured_file: here_string_capture(
-                                    env,
-                                    &target.segs,
-                                    redir_index,
-                                    redirections_from,
-                                    converted.expanded_writes,
-                                    self.nest,
-                                    builder,
-                                )
-                                .map(Box::new),
-                                paths: None,
+                                captured_file,
+                                paths: printed_paths,
                                 piped: false,
                                 file: None,
                                 word: converted.word,
@@ -430,6 +513,8 @@ impl Shell<'_> {
                     // `< <(printf ...)` of fixed words supplies known text.
                     let written =
                         substituted.and_then(|source| self.literal_process_output(env, source));
+                    let printed_paths = substituted
+                        .and_then(|source| self.printed_paths_process_output(env, source));
                     // `< <(cat FILE)` supplies the file's bytes, as `< FILE` does.
                     let captured = substituted.and_then(|source| captured_file_path(env, source));
                     let mut file = redirected_file(redir.target.as_ref(), env.cwd_resource.clone());
@@ -479,9 +564,10 @@ impl Shell<'_> {
                     .then(|| super::redirection::static_path_text(redir.target.as_ref()?))
                     .flatten();
                     stdin = Some(StdinValue {
+                        unpacked_from_files: false,
                         spelled,
                         captured_file: None,
-                        paths: None,
+                        paths: printed_paths,
                         piped: false,
                         file: Some(
                             StdinFile::new(
@@ -508,6 +594,7 @@ impl Shell<'_> {
                             .get(&Descriptor::Number(source))
                             .cloned()
                             .map(|word| StdinValue {
+                                unpacked_from_files: false,
                                 spelled: false,
                                 captured_file: None,
                                 paths: None,
@@ -594,7 +681,8 @@ impl Shell<'_> {
                     transform: Some(_),
                     ..
                 }]
-        ) || substituted_head(&cmd.words[0])
+        ) || program_split
+            || substituted_head(&cmd.words[0])
             || effective_ifs(env)
                 .is_some_and(|ifs| ifs_joined_fields(&cmd.words[0], &ifs).is_some())
         {
@@ -671,7 +759,30 @@ impl Shell<'_> {
                 &local_redirections,
                 piped_stdout,
             );
-        for variant in variants.iter().filter(|variant| !variant.is_empty()) {
+        let initial_cd_failed = env.cd_failed;
+        let mut variant_state = (variants.len() > 1).then(|| {
+            (
+                ConditionalShellState::new(env),
+                env.name_tables(),
+                Vec::new(),
+            )
+        });
+        for variant in &variants {
+            // Each alternative starts with the command's status state too.
+            // A failing builtin in one argv must not make every sibling argv
+            // fail, while an empty argv is the successful no-command arm.
+            if variant_state.is_some() {
+                env.cd_failed = initial_cd_failed;
+            }
+            if variant.is_empty() {
+                if let Some((state, tables, runs)) = &mut variant_state {
+                    state.reset(env);
+                    env.restore_name_tables(tables.clone());
+                    state.observe(env, self.nest.limits);
+                    runs.push((env.vars.clone(), env.name_tables(), env.cd_failed));
+                }
+                continue;
+            }
             let literal_name = first_retained_token
                 .and_then(|index| parse::unquoted_literal_text(&cmd.words[index]));
             let variant_name = if matches!(
@@ -682,7 +793,8 @@ impl Shell<'_> {
                         transform: Some(_),
                         ..
                     }]
-            ) || substituted_head(&cmd.words[0])
+            ) || program_split
+                || substituted_head(&cmd.words[0])
                 || effective_ifs(env)
                     .is_some_and(|ifs| ifs_joined_fields(&cmd.words[0], &ifs).is_some())
             {
@@ -692,6 +804,13 @@ impl Shell<'_> {
             } else {
                 name.as_deref()
             };
+            // Each alternative argv runs from the state the command started
+            // in. A builtin in one alternative must not change the state a
+            // sibling alternative starts from.
+            if let Some((state, tables, _)) = &variant_state {
+                state.reset(env);
+                env.restore_name_tables(tables.clone());
+            }
             let previous_stdout = builder.stdout_unconsumed;
             let previous_consumed = env.stdout_consumed;
             // A listing permission belongs to this find call, run by name,
@@ -704,6 +823,12 @@ impl Shell<'_> {
                         .iter()
                         .map(|arg| arg.word.clone())
                         .collect::<Vec<_>>(),
+                    self.nest
+                        .context
+                        .filter(|_| builder.is_host_realm())
+                        .map_or(effinterp_proto::OsDialect::Unknown, |context| {
+                            context.os_dialect
+                        }),
                 )
                 .is_some_and(|program| {
                     !env.functions.contains_key(program) && !env.aliases.contains_key(program)
@@ -724,12 +849,32 @@ impl Shell<'_> {
                 );
             builder.stdout_unconsumed = previous_stdout;
             env.stdout_consumed = previous_consumed;
+            if let Some((state, _, runs)) = &mut variant_state {
+                state.observe(env, self.nest.limits);
+                runs.push((env.vars.clone(), env.name_tables(), env.cd_failed));
+            }
             execution = variant_execution.or(execution);
             dispatched_variants += 1;
             model_eligible &= variant_model_eligible;
             terminating_variants += usize::from(termination.is_some());
             terminates = termination;
             calls.push(facts);
+        }
+        if let Some((state, _, runs)) = variant_state {
+            let mut vars = Vec::with_capacity(runs.len());
+            let mut tables = Vec::with_capacity(runs.len());
+            let mut every_variant_failed = true;
+            for (run_vars, run_tables, failed) in runs {
+                vars.push(run_vars);
+                tables.push(run_tables);
+                every_variant_failed &= failed;
+            }
+            merge_name_tables(
+                env,
+                tables.into_iter().map(|tables| (tables, None)).collect(),
+            );
+            state.merge_alternative_runs(builder, env, &vars, self.nest.limits);
+            env.cd_failed = initial_cd_failed || every_variant_failed;
         }
         builder.stdout_redirected = parent_stdout_redirected;
         builder.stdout_reaches_launch_stdout = parent_stdout_reaches_launch;
@@ -739,6 +884,11 @@ impl Shell<'_> {
             terminates = None;
         }
         model_eligible &= dispatched_variants == 1;
+        // A stage that launched more than one argv has no one execution: the
+        // flow builder collects each direct launch from the stage's span.
+        if dispatched_variants > 1 {
+            execution = None;
+        }
         self.wire_code_producers(
             builder,
             cmd.span,
@@ -922,12 +1072,41 @@ impl Shell<'_> {
             );
         }
         let captured = env.pid_output.captures(&env.redirections);
+        let stdout_unredirected = redirs
+            .flows
+            .iter()
+            .all(|redir| redir.fd != Descriptor::Number(1) && !redir.both);
+        if !overflowed
+            && variants.len() == 1
+            && exact_output_builtin
+            && stdout_unredirected
+            && let Some(PrintedPathConsumer::LoopItems {
+                nul,
+                from_read: true,
+                ..
+            }) = builder.stdout_paths_consumer
+        {
+            let (producer, words) = command_operand_producer(name.as_deref(), read_words);
+            if producer.is_some_and(|producer| {
+                !env.disabled_builtins.contains(producer)
+                    && (crate::shell::shell_builtin(producer)
+                        || literal_output::system_twin(producer).is_some()
+                        || model_eligible)
+            }) && let Some(paths) = literal_output_printed_paths(
+                producer,
+                words,
+                stdin.as_ref(),
+                self.nest.path_platform,
+                self.nest.limits.max_source_bytes,
+            ) && ((nul && paths.delimiter == PrintedPathDelimiter::Nul)
+                || (!nul && paths.delimiter == PrintedPathDelimiter::Newline))
+            {
+                builder.record_stdout_paths(paths);
+            }
+        }
         let stdout = if !overflowed
             && variants.len() == 1
-            && (redirs
-                .flows
-                .iter()
-                .all(|redir| redir.fd != Descriptor::Number(1) && !redir.both)
+            && (stdout_unredirected
                 || env.pid_output.active()
                     && !stdout_consumed
                     && name.as_deref().is_some_and(|name| {
@@ -951,7 +1130,24 @@ impl Shell<'_> {
                 read_words,
                 stdin.as_ref(),
             );
-            producer
+            let printed_paths = (!captured
+                && producer.is_some_and(|producer| {
+                    !env.disabled_builtins.contains(producer)
+                        && (crate::shell::shell_builtin(producer)
+                            || literal_output::system_twin(producer).is_some()
+                            || model_eligible)
+                }))
+            .then(|| {
+                literal_output_printed_paths(
+                    producer,
+                    words,
+                    stdin.as_ref(),
+                    self.nest.path_platform,
+                    self.nest.limits.max_source_bytes,
+                )
+            })
+            .flatten();
+            let output_word = producer
                 .filter(|producer| !env.disabled_builtins.contains(*producer))
                 .and_then(|producer| {
                     if words[1..].iter().any(|arg| arg.word.parts.iter().any(|part| {
@@ -982,6 +1178,16 @@ impl Shell<'_> {
                             stdin.as_ref(),
                             self.nest.limits.max_source_bytes,
                         )
+                        .or_else(|| {
+                            literal_output_pattern_word(
+                                Some(producer),
+                                words,
+                                stdin.as_ref(),
+                                env.cwd.as_deref(),
+                                self.nest.path_platform,
+                                self.nest.limits.max_source_bytes,
+                            )
+                        })
                     } else {
                         literal_output(
                             Some(producer),
@@ -991,6 +1197,16 @@ impl Shell<'_> {
                         )
                         .map(Word::literal)
                         .or_else(|| {
+                            literal_output_pattern_word(
+                                Some(producer),
+                                words,
+                                stdin.as_ref(),
+                                env.cwd.as_deref(),
+                                self.nest.path_platform,
+                                self.nest.limits.max_source_bytes,
+                            )
+                        })
+                        .or_else(|| {
                             // Every word before the last is one argument, so
                             // the leading converted words are those arguments
                             // however many words the last one becomes, unless
@@ -998,12 +1214,15 @@ impl Shell<'_> {
                             let (_, before) = cmd.words.split_last()?;
                             let fixed = before
                                 .iter()
-                                .flat_map(|word| &word.segs)
-                                .all(|segment| match segment {
-                                    Seg::Literal { text, quoted } => {
-                                        *quoted || !text.contains(['*', '?', '[', '{', '~'])
-                                    }
-                                    segment => one_word_quoted_expansion(segment),
+                                .all(|word| {
+                                    word.segs.iter().enumerate().all(|(index, segment)| {
+                                        crate::shell::is_fixed_literal_segment_at(
+                                            segment,
+                                            crate::shell::WordExpansions::COMMAND_WORD,
+                                            index == 0,
+                                            false,
+                                        ) || one_word_quoted_expansion(segment)
+                                    })
                                 })
                                 .then(|| {
                                     let wrapper = read_words.len() - words.len();
@@ -1021,25 +1240,29 @@ impl Shell<'_> {
                             )
                         })
                     }
+                });
+            if output_word.is_some() || printed_paths.is_some() {
+                let mut provenance = vec![self.span_node(builder, cmd.span)];
+                for word in read_words {
+                    provenance.extend(word.assign_nodes.iter().copied());
+                }
+                if let Some(stdin) = &stdin {
+                    provenance.extend(stdin.provenance.iter().copied());
+                }
+                let word = output_word.unwrap_or_else(|| Word::new(vec![WordPart::Unknown]));
+                Some(StdinValue {
+                    unpacked_from_files: false,
+                    spelled: spelled && word.as_literal().is_some(),
+                    captured_file: None,
+                    paths: printed_paths,
+                    piped: true,
+                    file: None,
+                    word,
+                    provenance,
                 })
-                .map(|word| {
-                    let mut provenance = vec![self.span_node(builder, cmd.span)];
-                    for word in read_words {
-                        provenance.extend(word.assign_nodes.iter().copied());
-                    }
-                    if let Some(stdin) = &stdin {
-                        provenance.extend(stdin.provenance.iter().copied());
-                    }
-                    StdinValue {
-                        spelled: spelled && word.as_literal().is_some(),
-                        captured_file: None,
-                        paths: None,
-                        piped: true,
-                        file: None,
-                        word,
-                        provenance,
-                    }
-                })
+            } else {
+                None
+            }
         } else {
             None
         };
@@ -1063,6 +1286,7 @@ impl Shell<'_> {
             }
             if exact_output_builtin && output_ends_at_line_boundary(name.as_deref(), read_words) {
                 return Some(StdinValue {
+                    unpacked_from_files: false,
                     spelled: false,
                     captured_file: None,
                     piped: true,
@@ -1070,6 +1294,49 @@ impl Shell<'_> {
                     word: Word::new(vec![WordPart::Unknown, WordPart::Literal("\n".into())]),
                     // The names a filtered listing still holds.
                     paths: execution.and_then(|execution| builder.stdout_paths(execution).cloned()),
+                    provenance: vec![self.span_node(builder, cmd.span)],
+                });
+            }
+            // An unpacking of files on disk (`ar p tool.deb data.tar.gz`,
+            // `tar -xOf t.tar`) writes what those files hold, so a consumer
+            // that unpacks it further unpacks files on disk too.
+            if let Some(execution) = execution
+                && crate::models::only_unpacks_files_on_disk(
+                    builder,
+                    execution,
+                    initial_effect_start,
+                )
+            {
+                return Some(StdinValue {
+                    unpacked_from_files: true,
+                    spelled: false,
+                    captured_file: None,
+                    piped: true,
+                    file: None,
+                    word: Word::new(vec![WordPart::Unknown]),
+                    paths: None,
+                    provenance: vec![self.span_node(builder, cmd.span)],
+                });
+            }
+            // `cat < FILE` writes the bytes of the file the shell opened as
+            // its standard input unchanged, as `cat FILE` does below.
+            if exact_output_builtin
+                && let [program] = read_words
+                && program.word.as_literal() == Some("cat")
+                && let Some(path) = stdin
+                    .as_ref()
+                    .filter(|stdin| !stdin.piped)
+                    .and_then(|stdin| stdin.file.as_ref())
+                    .and_then(|file| file.as_literal())
+            {
+                return Some(StdinValue {
+                    unpacked_from_files: false,
+                    spelled: false,
+                    captured_file: None,
+                    piped: true,
+                    file: Some(StdinFile::new(Box::new(Word::literal(path)), None)),
+                    word: Word::new(vec![WordPart::Unknown]),
+                    paths: None,
                     provenance: vec![self.span_node(builder, cmd.span)],
                 });
             }
@@ -1116,6 +1383,7 @@ impl Shell<'_> {
                     Word::new(vec![WordPart::Unknown])
                 };
                 return Some(StdinValue {
+                    unpacked_from_files: false,
                     spelled: false,
                     captured_file: None,
                     piped: true,
@@ -1149,6 +1417,7 @@ impl Shell<'_> {
                     &[span],
                 ) {
                     return Some(StdinValue {
+                        unpacked_from_files: false,
                         spelled: false,
                         captured_file: None,
                         piped: true,
@@ -1166,6 +1435,7 @@ impl Shell<'_> {
                 direct_cache_stdout_program(env, cmd).as_deref(),
             ) {
                 return Some(StdinValue {
+                    unpacked_from_files: false,
                     spelled: false,
                     captured_file: None,
                     piped: true,
@@ -1280,15 +1550,16 @@ impl Shell<'_> {
             .and_then(|name| self.nest.catalog.find(name))
             .map(|model| model.descriptor_operands(&words))
             .unwrap_or_default();
+        let proc_filesystem = builder.proc_filesystem_here();
         for (at, word) in converted.iter().enumerate() {
             let declared_paths = declared
                 .iter()
                 .filter(|(index, _)| *index as usize == at)
                 .map(|(_, path)| path);
-            let spelled = matches!(word.word.parts.first(), Some(WordPart::Literal(prefix))
-                if ["/dev/fd/", "/proc/self/fd/", "/proc/thread-self/fd/"]
-                    .iter().any(|path| prefix.starts_with(path)));
-            for path in declared_paths.chain(spelled.then_some(&word.word)) {
+            for path in declared_paths
+                .chain(std::iter::once(&word.word))
+                .filter(|path| spells_descriptor_path(path, env, proc_filesystem))
+            {
                 let resource =
                     crate::paths::resolve_fs_word_with_cwd(path, env.cwd_resource.clone());
                 let accesses = (initial_effect_start..builder.effects_len())
@@ -1301,7 +1572,7 @@ impl Shell<'_> {
                             )
                     })
                     .collect::<Vec<_>>();
-                let descriptor = descriptor_path(path, env);
+                let descriptor = descriptor_path(path, env, proc_filesystem);
                 // A descriptor the shell opened on a socket carries the
                 // program's reads and writes through it to that endpoint.
                 if let (Some(descriptor), Some(execution)) = (descriptor, execution)
@@ -1448,15 +1719,9 @@ impl Shell<'_> {
                 .iter()
                 .map(|word| word.unquoted_substitution)
                 .collect(),
-            // Flow bindings follow the program's model, which a system
-            // program directory path (`/usr/bin/curl`) selects by basename.
-            name: name.map(|name| {
-                if crate::exec::established_program(&Word::literal(&name)) {
-                    name.rsplit('/').next().unwrap_or(&name).to_string()
-                } else {
-                    name
-                }
-            }),
+            name: converted
+                .first()
+                .and_then(|head| stage_program_name(&head.word, self.nest.os_dialect(builder))),
             model_eligible,
             stdin,
             stdout,
@@ -1503,6 +1768,89 @@ pub(super) fn captured_program_name(word: &Word) -> Option<&str> {
     }
 }
 
+impl Shell<'_> {
+    /// Replace each argv whose program word (`program_word_position`) is a
+    /// finite choice (`Word::finite_alternatives`), as `"$d/rm"` is after `if ...; then
+    /// d=/bin; else d=/usr/bin; fi`, with one argv per alternative, so every
+    /// program the choice can name is dispatched, builtin, function or
+    /// external, and launched as an exact execution. A launch whose program
+    /// is still a choice is inexact, and a guard reads nothing its effects
+    /// state. An empty alternative names no program and launches nothing.
+    /// Returns whether any argv was split.
+    fn split_program_alternatives(
+        &self,
+        builder: &mut PlanBuilder,
+        cmd: &ShellSimpleCommand,
+        variants: &mut Vec<Vec<Converted>>,
+    ) -> bool {
+        let max = self.nest.limits.max_value_cardinality as usize;
+        let mut split = false;
+        let mut expanded = Vec::with_capacity(variants.len());
+        for variant in variants.iter() {
+            let at = program_word_position(variant);
+            let alternatives = variant
+                .get(at)
+                .filter(|program| program.word.as_literal().is_none())
+                .and_then(|program| program.word.finite_alternatives(max))
+                .map(|alternatives| {
+                    alternatives
+                        .into_iter()
+                        .filter(|alternative| alternative.as_literal() != Some(""))
+                        .collect::<Vec<_>>()
+                })
+                .filter(|alternatives| !alternatives.is_empty());
+            let Some(alternatives) = alternatives else {
+                expanded.push(variant.clone());
+                continue;
+            };
+            split = true;
+            for alternative in alternatives {
+                let mut argv = variant.clone();
+                argv[at].raw = alternative.render_raw();
+                argv[at].word = alternative;
+                argv[at].alts.clear();
+                expanded.push(argv);
+            }
+        }
+        if !split
+            || !self.charge(
+                builder,
+                expanded.len() as u64,
+                expanded.iter().flatten().map(converted_bytes).sum(),
+                cmd.words[0].span,
+            )
+        {
+            return false;
+        }
+        *variants = expanded;
+        true
+    }
+}
+
+/// The position of the word an argv runs as its program: the head, or the
+/// operand of a literal `builtin [--]` or `command [-p] [--]` prefix, which
+/// runs that operand.
+fn program_word_position(argv: &[Converted]) -> usize {
+    let mut at = 0;
+    loop {
+        let rest = &argv[at..];
+        let operand = match rest.first().and_then(|word| word.word.as_literal()) {
+            Some("builtin") => {
+                let start = 1 + usize::from(
+                    rest.get(1).and_then(|word| word.word.as_literal()) == Some("--"),
+                );
+                rest.get(start..).filter(|operand| !operand.is_empty())
+            }
+            Some("command") => command_wrapper_operand(rest),
+            _ => None,
+        };
+        match operand {
+            Some(operand) => at = argv.len() - operand.len(),
+            None => return at,
+        }
+    }
+}
+
 /// The program name a resolved head word names, whether a plain literal or a
 /// captured substitution value.
 fn head_program_name(word: &Word) -> Option<&str> {
@@ -1514,18 +1862,40 @@ fn head_program_name(word: &Word) -> Option<&str> {
 /// Returns the argv to run, or `None` when this is a lookup (`-v`/`-V`) or
 /// there is no operand.
 /// The program whose output a stage writes: `command` bypasses functions and
-/// runs its operand, so the operand's words produce the output.
+/// `builtin` invokes a shell builtin directly, so the operand's words produce
+/// the output.
 fn command_operand_producer<'a>(
     mut name: Option<&'a str>,
     mut converted: &'a [Converted],
 ) -> (Option<&'a str>, &'a [Converted]) {
-    while name == Some("command")
-        && let Some(operand) = command_wrapper_operand(converted)
-    {
-        converted = operand;
-        name = operand[0].word.as_literal();
+    loop {
+        if name == Some("command")
+            && let Some(operand) = command_wrapper_operand(converted)
+        {
+            converted = operand;
+            name = operand[0].word.as_literal();
+        } else if name == Some("builtin")
+            && let Some(operand) = builtin_wrapper_operand(converted)
+        {
+            converted = operand;
+            name = operand[0].word.as_literal();
+        } else {
+            break;
+        }
     }
     (name, converted)
+}
+
+/// The builtin operand slice of `builtin [--] NAME [ARG...]`, or `None` when
+/// no literal shell builtin follows.
+fn builtin_wrapper_operand(converted: &[Converted]) -> Option<&[Converted]> {
+    let mut index = 1;
+    if converted.get(index).and_then(|word| word.word.as_literal()) == Some("--") {
+        index += 1;
+    }
+    let operand = converted.get(index..)?;
+    let name = operand.first()?.word.as_literal()?;
+    crate::shell::shell_builtin(name).then_some(operand)
 }
 
 /// The text of a word made only of literal parts and captured output with a

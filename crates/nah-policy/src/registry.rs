@@ -5,6 +5,7 @@
 use effinterp_matcher::{Absence, Query};
 use nah_proto::ctx::Guard;
 use nah_proto::effects::Domain;
+use nah_proto::labels::SelfRule;
 
 /// One part of a shipped rule: the clauses of one 1.x guard that landed in
 /// this rule. A rule is every part that names it, and a 1.x guard split
@@ -42,9 +43,8 @@ pub struct GuardClause {
 /// The rules a fresh install leaves off: those whose danger depends on
 /// context Nah cannot establish, so they interrupt routine work. Every other
 /// shipped rule is on by default; the strict preset turns these on too.
-pub const OFF_BY_DEFAULT: [&str; 29] = [
+pub const OFF_BY_DEFAULT: [&str; 28] = [
     "exfiltration/linked-tree-export",
-    "infrastructure/cloud-resources-destroy",
     "infrastructure/cloud-storage-bulk-delete",
     "infrastructure/cluster-delete",
     "infrastructure/container-volume-prune",
@@ -60,8 +60,8 @@ pub const OFF_BY_DEFAULT: [&str; 29] = [
     "persistence/startup-service-change",
     "remote-code/force-push-leased",
     "remote-code/hosted-resource-delete",
-    "remote-code/package-publish",
     "remote-code/protected-branch-push",
+    "remote-code/push",
     "remote-code/remote-ref-delete",
     "untrusted-code/lookalike-package-any-version",
     "untrusted-code/remote-script-run-fetched-earlier",
@@ -141,6 +141,10 @@ pub(crate) fn shipped_guard_definitions() -> (Vec<GuardDefinition>, Vec<usize>) 
         &mut definitions,
         crate::secret_guards::key_files_access_permission_grant(),
     );
+    extend_legacy(
+        &mut definitions,
+        crate::secret_guards::key_files_access_unbounded_created_link(),
+    );
     definitions.extend([
         crate::secret_guards::env_files_read(),
         crate::flow_guards::secret_upload_bytes(),
@@ -177,6 +181,24 @@ pub(crate) fn shipped_guard_definitions() -> (Vec<GuardDefinition>, Vec<usize>) 
             .expect("built-in guard definition must be valid");
     }
     (definitions, extensions)
+}
+
+/// The `self` rules an engine query decides, each with its query. They have
+/// no switch and hold through every nap, so they are no shipped rule part
+/// and `ShippedGuards::definitions` does not list them. Every other `self`
+/// rule is read from the typed evidence (`structural`).
+pub(crate) fn self_guard_definitions() -> Vec<(SelfRule, GuardDefinition)> {
+    let definitions = vec![(SelfRule::NahKeyRead, crate::flow_guards::nah_key_read())];
+    for clause in definitions
+        .iter()
+        .flat_map(|(_, definition)| &definition.clauses)
+    {
+        clause
+            .query
+            .validate_for(Absence::Conclusive)
+            .expect("built-in self-protection definition must be valid");
+    }
+    definitions
 }
 
 /// The guard `rule`'s ID names.

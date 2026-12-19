@@ -51,13 +51,13 @@ const TOPICS: &[Topic] = &[
         "cli",
         "See the human and machine command surfaces.",
         "../../../docs/cli.md",
-        5_120
+        8_448
     ),
     topic!(
         "configuration",
         "Configure guards and rules.",
         "../../../docs/configuration.md",
-        9_216
+        10_752
     ),
     topic!(
         "runtimes",
@@ -129,7 +129,7 @@ const TOPICS: &[Topic] = &[
         "architecture",
         "Navigate the codebase by responsibility.",
         "../../../docs/architecture.md",
-        6_656
+        6_912
     ),
 ];
 

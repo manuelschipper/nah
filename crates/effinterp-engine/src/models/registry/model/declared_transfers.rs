@@ -27,12 +27,22 @@ pub(super) struct EmittedEffect {
 /// (`ln a b`): the grammar then admits no other pairing. A shared destination
 /// matched by operation alone otherwise stays conservative. Each endpoint keeps
 /// its own request assurance.
+///
+/// A destination whose every paired source operand named files on disk
+/// before the command ran (`words_on_disk`, by argv index) is a copy of
+/// local bytes ([`PlanBuilder::note_copy_of_files_on_disk`]). A source the
+/// command only stats (a `metadata` read: `ln`, `cp -l`) makes a link, not
+/// a copy: the link keeps naming the file, so a later write to it changes
+/// what the link reads, and its standing is the link's own
+/// (`stream_decode::linked_file_on_disk`).
 pub(super) fn record_declared_transfers(
     behavior: &BehaviorDeclaration,
     parsed: &ParsedInvocation,
     builder: &mut PlanBuilder,
     emitted: &[EmittedEffect],
+    words_on_disk: &[bool],
 ) {
+    let mut local_destinations = std::collections::BTreeMap::<u32, bool>::new();
     for transfer in &behavior.transfers {
         if !parsed.matches_rule_condition(&transfer.when) {
             continue;
@@ -64,7 +74,16 @@ pub(super) fn record_declared_transfers(
             } else {
                 destinations.clone()
             };
+            let source_on_disk = words_on_disk
+                .get(source.operand as usize)
+                .copied()
+                .unwrap_or(false)
+                && !builder.effects_since(0)[source.slot as usize]
+                    .attributes
+                    .get("metadata")
+                    .is_some_and(|value| *value == effinterp_proto::AttrValue::Bool(true));
             for destination in paired {
+                *local_destinations.entry(destination.slot).or_insert(true) &= source_on_disk;
                 builder.transfer_binding(
                     match (transfer.assurance, operand_derived || one_to_one) {
                         (CausalAssurance::Exact, true) => {
@@ -74,6 +93,11 @@ pub(super) fn record_declared_transfers(
                     },
                 );
             }
+        }
+    }
+    for (destination, local) in local_destinations {
+        if local {
+            builder.note_copy_of_files_on_disk(destination);
         }
     }
 }

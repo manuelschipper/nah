@@ -2,7 +2,9 @@ use super::literal_digest::{check_redacted_digest, redacted_literal_digest};
 use super::{
     RedactedContainerStorage, RedactedResourceScope, RedactedValidationError, ResourceShape,
 };
-use crate::{ArtifactEcosystem, ArtifactReference, KubernetesNamespace, ResourceIdentity};
+use crate::{
+    ArtifactEcosystem, ArtifactReference, KubernetesNamespace, RegistryHive, ResourceIdentity,
+};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -47,6 +49,13 @@ pub enum ResourceShapeIdentity {
         path: Option<String>,
     },
     HostSystem {},
+    /// The hive stays; key and value names are digested like any literal.
+    RegistryKey {
+        hive: RegistryHive,
+        key: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        value: Option<String>,
+    },
     FsPath {
         digest: String,
     },
@@ -173,6 +182,11 @@ impl ResourceShapeIdentity {
             ResourceIdentity::ServiceUnit { manager, name } => Self::ServiceUnit {
                 manager: manager.clone(),
                 name: redacted_literal_digest(name),
+            },
+            ResourceIdentity::RegistryKey { hive, key, value } => Self::RegistryKey {
+                hive: *hive,
+                key: redacted_literal_digest(key),
+                value: value.as_ref().map(|value| redacted_literal_digest(value)),
             },
             ResourceIdentity::ScheduledJob { scheduler, owner } => Self::ScheduledJob {
                 scheduler: scheduler.clone(),
@@ -406,6 +420,12 @@ impl ResourceShapeIdentity {
             }
             Self::ServiceUnit { name, .. } => {
                 check_redacted_digest(name, 16, errors);
+            }
+            Self::RegistryKey { key, value, .. } => {
+                check_redacted_digest(key, 16, errors);
+                if let Some(value) = value {
+                    check_redacted_digest(value, 16, errors);
+                }
             }
             Self::ScheduledJob { owner, .. } => {
                 if let Some(value) = owner {

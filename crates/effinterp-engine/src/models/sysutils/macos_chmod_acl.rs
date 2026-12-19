@@ -83,6 +83,9 @@ impl CommandModel for MacosChmodAcl {
         ]
         .into_iter()
         .collect();
+        if edit.follow_final_link {
+            attributes.insert("follow_final_link".into(), AttrValue::Bool(true));
+        }
         if edit.recursive {
             attributes.insert("recursive".into(), AttrValue::Bool(true));
         }
@@ -150,6 +153,7 @@ struct MacosAclEdit<'a> {
     accepted: bool,
     rejected_option: bool,
     recursive: bool,
+    follow_final_link: bool,
     /// Whether the edit adds an entry granting everyone write; `None` when
     /// the entries are not ones this model understands.
     world_write: Option<bool>,
@@ -238,6 +242,7 @@ fn macos_acl_edit(argv: &[Word], macos: bool) -> Option<MacosAclEdit<'_>> {
         accepted,
         rejected_option,
         recursive,
+        follow_final_link: !no_follow,
         world_write,
         files,
     })

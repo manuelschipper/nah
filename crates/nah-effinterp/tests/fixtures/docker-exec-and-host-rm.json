@@ -1259,6 +1259,7 @@
               "max": null,
               "min": 0
             },
+            "effect": 0,
             "execution": 1,
             "id": "occurrence:blake3:b00f3be8d33d46155eda944685dc112916d29adc58c2f7e066620115a4bcb71e",
             "kind": "resource_interaction",
@@ -1306,6 +1307,7 @@
               "max": null,
               "min": 0
             },
+            "effect": 1,
             "execution": 1,
             "id": "occurrence:blake3:5cdf80e5ad018fdac77186a207b7c0b18666a74281acbdc33a02f883f82bfd4d",
             "kind": "resource_interaction",
@@ -1330,6 +1332,7 @@
               "max": null,
               "min": 0
             },
+            "effect": 2,
             "execution": 2,
             "id": "occurrence:blake3:b93a6d2716c76dd0217841a17117f0f50e50be7b9a40c2ec58d3fb9cf9c96d65",
             "kind": "resource_interaction",
@@ -1363,6 +1366,7 @@
               "max": null,
               "min": 0
             },
+            "effect": 3,
             "execution": 2,
             "id": "occurrence:blake3:57414cad3a66710b10d4530ae128e3e6e1567cd46342ccd07a0cb1dfa09e2ef1",
             "kind": "resource_interaction",
@@ -1391,6 +1395,7 @@
               "max": null,
               "min": 0
             },
+            "effect": 4,
             "execution": 3,
             "id": "occurrence:blake3:98faa1da0f83f2cfac016bb14e054f1e73edefd2aaf914398e12f7c3aaa45cde",
             "kind": "resource_interaction",
@@ -1426,6 +1431,7 @@
               "max": null,
               "min": 0
             },
+            "effect": 5,
             "execution": 3,
             "id": "occurrence:blake3:924659a9e7f3a2ad609ed7d827599273d7706f039ac305c45550af285d233f18",
             "kind": "resource_interaction",
@@ -1962,7 +1968,7 @@
         "kind": "argument"
       }
     ],
-    "schema": "effinterp/plan/v1",
+    "schema": "effinterp/plan/v2",
     "subject": {
       "cwd": "/repo",
       "kind": "shell",

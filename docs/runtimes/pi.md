@@ -28,7 +28,8 @@ extension has its `tool_result` handler.
 ## Behavior
 
 The extension invokes nah without a shell and receives Pi's Bash, read, write,
-multi-edit, grep, find, ls, and custom tool calls. Custom tools stay opaque
+multi-edit, grep, find, ls, and custom tool calls, and on Windows its
+`powershell` calls, which go through nah's PowerShell analysis. Custom tools stay opaque
 unless modeled. Blocks stop the call. Every other call delegates to Pi.
 
 The extension's `tool_result` handler settles session memory, keyed by Pi's
@@ -52,8 +53,8 @@ handlers in sequence before executing nonblocked siblings concurrently. After
 nah delegates, later handlers can still mutate the call. A `tool_call` handler
 error blocks the tool. When nah fails to answer (cannot start, times out, or
 prints invalid output), the extension lets the call run under fail-open, as
-1.x did. `--fail-closed` blocks it.
-Either way it requests a UI warning when Pi exposes one. Disabled or unloaded
+1.x did. The extension writes a diagnostic to stderr. `--fail-closed` blocks
+the call and requests a UI warning when Pi exposes one. Disabled or unloaded
 extensions and trusted extensions that act directly remain outside nah.
 
 While active, this adapter blocks visible lifecycle commands and direct

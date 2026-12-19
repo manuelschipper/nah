@@ -9,7 +9,9 @@ use super::{
 };
 use crate::SourcePurpose;
 use crate::builder::{KNOWN_DOMAINS, PlanBuilder};
-use crate::models::common::{boundary, code_execution, operand_effect, program_input_attrs};
+use crate::models::common::{
+    boundary, code_execution, executed_file_read, operand_effect, program_input_attrs,
+};
 use crate::models::{CommandModel, InvocationCtx};
 use crate::nest::SourceResolution;
 
@@ -184,13 +186,12 @@ impl CommandModel for Perl {
                 return;
             }
             if file {
-                operand_effect(
+                executed_file_read(
                     builder,
                     ctx,
                     node,
                     launch.operands as u32,
                     script.unwrap(),
-                    "filesystem.read",
                     Default::default(),
                 );
             }

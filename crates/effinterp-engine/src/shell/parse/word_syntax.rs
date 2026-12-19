@@ -57,7 +57,45 @@ pub(crate) fn split_shell_assignment(w: &WordTok) -> Option<ShellAssignment> {
         return None;
     }
     let (name, first) = text.split_once('[')?;
-    is_identifier(name).then(|| split_indexed_assignment(w, name, first))?
+    if !is_identifier(name) {
+        return None;
+    }
+    let (subscript, value, append) = split_subscript(w, first)?;
+    Some(ShellAssignment {
+        name: name.to_string(),
+        subscript: Some(subscript),
+        value,
+        append,
+        span: w.span,
+    })
+}
+
+/// One element of an array literal spelled `[SUBSCRIPT]=VALUE` (or `+=`):
+/// a key of an associative array, an index of an indexed one. bash and zsh
+/// (5.5 and later) both accept the form in `NAME=(...)`.
+pub(crate) struct SubscriptedArrayElement {
+    pub subscript: WordTok,
+    pub value: WordTok,
+    /// `[SUBSCRIPT]+=VALUE`: the value extends the element's earlier value.
+    pub append: bool,
+}
+
+/// Split an array literal element `[SUBSCRIPT]=VALUE`; `None` for a plain
+/// element, which takes the next position.
+pub(crate) fn split_subscripted_array_element(w: &WordTok) -> Option<SubscriptedArrayElement> {
+    let Some(Seg::Literal {
+        text,
+        quoted: false,
+    }) = w.segs.first()
+    else {
+        return None;
+    };
+    let (subscript, value, append) = split_subscript(w, text.strip_prefix('[')?)?;
+    Some(SubscriptedArrayElement {
+        subscript,
+        value,
+        append,
+    })
 }
 
 fn is_identifier(name: &str) -> bool {
@@ -65,7 +103,9 @@ fn is_identifier(name: &str) -> bool {
         && name.chars().all(crate::shell::lex::is_name_char)
 }
 
-fn split_indexed_assignment(w: &WordTok, name: &str, first: &str) -> Option<ShellAssignment> {
+/// The subscript, value and append mark of a word whose first literal
+/// segment, after its opening `[`, is `first`.
+fn split_subscript(w: &WordTok, first: &str) -> Option<(WordTok, WordTok, bool)> {
     let mut index = Vec::new();
     for (position, seg) in w.segs.iter().enumerate() {
         let text = match seg {
@@ -91,16 +131,14 @@ fn split_indexed_assignment(w: &WordTok, name: &str, first: &str) -> Option<Shel
                 .or_else(|| rest.strip_prefix("+=").map(|value| (close, true, value)))
         }) {
             push_literal(&mut index, &text[..close]);
-            return Some(ShellAssignment {
-                name: name.to_string(),
-                subscript: Some(WordTok {
+            return Some((
+                WordTok {
                     segs: index,
                     span: w.span,
-                }),
-                value: assignment_value(w, value, position + 1),
+                },
+                assignment_value(w, value, position + 1),
                 append,
-                span: w.span,
-            });
+            ));
         }
         push_literal(&mut index, text);
     }

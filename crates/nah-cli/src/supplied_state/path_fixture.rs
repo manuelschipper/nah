@@ -308,7 +308,7 @@ pub(super) fn validate_fixture_paths(
 
 impl PathFixture {
     /// Stand-in directories have a canonical identity but no known contents.
-    pub(super) fn stand_in_home_directory(path: String, platform: Platform) -> Self {
+    pub(super) fn stand_in_directory(path: String, platform: Platform) -> Self {
         Self {
             requested: path.clone(),
             resolved: path.clone(),

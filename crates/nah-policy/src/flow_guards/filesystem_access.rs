@@ -10,7 +10,8 @@ use nah_proto::labels::Sensitivity;
 use super::{bind_flow_effect, flow_effect_selector, on_complete_condition, sensitivity_label};
 
 /// The ways Nah establishes a filesystem access on the invocation's success
-/// path: an exact request, or an exact execution of one concrete path or of a
+/// path: an exact request, or an execution that names its program (exact or
+/// named, [`ExecutionAssurance::Named`]) of one concrete path or of a
 /// read pattern. A read of a pattern discloses whatever its labels cover.
 pub(super) fn established_filesystem_access(
     operation: &str,
@@ -29,7 +30,7 @@ pub(super) fn established_filesystem_access(
             resource.clone(),
         ],
     };
-    concrete.execution_assurance = Some(ExecutionAssurance::Exact);
+    concrete.execution_assurance = Some(ExecutionAssurance::Named);
     let mut selectors = vec![request, concrete];
     if operation == "filesystem.read" {
         let mut pattern = flow_effect_selector(operation, attributes);
@@ -41,7 +42,7 @@ pub(super) fn established_filesystem_access(
                 resource,
             ],
         };
-        pattern.execution_assurance = Some(ExecutionAssurance::Exact);
+        pattern.execution_assurance = Some(ExecutionAssurance::Named);
         selectors.push(pattern);
     }
     selectors

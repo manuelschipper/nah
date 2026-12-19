@@ -10,9 +10,10 @@ use crate::shell::{CapturedName, Converted, Shell};
 use crate::value::unresolved_resource;
 
 use super::super::word_expansion::field_splitting::printed_segment_or_nothing;
-use super::scalar_assignment::bind_printed_name_identity;
+use super::scalar_assignment::{bind_printed_name_identity, join_scalar_words, prior_scalar_word};
 use super::transparent_writes::record_transparent_write;
 use super::{bind_scalar_variable, captured_literal};
+use crate::shell::saturation_memos::variable_saturation_key;
 use crate::word::WordPart;
 
 impl Shell<'_> {
@@ -48,6 +49,17 @@ impl Shell<'_> {
                 .unwrap_or_default();
             let write_literal = captured_literal(value);
             let write_condition = builder.current_condition();
+            let joined = matches!(value.parts.as_slice(), [WordPart::Union(_)]).then(|| {
+                let name = resolved.as_deref().unwrap_or(name);
+                let previous = (conditional || guarded || env.readonly_unsure.contains(name))
+                    .then(|| prior_scalar_word(builder, env, name));
+                join_scalar_words(
+                    builder,
+                    previous,
+                    value.clone(),
+                    self.nest.limits.max_value_cardinality,
+                )
+            });
             bind_scalar_variable(
                 builder,
                 env,
@@ -71,7 +83,18 @@ impl Shell<'_> {
                     if !conditional && !guarded {
                         entry.may.clear();
                     }
-                    entry.may.extend(target.alts.iter().cloned());
+                    if let Some(word) = joined {
+                        entry.word = Some(word);
+                        entry.saturation_key = variable_saturation_key(
+                            None,
+                            &entry.may,
+                            entry.word.as_ref(),
+                            entry.script_may_set,
+                            entry.unresolved_default_override,
+                        );
+                    } else {
+                        entry.may.extend(target.alts.iter().cloned());
+                    }
                 }
                 // A printed segment with literal text beside it keeps its
                 // shape and this export's own identity, as a plain

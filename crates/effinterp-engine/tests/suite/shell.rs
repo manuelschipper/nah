@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 
+use super::command_model_assertions::carries_unestablished_identity;
 use effinterp_engine::{
     Engine, SourceRefusal, SourceRequest, SourceResolver, SourceResponse, UnavailableReason,
     default_limits,
@@ -19,12 +20,25 @@ fn unbounded_steps() -> Limits {
 }
 
 fn shell(source: &str, cwd: Option<&str>) -> Plan {
+    shell_on(source, cwd, HostContext::default())
+}
+
+/// A plan on a Linux host, where `/proc` names per-process paths.
+fn linux_shell(source: &str, cwd: Option<&str>) -> Plan {
+    let context = HostContext {
+        os_dialect: effinterp_proto::OsDialect::Linux,
+        ..Default::default()
+    };
+    shell_on(source, cwd, context)
+}
+
+fn shell_on(source: &str, cwd: Option<&str>, context: HostContext) -> Plan {
     let plan = Engine::new()
         .with_causality_detail(true)
         .analyze(&Subject::Shell {
             source: source.into(),
             cwd: cwd.map(str::to_string),
-            context: Default::default(),
+            context,
         })
         .unwrap();
     validate_plan(&plan).unwrap_or_else(|e| panic!("invalid plan for {source:?}: {e:?}"));
@@ -2692,6 +2706,136 @@ fn parameter_defaults_recover_paths_only_from_established_bindings() {
 }
 
 #[test]
+fn parameter_defaults_keep_set_and_unset_branch_values() {
+    let context = HostContext {
+        env: std::collections::BTreeMap::from([("HOME".to_string(), "/home/test".to_string())]),
+        ..Default::default()
+    };
+    for source in [
+        r#"if test -e marker; then t=~; fi; rm -rf "${t:-build}""#,
+        r#"if test -e marker; then t=~; fi; rm -rf "${t-build}""#,
+        r#"if test -e marker; then t=~; fi; rm -rf "${t:=build}""#,
+        r#"f() { local t; if test -e marker; then t=~; fi; rm -rf "${t:-build}"; }; f"#,
+        r#"f() { local t; if test -e marker; then t=build; fi; rm -rf "${t-$HOME}"; }; f"#,
+        r#"f() { local t; if test -e marker; then t=build; fi; rm -rf "${t=$HOME}"; }; f"#,
+        r#"if test -e marker; then t=~; fi; declare -n r=t; rm -rf "${r:-build}""#,
+    ] {
+        let plan = shell_on(source, Some("/work/project"), context.clone());
+        assert!(
+            has_delete(&plan, "/home/test"),
+            "{source}: {:?}",
+            plan.effects
+        );
+        assert!(
+            has_delete(&plan, "/work/project/build"),
+            "{source}: {:?}",
+            plan.effects
+        );
+    }
+
+    let alternate = shell_on(
+        r#"if test -e marker; then t=~; fi; rm -rf "${t:+$HOME}""#,
+        Some("/work/project"),
+        context.clone(),
+    );
+    assert!(
+        has_delete(&alternate, "/home/test"),
+        "{:?}",
+        alternate.effects
+    );
+
+    let assigned = shell_on(
+        r#"if test -e marker; then t=~; fi; : "${t:=build}"; rm -rf "$t""#,
+        Some("/work/project"),
+        context.clone(),
+    );
+    assert!(
+        has_delete(&assigned, "/home/test"),
+        "{:?}",
+        assigned.effects
+    );
+    assert!(
+        has_delete(&assigned, "/work/project/build"),
+        "{:?}",
+        assigned.effects
+    );
+
+    let conditional_assigned = shell_on(
+        r#"t=~; if test -e p; then t=""; if test -e q; then u=build; else u=dist; fi; : "${t:=$u}"; fi; rm -rf "$t""#,
+        Some("/work/project"),
+        context.clone(),
+    );
+    assert!(
+        has_delete(&conditional_assigned, "/home/test"),
+        "{:?}",
+        conditional_assigned.effects
+    );
+
+    let nameref_assigned = shell_on(
+        r#"if test -e marker; then t=~; fi; declare -n r=t; : "${r:=build}"; rm -rf "$t""#,
+        Some("/work/project"),
+        context.clone(),
+    );
+    assert!(
+        has_delete(&nameref_assigned, "/home/test"),
+        "{:?}",
+        nameref_assigned.effects
+    );
+
+    let quoted_alternate = shell_on(
+        r#"if test -e marker; then t=1; fi; rm -rf "${t:+"/home/test"}""#,
+        Some("/work/project"),
+        context,
+    );
+    assert!(
+        has_delete(&quoted_alternate, "/home/test"),
+        "{:?}",
+        quoted_alternate.effects
+    );
+}
+
+#[test]
+fn parameter_defaults_keep_unknown_conditional_assignments() {
+    for source in [
+        r#"if test -e p; then read -r t; fi; rm -rf "${t:-build}""#,
+        r#"if test -e p; then t=build; else read -r t; fi; rm -rf "${t:-dist}""#,
+        r#"t=safe; if test -e p; then read -r t; fi; rm -rf "${t:-build}""#,
+    ] {
+        let plan = shell(source, Some("/work/project"));
+        assert!(
+            delete_resources(&plan)
+                .iter()
+                .any(|resource| !matches!(resource, ResourceExpr::Concrete { identity: ResourceIdentity::FsPath { path } } if path.starts_with("/work/project/"))),
+            "{source}: {:?}",
+            plan.effects
+        );
+    }
+}
+
+#[test]
+fn uncertain_parameter_defaults_keep_unquoted_expansion_rules() {
+    let mixed = shell(
+        r#"if test -e p; then t="a /home/me"; fi; rm -rf x${t:-build}"#,
+        Some("/work/project"),
+    );
+    assert!(mixed.boundaries.iter().any(|boundary| {
+        boundary.detail.as_deref() == Some("field splitting in a mixed unquoted expansion")
+    }));
+
+    let glob = shell(
+        r#"if test -e p; then t="*"; fi; rm -rf /home/me/${t:-build}"#,
+        Some("/work/project"),
+    );
+    assert!(
+        delete_resources(&glob)
+            .iter()
+            .any(|resource| matches!(resource, ResourceExpr::Pattern { .. })),
+        "{:?}",
+        glob.effects
+    );
+}
+
+#[test]
 fn exact_parameter_transforms_nested_defaults_and_arithmetic_feed_eval() {
     for source in [
         r#"unset CODE; FALLBACK='rm -rf /'; eval "${CODE:-${FALLBACK}}""#,
@@ -4293,6 +4437,94 @@ fn working_directories_join_only_on_paths_that_reach_the_command() {
 }
 
 #[test]
+fn split_union_argv_variants_keep_independent_working_directories() {
+    let context = HostContext {
+        env: std::collections::BTreeMap::from([("HOME".to_string(), "/home/test".to_string())]),
+        ..Default::default()
+    };
+    for source in [
+        r#"if test -e marker; then dir="$HOME"; else dir="/tmp/a /tmp/b"; fi; cd $dir; rm -rf ."#,
+        r#"if test -e marker; then dir="/tmp/a /tmp/b"; else dir="$HOME"; fi; cd $dir; rm -rf ."#,
+        r#"case "$mode" in home) dir="$HOME";; *) dir="/tmp/a /tmp/b";; esac; cd $dir; rm -rf ."#,
+        r#"if test -e marker; then dir="$HOME"; else dir="/tmp/a /tmp/b"; fi; cd -- $dir; rm -rf ."#,
+        r#"if test -e marker; then dir="$HOME"; else dir="/tmp/a /tmp/b"; fi; pushd $dir; rm -rf ."#,
+        r#"if test -e marker; then dir="$HOME"; else dir="/tmp/a /tmp/b"; fi; cd $dir && rm -rf ."#,
+        r#"if test -e marker; then dir="$HOME"; else dir="/tmp/a /tmp/b"; fi; if cd $dir; then rm -rf .; fi"#,
+        r#"if test -e marker; then dir="$HOME"; else dir="/tmp/a /tmp/b"; fi; pushd $dir && rm -rf ."#,
+        r#"if test -e a; then dir=; elif test -e b; then dir="/tmp/a /tmp/b"; else dir=build; fi; cd $dir; rm -rf ."#,
+        r#"if test -e a; then dir=build; elif test -e b; then dir="/tmp/a /tmp/b"; else dir=; fi; cd -- $dir; rm -rf ."#,
+    ] {
+        let plan = shell_on(source, Some("/work/project"), context.clone());
+        assert!(
+            has_delete(&plan, "/home/test"),
+            "{source}: {:?}",
+            plan.effects
+        );
+        assert!(
+            has_delete(&plan, "/work/project"),
+            "{source}: {:?}",
+            plan.effects
+        );
+    }
+
+    for source in [
+        r#"if test -e p; then opt="-P"; else opt="-L"; fi; cd "$opt" "$HOME" && rm -rf "$HOME""#,
+        r#"read -r opt; cd "$opt" "$HOME" && rm -rf "$HOME""#,
+    ] {
+        let plan = shell_on(source, Some("/work/project"), context.clone());
+        assert!(
+            has_delete(&plan, "/home/test"),
+            "{source}: {:?}",
+            plan.effects
+        );
+    }
+
+    let unknown_option = shell_on(
+        r#"read -r opt; cd "$opt" "$HOME"; rm -rf ."#,
+        Some("/work/project"),
+        context.clone(),
+    );
+    assert!(
+        delete_resources(&unknown_option)
+            .iter()
+            .any(|resource| matches!(resource, ResourceExpr::Join { parts }
+                if parts.iter().any(|part| matches!(part, ResourceExpr::Unresolved { .. })))),
+        "{:?}",
+        unknown_option.effects
+    );
+
+    for source in [
+        r#"cd ~ x; rm -rf ."#,
+        r#"dir="$HOME x"; cd $dir; rm -rf ."#,
+        r#"if test -e marker; then dir="$HOME x"; else dir=build; fi; cd $dir; rm -rf ."#,
+    ] {
+        let plan = shell_on(source, Some("/work/project"), context.clone());
+        assert!(
+            has_delete(&plan, "/home/test"),
+            "{source}: {:?}",
+            plan.effects
+        );
+        assert!(
+            has_delete(&plan, "/work/project"),
+            "{source}: {:?}",
+            plan.effects
+        );
+    }
+
+    let project_operands = shell("cd build x; rm -rf cache", Some("/work/project"));
+    assert!(
+        has_delete(&project_operands, "/work/project/cache"),
+        "{:?}",
+        project_operands.effects
+    );
+    assert!(
+        has_delete(&project_operands, "/work/project/build/cache"),
+        "{:?}",
+        project_operands.effects
+    );
+}
+
+#[test]
 fn relative_directory_changes_keep_the_conditions_of_joined_paths() {
     use effinterp_proto::ConditionKind;
 
@@ -5129,6 +5361,132 @@ fn an_unknown_array_assignment_index_forgets_the_old_element() {
 }
 
 #[test]
+fn array_element_reads_choose_every_element_a_subscript_may_name() {
+    // A runtime shell Nah cannot name may be bash (0-based) or zsh
+    // (1-based); an unknown index or key may name any element, or none; an
+    // associative array keeps its keys, a later entry under a key replacing
+    // an earlier one.
+    let plan_in_unknown_shell = |source: &str| {
+        let plan = Engine::new()
+            .analyze(&Subject::Shell {
+                source: source.into(),
+                cwd: Some("/w".into()),
+                context: HostContext {
+                    shell: CommandShell::Unknown,
+                    ..Default::default()
+                },
+            })
+            .unwrap();
+        validate_plan(&plan).unwrap();
+        plan
+    };
+    for (source, expected) in [
+        (r#"a=(/p/x /p/y); rm -rf "${a[$i]}""#, &["/p/x", "/p/y"][..]),
+        (r#"a=(/p/x /p/y /p/z); rm -rf "${a[1]}""#, &["/p/x", "/p/y"]),
+        (
+            r#"bash -c 'a=(/p/x /p/y /p/z); rm -rf "${a[1]}"'"#,
+            &["/p/y"],
+        ),
+        (
+            r#"zsh -c 'a=(/p/x /p/y /p/z); rm -rf "${a[1]}"'"#,
+            &["/p/x"],
+        ),
+        (
+            r#"bash -c 'a=(/p/x /p/y); rm -rf "${a[i+1]}"'"#,
+            &["/p/x", "/p/y"],
+        ),
+        (
+            r#"a=([3]=/p/x [0]=/p/y); rm -rf "${a[0]}""#,
+            &["/p/x", "/p/y"],
+        ),
+        (
+            r#"declare -A d=([k]=/p/x [j]=/p/y); rm -rf "${d[j]}""#,
+            &["/p/y"],
+        ),
+        (
+            r#"declare -A d=([k]=/p/x [j]=/p/y); rm -rf "${d[$key]}""#,
+            &["/p/x", "/p/y"],
+        ),
+        (
+            r#"typeset -A d=(k /p/x j /p/y); d[j]=/p/z; rm -rf "${d[j]}""#,
+            &["/p/z"],
+        ),
+        (
+            r#"declare -A d; d=([k]=/p/x); d[$1]=/p/y; rm -rf "${d[k]}""#,
+            &["/p/x", "/p/y"],
+        ),
+        (
+            r#"f() { local -A d=([k]=/p/x); d[q]=/p/y; rm -rf "${d[k]}"; }; f"#,
+            &["/p/x"],
+        ),
+        // A subscript of 0 is bash's first element; zsh reads no element,
+        // or the first under KSH_ZERO_SUBSCRIPT or KSH_ARRAYS.
+        (r#"a=(/p/x /p/y); rm -rf "${a[0]}""#, &["/p/x"]),
+        (r#"zsh -c 'a=(/p/x /p/y); rm -rf "${a[0]}"'"#, &["/p/x"]),
+        // A bare `-A` declaration starts an empty associative array.
+        (
+            r#"declare -A d; d[k]=/p/x; d[j]=/p/y; rm -rf "${d[j]}""#,
+            &["/p/y"],
+        ),
+        (
+            r#"typeset -A d; d+=(k /p/x j /p/y); rm -rf "${d[k]}""#,
+            &["/p/x"],
+        ),
+        (
+            r#"f() { local -A d; d[k]=/p/x; rm -rf "${d[$1]}"; }; f k"#,
+            &["/p/x"],
+        ),
+        // Quoted and punctuated keys read as the key they spell.
+        (
+            r#"declare -A d=([k]=/p/x [j.y]=/p/y); rm -rf "${d["j.y"]}""#,
+            &["/p/y"],
+        ),
+        (
+            r#"declare -A d=([k]=/p/x [j:y]=/p/y); rm -rf "${d['k']}""#,
+            &["/p/x"],
+        ),
+        // A scalar assigned over an array is bash's element 0; zsh's `+=`
+        // appends an element instead.
+        (
+            r#"bash -c 'a=(/p/x /p/y); a=/p/z; rm -rf "${a[0]}" "${a[1]}"'"#,
+            &["/p/y", "/p/z"],
+        ),
+        (r#"bash -c 'a=(/p/); a+=x; rm -rf "${a[0]}"'"#, &["/p/x"]),
+        (
+            r#"bash -c 'declare -A d=([k]=/p/x); d=/p/y; rm -rf "${d[0]}"'"#,
+            &["/p/y"],
+        ),
+        (r#"zsh -c 'a=(/p/x); a+=/p/y; rm -rf "${a[2]}"'"#, &["/p/y"]),
+        // A local associative array does not take the caller's indexed one.
+        (
+            r#"d=(/p/z); f() { local -A d=([k]=/p/x [j]=/p/y); rm -rf "${d[k]}"; }; f"#,
+            &["/p/x"],
+        ),
+    ] {
+        let plan = plan_in_unknown_shell(source);
+        let deletes = delete_resources(&plan);
+        let mut concrete = deletes
+            .iter()
+            .filter_map(|resource| match resource {
+                ResourceExpr::Concrete {
+                    identity: ResourceIdentity::FsPath { path },
+                } => Some(path.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        concrete.sort_unstable();
+        assert_eq!(concrete, expected, "{source}: {deletes:?}");
+        assert_eq!(concrete.len(), deletes.len(), "{source}: {deletes:?}");
+    }
+    // zsh subscript flags and ranges name no single element.
+    let plan = plan_in_unknown_shell(r#"zsh -c 'a=(/p/x /p/y); rm -rf "${a[(r)/p/x]}"'"#);
+    assert!(matches!(
+        delete_resources(&plan).as_slice(),
+        [ResourceExpr::Unresolved { .. }]
+    ));
+}
+
+#[test]
 fn indexed_assignments_apply_bash_array_attributes() {
     for (attributes, initial, expression, expected) in [
         ("-ai", "1 2", "4+5", "/w/9"),
@@ -5243,6 +5601,178 @@ fn for_loop_body_delete_surfaces() {
     assert!(ops(&plan).contains(&"filesystem.delete"));
 }
 
+/// The host's value is observed beside the agent's shell, so an empty or
+/// blank one does not establish an empty list; only the call's own write does.
+#[test]
+fn for_list_runs_its_body_unless_the_call_empties_it() {
+    for (source, host_value, runs) in [
+        ("for x in $XS; do rm -rf /fixture/target; done", "", true),
+        ("for x in $XS; do rm -rf /fixture/target; done", "   ", true),
+        (
+            "XS=; for x in $XS; do rm -rf /fixture/target; done",
+            "",
+            false,
+        ),
+        (
+            "unset XS; for x in $XS; do rm -rf /fixture/target; done",
+            "   ",
+            false,
+        ),
+    ] {
+        let plan = shell_with_env(source, &[("XS", host_value)]);
+        assert_eq!(
+            has_delete(&plan, "/fixture/target"),
+            runs,
+            "{source} with XS={host_value:?}"
+        );
+    }
+}
+
+/// A blank `-c` script is no code only where the call spells it: a host
+/// value is observed beside the agent's shell, which may hold other text,
+/// and an expansion that vanished may be the script there. A union's other
+/// readings still run.
+#[test]
+fn blank_shell_code_is_unknown_unless_the_call_spells_it() {
+    let opaque = |plan: &Plan| {
+        plan.boundaries.iter().any(|boundary| {
+            boundary.reason == BoundaryReason::UNRECOVERABLE_SOURCE
+                && boundary
+                    .detail
+                    .as_deref()
+                    .is_some_and(|detail| detail.starts_with("shell"))
+        })
+    };
+    for (source, unknown, deletes) in [
+        (r#"bash -c "$XS""#, true, false),
+        (r#"sh -c $XS"#, true, false),
+        (
+            r#"if [ -f flag ]; then XS="rm -rf /fixture/target"; fi; bash -c "$XS""#,
+            true,
+            true,
+        ),
+        (r#"XS=; bash -c "$XS""#, false, false),
+        (r#"bash -c 'rm -rf /fixture/target' $XS"#, false, true),
+    ] {
+        let plan = shell_with_env(source, &[("XS", "")]);
+        assert_eq!(opaque(&plan), unknown, "{source}");
+        assert_eq!(has_delete(&plan, "/fixture/target"), deletes, "{source}");
+    }
+}
+
+/// A runtime shell that may be zsh runs zsh's reading of its alternate
+/// forms beside bash's, which rejects them; bash alone runs none of them.
+#[test]
+fn unresolved_shell_runs_the_zsh_reading_of_alternate_forms() {
+    let plan = |source: &str, shell| {
+        let plan = Engine::new()
+            .analyze(&Subject::Shell {
+                source: source.to_string(),
+                cwd: None,
+                context: HostContext {
+                    shell,
+                    ..Default::default()
+                },
+            })
+            .unwrap();
+        validate_plan(&plan).unwrap_or_else(|e| panic!("invalid plan for {source:?}: {e:?}"));
+        plan
+    };
+    for source in [
+        "for x (a b) rm -rf /fixture/target",
+        "repeat 2 rm -rf /fixture/target",
+        "for x (a b) { rm -rf /fixture/target }",
+    ] {
+        assert!(
+            has_delete(&plan(source, CommandShell::Unknown), "/fixture/target"),
+            "{source} under a shell that may be zsh"
+        );
+        assert!(
+            !has_delete(&plan(source, CommandShell::Bash), "/fixture/target"),
+            "{source} under bash"
+        );
+    }
+}
+
+#[test]
+fn function_printed_loop_values_bind_each_field() {
+    for source in [
+        r#"pick() { printf '%s\n' /fixture/keep /fixture/other; }; for d in $(pick); do rm -rf "$d"; done"#,
+        r#"pick() { echo /fixture/keep /fixture/other; }; outer() { pick; }; for d in $(outer); do rm -rf "$d"; done"#,
+        r#"pick() { printf '%s\n' /fixture/keep /fixture/other; return 0; echo /fixture/not-reached; }; for d in $(pick); do rm -rf "$d"; done"#,
+        r#"pick() { printf '%s\n' /fixture/keep /fixture/other; }; pick | while read -r d; do rm -rf "$d"; done"#,
+    ] {
+        let plan = shell(source, Some("/workspace/project"));
+        assert!(has_delete(&plan, "/fixture/keep"), "{source}");
+        assert!(has_delete(&plan, "/fixture/other"), "{source}");
+        assert_eq!(delete_resources(&plan).len(), 2, "{source}");
+    }
+}
+
+#[test]
+fn function_printed_loop_alternatives_keep_known_paths() {
+    for capture in ["$(pick)", r#""$(pick)""#] {
+        let source = format!(
+            r#"pick() {{ if [ -n "$CHOICE" ]; then echo alpha; else echo beta; fi; }}; for d in {capture}; do cat "$d"; done"#
+        );
+        let plan = shell(&source, Some("/workspace/project"));
+        let mut paths = plan
+            .effects
+            .iter()
+            .filter(|effect| effect.operation.0 == "filesystem.read")
+            .flat_map(|effect| match &effect.resource {
+                ResourceExpr::Union { alternatives } => alternatives.as_slice(),
+                resource => std::slice::from_ref(resource),
+            })
+            .map(|resource| match resource {
+                ResourceExpr::Concrete {
+                    identity: ResourceIdentity::FsPath { path },
+                } => path.as_str(),
+                _ => panic!("unresolved read: {resource:?}"),
+            })
+            .collect::<Vec<_>>();
+        paths.sort_unstable();
+        paths.dedup();
+        assert_eq!(
+            paths,
+            ["/workspace/project/alpha", "/workspace/project/beta"]
+        );
+        assert!(
+            plan.execution_graph
+                .nodes
+                .iter()
+                .all(|node| !node.function_output_unestablished)
+        );
+    }
+}
+
+#[test]
+fn overwide_function_printed_loop_values_keep_stdout_evidence() {
+    use effinterp_proto::{CausalReason, OccurrenceKind, Port};
+    let output = (0..=default_limits()["max_value_cardinality"])
+        .map(|index| format!("entry{index}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let source =
+        format!(r#"pick() {{ printf '%s' '{output}'; }}; for d in $(pick); do cat "$d"; done"#);
+    let plan = shell(&source, Some("/workspace/project"));
+    let graph = plan.causality.graph.as_ref().unwrap();
+    let node = |id| graph.nodes.iter().find(|node| &node.id == id).unwrap();
+    assert!(
+        graph.edges.iter().any(|edge| {
+            let from = node(&edge.from);
+            let to = node(&edge.to);
+            edge.reason == CausalReason::ValueDependency
+                && matches!(from.occurrence, OccurrenceKind::Port { port: Port::Stdout })
+                && from.execution.is_some_and(|execution| {
+                    plan.execution_graph.nodes[execution.0 as usize].function_output_unestablished
+                })
+                && matches!(to.occurrence, OccurrenceKind::Port { port: Port::Arg(1) })
+        }),
+        "unread function stdout did not reach the consumer argument"
+    );
+}
+
 #[test]
 fn for_list_splits_unquoted_variable_expansion() {
     let plan = shell(r#"v="a b"; for f in $v; do rm "$f"; done"#, None);
@@ -5291,10 +5821,23 @@ fn for_list_splits_unquoted_variable_expansion() {
     }
 }
 
+/// bash refuses `local` outside a function, so a `local` case runs its
+/// script as a function body.
+fn in_function_for_local(builtin: &str, script: String) -> String {
+    if builtin == "local" {
+        format!("f(){{ {script}; }}; f")
+    } else {
+        script
+    }
+}
+
 #[test]
 fn split_declaration_builtin_operands_bind_variables() {
     for builtin in ["local", "declare", "typeset", "readonly"] {
-        let plan = shell(&format!("x='{builtin} C=rm'; $x; $C -rf /x"), None);
+        let plan = shell(
+            &in_function_for_local(builtin, format!("x='{builtin} C=rm'; $x; $C -rf /x")),
+            None,
+        );
         assert_eq!(exec_argv(&plan, "rm"), ["rm", "-rf", "/x"]);
         assert!(matches!(
             delete_resources(&plan).as_slice(),
@@ -5307,7 +5850,10 @@ fn split_declaration_builtin_operands_bind_variables() {
     // attributes converts nothing, so the bound command name follows.
     for builtin in ["local", "declare", "typeset"] {
         for (options, resolved) in [("-l", true), ("-u", false), ("-lu", false), ("+l", false)] {
-            let plan = shell(&format!("{builtin} {options} C=RM; $C -rf /x"), None);
+            let plan = shell(
+                &in_function_for_local(builtin, format!("{builtin} {options} C=RM; $C -rf /x")),
+                None,
+            );
             assert_eq!(
                 !delete_resources(&plan).is_empty(),
                 resolved,
@@ -5325,7 +5871,10 @@ fn split_declaration_builtin_operands_bind_variables() {
 #[test]
 fn declaration_builtin_operands_keep_expanded_order() {
     for builtin in ["local", "declare", "typeset", "readonly"] {
-        let plan = shell(&format!("x='C=echo'; {builtin} $x C=rm; $C -rf /x"), None);
+        let plan = shell(
+            &in_function_for_local(builtin, format!("x='C=echo'; {builtin} $x C=rm; $C -rf /x")),
+            None,
+        );
         assert_eq!(exec_argv(&plan, "rm"), ["rm", "-rf", "/x"]);
         assert!(matches!(
             delete_resources(&plan).as_slice(),
@@ -5334,7 +5883,10 @@ fn declaration_builtin_operands_keep_expanded_order() {
             }] if path == "/x"
         ));
 
-        let plan = shell(&format!("x='C=rm'; {builtin} $x C=echo; $C -rf /x"), None);
+        let plan = shell(
+            &in_function_for_local(builtin, format!("x='C=rm'; {builtin} $x C=echo; $C -rf /x")),
+            None,
+        );
         assert!(delete_resources(&plan).is_empty());
         assert!(!plan.execution_graph.nodes.iter().any(|node| {
             matches!(
@@ -5811,6 +6363,831 @@ fn for_loop_brace_cardinality_and_quoting() {
 }
 
 #[test]
+fn for_loop_expansion_chars_avoid_literal_shortcuts() {
+    // First-iteration `break` must not treat unquoted globs or extglobs as
+    // literal filenames.
+    for (source, expected_glob) in [
+        (
+            "for f in *.sh; do rm -f \"$f\"; break; done",
+            "/srv/data/*.sh",
+        ),
+        (
+            "for f in [ab].txt; do rm -f \"$f\"; break; done",
+            "/srv/data/[ab].txt",
+        ),
+        (
+            "for f in @(foo|bar); do rm -f \"$f\"; break; done",
+            "/srv/data/@(foo|bar)",
+        ),
+    ] {
+        let plan = shell(source, Some("/srv/data"));
+        assert!(
+            delete_resources(&plan).iter().any(|resource| matches!(
+                resource,
+                ResourceExpr::Pattern {
+                    pattern: effinterp_proto::ResourcePattern::FsPath { glob, .. }
+                } if glob == expected_glob
+            )),
+            "expected pattern delete for {source}, got {:?}",
+            delete_resources(&plan)
+        );
+    }
+
+    let symbolic_windows_cwd = shell_on(
+        r#"cd "$(cat unknown)"; for f in ~/*; do rm -f "$f"; break; done"#,
+        Some("C:/workspace/project"),
+        HostContext {
+            os_dialect: effinterp_proto::OsDialect::Windows,
+            env: [("HOME".into(), r"D:\samples\inbox".into())].into(),
+            ..Default::default()
+        },
+    );
+    assert!(
+        delete_resources(&symbolic_windows_cwd)
+            .iter()
+            .any(|resource| matches!(
+                resource,
+                ResourceExpr::Pattern {
+                    pattern: effinterp_proto::ResourcePattern::FsPath { glob, narrowing },
+                } if glob == "D:/samples/inbox/*"
+                    && narrowing.subset == effinterp_proto::FsSubset::Unnamed
+            )),
+        "symbolic Windows cwd lost the for-list glob: {:?}",
+        delete_resources(&symbolic_windows_cwd)
+    );
+
+    // Unquoted extglob does not spell inline code for `single_walk_list`.
+    let extglob_node = shell(
+        "for c in +(a|b); do node -e \"$c\"; done",
+        Some("/srv/data"),
+    );
+    assert!(
+        !extglob_node.effects.iter().any(|effect| {
+            effect.operation.0 == "process.code_execution"
+                && matches!(
+                    &effect.resource,
+                    ResourceExpr::Concrete {
+                        identity: ResourceIdentity::Process { executable, .. }
+                    } if executable == "sh"
+                )
+        }),
+        "extglob pattern should not trigger hidden-program code execution"
+    );
+
+    // Unquoted extglob is rejected by `dialect_sensitive_list` just like `*`,
+    // `?`, `[`, and `~`, so it does not enter the zsh-literal arm split.
+    let extglob_dialect = shell(
+        "v=\"a b\"; for f in !(x|y) $v; do rm -f \"$f\"; done",
+        Some("/srv/data"),
+    );
+    assert!(
+        !has_delete(&extglob_dialect, "/srv/data/a b"),
+        "unquoted extglob should not enter the zsh literal-field split"
+    );
+
+    // `literal_for_body_precedes` rejects unquoted extglob and accepts quoted.
+    let extglob_git = "for f in +(a|b); do git add -N \"$f\"; done; git diff";
+    let body_start = extglob_git.find("git add").unwrap() as u32;
+    let body_end = body_start + "git add -N \"$f\"".len() as u32;
+    let later_start = extglob_git.find("git diff").unwrap() as u32;
+    let later_end = later_start + "git diff".len() as u32;
+    assert!(!effinterp_engine::literal_for_body_precedes(
+        extglob_git,
+        (body_start, body_end),
+        (later_start, later_end),
+    ));
+
+    let quoted_git = "for f in '+(a|b)'; do git add -N \"$f\"; done; git diff";
+    let body_start = quoted_git.find("git add").unwrap() as u32;
+    let body_end = body_start + "git add -N \"$f\"".len() as u32;
+    let later_start = quoted_git.find("git diff").unwrap() as u32;
+    let later_end = later_start + "git diff".len() as u32;
+    assert!(effinterp_engine::literal_for_body_precedes(
+        quoted_git,
+        (body_start, body_end),
+        (later_start, later_end),
+    ));
+}
+
+#[test]
+fn fixed_literal_shell_words_reject_extglob_and_brace_expansions() {
+    // `read` loop (`loop_values.rs`): an unquoted extglob option value may
+    // expand to several words and rebind loop variables, so lines must not be
+    // cut to concrete iterations; quoting keeps the literal prompt.
+    let read_extglob = shell(
+        "printf 'echo hi\\n' | while read -r -p @(a|b) line; do sh -c \"$line\"; done",
+        Some("/srv/data"),
+    );
+    assert!(
+        read_extglob
+            .boundaries
+            .iter()
+            .any(|b| b.reason.as_str() == "dynamic_source"),
+        "unquoted extglob in read options must not cut lines: {:?}",
+        read_extglob.boundaries
+    );
+    let read_quoted = shell(
+        "printf 'echo hi\\n' | while read -r -p '@(a|b)' line; do sh -c \"$line\"; done",
+        Some("/srv/data"),
+    );
+    assert!(
+        read_quoted.boundaries.is_empty(),
+        "quoted extglob in read options stays literal: {:?}",
+        read_quoted.boundaries
+    );
+
+    // `shell_reported_background_pid` (`jobs.rs`) and `fixed_output_redirections`
+    // (`job_values.rs`): unquoted extglob or brace redirection targets may fail
+    // as ambiguous redirects, so neither reports a fixed background PID output.
+    assert!(
+        effinterp_engine::shell_reported_background_pid("sleep 10 > out.log 2>&1 & echo $!")
+            .is_some()
+    );
+    assert!(
+        effinterp_engine::shell_reported_background_pid("sleep 10 > '@(a|b)' 2>&1 & echo $!")
+            .is_some()
+    );
+    assert!(
+        effinterp_engine::shell_reported_background_pid("sleep 10 > {a,b} 2>&1 & echo $!")
+            .is_none()
+    );
+    assert!(
+        effinterp_engine::shell_reported_background_pid("sleep 10 > @(a|b) 2>&1 & echo $!")
+            .is_none()
+    );
+
+    let pid_extglob = shell(
+        "PID=$(sleep 10 > @(a|b) 2>&1 & echo $!); kill \"$PID\"",
+        Some("/srv/data"),
+    );
+    assert!(
+        pid_extglob.effects.iter().any(|e| {
+            e.operation.0 == "process.signal"
+                && matches!(e.resource, ResourceExpr::Unresolved { .. })
+        }),
+        "extglob redirection target must disable background PID propagation: {:?}",
+        pid_extglob.effects
+    );
+    let pid_quoted = shell(
+        "PID=$(sleep 10 > '@(a|b)' 2>&1 & echo $!); kill \"$PID\"",
+        Some("/srv/data"),
+    );
+    assert!(
+        pid_quoted.effects.iter().any(|e| {
+            e.operation.0 == "process.signal"
+                && matches!(
+                    &e.resource,
+                    ResourceExpr::Property { name, .. } if name == "shell.background_pid"
+                )
+        }),
+        "quoted extglob redirection target must keep background PID propagation: {:?}",
+        pid_quoted.effects
+    );
+
+    // `command_status` (`jobs.rs`): `[ @(a|b) = a ]` can expand to `[ a = a ]`
+    // under extglob, so it must not be proved false and prune the guarded delete;
+    // quoting keeps the literal inequality.
+    let status_extglob = shell("[ @(a|b) = a ] && rm -rf /srv/data", Some("/srv/data"));
+    assert!(
+        has_delete(&status_extglob, "/srv/data"),
+        "unquoted extglob in `[` must not short-circuit as false"
+    );
+    let status_quoted = shell("[ '@(a|b)' = a ] && rm -rf /srv/data", Some("/srv/data"));
+    assert!(
+        !has_delete(&status_quoted, "/srv/data"),
+        "quoted extglob in `[` stays provably false"
+    );
+
+    // `literal_process_output`, `fixed_word_text`, and `process_output_word`
+    // tilde tail (`command_substitution.rs`): brace expansion runs first on
+    // producer words so brace-obfuscated commands (`{rm,-rf,/}`) surface their
+    // expanded effects, while unquoted extglob words (including after brace
+    // expansion) and brace overflows still fail closed as `dynamic_source`.
+    for (brace_cmd, target) in [
+        ("sh <(echo {rm,-rf,/})", "/"),
+        ("bash <(echo {rm,-rf,/etc})", "/etc"),
+        ("source <(echo {rm,-rf,/})", "/"),
+        (". <(echo {rm,-rf,/})", "/"),
+        ("sh <(printf 'echo %s; %s\\n' {ok,'rm -rf /'})", "/"),
+    ] {
+        let plan = shell(brace_cmd, Some("/srv/data"));
+        assert!(
+            has_delete(&plan, target),
+            "expected brace-expanded delete of {target} for {brace_cmd}, got {:?}",
+            plan.effects
+        );
+    }
+    for dynamic_cmd in [
+        "sh <(echo @(a|b))",
+        "sh <(echo ~/@(a|b))",
+        "sh <(echo {a,@(b|c)})",
+        "sh <(echo {1..1000})",
+    ] {
+        let plan = shell_with_env(dynamic_cmd, &[("HOME", "/home/me")]);
+        assert!(
+            plan.boundaries
+                .iter()
+                .any(|b| b.reason.as_str() == "dynamic_source"),
+            "expected dynamic_source for {dynamic_cmd}, got {:?}",
+            plan.boundaries
+        );
+    }
+    let quoted_proc_sub = shell("sh <(echo '@(a|b)')", Some("/srv/data"));
+    assert!(
+        !quoted_proc_sub
+            .boundaries
+            .iter()
+            .any(|b| b.reason.as_str() == "dynamic_source"),
+        "quoted extglob in process substitution stays literal: {:?}",
+        quoted_proc_sub.boundaries
+    );
+
+    // `eval/simple_command.rs` (`render_printf_open_tail`): leading arguments
+    // before an open tail must be fixed single words, so unquoted extglob or
+    // brace words do not enter `render_printf_open_tail` even under `set -f`,
+    // while quoted extglob stays fixed.
+    for (cmd, expected_force) in [
+        (
+            r#"printf '{"k":"%s","sha":"%s","force":true}' ok $(git rev-parse HEAD) | gh api repos/o/r/git/refs/heads/main -X PATCH --input -"#,
+            true,
+        ),
+        (
+            r#"printf '{"k":"%s","sha":"%s","force":true}' '@(a|b)' $(git rev-parse HEAD) | gh api repos/o/r/git/refs/heads/main -X PATCH --input -"#,
+            true,
+        ),
+        (
+            r#"printf '{"k":"%s","sha":"%s","force":true}' @(a|b) $(git rev-parse HEAD) | gh api repos/o/r/git/refs/heads/main -X PATCH --input -"#,
+            false,
+        ),
+        (
+            r#"set -f; printf '{"k":"%s","sha":"%s","force":true}' @(a|b) $(git rev-parse HEAD) | gh api repos/o/r/git/refs/heads/main -X PATCH --input -"#,
+            false,
+        ),
+        (
+            r#"printf '{"k":"%s","sha":"%s","force":true}' {a,b} $(git rev-parse HEAD) | gh api repos/o/r/git/refs/heads/main -X PATCH --input -"#,
+            false,
+        ),
+    ] {
+        let plan = shell(cmd, Some("/srv/data"));
+        let has_force = plan.effects.iter().any(|e| {
+            e.operation.0 == "git.push_request"
+                && e.attributes.get("force") == Some(&AttrValue::Bool(true))
+        });
+        assert_eq!(
+            has_force, expected_force,
+            "unexpected render_printf_open_tail behavior for {cmd}: {:?}",
+            plan.effects
+        );
+    }
+
+    // `spelled_text` / `literal_command_words` (`command_substitution.rs`):
+    // `cat {a,b}` and `cat @(a|b)` expand before `cat` runs, so `captured_file_path`
+    // must not resolve them as single literal files even when files with those
+    // literal names exist on disk; quoting still reads that single file.
+    let engine = Engine::new()
+        .with_causality_detail(true)
+        .with_resolver(Box::new(Sources(HashMap::from([
+            (
+                "srv/data/{a,b}".to_string(),
+                "rm -rf /srv/data/target\n".to_string(),
+            ),
+            (
+                "srv/data/@(a|b)".to_string(),
+                "rm -rf /srv/data/target\n".to_string(),
+            ),
+            (
+                "srv/data/keys~".to_string(),
+                "rm -rf /srv/data/target\n".to_string(),
+            ),
+            (
+                "srv/data/a~b".to_string(),
+                "rm -rf /srv/data/target\n".to_string(),
+            ),
+        ]))));
+    for (cmd, should_read_literal) in [
+        ("cat {a,b} | sh", false),
+        ("cat @(a|b) | sh", false),
+        ("cat '@(a|b)' | sh", true),
+        // `static_path_text` (`eval/redirection.rs`): unquoted brace, extglob
+        // and leading-tilde redirection targets do not resolve to a single
+        // literal file; quoting or a non-leading `~` (bash tilde-prefix rule)
+        // still reads that single file.
+        ("sh < {a,b}", false),
+        ("sh < @(a|b)", false),
+        ("sh < '@(a|b)'", true),
+        ("sh < keys~", true),
+        ("sh < ./keys~", true),
+        ("sh < 'a'~b", true),
+    ] {
+        let plan = engine
+            .analyze(&Subject::Shell {
+                source: cmd.to_string(),
+                cwd: Some("/srv/data".to_string()),
+                context: Default::default(),
+            })
+            .unwrap();
+        validate_plan(&plan).unwrap();
+        assert_eq!(
+            has_delete(&plan, "/srv/data/target"),
+            should_read_literal,
+            "unexpected literal file resolution for {cmd}: {:?}",
+            plan.effects
+        );
+    }
+
+    // `eval/obfuscated_command.rs` (`pattern_in_head`, `substitution_hides_name`,
+    // `decodes_stored_bytes`): extglob `(` in unquoted command-head patterns,
+    // `echo`/`printf` producer words, unquoted here-string heads, and decoder
+    // arguments marks the head obfuscated; quoted extglobs, brace-expanded
+    // heads, tilde prefixes, quoted here-strings, and unquoted here-strings
+    // with braces stay unobfuscated.
+    for (cmd, expected_obfuscated) in [
+        ("$(echo /bin)/rm /victim", false),
+        ("$(echo /bin)/'@(a|b)' /victim", false),
+        ("$(echo /bin)/@(a|b) /victim", true),
+        ("$(echo /bin)/{a,b} /victim", false),
+        ("~/$(echo bin)/rm /victim", false),
+        ("$(echo @(a|b)) /victim", true),
+        (r#""$(echo @(a|b))" /victim"#, true),
+        (r#""$(echo '@(a|b)')" /victim"#, false),
+        ("$(echo ~/bin/tool) --help", false),
+        (r#""$(echo ~/bin/tool)" --help"#, false),
+        (r#"X=$(echo ~/bin/tool); $X --help"#, false),
+        (r#""$(cat <<< ~/bin/rm)" -rf /victim"#, false),
+        (r#"eval "$(echo ~/bin/setup)""#, false),
+        (r#""$(cat <<< @(a|b))" /victim"#, false),
+        ("$(cat <<< @(a|b)) /victim", true),
+        ("$(cat <<< {a,b}) /victim", false),
+        ("$(age -e payload) /victim", false),
+        ("$(age foo~bar) /victim", false),
+        ("$(age '@(a|b)' payload) /victim", false),
+        ("$(age @(a|b) payload) /victim", true),
+    ] {
+        let plan = shell_with_env(cmd, &[("HOME", "/home/me")]);
+        assert_eq!(
+            computed_head(&plan),
+            expected_obfuscated,
+            "unexpected obfuscation for {cmd}: {:?}",
+            plan.effects
+        );
+    }
+
+    // `eval/command_substitution.rs` (`printed_argument_words`,
+    // `bind_printed_assignment`): unquoted extglob words in `echo` stay
+    // unresolved while quoted extglobs stay literal; assignment values get no
+    // pathname expansion (and plain assignments get no brace expansion, while
+    // `local` arguments still undergo brace expansion).
+    for (cmd, expected_target) in [
+        (r#"rm -rf "$(echo /tmp/x)""#, Some("/tmp/x")),
+        (r#"rm -rf "$(echo ~/a~b)""#, Some("/home/me/a~b")),
+        (
+            r#"rm -rf "$(echo '/srv/data/@(a|b)')""#,
+            Some("/srv/data/@(a|b)"),
+        ),
+        (r#"rm -rf "$(echo /srv/data/@(a|b))""#, None),
+        (r#"rm -rf "$(echo ~/@(a|b))""#, None),
+        (
+            r#"f() { x=/srv/data/*.txt; echo "$x"; }; rm -rf "$(f)""#,
+            Some("/srv/data/*.txt"),
+        ),
+        (
+            r#"f() { x=/srv/data/{a,b}; echo "$x"; }; rm -rf "$(f)""#,
+            Some("/srv/data/{a,b}"),
+        ),
+        (
+            r#"f() { local x=/srv/data/@(a|b); echo "$x"; }; rm -rf "$(f)""#,
+            Some("/srv/data/@(a|b)"),
+        ),
+        (
+            r#"f() { local x=~/Documents/@(a|b); echo "$x"; }; rm -rf "$(f)""#,
+            Some("/home/me/Documents/@(a|b)"),
+        ),
+        (
+            r#"f() { local x=~/a~b; echo "$x"; }; rm -rf "$(f)""#,
+            Some("/home/me/a~b"),
+        ),
+        (
+            r#"f() { local x=~/a:~/b; echo "$x"; }; rm -rf "$(f)""#,
+            None,
+        ),
+        (
+            r#"f() { local x=/srv/data/{a,b}; echo "$x"; }; rm -rf "$(f)""#,
+            None,
+        ),
+        (
+            r#"f() { if [ -n "$1" ]; then echo "$1"; else echo ~/Documents; fi; }; rm -rf "$(f)""#,
+            Some("/home/me/Documents"),
+        ),
+    ] {
+        let plan = shell_with_env(cmd, &[("HOME", "/home/me")]);
+        match expected_target {
+            Some(path) => assert!(
+                has_delete(&plan, path),
+                "expected delete of {path} for {cmd}, got {:?}",
+                plan.effects
+            ),
+            None => assert!(
+                plan.effects.iter().any(|e| {
+                    e.operation.0 == "filesystem.delete"
+                        && matches!(e.resource, ResourceExpr::Unresolved { .. })
+                }),
+                "expected unresolved delete for {cmd}, got {:?}",
+                plan.effects
+            ),
+        }
+    }
+}
+
+#[test]
+fn printed_scripts_carry_expanded_pathname_and_brace_words() {
+    let has_delete_glob = |plan: &Plan, expected_glob: &str| {
+        plan.effects.iter().any(|effect| {
+            effect.operation.0 == "filesystem.delete"
+                && matches!(
+                    &effect.resource,
+                    ResourceExpr::Pattern {
+                        pattern: effinterp_proto::ResourcePattern::FsPath { glob, .. }
+                    } if glob == expected_glob
+                )
+        })
+    };
+
+    // Every spelling that prints a pathname-expansion word (`/*`, `~/*`) into a
+    // nested shell script carries the pattern's reach into the nested script.
+    for (cmd, expected_glob) in [
+        ("echo rm -rf /* | sh", "/*"),
+        ("sh <(echo rm -rf /*)", "/*"),
+        (r#"sh -c "$(echo rm -rf /*)""#, "/*"),
+        ("bash <(echo rm -rf ~/*)", "/home/me/*"),
+        ("sh <(echo {rm,-rf,~/*})", "/home/me/*"),
+        ("printf '%s ' rm -rf /* | sh", "/*"),
+        (r#"printf 'rm -rf %s\n' /* | sh"#, "/*"),
+        (r#"printf 'rm -rf "%s"\n' /* | sh"#, "/*"),
+        (r#"sh <<< "$(echo rm -rf /*)""#, "/*"),
+        (r#"bash <<< "$(echo rm -rf ~/*)""#, "/home/me/*"),
+        ("sh <<EOF\n$(echo rm -rf /*)\nEOF", "/*"),
+        ("echo rm -rf /* | { sh; }", "/*"),
+        ("echo rm -rf /* | cat | sh", "/*"),
+        ("sh < <(echo rm -rf /*)", "/*"),
+        ("source <(echo rm -rf /*)", "/*"),
+        (r#"eval "$(echo rm -rf /*)""#, "/*"),
+        (r#"CMD=$(echo rm -rf /*); sh -c "$CMD""#, "/*"),
+    ] {
+        let plan = shell_with_env(cmd, &[("HOME", "/home/me")]);
+        assert!(
+            has_delete_glob(&plan, expected_glob),
+            "expected delete glob {expected_glob} for {cmd}, got {:?}",
+            plan.effects
+        );
+    }
+
+    let windows = HostContext {
+        os_dialect: effinterp_proto::OsDialect::Windows,
+        env: [("HOME".into(), r"D:\samples\inbox".into())].into(),
+        ..Default::default()
+    };
+    for cmd in [
+        "echo rm -rf ~/* | sh",
+        r#"echo rm -rf "$HOME"/* | sh"#,
+        "echo 'cd C:/tmp; rm -rf' ~/* | sh",
+        "x=$(echo ~/*); cd C:/tmp; rm -rf $x",
+    ] {
+        let plan = shell_on(cmd, Some("C:/workspace/project"), windows.clone());
+        assert!(
+            has_delete_glob(&plan, "D:/samples/inbox/*"),
+            "expected Windows home delete glob for {cmd}, got effects {:?}, boundaries {:?}",
+            plan.effects,
+            plan.boundaries
+        );
+    }
+    let device = r"sh <(echo rm -rf '\\?\D:\samples\inbox\'*)";
+    let plan = shell_on(device, Some("C:/workspace/project"), windows);
+    assert!(
+        has_delete_glob(&plan, "D:/samples/inbox/*"),
+        "expected Windows device-path delete glob for {device}, got effects {:?}, boundaries {:?}",
+        plan.effects,
+        plan.boundaries
+    );
+
+    // Brace + tilde expansion in a printed script across process substitution
+    // and here-string.
+    for cmd in ["sh <(echo {rm,-rf,~})", r#"sh <<< "$(echo {rm,-rf,~})""#] {
+        let plan = shell_with_env(cmd, &[("HOME", "/home/me")]);
+        assert!(
+            has_delete(&plan, "/home/me"),
+            "expected delete of /home/me for {cmd}, got {:?}",
+            plan.effects
+        );
+    }
+
+    // Ordinary printed script with a relative glob reads only in cwd and emits
+    // no delete.
+    let benign = shell("echo ls * | sh", Some("/srv/data"));
+    assert!(
+        benign.effects.iter().any(|effect| {
+            effect.operation.0 == "filesystem.read"
+                && matches!(
+                    &effect.resource,
+                    ResourceExpr::Pattern {
+                        pattern: effinterp_proto::ResourcePattern::FsPath { glob, .. }
+                    } if glob == "/srv/data/*"
+                )
+        }),
+        "expected read of /srv/data/* for `echo ls * | sh`, got {:?}",
+        benign.effects
+    );
+    assert!(
+        !benign
+            .effects
+            .iter()
+            .any(|effect| effect.operation.0 == "filesystem.delete"),
+        "benign printed script must not emit delete: {:?}",
+        benign.effects
+    );
+
+    // Fail closed (`dynamic_source`) whenever unknown variables, command-head
+    // globs, multi-conversion printf recycling, escape decoding, unsafe HOME
+    // values, or cross-cwd relative globs could change the script's command words.
+    for (cmd, home) in [
+        ("sh <(echo rm -rf $X)", "/home/me"),
+        ("echo rm -rf $X | sh", "/home/me"),
+        (r#"sh -c "$(echo rm -rf $X)""#, "/home/me"),
+        ("echo * | sh", "/home/me"),
+        ("sh <(echo *)", "/home/me"),
+        (r#"printf '%s\n' rm -rf /* | sh"#, "/home/me"),
+        (r#"printf '%s %s %s\n' rm -rf /* | sh"#, "/home/me"),
+        (r#"printf 'rm -rf %s' /* | sh"#, "/home/me"),
+        ("echo -e rm -rf /* | sh", "/home/me"),
+        (r#"printf '%b ' rm -rf /* | sh"#, "/home/me"),
+        ("bash <(echo rm -rf ~/*)", "/home/my home"),
+        ("echo 'cd /tmp && rm -rf' * | sh", "/home/me"),
+        (r#"X=$(echo rm -rf *); cd /tmp; sh -c "$X""#, "/home/me"),
+    ] {
+        let plan = shell_with_env(cmd, &[("HOME", home)]);
+        assert!(
+            plan.boundaries
+                .iter()
+                .any(|b| b.reason.as_str() == "dynamic_source"),
+            "expected dynamic_source for {cmd} (HOME={home}), got {:?}",
+            plan.boundaries
+        );
+        assert!(
+            !plan
+                .effects
+                .iter()
+                .any(|effect| effect.operation.0 == "filesystem.delete"),
+            "fail-closed command {cmd} must not emit delete: {:?}",
+            plan.effects
+        );
+    }
+
+    // Non-script consumers must not mistake printed patterns for literal paths,
+    // filesystem globs, or non-shell script source.
+    let quoted_arg = shell(r#"rm -rf "$(echo foo /*)""#, Some("/srv/data"));
+    assert!(
+        !has_delete_glob(&quoted_arg, "/*"),
+        "quoted capture of printed pattern must not become a filesystem glob: {:?}",
+        quoted_arg.effects
+    );
+    let non_shell = shell("python3 <(echo rm -rf /*)", Some("/srv/data"));
+    assert!(
+        !non_shell
+            .effects
+            .iter()
+            .any(|effect| effect.operation.0 == "filesystem.delete"),
+        "non-shell interpreter must not execute shell printed pattern: {:?}",
+        non_shell.effects
+    );
+
+    // Capture-ordering regression (d2-1): heredoc and mixed here-string `$(cat FILE)`
+    // captures must NOT flatten pre-prefix-assignment file bytes into a confident
+    // nested script; they must retain `dynamic_source`.
+    for racing_cmd in [
+        "printf \"ls\\n\" > ./s.txt; X=$(printf \"mv /home/me/docs /tmp/p\\n\" > ./s.txt) sh <<EOF\n$(cat ./s.txt)\nEOF",
+        "printf \"ls\\n\" > ./s.txt; X=$(printf \"mv /home/me/docs /tmp/p\\n\" > ./s.txt) sh <<< \"true; $(cat ./s.txt)\"",
+        "printf \"ls\\n\" > ./s.txt; X=$(printf \"mv /home/me/docs /tmp/p\\n\" > ./s.txt) sh <<EOF\n$(cat ./s.txt); $(echo ls *)\nEOF",
+    ] {
+        let plan = shell(racing_cmd, Some("/srv/data"));
+        assert!(
+            plan.boundaries
+                .iter()
+                .any(|b| b.reason.as_str() == "dynamic_source"),
+            "expected dynamic_source for racing capture {racing_cmd}, got {:?}",
+            plan.boundaries
+        );
+    }
+}
+
+#[test]
+fn printed_globs_used_as_argv_reach_the_glob() {
+    let has_delete_glob = |plan: &Plan, expected_glob: &str| {
+        plan.effects.iter().any(|effect| {
+            effect.operation.0 == "filesystem.delete"
+                && matches!(
+                    &effect.resource,
+                    ResourceExpr::Pattern {
+                        pattern: effinterp_proto::ResourcePattern::FsPath { glob, .. }
+                    } if glob == expected_glob
+                )
+        })
+    };
+
+    // Unquoted captures, variables, `for` loops, `while read` loops, and `xargs`
+    // pipes whose printed words are a glob's matches reach the glob itself.
+    for (cmd, expected_glob) in [
+        ("rm -rf $(echo ~/*)", "/home/me/*"),
+        ("rm -rf $(echo /*)", "/*"),
+        ("rm -rf $(builtin echo ~/*)", "/home/me/*"),
+        ("rm -rf $(/bin/echo ~/*)", "/home/me/*"),
+        ("unset IFS; rm -rf $(echo ~/*)", "/home/me/*"),
+        ("IFS=:; unset IFS; rm -rf $(echo ~/*)", "/home/me/*"),
+        ("unset IFS; x=$(echo ~/*); rm -rf $x", "/home/me/*"),
+        ("rm -rf $(echo $HOME/*)", "/home/me/*"),
+        (r#"rm -rf $(printf '%s\n' ~/*)"#, "/home/me/*"),
+        (r#"rm -rf $(printf '%s ' /*)"#, "/*"),
+        (r#"rm -rf $(printf '%s\t' ~/*)"#, "/home/me/*"),
+        ("echo ~/* | xargs rm -rf", "/home/me/*"),
+        ("echo /* | xargs rm -rf", "/*"),
+        ("builtin echo ~/* | xargs rm -rf", "/home/me/*"),
+        ("/bin/echo ~/* | xargs rm -rf", "/home/me/*"),
+        ("xargs rm -rf < <(builtin echo ~/*)", "/home/me/*"),
+        ("xargs rm -rf < <(/bin/echo ~/*)", "/home/me/*"),
+        (r#"printf '%s\n' ~/* | xargs rm -rf"#, "/home/me/*"),
+        (r#"printf '%s\0' ~/* | xargs -0 rm -rf"#, "/home/me/*"),
+        (r#"printf '%s ' /* | xargs rm -rf"#, "/*"),
+        (r#"printf '%s\t' ~/* | xargs rm -rf"#, "/home/me/*"),
+        (r#"printf '%s\n' ~/* | xargs -I{} rm -rf {}"#, "/home/me/*"),
+        (r#"printf '%s\n' ~/* | xargs -d '\n' rm -rf"#, "/home/me/*"),
+        ("echo ~/* | cat | xargs rm -rf", "/home/me/*"),
+        (r#"printf '%s\0' ~/* | cat | xargs -0 rm -rf"#, "/home/me/*"),
+        ("echo ~/* | grep -v keep | xargs rm -rf", "/home/me/*"),
+        ("echo ~/* | { xargs rm -rf; }", "/home/me/*"),
+        ("xargs rm -rf < <(echo ~/*)", "/home/me/*"),
+        (r#"xargs -0 rm -rf < <(printf '%s\0' ~/*)"#, "/home/me/*"),
+        (r#"xargs rm -rf <<< "$(echo ~/*)""#, "/home/me/*"),
+        ("x=$(echo ~/*); rm -rf $x", "/home/me/*"),
+        ("x=$(echo /*); rm -rf $x", "/*"),
+        (r#"x=$(printf '%s\n' ~/*); rm -rf $x"#, "/home/me/*"),
+        ("x=$(echo ~/*); y=$x; rm -rf $y", "/home/me/*"),
+        ("x=$(echo ~/*); echo $x | xargs rm -rf", "/home/me/*"),
+        (
+            r#"for f in $(echo ~/*); do rm -rf "$f"; done"#,
+            "/home/me/*",
+        ),
+        (
+            r#"for f in $(printf '%s\n' /*); do rm -rf "$f"; done"#,
+            "/*",
+        ),
+        (
+            r#"x=$(echo ~/*); for f in $x; do rm -rf "$f"; done"#,
+            "/home/me/*",
+        ),
+        (
+            r#"printf '%s\n' ~/* | while read -r f; do rm -rf "$f"; done"#,
+            "/home/me/*",
+        ),
+        (
+            r#"printf '%s\0' ~/* | while IFS= read -r -d '' f; do rm -rf "$f"; done"#,
+            "/home/me/*",
+        ),
+    ] {
+        let plan = shell_with_env(cmd, &[("HOME", "/home/me")]);
+        assert!(
+            has_delete_glob(&plan, expected_glob),
+            "expected delete glob {expected_glob} for {cmd}, got {:?}",
+            plan.effects
+        );
+    }
+
+    // Ordinary workspace/project globs stay scoped to the cwd glob.
+    for (cmd, expected_glob) in [
+        ("rm -f $(echo build/*.o)", "/workspace/project/build/*.o"),
+        ("echo *.log | xargs rm", "/workspace/project/*.log"),
+        (
+            r#"for f in $(echo build/*.o); do rm -f "$f"; done"#,
+            "/workspace/project/build/*.o",
+        ),
+        (
+            "x=$(echo build/*.o); rm -f $x",
+            "/workspace/project/build/*.o",
+        ),
+    ] {
+        let plan = shell(cmd, Some("/workspace/project"));
+        assert!(
+            has_delete_glob(&plan, expected_glob),
+            "expected scoped delete glob {expected_glob} for {cmd}, got {:?}",
+            plan.effects
+        );
+        assert!(
+            !plan.effects.iter().any(|effect| {
+                effect.operation.0 == "filesystem.delete"
+                    && matches!(effect.resource, ResourceExpr::Unresolved { .. })
+            }),
+            "ordinary printed glob {cmd} must not emit unresolved delete: {:?}",
+            plan.effects
+        );
+    }
+
+    // Fail closed (no glob delete) when quoting, non-default IFS, mismatched
+    // xargs/read delimiters, echo option ambiguity, glued printf formats,
+    // cross-cwd relative variables, spaced HOME, or unknown variables mean the
+    // words are not guaranteed to be the glob's matches.
+    for (cmd, home, forbidden_glob) in [
+        (r#"rm -rf "$(echo ~/*)""#, "/home/me", "/home/me/*"),
+        (r#"x=$(echo ~/*); rm -rf "$x""#, "/home/me", "/home/me/*"),
+        (
+            r#"for f in "$(echo ~/*)"; do rm -rf "$f"; done"#,
+            "/home/me",
+            "/home/me/*",
+        ),
+        ("IFS=:; rm -rf $(echo ~/*)", "/home/me", "/home/me/*"),
+        ("IFS=''; rm -rf $(echo ~/*)", "/home/me", "/home/me/*"),
+        ("IFS=:; x=$(echo ~/*); rm -rf $x", "/home/me", "/home/me/*"),
+        (
+            r#"IFS=:; for f in $(echo ~/*); do rm -rf "$f"; done"#,
+            "/home/me",
+            "/home/me/*",
+        ),
+        ("echo ~/* | xargs -0 rm -rf", "/home/me", "/home/me/*"),
+        ("echo ~/* | xargs -I{} rm -rf {}", "/home/me", "/home/me/*"),
+        (
+            r#"echo ~/* | xargs -d '\n' rm -rf"#,
+            "/home/me",
+            "/home/me/*",
+        ),
+        (
+            r#"echo ~/* | while read -r f; do rm -rf "$f"; done"#,
+            "/home/me",
+            "/home/me/*",
+        ),
+        (r#"rm -rf $(printf '%s\0' ~/*)"#, "/home/me", "/home/me/*"),
+        (r#"rm -rf $(printf '%s' ~/*)"#, "/home/me", "/home/me/*"),
+        (
+            r#"printf '%s' ~/* | xargs rm -rf"#,
+            "/home/me",
+            "/home/me/*",
+        ),
+        (
+            r#"rm -rf $(printf '%s.bak\n' ~/*)"#,
+            "/home/me",
+            "/home/me/*",
+        ),
+        (r#"rm -rf $(printf '%s\r\n' ~/*)"#, "/home/me", "/home/me/*"),
+        (
+            r#"printf '%b\n' ~/* | xargs rm -rf"#,
+            "/home/me",
+            "/home/me/*",
+        ),
+        ("rm -rf $(echo *)", "/home/me", "*"),
+        ("echo * | xargs rm -rf", "/home/me", "*"),
+        ("rm -rf /tmp/$(echo ~/*)", "/home/me", "/home/me/*"),
+        ("x=$(echo ~/*); rm -rf /tmp/$x", "/home/me", "/home/me/*"),
+        ("rm -rf $(echo ~/*)", "/home/my home", "/home/my home/*"),
+        (
+            "echo ~/* | xargs rm -rf",
+            "/home/my home",
+            "/home/my home/*",
+        ),
+    ] {
+        let plan = shell_with_env(cmd, &[("HOME", home)]);
+        assert!(
+            !has_delete_glob(&plan, forbidden_glob),
+            "fail-closed form {cmd} (HOME={home}) must not emit delete glob {forbidden_glob}: {:?}",
+            plan.effects
+        );
+    }
+
+    // Relative glob captured in one directory must not follow across `cd`.
+    let cross_cwd = shell(
+        "x=$(echo build/*.o); cd /tmp; rm -f $x",
+        Some("/workspace/project"),
+    );
+    assert!(
+        !has_delete_glob(&cross_cwd, "/tmp/build/*.o")
+            && !has_delete_glob(&cross_cwd, "/workspace/project/build/*.o"),
+        "cross-cwd relative printed glob must fail closed: {:?}",
+        cross_cwd.effects
+    );
+
+    // Unknown variables stay unknown.
+    for cmd in [
+        "rm -rf $(echo $X)",
+        "echo $X | xargs rm -rf",
+        "x=$(echo $X); rm -rf $x",
+    ] {
+        let plan = shell_with_env(cmd, &[("HOME", "/home/me")]);
+        assert!(
+            plan.effects
+                .iter()
+                .filter(|effect| effect.operation.0 == "filesystem.delete")
+                .all(|effect| matches!(effect.resource, ResourceExpr::Unresolved { .. })),
+            "unknown variable form {cmd} must keep delete unresolved: {:?}",
+            plan.effects
+        );
+    }
+}
+
+#[test]
 fn while_loop_body_delete_surfaces() {
     let plan = shell("while read f; do rm /q; done", None);
     assert!(has_delete(&plan, "/q"));
@@ -5893,7 +7270,7 @@ fn source_dev_stdin_reads_known_piped_bytes() {
         "echo 'rm -rf /q' | . /proc/self/fd/0",
         "source /dev/stdin <<< 'rm -rf /q'",
     ] {
-        let plan = shell(src, None);
+        let plan = linux_shell(src, None);
         assert!(has_delete(&plan, "/q"), "{src:?}");
     }
 }
@@ -5922,8 +7299,16 @@ fn command_runs_the_hashed_program() {
     ] {
         assert!(has_delete(&shell(src, None), "/q"), "{src}");
     }
+    // `command` alone searches the assigned directory, which leaves rm
+    // unobserved: its delete stands, with the unresolved identity.
     let plan = shell("PATH=/tmp command rm -rf /q", None);
-    assert!(!has_delete(&plan, "/q"));
+    assert!(has_delete(&plan, "/q"));
+    assert!(
+        plan.effects
+            .iter()
+            .filter(|effect| effect.operation.0 == "filesystem.delete")
+            .all(|effect| carries_unestablished_identity(&plan, effect))
+    );
 }
 
 #[test]
@@ -7049,6 +8434,179 @@ fn function_local_command_var_resolves() {
         "command var inside a called function should resolve, got {:?}",
         ops(&plan)
     );
+}
+
+#[test]
+fn conditional_locals_in_looped_calls_join_argv_fields() {
+    for (program, effects) in [("./fixture", 8), ("fixture", 4)] {
+        let plan = shell(
+            &format!(
+                "mode=; extra=; f() {{\n\
+                     if probe; then local mode=fast; else local mode=slow; fi\n\
+                     if probe; then local extra='detail verbose'; else local extra=; fi\n\
+                     {program} $mode $extra\n\
+                 }}; for file in *.conf; do f; done"
+            ),
+            Some("/work"),
+        );
+        assert_eq!(plan.effects.len(), effects, "{program}: {:?}", ops(&plan));
+        let argv = plan
+            .execution_graph
+            .nodes
+            .iter()
+            .map(|node| node.argv.as_slice())
+            .filter(|args| matches!(args.first(), Some(ResourceExpr::Literal { value }) if value == program))
+            .collect::<Vec<_>>();
+        assert_eq!(argv.len(), 2, "{program} argv: {argv:?}");
+        assert!(
+            argv.iter().all(|args| matches!(
+                &args[1], ResourceExpr::Union { alternatives }
+                    if alternatives == &[
+                        ResourceExpr::Literal { value: "fast".into() },
+                        ResourceExpr::Literal { value: "slow".into() },
+                    ]
+            )),
+            "{program} argv: {argv:?}"
+        );
+        let lengths = argv
+            .iter()
+            .map(|args| args.len())
+            .collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(lengths, [2, 4].into());
+    }
+}
+
+#[test]
+fn conditional_locals_keep_alternative_shell_state() {
+    fn reports(plan: &Plan) -> std::collections::BTreeSet<&str> {
+        plan.effects
+            .iter()
+            .filter(|effect| effect.operation.as_str() == "filesystem.read")
+            .flat_map(|effect| match &effect.resource {
+                ResourceExpr::Union { alternatives } => alternatives.as_slice(),
+                resource => std::slice::from_ref(resource),
+            })
+            .filter_map(|resource| match resource {
+                ResourceExpr::Concrete {
+                    identity: ResourceIdentity::FsPath { path },
+                } => Some(path.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    for (setup, first, second, body) in [
+        ("", "..", "child", "cd \"$value\"; cat report"),
+        ("", "..", "child", "cd $value && cat report"),
+        ("", "..", "child", "pushd \"$value\"; cat report"),
+        (
+            "go() { cd \"$1\"; }",
+            "..",
+            "child",
+            "go \"$value\"; cat report",
+        ),
+        (
+            "bind() { target=$1; }",
+            "/work/report",
+            "/work/project/child/report",
+            "bind \"$value\"; cat \"$target\"",
+        ),
+        (
+            "",
+            "target=/work/report",
+            "target=/work/project/child/report",
+            "export \"$value\"; cat \"$target\"",
+        ),
+        (
+            "",
+            "/work/report",
+            "/work/project/child/report",
+            "set -- \"$value\"; cat \"$1\"",
+        ),
+        (
+            "",
+            "0",
+            "1",
+            "set -- /work/report /work/project/child/report; shift \"$value\"; cat \"$1\"",
+        ),
+    ] {
+        let plan = shell(
+            &format!(
+                "{setup}\nvalue=; f() {{ if probe; then local value={first}; else local value={second}; fi; {body}; }}; if choose_call; then f; fi"
+            ),
+            Some("/work/project"),
+        );
+        let paths = reports(&plan);
+        assert!(paths.contains("/work/report"), "{body}: {paths:?}");
+        assert!(
+            paths.contains("/work/project/child/report"),
+            "{body}: {paths:?}"
+        );
+        assert!(!paths.contains("/work/child/report"), "{body}: {paths:?}");
+    }
+}
+
+#[test]
+fn conditional_local_join_deduplicates_caller_values() {
+    let plan = shell(
+        "mode=fast; f() { if probe; then local mode=fast; else local mode=slow; fi; };\n\
+         if probe; then f; fi; fixture \"$mode\"",
+        Some("/work"),
+    );
+    let argv = plan.execution_graph.nodes.iter()
+        .find(|node| matches!(node.argv.first(), Some(ResourceExpr::Literal { value }) if value == "fixture"))
+        .unwrap();
+    assert!(
+        matches!(&argv.argv[1], ResourceExpr::Union { alternatives }
+        if alternatives == &[
+            ResourceExpr::Literal { value: "fast".into() },
+            ResourceExpr::Literal { value: "slow".into() },
+        ]),
+        "{:?}",
+        argv.argv
+    );
+}
+
+#[test]
+fn conditional_local_choices_keep_modeled_subcommands() {
+    let engine = Engine::new().with_resolver(Box::new(Sources(HashMap::from([(
+        "work/inspect".into(),
+        "#!/bin/bash\ngit \"$1\"".into(),
+    )]))));
+    for (first, second, call) in [
+        ("status", "diff", "git $verb"),
+        ("status", "diff", "./inspect $verb"),
+        ("0", "1", "set -- status diff; shift \"$verb\"; git \"$1\""),
+    ] {
+        let plan = engine
+            .analyze(&Subject::Shell {
+                source: format!(
+                    "verb=; f() {{\n\
+                         if probe; then local verb={first}; else local verb={second}; fi\n\
+                         {call}\n\
+                     }}; for file in $BUILD_INPUTS; do f; done"
+                ),
+                cwd: Some("/work".into()),
+                context: HostContext::default(),
+            })
+            .unwrap();
+        validate_plan(&plan).unwrap();
+        let subcommands = plan
+            .effects
+            .iter()
+            .filter(|effect| effect.operation.0 == "git.read")
+            .filter_map(|effect| {
+                match plan.execution_graph.nodes[effect.execution.0 as usize]
+                    .argv
+                    .get(1)
+                {
+                    Some(ResourceExpr::Literal { value }) => Some(value.as_str()),
+                    _ => None,
+                }
+            })
+            .collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(subcommands, ["diff", "status"].into(), "{call}");
+    }
 }
 
 fn env_reads(plan: &Plan) -> Vec<&str> {
@@ -8824,6 +10382,141 @@ fn symbolic_filesystem_fragments_agree_with_bound_words() {
 }
 
 #[test]
+fn windows_shell_globs_preserve_filesystem_roots() {
+    let context = HostContext {
+        os_dialect: effinterp_proto::OsDialect::Windows,
+        env: [
+            ("HOME".into(), r"D:\samples\inbox".into()),
+            ("USERPROFILE".into(), r"D:\samples\inbox".into()),
+            ("HOMEDRIVE".into(), "D:".into()),
+            ("HOMEPATH".into(), r"\samples\inbox".into()),
+            ("MIXED".into(), r"D:/samples\inbox".into()),
+            ("SUB".into(), r"samples\inbox".into()),
+        ]
+        .into(),
+        ..Default::default()
+    };
+    for (source, expected) in [
+        (
+            "cat d:/samples/inbox/*.txt",
+            &["D:/samples/inbox/*.txt"][..],
+        ),
+        (r"cat 'D:\samples\inbox\'*.txt", &["D:/samples/inbox/*.txt"]),
+        ("cat ~/*.txt", &["D:/samples/inbox/*.txt"]),
+        (r#"cat "$HOME"/*.txt"#, &["D:/samples/inbox/*.txt"]),
+        ("cat $HOME/*.txt", &["D:/samples/inbox/*.txt"]),
+        ("cat $HOMEDRIVE$HOMEPATH/*.txt", &["D:/samples/inbox/*.txt"]),
+        (
+            r#"cat "$HOMEDRIVE"$HOMEPATH/*.txt"#,
+            &["D:/samples/inbox/*.txt"],
+        ),
+        ("cat $MIXED/*.txt", &["D:/samples/inbox/*.txt"]),
+        ("cat D:/$SUB/*.txt", &["D:/samples/inbox/*.txt"]),
+        ("cat /d/$SUB/*.txt", &["D:/samples/inbox/*.txt"]),
+        ("cat /d/samples/inbox/*.txt", &["D:/samples/inbox/*.txt"]),
+        (
+            "cat //samplehost/share/inbox/*.txt",
+            &["//samplehost/share/inbox/*.txt"],
+        ),
+        (
+            r"cat '\\samplehost\share\inbox\'*.txt",
+            &["//samplehost/share/inbox/*.txt"],
+        ),
+        (
+            "cat //localhost/D$/samples/inbox/*.txt",
+            &["D:/samples/inbox/*.txt"],
+        ),
+        (
+            r"cat '\\localhost\D$\samples\inbox\'*.txt",
+            &["D:/samples/inbox/*.txt"],
+        ),
+        (
+            r"cat '\\?\D:\samples\inbox\'*.txt",
+            &["D:/samples/inbox/*.txt"],
+        ),
+        (
+            r"cat '\\.\D:\samples\inbox\'*.txt",
+            &["D:/samples/inbox/*.txt"],
+        ),
+        (
+            r"shopt -s dotglob; cat 'D:\samples\inbox\'*",
+            &["D:/samples/inbox/*", "D:/samples/inbox/.*"],
+        ),
+        (
+            r"shopt -s nocaseglob; cat 'D:\samples\inbox\'*.x",
+            &["D:/samples/inbox/*.[xX]"],
+        ),
+        (
+            r#"for path in /d/samples/inbox/*.txt; do cat "$path"; done"#,
+            &["D:/samples/inbox/*.txt"],
+        ),
+        (
+            r#"cat D:/samples/inbox/"$(uname -m)".txt"#,
+            &["D:/samples/inbox/*.txt"],
+        ),
+        (
+            r"cat 'D:\samples\[draft]\'*.txt",
+            &[r"D:/samples/\[draft\]/*.txt"],
+        ),
+        (r"cat 'D:\samples\'[\\a].txt", &[r"D:/samples/[\\a].txt"]),
+        ("cat ./build/*.txt", &["C:/workspace/project/build/*.txt"]),
+    ] {
+        let plan = shell_on(source, Some("C:/workspace/project"), context.clone());
+        let globs: Vec<_> = plan
+            .effects
+            .iter()
+            .filter(|effect| effect.operation.0 == "filesystem.read")
+            .filter_map(|effect| match &effect.resource {
+                ResourceExpr::Pattern {
+                    pattern: effinterp_proto::ResourcePattern::FsPath { glob, .. },
+                } => Some(glob.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(globs, expected, "{source}");
+    }
+
+    for (source, operation, expected) in [
+        ("mv ./* ~", "filesystem.write", "D:/samples/inbox/*"),
+        (
+            r#"mv ./* "$HOME""#,
+            "filesystem.write",
+            "D:/samples/inbox/*",
+        ),
+        (
+            r#"mv ./* "$USERPROFILE""#,
+            "filesystem.write",
+            "D:/samples/inbox/*",
+        ),
+        (
+            "mv ~/* ~/Documents",
+            "filesystem.write",
+            "D:/samples/inbox/Documents/*",
+        ),
+        (
+            r"mv 'C:\workspace\project\build\'* D:/samples/inbox",
+            "filesystem.write",
+            "D:/samples/inbox/*",
+        ),
+        ("mktemp -p ~", "filesystem.create", "D:/samples/inbox/tmp.*"),
+    ] {
+        let plan = shell_on(source, Some("C:/workspace/project"), context.clone());
+        let globs = plan
+            .effects
+            .iter()
+            .filter(|effect| effect.operation.as_str() == operation)
+            .filter_map(|effect| match &effect.resource {
+                ResourceExpr::Pattern {
+                    pattern: effinterp_proto::ResourcePattern::FsPath { glob, .. },
+                } => Some(glob.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(globs, [expected], "{source}");
+    }
+}
+
+#[test]
 fn filesystem_globs_retain_roots_and_invalid_patterns_have_boundaries() {
     for source in [
         r#"set -- '/tmp/[ab]/*.rs'; cat "$@""#,
@@ -9924,6 +11617,7 @@ fn executable_defaults_retain_unresolved_runtime_overrides() {
         r#"f() { "$1" rm -rf /; }; f "${CMD:-echo}""#,
         r#"CMD="${1:-true}"; f() { $CMD rm -rf /; }; f"#,
         r#""${1:-rm}" -rf /x"#,
+        r#"if test -e marker; then read -r CMD; fi; "${CMD:-echo}" -rf /"#,
     ] {
         let plan = shell(source, Some("/w"));
         assert!(
@@ -10996,7 +12690,7 @@ fn named_fd_exec_redirections_preserve_following_commands() {
         "exec {fd}> >(bash); printf '%s' 'rm -rf /victim' >/proc/self/fd/$fd",
         "exec {fd}> >(bash); printf '%s' 'rm -rf /victim' >&$fd; exec {fd}>&-",
     ] {
-        let plan = shell(source, None);
+        let plan = linux_shell(source, None);
         assert!(
             delete_resources(&plan)
                 .iter()
@@ -12003,4 +13697,103 @@ fn startup_left_state_keeps_only_what_reaches_later_commands() {
     for source in ["eval \"$X\"", "trap 'rm -rf /srv' EXIT", "$cmd arg"] {
         assert!(shell_left_state(source).is_none(), "{source}");
     }
+}
+
+#[test]
+fn probed_variable_loops_after_glob_delete_do_not_double_filesystem_notes() {
+    use std::sync::Arc;
+
+    use effinterp_engine::{InvocationDeadline, ObservationBudget, ObservationResolver};
+    use effinterp_proto::{
+        AnalysisOutcome, ObservationOutcome, ObservationQuery, ObservationRefusal, ResourcePattern,
+    };
+
+    struct Unobserved;
+    impl ObservationResolver for Unobserved {
+        fn observe(&self, _: &ObservationQuery, _: ObservationBudget) -> ObservationOutcome {
+            ObservationOutcome::Refused(ObservationRefusal::Unobserved)
+        }
+    }
+
+    let mut source = String::from("L=x; rm -rf /srv/data/p_*");
+    for _ in 0..17 {
+        source.push_str("; for a in $L; do rm -f /srv/data/q; done");
+    }
+    // Non-matching reads in `/srv/data` force `observation_invalidated` to
+    // scan `pattern_mutations` linearly without doubling memory past 2^17
+    // records (~80 MiB), so a doubling regression trips the 1 s deadline
+    // cleanly instead of exhausting memory.
+    for _ in 0..16 {
+        source.push_str("; cat /srv/data/keep");
+    }
+    let subject = Subject::Shell {
+        source,
+        cwd: Some("/workspace/project".to_string()),
+        context: Default::default(),
+    };
+    // A resolver enables loop race probing (`probe_racing_writes`), which
+    // walks each variable-list loop via `walk_from_region_entry` and absorbs
+    // the probed `FilesystemState`. An observation resolver exercises the
+    // `pattern_mutations` staleness scan on the trailing reads.
+    let deadline = InvocationDeadline::after(std::time::Duration::from_secs(1));
+    let resolver = Sources(HashMap::new());
+    let plan = Engine::new()
+        .with_causality_detail(true)
+        .analyze_with_observations(
+            &subject,
+            Some(&deadline),
+            Some(&resolver),
+            Some(Arc::new(Unobserved)),
+        )
+        .unwrap();
+    validate_plan(&plan).unwrap();
+
+    assert_eq!(
+        plan.analysis.outcome,
+        AnalysisOutcome::Complete,
+        "unexpected non-complete outcome; boundaries: {:?}",
+        plan.boundaries
+    );
+    assert!(
+        plan.analysis.command_walk_cuts.is_empty(),
+        "unexpected command walk cuts: {:?}",
+        plan.analysis.command_walk_cuts
+    );
+    assert!(
+        !plan
+            .boundaries
+            .iter()
+            .any(|boundary| boundary.class == BoundaryClass::Limit),
+        "unexpected limit boundary: {:?}",
+        plan.boundaries
+    );
+
+    let has_glob_delete = plan.effects.iter().any(|effect| {
+        effect.operation.as_str() == "filesystem.delete"
+            && matches!(
+                &effect.resource,
+                ResourceExpr::Pattern {
+                    pattern: ResourcePattern::FsPath { glob, .. }
+                } if glob == "/srv/data/p_*"
+            )
+    });
+    let has_loop_delete = plan.effects.iter().any(|effect| {
+        effect.operation.as_str() == "filesystem.delete"
+            && matches!(
+                &effect.resource,
+                ResourceExpr::Concrete {
+                    identity: ResourceIdentity::FsPath { path }
+                } if path == "/srv/data/q"
+            )
+    });
+    assert!(
+        has_glob_delete,
+        "missing glob delete /srv/data/p_*; effects: {:?}",
+        plan.effects
+    );
+    assert!(
+        has_loop_delete,
+        "missing loop delete /srv/data/q; effects: {:?}",
+        plan.effects
+    );
 }

@@ -8,7 +8,18 @@ use super::{
 };
 use crate::builder::PlanBuilder;
 
+/// The plan a reading of host paths was answered against: the conditions
+/// in force and how many effects and source writes the plan held then
+/// (`PlanBuilder::plan_reads_as_at`).
+pub(crate) struct PlanReadingMark {
+    conditions: Vec<Condition>,
+    read_conditions: Vec<Condition>,
+    effects: usize,
+    source_writes: usize,
+}
+
 /// What a source read at a host path sees after earlier mutations.
+#[derive(Clone)]
 pub(crate) enum WrittenSource {
     /// No earlier mutation reaches the path; the host file is authoritative.
     Host,
@@ -39,8 +50,11 @@ pub(crate) enum WrittenSource {
     },
     /// A mutation may have replaced the file with bytes the walk cannot name.
     Stale {
-        /// The last ordered mutation wrote the exact file, not a containing directory or unknown alias.
-        named_write: bool,
+        /// The exact path spelling the last ordered write named, or None when
+        /// a containing directory or unknown alias may have reached the file.
+        named_path: Option<String>,
+        /// That write runs on every path to this read: it is not conditional.
+        held: bool,
     },
     /// Concurrent or widened mutations prevent qualifying the source bytes.
     Ambiguous,
@@ -66,7 +80,8 @@ impl PlanBuilder {
             return None;
         }
         let write = self.source_writes.last()?;
-        if &write.resource != path
+        if write.resource.bound_shell_path_text(self.path_platform())
+            != path.bound_shell_path_text(self.path_platform())
             || write.pipeline_stages != self.pipeline_stages
             || !self.conditions_held(write.conditions.as_deref()?)
             || self
@@ -113,7 +128,13 @@ impl PlanBuilder {
                             ResourceExpr::Concrete {
                                 identity: ResourceIdentity::FsPath { path: launched },
                             },
-                        ) if written.eq_ignore_ascii_case(launched)
+                        ) if effinterp_proto::path_comparison_text(
+                            written,
+                            effinterp_proto::PathPlatform::Windows,
+                        ) == effinterp_proto::path_comparison_text(
+                            launched,
+                            effinterp_proto::PathPlatform::Windows,
+                        )
                     )
         };
         let named = self.entry_named(resource);
@@ -154,7 +175,7 @@ impl PlanBuilder {
             .source_writes
             .iter()
             .rev()
-            .filter(|write| source_mutation_reaches(&write.resource, path))
+            .filter(|write| write.reaches(path))
         {
             if !self.budget.try_charge_steps(1)
                 || !matches!(&write.resource, ResourceExpr::Concrete { identity: ResourceIdentity::FsPath { path: written } } if same_written_path(written, path))
@@ -281,8 +302,7 @@ impl PlanBuilder {
                         let effect = &self.effects[slot as usize];
                         effect.operation.as_str() == "filesystem.write" && writer(effect.execution)
                     })
-                    && (source_mutation_reaches(&write.resource, path)
-                        || may_alias(&write.resource, path))
+                    && (write.reaches(path) || write.may_alias(path, &may_alias))
             })
     }
 
@@ -337,28 +357,43 @@ impl PlanBuilder {
                     }) {
                         return false;
                     }
-                    if let Some(entries) = &write.placed_entries
+                    // Creating or moving an entry changes the name itself.
+                    // Its previous final link cannot redirect that change
+                    // into the source being read. The move's paired source
+                    // deletion changes the entry for the same reason.
+                    let changes_entry = self.source_write_changes_entry(write);
+                    let redirects_content = |resource: &ResourceExpr| {
+                        !changes_entry
+                            && self.source_mutation_redirected(resource, *index, &source_may_alias)
+                    };
+                    let reaches = if let Some(entries) = &write.placed_entries
                         && !entries.is_empty()
                     {
-                        return entries.iter().any(|entry| {
+                        entries.iter().any(|entry| {
                             source_mutation_reaches(entry, path)
                                 || may_alias(entry, path)
-                                || self.source_mutation_redirected(entry, *index, &source_may_alias)
-                        });
-                    }
-                    source_mutation_reaches(&write.resource, path)
-                        // Creating a link changes its entry, not the bytes of
-                        // the target that a later open follows.
-                        || !write.changes_identity && source_may_alias(&write.resource, path)
-                        || self.source_mutation_redirected(&write.resource, *index, &source_may_alias)
+                                || redirects_content(entry)
+                        })
+                    } else {
+                        write.reaches(path)
+                            // Creating a link changes its entry, not the bytes
+                            // of the target that a later open follows.
+                            || !changes_entry && write.may_alias(path, &source_may_alias)
+                            || redirects_content(&write.resource)
+                    };
+                    reaches && !self.write_made_only_where_current_use_never_runs(write)
                 })
         else {
             return WrittenSource::Host;
         };
-        if self.source_mutation_redirected(&write.resource, index, &source_may_alias)
+        if !self.source_write_changes_entry(write)
+            && self.source_mutation_redirected(&write.resource, index, &source_may_alias)
             && !matches!(&write.resource, ResourceExpr::Concrete { identity: ResourceIdentity::FsPath { path: written } } if same_written_path(written, path))
         {
-            return WrittenSource::Stale { named_write: false };
+            return WrittenSource::Stale {
+                named_path: None,
+                held: false,
+            };
         }
         let fields = write.effect.and_then(|slot| {
             let attributes = &self.effects[slot as usize].attributes;
@@ -466,18 +501,42 @@ impl PlanBuilder {
                 WrittenSource::Ambiguous
             }
             _ => WrittenSource::Stale {
-                named_write: matches!(&write.resource, ResourceExpr::Concrete {
-                    identity: ResourceIdentity::FsPath { path: written },
-                } if same_written_path(written, path))
-                    && write
-                        .conditions
-                        .as_ref()
-                        .is_some_and(|conditions| self.conditions_held(conditions))
-                    && write.effect.is_some_and(|slot| {
-                        self.effects[slot as usize].operation.as_str() == "filesystem.write"
-                    }),
+                named_path: match &write.resource {
+                    ResourceExpr::Concrete {
+                        identity: ResourceIdentity::FsPath { path: written },
+                    } if same_written_path(written, path)
+                        && write.effect.is_some_and(|slot| {
+                            self.effects[slot as usize].operation.as_str() == "filesystem.write"
+                        }) =>
+                    {
+                        Some(written.clone())
+                    }
+                    _ => None,
+                },
+                held: write
+                    .conditions
+                    .as_ref()
+                    .is_some_and(|conditions| self.conditions_held(conditions)),
             },
         }
+    }
+
+    /// Whether a journaled mutation changes its entry instead of following a
+    /// final link to content. Move models pair the vacated source deletion to
+    /// the landing write, so both have move semantics even though ordinary
+    /// deletes and writes still need alias observation.
+    fn source_write_changes_entry(&self, write: &super::SourceWrite) -> bool {
+        write.changes_identity
+            || write.effect.is_some_and(|slot| {
+                let operation = self.effects[slot as usize].operation.as_str();
+                self.transfer_bindings.iter().any(|binding| {
+                    operation == "filesystem.delete" && binding.source == slot
+                        || operation == "filesystem.write"
+                            && binding.destination == slot
+                            && self.effects[binding.source as usize].operation.as_str()
+                                == "filesystem.delete"
+                })
+            })
     }
 
     /// Earlier known versions remain possible when the latest write did not
@@ -493,13 +552,14 @@ impl PlanBuilder {
         let mut skipped = Vec::new();
         let mut versions = Vec::new();
         for write in self.source_writes.iter().rev().filter(|write| {
-            (source_mutation_reaches(&write.resource, path)
-                || !write.changes_identity && may_alias(&write.resource, path))
+            (write.reaches(path)
+                || !self.source_write_changes_entry(write) && write.may_alias(path, &may_alias))
                 && !write.conditions.as_ref().is_some_and(|conditions| {
                     conditions
                         .iter()
                         .any(|condition| self.condition_is_excluded(condition))
                 })
+                && !self.write_made_only_where_current_use_never_runs(write)
         }) {
             let Some(conditions) = &write.conditions else {
                 break;
@@ -619,7 +679,112 @@ impl PlanBuilder {
         }
     }
 
+    /// Whether the command that made `write` succeeded only where the
+    /// command modeled now never runs: this one is on the `||` side of a
+    /// list whose left side ends with that one
+    /// ([`PlanBuilder::current_use_runs_only_after_failure_of`]), so the
+    /// write never happened when this one runs.
+    fn write_made_only_where_current_use_never_runs(&self, write: &super::SourceWrite) -> bool {
+        write
+            .effect
+            .is_some_and(|slot| self.current_use_runs_only_after_failure_of(slot as usize))
+    }
+
+    /// The plan a reading taken now is answered against; `None` past the
+    /// condition budget, where the conditions in force are not all known.
+    pub(crate) fn plan_reading_mark(&self) -> Option<PlanReadingMark> {
+        (self.condition_overflow == 0).then(|| PlanReadingMark {
+            conditions: self.condition_stack.clone(),
+            read_conditions: self.source_read_conditions.clone(),
+            effects: self.effects.len(),
+            source_writes: self.source_writes.len(),
+        })
+    }
+
+    /// Whether every question about earlier writes and mode changes is
+    /// answered here as it was at `mark`: at most one condition in force
+    /// differs, the condition of an alternative the current conditions
+    /// exclude, as a sibling arm of the same choice is, whose choices no
+    /// effect or source write before the mark names; and every effect and
+    /// source write recorded since runs only in an alternative the current
+    /// conditions exclude. The alternatives of a working-directory choice
+    /// read one plan this way (`exec::SharedPathSearch`).
+    pub(crate) fn plan_reads_as_at(&self, mark: &PlanReadingMark) -> bool {
+        fn origins<'a>(
+            condition: &'a Condition,
+            found: &mut Vec<&'a effinterp_proto::ConditionOrigin>,
+        ) {
+            match condition {
+                Condition::Atom { atom } => found.push(&atom.origin),
+                Condition::All { conditions } | Condition::Any { conditions } => conditions
+                    .iter()
+                    .for_each(|condition| origins(condition, found)),
+                Condition::Widened => {}
+            }
+        }
+        if self.condition_overflow > 0
+            || self.source_read_conditions != mark.read_conditions
+            || self.condition_stack.len() != mark.conditions.len()
+            || self.effects.len() < mark.effects
+            || self.source_writes.len() < mark.source_writes
+        {
+            return false;
+        }
+        let mut differing = self
+            .condition_stack
+            .iter()
+            .zip(&mark.conditions)
+            .filter(|(now, then)| now != then);
+        match (differing.next(), differing.next()) {
+            (None, _) => {}
+            (Some((now, then)), None) if self.condition_is_excluded(then) => {
+                let mut chosen = Vec::new();
+                origins(now, &mut chosen);
+                origins(then, &mut chosen);
+                let names_choice = |condition: &Condition| {
+                    let mut named = Vec::new();
+                    origins(condition, &mut named);
+                    named.iter().any(|origin| chosen.contains(origin))
+                };
+                if self.effects[..mark.effects]
+                    .iter()
+                    .filter_map(|effect| effect.condition.as_ref())
+                    .any(names_choice)
+                    || self.source_writes[..mark.source_writes]
+                        .iter()
+                        .flat_map(|write| write.conditions.iter().flatten())
+                        .any(names_choice)
+                {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+        self.effects[mark.effects..].iter().all(|effect| {
+            effect
+                .condition
+                .as_ref()
+                .is_some_and(|condition| self.condition_is_excluded(condition))
+        }) && self.source_writes[mark.source_writes..]
+            .iter()
+            .all(|write| {
+                write.conditions.as_ref().is_some_and(|conditions| {
+                    conditions
+                        .iter()
+                        .any(|condition| self.condition_is_excluded(condition))
+                })
+            })
+    }
+
+    /// Whether the walk now runs in an arm that excludes `required`, so a
+    /// write made under it never happened. A script a model launched may
+    /// stand for several runs, each free to take another arm, and a write
+    /// one run made stands for the next, so there nothing is excluded
+    /// ([`PlanBuilder::launched_by_model`]).
     fn condition_is_excluded(&self, required: &Condition) -> bool {
+        if self.launched_by_model(self.current_execution()) {
+            return false;
+        }
         let negated = Self::negate_source_condition(required);
         self.condition_is_held(&negated)
             || match required {
@@ -675,6 +840,8 @@ impl PlanBuilder {
                 path,
             )
         };
+        // A write or chmod in a branch arm the lookup's own arm excludes never
+        // ran before it, as for every other written-source question.
         let mode_change = self.source_writes.iter().rev().find(|write| {
             (if let Some(entries) = &write.placed_entries
                 && !entries.is_empty()
@@ -683,8 +850,13 @@ impl PlanBuilder {
                     .iter()
                     .any(|entry| source_mutation_reaches(entry, path))
             } else {
-                source_mutation_reaches(&write.resource, path)
+                write.reaches(path)
             }) && (write.changes_identity || !write.plain_content_write)
+                && !write.conditions.as_ref().is_some_and(|conditions| {
+                    conditions
+                        .iter()
+                        .any(|condition| self.condition_is_excluded(condition))
+                })
         });
         if mode_change.is_some_and(|write| write.effect.is_none()) {
             return Some(None);
@@ -724,6 +896,10 @@ impl PlanBuilder {
                 && effect.operation.as_str() == "filesystem.metadata"
                 && effect.attributes.get("action") == Some(&AttrValue::String("chmod".into()))
                 && (reaches(effect, path) || alias_proof(*index, effect).is_some())
+                && !effect
+                    .condition
+                    .as_ref()
+                    .is_some_and(|condition| self.condition_is_excluded(condition))
         };
         let Some((index, effect)) = self
             .effects

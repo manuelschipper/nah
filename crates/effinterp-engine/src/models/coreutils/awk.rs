@@ -622,8 +622,9 @@ impl Awk {
                     file_program = true;
                     if file.as_literal().is_some_and(|path| {
                         path == "-"
-                            || crate::models::subprocess::shell_invocation::names_stdin_descriptor(
+                            || crate::process_paths::names_stdin_descriptor(
                                 path,
+                                builder.proc_filesystem_here(),
                             )
                     }) {
                         declare_code_input(builder, ctx, model_node, CodeInput::Stdin);

@@ -363,6 +363,11 @@ pub struct BehaviorDeclaration {
     pub invocations: Vec<NestedInvocationDeclaration>,
     #[serde(default)]
     pub bindings: Vec<CausalBindingDeclaration>,
+    /// Attributes the command states for the shell's read of a file
+    /// redirected to its standard input (`cat < FILE`), which the shell adds
+    /// to that read.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stdin_read: Vec<StdinReadDeclaration>,
     /// Source-to-destination transfer pairings this command records.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub transfers: Vec<TransferDeclaration>,
@@ -383,12 +388,24 @@ impl BehaviorDeclaration {
         self.effects.extend(other.effects.clone());
         self.invocations.extend(other.invocations.clone());
         self.bindings.extend(other.bindings.clone());
+        self.stdin_read.extend(other.stdin_read.clone());
         self.transfers.extend(other.transfers.clone());
         self.boundaries.extend(other.boundaries.clone());
         if other.unsupported.is_some() {
             self.unsupported = other.unsupported.clone();
         }
     }
+}
+
+/// Attributes a command adds, under a condition, to the shell's read of the
+/// file redirected to its standard input, as a model states attributes of
+/// the reads it makes itself.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StdinReadDeclaration {
+    #[serde(default)]
+    pub when: RuleConditionDeclaration,
+    pub attributes: BTreeMap<String, AttributeDeclaration>,
 }
 
 /// A subcommand selected by the operand at `index`, with its own behavior and
@@ -1140,7 +1157,8 @@ pub enum ValueDeclaration {
 /// How an emitted effect attribute's value is computed. `FlagValues` is the
 /// list of values the flags were given, in command-line order: absent when
 /// none was given, and the string `unknown` when the invocation does not
-/// spell one of them out.
+/// spell one of them out. `PositionalLiterals` keeps only the literal words
+/// captured by a named positional, in command-line order.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum AttributeDeclaration {
@@ -1151,6 +1169,7 @@ pub enum AttributeDeclaration {
     FlagEnabled { flags: Vec<String> },
     FlagAbsent { flags: Vec<String> },
     FlagValues { flags: Vec<String> },
+    PositionalLiterals { name: String },
     Value { value: ValueDeclaration },
 }
 

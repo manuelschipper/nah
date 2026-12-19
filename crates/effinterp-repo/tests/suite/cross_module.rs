@@ -1167,3 +1167,56 @@ fn every_module_load_the_loader_owner_names_composes_and_an_unnamed_one_is_a_gap
         );
     }
 }
+
+#[test]
+fn modules_loaded_inside_exported_functions_compose_as_in_a_direct_walk() {
+    /// The composed reads of `app.js`'s call into `lib.js`, and the
+    /// details of the boundaries it keeps.
+    fn composed(tag: &str, lib: &str) -> (Vec<String>, Vec<String>) {
+        const APP: &str =
+            "#!/usr/bin/env node\nconst read = require('./lib.js');\nconsole.log(read());\n";
+        let root = repo_test_fixture(
+            Path::new(env!("CARGO_TARGET_TMPDIR")),
+            tag,
+            &[("app.js", APP), ("lib.js", lib)],
+        );
+        let index = build_index(&root, IndexLimits::default());
+        let surface = effects_of(&index, "app.js").expect("app.js surface");
+        let report = surface.payload.as_effects().unwrap();
+        let reads = (report.effects.iter())
+            .filter(|effect| effect.operation.0 == "filesystem.read")
+            .map(|effect| effinterp_proto::display_resource(&effect.resource))
+            .collect();
+        let boundaries = (report.boundaries.iter())
+            .map(|boundary| boundary.detail.clone().unwrap_or_default())
+            .collect();
+        (reads, boundaries)
+    }
+    let reads_input = |reads: &[String]| {
+        reads
+            .iter()
+            .any(|read| read.contains("/srv/data/input.txt"))
+    };
+
+    let (required, required_gaps) = composed(
+        "xmod-local-require",
+        "module.exports = function read() { const fs = require('fs'); return fs.readFileSync('/srv/data/input.txt', 'utf8'); };\n",
+    );
+    assert!(reads_input(&required), "{required:?}");
+    // A loader `createRequire` builds inside the function loads the same
+    // module, and neither the factory nor the load is a call edge.
+    let (created, created_gaps) = composed(
+        "xmod-local-create-require",
+        "const { createRequire } = require('module');\nmodule.exports = function read() { const load = createRequire(__filename); const fs = load('fs'); return fs.readFileSync('/srv/data/input.txt', 'utf8'); };\n",
+    );
+    assert!(reads_input(&created), "{created:?}");
+    assert_eq!(created_gaps, required_gaps);
+
+    // A test double named `require` is not Node's loader, even where
+    // another function of the file binds the same name to the real module.
+    let (mocked, _) = composed(
+        "xmod-local-require-double",
+        "function sample() { const fs = require('fs'); return fs.readFileSync('/srv/data/other.txt'); }\nmodule.exports = function read() { const require = () => ({ readFileSync() { return 'mock'; } }); const fs = require('fs'); return fs.readFileSync('/srv/data/input.txt', 'utf8'); };\n",
+    );
+    assert!(!reads_input(&mocked), "{mocked:?}");
+}

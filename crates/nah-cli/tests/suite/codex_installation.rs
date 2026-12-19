@@ -230,14 +230,10 @@ fn install_runs_the_codex_hook_and_uninstall_preserves_other_hooks() {
         json!({"command":"cat .env"}),
     );
     assert!(blocked_bash.status.success(), "{blocked_bash:?}");
-    if cfg!(windows) {
-        assert!(blocked_bash.stdout.is_empty());
-    } else {
-        assert_eq!(
-            serde_json::from_slice::<Value>(&blocked_bash.stdout).unwrap()["hookSpecificOutput"]["permissionDecision"],
-            "deny"
-        );
-    }
+    assert_eq!(
+        serde_json::from_slice::<Value>(&blocked_bash.stdout).unwrap()["hookSpecificOutput"]["permissionDecision"],
+        "deny"
+    );
 
     for (tool, input) in [
         (
@@ -264,12 +260,8 @@ fn install_runs_the_codex_hook_and_uninstall_preserves_other_hooks() {
         "Bash",
         json!({"command":"nah hook codex uninstall"}),
     );
-    if cfg!(windows) {
-        assert!(lifecycle.stdout.is_empty());
-    } else {
-        let decision: Value = serde_json::from_slice(&lifecycle.stdout).unwrap();
-        assert_eq!(decision["hookSpecificOutput"]["permissionDecision"], "deny");
-    }
+    let decision: Value = serde_json::from_slice(&lifecycle.stdout).unwrap();
+    assert_eq!(decision["hookSpecificOutput"]["permissionDecision"], "deny");
 
     let allowed_patch = run_installed_hook(
         home,

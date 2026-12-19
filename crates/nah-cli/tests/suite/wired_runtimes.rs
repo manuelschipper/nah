@@ -2,7 +2,8 @@
 #![cfg(unix)]
 
 //! Grok Build and Google Antigravity through their real hooks, with the
-//! payloads their documentation gives. Session memory follows a call's
+//! payloads their documentation gives, and Claude Code's and Grok's
+//! monitor tools judged as their shells. Session memory follows a call's
 //! content to later calls and settles how each call ended. An install without the post-call hook
 //! is stale. Each call is the pre-call hook's decision, the delegated call's
 //! effect made on disk by the test, and the runtime's post-call event; no
@@ -256,8 +257,8 @@ impl Agent<'_> {
                 effect,
             ),
             Wired::Antigravity => self.call(
-                "write_to_file",
-                json!({"TargetFile": path, "CodeContent": content}),
+                "write_file",
+                json!({"Path": path, "Content": content, "toolSummary": "Write"}),
                 effect,
             ),
         }
@@ -380,6 +381,54 @@ fn grok_remembers_and_wires_its_post_call_hooks() {
 fn antigravity_remembers_and_wires_its_post_call_hook() {
     wired(Wired::Antigravity);
     a_failed_call_labels_nothing(Wired::Antigravity);
+}
+
+/// A monitor runs its command in the runtime's shell, so the shell's rules
+/// judge it: Claude Code's `Monitor` and Grok's `monitor`.
+#[test]
+fn a_monitor_command_is_judged_as_the_shell_runs_it() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = std::fs::canonicalize(temp.path()).unwrap();
+    let repo = support::repo(&home);
+    let claude_denies = |tool: &str, input: Value| {
+        let event = json!({
+            "hook_event_name": "PreToolUse",
+            "tool_name": tool,
+            "tool_input": input,
+            "cwd": repo,
+            "session_id": "monitor",
+        });
+        let output = support::nah(
+            &home,
+            &repo,
+            &["hook", "claude", "run"],
+            Some(&event.to_string()),
+        );
+        assert!(output.status.success(), "{output:?}");
+        !output.stdout.is_empty()
+            && serde_json::from_slice::<Value>(&output.stdout).unwrap()["hookSpecificOutput"]["permissionDecision"]
+                == "deny"
+    };
+    let delete_home = "rm -rf ~";
+    let watch_log = "tail -f build.log | grep --line-buffered ERROR";
+    assert!(claude_denies("Bash", json!({"command": delete_home})));
+    assert!(claude_denies(
+        "Monitor",
+        json!({"command": delete_home, "description": "watch"})
+    ));
+    assert!(!claude_denies(
+        "Monitor",
+        json!({"command": watch_log, "description": "errors", "persistent": true})
+    ));
+
+    let grok = agent(Wired::Grok, &home, &repo, "monitor");
+    assert!(grok.blocks(delete_home));
+    let monitor = |command: &str| {
+        let input = json!({"command": command, "description": "watch", "timeout_ms": 60000});
+        grok.call("monitor", input, || {}).denial.is_some()
+    };
+    assert!(monitor(delete_home));
+    assert!(!monitor(watch_log));
 }
 
 /// Before 1.5.4, Antigravity's input names no call, so it leaves no session memory.

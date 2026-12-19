@@ -2,8 +2,10 @@ use std::collections::BTreeSet;
 
 use super::ValidationError;
 use super::provenance::validate_provenance_refs;
-use crate::flow::{CausalReason, OccurrenceKind};
+use crate::effect_interactions::{InteractionOwnerViolation, interaction_owner_violations};
+use crate::flow::{CausalReason, CausalityGraph, OccurrenceKind, OccurrenceNode};
 use crate::plan::Plan;
+use crate::{Effect, declares_causal_node_limit_loss};
 
 /// Causality resource transfer edges must join resource interactions at both ends.
 pub(super) fn validate_causality_graph(plan: &Plan, errors: &mut Vec<ValidationError>) {
@@ -114,7 +116,84 @@ pub(super) fn validate_causality_graph(plan: &Plan, errors: &mut Vec<ValidationE
                 errors,
             );
         }
+        validate_interaction_owners(plan, graph, errors);
     }
+}
+
+/// Each resource interaction names the one effect it is the occurrence of and
+/// copies its fields; no effect has two. A graph that kept every node gives
+/// every effect one.
+fn validate_interaction_owners(
+    plan: &Plan,
+    graph: &CausalityGraph,
+    errors: &mut Vec<ValidationError>,
+) {
+    let complete = !declares_causal_node_limit_loss(
+        graph.nodes.len(),
+        graph.nodes.iter().map(|node| match &node.occurrence {
+            OccurrenceKind::Boundary { limit, .. } => limit.as_deref(),
+            _ => None,
+        }),
+        &plan.analysis.limits,
+    );
+    let owners = graph
+        .nodes
+        .iter()
+        .enumerate()
+        .filter_map(|(position, node)| {
+            let effect = node.occurrence.interaction_effect()?;
+            let agrees = plan
+                .effects
+                .get(effect.index())
+                .is_some_and(|owner| interaction_copies_effect(node, owner));
+            Some((position, effect, agrees))
+        });
+    for violation in interaction_owner_violations(plan.effects.len(), owners, complete) {
+        errors.push(match violation {
+            InteractionOwnerViolation::Dangling { node, effect } => {
+                ValidationError::CausalInteractionEffectDangling {
+                    node,
+                    effect: effect.0,
+                }
+            }
+            InteractionOwnerViolation::Duplicate { node, effect } => {
+                ValidationError::CausalInteractionEffectDuplicate {
+                    node,
+                    effect: effect.0,
+                }
+            }
+            InteractionOwnerViolation::Mismatch { node, effect } => {
+                ValidationError::CausalInteractionEffectMismatch {
+                    node,
+                    effect: effect.0,
+                }
+            }
+            InteractionOwnerViolation::Missing { effect } => {
+                ValidationError::CausalInteractionMissing { effect }
+            }
+        });
+    }
+}
+
+/// Whether an interaction node carries its effect's execution, realm,
+/// modality, condition, provenance, operation, resource and attributes.
+fn interaction_copies_effect(node: &OccurrenceNode, effect: &Effect) -> bool {
+    node.execution == Some(effect.execution)
+        && node.realm == effect.realm
+        && node.modality == effect.modality
+        && node.condition == effect.condition
+        && node.provenance == effect.provenance
+        && matches!(
+            &node.occurrence,
+            OccurrenceKind::ResourceInteraction {
+                operation,
+                resource,
+                attributes,
+                ..
+            } if operation == &effect.operation
+                && resource == &effect.resource
+                && attributes == &effect.attributes
+        )
 }
 
 fn causal_cardinality_is_legal(

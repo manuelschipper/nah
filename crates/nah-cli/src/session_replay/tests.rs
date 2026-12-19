@@ -1,6 +1,8 @@
 mod content_sources;
+mod fetched_archives;
 mod find_rejection;
 mod git_facts;
+mod observed_case_rule;
 mod python_logging;
 mod sed_awk;
 mod shell_execution;

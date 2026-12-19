@@ -23,9 +23,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use nah_proto::ctx::Platform;
 use nah_proto::effinterp_proto::{
-    AttrValue, Effect, EffectId, ExecutionNode, ExecutionStream, OccurrenceKind, OccurrenceNode,
-    Plan, Port, ProvenanceKind, ResourceExpr, ResourceIdentity, ScopeEvidenceKind, Subject,
-    ToolCall,
+    AttrValue, Effect, EffectId, EffectInteractions, ExecutionNode, ExecutionStream,
+    OccurrenceKind, OccurrenceNode, Plan, Port, ProvenanceKind, ResourceExpr, ResourceIdentity,
+    ScopeEvidenceKind, Subject, ToolCall,
 };
 use nah_proto::labels::dependency::{Ecosystem, install_operand};
 use nah_proto::labels::lexical_path::same_path;
@@ -694,7 +694,8 @@ pub(super) fn names(
             links: link.into_iter().cloned().collect(),
         }),
     };
-    for effect in &plan.effects {
+    let interactions = EffectInteractions::of_plan(plan);
+    for (effect_index, effect) in plan.effects.iter().enumerate() {
         let computed = computed_argument(plan, effect);
         match &effect.resource {
             ResourceExpr::Join { parts } => match parts.first() {
@@ -737,7 +738,9 @@ pub(super) fn names(
             }
             _ => {}
         }
-        for out in nah_effinterp::links_leading_out(plan, effect, listing, platform) {
+        for out in
+            nah_effinterp::links_leading_out(plan, &interactions, effect_index, listing, platform)
+        {
             let link = Link {
                 folder: out.folder,
                 link: out.link,

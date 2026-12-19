@@ -2,7 +2,7 @@
 //! Live dispatch (`dispatch.rs`) appends each decided call with
 //! `append_decision`, or `append_failure` when that append fails or the
 //! call's context could not load, and `hook_adapter.rs`
-//! (`record_unavailable`) records a call no decision was produced for with
+//! (`unavailable_feedback`) records a call no decision was produced for with
 //! `append_unavailable`. The readers are `nah log` (`list_decisions`),
 //! `nah why` (`explain_decision`) and the TUI's log screen and its summary
 //! (`recent_decisions`, `decision_log_size`); `nah hook <runtime> status`
@@ -15,6 +15,7 @@
 //! diagnostic of the record itself.
 
 use std::collections::BTreeMap;
+use std::io::Write;
 use std::path::PathBuf;
 
 mod audit_record;
@@ -30,6 +31,15 @@ use decision_log::{DecisionLog, decision_log_path};
 
 use crate::pipeline::DecisionResult;
 use crate::runtime::{HookWiring, Runtime};
+
+/// The diagnostic for an unrecorded delegate, also emitted by plugin bridges
+/// when the Nah subprocess cannot answer.
+pub(crate) const UNRECORDED_DELEGATE_DIAGNOSTIC: &str = "nah: delegated call not recorded";
+
+/// Writes the diagnostic on the hook's stderr, outside the runtime reply.
+pub(crate) fn report_unrecorded_delegate(stderr: &mut impl Write) {
+    let _ = writeln!(stderr, "{UNRECORDED_DELEGATE_DIAGNOSTIC}");
+}
 
 /// The evaluation failures across the retained decision log, which `nah log`
 /// and the TUI's log screen summarize in one line, and the TUI's log summary

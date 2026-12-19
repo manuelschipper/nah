@@ -16,10 +16,12 @@ use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use hmac::{Hmac, Mac};
-use nah_proto::ctx::{AbsolutePath, Platform};
+use nah_proto::ctx::{AbsolutePath, Guard, Platform};
+use nah_proto::nap_status::{NapScope, NapStatus};
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 
+use crate::catalog::rule_ids;
 use crate::private_files::{
     HOOK_LOCK_WAIT, StateFileReaders, lock_until, restrict_file_to_owner, sync_parent_directory,
 };
@@ -28,6 +30,8 @@ use crate::state_protection::validate_private_file;
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod managed_nap;
+#[cfg(all(kani, any(target_os = "macos", target_os = "linux")))]
+pub(crate) use managed_nap::{NANOS_PER_SECOND, managed_nap_applies, managed_nap_expires_at};
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub(crate) use managed_nap::{load_managed, start_managed, wake_managed, write_wake_marker};
 
@@ -36,7 +40,7 @@ pub(crate) use managed_nap::{load_managed, start_managed, wake_managed, write_wa
 /// which a user install never reads.
 const VERSION: u32 = 3;
 const LEGACY_VERSION: u32 = 2;
-const DURATION_SECONDS: u64 = 10 * 60;
+pub(crate) const DURATION_SECONDS: u64 = 10 * 60;
 const KEY_BYTES: usize = 32;
 /// The MAC framing, unchanged since nah 1.x signed version 2; the version
 /// itself is part of every MAC.
@@ -89,10 +93,34 @@ impl ActiveNap {
         self.expires_at
     }
 
+    /// The nap as the machine contracts state it.
+    pub(crate) fn status(&self) -> NapStatus {
+        NapStatus {
+            scope: match &self.mode {
+                NapMode::All => NapScope::All,
+                NapMode::SelfProtection => NapScope::SelfProtection,
+                NapMode::Guards(names) => NapScope::Rules {
+                    rules: napped_rules(names).map(str::to_owned).collect(),
+                },
+            },
+            expires_at: self.expires_at,
+        }
+    }
+
     /// Seconds before the nap expires on its own, for a live countdown.
     pub(crate) fn remaining(&self) -> u64 {
         self.expires_at.saturating_sub(unix_seconds())
     }
+}
+
+/// The shipped rules a nap of `names` (guards and rules) pauses, in catalog
+/// order.
+pub(crate) fn napped_rules(names: &[String]) -> impl Iterator<Item = &'static str> {
+    rule_ids().iter().copied().filter(|rule| {
+        names.iter().any(|name| {
+            name == rule || Guard::of_rule(rule).is_some_and(|guard| guard.name() == name)
+        })
+    })
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -189,7 +217,7 @@ fn verified(path: &Path, stored: StoredNap, now: u64) -> Result<Option<ActiveNap
 
 /// The nap a stored `mode` and timing grant at `now`: none once expired, and
 /// invalid unless it started by `now` and lasts exactly the nap's duration.
-fn timed(
+pub(crate) fn timed(
     mode: NapMode,
     started_at: u64,
     expires_at: u64,
@@ -504,7 +532,9 @@ pub(crate) enum NapError {
 }
 
 impl NapError {
-    const fn code(self) -> &'static str {
+    /// The stable code. `nah status --json` reports those that reading a nap
+    /// can give as `nap_error`, which `docs/cli.md` defines.
+    pub(crate) const fn code(self) -> &'static str {
         match self {
             Self::Contended => "nap-state-busy",
             Self::InvalidPath => "invalid-nap-path",

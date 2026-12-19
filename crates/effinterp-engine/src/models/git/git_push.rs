@@ -17,6 +17,7 @@ use super::git_config::{RemoteSetting, config_value, config_values, git_bool, re
 use super::git_options::{
     git_controls_known, git_effect_options, git_help_requested, parsed_effective_flag,
 };
+use super::git_push_remote_source::insert_push_remote_source;
 use super::git_repository::{git_environment_path, repo_uses_cwd, worktree_base};
 use super::{SubCtx, git_argument_boundary, request_attrs, string_list};
 
@@ -453,6 +454,7 @@ pub(super) fn send_pack(builder: &mut PlanBuilder, s: &SubCtx) -> bool {
         })
         .collect::<Vec<_>>();
     push_destination_lists(&mut request, &destinations, Some((false, &[])), true, false);
+    insert_push_remote_source(builder, s, &PushArgs::scan(s), &mut request);
     s.request_effect(builder, "git.push_request", request);
     true
 }
@@ -1135,6 +1137,7 @@ pub(super) fn push(builder: &mut PlanBuilder, s: &SubCtx) {
         if let Some(remote) = remote {
             request.insert("remote".into(), AttrValue::String(remote.to_string()));
         }
+        insert_push_remote_source(builder, s, &args, &mut request);
         let destinations = (0..request_destinations.len())
             .map(|index| PushedRef {
                 destination: request_destinations[index].clone(),
@@ -1242,7 +1245,7 @@ pub(super) fn push(builder: &mut PlanBuilder, s: &SubCtx) {
             request.insert("lease_targets".into(), string_list(&lease_targets));
         }
         let mut antecedents = s.ctx.arg_antecedents(s.sub_index);
-        if repo_uses_cwd(s.globals) {
+        if repo_uses_cwd(s.globals, s.ctx.nest.path_platform) {
             antecedents.extend(s.ctx.cwd_node);
         }
         let arg = builder.node(

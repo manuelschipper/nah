@@ -243,27 +243,69 @@ fn unknown(reason: MatchReason) -> Match {
 fn truth(value: bool) -> Match {
     if value { yes() } else { Match::NotSatisfied }
 }
-fn and(a: Match, b: Match) -> Match {
+/// Three-valued truth component of [`Match`] without proof/reason payloads.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum MatchKind {
+    Satisfied,
+    NotSatisfied,
+    Indeterminate,
+}
+
+impl Match {
+    const fn kind(&self) -> MatchKind {
+        match self {
+            Self::Satisfied { .. } => MatchKind::Satisfied,
+            Self::NotSatisfied => MatchKind::NotSatisfied,
+            Self::Indeterminate { .. } => MatchKind::Indeterminate,
+        }
+    }
+}
+
+/// Kleene conjunction over [`MatchKind`].
+const fn combine_match_and(a: MatchKind, b: MatchKind) -> MatchKind {
     match (a, b) {
-        (Match::NotSatisfied, _) | (_, Match::NotSatisfied) => Match::NotSatisfied,
-        (
-            Match::Indeterminate {
-                reason: MatchReason::Unbound { mut names },
-            },
-            Match::Indeterminate {
-                reason: MatchReason::Unbound { names: other },
-            },
-        ) => {
-            names.extend(other);
-            names.sort();
-            names.dedup();
-            unknown(MatchReason::Unbound { names })
-        }
-        (a @ Match::Indeterminate { .. }, _) | (_, a @ Match::Indeterminate { .. }) => a,
-        (Match::Satisfied { mut proof }, Match::Satisfied { proof: other }) => {
-            proof.steps.extend(other.steps);
-            Match::Satisfied { proof }
-        }
+        (MatchKind::NotSatisfied, _) | (_, MatchKind::NotSatisfied) => MatchKind::NotSatisfied,
+        (MatchKind::Indeterminate, _) | (_, MatchKind::Indeterminate) => MatchKind::Indeterminate,
+        (MatchKind::Satisfied, MatchKind::Satisfied) => MatchKind::Satisfied,
+    }
+}
+
+/// Kleene disjunction over [`MatchKind`] (existential union).
+const fn combine_match_or(a: MatchKind, b: MatchKind) -> MatchKind {
+    match (a, b) {
+        (MatchKind::Satisfied, _) | (_, MatchKind::Satisfied) => MatchKind::Satisfied,
+        (MatchKind::Indeterminate, _) | (_, MatchKind::Indeterminate) => MatchKind::Indeterminate,
+        (MatchKind::NotSatisfied, MatchKind::NotSatisfied) => MatchKind::NotSatisfied,
+    }
+}
+
+fn and(a: Match, b: Match) -> Match {
+    match combine_match_and(a.kind(), b.kind()) {
+        MatchKind::NotSatisfied => Match::NotSatisfied,
+        MatchKind::Indeterminate => match (a, b) {
+            (
+                Match::Indeterminate {
+                    reason: MatchReason::Unbound { mut names },
+                },
+                Match::Indeterminate {
+                    reason: MatchReason::Unbound { names: other },
+                },
+            ) => {
+                names.extend(other);
+                names.sort();
+                names.dedup();
+                unknown(MatchReason::Unbound { names })
+            }
+            (a @ Match::Indeterminate { .. }, _) | (_, a @ Match::Indeterminate { .. }) => a,
+            _ => unreachable!(),
+        },
+        MatchKind::Satisfied => match (a, b) {
+            (Match::Satisfied { mut proof }, Match::Satisfied { proof: other }) => {
+                proof.steps.extend(other.steps);
+                Match::Satisfied { proof }
+            }
+            _ => unreachable!(),
+        },
     }
 }
 fn step(result: Match, step: ProofStep) -> Match {
@@ -274,3 +316,6 @@ fn step(result: Match, step: ProofStep) -> Match {
         result
     }
 }
+
+#[cfg(kani)]
+mod kani_proofs;

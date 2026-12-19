@@ -62,7 +62,11 @@ fn the_export_names_the_ledger_entries_the_rules_used() {
         .map(nah_proto::decision::GuardAttribution::name)
         .collect::<Vec<_>>();
     assert_eq!(guards, ["secrets/env-files-read", "work/project-delete"]);
-    let message = crate::hook_adapter::block_message(core.reason(), core.policy_attributions());
+    let message = crate::hook_adapter::block_message(
+        core.reason(),
+        core.policy_attributions(),
+        &Default::default(),
+    );
     let knowledge = crate::guard_knowledge::knowledge_for_rule;
     assert!(
         message.contains(knowledge("secrets/env-files-read").next_step.trim()),

@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
 use effinterp_proto::{
-    AttrValue, EffectId, EffectTarget, OccurrenceId, OccurrenceKind, OccurrenceNode, Plan, Port,
+    AttrValue, EffectId, EffectTarget, OccurrenceId, OccurrenceKind, OccurrenceNode, Port,
     ResourceExpr,
 };
 
@@ -17,12 +17,12 @@ use super::Evaluator;
 pub(super) type FlowEndpointCandidates<'a> = Vec<(&'a OccurrenceId, Truth)>;
 
 impl<'a> Evaluator<'a> {
-    /// The plan effect whose occurrence this is.
-    pub(super) fn occurrence_effect(&self, occurrence: &OccurrenceId) -> Option<&'a EffectId> {
-        self.effect_occurrences
-            .iter()
-            .position(|owned| *owned == Some(occurrence))
-            .map(|index| &self.plan.effects[index].id)
+    /// The ID of the plan effect this interaction names as its own.
+    pub(super) fn interaction_effect_id(&self, node: &OccurrenceNode) -> Option<&'a EffectId> {
+        node.occurrence
+            .interaction_effect()
+            .and_then(|effect| self.plan.effects.get(effect.index()))
+            .map(|effect| &effect.id)
     }
 
     /// An occurrence supplies its own modality and condition. Request assurance
@@ -34,6 +34,9 @@ impl<'a> Evaluator<'a> {
         resource: &'t ResourceExpr,
         attributes: &'t BTreeMap<String, AttrValue>,
     ) -> EffectTarget<'t> {
+        let execution = node
+            .execution
+            .and_then(|execution| self.plan.execution_graph.nodes.get(execution.0 as usize));
         EffectTarget {
             operation,
             resource,
@@ -42,13 +45,8 @@ impl<'a> Evaluator<'a> {
             modality: Some(node.modality),
             request_assurance: None,
             condition: Some(&node.condition),
-            execution_assurance: node.execution.and_then(|execution| {
-                self.plan
-                    .execution_graph
-                    .nodes
-                    .get(execution.0 as usize)
-                    .map(|execution| execution.assurance)
-            }),
+            execution_assurance: execution.map(|execution| execution.assurance),
+            process_table: execution.map(|execution| execution.process_table),
         }
     }
 
@@ -65,6 +63,7 @@ impl<'a> Evaluator<'a> {
                     operation,
                     resource,
                     attributes,
+                    ..
                 },
             ) => self.match_selector(
                 selector,
@@ -72,7 +71,7 @@ impl<'a> Evaluator<'a> {
                 node.execution,
                 node.execution
                     .and_then(|execution| self.bindings.get(&execution)),
-                self.occurrence_effect(&node.id),
+                self.interaction_effect_id(node),
             ),
             (Endpoint::Value(text), OccurrenceKind::Value { value }) => {
                 Ok(text.matches(&render::rendered_resource(value)).into())
@@ -202,61 +201,4 @@ impl<'a> Evaluator<'a> {
         }
         Ok(out)
     }
-}
-
-/// Pairs each effect with its first matching, unclaimed occurrence in graph order.
-pub(super) fn pair_effect_occurrences(plan: &Plan) -> Vec<Option<&OccurrenceId>> {
-    // Interactions by execution and operation, in graph order, so each
-    // effect searches only the occurrences that could own it: each one
-    // unclaimed, and where it starts, past the claimed ones before the first
-    // unclaimed. Effects usually come in their occurrences' order, so a
-    // command that deletes thousands of listed files searches past none.
-    let mut interactions: BTreeMap<_, (usize, Vec<(&OccurrenceNode, bool)>)> = BTreeMap::new();
-    for node in plan.causality.graph.iter().flat_map(|graph| &graph.nodes) {
-        if let (Some(execution), OccurrenceKind::ResourceInteraction { operation, .. }) =
-            (node.execution, &node.occurrence)
-        {
-            interactions
-                .entry((execution, operation.0.as_str()))
-                .or_default()
-                .1
-                .push((node, false));
-        }
-    }
-    plan.effects
-        .iter()
-        .map(|effect| {
-            let (unclaimed, nodes) =
-                interactions.get_mut(&(effect.execution, effect.operation.0.as_str()))?;
-            let index = (*unclaimed..nodes.len()).find(|index| {
-                let (node, claimed) = nodes[*index];
-                !claimed && occurrence_owns_effect(node, effect)
-            })?;
-            let (node, claimed) = &mut nodes[index];
-            *claimed = true;
-            let node: &OccurrenceNode = node;
-            while nodes.get(*unclaimed).is_some_and(|(_, claimed)| *claimed) {
-                *unclaimed += 1;
-            }
-            Some(&node.id)
-        })
-        .collect()
-}
-
-fn occurrence_owns_effect(node: &OccurrenceNode, effect: &effinterp_proto::Effect) -> bool {
-    node.execution == Some(effect.execution)
-        && node.realm == effect.realm
-        && node.modality == effect.modality
-        && node.condition == effect.condition
-        && node.provenance == effect.provenance
-        && matches!(
-            &node.occurrence,
-            OccurrenceKind::ResourceInteraction {
-                operation,
-                resource,
-                attributes,
-            } if operation == &effect.operation
-                && resource == &effect.resource
-                && attributes == &effect.attributes
-        )
 }

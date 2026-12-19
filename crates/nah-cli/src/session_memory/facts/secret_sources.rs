@@ -1,25 +1,37 @@
 use nah_proto::effect_annotation::{EffectAnnotation, PathLabel};
-use nah_proto::effinterp_proto::{Effect, ResourceExpr, ResourceIdentity};
+use nah_proto::effinterp_proto::{Effect, ResourceExpr, ResourceIdentity, ResourcePattern};
 use nah_proto::labels::Sensitivity;
+use nah_proto::labels::credential_name::is_credential_shaped_name;
 
 use super::{CallFacts, MIN_SECRET_VALUE_BYTES, World};
 
 impl CallFacts {
-    /// An environment read with a wildcard records a secret source without
-    /// recording any variable value.
+    /// Records an environment read that may disclose a credential, along with
+    /// each named credential variable's value when long enough to track. A
+    /// pattern read records a secret source without recording any variable
+    /// value.
     pub(super) fn record_secret_environment_read(
         &mut self,
         index: usize,
         effect: &Effect,
         world: &dyn World,
     ) {
-        if let Some(name) = secret_environment(&effect.resource) {
+        let mut discloses_secret = false;
+        let mut secret_names = Vec::new();
+        collect_secret_environment_names(
+            &effect.resource,
+            &mut discloses_secret,
+            &mut secret_names,
+        );
+        if discloses_secret {
             self.secret_sources.push(index);
-            if name != "*"
-                && let Some(value) = world.env(&name)
-                && value.len() >= MIN_SECRET_VALUE_BYTES
-            {
-                self.secret_values.push(value);
+            for name in secret_names {
+                if let Some(value) = world.env(name)
+                    && value.len() >= MIN_SECRET_VALUE_BYTES
+                    && !self.secret_values.contains(&value)
+                {
+                    self.secret_values.push(value);
+                }
             }
         }
     }
@@ -33,26 +45,40 @@ pub(super) fn reads_secret_file(annotation: Option<&EffectAnnotation>) -> bool {
         Some(Some(PathLabel::Resolved {
             sensitivity: Sensitivity::EnvironmentSecret
                 | Sensitivity::CredentialSecret
-                | Sensitivity::KeyMaterial,
+                | Sensitivity::KeyMaterial
+                | Sensitivity::NahSigningKey,
             ..
         }))
     )
 }
 
-/// The variable an environment read can disclose a credential through: `*`
-/// for every variable, or a name that says it holds one.
-fn secret_environment(resource: &ResourceExpr) -> Option<String> {
+/// Collects credential-shaped environment variable names from `resource` using
+/// the shared credential-name classifier, and marks `discloses_secret` when the
+/// read reaches a credential variable or a pattern over the environment.
+fn collect_secret_environment_names<'a>(
+    resource: &'a ResourceExpr,
+    discloses_secret: &mut bool,
+    secret_names: &mut Vec<&'a str>,
+) {
     match resource {
         ResourceExpr::Concrete {
             identity: ResourceIdentity::EnvironmentVariable { name },
-        } => {
-            let upper = name.to_ascii_uppercase();
-            ["KEY", "TOKEN", "SECRET", "PASSWORD", "PASSWD", "CREDENTIAL"]
-                .iter()
-                .any(|word| upper.contains(word))
-                .then(|| name.clone())
+        } if is_credential_shaped_name(name) => {
+            *discloses_secret = true;
+            if !secret_names.contains(&name.as_str()) {
+                secret_names.push(name);
+            }
         }
-        ResourceExpr::Pattern { .. } => Some("*".into()),
-        _ => None,
+        ResourceExpr::Pattern {
+            pattern: ResourcePattern::EnvironmentVariable { .. },
+        } => {
+            *discloses_secret = true;
+        }
+        ResourceExpr::Union { alternatives } => {
+            for alternative in alternatives {
+                collect_secret_environment_names(alternative, discloses_secret, secret_names);
+            }
+        }
+        _ => {}
     }
 }

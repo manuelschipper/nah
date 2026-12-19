@@ -2,8 +2,8 @@ use super::attributes::{check_attribute_digests, redact_attributes};
 use super::{RedactedRealm, RedactedValidationError, ResourceShape, redact_condition};
 use crate::{
     AttrValue, BoundaryReason, CausalCardinality, CausalEdge, Causality, Condition, CoverageClaim,
-    ExecutionNodeRef, Modality, OccurrenceId, OccurrenceKind, OccurrenceNode, Operation, Port,
-    ProvenanceRef,
+    EffectRef, ExecutionNodeRef, Modality, OccurrenceId, OccurrenceKind, OccurrenceNode, Operation,
+    Port, ProvenanceRef,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -18,6 +18,7 @@ pub enum RedactedOccurrenceKind {
         port: Port,
     },
     ResourceInteraction {
+        effect: EffectRef,
         operation: Operation,
         resource: ResourceShape,
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -38,10 +39,12 @@ impl RedactedOccurrenceKind {
             },
             OccurrenceKind::Port { port } => Self::Port { port: port.clone() },
             OccurrenceKind::ResourceInteraction {
+                effect,
                 operation,
                 resource,
                 attributes,
             } => Self::ResourceInteraction {
+                effect: *effect,
                 operation: operation.clone(),
                 resource: ResourceShape::from(resource),
                 attributes: redact_attributes(attributes),

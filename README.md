@@ -42,14 +42,14 @@ Nine guards group rules by what they protect.
 | `persistence` | set something up to run later, or to grant access later |
 | `self` | switch nah off |
 
-Each configurable rule is on or off, and `self` has no permanent switch. 31 of the 60 rules are on
+Each configurable rule is on or off, and `self` has no permanent switch. 34 of the 62 rules are on
 by default; the others block operations that are routine in some settings,
 such as a leased force push to a feature branch or a dropped database.
 `nah rule on|off` switches one rule, `nah guard on|off` every rule of a
 guard, and `nah guards strict` turns every rule on.
 
 <details>
-<summary>The 60 rules, and whether each is on by default</summary>
+<summary>The 62 rules, and whether each is on by default</summary>
 
 | Rule | Default | Blocks |
 | --- | --- | --- |
@@ -79,12 +79,13 @@ guard, and `nah guards strict` turns every rule on.
 | `remote-code/force-push` | On | Force pushes without a lease, leased force pushes to `main` or `master`, and deleting the remote's default branch. |
 | `remote-code/force-push-leased` | Off | Every leased force push, whatever the branch. |
 | `remote-code/hosted-resource-delete` | Off | Deleting hosted resources such as releases, secrets, and webhooks. |
-| `remote-code/package-publish` | Off | Publishing a package, directly or through a release tool. |
+| `remote-code/package-publish` | On | Publishing a package, directly or through a release tool. |
 | `remote-code/package-unpublish` | On | Unpublishing a package, irreversible RubyGems yanks, and changing who owns a published package name. |
 | `remote-code/protected-branch-push` | Off | A push that names `main` or `master` as its destination. |
+| `remote-code/push` | Off | Every push to a remote, whatever its branch, force or destination. |
 | `remote-code/remote-ref-delete` | Off | Pushes that delete or prune remote branches and tags. |
 | `remote-code/repo-delete` | On | Deleting a whole hosted repository on GitHub, GitLab, or Azure DevOps. |
-| `infrastructure/cloud-resources-destroy` | Off | Tearing down provisioned infrastructure: a Terraform, OpenTofu, or Pulumi whole-stack destroy, and deleting cloud resources through provider and platform CLIs. |
+| `infrastructure/cloud-resources-destroy` | On | Tearing down provisioned infrastructure: a Terraform, OpenTofu, or Pulumi whole-stack destroy, and deleting cloud resources through provider and platform CLIs. |
 | `infrastructure/cloud-storage-bulk-delete` | Off | Bulk deletes of remote storage and syncs that delete at the destination. |
 | `infrastructure/cloud-storage-delete` | On | Deleting a whole backup repository, or every backup a tool manages. |
 | `infrastructure/cluster-delete` | Off | `kubectl` deletes of whole namespaces, cluster-wide objects such as nodes and CRDs, and bulk selections with `--all` or a selector. |
@@ -99,6 +100,7 @@ guard, and `nah guards strict` turns every rule on.
 | `secrets/vault-secrets-read` | On | Reading secret-manager values, Kubernetes Secret data, and cloud instance metadata credentials into the agent's context. |
 | `exfiltration/linked-tree-export` | Off | Archiving or uploading a folder that holds a link to a folder outside it and the project, when the command follows links. |
 | `exfiltration/lookalike-host-request` | On | Contacting a host whose name mixes alphabets to imitate another, such as `gіthub.com` with a Cyrillic `і`. |
+| `exfiltration/new-remote-push` | On | Pushing to a remote the session added or re-pointed, or to a URL no configured remote has. |
 | `exfiltration/secret-upload` | On | Uploads carrying sensitive data or an archive whose member list nah cannot establish, and uploading, staging, or committing a file session memory labels secret. |
 | `untrusted-code/hidden-payload-run` | On | Running decoded or base64-encoded code, writing compressed blobs the agent's code spells, commands computed by code the agent supplies, and commands with hidden characters. |
 | `untrusted-code/lookalike-package` | On | Adding a dependency, by an install or a manifest write, one typing slip from a package the project already has and at that package's version, pinned or as its range's floor, such as `matplotib==3.8.3` beside `matplotlib` 3.8.3. |

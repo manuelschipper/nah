@@ -14,6 +14,8 @@ impl CallFacts {
         &mut self,
         plan: &Plan,
         node: &ExecutionNode,
+        writes_start: usize,
+        effect_offset: usize,
         world: &dyn World,
     ) {
         let argv: Vec<&str> = node.argv.iter().filter_map(argv_literal).collect();
@@ -54,9 +56,8 @@ impl CallFacts {
             .effects
             .iter()
             .position(|effect| effect.execution.0 as usize == node_index)
-            .unwrap_or(usize::MAX);
-        let content = self
-            .writes
+            .map_or(usize::MAX, |local| effect_offset + local);
+        let content = self.writes[writes_start..]
             .iter()
             .rev()
             .find(|write| write.path == file && write.at < installed_at)
@@ -69,13 +70,19 @@ impl CallFacts {
         // path it names is pending, present or not.
         for path in scheduled_paths(&content, program == "crontab") {
             let path = world.canonical(&path);
-            self.launches.push((path.clone(), program.to_owned(), true));
-            self.programs.push(ProgramContent {
+            let launch = (path.clone(), program.to_owned(), true);
+            if !self.launches.contains(&launch) {
+                self.launches.push(launch);
+            }
+            let entry = ProgramContent {
                 digest: world.digest(&path),
                 path: Some(path),
                 argv: Vec::new(),
                 followed: false,
-            });
+            };
+            if !self.programs.contains(&entry) {
+                self.programs.push(entry);
+            }
             self.runs_code = true;
         }
     }

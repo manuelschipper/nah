@@ -6,7 +6,7 @@ use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::process::{Command, Stdio};
 
-use nah_proto::decision::{DecisionOutput, Verdict};
+use nah_proto::decision::Verdict;
 use serde_json::json;
 
 use support::repo;
@@ -65,7 +65,7 @@ fn decide_writes_a_redacted_log_which_drives_why_and_log() {
 
     let decided = nah(&root, &["decide"], Some(&payload));
     assert!(decided.status.code().is_some(), "{decided:?}");
-    let output: DecisionOutput = serde_json::from_slice(&decided.stdout).unwrap();
+    let output: support::DecideReply = serde_json::from_slice(&decided.stdout).unwrap();
     let log_path = &root.join(".nah/audit.jsonl");
     let bytes = std::fs::read_to_string(log_path).unwrap();
     assert!(!bytes.contains("ordinary-planted-value"));
@@ -149,7 +149,7 @@ fn blocked_log_lists_the_last_blocks_independently() {
         })
         .to_string();
         let output = nah(&root, &["decide"], Some(&payload));
-        serde_json::from_slice::<DecisionOutput>(&output.stdout).unwrap()
+        serde_json::from_slice::<support::DecideReply>(&output.stdout).unwrap()
     };
 
     let old_block = decide("rm -rf /");
@@ -282,11 +282,6 @@ fn adapters_record_the_runtime_and_wiring_that_decided_and_decide_records_none()
     assert!(listed.status.success(), "{listed:?}");
     let listed = String::from_utf8(listed.stdout).unwrap();
     // An inert echo states no effect, so the masked command is all the row has.
-    let codex_tool = if cfg!(windows) {
-        "CodexWindowsShell"
-    } else {
-        "Bash [redacted]"
-    };
     let columns = records
         .iter()
         .zip(runtimes)
@@ -303,8 +298,7 @@ fn adapters_record_the_runtime_and_wiring_that_decided_and_decide_records_none()
             assert!(rest.starts_with("  "), "{row}");
             let description = rest.trim_start();
             let command = match runtime {
-                "codex" => codex_tool,
-                "claude" | "unknown" => "Bash [redacted]",
+                "claude" | "codex" | "unknown" => "Bash [redacted]",
                 _ => record["command"].as_str().unwrap(),
             };
             assert!(description.starts_with(command), "{row}");
@@ -349,7 +343,7 @@ fn why_reports_a_missing_record_and_reads_past_an_invalid_one() {
     let payload =
         json!({"v": 1, "tool": "Bash", "input": {"command": "echo hello"}, "cwd": project})
             .to_string();
-    let decided: DecisionOutput =
+    let decided: support::DecideReply =
         serde_json::from_slice(&nah(&root, &["decide"], Some(&payload)).stdout).unwrap();
     let audit = root.join(".nah/audit.jsonl");
     OpenOptions::new()
@@ -367,8 +361,8 @@ fn why_reports_a_missing_record_and_reads_past_an_invalid_one() {
     assert_eq!(std::fs::read(&audit).unwrap(), original);
 }
 
-/// Runs Claude Code's hook on `command` and returns its system message.
-fn claude_hook_system_message(
+/// Returns stderr from a Claude Code hook call that delegates with empty stdout.
+fn claude_delegate_stderr(
     home: &std::path::Path,
     project: &std::path::Path,
     command: &str,
@@ -383,18 +377,12 @@ fn claude_hook_system_message(
     .to_string();
     let output = nah(home, &["hook", "claude", "run"], Some(&payload));
     assert!(output.status.success(), "{output:?}");
-    let reply: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    reply["systemMessage"].as_str().unwrap().to_owned()
-}
-
-/// The decision ID a message sends the reader to `nah why` with.
-fn named_decision_id(message: &str) -> Option<&str> {
-    let (_, rest) = message.split_once("`nah why ")?;
-    rest.split('`').next()
+    assert!(output.stdout.is_empty(), "{output:?}");
+    String::from_utf8(output.stderr).unwrap()
 }
 
 #[test]
-fn a_delegated_failure_names_only_an_id_nah_why_resolves() {
+fn logged_delegated_failures_are_silent_and_resolve_after_compaction() {
     let temp = tempfile::tempdir().unwrap();
     let root = support::test_temp_path(temp.path());
     let project = repo(&root);
@@ -404,8 +392,13 @@ fn a_delegated_failure_names_only_an_id_nah_why_resolves() {
     std::fs::write(config.join("built-ins.json"), "not-json").unwrap();
     let audit = config.join("audit.jsonl");
 
-    let first = claude_hook_system_message(&root, &project, "echo first");
-    let first = named_decision_id(&first).expect(&first).to_owned();
+    let latest_id = || {
+        let log = std::fs::read_to_string(&audit).unwrap();
+        let row: serde_json::Value = serde_json::from_str(log.lines().last().unwrap()).unwrap();
+        row["envelope"]["id"].as_str().unwrap().to_owned()
+    };
+    assert!(claude_delegate_stderr(&root, &project, "echo first").is_empty());
+    let first = latest_id();
     let why = nah(&root, &["why", &first], None);
     assert!(why.status.success(), "{why:?}");
 
@@ -421,26 +414,20 @@ fn a_delegated_failure_names_only_an_id_nah_why_resolves() {
         log.push_str(&line);
     }
     std::fs::write(&audit, log).unwrap();
-    let second = claude_hook_system_message(&root, &project, "echo second");
-    let second = named_decision_id(&second).expect(&second).to_owned();
+    assert!(claude_delegate_stderr(&root, &project, "echo second").is_empty());
+    let second = latest_id();
     assert!(!std::fs::read_to_string(&audit).unwrap().contains(&first));
     for id in [&first, &second] {
         let why = nah(&root, &["why", id], None);
         assert!(why.status.success(), "{id}: {why:?}");
     }
 
-    // A log another writer holds past the append's wait records nothing,
-    // so the message names no ID.
+    // A log another writer holds past the append's wait produces a diagnostic.
     let held = File::open(&audit).unwrap();
     File::lock(&held).unwrap();
-    let unrecorded = claude_hook_system_message(&root, &project, "echo third");
+    let unrecorded = claude_delegate_stderr(&root, &project, "echo third");
     File::unlock(&held).unwrap();
-    assert!(
-        unrecorded.contains("could not finish safety evaluation"),
-        "{unrecorded}"
-    );
-    assert_eq!(named_decision_id(&unrecorded), None, "{unrecorded}");
-    assert!(!unrecorded.contains("nah log"), "{unrecorded}");
+    assert_eq!(unrecorded.trim_end(), "nah: delegated call not recorded");
 }
 
 #[test]
@@ -455,7 +442,7 @@ fn log_archives_unreadable_input_and_lists_the_readable_records() {
         "cwd": project,
     })
     .to_string();
-    let first: DecisionOutput =
+    let first: support::DecideReply =
         serde_json::from_slice(&nah(&root, &["decide"], Some(&payload)).stdout).unwrap();
     let audit = root.join(".nah/audit.jsonl");
     OpenOptions::new()
@@ -464,7 +451,7 @@ fn log_archives_unreadable_input_and_lists_the_readable_records() {
         .unwrap()
         .write_all(b"not-json\n")
         .unwrap();
-    let latest: DecisionOutput =
+    let latest: support::DecideReply =
         serde_json::from_slice(&nah(&root, &["decide"], Some(&payload)).stdout).unwrap();
     let original = std::fs::read(&audit).unwrap();
 
@@ -605,7 +592,7 @@ fn audit_failure_never_changes_the_policy_verdict() {
 
     let decided = nah(&root, &["decide"], Some(&payload));
     assert_eq!(decided.status.code(), Some(1), "{decided:?}");
-    let output: DecisionOutput = serde_json::from_slice(&decided.stdout).unwrap();
+    let output: support::DecideReply = serde_json::from_slice(&decided.stdout).unwrap();
     assert_eq!(output.verdict(), Verdict::Block);
     let stderr = String::from_utf8(decided.stderr).unwrap();
     assert!(stderr.contains("audit failed: audit-io-failed"));
@@ -847,7 +834,8 @@ fn concurrent_first_decisions_each_write_a_normal_audit_row() {
                         !String::from_utf8_lossy(&output.stderr).contains("audit failed"),
                         "{output:?}"
                     );
-                    let decision: DecisionOutput = serde_json::from_slice(&output.stdout).unwrap();
+                    let decision: support::DecideReply =
+                        serde_json::from_slice(&output.stdout).unwrap();
                     decision.id().to_owned()
                 })
                 .collect::<Vec<_>>()
@@ -903,7 +891,7 @@ fn audit_lock_contention_never_stalls_a_decision() {
     let decided = nah(&root, &["decide"], Some(&payload));
 
     assert_eq!(decided.status.code(), Some(1), "{decided:?}");
-    let output: DecisionOutput = serde_json::from_slice(&decided.stdout).unwrap();
+    let output: support::DecideReply = serde_json::from_slice(&decided.stdout).unwrap();
     assert_eq!(output.verdict(), Verdict::Block);
     let stderr = String::from_utf8(decided.stderr).unwrap();
     assert!(stderr.contains("audit failed: audit-lock-contended"));

@@ -7,7 +7,7 @@
 //! behaves as an unreadable file does live; the replay reports it as
 //! unobserved.
 
-use nah_observe::session_reads;
+use nah_observe::session_reads::{self, SessionReadWait};
 use std::collections::BTreeSet;
 use std::time::Instant;
 
@@ -61,7 +61,28 @@ pub(crate) trait World {
 
 /// The live host, used only on the bounded session-memory worker.
 pub(crate) struct Live {
-    pub(crate) deadline: Instant,
+    deadline: Instant,
+    /// How long each subprocess a read starts may run.
+    subprocess_wait: SessionReadWait,
+}
+
+impl Live {
+    /// The live host until `deadline`. A debug hook a test harness runs on
+    /// a loaded host (`crate::pipeline::loaded_test_host`) gives each
+    /// subprocess `nah_observe::TEST_GIT_TIMEOUT`, as the decision's own Git
+    /// calls get, so load cannot turn an answer such as the running
+    /// processes into "unknown".
+    pub(crate) fn until(deadline: Instant) -> Self {
+        let subprocess_wait = SessionReadWait::until(deadline);
+        Self {
+            deadline,
+            subprocess_wait: if crate::pipeline::loaded_test_host() {
+                subprocess_wait.with_per_spawn(nah_observe::TEST_GIT_TIMEOUT)
+            } else {
+                subprocess_wait
+            },
+        }
+    }
 }
 
 impl World for Live {
@@ -104,11 +125,11 @@ impl World for Live {
     }
 
     fn git_check_ignore(&self, folder: &str, path: &str) -> Option<bool> {
-        session_reads::git_check_ignore(folder, path, self.deadline)
+        session_reads::git_check_ignore(folder, path, self.subprocess_wait)
     }
 
     fn git_tracked(&self, worktree: &str, path: &str) -> Option<bool> {
-        session_reads::git_tracked(worktree, path, self.deadline)
+        session_reads::git_tracked(worktree, path, self.subprocess_wait)
     }
 
     fn index_holds_label(
@@ -118,14 +139,14 @@ impl World for Live {
         label_digests: &BTreeSet<String>,
     ) -> bool {
         !self.expired()
-            && session_reads::index_holds_label(worktree, path, label_digests, self.deadline)
+            && session_reads::index_holds_label(worktree, path, label_digests, self.subprocess_wait)
     }
 
     fn running_commands(&self) -> Option<String> {
-        session_reads::running_commands(self.deadline)
+        session_reads::running_commands(self.subprocess_wait)
     }
 
     fn crontab(&self) -> Option<String> {
-        session_reads::crontab(self.deadline)
+        session_reads::crontab(self.subprocess_wait)
     }
 }

@@ -158,6 +158,12 @@ pub(super) fn model_systemctl(builder: &mut PlanBuilder, ctx: &InvocationCtx, no
         _ => None,
     });
     if let Some(realm) = realm {
+        // A machine systemd-nspawn runs shares this kernel; `--host`
+        // reaches another machine's.
+        let process_table = match realm {
+            effinterp_proto::ExecutionRealm::Container { .. } => builder.current_process_table(),
+            _ => effinterp_proto::ProcessTable::entering(&realm, builder.current_process_table()),
+        };
         let words = ctx
             .argv
             .iter()
@@ -170,7 +176,8 @@ pub(super) fn model_systemctl(builder: &mut PlanBuilder, ctx: &InvocationCtx, no
             Transition::exec(words.iter().map(word_resource).collect(), words.clone())
                 .stdin(ctx.stdin)
                 .kind(effinterp_proto::ExecutionEdgeKind::ContainerRealm)
-                .realm(realm),
+                .realm(realm)
+                .process_table(process_table),
             &[node],
             ctx.depth,
         );

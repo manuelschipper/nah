@@ -12,7 +12,6 @@ use super::hook_paths::{
 };
 use super::javascript_bridge::{
     javascript_decision_bridge, javascript_hook_program, javascript_report_bridge,
-    unrecorded_delegated_failure_message,
 };
 use super::runtime::previous_hook_programs;
 use super::{RuntimeHookInspection, RuntimeHookStatus, RuntimeMutation};
@@ -228,11 +227,7 @@ fn opencode_plugin_source(executable: &Path, policy: FailurePolicy) -> Result<St
             .expect("a string serializes");
         format!("throw new Error({message});")
     } else {
-        let message = unrecorded_delegated_failure_message();
-        format!(
-            r#"await tell(event.sessionID, {message});
-        return;"#
-        )
+        "reportUnrecordedDelegate(); return;".to_owned()
     };
     Ok(format!(
         r#"{MARKER}
@@ -266,7 +261,6 @@ export default {{
         {failure}
       }}
       if (result.block) throw new Error(result.reason);
-      if (result.evaluation_failed) await tell(event.sessionID, result.reason);
       if (typeof result.note === "string") await tell(event.sessionID, result.note);
     }});
     // OpenCode treats a failed `execute.after` as a defect, so nothing here

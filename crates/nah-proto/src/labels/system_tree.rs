@@ -123,9 +123,13 @@ pub fn selects_root_or_system_tree(target: &str, identity: impl Into<PathIdentit
 /// The Windows system trees below a drive root. `PROGRA~1` to
 /// `PROGRA~3` are the short names NTFS gives the three program trees. Which
 /// tree each one names depends on the order the volume created them, so all
-/// three count.
-const WINDOWS_SYSTEM_TREES: [&str; 7] = [
+/// three count. `System32` and `SysWOW64` hold the system's programs and
+/// libraries, the Windows counterparts of `/usr/bin` and `/usr/sbin`, so they
+/// are trees of their own as those are.
+const WINDOWS_SYSTEM_TREES: [&str; 9] = [
     "/Windows",
+    "/Windows/System32",
+    "/Windows/SysWOW64",
     "/Program Files",
     "/Program Files (x86)",
     "/ProgramData",

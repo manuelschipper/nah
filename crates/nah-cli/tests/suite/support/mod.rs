@@ -10,6 +10,7 @@ use std::process::{Command, Stdio};
 
 use nah_cli::DecisionResult;
 use nah_proto::ctx::{AbsolutePath, Ctx, GuardSettings, Platform, RuleSwitch, SchemaVersion};
+use nah_proto::decision::{CheckFailure, Verdict};
 use nah_proto::effects::{
     EffectCall, EffectFact, EffectResource, FactPayload, FilesystemOperation, Knowledge,
 };
@@ -18,12 +19,61 @@ use nah_proto::observation::{
     ObservationValue, Observed,
 };
 use nah_proto::tool::ToolCallInput;
+use serde::Deserialize;
 
 #[cfg(unix)]
 #[path = "../../../../test-support/executable.rs"]
 mod executable;
 #[cfg(unix)]
 pub(crate) use executable::write_test_executable;
+
+/// What `nah decide` printed, read as an outside tool reads the contract:
+/// unknown fields are ignored and codes are open strings.
+#[derive(Debug, Deserialize)]
+pub struct DecideReply {
+    verdict: Verdict,
+    reason: String,
+    cause: Option<String>,
+    rules: Vec<DecideReplyRule>,
+    failures: Vec<CheckFailure>,
+    nap: serde_json::Value,
+    id: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct DecideReplyRule {
+    pub id: String,
+}
+
+impl DecideReply {
+    pub fn verdict(&self) -> Verdict {
+        self.verdict
+    }
+
+    pub fn reason(&self) -> &str {
+        &self.reason
+    }
+
+    pub fn cause(&self) -> Option<&str> {
+        self.cause.as_deref()
+    }
+
+    pub fn rules(&self) -> &[DecideReplyRule] {
+        &self.rules
+    }
+
+    pub fn failures(&self) -> &[CheckFailure] {
+        &self.failures
+    }
+
+    pub fn nap(&self) -> &serde_json::Value {
+        &self.nap
+    }
+
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+}
 
 /// Gives an operator command terminal stdin and stdout while preserving its
 /// output for assertions. Machine-facing calls keep using pipes.
@@ -275,8 +325,12 @@ pub(crate) fn nah(
         })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    if matches!(args, ["guard" | "rule", "off", ..] | ["guards", "reset"])
-        && !args.contains(&"--help")
+    if matches!(
+        args,
+        ["guard" | "rule", "off", ..]
+            | ["rule", "advice", "set" | "clear", ..]
+            | ["guards", "reset"]
+    ) && !args.contains(&"--help")
     {
         return operator_output(&mut command);
     }

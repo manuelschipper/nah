@@ -1,16 +1,8 @@
 //! Shared subprocess bridges for JavaScript runtime plugins: the decision
 //! before a call and the report after it.
 
-use crate::hook_adapter::{DELEGATED_FAILURE, delegated_failure_message};
+use crate::records::UNRECORDED_DELEGATE_DIAGNOSTIC;
 use crate::runtime::FailurePolicy;
-
-/// The warning a plugin shows, as a JavaScript string literal, when its
-/// `nah` process died or timed out under the delegate policy: Nah recorded
-/// no decision, so it names no ID to look up.
-pub(super) fn unrecorded_delegated_failure_message() -> String {
-    serde_json::to_string(&delegated_failure_message(DELEGATED_FAILURE, None))
-        .expect("a string serializes")
-}
 
 /// The executable named in Nah's generated plugin source. Call only after
 /// checking that the file belongs to Nah, not on arbitrary JavaScript.
@@ -34,11 +26,18 @@ pub(super) fn javascript_decision_bridge(
     } else {
         ""
     };
+    let diagnostic =
+        serde_json::to_string(UNRECORDED_DELEGATE_DIAGNOSTIC).expect("a string serializes");
     format!(
         r#"const nahExecutable = {executable};
 const maxOutputBytes = 65536;
+const unrecordedDelegateDiagnostic = {diagnostic};
 
-function decide(input) {{
+function reportUnrecordedDelegate() {{
+  process.stderr.write(unrecordedDelegateDiagnostic + "\n");
+}}
+
+function decide(input, signal) {{
   return new Promise((resolve, reject) => {{
     const child = spawn(nahExecutable, ["hook", "{runtime}", "run"{failure_arg}], {{
       stdio: ["pipe", "pipe", "pipe"],
@@ -47,7 +46,10 @@ function decide(input) {{
     let stderr = "";
     let settled = false;
     let timer;
-    const cleanup = () => clearTimeout(timer);
+    const cleanup = () => {{
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", abort);
+    }};
     const fail = (error) => {{
       if (settled) return;
       settled = true;
@@ -62,8 +64,12 @@ function decide(input) {{
       }}
       return next;
     }};
+    const abort = () => fail(new Error("nah decision cancelled"));
     timer = setTimeout(() => fail(new Error("nah decision timed out")), 5000);
     child.on("error", fail);
+    child.stdin.on("error", fail);
+    if (signal?.aborted) return abort();
+    signal?.addEventListener("abort", abort, {{ once: true }});
     child.stdout.on("data", (chunk) => {{ stdout = append(stdout, chunk); }});
     child.stderr.on("data", (chunk) => {{ stderr = append(stderr, chunk); }});
     child.on("close", (code) => {{
@@ -75,13 +81,16 @@ function decide(input) {{
         const result = JSON.parse(stdout);
         if (typeof result.block !== "boolean") throw new Error("invalid nah decision");
         if (typeof result.evaluation_failed !== "boolean") throw new Error("invalid nah failure state");
-        if ((result.block || result.evaluation_failed) && typeof result.reason !== "string") throw new Error("invalid nah reason");
+        if (result.block && typeof result.reason !== "string") throw new Error("invalid nah reason");
+        // Relay the fixed diagnostic without exposing arbitrary child stderr.
+        if (!result.block && stderr.split(/\r?\n/).includes(unrecordedDelegateDiagnostic)) {{
+          reportUnrecordedDelegate();
+        }}
         resolve(result);
       }} catch (error) {{
         reject(error);
       }}
     }});
-    child.stdin.on("error", fail);
     child.stdin.end(JSON.stringify(input));
   }});
 }}

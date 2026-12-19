@@ -124,9 +124,9 @@ impl CommandModel for AzCommandModel {
             builder,
             ctx,
             model_node,
-            cloud_resource_delete_resolved(ctx.argv),
+            cloud_resource_delete_resolved(ctx.argv, ctx.os_dialect(builder)),
         );
-        if let Some(delete) = cloud_resource_delete(ctx.argv) {
+        if let Some(delete) = cloud_resource_delete(ctx.argv, ctx.os_dialect(builder)) {
             if delete.provider == AZURE_DEVOPS {
                 azure_devops_delete(builder, ctx, model_node, &delete);
             } else {

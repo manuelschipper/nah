@@ -85,6 +85,35 @@ fn grants_owner_access(mode: u32, directories: bool) -> bool {
     mode & 0o600 == 0o600 && (!directories || mode & 0o100 != 0)
 }
 
+fn octal_action_keeps(operator: u8, mode: u32, directories: bool) -> bool {
+    match operator {
+        b'+' => true,
+        b'-' => mode & 0o600 == 0 && (!directories || mode & 0o100 == 0),
+        b'=' => grants_owner_access(mode, directories),
+        _ => false,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn symbolic_action_keeps(
+    who_empty: bool,
+    owner: bool,
+    operator: u8,
+    copied: bool,
+    has_r: bool,
+    has_w: bool,
+    has_search: bool,
+    directories: bool,
+) -> bool {
+    match operator {
+        b'+' => true,
+        _ if !owner => true,
+        b'-' => !(copied || has_r || has_w || (directories && has_search)),
+        b'=' => !copied && !who_empty && has_r && has_w && (!directories || has_search),
+        _ => false,
+    }
+}
+
 fn clause_keeps(clause: &str, directories: bool) -> bool {
     let classes = clause.len() - clause.trim_start_matches(['u', 'g', 'o', 'a']).len();
     let (who, mut actions) = clause.split_at(classes);
@@ -103,13 +132,7 @@ fn clause_keeps(clause: &str, directories: bool) -> bool {
         if who.is_empty()
             && let Some(mode) = octal_mode(permissions)
         {
-            let kept = match operator {
-                b'+' => true,
-                b'-' => mode & 0o600 == 0 && (!directories || mode & 0o100 == 0),
-                b'=' => grants_owner_access(mode, directories),
-                _ => false,
-            };
-            if !kept {
+            if !octal_action_keeps(operator, mode, directories) {
                 return false;
             }
             continue;
@@ -118,21 +141,16 @@ fn clause_keeps(clause: &str, directories: bool) -> bool {
         if !copied && !permissions.chars().all(|c| "rwxXst".contains(c)) {
             return false;
         }
-        let search = permissions.contains(['x', 'X']);
-        let kept = match operator {
-            b'+' => true,
-            _ if !owner => true,
-            b'-' => !(copied || permissions.contains(['r', 'w']) || directories && search),
-            b'=' => {
-                !copied
-                    && !who.is_empty()
-                    && permissions.contains('r')
-                    && permissions.contains('w')
-                    && (!directories || search)
-            }
-            _ => false,
-        };
-        if !kept {
+        if !symbolic_action_keeps(
+            who.is_empty(),
+            owner,
+            operator,
+            copied,
+            permissions.contains('r'),
+            permissions.contains('w'),
+            permissions.contains(['x', 'X']),
+            directories,
+        ) {
             return false;
         }
     }
@@ -156,6 +174,48 @@ pub fn chmod_grants_read_to_others(spec: &str) -> bool {
         permissions.contains('r')
     })
     .is_some_and(|read| read[1] == Some(true) || read[2] == Some(true))
+}
+
+fn apply_octal_permission_step(
+    mut bits: [Option<bool>; 3],
+    masks: [u32; 3],
+    operator: u8,
+    mode: u32,
+) -> [Option<bool>; 3] {
+    for (state, bit) in bits.iter_mut().zip(masks) {
+        let set = mode & bit != 0;
+        match operator {
+            b'+' if set => *state = Some(true),
+            b'-' if set => *state = Some(false),
+            b'=' => *state = Some(set),
+            _ => {}
+        }
+    }
+    bits
+}
+
+fn apply_symbolic_permission_step(
+    mut bits: [Option<bool>; 3],
+    who_empty: bool,
+    named: [bool; 3],
+    operator: u8,
+    given: Option<bool>,
+) -> [Option<bool>; 3] {
+    for (state, named) in bits.iter_mut().zip(named) {
+        *state = match (operator, given) {
+            // A clause that names other classes leaves this one.
+            _ if !who_empty && !named => *state,
+            (b'+', Some(false)) | (b'-', Some(false)) => *state,
+            (b'+', _) if *state == Some(true) => *state,
+            (b'-', _) if *state == Some(false) => *state,
+            _ if who_empty => None,
+            (b'+', Some(true)) => Some(true),
+            (b'-', Some(true)) => Some(false),
+            (b'=', given) => given,
+            _ => None,
+        };
+    }
+    bits
 }
 
 /// The tracked permission bit in owner, group and other order after each action.
@@ -186,15 +246,7 @@ fn symbolic_permission(
             if who.is_empty()
                 && let Some(mode) = octal_mode(permissions)
             {
-                for (state, bit) in bits.iter_mut().zip(masks) {
-                    let set = mode & bit != 0;
-                    match operator {
-                        b'+' if set => *state = Some(true),
-                        b'-' if set => *state = Some(false),
-                        b'=' => *state = Some(set),
-                        _ => {}
-                    }
-                }
+                bits = apply_octal_permission_step(bits, masks, operator, mode);
                 continue;
             }
             let given = match permissions {
@@ -206,20 +258,7 @@ fn symbolic_permission(
                 }
                 _ => return None,
             };
-            for (state, named) in bits.iter_mut().zip(named) {
-                *state = match (operator, given) {
-                    // A clause that names other classes leaves this one.
-                    _ if !who.is_empty() && !named => *state,
-                    (b'+', Some(false)) | (b'-', Some(false)) => *state,
-                    (b'+', _) if *state == Some(true) => *state,
-                    (b'-', _) if *state == Some(false) => *state,
-                    _ if who.is_empty() => None,
-                    (b'+', Some(true)) => Some(true),
-                    (b'-', Some(true)) => Some(false),
-                    (b'=', given) => given,
-                    _ => None,
-                };
-            }
+            bits = apply_symbolic_permission_step(bits, who.is_empty(), named, operator, given);
         }
     }
     Some(bits)
@@ -231,6 +270,9 @@ pub fn chown_user(spec: &str) -> Option<&str> {
     let user = spec.split(':').next().unwrap_or_default();
     (!user.is_empty()).then_some(user)
 }
+
+#[cfg(kani)]
+mod kani_proofs;
 
 #[cfg(test)]
 mod tests {

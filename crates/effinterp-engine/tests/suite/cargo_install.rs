@@ -114,21 +114,21 @@ fn cargo_package_and_path_selectors_do_not_invent_binary_names() {
             "cargo uninstall nah-cli",
             "filesystem.delete",
             "/home/test/.cargo/bin",
-            "package",
+            "requested_packages",
             "nah-cli",
         ),
         (
             "cargo uninstall --package nah-cli@1.0.0",
             "filesystem.delete",
             "/home/test/.cargo/bin",
-            "package",
+            "requested_packages",
             "nah-cli@1.0.0",
         ),
         (
             "cargo +stable --quiet uninstall --root /tmp/tools nah-cli",
             "filesystem.delete",
             "/tmp/tools/bin",
-            "package",
+            "requested_packages",
             "nah-cli",
         ),
         (
@@ -149,14 +149,14 @@ fn cargo_package_and_path_selectors_do_not_invent_binary_names() {
             "cargo uninstall --root nah other",
             "filesystem.delete",
             "/work/nah/bin",
-            "package",
+            "requested_packages",
             "other",
         ),
         (
             "cargo uninstall -pother@2.0.0",
             "filesystem.delete",
             "/home/test/.cargo/bin",
-            "package",
+            "requested_packages",
             "other@2.0.0",
         ),
     ] {
@@ -177,21 +177,22 @@ fn cargo_package_and_path_selectors_do_not_invent_binary_names() {
             },
             "{command}"
         );
+        let (requested, selection) = if key == "requested_packages" {
+            (
+                AttrValue::List(vec![AttrValue::String(selector.into())]),
+                "package_binaries",
+            )
+        } else {
+            (AttrValue::String(selector.into()), "manifest_binaries")
+        };
         assert_eq!(
             effects[0].attributes.get(key),
-            Some(&AttrValue::String(selector.into())),
+            Some(&requested),
             "{command}"
         );
         assert_eq!(
             effects[0].attributes.get("selection"),
-            Some(&AttrValue::String(
-                if key == "package" {
-                    "package_binaries"
-                } else {
-                    "manifest_binaries"
-                }
-                .into()
-            ))
+            Some(&AttrValue::String(selection.into()))
         );
         assert!(
             plan.boundaries.iter().any(|boundary| boundary.reason

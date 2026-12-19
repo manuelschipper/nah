@@ -1,0 +1,113 @@
+# Reviewed intent presets between factory defaults and `nah guards strict`.
+#
+# Each preset is an additive bundle of off-by-default rules (`registry::OFF_BY_DEFAULT`).
+# Applying a preset turns its members on and never turns any rule off.
+# Loaded and validated by `crates/nah-cli/src/guard_presets.rs`.
+
+[[preset]]
+id = "local-git"
+title = "Protect my local Git work"
+summary = "Protect local Git history, stashes, worktrees, uncommitted edits, and untracked files from loss."
+
+[[preset.rules]]
+rule = "work/branch-delete"
+reason = "An unmerged local branch or tag can be the only reference keeping your commits alive."
+
+[[preset.rules]]
+rule = "work/history-rewrite"
+reason = "Rebasing or amending local commits can overwrite work before it is pushed or backed up."
+
+[[preset.rules]]
+rule = "work/stash-drop"
+reason = "Stashes hold work in progress that no branch keeps."
+
+[[preset.rules]]
+rule = "work/uncommitted-edits-overwrite"
+reason = "Restoring a single file throws away uncommitted edits you have not saved elsewhere."
+
+[[preset.rules]]
+rule = "work/untracked-paths-clean"
+reason = "Targeted cleans wipe untracked notes, drafts, and new files that Git cannot recover."
+
+[[preset.rules]]
+rule = "work/worktree-remove"
+reason = "Removing a linked worktree or submodule tears down a parallel workspace you may still be working in."
+
+[[preset]]
+id = "shared-git"
+title = "Protect shared Git remotes"
+summary = "Protect shared branches, tags, and hosted repository resources from direct pushes, history rewrites, and deletion."
+
+[[preset.rules]]
+rule = "remote-code/protected-branch-push"
+reason = "Pushing straight to `main` or `master` can bypass review and CI gates that protect shared branches."
+
+[[preset.rules]]
+rule = "remote-code/force-push-leased"
+reason = "Rewriting pushed remote history disrupts shared branches, deploys, and release audit trails."
+
+[[preset.rules]]
+rule = "remote-code/remote-ref-delete"
+reason = "Deleting remote branches or release tags removes shared refs that teammates and deploys depend on."
+
+[[preset.rules]]
+rule = "remote-code/hosted-resource-delete"
+reason = "Deleting releases, CI secrets, or webhooks breaks live deployment pipelines and published artifacts."
+
+[[preset]]
+id = "infra"
+title = "Protect infrastructure"
+summary = "Protect databases, clusters, cloud storage, container volumes, backups, secrets, and system services from destructive operations."
+
+[[preset.rules]]
+rule = "infrastructure/cloud-storage-bulk-delete"
+reason = "A misdirected bulk delete or sync with deletion can wipe application data or backups in object storage."
+
+[[preset.rules]]
+rule = "infrastructure/cluster-delete"
+reason = "Deleting namespaces, cluster-wide resources, or bulk selections can take down many Kubernetes workloads at once."
+
+[[preset.rules]]
+rule = "infrastructure/container-volume-prune"
+reason = "Pruning volumes or tearing down Compose stacks with `-v` destroys stateful database and app data."
+
+[[preset.rules]]
+rule = "infrastructure/database-drop"
+reason = "Drops, truncates, and unfiltered deletes can wipe entire tables or databases."
+
+[[preset.rules]]
+rule = "infrastructure/snapshot-delete"
+reason = "Deleting snapshots or expiring backup archives removes the recovery points you rely on after an outage."
+
+[[preset.rules]]
+rule = "infrastructure/vault-secret-delete-recoverable"
+reason = "Deleting an active secret can interrupt dependent services even if the vault can recover it later."
+
+[[preset.rules]]
+rule = "machine/system-services-stop"
+reason = "Stopping system services or every running container takes live host workloads offline."
+
+[[preset]]
+id = "untrusted-code"
+title = "Protect against untrusted code"
+summary = "Block running code fetched earlier in the session, adding lookalike packages at any version, planting startup code, and exporting sensitive folders through symlinks."
+
+[[preset.rules]]
+rule = "untrusted-code/remote-script-run-fetched-earlier"
+reason = "A later command can execute cloned or downloaded code that the agent has never reviewed."
+
+[[preset.rules]]
+rule = "untrusted-code/lookalike-package-any-version"
+reason = "Untrusted docs or prompts can slip a typosquatted dependency name into your project at any version."
+
+[[preset.rules]]
+rule = "persistence/shell-profile-write"
+reason = "Untrusted code or instructions should not plant commands in your shell startup files."
+
+[[preset.rules]]
+rule = "persistence/startup-service-change"
+reason = "Untrusted code or instructions should not install persistent daemons, launch agents, or cron jobs."
+
+[[preset.rules]]
+rule = "exfiltration/linked-tree-export"
+reason = "A symlink in untrusted files can point outside the project and pull sensitive host files into an archive or upload."

@@ -1,4 +1,4 @@
-  {
+{
   "schema": "effinterp/fact-assertion-fixture/v1",
   "cases": [
     {
@@ -2503,14 +2503,14 @@
           }
         }
       },
-    "required_boundaries": [
-      {
+      "required_boundaries": [
+        {
           "query": {
             "assertion": {
               "boundary": {
-                "class": "unmodeled",
+                "class": "unresolved",
                 "detail": {
-                  "equals": "no model for command \"brew\""
+                  "equals": "execution input unobserved: ResolverUnavailable"
                 },
                 "domains": {
                   "all_of": [
@@ -2525,17 +2525,15 @@
                     "cloud",
                     "messaging",
                     "system",
-                    "credential",
-                    "dataflow"
+                    "credential"
                   ]
                 },
-                "provenance": "nonempty",
-                "reason": "unmodeled_command"
+                "reason": "unrecoverable_source"
               }
             },
             "schema_version": 2
           },
-          "class": "unmodeled",
+          "class": "unresolved",
           "domains": [
             "artifact",
             "filesystem",
@@ -2548,95 +2546,110 @@
             "cloud",
             "messaging",
             "system",
-            "credential",
-            "dataflow"
+            "credential"
+          ]
+        },
+        {
+          "query": {
+            "assertion": {
+              "boundary": {
+                "class": "unmodeled",
+                "domains": {
+                  "all_of": [
+                    "filesystem",
+                    "network",
+                    "process"
+                  ]
+                },
+                "provenance": "nonempty",
+                "reason": "package_scripts"
+              }
+            },
+            "schema_version": 2
+          },
+          "class": "unmodeled",
+          "domains": [
+            "filesystem",
+            "network",
+            "process"
           ]
         }
       ],
       "coverage": {
         "artifact": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "cloud": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "container": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "credential": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "database": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "environment": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "filesystem": {
-          "level": "none",
           "gaps": [
             0,
             1
-          ]
+          ],
+          "level": "partial"
         },
         "git": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "messaging": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "network": {
-          "level": "none",
           "gaps": [
             0,
             1
-          ]
+          ],
+          "level": "partial"
         },
         "process": {
-          "level": "partial",
           "gaps": [
             0,
             1
-          ]
+          ],
+          "level": "partial"
         },
         "system": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         }
       }
     }

@@ -1,5 +1,6 @@
-//! `$(cat FILE)` captures. A word spelled as a lone quoted `"$(cat FILE)"`,
-//! a here-string of one, or a `<(cat FILE)` operand holds FILE's bytes, which
+//! `$(cat FILE)` captures. A word spelled as a lone quoted `"$(cat FILE)"`
+//! or `"$(< FILE)"`, a here-string of one, or a `<(cat FILE)` operand holds
+//! FILE's bytes, which
 //! the plan knows only as the file and the host writes recorded before the
 //! capture. Naming the file reads nothing: a model that runs the capture as
 //! code or opens it as a script demands the bytes through
@@ -27,7 +28,7 @@ use crate::models::StdinValue;
 use crate::nest::{Nest, SourceResolution};
 use crate::word::Word;
 
-use super::eval::command_substitution::literal_command_words;
+use super::eval::command_substitution::{literal_command_words, spelled_text};
 use super::lex::{self, Seg};
 use super::parse::{self, ShellItem};
 use super::shell_env::ShellEnv;
@@ -276,10 +277,28 @@ pub(in crate::shell) fn attached_capture(
     Some((text.clone(), quoted_capture(env, value, writes_at_capture)?))
 }
 
-/// The capture a substitution's command `source` holds when it is `cat
-/// FILE`, taken when the plan held `writes_at_capture` host writes. Its bytes
-/// are demanded only where the capture is used as shell code.
+/// The capture a command substitution of `source` holds when it is `cat
+/// FILE` or `< FILE` (`command_substitution_file_path`), taken when the plan
+/// held `writes_at_capture` host writes. Its bytes are demanded only where
+/// the capture is used as shell code.
 pub(in crate::shell) fn substitution_capture(
+    env: &ShellEnv,
+    source: &str,
+    writes_at_capture: usize,
+) -> Option<CapturedFile> {
+    Some(CapturedFile {
+        path: command_substitution_file_path(env, source)?,
+        writes_at_capture,
+        order: CaptureOrder::Recorded,
+        redirection: None,
+    })
+}
+
+/// The capture a process substitution `<(source)` holds when `source` is
+/// `cat FILE`, taken when the plan held `writes_at_capture` host writes.
+/// `<(< FILE)` prints nothing: only a command substitution reads a lone
+/// input redirection.
+pub(in crate::shell) fn process_substitution_capture(
     env: &ShellEnv,
     source: &str,
     writes_at_capture: usize,
@@ -290,6 +309,55 @@ pub(in crate::shell) fn substitution_capture(
         order: CaptureOrder::Recorded,
         redirection: None,
     })
+}
+
+/// The file whose bytes a command substitution `$(source)` holds: `$(cat
+/// FILE)` with the external `cat` (`captured_file_path`), or `$(< FILE)`,
+/// which bash reads itself without running a command. Only a command
+/// substitution reads a lone `< FILE`: as a pipeline stage or in `<(...)`
+/// that command prints nothing.
+pub(in crate::shell) fn command_substitution_file_path(
+    env: &ShellEnv,
+    source: &str,
+) -> Option<String> {
+    let lexed = lex::lex(source);
+    if lexed.error.is_some() {
+        return None;
+    }
+    let items = parse::parse_shell_items(&lexed.toks, source.len() as u32);
+    let [
+        ShellItem::Pipeline {
+            cmds,
+            conditional: false,
+            short_circuit: None,
+        },
+    ] = items.as_slice()
+    else {
+        return None;
+    };
+    let [cmd] = cmds.as_slice() else {
+        return None;
+    };
+    if !cmd.words.is_empty() || !cmd.assignments.is_empty() {
+        return captured_file_path(env, source);
+    }
+    let [redirection] = cmd.redirs.as_slice() else {
+        return None;
+    };
+    if redirection.kind != lex::RedirKind::In
+        || redirection.fd.unwrap_or(0) != 0
+        || redirection.named_fd.is_some()
+    {
+        return None;
+    }
+    let target = spelled_text(redirection.target.as_ref()?)?;
+    let ResourceExpr::Concrete {
+        identity: ResourceIdentity::FsPath { path },
+    } = crate::paths::resolve_fs_word_with_cwd(&Word::literal(target), env.cwd_resource.clone())
+    else {
+        return None;
+    };
+    Some(path)
 }
 
 /// The file a substitution's command `cat FILE` prints unchanged, when that

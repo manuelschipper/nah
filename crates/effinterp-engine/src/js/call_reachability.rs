@@ -226,11 +226,14 @@ impl<'a> JsWalker<'_, 'a> {
         let Expression::Identifier(id) = unparen(callee) else {
             return None;
         };
-        if self.bindings.namespace_imports.contains(id.name.as_str()) {
-            return None;
-        }
+        let module = match self.bindings.local_reference(id) {
+            Some(resolve::JsLocalReference::Module(module)) => module.clone(),
+            Some(_) => return None,
+            None if self.bindings.namespace_imports.contains(id.name.as_str()) => return None,
+            None => self.bindings.namespaces.get(id.name.as_str())?.clone(),
+        };
         Some(JsModuleCall {
-            module: self.bindings.namespaces.get(id.name.as_str())?.clone(),
+            module,
             function: "default".to_string(),
         })
     }

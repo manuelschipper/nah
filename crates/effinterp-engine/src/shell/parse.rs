@@ -18,6 +18,7 @@ mod shell_items;
 mod simple_command;
 mod skipped_construct;
 mod word_syntax;
+mod zsh_forms;
 
 use crate::shell::lex::{self, Op, Seg, ShellSpan, Tok};
 
@@ -27,7 +28,10 @@ pub(super) use shell_items::{
     CaseLocalePattern, ShellAssignment, ShellGroupKind, ShellItem, ShellRedirection,
     ShellSimpleCommand,
 };
-pub(crate) use word_syntax::{command_name_text, split_shell_assignment, unquoted_literal_text};
+pub(crate) use word_syntax::{
+    command_name_text, split_shell_assignment, split_subscripted_array_element,
+    unquoted_literal_text,
+};
 
 /// The most literal patterns of one `case` arm walked one at a time with the
 /// subject variable narrowed to each (`ShellItem::CaseMatch`).
@@ -149,10 +153,34 @@ fn unclosed_literal_quote(source: &str, previous_end: u32, message: &str, offset
     }
 }
 
+/// The grammar a buffer is parsed in. zsh adds its alternate forms of
+/// complex commands (zshmisc, "Alternate Forms For Complex Commands", with
+/// SHORT_LOOPS on as zsh starts): `for x (a b) cmd`, `for x in a b; cmd`,
+/// `foreach x (a b) ...; end`, `repeat N cmd`, `while [[ c ]] { ... }` and
+/// `if [[ c ]] { ... } elif ... else { ... }`, and a `}` that closes a brace
+/// body in any position. Bash rejects those forms.
+///
+/// Unsupported: zsh's `case WORD { ... }` and `function NAME sublist`
+/// forms, a `for` header naming several variables, and the options that
+/// turn the forms off (`emulate sh`, `unsetopt shortloops`); they parse as
+/// bash does, which leaves a parse error rather than an unseen command.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::shell) enum ShellDialect {
+    Bash,
+    Zsh,
+}
+
 struct ShellParser<'a> {
     toks: &'a [Tok],
     pos: usize,
     src_end: u32,
+    dialect: ShellDialect,
+    /// zsh brace bodies (`{ ... }`) open around the cursor, where a `}`
+    /// word ends the command it follows.
+    zsh_brace_lists: u32,
+    /// A zsh-only form shaped the items: without one, bash's grammar reads
+    /// the same items (`parse_unresolved_shell_items`).
+    zsh_forms: bool,
     /// Groups already wrapped around this parse. Added to `depth` when the
     /// walk cap is checked, so a resumed interior does not walk past it.
     depth_base: u32,
@@ -160,26 +188,84 @@ struct ShellParser<'a> {
     errors: Vec<ShellItem>,
 }
 
-/// Recover shell items from lexer tokens, preserving regions analysis could not parse.
+/// Recover shell items from lexer tokens in bash's grammar, preserving
+/// regions analysis could not parse.
 pub(super) fn parse_shell_items(toks: &[Tok], src_end: u32) -> Vec<ShellItem> {
-    let mut items = parse_limited(toks, src_end, 0);
+    parse_shell_items_in(toks, src_end, ShellDialect::Bash)
+}
+
+/// [`parse_shell_items`] in the grammar of `dialect`.
+pub(super) fn parse_shell_items_in(
+    toks: &[Tok],
+    src_end: u32,
+    dialect: ShellDialect,
+) -> Vec<ShellItem> {
+    parse_dialect_reading(toks, src_end, dialect).0
+}
+
+/// The items a shell that may be bash or zsh runs (an unresolved runtime
+/// shell), and whether they hold both readings. Where zsh's alternate forms
+/// read the buffer differently, the readings are arms of one alternative,
+/// the zsh reading first; otherwise bash's items alone.
+pub(super) fn parse_unresolved_shell_items(toks: &[Tok], src_end: u32) -> (Vec<ShellItem>, bool) {
+    let bash = parse_shell_items(toks, src_end);
+    let (zsh, zsh_forms) = parse_dialect_reading(toks, src_end, ShellDialect::Zsh);
+    if !zsh_forms {
+        return (bash, false);
+    }
+    let readings = ShellItem::Alternatives {
+        group: 0,
+        end: src_end,
+        arms: vec![zsh, bash],
+        case_patterns: Vec::new(),
+    };
+    (vec![readings], true)
+}
+
+/// The grammar one parse reads in, and what it found: whether a zsh-only
+/// form shaped its items.
+struct ParseReading {
+    dialect: ShellDialect,
+    zsh_forms: bool,
+}
+
+/// The items in `dialect`'s grammar, and whether a zsh-only form shaped them.
+fn parse_dialect_reading(
+    toks: &[Tok],
+    src_end: u32,
+    dialect: ShellDialect,
+) -> (Vec<ShellItem>, bool) {
+    let mut reading = ParseReading {
+        dialect,
+        zsh_forms: false,
+    };
+    let mut items = parse_limited(toks, src_end, 0, &mut reading);
     // One walk resumes every group the stack bound skipped. Restarting from
     // the root after each group made a script of many deep groups quadratic
     // in the number of groups.
-    resume_skipped(&mut items, 0, toks, src_end);
-    items
+    resume_skipped(&mut items, 0, toks, src_end, &mut reading);
+    (items, reading.zsh_forms)
 }
 
-fn parse_limited(toks: &[Tok], src_end: u32, depth_base: u32) -> Vec<ShellItem> {
+fn parse_limited(
+    toks: &[Tok],
+    src_end: u32,
+    depth_base: u32,
+    reading: &mut ParseReading,
+) -> Vec<ShellItem> {
     let mut p = ShellParser {
         toks,
         pos: 0,
         src_end,
+        dialect: reading.dialect,
+        zsh_brace_lists: 0,
+        zsh_forms: false,
         depth_base,
         errors: Vec::new(),
     };
     let (mut items, _) = p.parse_command_list(&[], false, 0);
     items.append(&mut p.errors);
+    reading.zsh_forms |= p.zsh_forms;
     items
 }
 
@@ -210,7 +296,12 @@ fn tok_span(tok: &Tok) -> ShellSpan {
 
 #[cfg(test)]
 fn parse_source(source: &str) -> Vec<ShellItem> {
+    parse_source_in(source, ShellDialect::Bash)
+}
+
+#[cfg(test)]
+fn parse_source_in(source: &str, dialect: ShellDialect) -> Vec<ShellItem> {
     let output = super::lex::lex(source);
     assert!(output.error.is_none(), "{:?}", output.error);
-    parse_shell_items(&output.toks, source.len() as u32)
+    parse_shell_items_in(&output.toks, source.len() as u32, dialect)
 }

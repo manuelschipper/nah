@@ -1,14 +1,19 @@
 //! Hidden payload rules for decoded or clipboard execution and embedded archive writes.
 
-use effinterp_matcher::{Assertion, ConditionPredicate, Query};
+use effinterp_matcher::{Assertion, ConditionPredicate, OperationMatch, Query};
 use nah_proto::effects::Domain;
 use nah_proto::effinterp_proto::RequestAssurance;
 
 use crate::registry::{GuardDefinition, engine_only};
 use crate::shared_queries::{present_attr, string_attr};
 
-use super::execution_flow::{SOURCE, execution_flow_guard, reaches_execution};
-use super::{bind_flow_effect, flow_effect_selector, on_complete_condition, on_feasible_arms};
+use super::execution_flow::{
+    SOURCE, execution_flow_guard, reaches_execution, reaches_execution_avoiding, same_call_effect,
+};
+use super::{
+    any_condition_operation_selector, bind_flow_effect, flow_effect_selector,
+    on_complete_condition, on_feasible_arms,
+};
 
 /// Decoded execution qualifies on any feasible arm of the invocation.
 pub(crate) fn hidden_payload_run_decoded() -> GuardDefinition {
@@ -22,7 +27,14 @@ pub(crate) fn hidden_payload_run_decoded() -> GuardDefinition {
     ))
 }
 
-/// Only exact requests to decode bytes or extract one archive member supply the source.
+/// Only exact requests to decode bytes or extract one archive member supply
+/// the source. A decompression or member extraction of files on disk
+/// (`decompressed_from`) hides only what an archive extraction would unpack
+/// from those files itself, as `tar -xzf FILE` does, so its bytes count only
+/// along routes that run them other than through the members an extraction
+/// writes: `gunzip -c t.tar.gz | tar -x && out/tool` and `dpkg-deb
+/// --fsys-tarfile tool.deb | tar -x && out/tool` run a member, while `zcat
+/// payload.sh.gz | sh` runs the decompressed stream.
 pub(crate) fn decoded_execution_assertions() -> Vec<Assertion> {
     let decode = flow_effect_selector(
         "process.stream_transform",
@@ -36,18 +48,53 @@ pub(crate) fn decoded_execution_assertions() -> Vec<Assertion> {
             string_attr("selection", "archive_member"),
         ],
     );
-    [decode, archive_member]
-        .into_iter()
-        .map(|source| {
-            let mut source = on_complete_condition(source);
-            source.request_assurance = Some(RequestAssurance::Exact);
-            bind_flow_effect(
-                SOURCE,
-                source,
-                reaches_execution(ConditionPredicate::Complete),
-            )
-        })
-        .collect()
+    let mut file_decompression = decode.clone();
+    file_decompression
+        .attributes
+        .push(string_attr("decompressed_from", "file"));
+    let mut file_member_extraction = archive_member.clone();
+    file_member_extraction
+        .attributes
+        .push(string_attr("decompressed_from", "file"));
+    let mut unpacks_files =
+        any_condition_operation_selector(OperationMatch::Exact("process.stream_transform".into()));
+    unpacks_files
+        .attributes
+        .push(present_attr("decompressed_from"));
+    let mut archive_member_write =
+        any_condition_operation_selector(OperationMatch::Exact("filesystem.write".into()));
+    archive_member_write
+        .attributes
+        .push(present_attr("archive_members"));
+    // A decompressor or archiver states one transform, so a transform beside
+    // an unpacking of files is that unpacking.
+    let not_from_files = || Assertion::All {
+        assertions: vec![
+            Assertion::Not {
+                assertion: Box::new(same_call_effect(SOURCE, unpacks_files.clone())),
+            },
+            reaches_execution(ConditionPredicate::Complete),
+        ],
+    };
+    let around_member_writes = || {
+        reaches_execution_avoiding(
+            ConditionPredicate::Complete,
+            Some(archive_member_write.clone()),
+        )
+    };
+    [
+        (decode, not_from_files()),
+        (archive_member, not_from_files()),
+        (file_decompression, around_member_writes()),
+        (file_member_extraction, around_member_writes()),
+    ]
+    .into_iter()
+    .map(|(source, sink)| {
+        let mut source = on_complete_condition(source);
+        source.request_assurance = Some(RequestAssurance::Exact);
+        bind_flow_effect(SOURCE, source, sink)
+    })
+    .collect()
 }
 
 /// Clipboard bytes run unread. The decoder rule's switch also controls this

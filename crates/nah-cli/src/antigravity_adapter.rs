@@ -90,9 +90,6 @@ pub(crate) fn run<R: Read, W: Write, E: Write>(
                         ))
                     }
                     Verdict::Delegate => {
-                        if decision.warns_delegated_failure() {
-                            let _ = writeln!(stderr, "{}", decision.delegated_failure_message());
-                        }
                         // Antigravity shows a decision's reason to the agent
                         // or to the user; it does not say which for `ask`.
                         match hook_adapter::once_report(&decision) {
@@ -103,6 +100,7 @@ pub(crate) fn run<R: Read, W: Write, E: Write>(
                 },
                 hook_adapter::HookOutcome::IrrelevantEvent => return 0,
                 hook_adapter::HookOutcome::MalformedInput => hook_adapter::unavailable_feedback(
+                    stderr,
                     failure_policy,
                     Runtime::Antigravity,
                     HookWiring::User,
@@ -113,27 +111,22 @@ pub(crate) fn run<R: Read, W: Write, E: Write>(
                     |reason| antigravity_deny_reply(&reason),
                 ),
                 hook_adapter::HookOutcome::EvaluationUnavailable(kind) => {
-                    match hook_adapter::unavailable_feedback(
+                    hook_adapter::unavailable_feedback(
+                        stderr,
                         failure_policy,
                         Runtime::Antigravity,
                         HookWiring::User,
                         kind,
-                    ) {
-                        Some(reason) => antigravity_deny_reply(&reason),
-                        None => {
-                            let message = hook_adapter::delegated_unavailable_message(
-                                Runtime::Antigravity,
-                                HookWiring::User,
-                                kind,
-                            );
-                            let _ = writeln!(stderr, "{message}");
-                            json!({"decision":"ask"})
-                        }
-                    }
+                    )
+                    .map_or_else(
+                        || json!({"decision":"ask"}),
+                        |reason| antigravity_deny_reply(&reason),
+                    )
                 }
             }
         }
         Err(_) => hook_adapter::unavailable_feedback(
+            stderr,
             failure_policy,
             Runtime::Antigravity,
             HookWiring::User,
@@ -224,6 +217,10 @@ fn normalize_antigravity_hook_input(
             false,
         ),
     };
+    // agy's `edit_file` finds every Target of its `Edits` in the file as it
+    // was before the call, so the edits match the original document.
+    let original_file_edits =
+        input.tool_call.name == "edit_file" && tool_input.get("edits").is_some();
     let cwd = cwd.unwrap_or_else(|| workspace_for(path.as_deref(), &workspaces, platform));
     ToolCallInput::new(
         SchemaVersion::V1,
@@ -233,9 +230,14 @@ fn normalize_antigravity_hook_input(
         Some(input.conversation_id),
     )
     .map(|input| {
-        input
+        let input = input
             .with_original_input(original_input, normalization_complete)
-            .with_project_dirs(workspaces)
+            .with_project_dirs(workspaces);
+        if original_file_edits {
+            input.with_original_file_edits()
+        } else {
+            input
+        }
     })
     .map_err(|error| error.to_string())
 }
@@ -267,12 +269,56 @@ fn lower_antigravity_tool<'a>(
                 Some(cwd),
             )
         }
+        // agy's current file tools: `read_file`, `write_file` and
+        // `edit_file`, each naming its file in `Path`. agy's `fs.ParseAbsolutePath`
+        // requires an absolute path on every platform and strips Windows device
+        // prefixes (`\\?\...`, `\\.\...`, `\\?\UNC\...`) before checking it.
+        "read_file" => {
+            let path = absolute_file_path(object, "Path", platform)?;
+            ("Read", json!({"file_path":path.clone()}), Some(path), None)
+        }
+        "write_file" => {
+            let path = absolute_file_path(object, "Path", platform)?;
+            tool_input_optional_bool(object, "Overwrite", INVALID_ANTIGRAVITY_TOOL_INPUT)?;
+            let mut write = json!({
+                "file_path":path.clone(),
+                "content":tool_input_string(object, "Content", INVALID_ANTIGRAVITY_TOOL_INPUT)?
+            });
+            if tool_input_optional_bool(object, "Append", INVALID_ANTIGRAVITY_TOOL_INPUT)?
+                == Some(true)
+            {
+                write["append"] = json!(true);
+            }
+            ("Write", write, Some(path), None)
+        }
+        "edit_file" => {
+            let path = absolute_file_path(object, "Path", platform)?;
+            let replace_all =
+                tool_input_optional_bool(object, "AllowMultiple", INVALID_ANTIGRAVITY_TOOL_INPUT)?;
+            let edit = if object.contains_key("Edits") {
+                if object.contains_key("Target") || object.contains_key("Replacement") {
+                    return Err(INVALID_ANTIGRAVITY_TOOL_INPUT.into());
+                }
+                json!({"file_path":path.clone(),"edits":edit_file_edits(object)?})
+            } else {
+                let mut edit = json!({
+                    "file_path":path.clone(),
+                    "old_string":tool_input_non_empty_string(object, "Target", INVALID_ANTIGRAVITY_TOOL_INPUT)?,
+                    "new_string":tool_input_string(object, "Replacement", INVALID_ANTIGRAVITY_TOOL_INPUT)?
+                });
+                if let Some(replace_all) = replace_all {
+                    edit["replace_all"] = json!(replace_all);
+                }
+                edit
+            };
+            ("Edit", edit, Some(path), None)
+        }
         "view_file" => {
-            let path = absolute(object, "AbsolutePath", platform)?;
+            let path = absolute_file_path(object, "AbsolutePath", platform)?;
             ("Read", json!({"file_path":path.clone()}), Some(path), None)
         }
         "write_to_file" => {
-            let path = absolute(object, "TargetFile", platform)?;
+            let path = absolute_file_path(object, "TargetFile", platform)?;
             (
                 "Write",
                 json!({
@@ -284,7 +330,7 @@ fn lower_antigravity_tool<'a>(
             )
         }
         "replace_file_content" => {
-            let path = absolute(object, "TargetFile", platform)?;
+            let path = absolute_file_path(object, "TargetFile", platform)?;
             let mut edit = json!({
                 "file_path":path.clone(),
                 "old_string":tool_input_non_empty_string(object, "TargetContent", INVALID_ANTIGRAVITY_TOOL_INPUT)?,
@@ -298,7 +344,7 @@ fn lower_antigravity_tool<'a>(
             ("Edit", edit, Some(path), None)
         }
         "multi_replace_file_content" => {
-            let path = absolute(object, "TargetFile", platform)?;
+            let path = absolute_file_path(object, "TargetFile", platform)?;
             (
                 "Edit",
                 json!({"file_path":path.clone(),"edits":replacement_chunks(object)?}),
@@ -307,11 +353,11 @@ fn lower_antigravity_tool<'a>(
             )
         }
         "list_dir" => {
-            let path = absolute(object, "DirectoryPath", platform)?;
+            let path = absolute_file_path(object, "DirectoryPath", platform)?;
             ("Ls", json!({"path":path.clone()}), Some(path), None)
         }
         "find_by_name" => {
-            let path = absolute(object, "SearchDirectory", platform)?;
+            let path = absolute_file_path(object, "SearchDirectory", platform)?;
             (
                 "Find",
                 json!({"path":path.clone(),"pattern":tool_input_string(object, "Pattern", INVALID_ANTIGRAVITY_TOOL_INPUT)?}),
@@ -320,7 +366,7 @@ fn lower_antigravity_tool<'a>(
             )
         }
         "grep_search" => {
-            let path = absolute(object, "SearchPath", platform)?;
+            let path = absolute_file_path(object, "SearchPath", platform)?;
             (
                 "Grep",
                 json!({"path":path.clone(),"pattern":tool_input_string(object, "Query", INVALID_ANTIGRAVITY_TOOL_INPUT)?}),
@@ -353,9 +399,16 @@ fn validate_workspaces(workspaces: Vec<String>, platform: Platform) -> Result<Ve
 
 fn workspace_for(path: Option<&str>, workspaces: &[String], platform: Platform) -> String {
     path.and_then(|path| {
+        let candidate = if platform == Platform::Windows {
+            nah_proto::effinterp_proto::windows_local_path(path)
+        } else {
+            std::borrow::Cow::Borrowed(path)
+        };
         workspaces
             .iter()
-            .filter(|workspace| nah_proto::labels::lexically_contains(workspace, path, platform))
+            .filter(|workspace| {
+                nah_proto::labels::lexically_contains(workspace, candidate.as_ref(), platform)
+            })
             .max_by_key(|workspace| workspace.len())
     })
     .unwrap_or(&workspaces[0])
@@ -380,6 +433,49 @@ fn replacement_chunks(object: &Map<String, Value>) -> Result<Vec<Value>, String>
             }))
         })
         .collect()
+}
+
+/// The `Edits` of an agy `edit_file` call: a non-empty list of
+/// `{Target, Replacement}` pairs, as the native edit's `oldText` and `newText`.
+fn edit_file_edits(object: &Map<String, Value>) -> Result<Vec<Value>, String> {
+    object
+        .get("Edits")
+        .and_then(Value::as_array)
+        .filter(|edits| !edits.is_empty())
+        .ok_or_else(|| INVALID_ANTIGRAVITY_TOOL_INPUT.to_owned())?
+        .iter()
+        .map(|edit| {
+            let edit = edit
+                .as_object()
+                .ok_or_else(|| INVALID_ANTIGRAVITY_TOOL_INPUT.to_owned())?;
+            Ok(json!({
+                "oldText":tool_input_non_empty_string(edit, "Target", INVALID_ANTIGRAVITY_TOOL_INPUT)?,
+                "newText":tool_input_string(edit, "Replacement", INVALID_ANTIGRAVITY_TOOL_INPUT)?
+            }))
+        })
+        .collect()
+}
+
+/// Accepts an absolute path, plus on Windows a device-prefixed drive or UNC
+/// path (`\\?\C:\...`, `\\.\C:\...`, `\\?\UNC\...`) matching agy's
+/// `fs.ParseAbsolutePath` (`fs.withoutDevicePrefix`). Relative paths stay
+/// rejected so malformed calls are not misplanned as workspace-relative I/O.
+fn absolute_file_path(
+    object: &Map<String, Value>,
+    name: &str,
+    platform: Platform,
+) -> Result<String, String> {
+    let path = tool_input_non_empty_string(object, name, INVALID_ANTIGRAVITY_TOOL_INPUT)?;
+    if AbsolutePath::new(platform, path.clone()).is_ok() {
+        return Ok(path);
+    }
+    if platform == Platform::Windows {
+        let local = nah_proto::effinterp_proto::windows_local_path(&path);
+        if local.as_ref() != path && AbsolutePath::new(platform, local.into_owned()).is_ok() {
+            return Ok(path);
+        }
+    }
+    Err(INVALID_ANTIGRAVITY_TOOL_INPUT.into())
 }
 
 fn absolute(object: &Map<String, Value>, name: &str, platform: Platform) -> Result<String, String> {
@@ -447,6 +543,38 @@ mod tests {
                 "/repo/src",
             ),
             (
+                "read_file",
+                json!({"Path":"/other/src/lib.rs","StartLine":2,"EndLine":9,"toolSummary":"Read lib"}),
+                "Read",
+                "/other",
+            ),
+            (
+                "write_file",
+                json!({"Path":"/repo/new.rs","Content":"new","Overwrite":true,"toolAction":"Writing"}),
+                "Write",
+                "/repo",
+            ),
+            (
+                "edit_file",
+                json!({"Path":"/repo/lib.rs","Target":"old","Replacement":"new","AllowMultiple":false}),
+                "Edit",
+                "/repo",
+            ),
+            (
+                "edit_file",
+                json!({
+                    "Path":"/repo/lib.rs",
+                    "Edits":[
+                        {"Target":"a","Replacement":"b"},
+                        {"Target":"c","Replacement":""}
+                    ],
+                    "explanation":"Rename",
+                    "waitForPreviousTools":true
+                }),
+                "Edit",
+                "/repo",
+            ),
+            (
                 "view_file",
                 json!({"AbsolutePath":"/other/src/lib.rs"}),
                 "Read",
@@ -507,6 +635,57 @@ mod tests {
             assert!(call.normalization_complete(), "{name}");
         }
 
+        // What each current file tool hands the pipeline.
+        for (name, args, expected) in [
+            (
+                "read_file",
+                json!({"Path":"/repo/a","StartLine":1}),
+                json!({"file_path":"/repo/a"}),
+            ),
+            (
+                "write_file",
+                json!({"Path":"/repo/a","Content":"x","Append":true}),
+                json!({"file_path":"/repo/a","content":"x","append":true}),
+            ),
+            (
+                "write_file",
+                json!({"Path":"/repo/a","Content":"x","Append":false}),
+                json!({"file_path":"/repo/a","content":"x"}),
+            ),
+            (
+                "edit_file",
+                json!({"Path":"/repo/a","Target":"x","Replacement":"y","AllowMultiple":true}),
+                json!({"file_path":"/repo/a","old_string":"x","new_string":"y","replace_all":true}),
+            ),
+            (
+                "edit_file",
+                json!({"Path":"/repo/a","Edits":[{"Target":"x","Replacement":"y"}]}),
+                json!({"file_path":"/repo/a","edits":[{"oldText":"x","newText":"y"}]}),
+            ),
+        ] {
+            let mut expected = expected;
+            native_paths(&mut expected);
+            let call = normalized(name, args);
+            assert_eq!(call.input(), &expected, "{name}");
+            assert!(call.normalization_complete(), "{name}");
+            // Only an edit list matches the original document; the engine's
+            // `batch_content_respects_original_matching_and_rejects_invalid_edits`
+            // pins how that differs from matching each edit's output.
+            assert_eq!(
+                call.edits_match_original(),
+                expected.get("edits").is_some(),
+                "{name}"
+            );
+            assert!(call.input().get("match_original").is_none(), "{name}");
+        }
+        // A replace-all across an edit list has no native form.
+        let all_edits = normalized(
+            "edit_file",
+            json!({"Path":"/repo/a","Edits":[{"Target":"x","Replacement":"y"}],"AllowMultiple":true}),
+        );
+        assert_eq!(all_edits.tool(), "Edit");
+        assert!(!all_edits.normalization_complete());
+
         let mut captured: Value = serde_json::from_str(include_str!(
             "../tests/fixtures/antigravity/live-hook-canary.json"
         ))
@@ -541,6 +720,21 @@ mod tests {
             (
                 "run_command",
                 json!({"CommandLine":"echo ok","Cwd":"relative"}),
+            ),
+            ("read_file", json!({"Path":"relative"})),
+            ("write_file", json!({"Path":"/repo/x"})),
+            (
+                "write_file",
+                json!({"Path":"/repo/x","Content":"x","Append":"yes"}),
+            ),
+            (
+                "edit_file",
+                json!({"Path":"/repo/x","Target":"","Replacement":"x"}),
+            ),
+            ("edit_file", json!({"Path":"/repo/x","Edits":[]})),
+            (
+                "edit_file",
+                json!({"Path":"/repo/x","Edits":[{"Target":"a","Replacement":"b"}],"Target":"a","Replacement":"b"}),
             ),
             ("view_file", json!({"AbsolutePath":"relative"})),
             (
@@ -584,6 +778,70 @@ mod tests {
             .unwrap();
             assert_eq!(call.tool(), "run_command");
             assert!(!call.normalization_complete());
+        }
+    }
+
+    #[test]
+    fn windows_device_paths_lower_while_relative_paths_stay_opaque() {
+        for (tool, field, path, lowered_tool) in [
+            (
+                "view_file",
+                "AbsolutePath",
+                r"\\?\C:\Users\me\.ssh\id_rsa",
+                "Read",
+            ),
+            (
+                "view_file",
+                "AbsolutePath",
+                r"\\.\C:\Users\me\.ssh\id_rsa",
+                "Read",
+            ),
+            (
+                "write_to_file",
+                "TargetFile",
+                r"\\?\UNC\localhost\C$\Users\me\.ssh\authorized_keys",
+                "Write",
+            ),
+            ("read_file", "Path", r"\\?\C:\Users\me\.ssh\id_rsa", "Read"),
+            (
+                "write_to_file",
+                "TargetFile",
+                r"\\?\C:\Users\me\run.bat",
+                "Write",
+            ),
+        ] {
+            let args = if lowered_tool == "Write" {
+                json!({ field: path, "CodeContent": "x\n" })
+            } else {
+                json!({ field: path })
+            };
+            let call = normalize_call(tool, args, r"C:\workspace\project", Platform::Windows)
+                .expect("antigravity call normalizes");
+            assert_eq!(call.tool(), lowered_tool, "{tool} {path}");
+            assert_eq!(call.input()["file_path"], path, "{tool} {path}");
+            assert!(call.normalization_complete(), "{tool} {path}");
+        }
+
+        // agy's fs.ParseAbsolutePath rejects relative paths (including literal
+        // %USERPROFILE% spellings) and raw non-filesystem device names before
+        // file I/O, so they stay opaque rather than planning workspace-relative I/O.
+        for (tool, args) in [
+            (
+                "view_file",
+                json!({"AbsolutePath": r"%USERPROFILE%\.ssh\id_rsa"}),
+            ),
+            ("view_file", json!({"AbsolutePath": r"notes.txt"})),
+            ("read_file", json!({"Path": r"notes.txt"})),
+            (
+                "write_to_file",
+                json!({"TargetFile": r"%USERPROFILE%\.ssh\authorized_keys", "CodeContent": "x\n"}),
+            ),
+            ("view_file", json!({"AbsolutePath": r"\\.\PhysicalDrive0"})),
+        ] {
+            let call = normalize_call(tool, args, r"C:\workspace\project", Platform::Windows)
+                .expect("antigravity call normalizes");
+            assert_eq!(call.tool(), tool, "{tool}");
+            assert!(!call.normalization_complete(), "{tool}");
         }
     }
 }

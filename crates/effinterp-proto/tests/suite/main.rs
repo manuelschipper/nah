@@ -8,6 +8,7 @@ mod analysis_v1;
 mod condition_combine;
 mod condition_excludes;
 mod condition_model;
+mod effect_edits;
 mod effect_query;
 mod path_normalization;
 mod protocol;

@@ -1,9 +1,10 @@
 use crate::shell::lex::{Op, RedirKind, ShellDupTarget, ShellSpan, Tok};
 
 use super::compound_pipeline::{attach_compound_redirects, isolate_compound_pipeline};
+use super::simple_command::INNER_KEYWORDS;
 use super::{
-    ShellGroupKind, ShellItem, ShellParser, ShellRedirection, ShellSimpleCommand, shell_items_span,
-    unquoted_literal_text,
+    ShellDialect, ShellGroupKind, ShellItem, ShellParser, ShellRedirection, ShellSimpleCommand,
+    shell_items_span, unquoted_literal_text,
 };
 
 /// Why a command list stopped: end of input, a terminator keyword now under
@@ -14,6 +15,26 @@ pub(super) enum CommandListStop {
     RParen,
     /// `;;` at the end of a `case` arm.
     DSemi,
+    /// A [`ListShape::Sublist`] ended before a separator or a closer, or a
+    /// [`ListShape::ZshCondition`] before a command no separator divides
+    /// from the one ahead of it. The token is left under the cursor.
+    Unseparated,
+}
+
+/// How much a command list takes before it stops.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ListShape {
+    /// Commands up to the list's terminator.
+    Whole,
+    /// One zsh sublist, the body of a short loop: pipelines joined by `&&`
+    /// and `||`, up to the first `;`, `&`, newline or closing keyword, which
+    /// belongs to the list around the loop.
+    Sublist,
+    /// The test of a zsh `if`, `while` or `until`, which also ends at a word
+    /// right after a delimited command (`[[ ... ]]`, `(( ... ))`, a closed
+    /// group) with no separator between them: the `{` of a brace body or the
+    /// first word of a short one.
+    ZshCondition,
 }
 
 impl ShellParser<'_> {
@@ -26,6 +47,31 @@ impl ShellParser<'_> {
         terms: &[&str],
         paren_terminates: bool,
         depth: u32,
+    ) -> (Vec<ShellItem>, CommandListStop) {
+        self.parse_list(terms, paren_terminates, depth, ListShape::Whole)
+    }
+
+    /// [`Self::parse_command_list`] taking as much as `shape` allows.
+    pub(super) fn parse_list(
+        &mut self,
+        terms: &[&str],
+        paren_terminates: bool,
+        depth: u32,
+        shape: ListShape,
+    ) -> (Vec<ShellItem>, CommandListStop) {
+        let zsh_brace = self.dialect == ShellDialect::Zsh && terms.contains(&"}");
+        self.zsh_brace_lists += u32::from(zsh_brace);
+        let listed = self.parse_list_items(terms, paren_terminates, depth, shape);
+        self.zsh_brace_lists -= u32::from(zsh_brace);
+        listed
+    }
+
+    fn parse_list_items(
+        &mut self,
+        terms: &[&str],
+        paren_terminates: bool,
+        depth: u32,
+        shape: ListShape,
     ) -> (Vec<ShellItem>, CommandListStop) {
         let opener = self.pos.saturating_sub(1);
         let mut items = Vec::new();
@@ -66,6 +112,23 @@ impl ShellParser<'_> {
                 break CommandListStop::Eof;
             }
             let first_new_item = items.len();
+            if shape == ListShape::Sublist
+                && matches!(
+                    tok,
+                    Tok::Op(
+                        Op::Semi
+                            | Op::Amp
+                            | Op::Newline
+                            | Op::RParen
+                            | Op::DSemi
+                            | Op::SemiAmp
+                            | Op::DSemiAmp,
+                        _
+                    )
+                )
+            {
+                break CommandListStop::Unseparated;
+            }
             match tok {
                 Tok::Op(op @ (Op::AndIf | Op::OrIf), _) => {
                     isolate_compound_pipeline(&mut items, pipeline_start, compound_pipeline);
@@ -242,6 +305,26 @@ impl ShellParser<'_> {
                         if terms.contains(&text.as_str()) {
                             break CommandListStop::Keyword(text);
                         }
+                        // A word that closes a construct around a short
+                        // loop ends its sublist.
+                        if shape == ListShape::Sublist
+                            && (INNER_KEYWORDS.contains(&text.as_str())
+                                || matches!(text.as_str(), "}" | "end"))
+                        {
+                            break CommandListStop::Unseparated;
+                        }
+                    }
+                    if shape == ListShape::ZshCondition
+                        && !items.is_empty()
+                        && matches!(
+                            self.toks.get(self.pos.wrapping_sub(1)),
+                            Some(Tok::Word(_) | Tok::Op(Op::RParen, _))
+                        )
+                    {
+                        self.zsh_forms = true;
+                        break CommandListStop::Unseparated;
+                    }
+                    if let Some(text) = unquoted_literal_text(w) {
                         let span = w.span;
                         if text == "coproc" && !self.past_nest(depth) {
                             self.pos += 1;
@@ -368,7 +451,7 @@ impl ShellParser<'_> {
         let opens = matches!(
             text,
             "if" | "for" | "while" | "until" | "select" | "case" | "{"
-        );
+        ) || self.zsh_compound_word(text);
         if !opens {
             return None;
         }
@@ -391,9 +474,17 @@ impl ShellParser<'_> {
             });
         }
         Some(match text {
+            "if" if self.dialect == ShellDialect::Zsh => {
+                self.parse_zsh_if_command(depth, span.start)
+            }
             "if" => self.parse_if_command(depth, span.start),
-            "for" => self.parse_for_or_select(depth, false, span.start),
-            "select" => self.parse_for_or_select(depth, true, span.start),
+            "for" => self.parse_for_or_select(depth, false, span.start, false),
+            "foreach" => {
+                self.zsh_forms = true;
+                self.parse_for_or_select(depth, false, span.start, true)
+            }
+            "select" => self.parse_for_or_select(depth, true, span.start, false),
+            "repeat" => self.parse_zsh_repeat(depth, span.start),
             "while" | "until" => self.parse_while_or_until(depth, text == "until", span.start),
             "case" => self.parse_case_command(depth, span.start),
             "{" => self.parse_brace_group(depth),

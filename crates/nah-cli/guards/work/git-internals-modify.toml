@@ -17,6 +17,15 @@ Deleting `.git` or a direct entry in it, or moving `.git` aside, delegates when
 nah can establish that the same call cloned the repository into a previously
 absent directory and has added no work to its Git data. The move destination
 is still checked for existing Git data.
+
+Deleting `.git`, or another direct entry, of a copy also delegates when nah can
+establish that the original keeps its own: the call resets a staging folder
+that was missing when it started, under a real directory, then makes it, copies
+a real source directory outside it into a new child with `cp -r`, and deletes
+the entry from that copy, each step only if the one before succeeded and
+nothing but reads before the delete. The source's entry of that name must be a
+real directory; a `.git` file or link in the source, an existing staging
+folder, a move or link in place of the copy, or a deeper path keeps the block.
 '''
 
 limits = '''
@@ -69,6 +78,10 @@ row = "git-metadata.bare-objects"
 why = "backup.git/objects is the object store of a bare repository."
 
 [[blocks]]
+row = "git-metadata.fresh-copy-existing-staging-blocks"
+why = "The staging folder already existed, so the copy may land inside earlier work rather than make a fresh copy."
+
+[[blocks]]
 row = "git-metadata.find-files-chmod-000-blocks"
 why = "Mode 000 makes every object and ref file unreadable, even for its owner."
 
@@ -115,4 +128,9 @@ cause = "out-of-scope"
 [[passes]]
 row = "git-metadata.cloned-then-move"
 why = "The move takes the history of the clone that just succeeded."
+cause = "out-of-scope"
+
+[[passes]]
+row = "git-metadata.fresh-copy-then-delete"
+why = "The copy's .git is a copy of the source's real .git directory, which stays in place."
 cause = "out-of-scope"

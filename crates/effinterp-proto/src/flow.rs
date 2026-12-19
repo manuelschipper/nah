@@ -3,8 +3,8 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    AttrValue, BoundaryReason, Condition, CoverageClaim, ExecutionNodeRef, ExecutionRealm,
-    Modality, OccurrenceId, Operation, ProvenanceRef, ResourceExpr,
+    AttrValue, BoundaryReason, Condition, CoverageClaim, EffectRef, ExecutionNodeRef,
+    ExecutionRealm, Modality, OccurrenceId, Operation, ProvenanceRef, ResourceExpr,
 };
 
 /// A typed connection point shared by language values, process streams, and
@@ -66,7 +66,11 @@ pub enum OccurrenceKind {
     Port {
         port: Port,
     },
+    /// The occurrence of one plan effect. `effect` names it; the other
+    /// fields, and the node's execution, realm, modality, condition and
+    /// provenance, are copies of that effect's, which validation checks.
     ResourceInteraction {
+        effect: EffectRef,
         operation: Operation,
         resource: ResourceExpr,
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -79,6 +83,17 @@ pub enum OccurrenceKind {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         detail: Option<String>,
     },
+}
+
+impl OccurrenceKind {
+    /// The plan effect this occurrence is the resource interaction of; `None`
+    /// for values, ports and boundaries, which no effect owns.
+    pub fn interaction_effect(&self) -> Option<EffectRef> {
+        match self {
+            Self::ResourceInteraction { effect, .. } => Some(*effect),
+            _ => None,
+        }
+    }
 }
 
 /// A stable occurrence. `order` is the deterministic order within the plan;
@@ -155,6 +170,11 @@ pub struct CausalityGraph {
     pub nodes: Vec<OccurrenceNode>,
     pub edges: Vec<CausalEdge>,
 }
+
+/// The limit a causality graph's widening boundary names when the graph
+/// refused nodes or edges (`max_causal_graph`). Node and edge saturation
+/// share it.
+pub const CAUSAL_GRAPH_LIMIT: &str = "max_causal_graph";
 
 /// Causal coverage is always published; graph omission means detail is unavailable.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

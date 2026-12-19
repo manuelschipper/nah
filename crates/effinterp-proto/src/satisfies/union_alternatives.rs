@@ -1,4 +1,4 @@
-use super::{Match, ProofStep, RelationEvaluator, and, step, yes};
+use super::{Match, MatchKind, ProofStep, RelationEvaluator, and, combine_match_or, step, yes};
 use crate::ResourceExpr;
 
 impl RelationEvaluator<'_> {
@@ -18,16 +18,19 @@ impl RelationEvaluator<'_> {
                     return result;
                 }
             } else {
-                match candidate {
-                    Match::Satisfied { .. } => return candidate,
-                    Match::Indeterminate { .. } => {
-                        result = if matches!(result, Match::Indeterminate { .. }) {
-                            and(result, candidate)
-                        } else {
-                            candidate
-                        }
+                match combine_match_or(result.kind(), candidate.kind()) {
+                    MatchKind::Satisfied => return candidate,
+                    MatchKind::Indeterminate => {
+                        result = match (&result, &candidate) {
+                            (Match::Indeterminate { .. }, Match::Indeterminate { .. }) => {
+                                and(result, candidate)
+                            }
+                            (Match::Indeterminate { .. }, _) => result,
+                            (_, Match::Indeterminate { .. }) => candidate,
+                            _ => unreachable!(),
+                        };
                     }
-                    _ => (),
+                    MatchKind::NotSatisfied => {}
                 }
             }
         }

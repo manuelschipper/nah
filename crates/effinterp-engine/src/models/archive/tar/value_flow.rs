@@ -3,6 +3,7 @@ use effinterp_proto::{CausalAssurance, Port, ProvenanceRef};
 use crate::builder::PlanBuilder;
 use crate::flow::{BindEnd, FlowStage, PortBinding};
 use crate::models::InvocationCtx;
+use crate::models::stream_decode::unpacked_from_files_attr;
 use crate::word::Word;
 
 use super::TarMode;
@@ -20,7 +21,13 @@ enum AuditedTarBinding {
     CreateArchiveEndpoint,
     ExtractStdoutFile,
     ExtractStdoutStdin,
-    ExtractStdoutUnknown,
+    /// Extraction to stdout with no `-f`: the archive is TAPE's or the
+    /// compiled default, which common builds set to standard input (GNU
+    /// tar's `DEFAULT_ARCHIVE` is usually `-`; bsdtar reads stdin unless
+    /// TAPE is set). Standard input is read as a possible archive, so bytes
+    /// piped in are judged as `-f -` would have them; the archive endpoint's
+    /// boundary still says the choice is a build's.
+    ExtractStdoutDefaultArchive,
 }
 
 /// Tar value flow is exact only when the binding and effective invocation are established.
@@ -35,7 +42,6 @@ pub(super) fn emit_tar_value_flow(
 ) {
     let TarArguments {
         ref args,
-        ref operands,
         ref member_lists,
         ref tar_options,
         ref unknown,
@@ -79,8 +85,8 @@ pub(super) fn emit_tar_value_flow(
         {
             Some(AuditedTarBinding::ExtractStdoutFile)
         }
-        (Some(TarMode::Extract), true, None) if !operands.is_empty() => {
-            Some(AuditedTarBinding::ExtractStdoutUnknown)
+        (Some(TarMode::Extract), true, None) => {
+            Some(AuditedTarBinding::ExtractStdoutDefaultArchive)
         }
         _ => None,
     });
@@ -95,11 +101,26 @@ pub(super) fn emit_tar_value_flow(
         archive.as_ref().and_then(|(_, word)| word.as_literal()),
     )
     .filter(|binding| Some(*binding) == possible);
+    // An extraction of members to stdout from an archive on disk writes what
+    // that file holds, unpacked, as `ar p` and `7z x -so` do; asked before
+    // the transform joins the plan.
+    let unpacked_from = match possible {
+        Some(AuditedTarBinding::ExtractStdoutFile | AuditedTarBinding::ExtractStdoutStdin) => {
+            archive
+                .as_ref()
+                .and_then(|(_, word)| unpacked_from_files_attr(builder, ctx, [word]))
+        }
+        Some(AuditedTarBinding::ExtractStdoutDefaultArchive) => {
+            unpacked_from_files_attr(builder, ctx, std::iter::empty::<&Word>())
+        }
+        _ => None,
+    };
     tar_value_stage(
         builder,
         ctx,
         model_node,
         possible,
+        unpacked_from,
         if (audited.is_some() || !member_lists.is_empty() && possible.is_some())
             && (tar_options_empty || tar_options_exact(tar_options.as_ref()))
             && unknown.is_empty()
@@ -124,7 +145,7 @@ fn audited_tar_binding(
     let mut to_stdout = false;
     let mut operands = 0;
     let mut compression = 0;
-    let mut force_local = false;
+    let mut force_local = dialect == super::TarDialect::Bsd;
     let mut end_of_options = false;
     let mut i = 1;
     while i < argv.len() {
@@ -260,16 +281,20 @@ fn audited_tar_binding(
         {
             Some(AuditedTarBinding::ExtractStdoutFile)
         }
-        (Some(TarMode::Extract), true, None, 1..) => Some(AuditedTarBinding::ExtractStdoutUnknown),
+        (Some(TarMode::Extract), true, None, 1..) => {
+            Some(AuditedTarBinding::ExtractStdoutDefaultArchive)
+        }
         _ => None,
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn tar_value_stage(
     builder: &mut PlanBuilder,
     ctx: &InvocationCtx,
     model_node: ProvenanceRef,
     audited: Option<AuditedTarBinding>,
+    unpacked_from: Option<(&'static str, &'static str)>,
     assurance: CausalAssurance,
     sources: &[u32],
     archive: Option<u32>,
@@ -279,7 +304,7 @@ fn tar_value_stage(
         Some(
             AuditedTarBinding::ExtractStdoutFile
                 | AuditedTarBinding::ExtractStdoutStdin
-                | AuditedTarBinding::ExtractStdoutUnknown
+                | AuditedTarBinding::ExtractStdoutDefaultArchive
         )
     )
     .then(|| {
@@ -288,20 +313,20 @@ fn tar_value_stage(
             id: Default::default(),
             operation: effinterp_proto::Operation::new("process.stream_transform"),
             resource: crate::models::common::code_execution_resource(ctx),
-            attributes: std::collections::BTreeMap::from([
+            attributes: [
+                ("transform", "extract"),
+                ("format", "tar"),
+                ("selection", "archive_member"),
+            ]
+            .into_iter()
+            .chain(unpacked_from)
+            .map(|(name, value)| {
                 (
-                    "transform".into(),
-                    effinterp_proto::AttrValue::String("extract".into()),
-                ),
-                (
-                    "format".into(),
-                    effinterp_proto::AttrValue::String("tar".into()),
-                ),
-                (
-                    "selection".into(),
-                    effinterp_proto::AttrValue::String("archive_member".into()),
-                ),
-            ]),
+                    name.into(),
+                    effinterp_proto::AttrValue::String(value.into()),
+                )
+            })
+            .collect(),
             modality: effinterp_proto::Modality::May,
             realm: effinterp_proto::ExecutionRealm::Host,
             condition: None,
@@ -347,7 +372,9 @@ fn tar_value_stage(
                 ]
             })
             .collect(),
-        Some(AuditedTarBinding::ExtractStdoutStdin) => transform
+        Some(
+            AuditedTarBinding::ExtractStdoutStdin | AuditedTarBinding::ExtractStdoutDefaultArchive,
+        ) => transform
             .into_iter()
             .flat_map(|transform| {
                 [
@@ -362,14 +389,6 @@ fn tar_value_stage(
                         to: BindEnd::Port(Port::Stdout),
                     },
                 ]
-            })
-            .collect(),
-        Some(AuditedTarBinding::ExtractStdoutUnknown) => transform
-            .into_iter()
-            .map(|transform| PortBinding {
-                assurance,
-                from: BindEnd::Effect(transform),
-                to: BindEnd::Port(Port::Stdout),
             })
             .collect(),
         None => Vec::new(),

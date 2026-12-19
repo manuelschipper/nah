@@ -37,7 +37,9 @@ use causal_graph::{
     CausalGraphBuilder, causal_budget_saturation, normalize_causal_edges, occurrence_origin,
 };
 use command_bindings::{command_bindings, echo_printf_has_producers, environment_stdout_stage};
-use descriptor_redirections::{DescriptorDestination, resolve_descriptor_redirections};
+use descriptor_redirections::{
+    DescriptorDestination, descriptor_redirection_bindings, resolve_descriptor_redirections,
+};
 use effect_occurrences::record_effect_occurrences;
 use execution_causality::{
     add_execution_source_and_launch_edges, add_spawn_interpretation_edges,
@@ -110,6 +112,7 @@ pub(crate) struct FlowStage {
 
 /// One command stage handed to the flow builder. Effect ranges are captured
 /// around the stage's analysis; shell stages also carry source provenance.
+#[derive(Clone)]
 pub(crate) struct StageSpec {
     pub name: Option<String>,
     pub words: Vec<Word>,
@@ -134,6 +137,106 @@ pub(crate) struct StageSpec {
     /// The resource selection the command prints, as its model declares it
     /// for a substitution that captures stdout.
     pub stdout_selections: Vec<ModelCausalBinding>,
+    /// Each program the stage launched, when it launched more than one, as
+    /// a head naming a choice of programs does (`"$d/cat"` after a branch
+    /// chose `d`). Empty otherwise: `execution`, `name`, `words` and
+    /// `model_bindings` then describe the one program.
+    pub launches: Vec<StageLaunch>,
+}
+
+/// The program a stage runs, by the name its flow bindings follow: a system
+/// standard program directory path (`/usr/bin/curl`) selects its model by
+/// basename.
+pub(crate) fn stage_program_name(
+    head: &Word,
+    dialect: effinterp_proto::OsDialect,
+) -> Option<String> {
+    let path = head.as_literal()?;
+    Some(
+        if crate::exec::established_program(&Word::literal(path), dialect) {
+            path.rsplit('/').next().unwrap_or(path).to_string()
+        } else {
+            path.to_string()
+        },
+    )
+}
+
+/// Whether the stage's program is `program` for a binding that raises its
+/// flows: by its established name, or by the name its execution's word
+/// fixes, as a path outside the system program directories names it
+/// (`/opt/homebrew/bin/tee`, `"$TOOLS/echo"`). A danger reading only:
+/// what excuses keys on `StageSpec::name`, which only an established program
+/// gives.
+pub(crate) fn stage_runs_program(builder: &PlanBuilder, spec: &StageSpec, program: &str) -> bool {
+    spec.name.as_deref() == Some(program)
+        || spec
+            .execution
+            .and_then(|execution| builder.launch_name(execution))
+            == Some(program)
+}
+
+/// One program of a stage that launched several (`StageSpec::launches`):
+/// what its own argv and model bind, judged as if it were the stage's only
+/// program.
+#[derive(Clone)]
+pub(crate) struct StageLaunch {
+    pub execution: ExecutionNodeRef,
+    pub name: Option<String>,
+    pub words: Vec<Word>,
+    pub model_bindings: Vec<ModelCausalBinding>,
+}
+
+impl StageSpec {
+    /// The stage as each program it launched: itself when it launched one,
+    /// otherwise one view per launch whose program, words, model bindings
+    /// and execution are that launch's own. A launch's effects are the run
+    /// of the stage's effects up to its last; the first also keeps those
+    /// that ran before any launch, as a stage with one program does.
+    pub(crate) fn launch_views(&self, builder: &PlanBuilder) -> Vec<std::borrow::Cow<'_, Self>> {
+        if self.launches.len() < 2 {
+            return vec![std::borrow::Cow::Borrowed(self)];
+        }
+        let mut start = self.effect_start;
+        let count = self.launches.len();
+        // Each view is one launch: clone the stage's own fields once, not
+        // every launch's words once per launch.
+        let stage = Self {
+            launches: Vec::new(),
+            ..self.clone()
+        };
+        self.launches
+            .iter()
+            .enumerate()
+            .map(|(index, launch)| {
+                let end = if index + 1 == count {
+                    self.effect_end
+                } else {
+                    (self.effect_start..self.effect_end)
+                        .rev()
+                        .find(|effect| {
+                            builder
+                                .effect_execution(*effect as usize)
+                                .is_some_and(|owner| {
+                                    builder.execution_is_within(launch.execution, owner)
+                                })
+                        })
+                        .map_or(start, |last| (last + 1).max(start))
+                };
+                let view = Self {
+                    name: launch.name.clone(),
+                    words: launch.words.clone(),
+                    execution: Some(launch.execution),
+                    effect_start: start,
+                    effect_end: end,
+                    model_bindings: launch.model_bindings.clone(),
+                    reading: None,
+                    ..stage.clone()
+                };
+                start = end;
+                std::borrow::Cow::Owned(view)
+            })
+            .collect()
+    }
 }
 
 /// Build the flow graph for one multi-stage pipeline and record it on the
@@ -141,7 +244,7 @@ pub(crate) struct StageSpec {
 /// only after each stage's ordered redirections are applied.
 pub(crate) fn build_pipeline(builder: &mut PlanBuilder, stages: Vec<StageSpec>) {
     let n = stages.len();
-    let has_pending_flows = pipeline_has_pending_flows(&stages);
+    let has_pending_flows = pipeline_has_pending_flows(builder, &stages);
     let fd_tables: Vec<HashMap<Descriptor, DescriptorDestination>> = stages
         .iter()
         .enumerate()
@@ -152,8 +255,15 @@ pub(crate) fn build_pipeline(builder: &mut PlanBuilder, stages: Vec<StageSpec>) 
     wire_pipeline_edges(builder, &stages, &fd_tables, &stage_ids, has_pending_flows);
 }
 
-/// Single commands need a stage only when their internal data path matters.
+/// Single commands need a stage only when their internal data path matters,
+/// for any program the command launched.
 pub(crate) fn needs_single_stage(builder: &PlanBuilder, spec: &StageSpec) -> bool {
+    spec.launch_views(builder)
+        .iter()
+        .any(|view| launch_needs_single_stage(builder, view))
+}
+
+fn launch_needs_single_stage(builder: &PlanBuilder, spec: &StageSpec) -> bool {
     let has = |operation| {
         (spec.effect_start..spec.effect_end).any(|index| {
             effect_is_within_stage_execution(builder, spec, index)
@@ -178,7 +288,7 @@ pub(crate) fn needs_single_stage(builder: &PlanBuilder, spec: &StageSpec) -> boo
             })
         || spec.stdin_value
         || request_values
-        || echo_printf_has_producers(spec)
+        || echo_printf_has_producers(builder, spec)
         || !command_bindings(builder, spec).is_empty()
         || has("process.code_execution")
         || has("network.download") && has("filesystem.write")
@@ -193,7 +303,13 @@ pub(crate) fn build_root_exec_stage(
     spec: StageSpec,
     provenance: Vec<ProvenanceRef>,
 ) {
-    let bindings = command_bindings(builder, &spec);
+    let mut bindings = command_bindings(builder, &spec);
+    let descriptors = resolve_descriptor_redirections(0, 1, &spec.inherited_redirs, &spec.redirs);
+    bindings.extend(descriptor_redirection_bindings(
+        builder,
+        &descriptors,
+        spec.words.is_empty(),
+    ));
     builder.flow_stage(FlowStage {
         execution: spec.execution,
         effects: (spec.effect_start..spec.effect_end).collect(),
@@ -214,6 +330,7 @@ pub(crate) fn build_causality(
     stage_edges: &[Flow],
     transfer_bindings: &[TransferBinding],
     budget: &crate::nest::Budget,
+    path_platform: effinterp_proto::PathPlatform,
     mut coverage: effinterp_proto::CoverageLevel,
     max_nodes: usize,
     max_edges: usize,
@@ -252,15 +369,18 @@ pub(crate) fn build_causality(
         boundaries,
         effect_nodes,
         transfer_bindings,
+        path_platform,
     );
     add_resource_transitions(
         &mut graph,
         effects,
+        provenance,
         execution_graph,
         effect_nodes,
         transfer_bindings,
         stages,
         budget,
+        path_platform,
     );
     add_resource_transfer_edges(&mut graph, effects, effect_nodes, transfer_bindings);
     add_execution_source_and_launch_edges(
@@ -310,7 +430,7 @@ pub(crate) fn build_causality(
             "boundary:causality_widened".to_string(),
             OccurrenceKind::Boundary {
                 reason: BoundaryReason::LIMIT_SATURATED,
-                limit: Some("max_causal_graph".to_string()),
+                limit: Some(effinterp_proto::CAUSAL_GRAPH_LIMIT.to_string()),
                 detail: Some(detail.to_string()),
             },
             None,
@@ -394,7 +514,7 @@ fn effect_is_owned_by_execution(
 
 /// A stage may launch separately in different directories. The stage's own
 /// source span is the leading evidence of every direct launch.
-fn stage_executions(builder: &PlanBuilder, spec: &StageSpec) -> Vec<ExecutionNodeRef> {
+pub(crate) fn stage_executions(builder: &PlanBuilder, spec: &StageSpec) -> Vec<ExecutionNodeRef> {
     if let Some(execution) = spec.execution {
         return vec![execution];
     }

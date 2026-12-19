@@ -8,7 +8,7 @@ use std::io::Write;
 use std::path::Path;
 use std::process::Stdio;
 
-use nah_proto::decision::{DecisionOutput, Verdict};
+use nah_proto::decision::Verdict;
 use serde_json::{Value, json};
 
 /// A recursive delete the engine establishes in full.
@@ -28,11 +28,11 @@ fn nah(home: &Path, arguments: &[&str]) -> std::process::Output {
         .unwrap()
 }
 
-fn decide(home: &Path, cwd: &Path, command: &str) -> DecisionOutput {
+fn decide(home: &Path, cwd: &Path, command: &str) -> support::DecideReply {
     decide_input(home, cwd, "Bash", json!({"command": command}))
 }
 
-fn decide_input(home: &Path, cwd: &Path, tool: &str, input: Value) -> DecisionOutput {
+fn decide_input(home: &Path, cwd: &Path, tool: &str, input: Value) -> support::DecideReply {
     let mut child = support::nah_command()
         .arg("decide")
         .env("HOME", home)

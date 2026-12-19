@@ -5,6 +5,29 @@ use super::lexical_path::{PathIdentity, fold_path_spelling};
 use super::{Sensitivity, lexically_contains, selects_known_path};
 use crate::ctx::{AbsolutePath, Platform};
 
+/// The secret keys Nah signs its own state with, under a home directory.
+/// `nap.key` is the only one it writes: a managed machine's nap carries no
+/// signature, and the key that hashes a replayed session's terms never
+/// leaves memory. A new key file belongs here and in the nap files of
+/// `nah_protection_tier`.
+const NAH_SIGNING_KEY_HOME_PATHS: &[&str] = &[NAH_SIGNING_KEY_HOME_PATH];
+const NAH_SIGNING_KEY_HOME_PATH: &str = ".nah/nap.key";
+
+/// The file name of Nah's signing key in its state folder.
+pub const NAH_SIGNING_KEY_NAME: &str = "nap.key";
+
+/// Where Nah keeps its signing key for the user whose home is `home`.
+pub fn nah_signing_key_path(home: &AbsolutePath, platform: Platform) -> Option<AbsolutePath> {
+    AbsolutePath::new(
+        platform,
+        format!(
+            "{}/{NAH_SIGNING_KEY_HOME_PATH}",
+            home.as_str().trim_end_matches(['/', '\\'])
+        ),
+    )
+    .ok()
+}
+
 /// Key material under a home directory that nothing can reissue.
 const KEY_MATERIAL_HOME_PATHS: &[&str] = &[
     ".gnupg/private-keys-v1.d",
@@ -232,6 +255,20 @@ fn path_sensitivity(
     })
     .collect::<Vec<_>>();
     let either = |check: &dyn Fn(&Spelling) -> bool| spellings.iter().any(check);
+    // First, so a pattern that also selects another secret keeps the label
+    // of the one no rule switch or nap releases.
+    if either(&|spelling| {
+        matches_home_path(
+            &spelling.path,
+            spelling.home_relative.as_deref(),
+            home,
+            NAH_SIGNING_KEY_HOME_PATHS,
+            identity,
+            pattern,
+        )
+    }) {
+        return Sensitivity::NahSigningKey;
+    }
     if either(&|spelling| {
         let Spelling {
             path,
@@ -401,6 +438,7 @@ fn basename(path: &str, identity: PathIdentity) -> String {
 }
 
 const HOME_RULE_PATHS: &[&[&str]] = &[
+    NAH_SIGNING_KEY_HOME_PATHS,
     KEY_MATERIAL_HOME_PATHS,
     KEY_HOME_PATHS,
     CREDENTIAL_CONFIG_HOME_PATHS,

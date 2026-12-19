@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use super::command_model_assertions::{
     analyze, attr, command_effects, has_boundary, has_effect, ops,
 };
-use effinterp_engine::Engine;
+use effinterp_engine::{Engine, ObservationBudget, ObservationResolver};
 use effinterp_proto::{
     AttrValue, CoverageLevel, Domain, HostContext, Plan, ProvenanceKind, ResourceExpr,
     ResourceIdentity, Subject, display_resource, validate_plan,
@@ -20,6 +20,84 @@ fn strings(values: &[&str]) -> AttrValue {
             .map(|value| AttrValue::String((*value).into()))
             .collect(),
     )
+}
+
+#[test]
+fn git_intent_to_add_lists_windows_backslash_glob_members() {
+    struct Listing;
+    impl ObservationResolver for Listing {
+        fn observe(
+            &self,
+            query: &effinterp_proto::ObservationQuery,
+            _: ObservationBudget,
+        ) -> effinterp_proto::ObservationOutcome {
+            match query {
+                effinterp_proto::ObservationQuery::Listing { path, depth } => {
+                    let files = match path.as_str() {
+                        "C:/workspace/project" => vec![
+                            "C:/workspace/project/notes.txt",
+                            "C:/workspace/project/README.md",
+                        ],
+                        "C:/" => vec!["C:/Windows"],
+                        _ => {
+                            return effinterp_proto::ObservationOutcome::Refused(
+                                effinterp_proto::ObservationRefusal::Unobserved,
+                            );
+                        }
+                    };
+                    effinterp_proto::ObservationOutcome::Listing(
+                        effinterp_proto::ListingFact::of_files(path, files, *depth).unwrap(),
+                    )
+                }
+                _ => effinterp_proto::ObservationOutcome::Refused(
+                    effinterp_proto::ObservationRefusal::Unobserved,
+                ),
+            }
+        }
+    }
+
+    for (source, expected) in [
+        (
+            r"git add -N -f 'C:\workspace\project\'*",
+            &[
+                "C:/workspace/project/README.md",
+                "C:/workspace/project/notes.txt",
+            ][..],
+        ),
+        (r"git add -N -f 'C:\'*", &["C:/Windows"][..]),
+    ] {
+        let plan = Engine::new()
+            .analyze_with_observations(
+                &Subject::Shell {
+                    source: source.into(),
+                    cwd: Some("C:/workspace/project".into()),
+                    context: HostContext {
+                        os_dialect: effinterp_proto::OsDialect::Windows,
+                        ..Default::default()
+                    },
+                },
+                None,
+                None,
+                Some(std::sync::Arc::new(Listing)),
+            )
+            .unwrap();
+        validate_plan(&plan).unwrap();
+        let selection = plan
+            .effects
+            .iter()
+            .find(|effect| effect.attributes.contains_key("content_pathspecs"))
+            .unwrap_or_else(|| {
+                panic!(
+                    "git intent-to-add selection for {source}: effects {:?}, boundaries {:?}",
+                    plan.effects, plan.boundaries
+                )
+            });
+        assert_eq!(
+            selection.attributes.get("content_pathspecs"),
+            Some(&strings(expected)),
+            "{source}"
+        );
+    }
 }
 
 #[test]
@@ -329,6 +407,51 @@ fn git_reset_hard_discards_worktree() {
             .iter()
             .any(|effect| effect.operation.0 == "git.reset_request")
     );
+}
+
+#[test]
+fn git_restore_backslash_pathspec_uses_the_effective_working_directory() {
+    use effinterp_proto::OsDialect::{Linux, Windows};
+
+    for (source, os_dialect, cwd, expected) in [
+        (r"git restore 'a\b'", Windows, "C:/w", Some("C:/w/a/b")),
+        (r"git restore 'a\b'", Linux, "/w", None),
+        (
+            r"docker run -w /repo example-image git restore 'a\b'",
+            Windows,
+            "C:/w",
+            None,
+        ),
+        (
+            r#"ssh example.invalid "git -C /repo restore 'a\b'""#,
+            Windows,
+            "C:/w",
+            None,
+        ),
+    ] {
+        let plan = Engine::new()
+            .analyze(&Subject::Shell {
+                source: source.into(),
+                cwd: Some(cwd.into()),
+                context: HostContext {
+                    os_dialect,
+                    ..Default::default()
+                },
+            })
+            .unwrap();
+        validate_plan(&plan).unwrap();
+        assert!(
+            plan.effects
+                .iter()
+                .any(|effect| effect.operation.as_str() == "git.worktree_discard"),
+            "{source}"
+        );
+        assert_eq!(
+            attr(&plan, "git.worktree_discard_request", "selections"),
+            expected.map(|path| strings(&[path])),
+            "{source}"
+        );
+    }
 }
 
 #[test]

@@ -6,7 +6,7 @@ use effinterp_proto::{
     Coverage, CoverageClaim, CoverageLevel, Domain, Effect, ExecutionAssurance, ExecutionEdge,
     ExecutionGraph, ExecutionNode, ExecutionNodeRef, ExecutionRealm, ExecutionStreams,
     OccurrenceKind, Plan, ProvenanceKind, ProvenanceNode, ProvenanceRef, ResourceExpr,
-    ResourceIdentity, SCHEMA_V1, Subject, ValidationError,
+    ResourceIdentity, SCHEMA_V2, Subject, ValidationError,
 };
 
 use crate::flow::{Flow, FlowStage, build_causality};
@@ -20,12 +20,14 @@ mod conditions;
 mod control_reachability;
 mod coverage;
 mod dataflow;
+mod effect_alternatives;
 mod effect_emission;
 mod execution_graph;
 mod execution_inputs;
 mod git_config;
 mod library_api;
 mod path_identity;
+mod process_path_aliases;
 mod provenance;
 mod request_provenance;
 mod source_writes;
@@ -35,8 +37,9 @@ pub(crate) use execution_graph::{RuntimeShell, ScriptInterpreter};
 use git_config::GitForeachBinding;
 pub(crate) use git_config::{GitConfigScope, GitConfigWrite};
 pub(crate) use library_api::exact_call_ranges;
+pub(crate) use path_identity::{CreatedLinkReach, CreatedSourceAlternatives, DirectoryCreation};
 pub(crate) use request_provenance::SourceAuthorship;
-pub(crate) use source_writes::{HazardDepth, SourceMutation, WrittenSource};
+pub(crate) use source_writes::{HazardDepth, PlanReadingMark, SourceMutation, WrittenSource};
 use source_writes::{SourceHazard, SourceWrite};
 
 /// Every effect domain the engine can emit, plus a catch-all. A lost or
@@ -156,6 +159,15 @@ pub struct PlanBuilder {
     pending_flow_edges: Vec<Flow>,
     pending_flow_keep: BTreeSet<u32>,
     environment_value_producers: BTreeMap<ProvenanceRef, Vec<crate::flow::FlowRef>>,
+    argument_source_values: BTreeMap<ProvenanceRef, Vec<crate::nest::SourceValueProducer>>,
+    /// The value ranges of each argv word a shell launch expanded, by
+    /// execution and argv position (`launch_argument_source_values`).
+    launch_argument_source_values:
+        BTreeMap<ExecutionNodeRef, Vec<Vec<crate::nest::SourceValueProducer>>>,
+    /// Execution whose program stdout an environment read reaches. Usually
+    /// this is the read's owner; a parent frontend may instead have expanded
+    /// the read into a nested program's source text.
+    program_environment_output_executions: BTreeMap<u32, ExecutionNodeRef>,
     /// Effect ranges of commands xargs ran, with the argv index xargs filled
     /// from its unrecovered stdin, for `settle_stdin_arguments`, and
     /// whether the stage that supplies that stdin has been settled.
@@ -165,6 +177,11 @@ pub struct PlanBuilder {
     channel_arguments: Vec<(u32, std::ops::Range<u32>, u32)>,
     /// NUL-framed path names emitted by an execution, not file contents.
     stdout_paths: Vec<(ExecutionNodeRef, crate::models::PrintedPaths)>,
+    /// The program name each launched execution's word fixes, whether or not
+    /// a catalog model ran for it (`record_launch_name`), for the flow
+    /// bindings of a stage that launched several programs or names its
+    /// program by a path.
+    launch_names: Vec<(ExecutionNodeRef, String)>,
     /// The exact text a launched process writes to its stdout, by the
     /// process's execution, where a frontend proves the program prints
     /// nothing else (`record_printed_text`).
@@ -221,6 +238,38 @@ pub struct PlanBuilder {
     /// its spelling. Until one is, every recorded name is the spelled one,
     /// and a lookup by spelling needs no question to the host.
     renamed_entries: bool,
+    /// The slots of the link creations whose stored text is being resolved
+    /// through the host's links now (`physical_link_target`). That walk asks
+    /// what the links on the way name, so a link whose text runs through
+    /// itself (`ln -s a/../b a`) would ask about itself without end; a slot
+    /// met again names nothing the plan can state, as the kernel's ELOOP.
+    resolving_link_targets: std::cell::RefCell<Vec<usize>>,
+    /// Link creations placed inside a destination that only may be a
+    /// directory, as one an earlier step only may have made: each slot,
+    /// with the destination's name, where the link stands in the
+    /// alternative where it is no directory
+    /// (`note_uncertain_link_landing`).
+    uncertain_link_landings: Vec<(usize, ResourceExpr)>,
+    /// Each host filesystem effect projected through a container bind mount,
+    /// paired with the container effect whose identity it carries. The host
+    /// path owns later name history, while the container effect retains the
+    /// command that states a created link's stored target.
+    bind_mount_effect_sources: Vec<(usize, usize)>,
+    /// Whether each effect can leave a link entry in its own realm. Earlier
+    /// effects do not change as the plan grows; a new transfer binding or
+    /// checkpoint rollback clears answers whose source-to-destination
+    /// history may have changed.
+    link_making_effects: std::cell::RefCell<Vec<Option<bool>>>,
+    /// How many leading effects are known to leave no link entry
+    /// (`PlanBuilder::effects_may_make_link`). Cleared with
+    /// `link_making_effects`.
+    link_free_effects: std::cell::Cell<usize>,
+    /// What each script's text says about its command order
+    /// (`effect_alternatives::ScriptOrderAnswers`), read once per text.
+    script_order_answers: std::cell::RefCell<effect_alternatives::ScriptOrderAnswers>,
+    /// Name-history answers one outermost created-link query shares
+    /// (`path_identity::NameHistoryCache`); empty between queries.
+    name_history: std::cell::RefCell<path_identity::NameHistoryCache>,
     /// Host `git config` writes in walk order, so a later git invocation in
     /// the same subject reads the configuration they set.
     git_config_writes: Vec<GitConfigWrite>,
@@ -248,9 +297,30 @@ pub struct PlanBuilder {
     unknown_environment_names: bool,
     /// Callables being walked, for required-on-success reachability.
     control: crate::control_flow::ControlStack,
+    /// Slots of one effect recorded as several per-process alias readings
+    /// (`read_effect_process_aliases`): what a model states about the
+    /// effect afterwards, such as its written content, holds for each.
+    alias_reading_slots: Vec<std::ops::Range<u32>>,
 }
 
 impl PlanBuilder {
+    /// Where `nodes` come from in the source: what an execution node among
+    /// them cites (the launch's source span, which every reading of one
+    /// launch shares, each under an execution node of its own), and any
+    /// other node itself.
+    pub(crate) fn launch_site(&self, nodes: &[ProvenanceRef]) -> Vec<ProvenanceRef> {
+        nodes
+            .iter()
+            .flat_map(|node| {
+                let entry = &self.provenance[node.0 as usize];
+                match entry.kind {
+                    ProvenanceKind::Execution { .. } => entry.antecedents.clone(),
+                    _ => vec![*node],
+                }
+            })
+            .collect()
+    }
+
     pub fn new(
         subject: Subject,
         engine_version: String,
@@ -284,6 +354,7 @@ impl PlanBuilder {
             mounts: Vec::new(),
             source_span: None,
             realm: ExecutionRealm::Host,
+            process_table: effinterp_proto::ProcessTable::Host,
             assurance: ExecutionAssurance::Exact,
             evidence: Vec::new(),
             input: None,
@@ -346,9 +417,13 @@ impl PlanBuilder {
             pending_flow_edges: Vec::new(),
             pending_flow_keep: BTreeSet::new(),
             environment_value_producers: BTreeMap::new(),
+            argument_source_values: BTreeMap::new(),
+            launch_argument_source_values: BTreeMap::new(),
+            program_environment_output_executions: BTreeMap::new(),
             stdin_arguments: Vec::new(),
             channel_arguments: Vec::new(),
             stdout_paths: Vec::new(),
+            launch_names: Vec::new(),
             printed_texts: Vec::new(),
             stdout_unconsumed: false,
             stdout_redirected: false,
@@ -364,6 +439,13 @@ impl PlanBuilder {
             script_reads: Vec::new(),
             code_reads: Vec::new(),
             renamed_entries: false,
+            resolving_link_targets: Default::default(),
+            uncertain_link_landings: Vec::new(),
+            bind_mount_effect_sources: Vec::new(),
+            link_making_effects: Default::default(),
+            link_free_effects: Default::default(),
+            script_order_answers: Default::default(),
+            name_history: Default::default(),
             git_config_writes: Vec::new(),
             git_config_hazards: Vec::new(),
             pipeline_stages: Vec::new(),
@@ -372,6 +454,7 @@ impl PlanBuilder {
             git_foreach_stack: Vec::new(),
             unknown_environment_names: false,
             control: Default::default(),
+            alias_reading_slots: Vec::new(),
         }
     }
 
@@ -425,6 +508,17 @@ impl PlanBuilder {
 
     pub(crate) fn path_platform(&self) -> effinterp_proto::PathPlatform {
         self.path_platform
+    }
+
+    /// The tool dialect an invocation in the current realm runs under: the
+    /// analyzed host's, since only the host realm carries host context. A
+    /// container or remote realm runs tools of its own, so there it is
+    /// unknown.
+    pub(crate) fn os_dialect(&self) -> effinterp_proto::OsDialect {
+        match crate::nest::subject_context(&self.subject) {
+            Some(context) if self.is_host_realm() => context.os_dialect,
+            _ => effinterp_proto::OsDialect::Unknown,
+        }
     }
 
     /// Nested groups past the walker's frame bound. Established effects stay;
@@ -689,6 +783,26 @@ impl PlanBuilder {
         self.boundary_with_coverage(boundary, CoverageLevel::Partial)
     }
 
+    pub(crate) fn effects(&self) -> &[Effect] {
+        &self.effects
+    }
+
+    pub(crate) fn boundaries(&self) -> &[Boundary] {
+        &self.boundaries
+    }
+
+    pub(crate) fn provenance(&self) -> &[ProvenanceNode] {
+        &self.provenance
+    }
+
+    pub(crate) fn execution_nodes(&self) -> &[ExecutionNode] {
+        &self.execution_nodes
+    }
+
+    pub(crate) fn command_walk_cuts(&self) -> &[effinterp_proto::CommandWalkCut] {
+        &self.analysis.command_walk_cuts
+    }
+
     pub fn finish(mut self) -> Result<Plan, Vec<ValidationError>> {
         self.commit_pending_flows();
         for node in &mut self.execution_nodes {
@@ -747,6 +861,7 @@ impl PlanBuilder {
             &self.flow_edges,
             &self.transfer_bindings,
             &self.budget,
+            self.path_platform,
             self.flow_coverage,
             max_nodes,
             max_edges,
@@ -878,7 +993,7 @@ impl PlanBuilder {
             }
         }
         let mut plan = Plan {
-            schema: SCHEMA_V1.to_string(),
+            schema: SCHEMA_V2.to_string(),
             subject: self.subject,
             analysis: self.analysis,
             effects: self.effects,

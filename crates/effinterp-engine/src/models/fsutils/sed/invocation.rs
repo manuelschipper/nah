@@ -104,8 +104,13 @@ fn gnu_long_option(name: &str) -> Option<&'static str> {
 
 /// GNU sed normally reads options anywhere before `--`. POSIXLY_CORRECT
 /// ends the scan at the first operand. The `-i` suffix must be attached.
-pub(super) fn gnu_sed_invocation(argv: &[Word], posix_option_order: bool) -> SedInvocation<'_> {
-    let accepts_bsd_suffix = crate::models::invoked_utility(argv) == "sed";
+/// `dialect` reads the program's name (`invoked_utility`).
+pub(super) fn gnu_sed_invocation(
+    argv: &[Word],
+    posix_option_order: bool,
+    dialect: effinterp_proto::OsDialect,
+) -> SedInvocation<'_> {
+    let accepts_bsd_suffix = crate::models::invoked_utility(argv, dialect) == "sed";
     let mut in_place = false;
     let mut backup = None;
     let mut have_script = false;

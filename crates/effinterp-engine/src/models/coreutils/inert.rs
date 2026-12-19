@@ -80,7 +80,9 @@ impl CommandModel for InertUtilities {
             operation: "process.stream_transform".into(),
             selection: EffectSelection::All,
         };
-        if (crate::models::utility_name(argv) == "tr" && tr_stream(argv)) || rev_stream(argv) {
+        if (crate::models::utility_name(argv, OsDialect::Unknown) == "tr" && tr_stream(argv))
+            || rev_stream(argv)
+        {
             let mut bindings = vec![ModelCausalBinding {
                 assurance: CausalAssurance::Exact,
                 from: ModelBindingEnd::Port(Port::Stdin),
@@ -133,7 +135,7 @@ impl CommandModel for InertUtilities {
             .iter()
             .map(Word::as_literal)
             .collect::<Option<Vec<_>>>()?;
-        (crate::models::utility_name(argv) == "uname"
+        (crate::models::utility_name(argv, OsDialect::Unknown) == "uname"
             && matches!(options.as_slice(), [] | ["-m" | "-s"]))
         .then_some(PrintedShape::Segment)
     }
@@ -141,10 +143,11 @@ impl CommandModel for InertUtilities {
     fn apply(&self, builder: &mut PlanBuilder, ctx: &InvocationCtx, model_node: ProvenanceRef) {
         // The call waits out a `sleep`, however the shell reached it, so what
         // runs after it may start long after the call.
-        if crate::models::utility_name(ctx.argv) == "sleep" {
+        let utility = crate::models::utility_name(ctx.argv, ctx.os_dialect(builder));
+        if utility == "sleep" {
             builder.set_waited(true);
         }
-        if crate::models::utility_name(ctx.argv) == "tr" && tr_stream(ctx.argv) {
+        if utility == "tr" && tr_stream(ctx.argv) {
             use crate::locale_match::{
                 LocaleCategory, bracket_locale_categories, record_invocation_locale_match,
             };
@@ -167,7 +170,7 @@ impl CommandModel for InertUtilities {
             }
         }
         let mut decodes = deciphers(ctx.argv);
-        if crate::models::utility_name(ctx.argv) == "tr" && !tr_stream(ctx.argv) {
+        if utility == "tr" && !tr_stream(ctx.argv) {
             let scanned = scan(ctx.argv, &TR_SPEC);
             let informational = scanned.has(&["--help", "--version"]);
             let mut unknown = scanned.unknown_flags;

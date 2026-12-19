@@ -551,11 +551,13 @@ pub(super) fn copy_or_move_item(
                 model,
             )
         } else {
+            // A moved directory takes its whole tree off its path, with or
+            // without `-Recurse`, as `mv` moves it.
             let moved = filesystem_effect(
                 builder,
                 "filesystem.move",
                 resource.clone(),
-                Default::default(),
+                [("recursive".into(), effinterp_proto::AttrValue::Bool(true))].into(),
                 node,
                 model,
             );
@@ -743,12 +745,18 @@ pub(super) fn copy_or_move_item(
                 "selects entries whose case or hidden-item matching on this host is not established, so every entry it may select is written",
             ));
         }
+        // The unlisted source is the one the departure names: its listing
+        // decides what lands, not whether that source departs.
+        let unlisted_source = departures[index]
+            .and_then(|departed| builder.effects().get(departed as usize))
+            .map(|departed| departed.resource.clone());
         for gap in gaps {
             complete = false;
             builder.boundary_with_coverage(
                 match gap {
                     Unestablished::Unobserved => Boundary {
                         reason: BoundaryReason::OBSERVATION_UNAVAILABLE,
+                        affected_resource: unlisted_source.clone(),
                         detail: Some(format!(
                             "PowerShell {command} source listing is unavailable, so what lands is not established"
                         )),

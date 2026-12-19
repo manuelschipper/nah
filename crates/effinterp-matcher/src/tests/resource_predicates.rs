@@ -4,8 +4,8 @@
 use std::collections::BTreeMap;
 
 use effinterp_proto::{
-    AttrValue, EffectQuery, ExecutionRealm, KubernetesNamespace, MatchReason, ResourceExpr,
-    ResourceFamily, ResourceIdentity, Scope, ScopeSet,
+    AttrValue, EffectQuery, ExecutionRealm, KubernetesNamespace, MatchReason, ProcessTable,
+    ResourceExpr, ResourceFamily, ResourceIdentity, Scope, ScopeSet,
 };
 
 use super::{evaluate, exists, plan, rendered, selector};
@@ -398,6 +398,30 @@ fn credential_and_environment_identity_use_exact_typed_fields() {
             },
         }])
     );
+    // A union of concrete identities is of a variant when every alternative
+    // is, of none when no alternative is, and otherwise stays unknown.
+    let store = |provider: &str, path: &str| ResourceExpr::Concrete {
+        identity: ResourceIdentity::CredentialStore {
+            provider: provider.into(),
+            store: None,
+            path: Some(path.into()),
+        },
+    };
+    plan.effects[effect].resource = ResourceExpr::Union {
+        alternatives: vec![store("macos-keychain", "/a"), store("macos-keychain", "/b")],
+    };
+    assert!(matches!(
+        evaluate(&plan, credential("macos-keychain")),
+        Outcome::Match(_)
+    ));
+    assert_eq!(evaluate(&plan, credential("pass")), Outcome::NoMatch);
+    plan.effects[effect].resource = ResourceExpr::Union {
+        alternatives: vec![store("macos-keychain", "/a"), store("pass", "/b")],
+    };
+    assert!(matches!(
+        evaluate(&plan, credential("pass")),
+        Outcome::Indeterminate(_)
+    ));
 
     plan.effects[effect].operation = effinterp_proto::Operation::new("environment.read");
     plan.effects[effect].resource = ResourceExpr::Concrete {
@@ -647,6 +671,36 @@ fn realm_and_selection_predicates_are_typed_and_target_local() {
             );
         }
     }
+
+    // The host process table is the owning execution's statement, except
+    // that a Kubernetes or remote realm never draws on this machine's.
+    let execution = plan.effects[effect].execution.0 as usize;
+    let container = realms[1].1.clone();
+    for (realm, table, expected) in [
+        (ExecutionRealm::Host, ProcessTable::Host, Some(true)),
+        (realms[3].1.clone(), ProcessTable::Host, Some(true)),
+        (container.clone(), ProcessTable::Host, Some(true)),
+        (container.clone(), ProcessTable::HostLimited, Some(false)),
+        (container.clone(), ProcessTable::Separate, Some(false)),
+        (container, ProcessTable::Unknown, None),
+        (realms[2].1.clone(), ProcessTable::Unknown, Some(false)),
+        (realms[4].1.clone(), ProcessTable::Host, Some(false)),
+    ] {
+        plan.effects[effect].realm = realm;
+        plan.execution_graph.nodes[execution].process_table = table;
+        let mut selector = selector("filesystem.read", ResourcePredicate::Any);
+        selector.realm = Some(RealmPredicate::HostProcessTable);
+        let outcome = evaluate(&plan, exists(selector));
+        match expected {
+            Some(true) => assert!(matches!(outcome, Outcome::Match(_)), "{table:?}"),
+            Some(false) => assert!(matches!(outcome, Outcome::NoMatch), "{table:?}"),
+            None => assert!(
+                matches!(&outcome, Outcome::Indeterminate(unknowns) if unknowns.contains(&Unknown::ProcessTableUnknown)),
+                "{outcome:?}"
+            ),
+        }
+    }
+    plan.execution_graph.nodes[execution].process_table = ProcessTable::Host;
 
     plan.effects[effect].realm = ExecutionRealm::Remote {
         endpoint: "host".into(),

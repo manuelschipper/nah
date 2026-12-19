@@ -757,7 +757,6 @@ fn non_destructive_storage_forms_do_not_trigger_catastrophic_guards() {
     for command in [
         "rm --help /",
         "chmod --re 000 /",
-        "/tmp/chmod --rec 000 /",
         "wipefs /dev/sda",
         "wipefs --no-act --all /dev/sda",
         "dd if=/dev/zero of=/tmp/disk.img",

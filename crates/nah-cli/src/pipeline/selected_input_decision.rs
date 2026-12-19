@@ -3,8 +3,7 @@ use std::time::Instant;
 use nah_effinterp::SelectedInput;
 use nah_proto::action::Coverage;
 use nah_proto::ctx::Ctx;
-use nah_proto::decision::{DecisionCore, Verdict};
-use nah_proto::guard_host::ShippedGuardMatches;
+use nah_proto::decision::{BlockCause, DecisionCore, Verdict};
 use nah_proto::observation::{Observation, ObservationRequest};
 use nah_proto::runtime_protection::SelfProtectionProjection;
 use nah_proto::tool::ToolCallInput;
@@ -14,7 +13,6 @@ use super::decision_result::{
     DecisionResult, EffinterpAnalysis, delegated_with_refusals, failed_delegate,
 };
 use super::failure_suspicion;
-use super::guarded_evidence;
 use super::observed_evidence::build_observed_evidence;
 
 /// Decide one selected input and return its written startup code for the
@@ -109,12 +107,6 @@ where
                 result.record_command_walk_failure();
             }
             failure_suspicion::block_suspicious_failure(&mut result, input, ctx, mode, None);
-            result.guarded_evidence = guarded_evidence::shows_guarded_evidence(
-                result.effinterp().map(EffinterpAnalysis::plan),
-                None,
-                ctx,
-                mode,
-            );
             // A call past the input byte limit that nah cannot judge on a
             // target alone was never analyzed: padding must not buy a delegate.
             if refusal.code == "input-byte-limit"
@@ -124,6 +116,7 @@ where
                 result.replace_core(
                     DecisionCore::structural_block_with_coverage(
                         result.core().coverage(),
+                        BlockCause::UnfinishedCheck,
                         None,
                         result.recovery_advice().message(),
                     )
@@ -158,13 +151,13 @@ where
         selected,
         SelectedInput::Startup { code, .. } if code.self_protection_only()
     ) {
-        ShippedGuardMatches::default()
+        analysis.guard_matches.clone()
     } else {
-        crate::work_discards::with_unmatched(
+        crate::catalog::shipped_guards().with_unmatched_git_discards(
             &analysis.guard_matches,
             &analysis.plan,
             &analysis.discard_loses_nothing,
-            &|rule| crate::catalog::is_on(settings, rule),
+            settings,
         )
     };
     let mut failures = Vec::new();
@@ -219,8 +212,8 @@ where
         refusals,
         blocking_refusal: None,
         effinterp: Some(audit),
+        candidate_effinterp: vec![],
         matched_parts,
-        guarded_evidence: false,
     };
     if matches!(selected, SelectedInput::Shell(_)) {
         result.record_command_walk_failure();
@@ -235,16 +228,6 @@ where
         Some(exceeded.as_slice())
     };
     failure_suspicion::block_suspicious_failure(&mut result, input, ctx, mode, unfinished);
-    // The startup code this call writes is decided next; when that decision
-    // fails, the evidence of this call counts with its own.
-    if result.evaluation_failed() || !written_startup.is_empty() {
-        result.guarded_evidence = guarded_evidence::shows_guarded_evidence(
-            result.effinterp().map(EffinterpAnalysis::plan),
-            Some(&guard_matches),
-            ctx,
-            mode,
-        );
-    }
     let blocking = result
         .refusals()
         .iter()
@@ -274,8 +257,13 @@ where
             result.recovery_advice().message()
         };
         result.replace_core(
-            DecisionCore::structural_block_with_coverage(result.core().coverage(), None, reason)
-                .expect("fixed refusal reason is valid"),
+            DecisionCore::structural_block_with_coverage(
+                result.core().coverage(),
+                BlockCause::UnfinishedCheck,
+                None,
+                reason,
+            )
+            .expect("fixed refusal reason is valid"),
         );
         result.blocking_refusal = Some(blocking);
     }

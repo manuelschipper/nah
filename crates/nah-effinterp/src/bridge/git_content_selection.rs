@@ -5,7 +5,7 @@
 //! (`staging_changes`), so it names what Git takes from the disk they leave.
 
 use effinterp_proto::{AttrValue, Condition, ConditionAtom, Effect, Plan, ResourceExpr};
-use nah_proto::ctx::AbsolutePath;
+use nah_proto::ctx::{AbsolutePath, Platform};
 use nah_proto::observation::{
     GitIntentToAdd, GitReadKind, GitReadRepository, GitReadSelection, Observation,
     ObservationQuery, ObservationValue, Observed, StagingChange, StagingOperation,
@@ -79,13 +79,17 @@ fn selection(effect: &Effect) -> Option<(String, GitReadSelection)> {
 
 /// The selection `effect` makes, as the observer is asked for it: with the
 /// changes earlier calls make first, for a staging selection.
-pub(super) fn selection_in(plan: &Plan, effect: &Effect) -> Option<(String, GitReadSelection)> {
+pub(super) fn selection_in(
+    plan: &Plan,
+    effect: &Effect,
+    platform: Platform,
+) -> Option<(String, GitReadSelection)> {
     if effect.operation.as_str() != "git.read" {
         return None;
     }
     let (directory, mut selection) = selection(effect)?;
     if stages_git_add_selection(effect) {
-        selection.changes = staging_changes(plan, effect)
+        selection.changes = staging_changes(plan, effect, platform)
             .0
             .into_iter()
             .map(|(_, change)| change)
@@ -103,7 +107,7 @@ pub(super) fn selection_in(plan: &Plan, effect: &Effect) -> Option<(String, GitR
                     pathspecs: prior.pathspecs,
                     pathspec_options: prior.pathspec_options,
                     force: prior.kind == GitReadKind::IntentToAddForced,
-                    changes: staging_changes(plan, change)
+                    changes: staging_changes(plan, change, platform)
                         .0
                         .into_iter()
                         .map(|(_, change)| change)
@@ -163,10 +167,10 @@ pub(super) fn intent_to_add(effect: &Effect) -> bool {
         )
 }
 
-pub(super) fn queries(plan: &Plan) -> Vec<ObservationQuery> {
+pub(super) fn queries(plan: &Plan, platform: Platform) -> Vec<ObservationQuery> {
     plan.effects
         .iter()
-        .filter_map(|effect| selection_in(plan, effect))
+        .filter_map(|effect| selection_in(plan, effect, platform))
         .collect::<std::collections::BTreeSet<_>>()
         .into_iter()
         .enumerate()
@@ -185,8 +189,9 @@ pub(super) fn observed_paths<'a>(
     plan: &Plan,
     observation: &'a Observation,
     effect: &Effect,
+    platform: Platform,
 ) -> Option<&'a [AbsolutePath]> {
-    let (directory, selection) = selection_in(plan, effect)?;
+    let (directory, selection) = selection_in(plan, effect, platform)?;
     observation
         .facts()
         .iter()
@@ -285,6 +290,7 @@ pub(super) fn add_unavailable_gaps(
     plan: &Plan,
     observation: &Observation,
     graph: &mut nah_proto::effects::EffectGraph,
+    platform: Platform,
 ) {
     use nah_proto::effects::{CallId, Domain, GapPhase};
     let has_intents = plan.effects.iter().any(intent_to_add);
@@ -294,7 +300,7 @@ pub(super) fn add_unavailable_gaps(
         .filter(|effect| {
             effect.operation.as_str() == "git.read"
                 && selection(effect).is_some_and(|(_, selection)| {
-                    observed_paths(plan, observation, effect).is_none()
+                    observed_paths(plan, observation, effect, platform).is_none()
                         || has_intents
                             && reads_intent_worktree(selection.kind)
                             && earlier_changes(plan, effect).into_iter().any(|change| {
@@ -517,6 +523,7 @@ pub(super) fn earlier_changes<'a>(plan: &'a Plan, read: &Effect) -> Vec<&'a Effe
 pub(super) fn staging_changes<'a>(
     plan: &'a Plan,
     read: &Effect,
+    platform: Platform,
 ) -> (Vec<(&'a Effect, StagingChange)>, Vec<&'a Effect>) {
     let (mut described, mut others) = (Vec::new(), Vec::new());
     for change in earlier_changes(plan, read) {
@@ -571,7 +578,10 @@ pub(super) fn staging_changes<'a>(
             StagingChange {
                 path: operation.0.clone(),
                 operation: operation.1,
-                certain: finishes_before(plan, change, read),
+                // A change by a program Nah has not identified may not have
+                // happened as its model says.
+                certain: finishes_before(plan, change, read)
+                    && !super::model_identity::model_identity_unestablished(plan, change, platform),
             },
         ));
     }
@@ -670,24 +680,37 @@ fn change_finishes_before(plan: &Plan, change: &Effect, read: &Effect, check: Ga
                     )
                 })
     };
+    // Beside the `&&` list both sit in, the change may hold only conditions
+    // the read holds too: a change on one arm of a dispatch, such as one
+    // reading of another process's root, may not run at all.
+    let change_atoms_held = |read_atoms: &[&ConditionAtom]| match &change.condition {
+        None => true,
+        Some(condition) => required(condition).is_some_and(|atoms| {
+            atoms.iter().all(|atom| {
+                atom.origin.kind == effinterp_proto::ConditionKind::ShortCircuit
+                    || read_atoms.contains(atom)
+            })
+        }),
+    };
     let ran = own_script && change.condition.is_none()
         || shell_effect_span(plan, change, shell).is_some_and(|(start, end)| {
             read.condition
                 .as_ref()
                 .and_then(required)
                 .is_some_and(|atoms| {
-                    atoms.iter().any(|atom| {
-                        let span = atom.origin.span;
-                        atom.origin.kind == effinterp_proto::ConditionKind::ShortCircuit
-                            && atom.polarity == Some(true)
-                            && atom.origin.call_instance.is_none()
-                            && atom.origin.source_digest == digest
-                            && span.start <= start
-                            && end <= span.end
-                            && source
-                                .get(span.start as usize..span.end as usize)
-                                .is_some_and(and_list)
-                    })
+                    change_atoms_held(&atoms)
+                        && atoms.iter().any(|atom| {
+                            let span = atom.origin.span;
+                            atom.origin.kind == effinterp_proto::ConditionKind::ShortCircuit
+                                && atom.polarity == Some(true)
+                                && atom.origin.call_instance.is_none()
+                                && atom.origin.source_digest == digest
+                                && span.start <= start
+                                && end <= span.end
+                                && source
+                                    .get(span.start as usize..span.end as usize)
+                                    .is_some_and(and_list)
+                        })
                 })
         });
     ran && match check {

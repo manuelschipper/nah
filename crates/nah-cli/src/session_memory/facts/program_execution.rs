@@ -14,7 +14,7 @@ const BUILD_TOOLS: &[&str] = &[
 ];
 
 /// A file content an interpreter runs as its program.
-#[derive(Serialize)]
+#[derive(PartialEq, Eq, Serialize)]
 pub(in crate::session_memory) struct ProgramContent {
     pub(in crate::session_memory) path: Option<String>,
     /// The content's digest, where the plan, an earlier write of the call or
@@ -79,16 +79,21 @@ impl CallFacts {
                     .and_then(|path| file_content.file_digest_before(path, runs_at, world)),
             };
             if let Some(path) = &path {
-                self.launches
-                    .push((path.clone(), input.requester_component.clone(), false));
+                let launch = (path.clone(), input.requester_component.clone(), false);
+                if !self.launches.contains(&launch) {
+                    self.launches.push(launch);
+                }
             }
-            self.programs.push(ProgramContent {
+            let program = ProgramContent {
                 path,
                 followed: node.boundary.is_none()
                     && !matches!(input.content, ExecutionContent::Unobserved { .. }),
                 digest,
                 argv: argv(input.requester.0),
-            });
+            };
+            if !self.programs.contains(&program) {
+                self.programs.push(program);
+            }
             self.runs_code = true;
         }
     }
@@ -108,29 +113,41 @@ impl CallFacts {
                 .and_then(concrete_path)
                 .map(|path| world.canonical(path));
             if let Some(cwd) = &cwd {
-                self.builds.push(cwd.clone());
-                self.builds.extend(
-                    words[1..]
-                        .iter()
-                        .filter(|word| !word.starts_with('-') && word.contains('/'))
-                        .map(|word| {
-                            world.canonical(&if word.starts_with('/') {
-                                (*word).to_owned()
-                            } else {
-                                format!("{cwd}/{word}")
-                            })
-                        }),
-                );
+                if !self.builds.contains(cwd) {
+                    self.builds.push(cwd.clone());
+                }
+                for folder in words[1..]
+                    .iter()
+                    .filter(|word| !word.starts_with('-') && word.contains('/'))
+                    .map(|word| {
+                        world.canonical(&if word.starts_with('/') {
+                            (*word).to_owned()
+                        } else {
+                            format!("{cwd}/{word}")
+                        })
+                    })
+                {
+                    if !self.builds.contains(&folder) {
+                        self.builds.push(folder);
+                    }
+                }
             }
         }
     }
 
     /// A read whose bytes reach an interpreter as program content adds a
     /// program when the launches already collected do not account for it.
-    pub(super) fn add_program_reads(&mut self, plan: &Plan, world: &dyn World) {
-        let flow = self.flow.as_ref().expect("set above");
+    pub(super) fn add_program_reads(
+        &mut self,
+        plan: &Plan,
+        flow: &super::super::flow::PlanFlow,
+        effect_offset: usize,
+        touch_start: usize,
+        world: &dyn World,
+    ) {
         let mut reached = Vec::new();
-        for touch in &self.touches {
+        for touch in &self.touches[touch_start..] {
+            let local_effect = touch.effect - effect_offset;
             // A launch's own read of its program is that launch, whose
             // arguments select what of it runs.
             let launched = self
@@ -138,18 +155,21 @@ impl CallFacts {
                 .iter()
                 .any(|program| program.path.as_ref() == Some(&touch.path));
             if !launched
-                && plan.effects[touch.effect].operation.as_str() == "filesystem.read"
-                && flow.reaches_program(touch.effect)
+                && plan.effects[local_effect].operation.as_str() == "filesystem.read"
+                && flow.reaches_program_local(local_effect)
             {
                 let digest = touch.own.clone().or_else(|| world.digest(&touch.path));
-                reached.push(ProgramContent {
+                let program = ProgramContent {
                     path: Some(touch.path.clone()),
                     followed: digest
                         .as_deref()
                         .is_some_and(|digest| plan_walks_program_content(plan, digest)),
                     digest,
                     argv: Vec::new(),
-                });
+                };
+                if !self.programs.contains(&program) && !reached.contains(&program) {
+                    reached.push(program);
+                }
             }
         }
         self.runs_code |= !reached.is_empty();

@@ -2718,15 +2718,17 @@ fn declarative_interpreters_emit_typed_code_sinks() {
         assert_eq!(code_attribute(&perl, "source"), Some("stdin"), "{option}");
     }
 
-    for (interpreter, script) in [
-        ("perl", "script.pl"),
-        ("powershell", "script.ps1"),
-        ("pwsh", "script.ps1"),
+    // An unread script leaves its source a gap: pwsh reads the file it runs
+    // as PowerShell, and says the file was not served.
+    for (interpreter, script, gap) in [
+        ("perl", "script.pl", "dynamic_source"),
+        ("powershell", "script.ps1", "dynamic_source"),
+        ("pwsh", "script.ps1", "unrecoverable_source"),
     ] {
         let plan = analyze(&[interpreter, script]);
         assert_eq!(code_attribute(&plan, "source"), Some("file"));
         assert!(ops(&plan).contains(&"filesystem.read"));
-        assert!(boundary(&plan, "dynamic_source"));
+        assert!(boundary(&plan, gap), "{interpreter}");
     }
 
     let powershell = analyze(&["powershell", "-File", "script.ps1"]);

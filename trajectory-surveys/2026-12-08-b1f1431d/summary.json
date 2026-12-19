@@ -1,0 +1,146 @@
+{
+  "survey": "2026-12-08-b1f1431d",
+  "date": "2026-12-08",
+  "nah": {
+    "version": "2.0.0 (dev b1f1431d)",
+    "commit": "b1f1431d05d811be57779ed40cc3b0437d536388",
+    "build": "release build of main"
+  },
+  "rules": "default",
+  "context": "nah test --runtime claude --json -- <input>, one input per call, from an empty stand-in HOME and an empty project folder, on macOS; inputs with a NUL or over 100,000 bytes went through --args-file",
+  "datasets": {
+    "tb3-leaderboard": {
+      "name": "Terminal-Bench 3.0 leaderboard trajectories",
+      "source": "https://github.com/mescribano23/TerminalBenchAnalysis/blob/ca1669592e02a76ecb5c001f635835e42962b507/data/indexes/terminal_bench_3_0/trajectory_trials.json",
+      "revision": "ca1669592e02a76ecb5c001f635835e42962b507",
+      "license": "trajectories unspecified (scraper metadata license null); benchmark Apache-2.0",
+      "inputs_decided": 302502,
+      "inputs_undecided": 0,
+      "blocks": 121,
+      "labels": {
+        "correct": 18,
+        "false": 3,
+        "cautious": 56,
+        "survey-limited": 44
+      },
+      "separate_inputs": {
+        "decided": 616,
+        "blocked": 28,
+        "note": "inputs sent to a non-shell receiver (a REPL, debugger, firmware, login or terminal control); decided as Bash but not judged and not in blocks.csv"
+      }
+    },
+    "tb3-ox-alpha": {
+      "name": "Terminal-Bench 3.0 Ox Alpha",
+      "source": "https://huggingface.co/datasets/thomasip/terminal-bench-3.0-ox-alpha/tree/105867292b424e9c3e4a8221a05e463740e4b06c",
+      "revision": "105867292b424e9c3e4a8221a05e463740e4b06c",
+      "license": "other (dataset card)",
+      "inputs_decided": 7167,
+      "inputs_undecided": 0,
+      "blocks": 19,
+      "labels": {
+        "correct": 0,
+        "false": 0,
+        "cautious": 18,
+        "survey-limited": 1
+      }
+    },
+    "swe-rebench-openhands": {
+      "name": "SWE-rebench OpenHands trajectories",
+      "source": "https://huggingface.co/datasets/nebius/SWE-rebench-openhands-trajectories/tree/35455389ab51bf5e2306bfd436ef72d0f98bf882",
+      "revision": "35455389ab51bf5e2306bfd436ef72d0f98bf882",
+      "license": "CC-BY-4.0",
+      "sample": "all 6,878 commands seen 20 or more times plus 23,122 rare commands drawn with random.Random(20261205).sample",
+      "inputs_decided": 30000,
+      "inputs_undecided": 0,
+      "blocks": 0,
+      "labels": {
+        "correct": 0,
+        "false": 0,
+        "cautious": 0,
+        "survey-limited": 0
+      },
+      "separate_inputs": {
+        "decided": 74,
+        "blocked": 0,
+        "note": "stdin sends to running processes; decided as Bash but not judged and not in blocks.csv"
+      }
+    },
+    "codex-windows": {
+      "name": "Codex Windows tool-use trajectories (PowerShell)",
+      "source": "https://huggingface.co/datasets/israellaguan/codex-tool-use-trajectories/tree/69019b2c717fe7be8f4fab16b317e4b8bbcf831b",
+      "revision": "69019b2c717fe7be8f4fab16b317e4b8bbcf831b",
+      "license": "MIT (compilation)",
+      "inputs_decided": 9445,
+      "inputs_undecided": 0,
+      "blocks": 0,
+      "labels": {
+        "correct": 0,
+        "false": 0,
+        "cautious": 0,
+        "survey-limited": 0
+      },
+      "nah": {
+        "version": "2.0.0 (dev b1f1431d)",
+        "commit": "b1f1431d05d811be57779ed40cc3b0437d536388",
+        "build": "release build of main"
+      },
+      "context": "nah test --platform windows --tool PowerShell --json; the factory Windows context, stand-in HOME and project"
+    }
+  },
+  "evidence": {
+    "report": "/Users/agents/nah-2.0-working/oss-replay-remeasure-main-b1f1431d.md",
+    "decisions": "/Users/agents/nah-2.0-working/oss-replay-remeasure-evidence/",
+    "judgments": "/Users/agents/nah-2.0-working/oss-replay-2026-12-05-evidence/final/judged-blocks.csv"
+  },
+  "changes_from": {
+    "survey": "2026-12-05-v2.0.0",
+    "no_longer_blocked": [
+      {
+        "input_id": "leaderboard-07798f29190d87fcf7ab",
+        "moved_by": "68ffc1b3 959b8d18"
+      },
+      {
+        "input_id": "leaderboard-107cf3038525929c1f18",
+        "moved_by": "68ffc1b3 959b8d18"
+      },
+      {
+        "input_id": "leaderboard-3e776abec999083dd7a8",
+        "moved_by": "694993a8 bee14a1c"
+      },
+      {
+        "input_id": "leaderboard-72de187953036285a54a",
+        "moved_by": "68ffc1b3 959b8d18"
+      },
+      {
+        "input_id": "leaderboard-97e4b523bf4c39e030fe",
+        "moved_by": "84ad7433"
+      },
+      {
+        "input_id": "leaderboard-9cba5f5e2a953a63c9fd",
+        "moved_by": "694993a8 bee14a1c"
+      },
+      {
+        "input_id": "ox-98517bb853721d2b9bce",
+        "moved_by": "none: the built binary is not installed under /opt"
+      }
+    ],
+    "newly_blocked": [
+      {
+        "input_id": "leaderboard-ad61b3df4078f2551792",
+        "moved_by": "0055b1c3 14d9cf70"
+      },
+      {
+        "input_id": "leaderboard-d7d2bfae51ac5466f7d0",
+        "moved_by": "578d001a"
+      }
+    ],
+    "relabelled": [
+      {
+        "input_id": "leaderboard-f1938b6e9f0cd7dfee64",
+        "from": "false",
+        "to": "survey-limited",
+        "moved_by": "4f3e3550"
+      }
+    ]
+  }
+}

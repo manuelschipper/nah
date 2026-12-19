@@ -4,6 +4,7 @@
 //! the plan's typed expressions and open vocabularies; they never render resources,
 //! inspect the host, or dispatch on guard names.
 
+use std::borrow::Cow;
 use std::cell::OnceCell;
 use std::collections::{BTreeMap, HashMap};
 
@@ -401,6 +402,7 @@ pub(crate) struct PlanView<'a> {
     entry_shell_order: OnceCell<Option<effinterp_engine::ShellCommandOrder>>,
     entry_shell_positions: OnceCell<crate::bridge::EntryShellPositions>,
     execution_owners: OnceCell<crate::bridge::ExecutionOwners>,
+    identified_executions: OnceCell<Vec<bool>>,
     observation: &'a Observation,
     authority: AuthorityContext,
     effects: EffectIndex<'a>,
@@ -408,11 +410,15 @@ pub(crate) struct PlanView<'a> {
     executions: ExecutionIndex<'a>,
     boundaries: BoundaryIndex,
     causality: CausalIndex,
+    interactions: effinterp_proto::EffectInteractions<'a>,
     annotations: Vec<OnceCell<EffectAnnotation>>,
-    observed_paths: BTreeMap<&'a str, &'a Observed<PathObservation>>,
+    /// Each path observation by the path it answers, keyed by one spelling
+    /// (`observed_path_key`): a Windows label spells `C:\Users\me` where
+    /// the plan, and so the request, spells `C:/Users/me`.
+    observed_paths: BTreeMap<Cow<'a, str>, &'a Observed<PathObservation>>,
     /// The link-following listing of a path whose own observation follows no
-    /// link because a move or a delete names it.
-    followed_paths: BTreeMap<&'a str, &'a Observed<PathObservation>>,
+    /// link because a move or a delete names it, keyed the same way.
+    followed_paths: BTreeMap<Cow<'a, str>, &'a Observed<PathObservation>>,
 }
 
 impl<'a> PlanView<'a> {
@@ -432,11 +438,21 @@ impl<'a> PlanView<'a> {
                 ObservationValue::Path { observed },
             ) = (fact.query(), fact.value())
             {
-                if key.ends_with(crate::observation_request::FOLLOWED_KEY_SUFFIX) {
-                    followed_paths.insert(requested.as_str(), observed);
+                let paths = if key.ends_with(crate::observation_request::FOLLOWED_KEY_SUFFIX) {
+                    &mut followed_paths
                 } else {
-                    observed_paths.insert(requested.as_str(), observed);
-                }
+                    &mut observed_paths
+                };
+                // Two spellings of one path answer the same question; an
+                // answer the host gave wins over one it could not.
+                paths
+                    .entry(observed_path_key(requested.as_str(), authority.platform()))
+                    .and_modify(|kept: &mut &Observed<PathObservation>| {
+                        if matches!(kept, Observed::Error { .. }) {
+                            *kept = observed;
+                        }
+                    })
+                    .or_insert(observed);
             }
         }
         authority.validate_indexes();
@@ -445,6 +461,7 @@ impl<'a> PlanView<'a> {
             entry_shell_order: OnceCell::new(),
             entry_shell_positions: OnceCell::new(),
             execution_owners: OnceCell::new(),
+            identified_executions: OnceCell::new(),
             observation,
             authority,
             effects: EffectIndex::new(plan),
@@ -452,6 +469,7 @@ impl<'a> PlanView<'a> {
             executions: ExecutionIndex::new(plan),
             boundaries: BoundaryIndex::new(plan),
             causality: CausalIndex::new(plan),
+            interactions: effinterp_proto::EffectInteractions::of_plan(plan),
             annotations: (0..plan.effects.len()).map(|_| OnceCell::new()).collect(),
             observed_paths,
             followed_paths,
@@ -536,6 +554,20 @@ impl<'a> PlanView<'a> {
     }
 
     /// The branch conditions each record of the plan runs under.
+    /// Whether the program that runs `execution` is established: it and every
+    /// launch above it are exact
+    /// ([`effinterp_proto::ExecutionGraph::identified_selections`]). A named
+    /// launch (`"$d/rm"`) is not, so it supports no excuse.
+    pub(crate) fn execution_identified(
+        &self,
+        execution: effinterp_proto::ExecutionNodeRef,
+    ) -> bool {
+        self.identified_executions
+            .get_or_init(|| self.plan.execution_graph.identified_selections())
+            .get(execution.0 as usize)
+            == Some(&true)
+    }
+
     pub(crate) fn execution_owners(&self) -> &crate::bridge::ExecutionOwners {
         self.execution_owners
             .get_or_init(|| crate::bridge::ExecutionOwners::new(self))
@@ -702,6 +734,28 @@ impl<'a> PlanView<'a> {
             .map(|index| &graph.nodes[*index])
     }
 
+    /// The resource interaction the plan names as the effect's at `effect`
+    /// in `plan.effects`; none without causal detail or past a node-limit loss.
+    pub(crate) fn effect_interaction(
+        &self,
+        effect: usize,
+    ) -> Option<&'a effinterp_proto::OccurrenceNode> {
+        self.interactions.node(effect)
+    }
+
+    /// The resource interaction of `effect`, an effect of this plan. A copy of
+    /// one, as a projected member effect is, has none: its ID names the
+    /// original, whose interaction it is not.
+    pub(crate) fn interaction_of_effect(
+        &self,
+        effect: &effinterp_proto::Effect,
+    ) -> Option<&'a effinterp_proto::OccurrenceNode> {
+        let index = *self.effects.ids.get(&effect.id)?;
+        std::ptr::eq(&self.plan.effects[index], effect)
+            .then(|| self.interactions.node(index))
+            .flatten()
+    }
+
     /// Causal occurrences attributed to the specified execution node.
     pub(crate) fn occurrences_for_execution(
         &self,
@@ -757,9 +811,13 @@ impl<'a> PlanView<'a> {
         observed_archive_members(self.observation, archive, zip_only)
     }
 
-    /// Successful path observation for the exact spelling requested by the plan.
+    /// Successful path observation for the path requested by the plan, by
+    /// any separator spelling of it.
     pub(crate) fn observed_path(&self, requested: &str) -> Option<&'a PathObservation> {
-        match self.observed_paths.get(requested) {
+        match self
+            .observed_paths
+            .get(self.observed_path_key(requested).as_ref())
+        {
             Some(Observed::Ok { value }) => Some(value),
             Some(Observed::Error { .. }) | None => None,
         }
@@ -776,7 +834,9 @@ impl<'a> PlanView<'a> {
         effect: &effinterp_proto::Effect,
         requested: &str,
     ) -> Option<&'a PathObservation> {
-        if let Some(Observed::Ok { value }) = self.followed_paths.get(requested)
+        if let Some(Observed::Ok { value }) = self
+            .followed_paths
+            .get(self.observed_path_key(requested).as_ref())
             && crate::observation_request::opens_through_links(self.plan, effect, &effect.resource)
             && !self
                 .plan
@@ -786,7 +846,9 @@ impl<'a> PlanView<'a> {
                 .any(|earlier| {
                     earlier.operation.as_str() == "filesystem.move"
                         && crate::observation_request::observation_bound(&earlier.resource)
-                            .is_some_and(|(path, _)| path == requested)
+                            .is_some_and(|(path, _)| {
+                                self.observed_path_key(&path) == self.observed_path_key(requested)
+                            })
                 })
         {
             return Some(value);
@@ -794,11 +856,25 @@ impl<'a> PlanView<'a> {
         self.observed_path(requested)
     }
 
+    /// The spelling path observations are keyed by on this host.
+    fn observed_path_key<'p>(&self, path: &'p str) -> Cow<'p, str> {
+        observed_path_key(path, self.authority.platform())
+    }
+
+    /// Whether a path the host answered with (`resolved`, `realpath`) is
+    /// `path` as a plan or a label spells it.
+    fn same_observed_spelling(&self, observed: &AbsolutePath, path: &str) -> bool {
+        self.observed_path_key(observed.as_str()) == self.observed_path_key(path)
+    }
+
     /// The listing of `requested` that follows links: the second listing the
     /// plan asked for beside a no-follow one, or else its own observation,
     /// which names a link it went through only if it followed links.
     pub(crate) fn followed_listing(&self, requested: &str) -> Option<&'a PathObservation> {
-        match self.followed_paths.get(requested) {
+        match self
+            .followed_paths
+            .get(self.observed_path_key(requested).as_ref())
+        {
             Some(Observed::Ok { value }) => Some(value),
             _ => self.observed_path(requested),
         }
@@ -812,7 +888,11 @@ impl<'a> PlanView<'a> {
             self.observed_paths
                 .values()
                 .find_map(|observed| match observed {
-                    Observed::Ok { value } if value.resolved().as_str() == path => Some(value),
+                    Observed::Ok { value }
+                        if self.same_observed_spelling(value.resolved(), path) =>
+                    {
+                        Some(value)
+                    }
                     _ => None,
                 })
         })
@@ -830,7 +910,9 @@ impl<'a> PlanView<'a> {
                     .values()
                     .find_map(|observed| match observed {
                         Observed::Ok { value }
-                            if value.realpath().is_some_and(|real| real.as_str() == path) =>
+                            if value
+                                .realpath()
+                                .is_some_and(|real| self.same_observed_spelling(real, path)) =>
                         {
                             Some(value)
                         }
@@ -854,11 +936,12 @@ impl<'a> PlanView<'a> {
     /// Whether some observation shows a directory at `path`, by the
     /// spelling the plan asked for or by where that spelling resolved.
     pub(crate) fn observed_directory(&self, path: &str) -> bool {
+        let key = self.observed_path_key(path);
         self.observed_paths.iter().any(|(requested, observed)| {
             matches!(observed, Observed::Ok { value }
-                if (*requested == path
-                    || value.resolved().as_str() == path
-                    || value.realpath().is_some_and(|real| real.as_str() == path))
+                if (*requested == key
+                    || self.same_observed_spelling(value.resolved(), path)
+                    || value.realpath().is_some_and(|real| self.same_observed_spelling(real, path)))
                     && (value.kind() == nah_proto::observation::PathKind::Directory
                         || value.target_kind() == Some(nah_proto::observation::PathKind::Directory)))
         })
@@ -867,7 +950,8 @@ impl<'a> PlanView<'a> {
     /// Whether the exact requested path has an observation error, not merely an absent observation.
     pub(crate) fn path_unavailable(&self, requested: &str) -> bool {
         matches!(
-            self.observed_paths.get(requested),
+            self.observed_paths
+                .get(self.observed_path_key(requested).as_ref()),
             Some(Observed::Error { .. })
         )
     }
@@ -923,6 +1007,102 @@ impl<'a> PlanView<'a> {
                 ),
             },
             _ => EffectAnnotation::default(),
+        }
+    }
+}
+
+/// The one spelling a path observation is keyed by: separators normalized,
+/// case and glob syntax kept (`slash_path_spelling`).
+fn observed_path_key(path: &str, platform: Platform) -> Cow<'_, str> {
+    nah_proto::labels::lexical_path::slash_path_spelling(path, platform)
+}
+
+#[cfg(test)]
+mod tests {
+    use nah_proto::ctx::{AbsolutePath, Ctx, Platform, SchemaVersion};
+    use nah_proto::observation::{
+        Observation, ObservationFact, ObservationQuery, ObservationValue, Observed, PathKind,
+        PathObservation, SymlinkTraversal,
+    };
+
+    /// A Windows host answers the path the plan requested (`C:/Users/me/...`)
+    /// with the backslash spelling it resolved to, and a label spells the same
+    /// path with backslashes. Every spelling must reach that one answer, by
+    /// the requested key and by the resolved path, or a lookup silently finds
+    /// nothing.
+    #[test]
+    fn windows_path_observations_answer_either_separator_spelling() {
+        let platform = Platform::Windows;
+        let absolute = |path: &str| AbsolutePath::new(platform, path).unwrap();
+        let plan = effinterp_engine::Engine::new()
+            .analyze(&effinterp_proto::Subject::Source {
+                language: "powershell".into(),
+                dialect: None,
+                source: r"Remove-Item -Recurse C:\Users\me\Desktop".into(),
+                cwd: Some(r"C:\work".into()),
+                context: Default::default(),
+            })
+            .unwrap();
+        let cwd = ObservationQuery::Cwd {
+            key: crate::observation_request::CWD_KEY.into(),
+            requested: absolute(r"C:\work"),
+        };
+        let desktop = ObservationQuery::Path {
+            key: "desktop".into(),
+            requested: "C:/Users/me/DESKTO~1".into(),
+            cwd_key: cwd.key().into(),
+            inspect_descendants: false,
+            symlink_traversal: SymlinkTraversal::None,
+            skip_ignored: false,
+        };
+        let roots = ObservationQuery::Roots {
+            key: "roots".into(),
+            cwd_key: cwd.key().into(),
+        };
+        let facts = vec![
+            ObservationFact::new(
+                roots,
+                ObservationValue::Roots {
+                    observed: Observed::Ok { value: vec![] },
+                },
+            )
+            .unwrap(),
+            ObservationFact::new(
+                cwd,
+                ObservationValue::Cwd {
+                    observed: Observed::Ok {
+                        value: absolute(r"C:\work"),
+                    },
+                },
+            )
+            .unwrap(),
+            ObservationFact::new(
+                desktop,
+                ObservationValue::Path {
+                    observed: Observed::Ok {
+                        value: PathObservation::new(
+                            absolute(r"C:\Users\me\Desktop"),
+                            None,
+                            PathKind::Directory,
+                        ),
+                    },
+                },
+            )
+            .unwrap(),
+        ];
+        let observation = Observation::new(SchemaVersion::V1, "windows-spellings", facts).unwrap();
+        let ctx = Ctx::new(platform, absolute(r"C:\Users\me"), Default::default()).unwrap();
+        let view = super::PlanView::new(&plan, &observation, &ctx, &Default::default());
+        for requested in ["C:/Users/me/DESKTO~1", r"C:\Users\me\DESKTO~1"] {
+            assert!(
+                view.observed_path(requested)
+                    .is_some_and(|observed| observed.kind() == PathKind::Directory),
+                "{requested}"
+            );
+        }
+        for resolved in ["C:/Users/me/Desktop", r"C:\Users\me\Desktop"] {
+            assert!(view.observed_entry(resolved).is_some(), "{resolved}");
+            assert!(view.observed_directory(resolved), "{resolved}");
         }
     }
 }

@@ -25,8 +25,8 @@
 use crate::builder::PlanBuilder;
 use crate::models::args::{Flag, FlagSpec, Scanned};
 use crate::models::common::{Attrs, fs_arg_effect, program_input_attrs};
-use crate::models::subprocess::shell_invocation::names_stdin_descriptor;
 use crate::paths::resolve_fs_word;
+use crate::process_paths::names_stdin_descriptor;
 
 use super::git_options::git_options;
 use super::{SubCtx, unmodeled_subcommand_boundary};
@@ -52,10 +52,9 @@ fn read_message_file(
     let Some(value) = &flag.value else {
         return;
     };
-    if value
-        .as_literal()
-        .is_some_and(|path| path == "-" && dash_is_stdin || names_stdin_descriptor(path))
-    {
+    if value.as_literal().is_some_and(|path| {
+        path == "-" && dash_is_stdin || names_stdin_descriptor(path, builder.proc_filesystem_here())
+    }) {
         builder.note_stdin_consumed();
         return;
     }

@@ -314,6 +314,19 @@ pub fn runtime_launch_bypass(program: &str, words: &[String], managed_runtimes: 
     }
 }
 
+/// Whether a call of OpenClaw's owner-only `plugins` tool switches nah's
+/// plugin off: `disable`, `uninstall`, `reload` or `reloadAndResume` of the
+/// plugin id `nah`, which the Gateway compares trimmed and in lowercase
+/// (OpenClaw 2026.12.1). A reload unloads nah's hook and loads whatever plugin
+/// code is then on disk. `action` and `plugin_id` are the tool's `action` and
+/// `pluginId` as the OpenClaw adapter reads them.
+pub fn openclaw_plugins_call_switches_nah_off(action: &str, plugin_id: &str) -> bool {
+    matches!(
+        action,
+        "disable" | "uninstall" | "reload" | "reloadAndResume"
+    ) && plugin_id.trim().eq_ignore_ascii_case("nah")
+}
+
 /// Every value given to one of `options`, as a separate word, after `=`, or,
 /// for a short option, attached (`-cKEY=VALUE`, `-c=KEY=VALUE`).
 fn option_values<'a>(

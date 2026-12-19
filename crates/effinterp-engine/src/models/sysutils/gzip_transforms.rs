@@ -11,6 +11,7 @@ use crate::models::common::{
     arg_effect, operand_effect, program_input_attrs, program_output_attrs,
     unrecognized_arguments_boundary,
 };
+use crate::models::stream_decode::unpacked_from_files_attr;
 use crate::word::{Word, WordPart};
 
 impl ZipAndGzip {
@@ -355,7 +356,9 @@ impl ZipAndGzip {
                 );
             }
         }
-        if stream_output && !args.list && !args.test && args.operands.len() <= 1 {
+        // Every input feeds the one stream it writes, as the other stream
+        // decoders state theirs: each named file and, for none or `-`, stdin.
+        if stream_output && !args.list && !args.test {
             use crate::flow::{BindEnd, FlowStage, PortBinding};
             use effinterp_proto::{CausalAssurance, Port};
 
@@ -367,15 +370,24 @@ impl ZipAndGzip {
             // Nah types decompression as decoding. Compression keeps its direct
             // byte dependency without adding an untranslatable semantic effect.
             let transform = if args.decompress {
+                let mut attributes = std::collections::BTreeMap::from([(
+                    "transform".into(),
+                    AttrValue::String("decode".into()),
+                )]);
+                attributes.extend(
+                    unpacked_from_files_attr(
+                        builder,
+                        ctx,
+                        args.operands.iter().map(|(_, file)| file),
+                    )
+                    .map(|(name, value)| (name.into(), AttrValue::String(value.into()))),
+                );
                 builder.effect(effinterp_proto::Effect {
                     request_assurance: effinterp_proto::RequestAssurance::Exact,
                     id: Default::default(),
                     operation: effinterp_proto::Operation::new("process.stream_transform"),
                     resource: crate::models::common::code_execution_resource(ctx),
-                    attributes: std::collections::BTreeMap::from([(
-                        "transform".into(),
-                        AttrValue::String("decode".into()),
-                    )]),
+                    attributes,
                     modality: effinterp_proto::Modality::May,
                     realm: effinterp_proto::ExecutionRealm::Host,
                     condition: None,

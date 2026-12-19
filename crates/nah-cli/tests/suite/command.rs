@@ -5,7 +5,7 @@ use crate::support;
 use std::io::Write;
 use std::process::Stdio;
 
-use nah_proto::decision::{DecisionOutput, Verdict};
+use nah_proto::decision::Verdict;
 use serde_json::json;
 use support::repo;
 
@@ -46,7 +46,7 @@ fn decide_command_emits_machine_json_and_verdict_exit_codes() {
             .unwrap();
         let result = child.wait_with_output().unwrap();
         assert_eq!(result.status.code(), Some(expected_code));
-        let output: DecisionOutput = serde_json::from_slice(&result.stdout).unwrap();
+        let output: support::DecideReply = serde_json::from_slice(&result.stdout).unwrap();
         assert_eq!(output.verdict(), expected_verdict);
 
         // `nah test --tool` dry-runs the same call to the same decision.
@@ -62,9 +62,16 @@ fn decide_command_emits_machine_json_and_verdict_exit_codes() {
         assert_eq!(tested.status.code(), Some(0), "{tested:?}");
         let tested: serde_json::Value = serde_json::from_slice(&tested.stdout).unwrap();
         let decided: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
-        for field in ["verdict", "coverage", "reason", "policy_attributions"] {
+        for field in [
+            "verdict",
+            "coverage",
+            "reason",
+            "policy_attributions",
+            "cause",
+        ] {
             assert_eq!(tested["decision"][field], decided[field], "{path}: {field}");
         }
+        assert_eq!(tested["failures"], decided["failures"], "{path}");
     }
 }
 
@@ -79,9 +86,23 @@ fn parser_bounds_emit_verdicts_and_block_unread_nests() {
     let too_complex = (0..20_000).map(|_| ":").collect::<Vec<_>>().join(" && ");
     // A command past the input byte limit is never analyzed, so it blocks;
     // an incomplete analysis keeps the effects it established and delegates.
-    for (command, expected_reason, expected) in [
-        (&oversized, "input-byte-limit", Verdict::Block),
-        (&too_complex, "analysis is incomplete", Verdict::Delegate),
+    // `nah decide` types why a check stopped, so no tool greps the warning;
+    // a limit on gathering evidence is ordinary partial coverage.
+    for (command, expected_reason, expected, cause, failures) in [
+        (
+            &oversized,
+            "input-byte-limit",
+            Verdict::Block,
+            Some("unfinished-check"),
+            &["input-byte-limit"][..],
+        ),
+        (
+            &too_complex,
+            "analysis is incomplete",
+            Verdict::Delegate,
+            None,
+            &[],
+        ),
     ] {
         let input = json!({
             "v": 1,
@@ -110,8 +131,19 @@ fn parser_bounds_emit_verdicts_and_block_unread_nests() {
         // asserts that nah still exits with a documented verdict code.
         let code = if expected == Verdict::Block { 1 } else { 2 };
         assert_eq!(result.status.code(), Some(code), "{expected_reason}");
-        let output: DecisionOutput = serde_json::from_slice(&result.stdout).unwrap();
+        let output: support::DecideReply = serde_json::from_slice(&result.stdout).unwrap();
         assert_eq!(output.verdict(), expected);
+        assert_eq!(output.cause(), cause, "{expected_reason}");
+        assert!(output.rules().is_empty(), "{expected_reason}");
+        assert_eq!(
+            output
+                .failures()
+                .iter()
+                .map(|failure| failure.code.as_str())
+                .collect::<Vec<_>>(),
+            failures,
+            "{expected_reason}"
+        );
         let warning = String::from_utf8(result.stderr).unwrap();
         assert!(
             warning.contains(expected_reason),
@@ -149,13 +181,13 @@ fn parser_bounds_emit_verdicts_and_block_unread_nests() {
         .unwrap();
     let result = child.wait_with_output().unwrap();
     assert_eq!(result.status.code(), Some(1));
-    let output: DecisionOutput = serde_json::from_slice(&result.stdout).unwrap();
+    let output: support::DecideReply = serde_json::from_slice(&result.stdout).unwrap();
     assert_eq!(output.verdict(), Verdict::Block);
     assert!(
         output
-            .policy_attributions()
+            .rules()
             .iter()
-            .any(|guard| guard.name() == "machine/system-files-modify")
+            .any(|rule| rule.id == "machine/system-files-modify")
     );
 
     let result = support::nah_command()

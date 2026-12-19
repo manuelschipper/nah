@@ -31,10 +31,6 @@ use tiers::{Bucket, bucket_plan};
 /// machine, and the heaviest adversarial bounds rows take about 10 s in a debug
 /// build on an M-series Mac (2026-09-30) and several times that on a CI runner.
 pub const DEADLINE: Duration = Duration::from_secs(120);
-/// Spawned threads default to a 2 MiB stack, while production analyzes on
-/// the process's main thread, which gets 8 MiB. Workers match production so
-/// a deeply nested row does not overflow here yet pass in production.
-const WORKER_STACK_SIZE: usize = 8 * 1024 * 1024;
 /// Sources whose complete rows skip silent-drop mutants (cost).
 const SILENT_DROP_SKIP: &[&str] = &["swe"];
 
@@ -197,8 +193,11 @@ pub fn analyze_rows(
         let rows = Arc::clone(rows);
         let next = Arc::clone(&next);
         let sender = sender.clone();
+        // Workers analyze on the stack a hook gives an analysis, so a deeply
+        // nested row measures what the hook does, neither overflowing here
+        // nor passing here and failing there.
         std::thread::Builder::new()
-            .stack_size(WORKER_STACK_SIZE)
+            .stack_size(effinterp_engine::ANALYSIS_STACK_BYTES)
             .spawn(move || {
                 loop {
                     let index = next.fetch_add(1, Ordering::SeqCst);

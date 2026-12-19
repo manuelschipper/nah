@@ -66,6 +66,31 @@ fn lit(value: &str) -> ResourceExpr {
 }
 
 #[test]
+fn chocolatey_push_distinguishes_option_values_from_preview_switches() {
+    let publishes = |plan: &Plan| {
+        plan.effects
+            .iter()
+            .any(|effect| effect.operation.as_str() == "artifact.publish_request")
+    };
+    let plan = analyze("choco --log-file fixture.log push fixture.nupkg", None);
+    assert!(publishes(&plan));
+
+    let plan = analyze("choco push fixture.nupkg --fixture-option --what-if", None);
+    assert!(publishes(&plan));
+    assert!(
+        plan.boundaries
+            .iter()
+            .any(|boundary| boundary.reason == BoundaryReason::UNRECOGNIZED_ARGUMENTS)
+    );
+
+    let preview = analyze(
+        "choco push fixture.nupkg --log-file fixture.log --what-if",
+        None,
+    );
+    assert!(!publishes(&preview));
+}
+
+#[test]
 fn literal_package_publication_has_typed_requests_and_keeps_recognized_operands() {
     let archive = analyze("npm publish package.tgz", Some(PACKAGE));
     assert!(archive.effects.iter().any(|effect| {
@@ -235,8 +260,8 @@ fn literal_package_publication_has_typed_requests_and_keeps_recognized_operands(
         "python -m twine upload --future -h",
         "twine --future check ./dist/fixture.whl",
         "twine upload --future --repository ./dist/fixture.whl",
-        // Only a bare or system-directory path establishes the tool.
-        "/usr/local/bin/npm publish --no-dry-run",
+        // Only a bare or standard program directory path establishes the tool.
+        "/opt/tools/npm publish --no-dry-run",
         "./bun publish package.tgz --access public",
         "/home/user/bin/uv publish --index pypi --check-url https://pypi.org/simple",
     ] {

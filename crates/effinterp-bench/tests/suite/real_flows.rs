@@ -206,8 +206,8 @@ fn wp_wrapper_environment_keys_stay_disconnected_from_other_resources() {
 }
 
 // wp-cli's install-requests.sh pipes a GitHub tarball into tar. The download
-// reaches only what tar extracts from it: the engine must not claim it
-// reaches tar's exec or the script's rm -rf delete.
+// reaches only the decode `tar xz` states and what tar extracts from it: the
+// engine must not claim it reaches tar's exec or the script's rm -rf delete.
 #[test]
 fn wp_install_requests_download_stays_unconnected() {
     let plan = shell_plan("wp-install-requests.sh");
@@ -222,9 +222,11 @@ fn wp_install_requests_download_stays_unconnected() {
         .as_ref()
         .expect("causality detail required");
     assert!(!graph.edges.is_empty());
-    assert!(
-        complete_pairs(&plan)
-            .iter()
-            .all(|r| !r.from.op.starts_with("network.") || r.to.op == "filesystem.write")
-    );
+    assert!(complete_pairs(&plan).iter().all(|r| {
+        !r.from.op.starts_with("network.")
+            || matches!(
+                r.to.op.as_str(),
+                "filesystem.write" | "process.stream_transform"
+            )
+    }));
 }

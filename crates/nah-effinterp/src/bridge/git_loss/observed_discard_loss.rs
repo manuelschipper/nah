@@ -76,6 +76,75 @@ pub(super) fn read_discard_state<'a>(
         })
 }
 
+/// Operation-specific observed facts evaluated by [`observed_state_loses_nothing`].
+#[derive(Clone, Copy, Debug)]
+pub(super) enum ObservedDiscardState {
+    RefDelete {
+        has_ref_deletion: bool,
+        deleted_refs_reached: Option<bool>,
+    },
+    StashDestroy {
+        stash_entries: bool,
+        target_reached: Option<bool>,
+    },
+    FilesystemDeleteTrackedOnly {
+        restores_nothing: Option<bool>,
+    },
+    FilesystemDeleteTree {
+        avoids_repo_and_git_dir: bool,
+        restores_nothing: Option<bool>,
+        rebuilt_only: bool,
+        untracked: Option<bool>,
+    },
+    WorktreeDiscard {
+        names_top_level: bool,
+        checks_restores: bool,
+        restores_nothing: Option<bool>,
+        checks_untracked: bool,
+        untracked: Option<bool>,
+    },
+}
+
+/// Pure fail-closed predicate: whether one observed Git state proves the
+/// discard/delete loses nothing. Any missing (`None`) or dirty/unreached
+/// observation returns `false`.
+pub(super) const fn observed_state_loses_nothing(state: ObservedDiscardState) -> bool {
+    match state {
+        ObservedDiscardState::RefDelete {
+            has_ref_deletion,
+            deleted_refs_reached,
+        } => has_ref_deletion && matches!(deleted_refs_reached, Some(true)),
+        ObservedDiscardState::StashDestroy {
+            stash_entries,
+            target_reached,
+        } => !stash_entries || matches!(target_reached, Some(true)),
+        ObservedDiscardState::FilesystemDeleteTrackedOnly { restores_nothing } => {
+            matches!(restores_nothing, Some(true))
+        }
+        ObservedDiscardState::FilesystemDeleteTree {
+            avoids_repo_and_git_dir,
+            restores_nothing,
+            rebuilt_only,
+            untracked,
+        } => {
+            avoids_repo_and_git_dir
+                && matches!(restores_nothing, Some(true))
+                && (rebuilt_only || matches!(untracked, Some(false)))
+        }
+        ObservedDiscardState::WorktreeDiscard {
+            names_top_level,
+            checks_restores,
+            restores_nothing,
+            checks_untracked,
+            untracked,
+        } => {
+            names_top_level
+                && (!checks_restores || matches!(restores_nothing, Some(true)))
+                && (!checks_untracked || matches!(untracked, Some(false)))
+        }
+    }
+}
+
 /// Whether the observation of the state before the call shows that the
 /// discard, drop, ref delete or recursive delete the effect requests finds
 /// nothing to take (`true`) or work (`false`), with the top levels of the
@@ -119,20 +188,24 @@ pub(super) fn observed_discard_loss(
         // `git update-ref -d refs/stash` drops every entry, as a stash
         // drop would.
         let stash_deleted = ref_deletion(effect).is_some_and(|deleted| deletes_stash(&deleted));
-        match effect.operation.as_str() {
+        let observed = match effect.operation.as_str() {
             "git.ref_delete_request" if !flag("stash") && !stash_deleted => {
-                return ref_deletion(effect).is_some()
-                    && state.deleted_refs_reached() == Some(true);
+                ObservedDiscardState::RefDelete {
+                    has_ref_deletion: ref_deletion(effect).is_some(),
+                    deleted_refs_reached: state.deleted_refs_reached(),
+                }
             }
             "git.recovery_destroy_request" | "git.ref_delete_request" => {
-                return !state.stash_entries()
-                    || state.stash_reached().is_some_and(|reached| {
+                ObservedDiscardState::StashDestroy {
+                    stash_entries: state.stash_entries(),
+                    target_reached: state.stash_reached().map(|reached| {
                         match dropped_stash_entry(effect) {
                             // Git drops nothing past the last entry.
                             Some(entry) => reached.get(entry).is_none_or(|reached| *reached),
                             None => reached.iter().all(|reached| *reached),
                         }
-                    });
+                    }),
+                }
             }
             // A recursive delete loses what `HEAD` does not hold as it is
             // and every untracked or ignored entry, unless it deletes only
@@ -141,7 +214,9 @@ pub(super) fn observed_discard_loss(
             // reaches the top level or the `.git` folder in it.
             // A forced `git rm` takes no untracked entry, nor the repository.
             "filesystem.delete" if flag("tracked_only") => {
-                return state.restores_nothing() == Some(true);
+                ObservedDiscardState::FilesystemDeleteTrackedOnly {
+                    restores_nothing: state.restores_nothing(),
+                }
             }
             "filesystem.delete" => {
                 let top_level = state.top_level().as_str();
@@ -152,34 +227,45 @@ pub(super) fn observed_discard_loss(
                     .map(|pathspec| deleted_path(pathspec));
                 let rebuilt_only = deleted.clone().all(|deleted| {
                     nah_proto::labels::git_build_output_directory(deleted)
-                        && observed_nested_repository(observation, deleted)
+                        && observed_nested_repository(observation, deleted, platform)
                             == Some(NestedRepositoryObservation::Absent)
                 });
-                return deleted.clone().all(|deleted| {
+                let avoids_repo_and_git_dir = deleted.clone().all(|deleted| {
                     !lexically_contains(deleted, top_level, platform)
                         && !lexically_contains(&git_dir, deleted, platform)
-                }) && state.restores_nothing() == Some(true)
-                    && (rebuilt_only || state.untracked() == Some(false));
+                });
+                ObservedDiscardState::FilesystemDeleteTree {
+                    avoids_repo_and_git_dir,
+                    restores_nothing: state.restores_nothing(),
+                    rebuilt_only,
+                    untracked: state.untracked(),
+                }
             }
-            _ => {}
-        }
-        // A forced removal deletes the whole worktree. The state answers for
-        // it only when the named path is that worktree's top level, not a
-        // directory inside another tree.
-        let names_top_level = effect.attributes.get("discard_mode")
-            != Some(&AttrValue::String("worktree_remove".into()))
-            || nah_proto::labels::lexical_path::same_path(
-                judged.directory.as_ref(),
-                state.top_level().as_str(),
-                platform,
-            )
-            || view
-                .observed_path(judged.directory.as_ref())
-                .and_then(|observed| observed.realpath())
-                .is_some_and(|real| real.as_str() == state.top_level().as_str());
-        names_top_level
-            && (judged.restores.is_none() || state.restores_nothing() == Some(true))
-            && (judged.untracked.is_none() || state.untracked() == Some(false))
+            _ => {
+                // A forced removal deletes the whole worktree. The state answers for
+                // it only when the named path is that worktree's top level, not a
+                // directory inside another tree.
+                let names_top_level = effect.attributes.get("discard_mode")
+                    != Some(&AttrValue::String("worktree_remove".into()))
+                    || nah_proto::labels::lexical_path::same_path(
+                        judged.directory.as_ref(),
+                        state.top_level().as_str(),
+                        platform,
+                    )
+                    || view
+                        .observed_path(judged.directory.as_ref())
+                        .and_then(|observed| observed.realpath())
+                        .is_some_and(|real| real.as_str() == state.top_level().as_str());
+                ObservedDiscardState::WorktreeDiscard {
+                    names_top_level,
+                    checks_restores: judged.restores.is_some(),
+                    restores_nothing: state.restores_nothing(),
+                    checks_untracked: judged.untracked.is_some(),
+                    untracked: state.untracked(),
+                }
+            }
+        };
+        observed_state_loses_nothing(observed)
     });
     Some((nothing_observed, top_levels))
 }

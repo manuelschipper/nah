@@ -9,7 +9,7 @@ use crate::models::common::{
 use crate::models::{CommandModel, InvocationCtx};
 use crate::word::Word;
 
-use super::extraction::{extraction_target, note_extracted_entries};
+use super::extraction::{ExtractionBase, extraction_directory, note_extracted_entries};
 use crate::paths::resolve_fs_word_with_cwd;
 
 /// Extracted member names come from the archive; the selected directory is
@@ -194,7 +194,14 @@ impl CommandModel for CpioExtract {
             let directory = scanned.values_of(&["-D", "--directory"]);
             let here = Word::literal(".");
             let (index, word) = directory.last().copied().unwrap_or((0, &here));
-            let target = extraction_target(Some(word), ctx.cwd_resource());
+            let directory = extraction_directory(
+                builder,
+                ctx,
+                model_node,
+                word,
+                ExtractionBase::WorkingDirectory,
+            );
+            let target = directory.scope();
             let escapes = if bsd {
                 scanned.has(&["--insecure"])
                     || long_modes.iter().any(|(_, word)| {
@@ -216,7 +223,7 @@ impl CommandModel for CpioExtract {
                     })
                     .is_none_or(|flag| flag.name == "--absolute-filenames")
             };
-            let mut attrs = archive_member_output_attrs();
+            let mut attrs = directory.mark(archive_member_output_attrs());
             if escapes {
                 attrs.insert("archive_extraction".into(), AttrValue::Bool(true));
                 attrs.insert(

@@ -2,7 +2,9 @@ use std::rc::Rc;
 
 use crate::shell::lex::{ShellSpan, Tok};
 
-use super::{MAX_NEST, NEST_WALK_CAP, ShellItem, ShellParser, parse_limited, tok_span};
+use super::{
+    MAX_NEST, NEST_WALK_CAP, ParseReading, ShellItem, ShellParser, parse_limited, tok_span,
+};
 
 impl ShellParser<'_> {
     /// True when another recursive group would overflow this stack frame or
@@ -35,8 +37,14 @@ fn tokens_covering(toks: &[Tok], span: ShellSpan) -> &[Tok] {
 /// being parsed again. One call finishes the tree: each skipped group is
 /// parsed from its own tokens and then resumed, without walking the whole
 /// script again from the root.
-pub(super) fn resume_skipped(items: &mut Vec<ShellItem>, depth: u32, toks: &[Tok], src_end: u32) {
-    resume_range(items, 0, items.len(), depth, toks, src_end);
+pub(super) fn resume_skipped(
+    items: &mut Vec<ShellItem>,
+    depth: u32,
+    toks: &[Tok],
+    src_end: u32,
+    reading: &mut ParseReading,
+) {
+    resume_range(items, 0, items.len(), depth, toks, src_end, reading);
 }
 
 /// Resume `items[start..end]`, which may grow as skipped groups are parsed.
@@ -48,10 +56,11 @@ fn resume_range(
     depth: u32,
     toks: &[Tok],
     src_end: u32,
+    reading: &mut ParseReading,
 ) -> usize {
     let mut index = start;
     while index < end && index < items.len() {
-        resume_inside(&mut items[index], depth, toks, src_end);
+        resume_inside(&mut items[index], depth, toks, src_end, reading);
         if let ShellItem::Unsupported { construct, span } = &items[index]
             && matches!(*construct, "nested subshell" | "nested brace group")
         {
@@ -63,7 +72,7 @@ fn resume_range(
                 index += 1;
                 continue;
             }
-            let parsed = parse_limited(tokens_covering(toks, span), src_end, depth);
+            let parsed = parse_limited(tokens_covering(toks, span), src_end, depth, reading);
             let stalled = parsed.is_empty()
                 || matches!(
                     parsed.as_slice(),
@@ -86,7 +95,7 @@ fn resume_range(
             // The fresh parse may itself have stopped at the stack bound.
             // Its own growth has to move this range's end too.
             let range_end = index + count;
-            let after = resume_range(items, index, range_end, depth, toks, src_end);
+            let after = resume_range(items, index, range_end, depth, toks, src_end, reading);
             end = end.saturating_add(after.saturating_sub(range_end));
             index = after;
             continue;
@@ -96,18 +105,24 @@ fn resume_range(
     end
 }
 
-fn resume_inside(item: &mut ShellItem, depth: u32, toks: &[Tok], src_end: u32) {
+fn resume_inside(
+    item: &mut ShellItem,
+    depth: u32,
+    toks: &[Tok],
+    src_end: u32,
+    reading: &mut ParseReading,
+) {
     match item {
         ShellItem::Group { items, .. } | ShellItem::For { items, .. } => {
-            resume_skipped(items, depth + 1, toks, src_end);
+            resume_skipped(items, depth + 1, toks, src_end, reading);
         }
         ShellItem::Alternatives { arms, .. } => {
             for arm in arms {
-                resume_skipped(arm, depth + 1, toks, src_end);
+                resume_skipped(arm, depth + 1, toks, src_end, reading);
             }
         }
         ShellItem::Function { body, .. } => {
-            resume_skipped(Rc::make_mut(body), depth + 1, toks, src_end);
+            resume_skipped(Rc::make_mut(body), depth + 1, toks, src_end, reading);
         }
         _ => {}
     }

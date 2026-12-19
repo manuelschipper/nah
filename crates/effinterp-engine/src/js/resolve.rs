@@ -6,6 +6,7 @@ mod api_module_bindings;
 mod argument_resources;
 mod callee_resolution;
 mod dynamic_imports;
+mod local_references;
 mod process_inputs;
 mod return_inference;
 
@@ -21,6 +22,7 @@ pub(super) use callee_resolution::{
     resolve_js_imported_callee,
 };
 pub(super) use dynamic_imports::{JsDynamicImportCallback, JsDynamicImportFacts};
+pub(super) use local_references::{JsLocalReference, bind_js_local_references};
 pub(super) use process_inputs::{
     JsLiteralEnvironment, JsLiteralEnvironmentRead, JsLiteralEnvironmentScope, JsProcessAliases,
     is_process_env, is_process_object, js_environment_value, literal_environment_read,

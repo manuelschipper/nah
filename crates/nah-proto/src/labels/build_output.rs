@@ -40,6 +40,18 @@ pub fn build_output_directory(path: &str) -> bool {
     NAMES.contains(&name) || name.ends_with(".egg-info")
 }
 
+/// The nearest folder at or above `path` whose last component
+/// [`build_output_directory`] recognizes: the folder whose tool rebuilds
+/// everything at or below `path`. None when no component of the path names
+/// build output.
+pub fn build_output_ancestor(path: &str, platform: crate::ctx::Platform) -> Option<&str> {
+    std::iter::successors(Some(path), |path| {
+        path.rsplit_once(|c| c == '/' || c == '\\' && platform == crate::ctx::Platform::Windows)
+            .map(|(parent, _)| parent)
+    })
+    .find(|path| build_output_directory(path))
+}
+
 const REBUILDABLE_FOLDERS: &[&str] = &[
     "node_modules",
     ".venv",

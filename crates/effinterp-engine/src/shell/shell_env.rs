@@ -7,11 +7,15 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::rc::Rc;
 
-use effinterp_proto::{AttrValue, ProvenanceRef, ResourceExpr};
+use effinterp_proto::{
+    AttrValue, Condition, ConditionAtom, ConditionKind, ConditionOrigin, ProvenanceRef,
+    ResourceExpr,
+};
 
 use crate::builder::PlanBuilder;
 use crate::flow::{Descriptor, FlowRef};
 use crate::models::StdinValue;
+use crate::shell::lex::{Seg, WordTok};
 use crate::word::Word;
 
 use super::eval::variable_binding::variable_declaration::DeclaredValueAttributes;
@@ -20,6 +24,7 @@ use super::lex::ShellSpan;
 use super::name_tables::{AliasDefinition, FunctionBinding, PathBindings};
 use super::observed_producers::{LoopReads, condition_holds, condition_implies};
 use super::parse::ShellItem;
+use super::positional_arguments::PositionalArguments;
 use super::saturation_memos::SaturationMemos;
 use super::working_directory::{
     DirectoryChoice, DirectoryOutcomes, DirectoryStack, WorkingDirectory,
@@ -28,13 +33,41 @@ use super::{CapturedName, Converted, MAX_WALK_DEPTH, Redirects};
 
 #[derive(Clone)]
 pub(super) struct BranchValue {
+    /// The text a plain expansion reads where this write ran: the assigned
+    /// literal, or empty for an `unset`.
     pub(super) value: String,
-    pub(super) condition: effinterp_proto::Condition,
+    /// The write is `unset NAME`: where it ran the name holds no value, so
+    /// a set test (`${NAME+...}`, `[ -v NAME ]`) finds it unset.
+    pub(super) unset: bool,
+    pub(super) condition: Condition,
+    /// The branch that selects this local write within its call. The full
+    /// condition still controls when the write can reach an execution.
+    pub(super) local_branch: Option<Box<ConditionOrigin>>,
     /// Earlier command-chain operands established before this assignment.
     pub(super) held_conditions: Vec<effinterp_proto::Condition>,
     pub(super) span: ShellSpan,
     pub(super) antecedents: Vec<ProvenanceRef>,
     pub(super) producers: Vec<FlowRef>,
+}
+
+impl BranchValue {
+    /// The single exhaustive branch this write can help cover.
+    pub(super) fn exhaustive_arm(&self) -> Option<&ConditionAtom> {
+        match &self.condition {
+            Condition::Atom { atom }
+                if atom.exhaustive && atom.origin.kind == ConditionKind::Branch =>
+            {
+                Some(atom)
+            }
+            condition => {
+                let origin = self.local_branch.as_deref()?;
+                condition
+                    .atoms()
+                    .into_iter()
+                    .find(|atom| &atom.origin == origin)
+            }
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -90,6 +123,16 @@ pub(super) struct VarEntry {
     pub(super) script_set: bool,
     /// The script may have assigned this name on at least one path.
     pub(super) script_may_set: bool,
+    /// At least one reachable path leaves this parameter unset. This differs
+    /// from an empty value for the non-colon parameter-default operators.
+    pub(super) may_be_unset: bool,
+    /// The value is text the call itself spells, written on every path to
+    /// here: an unconditional assignment of a literal word or an
+    /// unconditional `unset`. Only such a value establishes that a list
+    /// expands to no field (`for x in $X` running no iteration). A value
+    /// seeded from the host, a capture, an expansion or any write that may
+    /// not have run does not: the agent's shell may hold another one.
+    pub(super) spelled_by_call: bool,
     /// How a command substitution established the value it printed.
     pub(super) captured_name: CapturedName,
     /// Conditional writes of a source-visible literal since the last concealed
@@ -133,6 +176,8 @@ impl VarEntry {
             earlier_producers: Vec::new(),
             script_set: true,
             script_may_set: true,
+            may_be_unset: false,
+            spelled_by_call: false,
             captured_name: CapturedName::Visible,
             transparent_writes: Vec::new(),
         }
@@ -156,14 +201,18 @@ impl VarEntry {
         condition_holds(builder, held, required).then_some(literal)
     }
 
-    /// What a use of this binding can read: `saturation_key`, and the
-    /// value its latest write leaves under its condition.
+    /// What a use of this binding can read: `saturation_key`, whether it may
+    /// be unset, and the value its latest write leaves under its condition.
     pub(super) fn binding_key(&self) -> blake3::Hash {
-        if self.conditional_literal.is_none() && self.conditional_word.is_none() {
+        if self.conditional_literal.is_none()
+            && self.conditional_word.is_none()
+            && !self.may_be_unset
+        {
             return self.saturation_key;
         }
         let mut hash = blake3::Hasher::new();
         hash.update(self.saturation_key.as_bytes());
+        hash.update(&[u8::from(self.may_be_unset)]);
         if let Some(literal) = &self.conditional_literal {
             hash.update(&(literal.len() as u64).to_le_bytes());
             hash.update(literal.as_bytes());
@@ -241,12 +290,34 @@ pub(super) enum ArrayValue {
     },
     Definite(Vec<Converted>),
     Alternatives(Vec<Vec<Converted>>),
+    /// Element lists the walk knows by value, not by position: an
+    /// associative array's entries under their keys, or the elements of an
+    /// indexed array a `([i]=v ...)` literal placed. Each list is one
+    /// alternative, as in `Alternatives`. A position-based reading (a splice,
+    /// a count) finds no candidates here; an element read takes the values
+    /// a key may name (`array_expansion.rs`).
+    Keyed {
+        lists: Vec<Vec<KeyedElement>>,
+        /// An associative array, whose subscripts are keys. An indexed
+        /// array's entries keep no key.
+        associative: bool,
+    },
+}
+
+/// One entry of an `ArrayValue::Keyed` list, in assignment order: a later
+/// entry under the same key replaces an earlier one. `key` is `None` where
+/// the walk cannot name the key, and for every element of an indexed array,
+/// whose subscripts are arithmetic.
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct KeyedElement {
+    pub(super) key: Option<String>,
+    pub(super) value: Converted,
 }
 
 impl ArrayValue {
     pub(super) fn candidates(&self) -> &[Vec<Converted>] {
         match self {
-            Self::Unknown { .. } => &[],
+            Self::Unknown { .. } | Self::Keyed { .. } => &[],
             Self::Definite(value) => std::slice::from_ref(value),
             Self::Alternatives(values) => values,
         }
@@ -255,13 +326,13 @@ impl ArrayValue {
     pub(super) fn definite(&self) -> Option<&Vec<Converted>> {
         match self {
             Self::Definite(value) => Some(value),
-            Self::Unknown { .. } | Self::Alternatives(_) => None,
+            Self::Unknown { .. } | Self::Alternatives(_) | Self::Keyed { .. } => None,
         }
     }
 
     pub(super) fn into_candidates(self) -> Vec<Vec<Converted>> {
         match self {
-            Self::Unknown { .. } => Vec::new(),
+            Self::Unknown { .. } | Self::Keyed { .. } => Vec::new(),
             Self::Definite(value) => vec![value],
             Self::Alternatives(values) => values,
         }
@@ -271,12 +342,19 @@ impl ArrayValue {
     pub(super) fn producers(&self) -> Vec<FlowRef> {
         match self {
             Self::Unknown { read, .. } => read.clone(),
-            Self::Definite(_) | Self::Alternatives(_) => self
-                .candidates()
-                .iter()
-                .flatten()
+            Self::Definite(_) | Self::Alternatives(_) | Self::Keyed { .. } => self
+                .element_values()
                 .flat_map(|element| element.producers.iter().cloned())
                 .collect(),
+        }
+    }
+
+    /// Every element value any of the array's lists holds, in no
+    /// established order; none for an unknown array.
+    pub(super) fn element_values(&self) -> Box<dyn Iterator<Item = &Converted> + '_> {
+        match self {
+            Self::Keyed { lists, .. } => Box::new(lists.iter().flatten().map(|entry| &entry.value)),
+            _ => Box::new(self.candidates().iter().flatten()),
         }
     }
 }
@@ -297,8 +375,44 @@ pub(super) struct FiledValue {
     pub(super) modeled: bool,
 }
 
-/// Caller bindings of the names one function call declared local.
-type LocalFrame = HashMap<String, (Option<VarEntry>, Option<ArrayValue>)>;
+/// One function call's scope: the caller bindings of the names it declared
+/// local, and where the call itself may not run.
+#[derive(Clone, Default)]
+pub(super) struct LocalFrame {
+    pub(super) bindings: HashMap<String, CallerBinding>,
+    /// Conditions before the call do not select between its local writes.
+    pub(super) condition_depth: usize,
+    /// For a call that may not run, the `ShellEnv::conditional_regions` its
+    /// body starts in (`None` for a call that runs where it is reached).
+    /// Such a body is walked as conditional throughout, so only a region
+    /// entered past this count means a declaration in it may not run once
+    /// the call does (`ShellEnv::may_skip_in_call`).
+    pub(super) conditional_call_regions: Option<u32>,
+}
+
+/// What a name held in the caller before a function call declared it local:
+/// its scalar, its array, and whether it was readonly (zsh lets a local
+/// shadow a readonly name; bash refuses the declaration). The call's return
+/// puts all three back (`Shell::restore_caller_bindings`).
+#[derive(Clone)]
+pub(super) struct CallerBinding {
+    pub(super) scalar: Option<VarEntry>,
+    pub(super) array: Option<ArrayValue>,
+    pub(super) readonly: ReadonlyState,
+    /// The declaration certainly ran. Where it may not have, the body's
+    /// writes may have gone to the caller's variable, so the return joins
+    /// them with this binding instead of replacing them.
+    pub(super) certain: bool,
+}
+
+/// Whether the shell refuses an assignment to a name: never, always
+/// (`ShellEnv::readonly`), or on some paths (`ShellEnv::readonly_unsure`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ReadonlyState {
+    Writable,
+    MaybeReadonly,
+    Readonly,
+}
 
 /// The bytes written to each channel so far, and whether the subject spells
 /// out every one of them (`StdinValue::spelled`); `None` once they are unknown.
@@ -353,9 +467,16 @@ pub(super) struct ShellEnv {
     /// Names removed from the inherited environment. They must shadow the
     /// root host context when another host shell is launched.
     pub(super) unexported: BTreeSet<String>,
-    /// Names `readonly` fixed: a later assignment or `unset` leaves them as
-    /// they are.
+    /// Names `readonly` (or a declaration's `-r`) fixed: a later scalar,
+    /// element or whole-array assignment, or `unset`, leaves them as they
+    /// are. A function-scoped `-r` holds until the call returns
+    /// (`CallerBinding::readonly`).
     pub(super) readonly: BTreeSet<String>,
+    /// Names a `readonly` or `-r` that may not have run fixed, and readonly
+    /// names a zsh local that may not have run shadows: the shell may refuse
+    /// a later assignment, so one joins the value the name held instead of
+    /// replacing it. Never also in `readonly`.
+    pub(super) readonly_unsure: BTreeSet<String>,
     /// The attributes other than export a declaration gave each name, by
     /// option letter (`readonly NAME` and `declare -r NAME` give `r`, `local
     /// -i NAME` gives `i`). A listing filtered by attribute (`declare -r`,
@@ -433,11 +554,10 @@ pub(super) struct ShellEnv {
     /// `None` means a conditional or computed setting left both readings possible.
     pub(super) zsh_word_split: Option<bool>,
     pub(super) zsh_glob_subst: Option<bool>,
-    /// Something may have changed where bash's `source NAME` looks: the
-    /// launching bash's options or `SHELLOPTS`, or a `shopt` naming
-    /// `sourcepath`, `set -o posix` or an option word Nah cannot read in the
-    /// script. A bare name's search is then left unresolved.
-    pub(super) source_search_changed: bool,
+    /// The states bash's `source NAME` search may be in: POSIX mode and
+    /// `sourcepath`, from the launching bash's options or `SHELLOPTS` and
+    /// the script's `set -o posix` and `shopt sourcepath`.
+    pub(super) bash_source_search: crate::shell::eval::source_search::BashSourceSearch,
     /// `shopt -s lastpipe`, which runs a pipeline's final stage in the
     /// current shell instead of a subshell, so what it binds persists.
     pub(super) lastpipe: bool,
@@ -460,7 +580,7 @@ pub(super) struct ShellEnv {
     pub(super) runtime_homes_unknown: bool,
     /// Positional arguments of the shell or function being walked. None when
     /// the launch supplied no argument facts or a symbolic `set` lost them.
-    pub(super) positional: Option<Vec<Converted>>,
+    pub(super) positional: Option<PositionalArguments>,
     /// `set` changes this shell-wide flag; function and source calls reset it.
     /// None means a conditional call may have reset it.
     pub(super) positional_set_changed: Option<bool>,
@@ -599,6 +719,12 @@ pub(super) struct ShellEnv {
     /// One frame per active function call: caller bindings of names declared
     /// local, restored when the call returns.
     pub(super) local_frames: Vec<LocalFrame>,
+    /// How many regions that run on some paths only the walk is inside: an
+    /// `if` or `case` arm, an `&&`/`||` operand group, or a loop body that
+    /// may not run (`Shell::walk_conditional_region`). A statement after a
+    /// guard whose arm returns or exits is in none: it runs whenever the
+    /// walk goes on past the guard.
+    pub(super) conditional_regions: u32,
     /// Function composition after structural saturation retains command
     /// heads without running downstream command models.
     pub(super) function_heads_only: bool,
@@ -625,6 +751,52 @@ pub(super) struct DispatchStdin {
 }
 
 impl ShellEnv {
+    /// A function body is running: a call this walk entered, including one
+    /// walked in a child copy of the shell that keeps no local frame.
+    pub(super) fn in_function(&self) -> bool {
+        !self.active.is_empty() || !self.local_frames.is_empty()
+    }
+
+    /// Whether a command the walk reaches as `conditional` may be skipped
+    /// where the running call runs. A call that may not run walks its whole
+    /// body as conditional, but a `local` at the top of that body, or after
+    /// a guard that returns, still runs whenever the call goes on to it, so
+    /// its scope holds the caller's binding on every return.
+    pub(super) fn may_skip_in_call(&self, conditional: bool) -> bool {
+        conditional
+            && self
+                .local_frames
+                .last()
+                .and_then(|frame| frame.conditional_call_regions)
+                .is_none_or(|entry| self.conditional_regions > entry)
+    }
+
+    /// Whether the shell refuses an assignment to `name`.
+    pub(super) fn readonly_state(&self, name: &str) -> ReadonlyState {
+        if self.readonly.contains(name) {
+            ReadonlyState::Readonly
+        } else if self.readonly_unsure.contains(name) {
+            ReadonlyState::MaybeReadonly
+        } else {
+            ReadonlyState::Writable
+        }
+    }
+
+    /// Records whether the shell refuses an assignment to `name`.
+    pub(super) fn set_readonly_state(&mut self, name: &str, state: ReadonlyState) {
+        self.readonly.remove(name);
+        self.readonly_unsure.remove(name);
+        match state {
+            ReadonlyState::Writable => {}
+            ReadonlyState::MaybeReadonly => {
+                self.readonly_unsure.insert(name.to_string());
+            }
+            ReadonlyState::Readonly => {
+                self.readonly.insert(name.to_string());
+            }
+        }
+    }
+
     /// An unmodeled array mutation loses the element order but can retain
     /// producers of values it may have left in the array.
     pub(super) fn forget_array_elements(&mut self, name: Option<&str>) {
@@ -731,6 +903,25 @@ impl ShellEnv {
                 definition.end = end;
             }
         }
+    }
+
+    /// Whether `name` (through namerefs) holds a value the call spelled on
+    /// every path to here (`VarEntry::spelled_by_call`).
+    pub(super) fn spelled_by_call(&self, name: &str) -> bool {
+        self.reference_target(name)
+            .and_then(|target| self.vars.get(&target))
+            .is_some_and(|entry| entry.script_set && entry.spelled_by_call && entry.value.is_some())
+    }
+
+    /// Whether the call itself spells all of `word`'s text: literal parts
+    /// and variables holding values it spelled. Only such a word establishes
+    /// that a blank argument carries no code (`Word::blank_unestablished`).
+    pub(super) fn spells_word_text(&self, word: &WordTok) -> bool {
+        word.segs.iter().all(|seg| match seg {
+            Seg::Literal { .. } => true,
+            Seg::Env { name, .. } => self.spelled_by_call(name),
+            _ => false,
+        })
     }
 
     pub(super) fn reference_target(&self, name: &str) -> Option<String> {

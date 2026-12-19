@@ -12,11 +12,14 @@ use crate::flow::{BindEnd, FlowStage, PortBinding};
 use crate::models::{ModelBindingEnd, ModelCausalBinding, PrintedShape};
 use crate::shell::lex::{RedirKind, Seg, ShellSpan, WordTok};
 use crate::shell::parse::{ShellGroupKind, ShellItem, ShellSimpleCommand};
-use crate::shell::shell_env::{ShellEnv, VarEntry};
-use crate::shell::{MAX_BRACE_EXPANSIONS, Shell, brace, lex, parse};
+use crate::shell::shell_env::{CallerBinding, ReadonlyState, ShellEnv, VarEntry};
+use crate::shell::{
+    MAX_BRACE_EXPANSIONS, Shell, TildeExpansion, WordExpansions, brace, lex, parse,
+};
 use crate::word::{Word, WordPart};
 
 use super::literal_output;
+use super::printed_pattern::printed_pattern_word_to_resource;
 use super::word_expansion::field_splitting::uses_default_ifs;
 use super::word_expansion::parameter_expansion::apply_parameter_transform;
 
@@ -178,6 +181,25 @@ fn captured_value(value: ResourceExpr) -> ResourceExpr {
         ResourceExpr::Union { alternatives } => ResourceExpr::Union {
             alternatives: alternatives.into_iter().map(captured_value).collect(),
         },
+        ResourceExpr::Join { mut parts }
+            if parts
+                .iter()
+                .any(|part| part.printed_pattern_parts().is_some()) =>
+        {
+            while let Some(ResourceExpr::Literal { value }) = parts.last_mut() {
+                let trimmed = value.trim_end_matches('\n');
+                if trimmed.is_empty() {
+                    parts.pop();
+                } else {
+                    *value = trimmed.to_string();
+                    break;
+                }
+            }
+            match <[_; 1]>::try_from(parts) {
+                Ok([only]) => only,
+                Err(parts) => ResourceExpr::Join { parts },
+            }
+        }
         value => value,
     }
 }
@@ -228,17 +250,44 @@ fn printed_sequence(mut values: Vec<ResourceExpr>, alternative: bool) -> Option<
     if values.len() == 1 {
         return values.pop();
     }
-    // Literal writes to one captured stream are one literal value. A
-    // resource-valued write carries no stream separators, so a sequence
-    // containing one has no recoverable captured value.
-    values
+    // Literal writes to one captured stream are one literal value; streams
+    // holding printed patterns stay joined in order. Other resource-valued
+    // writes carry no stream separators, so a sequence containing one has no
+    // recoverable captured value.
+    if let Some(text) = values
         .iter()
         .map(|value| match value {
             ResourceExpr::Literal { value } => Some(value.as_str()),
             _ => None,
         })
         .collect::<Option<String>>()
-        .map(|value| ResourceExpr::Literal { value })
+    {
+        return Some(ResourceExpr::Literal { value: text });
+    }
+    let mut joined = Vec::new();
+    let mut has_pattern = false;
+    for value in values {
+        match value {
+            ResourceExpr::Literal { value } => joined.push(ResourceExpr::Literal { value }),
+            ResourceExpr::Join { parts }
+                if parts.iter().all(|part| {
+                    matches!(part, ResourceExpr::Literal { .. })
+                        || part.printed_pattern_parts().is_some()
+                }) =>
+            {
+                has_pattern |= parts
+                    .iter()
+                    .any(|part| part.printed_pattern_parts().is_some());
+                joined.extend(parts);
+            }
+            value if value.printed_pattern_parts().is_some() => {
+                has_pattern = true;
+                joined.push(value);
+            }
+            _ => return None,
+        }
+    }
+    has_pattern.then_some(ResourceExpr::Join { parts: joined })
 }
 
 /// `values` with `value` written after them, as one captured stream.
@@ -743,6 +792,7 @@ impl Shell<'_> {
                     builder,
                     env,
                     tok,
+                    WordExpansions::POST_BRACE,
                     execution,
                     end,
                     depth,
@@ -751,12 +801,30 @@ impl Shell<'_> {
                 )?);
             }
             let mut name = words.first()?.as_literal()?;
-            // `command NAME` runs the builtin or program, never a function.
-            let skips_functions =
-                name == "command" && words.get(1).and_then(Word::as_literal) != Some("-v");
-            if skips_functions {
-                words.remove(0);
-                name = words.first()?.as_literal()?;
+            // `command NAME` runs the builtin or program, never a function;
+            // `builtin [--] NAME` runs a shell builtin directly.
+            let mut skips_functions = false;
+            loop {
+                if name == "command" && words.get(1).and_then(Word::as_literal) != Some("-v") {
+                    words.remove(0);
+                    if words.first().and_then(Word::as_literal) == Some("--") {
+                        words.remove(0);
+                    }
+                    name = words.first()?.as_literal()?;
+                    skips_functions = true;
+                } else if name == "builtin" && !env.may_redefine("builtin") {
+                    words.remove(0);
+                    if words.first().and_then(Word::as_literal) == Some("--") {
+                        words.remove(0);
+                    }
+                    name = words.first()?.as_literal()?;
+                    if !crate::shell::shell_builtin(name) {
+                        return None;
+                    }
+                    skips_functions = true;
+                } else {
+                    break;
+                }
             }
             let calls_function = !skips_functions
                 && (env.functions.contains_key(name)
@@ -797,7 +865,7 @@ impl Shell<'_> {
                 };
                 let sole = whole && items.len() == 1;
                 let mut part_of_capture = None;
-                let printed = self.function_output(
+                let Some(printed) = self.function_output(
                     builder,
                     env,
                     &entry,
@@ -814,7 +882,10 @@ impl Shell<'_> {
                         &mut part_of_capture
                     },
                     depends_on_absence,
-                )?;
+                ) else {
+                    self.function_output_unestablished(builder, execution);
+                    return None;
+                };
                 stale |= printed.changed_directory;
                 assigned |= printed.assigned;
                 values.push(printed.value?);
@@ -1043,6 +1114,18 @@ impl Shell<'_> {
                     None => {
                         literal_stdout(&words, self.nest.limits.max_source_bytes)
                             .or_else(|| {
+                                let args = words[1..].iter().collect::<Vec<_>>();
+                                let word = literal_output::render_pattern_words(
+                                    Some(name),
+                                    &args,
+                                    None,
+                                    env.cwd.as_deref(),
+                                    self.nest.path_platform,
+                                    self.nest.limits.max_source_bytes,
+                                )?;
+                                printed_pattern_word_to_resource(word)
+                            })
+                            .or_else(|| {
                                 match crate::models::coreutils::coreutils_stdout_value(
                                     &words,
                                     cwd.clone(),
@@ -1063,12 +1146,37 @@ impl Shell<'_> {
                                 let shape = self
                                     .runs_named_program(builder, env, &words, execution)
                                     .then(|| {
-                                        let dispatched =
-                                            crate::exec::dispatch_program_name(&words[0])?;
+                                        let dispatched = crate::exec::dispatch_program_name(
+                                            &words[0],
+                                            self.nest.os_dialect(builder),
+                                        )?;
                                         self.nest.catalog.find(dispatched)?.printed_shape(&words)
                                     })
                                     .flatten()?;
                                 Some(match shape {
+                                    PrintedShape::LiteralLines(value) => {
+                                        // Only direct literal arguments, not
+                                        // a variable or another capture that
+                                        // happened to resolve to an integer.
+                                        if !whole
+                                            || items.len() != 1
+                                            || literal_command_words(cmd).as_deref()
+                                                != Some(words.as_slice())
+                                            || !self.runs_literal_lines_program(
+                                                builder, env, &words, execution,
+                                            )
+                                            || !literal_lines_launch(
+                                                builder,
+                                                self.nest.os_dialect(builder),
+                                                execution,
+                                                start..end,
+                                                &words,
+                                            )
+                                        {
+                                            return None;
+                                        }
+                                        ResourceExpr::Literal { value }
+                                    }
                                     PrintedShape::Segment => ResourceExpr::printed_segment(),
                                     PrintedShape::SegmentOrNothing => ResourceExpr::Union {
                                         alternatives: vec![
@@ -1171,10 +1279,16 @@ impl Shell<'_> {
         {
             return None;
         }
+        // Plain assignments (`NAME=VALUE`) get no brace or pathname expansion;
+        // `local NAME=VALUE` is a declaration builtin whose arguments still
+        // undergo brace expansion before assignment rules suppress pathname
+        // expansion.
+        let expansions = WordExpansions::ASSIGNMENT_VALUE.with_brace(local);
         let [value] = <[_; 1]>::try_from(self.printed_argument_words(
             builder,
             env,
             &assign.value,
+            expansions,
             execution,
             end,
             depth,
@@ -1188,8 +1302,14 @@ impl Shell<'_> {
             let previous = env.vars.get(name).cloned();
             env.local_frames
                 .last_mut()?
+                .bindings
                 .entry(name.clone())
-                .or_insert((previous, None));
+                .or_insert(CallerBinding {
+                    scalar: previous,
+                    array: None,
+                    readonly: ReadonlyState::Writable,
+                    certain: true,
+                });
         }
         env.unset.remove(name);
         env.vars
@@ -1198,15 +1318,16 @@ impl Shell<'_> {
     }
 
     /// The words one argument of a captured command expands to, where the
-    /// value reader can tell them, as the shell expands an argument; `None`
-    /// where it cannot. A quoted part whose text is unknown is an unknown
-    /// part, and sets `opaque_argument`.
+    /// value reader can tell them, as the shell expands a word under
+    /// `expansions`; `None` where it cannot. A quoted part whose text is
+    /// unknown is an unknown part, and sets `opaque_argument`.
     #[allow(clippy::too_many_arguments)]
     fn printed_argument_words(
         &self,
         builder: &mut PlanBuilder,
         env: &ShellEnv,
         tok: &WordTok,
+        expansions: WordExpansions,
         execution: ExecutionNodeRef,
         end: u32,
         depth: u64,
@@ -1216,6 +1337,7 @@ impl Shell<'_> {
         if !self.charge(builder, 1, 0, tok.span) {
             return None;
         }
+        let segment_expansions = expansions.with_bracket_expression(opens_bracket_expression(tok));
         // A word that is `~` or starts `~/` names the home folder.
         if let [
             Seg::Literal {
@@ -1223,15 +1345,24 @@ impl Shell<'_> {
                 quoted: false,
             },
         ] = tok.segs.as_slice()
+            && expansions.tilde != TildeExpansion::None
             && let Some(rest) = text
                 .strip_prefix('~')
                 .filter(|rest| rest.is_empty() || rest.starts_with('/'))
-            && !rest.contains(['*', '?', '['])
+            && crate::shell::is_fixed_literal_text_at(rest, segment_expansions, false, false)
         {
             let home = self
                 .fixed_parameter_text(env, "HOME")
                 .filter(|home| !home.is_empty())?;
             return Some(vec![Word::literal(format!("{home}{rest}"))]);
+        }
+        // A pathname-expansion word (`/*`, `~/*`, `"$HOME"/*`) carries its
+        // glob pattern into `echo`/`printf` so a shell running the captured
+        // script judges the same reach.
+        if expansions.pathname
+            && let Some(patterns) = self.pathname_pattern_words(env, tok)
+        {
+            return Some(patterns);
         }
         // `"$@"` is each positional parameter as a word of its own.
         if let [
@@ -1244,20 +1375,24 @@ impl Shell<'_> {
             return Some(
                 env.positional
                     .as_ref()?
+                    .definite()?
                     .iter()
                     .map(|argument| argument.word.clone())
                     .collect(),
             );
         }
-        let bracket_expression = opens_bracket_expression(tok);
         let mut parts = Vec::new();
-        for seg in &tok.segs {
+        let mut after_colon = false;
+        for (index, seg) in tok.segs.iter().enumerate() {
+            let fixed_literal = crate::shell::is_fixed_literal_segment_at(
+                seg,
+                segment_expansions,
+                index == 0,
+                after_colon,
+            );
+            after_colon = crate::shell::segment_ends_unquoted_colon(seg);
             match seg {
-                Seg::Literal { text, quoted }
-                    if *quoted
-                        || !(text.contains(['*', '?', '~'])
-                            || bracket_expression && text.contains('[')) =>
-                {
+                Seg::Literal { text, .. } if fixed_literal => {
                     parts.push(WordPart::Literal(text.clone()))
                 }
                 // The shell keeps PWD as the directory it is in.
@@ -1302,9 +1437,9 @@ impl Shell<'_> {
                     quoted: true,
                 } => {
                     let word = if *index == 0 {
-                        Some(env.argv0.as_deref()?)
+                        Some(Cow::Borrowed(env.argv0.as_deref()?))
                     } else {
-                        env.positional.as_ref()?.get(*index as usize - 1)
+                        env.positional.as_ref()?.argument(*index as usize - 1)
                     };
                     // A parameter past the last argument is empty.
                     match word {
@@ -1480,6 +1615,7 @@ impl Shell<'_> {
             builder,
             env,
             &word,
+            WordExpansions::POST_BRACE,
             execution,
             end,
             depth,
@@ -1592,7 +1728,9 @@ impl Shell<'_> {
         depends_on_absence: &mut bool,
     ) -> Option<ResourceExpr> {
         use crate::data_file::{DataFormat, MAX_PATH_BYTES, key_value, one_path_word};
-        use crate::shell::captured_file::{captured_file_path, external_program, served_text};
+        use crate::shell::captured_file::{
+            command_substitution_file_path, external_program, served_text,
+        };
         let [
             ShellItem::Pipeline {
                 cmds,
@@ -1628,25 +1766,8 @@ impl Shell<'_> {
             } => Some(path),
             _ => None,
         };
-        // `$(< FILE)`: bash reads FILE without running a command.
-        if cmd.words.is_empty()
-            && let [redir] = cmd.redirs.as_slice()
-            && redir.kind == RedirKind::In
-            && redir.fd.unwrap_or(0) == 0
-            && redir.named_fd.is_none()
-            && let Some(target) = redir.target.as_ref().and_then(parse::unquoted_literal_text)
-        {
-            let path = resolved(&target)?;
-            if let Some(value) = self.written_pid_value(builder, &path) {
-                return Some(value);
-            }
-            let text = served_text(&path, self.nest, builder)?;
-            return (!text.contains('\n')).then(|| path_text(&text)).flatten();
-        }
-        if !cmd.redirs.is_empty() {
-            return None;
-        }
-        if let Some(path) = captured_file_path(env, source) {
+        // `$(cat FILE)` and `$(< FILE)` hold FILE's bytes.
+        if let Some(path) = command_substitution_file_path(env, source) {
             if let Some(value) = self.written_pid_value(builder, &path) {
                 return Some(value);
             }
@@ -1907,7 +2028,7 @@ impl Shell<'_> {
             return false;
         }
         if name.contains('/') {
-            return crate::exec::established_program(&words[0]);
+            return crate::exec::established_program(&words[0], self.nest.os_dialect(builder));
         }
         let host_path = self
             .nest
@@ -1922,7 +2043,95 @@ impl Shell<'_> {
         !path_changed
             || matches!(self.search_command_path(builder, env, name),
                 Some(ResourceExpr::Literal { value })
-                    if crate::exec::established_program(&Word::literal(value.as_str())))
+                    if crate::exec::established_program(&Word::literal(value.as_str()), self.nest.os_dialect(builder)))
+    }
+
+    /// Exact printed lines require an observed executable and its followed
+    /// system identity, for absolute spellings and PATH lookups alike.
+    pub(in crate::shell) fn runs_literal_lines_program(
+        &self,
+        builder: &mut PlanBuilder,
+        env: &ShellEnv,
+        words: &[Word],
+        execution: ExecutionNodeRef,
+    ) -> bool {
+        use effinterp_proto::{Fact, ObservationOutcome, PathKind};
+
+        if !builder.is_host_realm()
+            || self.nest.path_platform != effinterp_proto::PathPlatform::Posix
+            || !self.runs_named_program(builder, env, words, execution)
+        {
+            return false;
+        }
+        let Some(spelling) = words.first().and_then(Word::as_literal) else {
+            return false;
+        };
+        if env.uncertain_bindings.contains(spelling) || env.uncertain_bindings.contains("PATH") {
+            return false;
+        }
+        let dialect = self.nest.os_dialect(builder);
+        let Some(name) = crate::exec::dispatch_program_name(&words[0], dialect) else {
+            return false;
+        };
+        let value = if spelling.contains('/') {
+            if self.plan_may_place_program(builder, spelling) {
+                return false;
+            }
+            spelling.to_owned()
+        } else {
+            let Some(ResourceExpr::Literal { value }) =
+                self.search_command_path(builder, env, spelling)
+            else {
+                return false;
+            };
+            value
+        };
+        let system_program = |path: &str| {
+            path.starts_with('/')
+                && crate::exec::dispatch_program_name(&Word::literal(path), dialect) == Some(name)
+        };
+        system_program(&value)
+            && matches!(builder.budget().observe_path(&value), ObservationOutcome::Path(fact)
+                if fact.executable == Some(true)
+                    && matches!(&fact.followed, Fact::Known(target)
+                    if target.kind == Fact::Known(PathKind::File) && system_program(&target.path)))
+    }
+
+    /// The literal argv of a lone capture whose command model knows its
+    /// printed lines. The caller must still establish program identity.
+    pub(in crate::shell) fn literal_lines_capture(&self, source: &str) -> Option<Vec<Word>> {
+        let lexed = lex::lex(source);
+        if lexed.error.is_some() {
+            return None;
+        }
+        let items = parse::parse_shell_items(&lexed.toks, source.len() as u32);
+        let [
+            ShellItem::Pipeline {
+                cmds,
+                conditional: false,
+                short_circuit: None,
+            },
+        ] = items.as_slice()
+        else {
+            return None;
+        };
+        let [cmd] = cmds.as_slice() else {
+            return None;
+        };
+        let words = literal_command_words(cmd)?;
+        let model = words
+            .first()
+            // `printed_shape` judges a spelled path by the POSIX program
+            // directories; the caller establishes the program on the host.
+            .and_then(|word| {
+                crate::exec::dispatch_program_name(word, effinterp_proto::OsDialect::Unknown)
+            })
+            .and_then(|name| self.nest.catalog.find(name))?;
+        matches!(
+            model.printed_shape(&words),
+            Some(PrintedShape::LiteralLines(_))
+        )
+        .then_some(words)
     }
 
     pub(super) fn command_on_path(
@@ -2056,19 +2265,13 @@ impl Shell<'_> {
                 .is_some()
     }
 
-    /// What a `<(…)` body or a pipeline stage feeding a compound command
-    /// writes when it is one `echo` or `printf`, so a later read of its
-    /// output sees it before the body is analyzed. Fixed words give the exact
-    /// bytes; a quoted expansion the shell has not established stays an
-    /// unknown part between them, as does an unquoted last argument that
-    /// fills a `printf` format's last conversion. The flag says the subject
-    /// spells out every byte (`Shell::spells_subject`): `source` is part of
-    /// its text, and every word is literal there.
-    pub(in crate::shell) fn literal_process_output(
+    /// Parse a single simple `echo`/`printf` stage from `source` and brace-expand
+    /// its arguments, returning `(cmd, name, arguments, max_words)`.
+    fn parse_printer_process_stage(
         &self,
         env: &ShellEnv,
         source: &str,
-    ) -> Option<(Word, bool)> {
+    ) -> Option<(parse::ShellSimpleCommand, String, Vec<WordTok>, usize)> {
         let lexed = lex::lex(source);
         if lexed.error.is_some() {
             return None;
@@ -2090,19 +2293,113 @@ impl Shell<'_> {
         if !cmd.assignments.is_empty() || !cmd.redirs.is_empty() {
             return None;
         }
-        let (name, arguments) = cmd.words.split_first()?;
-        let name = self.fixed_word_text(env, name)?;
+        // Bash performs brace expansion first on command words (before tilde,
+        // parameter, and pathname expansion). Expand each token up to
+        // `MAX_BRACE_EXPANSIONS` and bound the total word count by
+        // `max_shell_words`; overflow or unsupported brace endpoints fail
+        // closed (returning `None`). After brace expansion, any remaining
+        // unquoted `{` is literal.
+        let max_words = usize::try_from(self.nest.limits.max_shell_words).unwrap_or(usize::MAX);
+        let brace_cap = max_words.min(crate::shell::MAX_BRACE_EXPANSIONS);
+        let mut expanded = Vec::with_capacity(cmd.words.len().min(max_words));
+        for tok in &cmd.words {
+            let crate::shell::brace::BraceExpansion::Words(words) =
+                crate::shell::brace::expand(tok, brace_cap)
+            else {
+                return None;
+            };
+            if expanded.len().saturating_add(words.len()) > max_words {
+                return None;
+            }
+            expanded.extend(words);
+        }
+        let (head, mut rest) = expanded.split_first()?;
+        let mut name = self.fixed_word_text(env, head, WordExpansions::POST_BRACE)?;
+        let mut skipped_functions = false;
+        if name == "builtin"
+            && !env.functions.contains_key("builtin")
+            && !env.function_alternatives.contains_key("builtin")
+            && !env.disabled_builtins.contains("builtin")
+            && !(env.expand_aliases
+                && (env.aliases.contains_key("builtin")
+                    || env.alias_alternatives.contains_key("builtin")))
+        {
+            if let Some((first, after)) = rest.split_first()
+                && self
+                    .fixed_word_text(env, first, WordExpansions::POST_BRACE)
+                    .as_deref()
+                    == Some("--")
+            {
+                rest = after;
+            }
+            let (inner, after) = rest.split_first()?;
+            let inner_name = self.fixed_word_text(env, inner, WordExpansions::POST_BRACE)?;
+            if !crate::shell::shell_builtin(&inner_name) {
+                return None;
+            }
+            name = inner_name;
+            rest = after;
+            skipped_functions = true;
+        }
         if !matches!(
             literal_output::system_twin(&name).unwrap_or(&name),
             "echo" | "printf"
-        ) || env.functions.contains_key(&name)
-            || env.function_alternatives.contains_key(&name)
-            || env.disabled_builtins.contains(&name)
-            || env.expand_aliases
-                && (env.aliases.contains_key(&name) || env.alias_alternatives.contains_key(&name))
+        ) || env.disabled_builtins.contains(&name)
+            || !skipped_functions
+                && (env.functions.contains_key(&name)
+                    || env.function_alternatives.contains_key(&name)
+                    || env.expand_aliases
+                        && (env.aliases.contains_key(&name)
+                            || env.alias_alternatives.contains_key(&name)))
         {
             return None;
         }
+        Some((cmd.clone(), name, rest.to_vec(), max_words))
+    }
+
+    /// Expand a printer process stage's post-brace arguments when at least one
+    /// carries a pathname-expansion pattern (`WordPart::Glob`), rendering plain
+    /// arguments with `process_output_word` and bounding total words by `max_words`.
+    fn process_output_pattern_arguments(
+        &self,
+        env: &ShellEnv,
+        arguments: &[WordTok],
+        max_words: usize,
+    ) -> Option<Vec<Word>> {
+        let mut rendered = Vec::with_capacity(arguments.len());
+        let mut has_glob = false;
+        for word in arguments {
+            if let Some(patterns) = self.pathname_pattern_words(env, word) {
+                if rendered.len().saturating_add(patterns.len()) > max_words {
+                    return None;
+                }
+                has_glob = true;
+                rendered.extend(patterns);
+            } else {
+                let word = self.process_output_word(env, word)?;
+                if rendered.len() >= max_words {
+                    return None;
+                }
+                rendered.push(word);
+            }
+        }
+        has_glob.then_some(rendered)
+    }
+
+    /// What a `<(…)` body or a pipeline stage feeding a compound command
+    /// writes when it is one `echo` or `printf`, so a later read of its
+    /// output sees it before the body is analyzed. Fixed words give the exact
+    /// bytes; a quoted expansion the shell has not established stays an
+    /// unknown part between them, as does an unquoted last argument that
+    /// fills a `printf` format's last conversion. The flag says the subject
+    /// spells out every byte (`Shell::spells_subject`): `source` is part of
+    /// its text, and every word is literal there.
+    pub(in crate::shell) fn literal_process_output(
+        &self,
+        env: &ShellEnv,
+        source: &str,
+    ) -> Option<(Word, bool)> {
+        let (cmd, name, arguments, max_words) = self.parse_printer_process_stage(env, source)?;
         let max_bytes = self.nest.limits.max_source_bytes;
         let fixed = |arguments: &[WordTok]| {
             arguments
@@ -2110,22 +2407,34 @@ impl Shell<'_> {
                 .map(|word| self.process_output_word(env, word))
                 .collect::<Option<Vec<_>>>()
         };
-        let output = match fixed(arguments) {
+        let output = match fixed(&arguments) {
             Some(arguments) => literal_output::render_words(
                 Some(&name),
                 &arguments.iter().collect::<Vec<_>>(),
                 None,
                 max_bytes,
             ),
-            // Only the last argument may be unquoted and unestablished.
-            None => {
-                let (_, before) = arguments.split_last()?;
-                literal_output::render_printf_open_tail(
-                    Some(&name),
-                    &fixed(before)?.iter().collect::<Vec<_>>(),
-                    max_bytes,
-                )
-            }
+            None => self
+                .process_output_pattern_arguments(env, &arguments, max_words)
+                .and_then(|arguments| {
+                    literal_output::render_pattern_words(
+                        Some(&name),
+                        &arguments.iter().collect::<Vec<_>>(),
+                        None,
+                        env.cwd.as_deref(),
+                        self.nest.path_platform,
+                        max_bytes,
+                    )
+                })
+                // Only the last argument may be unquoted and unestablished.
+                .or_else(|| {
+                    let (_, before) = arguments.split_last()?;
+                    literal_output::render_printf_open_tail(
+                        Some(&name),
+                        &fixed(before)?.iter().collect::<Vec<_>>(),
+                        max_bytes,
+                    )
+                }),
         };
         let output = output.filter(|output| {
             !output
@@ -2134,15 +2443,35 @@ impl Shell<'_> {
                 .any(|part| matches!(part, WordPart::Literal(text) if text.contains('\0')))
         })?;
         let spelled = self.spells_subject()
-            && literal_command_words(cmd).is_some()
+            && literal_command_words(&cmd).is_some()
             && output.as_literal().is_some();
         Some((output, spelled))
+    }
+
+    /// Recover [`crate::models::PrintedPaths`] from a single-stage `echo`/`printf`
+    /// process substitution or compound-pipeline producer carrying pathname
+    /// expansion patterns (including NUL-delimited `printf '%s\0'`).
+    pub(in crate::shell) fn printed_paths_process_output(
+        &self,
+        env: &ShellEnv,
+        source: &str,
+    ) -> Option<crate::models::PrintedPaths> {
+        let (_, name, arguments, max_words) = self.parse_printer_process_stage(env, source)?;
+        let rendered = self.process_output_pattern_arguments(env, &arguments, max_words)?;
+        literal_output::render_printed_paths(
+            Some(&name),
+            &rendered.iter().collect::<Vec<_>>(),
+            None,
+            self.nest.path_platform,
+            self.nest.limits.max_source_bytes,
+        )
     }
 
     /// One argument of a `literal_process_output` producer: its fixed text,
     /// with each quoted expansion of unestablished value as an unknown part.
     fn process_output_word(&self, env: &ShellEnv, word: &WordTok) -> Option<Word> {
         let mut parts = Vec::new();
+        let mut after_colon = false;
         for (index, segment) in word.segs.iter().enumerate() {
             if index == 0
                 && let Seg::Literal {
@@ -2152,27 +2481,27 @@ impl Shell<'_> {
                 && (text.starts_with("~/") || text == "~" && word.segs.len() == 1)
             {
                 let tail = &text[1..];
-                if tail.contains(['*', '?', '[', '{']) || env.unread_source {
+                if !crate::shell::is_fixed_literal_text_at(
+                    tail,
+                    WordExpansions::POST_BRACE,
+                    false,
+                    false,
+                ) {
                     return None;
                 }
-                let home = if env.unset.contains("HOME") {
-                    self.nest.account_home()?
-                } else {
-                    env.vars
-                        .get(&env.reference_target("HOME")?)?
-                        .value
-                        .as_deref()?
-                };
+                let home = self.resolved_tilde_home(env)?;
                 parts.push(WordPart::Literal(format!("{home}{tail}")));
+                after_colon = crate::shell::segment_ends_unquoted_colon(segment);
                 continue;
             }
-            let fixed = self.fixed_word_text(
+            let fixed = self.fixed_segment_text(
                 env,
-                &WordTok {
-                    segs: vec![segment.clone()],
-                    span: word.span,
-                },
+                segment,
+                WordExpansions::POST_BRACE,
+                index == 0,
+                after_colon,
             );
+            after_colon = crate::shell::segment_ends_unquoted_colon(segment);
             parts.push(match (fixed, segment) {
                 (Some(text), _) => WordPart::Literal(text),
                 (None, segment) if one_word_quoted_expansion(segment) => WordPart::Unknown,
@@ -2182,33 +2511,57 @@ impl Shell<'_> {
         Some(Word::new(parts))
     }
 
-    /// A word's text when it is fixed: literal segments, and quoted
-    /// variables whose value the shell has already established.
+    fn fixed_segment_text(
+        &self,
+        env: &ShellEnv,
+        segment: &Seg,
+        expansions: WordExpansions,
+        at_word_start: bool,
+        after_colon: bool,
+    ) -> Option<String> {
+        match segment {
+            Seg::Literal { text, .. }
+                if crate::shell::is_fixed_literal_segment_at(
+                    segment,
+                    expansions,
+                    at_word_start,
+                    after_colon,
+                ) =>
+            {
+                Some(text.clone())
+            }
+            // A definite value expands to itself, whether the
+            // script assigned it or the shell started with it.
+            Seg::Env { name, quoted: true } => self.fixed_parameter_text(env, name),
+            _ => None,
+        }
+    }
+
+    /// A word's text when it is fixed under `expansions`: literal segments free
+    /// of active expansion characters, and quoted variables whose value the
+    /// shell has already established.
     pub(in crate::shell) fn fixed_word_text(
         &self,
         env: &ShellEnv,
         word: &WordTok,
+        expansions: WordExpansions,
     ) -> Option<String> {
         let mut value = String::new();
-        for segment in &word.segs {
-            match segment {
-                Seg::Literal { text, quoted }
-                    if *quoted || !text.contains(['*', '?', '[', '~']) =>
-                {
-                    value.push_str(text)
-                }
-                // A definite value expands to itself, whether the
-                // script assigned it or the shell started with it.
-                Seg::Env { name, quoted: true } => {
-                    value.push_str(&self.fixed_parameter_text(env, name)?);
-                }
-                _ => return None,
-            }
+        let mut after_colon = false;
+        for (index, segment) in word.segs.iter().enumerate() {
+            value.push_str(&self.fixed_segment_text(
+                env,
+                segment,
+                expansions,
+                index == 0,
+                after_colon,
+            )?);
+            after_colon = crate::shell::segment_ends_unquoted_colon(segment);
         }
         Some(value)
     }
 
-    fn fixed_parameter_text(&self, env: &ShellEnv, name: &str) -> Option<String> {
+    pub(super) fn fixed_parameter_text(&self, env: &ShellEnv, name: &str) -> Option<String> {
         let target = env.reference_target(name)?;
         env.vars
             .get(&target)
@@ -2504,6 +2857,47 @@ assurance: effinterp_proto::CausalAssurance::Exact,
     }
 }
 
+/// Exact literal lines require the capture's sole effect to be the named
+/// program's launch, not additional code. Its selected path is established
+/// by `runs_literal_lines_program`; a path the launch itself states must
+/// agree, but a nested script can omit that path from its process effect.
+fn literal_lines_launch(
+    builder: &PlanBuilder,
+    dialect: effinterp_proto::OsDialect,
+    capture: ExecutionNodeRef,
+    effects: std::ops::Range<u32>,
+    words: &[Word],
+) -> bool {
+    let Some(name) = words
+        .first()
+        .and_then(|word| crate::exec::dispatch_program_name(word, dialect))
+    else {
+        return false;
+    };
+    let mut effects = effects.filter_map(|index| builder.effect_at(index as usize));
+    let Some(effect) = effects.next() else {
+        return false;
+    };
+    effects.next().is_none()
+        && effect.operation.as_str() == "process.exec"
+        && effect.realm.is_host()
+        && builder.execution_is_within(capture, effect.execution)
+        && builder.execution_is_exact(effect.execution)
+        && (capture.0 + 1..builder.execution_count() as u32).all(|index| {
+            let execution = ExecutionNodeRef(index);
+            execution == effect.execution || !builder.execution_is_within(capture, execution)
+        })
+        && matches!(&effect.resource, ResourceExpr::Concrete {
+            identity: ResourceIdentity::Process { executable, path, argv, .. }
+        } if executable == name
+            && path.as_ref().is_none_or(|path| path.starts_with('/')
+                && crate::exec::dispatch_program_name(&Word::literal(path), dialect) == Some(name))
+            && argv.len() == words.len() - 1
+            && argv.iter().zip(&words[1..]).all(|(arg, word)| {
+                matches!(arg, ResourceExpr::Literal { value } if Some(value.as_str()) == word.as_literal())
+            }))
+}
+
 /// Whether `pwd` with these operands prints the physical directory: `-P`, or
 /// by default under `set -P`. `-L` prints PWD, which is physical once a `cd`
 /// resolved links.
@@ -2603,17 +2997,9 @@ pub(in crate::shell) fn literal_command_words(cmd: &ShellSimpleCommand) -> Optio
 }
 
 /// The text of a word that is literal text expanding to itself: no
-/// parameter, substitution, glob or tilde.
+/// parameter, substitution, brace, glob or tilde.
 pub(in crate::shell) fn spelled_text(word: &WordTok) -> Option<String> {
-    word.segs
-        .iter()
-        .map(|segment| match segment {
-            Seg::Literal { text, quoted } if *quoted || !text.contains(['*', '?', '[', '~']) => {
-                Some(text.as_str())
-            }
-            _ => None,
-        })
-        .collect()
+    crate::shell::fixed_literal_word_text(word, WordExpansions::COMMAND_WORD)
 }
 
 /// The keys of a jq filter that only selects nested object keys by name,

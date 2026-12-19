@@ -9,8 +9,8 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 
 use nah_corpus_schema::{
-    ConflictFixture, FixtureFile, HookCase, HookExpectation, HookRuntime, RepositoryFixture,
-    WorkSetting, read_hook_rows,
+    ConflictFixture, FixtureFile, HookCall, HookCase, HookExpectation, HookRuntime,
+    RepositoryFixture, WorkSetting, read_hook_rows,
 };
 use serde_json::{Value, json};
 
@@ -25,15 +25,7 @@ pub fn load_hook_cases(dir: &Path) -> Result<Vec<HookCase>, Vec<String>> {
     })?;
     let shipped = nah_policy::ShippedGuards::new();
     // `self` is structural, so its rules are no shipped guard's.
-    let self_rules = {
-        use nah_proto::labels::SelfRule;
-        [
-            SelfRule::NahConfigChange,
-            SelfRule::AgentConfigChange,
-            SelfRule::UnguardedAgentLaunch,
-        ]
-        .map(SelfRule::id)
-    };
+    let self_rules = nah_proto::labels::SelfRule::ALL.map(nah_proto::labels::SelfRule::id);
     let mut ids = BTreeSet::new();
     let mut cases = Vec::new();
     let mut errors = Vec::new();
@@ -138,29 +130,40 @@ fn ask(
         )
         .map_err(|error| error.to_string())?;
     }
-    // Each runtime sends its pre-call event in its own shape, naming its own
-    // shell tool; the OpenCode and Pi plugins send the call alone.
-    let command = json!({"command": case.command});
+    // Each runtime sends its pre-call event in its own shape, a command as a
+    // call of its own shell tool; the OpenCode, OpenClaw and Pi plugins send
+    // the call alone.
+    let (tool, input) = match &case.call {
+        HookCall::Command(command) => {
+            let shell = match runtime {
+                HookRuntime::Hermes => "terminal",
+                HookRuntime::Claude | HookRuntime::Codex => "Bash",
+                HookRuntime::Grok => "run_terminal_command",
+                HookRuntime::Opencode => "shell",
+                HookRuntime::Openclaw => "exec",
+                HookRuntime::Pi => "bash",
+            };
+            (shell, json!({"command": command}))
+        }
+        HookCall::Tool { tool, input } => (tool.as_str(), input.clone()),
+    };
     let event = match runtime {
         HookRuntime::Hermes => json!({
-            "hook_event_name": "pre_tool_call", "tool_name": "terminal",
-            "tool_input": command, "cwd": repo, "session_id": "corpus",
+            "hook_event_name": "pre_tool_call", "tool_name": tool,
+            "tool_input": input, "cwd": repo, "session_id": "corpus",
         }),
         HookRuntime::Claude | HookRuntime::Codex => json!({
-            "hook_event_name": "PreToolUse", "tool_name": "Bash",
-            "tool_input": command, "cwd": repo, "session_id": "corpus",
+            "hook_event_name": "PreToolUse", "tool_name": tool,
+            "tool_input": input, "cwd": repo, "session_id": "corpus",
         }),
         HookRuntime::Grok => json!({
             "hookEventName": "pre_tool_use", "hook_event_name": "PreToolUse",
             "sessionId": "corpus", "cwd": repo, "workspaceRoot": repo,
-            "toolName": "run_terminal_command", "toolInput": command,
+            "toolName": tool, "toolInput": input,
             "toolUseId": case.id, "toolInputTruncated": false,
         }),
-        HookRuntime::Opencode => json!({
-            "tool_name": "shell", "tool_input": command, "cwd": repo, "session_id": "corpus",
-        }),
-        HookRuntime::Pi => json!({
-            "tool_name": "bash", "tool_input": command, "cwd": repo, "session_id": "corpus",
+        HookRuntime::Opencode | HookRuntime::Openclaw | HookRuntime::Pi => json!({
+            "tool_name": tool, "tool_input": input, "cwd": repo, "session_id": "corpus",
         }),
     };
     // The hook runs in the scratch folder, where a relative path in `env`
@@ -188,7 +191,9 @@ fn ask(
     let decision = &reply["hookSpecificOutput"];
     let (blocked, reason) = match runtime {
         HookRuntime::Hermes => (reply["decision"] == "block", &reply["reason"]),
-        HookRuntime::Opencode | HookRuntime::Pi => (reply["block"] == true, &reply["reason"]),
+        HookRuntime::Opencode | HookRuntime::Openclaw | HookRuntime::Pi => {
+            (reply["block"] == true, &reply["reason"])
+        }
         HookRuntime::Claude | HookRuntime::Codex | HookRuntime::Grok => (
             decision["permissionDecision"] == "deny",
             &decision["permissionDecisionReason"],

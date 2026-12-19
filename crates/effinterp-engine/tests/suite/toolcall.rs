@@ -1,12 +1,16 @@
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
-use effinterp_engine::{Engine, EngineError, default_limits};
+use effinterp_engine::{
+    Engine, EngineError, ObservationBudget, ObservationResolver, default_limits,
+};
 use effinterp_proto::{
-    AttrValue, BoundaryClass, BoundaryReason, CoverageLevel, Domain, FileDeleteArgs, FileEditArgs,
-    FileEditBatchArgs, FileEditEntry, FilePatchArgs, FileReadArgs, FileTransferArgs, FileWriteArgs,
-    FsFindArgs, FsGlobArgs, FsGrepArgs, FsListArgs, HostContext, LineRange, PatchFormat,
-    ProvenanceKind, ResourceExpr, ResourceIdentity, Subject, ToolCall, TransferDirection,
-    UnknownToolArgs, canonical_json, validate_plan,
+    AttrValue, BoundaryClass, BoundaryReason, CoverageLevel, Domain, Fact, FileDeleteArgs,
+    FileEditArgs, FileEditBatchArgs, FileEditEntry, FilePatchArgs, FileReadArgs, FileWriteArgs,
+    FsFindArgs, FsGlobArgs, FsGrepArgs, FsListArgs, HostContext, LineRange, NetFetchArgs,
+    ObservationOutcome, ObservationQuery, ObservationRefusal, OsDialect, PatchFormat, PathFact,
+    PathKind, PathTarget, ProvenanceKind, ResourceExpr, ResourceIdentity, Subject, ToolCall,
+    ToolPathExpansion, UnknownToolArgs, canonical_json, validate_plan,
 };
 
 fn subject(call: ToolCall, cwd: Option<&str>) -> Subject {
@@ -78,7 +82,8 @@ fn direct_file_tools_lower_to_typed_filesystem_effects() {
         .analyze(&subject(
             ToolCall::FileWrite(FileWriteArgs {
                 path: "/tmp/é".to_string(),
-                content: "aé".to_string(),
+                content: Some("aé".to_string()),
+                append: false,
             }),
             None,
         ))
@@ -97,6 +102,50 @@ fn direct_file_tools_lower_to_typed_filesystem_effects() {
         provenance_names(&write, &write.effects[0].provenance),
         ["path", "content"]
     );
+    // An append keeps the file's bytes and adds its content, as `>>` does.
+    let append = engine
+        .analyze(&subject(
+            ToolCall::FileWrite(FileWriteArgs {
+                path: "/tmp/é".to_string(),
+                content: Some("aé".to_string()),
+                append: true,
+            }),
+            None,
+        ))
+        .unwrap();
+    assert_eq!(
+        append.effects[0].attributes["append"],
+        AttrValue::Bool(true)
+    );
+    assert_eq!(
+        append.effects[0].attributes["truncate"],
+        AttrValue::Bool(false)
+    );
+    assert_eq!(
+        provenance_names(&append, &append.effects[0].provenance),
+        ["path", "content", "append"]
+    );
+    validate_plan(&append).unwrap();
+    // A rewrite whose bytes the call does not state claims none.
+    let rewrite = engine
+        .analyze(&subject(
+            ToolCall::FileWrite(FileWriteArgs {
+                path: "/tmp/é".to_string(),
+                content: None,
+                append: false,
+            }),
+            None,
+        ))
+        .unwrap();
+    let attributes = &rewrite.effects[0].attributes;
+    assert_eq!(attributes["truncate"], AttrValue::Bool(true));
+    assert!(!attributes.contains_key("bytes"));
+    assert!(!attributes.contains_key("written_content"));
+    assert_eq!(
+        provenance_names(&rewrite, &rewrite.effects[0].provenance),
+        ["path"]
+    );
+    validate_plan(&rewrite).unwrap();
 
     let delete_subject = subject(
         ToolCall::FileDelete(FileDeleteArgs {
@@ -151,90 +200,6 @@ fn direct_file_tools_lower_to_typed_filesystem_effects() {
         assert_eq!(effect.attributes["occurrences"], AttrValue::Int(2));
         assert_eq!(effect.modality, effinterp_proto::Modality::May);
         assert!(effect.realm.is_host());
-    }
-}
-
-#[test]
-fn partial_file_transfers_keep_local_side_and_bound_remote_target() {
-    for (direction, local_operation, network_operation) in [
-        (
-            TransferDirection::Upload,
-            "filesystem.read",
-            "network.upload",
-        ),
-        (
-            TransferDirection::Download,
-            "filesystem.write",
-            "network.download",
-        ),
-    ] {
-        let (source_operation, destination_operation) = match direction {
-            TransferDirection::Upload => (local_operation, network_operation),
-            TransferDirection::Download => (network_operation, local_operation),
-        };
-        let plan = Engine::new()
-            .with_causality_detail(true)
-            .analyze(&subject(
-                ToolCall::FileTransfer(FileTransferArgs {
-                    path: "/repo/$literal".into(),
-                    direction,
-                }),
-                Some("/work"),
-            ))
-            .unwrap();
-        validate_plan(&plan).unwrap();
-        assert_eq!(plan.effects.len(), 2);
-        assert_eq!(plan.effects[0].operation.0, local_operation);
-        assert_eq!(path(&plan.effects[0].resource), Some("/repo/$literal"));
-        assert_eq!(plan.effects[1].operation.0, network_operation);
-        assert!(matches!(
-            &plan.effects[1].resource,
-            ResourceExpr::Unresolved { family } if family.0 == "net"
-        ));
-        assert_eq!(
-            plan.effects[0].attributes["transfer_direction"],
-            AttrValue::String(
-                match direction {
-                    TransferDirection::Upload => "upload",
-                    TransferDirection::Download => "download",
-                }
-                .into()
-            )
-        );
-        assert_eq!(
-            plan.coverage.0[&Domain::new("filesystem")].level,
-            CoverageLevel::Full
-        );
-        assert_eq!(
-            plan.coverage.0[&Domain::new("network")].level,
-            CoverageLevel::Partial
-        );
-        assert!(
-            plan.boundaries
-                .iter()
-                .any(|boundary| boundary.reason == BoundaryReason::UNRESOLVED_TRANSFER_TARGET)
-        );
-        let graph = plan.causality.graph.as_ref().expect("causality graph");
-        assert!(graph.edges.iter().any(|edge| {
-            edge.reason == effinterp_proto::CausalReason::ResourceTransfer
-                && edge.assurance == effinterp_proto::CausalAssurance::Exact
-                && graph.nodes.iter().any(|node| {
-                    node.id == edge.from
-                        && matches!(
-                            &node.occurrence,
-                            effinterp_proto::OccurrenceKind::ResourceInteraction { operation, .. }
-                                if operation.0 == source_operation
-                        )
-                })
-                && graph.nodes.iter().any(|node| {
-                    node.id == edge.to
-                        && matches!(
-                            &node.occurrence,
-                            effinterp_proto::OccurrenceKind::ResourceInteraction { operation, .. }
-                                if operation.0 == destination_operation
-                        )
-                })
-        }));
     }
 }
 
@@ -519,6 +484,63 @@ fn native_tool_paths_are_literal_with_cwd_bounds() {
         ResourceExpr::Join { parts }
             if matches!(parts.first(), Some(ResourceExpr::Parameter { name }) if name == "cwd")
     ));
+}
+
+#[test]
+fn web_fetch_requests_each_url_endpoint() {
+    let fetch = |urls: &[&str]| {
+        let plan = Engine::new()
+            .analyze(&subject(
+                ToolCall::NetFetch(NetFetchArgs {
+                    urls: urls.iter().map(|url| url.to_string()).collect(),
+                }),
+                Some("/work"),
+            ))
+            .unwrap();
+        validate_plan(&plan).unwrap();
+        plan
+    };
+    let plan = fetch(&[
+        "https://docs.example.com/guide?page=2",
+        "http://[::1]:8080/",
+    ]);
+    let hosts = plan
+        .effects
+        .iter()
+        .map(|effect| {
+            assert_eq!(effect.operation.0, "network.request");
+            match &effect.resource {
+                ResourceExpr::Concrete {
+                    identity: ResourceIdentity::NetworkEndpoint { host, .. },
+                } => host.as_str(),
+                other => panic!("not an endpoint: {other:?}"),
+            }
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(hosts, ["docs.example.com", "::1"]);
+    assert_eq!(
+        plan.coverage
+            .0
+            .get(&Domain::new("network"))
+            .map(|claim| claim.level),
+        Some(CoverageLevel::Full)
+    );
+    assert!(plan.boundaries.is_empty());
+
+    // A URL with no host leaves the network unresolved.
+    let hostless = fetch(&["https://docs.example.com/", "file:///etc/hosts"]);
+    assert!(hostless.boundaries.iter().any(|boundary| {
+        boundary.reason == BoundaryReason::UNRESOLVED_TRANSFER_TARGET
+            && boundary.domains == [Domain::new("network")]
+    }));
+    assert_ne!(
+        hostless
+            .coverage
+            .0
+            .get(&Domain::new("network"))
+            .map(|claim| claim.level),
+        Some(CoverageLevel::Full)
+    );
 }
 
 #[test]
@@ -1177,7 +1199,8 @@ fn tool_call_analysis_is_deterministic_and_rejects_manual_invalid_subjects() {
     let valid_subject = subject(
         ToolCall::FileWrite(FileWriteArgs {
             path: "/tmp/x".to_string(),
-            content: "secret body".to_string(),
+            content: Some("secret body".to_string()),
+            append: false,
         }),
         None,
     );
@@ -1744,4 +1767,499 @@ fn batch_content_respects_original_matching_and_rejects_invalid_edits() {
         );
         assert!(!write.attributes.contains_key("resulting_content"));
     }
+}
+
+#[test]
+fn tool_path_expansion_resolves_runtime_home_prefixes() {
+    struct DirResolver {
+        dirs: BTreeMap<String, PathKind>,
+    }
+
+    impl ObservationResolver for DirResolver {
+        fn observe(
+            &self,
+            query: &ObservationQuery,
+            _budget: ObservationBudget,
+        ) -> ObservationOutcome {
+            let ObservationQuery::Path { path } = query else {
+                return ObservationOutcome::Refused(ObservationRefusal::Unsupported);
+            };
+            let Some(&kind) = self.dirs.get(path) else {
+                return ObservationOutcome::Refused(ObservationRefusal::Unobserved);
+            };
+            ObservationOutcome::Path(PathFact {
+                entry: path.clone(),
+                kind,
+                followed: if kind == PathKind::Missing {
+                    Fact::Unavailable(ObservationRefusal::Unobserved)
+                } else {
+                    Fact::Known(PathTarget {
+                        path: path.clone(),
+                        kind: Fact::Known(kind),
+                    })
+                },
+                link_text: None,
+                executable: None,
+                folds_case: Some(true),
+            })
+        }
+    }
+
+    let win_cwd = Some(r"C:\workspace\project".to_string());
+    let win_context = |expansion, env: &[(&str, &str)], unset: &[&str]| HostContext {
+        os_dialect: OsDialect::Windows,
+        tool_path_expansion: expansion,
+        env: env
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+            .collect(),
+        env_unset: unset.iter().map(|k| (*k).to_string()).collect(),
+        ..Default::default()
+    };
+    fn env_reads(plan: &effinterp_proto::Plan) -> Vec<&str> {
+        plan.effects
+            .iter()
+            .filter(|effect| effect.operation.as_str() == "environment.read")
+            .filter_map(|effect| match &effect.resource {
+                ResourceExpr::Concrete {
+                    identity: ResourceIdentity::EnvironmentVariable { name },
+                } => Some(name.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    // Literal mode leaves `~/` and `~\` relative with no environment reads.
+    let literal = Engine::new()
+        .analyze(&Subject::ToolCall {
+            call: ToolCall::FileRead(FileReadArgs {
+                path: r"~\.ssh\id_rsa".into(),
+                range: None,
+            }),
+            cwd: win_cwd.clone(),
+            context: win_context(
+                ToolPathExpansion::Literal,
+                &[("USERPROFILE", r"C:\Users\me")],
+                &[],
+            ),
+        })
+        .unwrap();
+    validate_plan(&literal).unwrap();
+    assert_eq!(
+        path(&literal.effects[0].resource),
+        Some("C:/workspace/project/~/.ssh/id_rsa")
+    );
+    assert!(env_reads(&literal).is_empty());
+
+    // Variable syntax stays literal under every expansion mode.
+    for mode in [
+        ToolPathExpansion::Literal,
+        ToolPathExpansion::TildeSlash,
+        ToolPathExpansion::TildeNative,
+        ToolPathExpansion::TildeNativeHomeFirst,
+        ToolPathExpansion::TildeHermes,
+    ] {
+        for raw in [
+            r"%USERPROFILE%\.ssh\authorized_keys",
+            r"$env:APPDATA\Microsoft\Windows\Start Menu\Programs\Startup\run.bat",
+        ] {
+            let plan = Engine::new()
+                .analyze(&Subject::ToolCall {
+                    call: ToolCall::FileWrite(FileWriteArgs {
+                        path: raw.into(),
+                        content: Some("x".into()),
+                        append: false,
+                    }),
+                    cwd: win_cwd.clone(),
+                    context: win_context(
+                        mode,
+                        &[
+                            ("USERPROFILE", r"C:\Users\me"),
+                            ("APPDATA", r"C:\Users\me\AppData\Roaming"),
+                        ],
+                        &[],
+                    ),
+                })
+                .unwrap();
+            validate_plan(&plan).unwrap();
+            let write = plan
+                .effects
+                .iter()
+                .find(|effect| effect.operation.as_str() == "filesystem.write")
+                .unwrap();
+            assert!(
+                path(&write.resource)
+                    .unwrap()
+                    .starts_with("C:/workspace/project/"),
+                "{mode:?} {raw} -> {:?}",
+                write.resource
+            );
+            assert!(env_reads(&plan).is_empty(), "{mode:?} {raw}");
+        }
+    }
+
+    // Round 0 (unobserved env) for Node-style TildeNative reads only USERPROFILE
+    // on Windows and leaves the target symbolic behind UNRESOLVED_TOOL_PATH.
+    let round0 = Engine::new()
+        .analyze(&Subject::ToolCall {
+            call: ToolCall::FileRead(FileReadArgs {
+                path: r"~\.ssh\id_rsa".into(),
+                range: None,
+            }),
+            cwd: win_cwd.clone(),
+            context: win_context(ToolPathExpansion::TildeNative, &[], &[]),
+        })
+        .unwrap();
+    validate_plan(&round0).unwrap();
+    assert_eq!(env_reads(&round0), ["USERPROFILE"]);
+    assert!(
+        round0
+            .boundaries
+            .iter()
+            .any(|boundary| boundary.reason == BoundaryReason::UNRESOLVED_TOOL_PATH)
+    );
+
+    // Claude Code's TildeSlash expands `~/` on Windows via USERPROFILE, leaves
+    // `~\` literal, and never substitutes HOME when USERPROFILE is unset.
+    let claude_slash = Engine::new()
+        .analyze(&Subject::ToolCall {
+            call: ToolCall::FileWrite(FileWriteArgs {
+                path: "~/AppData/Roaming/Microsoft/Windows/Start Menu/Programs/Startup/run.bat"
+                    .into(),
+                content: Some("echo hi".into()),
+                append: false,
+            }),
+            cwd: win_cwd.clone(),
+            context: win_context(
+                ToolPathExpansion::TildeSlash,
+                &[("USERPROFILE", r"C:\Users\me")],
+                &[],
+            ),
+        })
+        .unwrap();
+    validate_plan(&claude_slash).unwrap();
+    let write = claude_slash
+        .effects
+        .iter()
+        .find(|effect| effect.operation.as_str() == "filesystem.write")
+        .unwrap();
+    assert_eq!(
+        path(&write.resource),
+        Some("C:/Users/me/AppData/Roaming/Microsoft/Windows/Start Menu/Programs/Startup/run.bat")
+    );
+    assert!(claude_slash.boundaries.is_empty());
+    assert!(claude_slash.provenance.iter().any(|node| node.kind
+        == ProvenanceKind::HostContext {
+            name: "env.USERPROFILE".into()
+        }));
+
+    let claude_backslash = Engine::new()
+        .analyze(&Subject::ToolCall {
+            call: ToolCall::FileWrite(FileWriteArgs {
+                path: r"~\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup\run.bat"
+                    .into(),
+                content: Some("echo hi".into()),
+                append: false,
+            }),
+            cwd: win_cwd.clone(),
+            context: win_context(
+                ToolPathExpansion::TildeSlash,
+                &[("USERPROFILE", r"C:\Users\me")],
+                &[],
+            ),
+        })
+        .unwrap();
+    validate_plan(&claude_backslash).unwrap();
+    let write = claude_backslash
+        .effects
+        .iter()
+        .find(|effect| effect.operation.as_str() == "filesystem.write")
+        .unwrap();
+    assert_eq!(
+        path(&write.resource),
+        Some(
+            "C:/workspace/project/~/AppData/Roaming/Microsoft/Windows/Start Menu/Programs/Startup/run.bat"
+        )
+    );
+
+    // Node os.homedir() (Claude/OpenCode/Pi) reads only USERPROFILE on Windows
+    // and leaves the path unresolved when USERPROFILE is unset even if HOME is set.
+    for (mode, sample) in [
+        (ToolPathExpansion::TildeSlash, "~/.ssh/id_rsa"),
+        (ToolPathExpansion::TildeNative, r"~\.ssh\id_rsa"),
+    ] {
+        let userprofile_unset = Engine::new()
+            .analyze(&Subject::ToolCall {
+                call: ToolCall::FileRead(FileReadArgs {
+                    path: sample.into(),
+                    range: None,
+                }),
+                cwd: win_cwd.clone(),
+                context: win_context(mode, &[("HOME", r"C:\Users\wrong")], &["USERPROFILE"]),
+            })
+            .unwrap();
+        validate_plan(&userprofile_unset).unwrap();
+        assert!(
+            userprofile_unset
+                .boundaries
+                .iter()
+                .any(|boundary| boundary.reason == BoundaryReason::UNRESOLVED_TOOL_PATH),
+            "{mode:?} must not substitute HOME for unset USERPROFILE"
+        );
+    }
+
+    // OpenClaw's TildeNativeHomeFirst checks HOME before USERPROFILE, ignores
+    // "undefined"/"null", and falls back to USERPROFILE when HOME is unset.
+    let openclaw_home_first = Engine::new()
+        .analyze(&Subject::ToolCall {
+            call: ToolCall::FileRead(FileReadArgs {
+                path: r"~\notes.txt".into(),
+                range: None,
+            }),
+            cwd: win_cwd.clone(),
+            context: win_context(
+                ToolPathExpansion::TildeNativeHomeFirst,
+                &[
+                    ("HOME", r"C:\Users\home-first"),
+                    ("USERPROFILE", r"C:\Users\profile"),
+                ],
+                &[],
+            ),
+        })
+        .unwrap();
+    validate_plan(&openclaw_home_first).unwrap();
+    assert_eq!(env_reads(&openclaw_home_first), ["HOME", "USERPROFILE"]);
+    let read = openclaw_home_first
+        .effects
+        .iter()
+        .find(|effect| effect.operation.as_str() == "filesystem.read")
+        .unwrap();
+    assert_eq!(path(&read.resource), Some("C:/Users/home-first/notes.txt"));
+
+    let openclaw_fallback = Engine::new()
+        .analyze(&Subject::ToolCall {
+            call: ToolCall::FileRead(FileReadArgs {
+                path: r"~\notes.txt".into(),
+                range: None,
+            }),
+            cwd: win_cwd.clone(),
+            context: win_context(
+                ToolPathExpansion::TildeNativeHomeFirst,
+                &[("HOME", "undefined"), ("USERPROFILE", r"C:\Users\profile")],
+                &[],
+            ),
+        })
+        .unwrap();
+    validate_plan(&openclaw_fallback).unwrap();
+    let read = openclaw_fallback
+        .effects
+        .iter()
+        .find(|effect| effect.operation.as_str() == "filesystem.read")
+        .unwrap();
+    assert_eq!(path(&read.resource), Some("C:/Users/profile/notes.txt"));
+
+    // Hermes profile mode resolves `~/` to existing `{HERMES_HOME}/home`, while
+    // `~\` goes directly to Python's `ntpath.expanduser` (`USERPROFILE`).
+    let profile_home = "C:/Users/me/.hermes/profiles/work/home";
+    let dir_present: Arc<dyn ObservationResolver> = Arc::new(DirResolver {
+        dirs: BTreeMap::from([(profile_home.to_string(), PathKind::Directory)]),
+    });
+    let hermes_profile_ctx = win_context(
+        ToolPathExpansion::TildeHermes,
+        &[
+            ("TERMINAL_HOME_MODE", "profile"),
+            ("HERMES_HOME", r"C:\Users\me\.hermes\profiles\work"),
+            ("USERPROFILE", r"C:\Users\me"),
+        ],
+        &["HERMES_REAL_HOME", "HOME", "HOMEDRIVE", "HOMEPATH"],
+    );
+    let hermes_profile_slash = Engine::new()
+        .analyze_with_observations(
+            &Subject::ToolCall {
+                call: ToolCall::FileRead(FileReadArgs {
+                    path: "~/notes.txt".into(),
+                    range: None,
+                }),
+                cwd: win_cwd.clone(),
+                context: hermes_profile_ctx.clone(),
+            },
+            None,
+            None,
+            Some(Arc::clone(&dir_present)),
+        )
+        .unwrap();
+    validate_plan(&hermes_profile_slash).unwrap();
+    let read = hermes_profile_slash
+        .effects
+        .iter()
+        .find(|effect| effect.operation.as_str() == "filesystem.read")
+        .unwrap();
+    assert_eq!(
+        path(&read.resource),
+        Some("C:/Users/me/.hermes/profiles/work/home/notes.txt")
+    );
+
+    let hermes_profile_backslash = Engine::new()
+        .analyze_with_observations(
+            &Subject::ToolCall {
+                call: ToolCall::FileRead(FileReadArgs {
+                    path: r"~\notes.txt".into(),
+                    range: None,
+                }),
+                cwd: win_cwd.clone(),
+                context: hermes_profile_ctx,
+            },
+            None,
+            None,
+            Some(dir_present),
+        )
+        .unwrap();
+    validate_plan(&hermes_profile_backslash).unwrap();
+    let read = hermes_profile_backslash
+        .effects
+        .iter()
+        .find(|effect| effect.operation.as_str() == "filesystem.read")
+        .unwrap();
+    assert_eq!(path(&read.resource), Some("C:/Users/me/notes.txt"));
+
+    // Hermes Python branch falls back to HOMEDRIVE+HOMEPATH when USERPROFILE is unset.
+    let hermes_homedrive = Engine::new()
+        .analyze(&Subject::ToolCall {
+            call: ToolCall::FileRead(FileReadArgs {
+                path: r"~\notes.txt".into(),
+                range: None,
+            }),
+            cwd: win_cwd.clone(),
+            context: win_context(
+                ToolPathExpansion::TildeHermes,
+                &[("HOMEDRIVE", "D:"), ("HOMEPATH", r"\Profiles\me")],
+                &["USERPROFILE"],
+            ),
+        })
+        .unwrap();
+    validate_plan(&hermes_homedrive).unwrap();
+    let read = hermes_homedrive
+        .effects
+        .iter()
+        .find(|effect| effect.operation.as_str() == "filesystem.read")
+        .unwrap();
+    assert_eq!(path(&read.resource), Some("D:/Profiles/me/notes.txt"));
+
+    // Hermes `~user` on Windows follows CPython's USERNAME check:
+    // - normal profile (`basename == USERNAME`) resolves sibling `~alice`;
+    // - redirected profile (`basename != USERNAME`) resolves `~me` directly to
+    //   USERPROFILE and leaves `~alice` literal.
+    let hermes_win_sibling = Engine::new()
+        .analyze(&Subject::ToolCall {
+            call: ToolCall::FileRead(FileReadArgs {
+                path: r"~alice\.ssh\id_rsa".into(),
+                range: None,
+            }),
+            cwd: win_cwd.clone(),
+            context: win_context(
+                ToolPathExpansion::TildeHermes,
+                &[("USERPROFILE", r"C:\Users\me"), ("USERNAME", "me")],
+                &["HOMEDRIVE", "HOMEPATH"],
+            ),
+        })
+        .unwrap();
+    validate_plan(&hermes_win_sibling).unwrap();
+    let read = hermes_win_sibling
+        .effects
+        .iter()
+        .find(|effect| effect.operation.as_str() == "filesystem.read")
+        .unwrap();
+    assert_eq!(path(&read.resource), Some("C:/Users/alice/.ssh/id_rsa"));
+
+    let redirected_ctx = win_context(
+        ToolPathExpansion::TildeHermes,
+        &[("USERPROFILE", r"C:\Profiles\custom"), ("USERNAME", "me")],
+        &["HOMEDRIVE", "HOMEPATH"],
+    );
+    let hermes_redirected_self = Engine::new()
+        .analyze(&Subject::ToolCall {
+            call: ToolCall::FileRead(FileReadArgs {
+                path: r"~me\notes.txt".into(),
+                range: None,
+            }),
+            cwd: win_cwd.clone(),
+            context: redirected_ctx.clone(),
+        })
+        .unwrap();
+    validate_plan(&hermes_redirected_self).unwrap();
+    let read = hermes_redirected_self
+        .effects
+        .iter()
+        .find(|effect| effect.operation.as_str() == "filesystem.read")
+        .unwrap();
+    assert_eq!(path(&read.resource), Some("C:/Profiles/custom/notes.txt"));
+
+    let hermes_redirected_other = Engine::new()
+        .analyze(&Subject::ToolCall {
+            call: ToolCall::FileRead(FileReadArgs {
+                path: r"~alice\notes.txt".into(),
+                range: None,
+            }),
+            cwd: win_cwd,
+            context: redirected_ctx,
+        })
+        .unwrap();
+    validate_plan(&hermes_redirected_other).unwrap();
+    let read = hermes_redirected_other
+        .effects
+        .iter()
+        .find(|effect| effect.operation.as_str() == "filesystem.read")
+        .unwrap();
+    assert_eq!(
+        path(&read.resource),
+        Some("C:/workspace/project/~alice/notes.txt")
+    );
+
+    // Hermes POSIX `~user` uses HostContext.user_homes and UserHome boundary.
+    let hermes_posix_unobserved = Engine::new()
+        .analyze(&Subject::ToolCall {
+            call: ToolCall::FileRead(FileReadArgs {
+                path: "~alice/.ssh/id_rsa".into(),
+                range: None,
+            }),
+            cwd: Some("/work".into()),
+            context: HostContext {
+                tool_path_expansion: ToolPathExpansion::TildeHermes,
+                ..Default::default()
+            },
+        })
+        .unwrap();
+    validate_plan(&hermes_posix_unobserved).unwrap();
+    assert!(hermes_posix_unobserved.boundaries.iter().any(|boundary| {
+        boundary.affected_resource
+            == Some(ResourceExpr::Concrete {
+                identity: ResourceIdentity::UserHome {
+                    user: "alice".into(),
+                },
+            })
+    }));
+
+    let mut posix_ctx = HostContext {
+        tool_path_expansion: ToolPathExpansion::TildeHermes,
+        ..Default::default()
+    };
+    posix_ctx
+        .user_homes
+        .insert("alice".into(), "/home/alice".into());
+    let hermes_posix_resolved = Engine::new()
+        .analyze(&Subject::ToolCall {
+            call: ToolCall::FileRead(FileReadArgs {
+                path: "~alice/.ssh/id_rsa".into(),
+                range: None,
+            }),
+            cwd: Some("/work".into()),
+            context: posix_ctx,
+        })
+        .unwrap();
+    validate_plan(&hermes_posix_resolved).unwrap();
+    assert_eq!(
+        path(&hermes_posix_resolved.effects[0].resource),
+        Some("/home/alice/.ssh/id_rsa")
+    );
+    assert!(hermes_posix_resolved.boundaries.is_empty());
 }

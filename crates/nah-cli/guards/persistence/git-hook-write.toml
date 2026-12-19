@@ -8,7 +8,9 @@ creation, links and moves into a Git `hooks` directory, including bare and
 separate Git directories, or the directory set by `core.hooksPath`. It
 also blocks writes over `.git/config`. Globs and computed directories can
 select these paths. A joined filename counts if its directory can reach
-them. A computed string suffix can finish spelling a protected path.
+them. A computed string suffix can finish spelling a protected path. A
+fresh `mktemp` or `tempfile` folder counts only if the call links, moves
+or copies there.
 An archive or recursive copy can replace hooks at the repository root.
 An unknown destination counts inside a Git directory.
 
@@ -53,10 +55,11 @@ repository with hooks of its own. nah does not tell a copy of a folder's
 contents from a copy of the folder or of one file, so any recursive copy
 into the top level, such as `cp -r tpl .` or `rsync -a tpl .`, blocks
 too, though only a contents copy (`tpl/.`, `tpl/`) or a source
-named `.git` can replace `.git`. Because globs and computed directories can
-select Git paths, ordinary writes such as `find . -name '*.log' -exec truncate`,
-`cargo package`, or a plugin install under a configuration directory nah does
-not resolve also block. Deleting a hook or changing its permissions
+named `.git` can replace `.git`. As computed and wildcard folders may hold
+Git paths, writes like
+`find . -name '*.log' -exec truncate`, `cargo package`, or a plugin
+install under a configuration directory nah does not resolve also
+block. Deleting a hook or changing its permissions
 is outside this rule.
 '''
 

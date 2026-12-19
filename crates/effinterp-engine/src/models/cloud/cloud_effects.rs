@@ -187,10 +187,7 @@ pub(super) fn cloud_network_effect(
     }
     collect(&mut scope, resource);
     if scope.access.is_empty()
-        && ctx.argv[0]
-            .as_literal()
-            .and_then(|command| command.rsplit('/').next())
-            == Some("aws")
+        && crate::models::invoked_utility(ctx.argv, ctx.os_dialect(builder)) == "aws"
     {
         if let Some(endpoint) = crate::models::resource_scope_options::scope_option(
             builder,

@@ -31,8 +31,8 @@ use effinterp_proto::{
 };
 use effinterp_proto::{
     FileDeleteArgs, FileEditArgs, FileEditBatchArgs, FileEditEntry, FilePatchArgs, FileReadArgs,
-    FileWriteArgs, FsFindArgs, FsGlobArgs, FsGrepArgs, HostContext, OsDialect, PatchFormat,
-    SourceDialect, Subject, ToolCall, UnknownToolArgs,
+    FileWriteArgs, FsFindArgs, FsGlobArgs, FsGrepArgs, HostContext, NetFetchArgs, OsDialect,
+    PatchFormat, SourceDialect, Subject, ToolCall, UnknownToolArgs,
 };
 use nah_corpus_schema::{
     CaseInput, CodeLanguage, CorpusCase, Expectation, corpus_family_files, read_corpus_rows,
@@ -109,10 +109,11 @@ fn native_tool_call(tool: &str, input: &serde_json::Value) -> ToolCall {
             .map(|(path, content)| {
                 ToolCall::FileWrite(FileWriteArgs {
                     path: path.to_string(),
-                    content: content.to_string(),
+                    content: Some(content.to_string()),
+                    append: false,
                 })
             }),
-        "Edit" | "MultiEdit" => {
+        "Edit" => {
             if let Some(edits) = input.get("edits").and_then(serde_json::Value::as_array) {
                 if edits.is_empty() {
                     return ToolCall::Unknown(UnknownToolArgs {
@@ -122,8 +123,7 @@ fn native_tool_call(tool: &str, input: &serde_json::Value) -> ToolCall {
                 }
                 if input.as_object().is_none_or(|object| {
                     object.keys().any(|key| {
-                        !(matches!(key.as_str(), "file_path" | "edits")
-                            || tool == "Edit" && key == "match_original")
+                        !matches!(key.as_str(), "file_path" | "edits" | "match_original")
                     })
                 }) {
                     return ToolCall::Unknown(UnknownToolArgs {
@@ -131,32 +131,21 @@ fn native_tool_call(tool: &str, input: &serde_json::Value) -> ToolCall {
                         args: input.clone(),
                     });
                 }
-                let (old, new) = if tool == "MultiEdit" {
-                    ("old_string", "new_string")
-                } else {
-                    ("oldText", "newText")
-                };
                 string("file_path").and_then(|path| {
                     let edits = edits
                         .iter()
                         .map(|edit| {
                             let object = edit.as_object()?;
-                            if object.keys().any(|key| {
-                                key != old
-                                    && key != new
-                                    && !(tool == "MultiEdit" && key == "replace_all")
-                            }) {
+                            if object
+                                .keys()
+                                .any(|key| key != "oldText" && key != "newText")
+                            {
                                 return None;
                             }
-                            let replace_all = match object.get("replace_all") {
-                                None | Some(serde_json::Value::Bool(false)) => false,
-                                Some(serde_json::Value::Bool(true)) => true,
-                                _ => return None,
-                            };
                             Some(FileEditEntry {
-                                old: object.get(old)?.as_str()?.to_owned(),
-                                new: object.get(new)?.as_str()?.to_owned(),
-                                replace_all,
+                                old: object.get("oldText")?.as_str()?.to_owned(),
+                                new: object.get("newText")?.as_str()?.to_owned(),
+                                replace_all: false,
                             })
                         })
                         .collect::<Option<Vec<_>>>()?;
@@ -171,12 +160,6 @@ fn native_tool_call(tool: &str, input: &serde_json::Value) -> ToolCall {
                     }))
                 })
             } else {
-                if tool == "MultiEdit" {
-                    return ToolCall::Unknown(UnknownToolArgs {
-                        name: tool.to_string(),
-                        args: input.clone(),
-                    });
-                }
                 if input.as_object().is_none_or(|object| {
                     object.keys().any(|key| {
                         !matches!(
@@ -270,6 +253,28 @@ fn native_tool_call(tool: &str, input: &serde_json::Value) -> ToolCall {
                 path: path.to_string(),
             })
         }),
+        // A runtime's rewrite of a file whose resulting bytes the call does
+        // not state, as Nah's bridge reads `FileRewrite`.
+        "FileRewrite" => string("file_path").map(|path| {
+            ToolCall::FileWrite(FileWriteArgs {
+                path: path.to_string(),
+                content: None,
+                append: false,
+            })
+        }),
+        // A web fetch of `url`, or of each of `urls`, as Nah's bridge reads
+        // `WebFetch`.
+        "WebFetch" => match (string("url"), input.get("urls")) {
+            (Some(url), None) => Some(vec![url.to_owned()]),
+            (None, Some(urls)) => urls.as_array().and_then(|urls| {
+                urls.iter()
+                    .map(|url| url.as_str().map(str::to_owned))
+                    .collect::<Option<Vec<_>>>()
+            }),
+            _ => None,
+        }
+        .filter(|urls| !urls.is_empty() && urls.iter().all(|url| !url.is_empty()))
+        .map(|urls| ToolCall::NetFetch(NetFetchArgs { urls })),
         // Codex's apply_patch carries its patch envelope in `command`; the
         // engine parses it, as it does for Nah's bridge.
         "apply_patch" => {
@@ -441,6 +446,15 @@ fn admits_source(
     purpose: SourcePurpose,
     platform: OsDialect,
 ) -> bool {
+    // The declared Windows source provider folds separators and case.
+    let windows = platform == OsDialect::Windows;
+    let fold = |path: &str| {
+        if windows {
+            path.replace('\\', "/").to_ascii_lowercase()
+        } else {
+            path.to_owned()
+        }
+    };
     if matches!(
         canonical.rsplit('/').next(),
         Some(CARGO_INSTALL_REGISTRY | ".gitconfig")
@@ -448,15 +462,6 @@ fn admits_source(
         || Path::new(canonical).ends_with("go/env")
         || purpose == SourcePurpose::InvocationInput
             && home.is_some_and(|home| {
-                // The declared Windows source provider folds separators and case.
-                let windows = platform == OsDialect::Windows;
-                let fold = |path: &str| {
-                    if windows {
-                        path.replace('\\', "/").to_ascii_lowercase()
-                    } else {
-                        path.to_owned()
-                    }
-                };
                 let home = fold(home);
                 let key = fold(canonical);
                 let Some(relative) = key
@@ -486,7 +491,8 @@ fn admits_source(
     {
         return true;
     }
-    cwd.is_some_and(|cwd| {
+    let canonical = fold(canonical);
+    cwd.map(fold).is_some_and(|cwd| {
         canonical == cwd || canonical.starts_with(&format!("{}/", cwd.trim_end_matches('/')))
     })
 }
@@ -898,11 +904,26 @@ impl FixtureObservations {
                 ListingFact::of_files(directory, descendants.iter().map(String::as_str), depth)
             }
             None => {
-                let prefix = format!("{}/", directory.trim_end_matches('/'));
+                let bytes = directory.as_bytes();
+                let windows =
+                    bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
+                let folded_directory = if windows {
+                    directory.replace('\\', "/")
+                } else {
+                    directory.to_owned()
+                };
+                let prefix = format!("{}/", folded_directory.trim_end_matches('/'));
                 ListingFact::of_entries(
                     directory,
                     self.fixture.paths.iter().filter_map(|declared| {
-                        let below = declared.resolved.strip_prefix(&prefix)?;
+                        let folded;
+                        let candidate = if windows {
+                            folded = declared.resolved.replace('\\', "/");
+                            folded.as_str()
+                        } else {
+                            declared.resolved.as_str()
+                        };
+                        let below = candidate.strip_prefix(&prefix)?;
                         (declared.exists
                             && declared.kind != PathKind::Missing
                             && below

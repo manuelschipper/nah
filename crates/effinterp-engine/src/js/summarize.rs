@@ -41,7 +41,7 @@ use super::callback_dispatch::throws_reject;
 use super::guard_regions::js_guard_regions;
 use super::identifier_references::{global_reference_spans, readonly_write_spans};
 use super::resolve;
-use super::summary_load_sites::LoadSites;
+use super::summary_load_sites::{LoadSites, summary_module_loads};
 use crate::ScopeKey;
 use crate::module_summary::{ClassEntry, FunctionEntry, ModuleSummary};
 
@@ -83,12 +83,21 @@ pub(super) fn summarize_ast(
     bindings.throws_reject = throws_reject(program, source);
     bindings.source_digest =
         effinterp_proto::stable_hash(effinterp_proto::CONDITION_SOURCE_HASH_DOMAIN, &source);
+    bindings.require_shadowed = semantic
+        .scoping()
+        .get_root_binding("require".into())
+        .is_some();
+    let module_loads = summary_module_loads(program, &semantic, bindings.require_shadowed);
+    bindings.loaded_literals = module_loads.loaded_literals.clone();
+    bindings.loader_uses = module_loads.loader_uses();
+    bindings.bound_require_spans = super::module_load::bound_require_spans(&semantic);
     bindings.visit_program(program);
+    resolve::bind_js_local_references(&semantic, &mut bindings);
     bindings.guards = js_guard_regions(program, source, bindings.throws_reject, &bindings);
     bindings.dynamic_imports = resolve::JsDynamicImportFacts::collect(program);
 
     let mut imports = collect_import_bindings(program, &semantic);
-    let load_sites = LoadSites::collect(program, &semantic, &bindings.dynamic_imports);
+    let load_sites = LoadSites::collect(program, &module_loads, &bindings.dynamic_imports);
     let (commonjs_local, commonjs_forwards) = commonjs_exports(program, &imports.global_require);
     imports.record_commonjs_exports(commonjs_local, commonjs_forwards);
 

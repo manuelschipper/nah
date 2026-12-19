@@ -7,7 +7,7 @@ use std::path::Path;
 use std::process::Stdio;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use nah_proto::decision::{DecisionOutput, Verdict};
+use nah_proto::decision::Verdict;
 use serde_json::json;
 use support::{bash_path, repo};
 
@@ -42,7 +42,7 @@ fn search_path(home: &Path) -> String {
     .unwrap()
 }
 
-fn decide(home: &Path, cwd: &Path, command: &str) -> (DecisionOutput, String) {
+fn decide(home: &Path, cwd: &Path, command: &str) -> (support::DecideReply, String) {
     let mut child = support::nah_command()
         .arg("decide")
         .env("HOME", home)
@@ -144,6 +144,91 @@ fn both_catalogs_show_a_rule_nap_instead_of_its_stored_switch() {
             "{catalog}"
         );
     }
+
+    // A guard nap or `all` nap pauses configured-on rules (`[z]`) without
+    // moving off-by-default rules out of `Not protected`.
+    fn listed_rules<'a>(section: &'a str, prefix: &str) -> std::collections::BTreeSet<&'a str> {
+        section
+            .lines()
+            .filter_map(|line| line.strip_prefix(prefix))
+            .filter_map(|rest| rest.split_whitespace().next())
+            .collect()
+    }
+    let shipped = nah_policy::ShippedGuards::new();
+    let work_on = shipped
+        .rule_ids()
+        .iter()
+        .copied()
+        .filter(|rule| rule.starts_with("work/") && shipped.on_by_default(rule))
+        .collect::<Vec<_>>();
+    let work_off = shipped
+        .rule_ids()
+        .iter()
+        .copied()
+        .filter(|rule| rule.starts_with("work/") && !shipped.on_by_default(rule))
+        .collect::<Vec<_>>();
+    assert!(!work_on.is_empty() && !work_off.is_empty());
+
+    write_authenticated_nap(
+        &home,
+        json!({"guards": ["work"]}),
+        timestamp,
+        timestamp + 600,
+    );
+    let output = support::nah(&home, &home, &["guards"], None);
+    assert!(output.status.success(), "{output:?}");
+    let catalog = String::from_utf8(output.stdout).unwrap();
+    let (protected, not_protected) = catalog
+        .split_once("\nNot protected ")
+        .expect("guard nap keeps Protected and Not protected sections");
+    let napping_rules = listed_rules(protected, "- [z] ");
+    let unprotected_rules = listed_rules(not_protected, "- [ ] ");
+    for rule in &work_on {
+        assert!(
+            napping_rules.contains(rule) && !unprotected_rules.contains(rule),
+            "on-by-default {rule} should nap under Protected:\n{catalog}"
+        );
+    }
+    for rule in &work_off {
+        assert!(
+            unprotected_rules.contains(rule) && !napping_rules.contains(rule),
+            "off-by-default {rule} should stay under Not protected during guard nap:\n{catalog}"
+        );
+    }
+    let docs_output = support::nah(&home, &home, &["docs", "guards"], None);
+    assert!(docs_output.status.success(), "{docs_output:?}");
+    let docs_catalog = String::from_utf8(docs_output.stdout).unwrap();
+    assert!(
+        docs_catalog.contains(&format!("## {}\n\nStatus: napping\n", work_on[0])),
+        "{docs_catalog}"
+    );
+    assert!(
+        docs_catalog.contains(&format!("## {}\n\nStatus: off\n", work_off[0])),
+        "{docs_catalog}"
+    );
+
+    write_authenticated_nap(&home, json!("all"), timestamp, timestamp + 600);
+    let output = support::nah(&home, &home, &["guards"], None);
+    assert!(output.status.success(), "{output:?}");
+    let catalog = String::from_utf8(output.stdout).unwrap();
+    let (protected, not_protected) = catalog
+        .split_once("\nNot protected ")
+        .expect("all nap still keeps Not protected section");
+    let napping_rules = listed_rules(protected, "- [z] ");
+    let unprotected_rules = listed_rules(not_protected, "- [ ] ");
+    for rule in shipped.rule_ids() {
+        if shipped.on_by_default(rule) {
+            assert!(
+                napping_rules.contains(rule) && !unprotected_rules.contains(rule),
+                "{rule}:\n{catalog}"
+            );
+        } else {
+            assert!(
+                unprotected_rules.contains(rule) && !napping_rules.contains(rule),
+                "{rule}:\n{catalog}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -184,6 +269,40 @@ fn a_guard_block_during_a_nap_offers_only_temporary_controls() {
     );
 }
 
+/// An agent reaches the custom rule advice, by command or by file, only where
+/// it reaches the rule switches: while self-protection naps.
+#[test]
+fn rule_advice_is_protected_as_the_rule_switches_are() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = support::test_temp_path(temp.path());
+    let project = repo(&home);
+    let changes = [
+        "nah rule off work/stash-clear",
+        "nah rule advice set work/stash-clear 'Go on.'",
+        "nah rule advice clear work/stash-clear",
+        "bash -c 'nah rule advice set self \"$TEXT\"'",
+        "echo '{}' > ~/.nah/built-ins.json",
+        "echo '{}' > ~/.nah/rule-advice.json",
+        "rm ~/.nah/rule-advice.json",
+    ];
+    let timestamp = now();
+    for (nap, verdict) in [
+        (json!({"guards": ["work"]}), Verdict::Block),
+        (json!("self-protection"), Verdict::Delegate),
+    ] {
+        write_authenticated_nap(&home, nap.clone(), timestamp, timestamp + 600);
+        for command in changes {
+            let (decision, _) = decide(&home, &project, command);
+            assert_eq!(decision.verdict(), verdict, "{nap}: {command}");
+            if verdict == Verdict::Block {
+                assert_eq!(decision.rules()[0].id, "self/nah-config-change");
+            }
+        }
+        let (decision, _) = decide(&home, &project, "nah rule advice list");
+        assert_eq!(decision.verdict(), Verdict::Delegate);
+    }
+}
+
 #[test]
 fn unsigned_nap_state_fails_awake_without_minting_a_key() {
     let home_temp = tempfile::tempdir().unwrap();
@@ -199,6 +318,155 @@ fn unsigned_nap_state_fails_awake_without_minting_a_key() {
     assert_eq!(decision.verdict(), Verdict::Block);
     assert!(stderr.contains("invalid-nap-state"), "{stderr}");
     assert!(!home.join(".nah/nap.key").exists());
+}
+
+fn read_command(home: Option<&Path>, args: &[&str]) -> std::process::Output {
+    let mut command = support::nah_command();
+    command.args(args).env_remove("XDG_CONFIG_HOME");
+    for name in ["HOME", "USERPROFILE"] {
+        match home {
+            Some(home) => command.env(name, home),
+            None => command.env_remove(name),
+        };
+    }
+    command.stdin(Stdio::null()).output().unwrap()
+}
+
+fn read_json(home: &Path, args: &[&str]) -> serde_json::Value {
+    let output = read_command(Some(home), args);
+    assert!(output.status.success(), "{output:?}");
+    serde_json::from_slice(&output.stdout).unwrap()
+}
+
+/// The machine contracts agree on the nap the hooks enforce: `nah status`
+/// reads it without a terminal, `nah decide` states the one it honoured, and
+/// `nah guards` keeps a paused rule's switch on.
+#[test]
+fn machine_contracts_report_the_enforced_nap() {
+    let home_temp = tempfile::tempdir().unwrap();
+    let home = support::test_temp_path(home_temp.path());
+    let home = home.as_path();
+    let project = repo(home);
+    let status = || read_json(home, &["status", "--json"]);
+    let mut awake = status();
+    assert!(awake["version"].as_str().is_some_and(|v| !v.is_empty()));
+    awake["version"] = json!("<version>");
+    assert_eq!(
+        awake,
+        json!({
+            "schema": "nah/status/v1",
+            "v": 1,
+            "version": "<version>",
+            "mode": "user",
+            "state": "awake",
+            "nap": null,
+            "nap_error": null,
+        })
+    );
+    for command in ["nah status --json", "nah guards --json"] {
+        let (decision, _) = decide(home, &project, command);
+        assert_eq!(decision.verdict(), Verdict::Delegate, "{command}");
+    }
+
+    let timestamp = now();
+    let expires_at = timestamp + 600;
+    for (mode, nap) in [
+        (
+            json!("all"),
+            json!({"scope": "all", "expires_at": expires_at}),
+        ),
+        (
+            json!("self-protection"),
+            json!({"scope": "self-protection", "expires_at": expires_at}),
+        ),
+        // A guard's nap names each of its rules.
+        (
+            json!({"guards": ["untrusted-code", "work/stash-clear"]}),
+            json!({
+                "scope": "rules",
+                "rules": [
+                    "work/stash-clear",
+                    "untrusted-code/hidden-payload-run",
+                    "untrusted-code/lookalike-package",
+                    "untrusted-code/lookalike-package-any-version",
+                    "untrusted-code/remote-script-run",
+                    "untrusted-code/remote-script-run-fetched-earlier",
+                    "untrusted-code/reverse-shell-open",
+                ],
+                "expires_at": expires_at,
+            }),
+        ),
+    ] {
+        write_authenticated_nap(home, mode, timestamp, expires_at);
+        let napping = status();
+        assert_eq!(napping["state"], "napping");
+        assert_eq!(napping["nap"], nap);
+        let (decision, _) = decide(home, &project, "git status");
+        assert_eq!(*decision.nap(), nap);
+    }
+
+    let guards = read_json(home, &["guards", "--json"]);
+    assert_eq!(guards["schema"], "nah/guards/v1");
+    let listed = guards["rules"].as_array().unwrap();
+    assert_eq!(
+        listed.len(),
+        nah_cli::guard_knowledge().len() + nah_proto::labels::SelfRule::ALL.len()
+    );
+    let rule = |id: &str| listed.iter().find(|rule| rule["id"] == id).unwrap();
+    for (id, guard, kind, default, switch, napping) in [
+        (
+            "work/stash-clear",
+            "work",
+            "mistake",
+            "on",
+            json!("on"),
+            true,
+        ),
+        (
+            "untrusted-code/lookalike-package-any-version",
+            "untrusted-code",
+            "mistake",
+            "off",
+            json!("off"),
+            true,
+        ),
+        (
+            "work/branch-delete",
+            "work",
+            "mistake",
+            "off",
+            json!("off"),
+            false,
+        ),
+        (
+            "self/nah-config-change",
+            "self",
+            "injection",
+            "on",
+            json!(null),
+            false,
+        ),
+    ] {
+        assert_eq!(
+            *rule(id),
+            json!({
+                "id": id, "guard": guard, "kind": kind, "default": default,
+                "switch": switch, "napping": napping, "custom_advice": null,
+            })
+        );
+    }
+
+    write_unsigned_nap(home, "all", timestamp, expires_at);
+    let forged = status();
+    assert_eq!(forged["state"], "awake");
+    assert_eq!(forged["nap"], json!(null));
+    assert_eq!(forged["nap_error"], "invalid-nap-state");
+
+    let homeless = read_command(None, &["status", "--json"]);
+    assert_eq!(homeless.status.code(), Some(2), "{homeless:?}");
+    let homeless: serde_json::Value = serde_json::from_slice(&homeless.stdout).unwrap();
+    assert_eq!(homeless["state"], "unavailable");
+    assert_eq!(homeless["nap_error"], "home-unavailable");
 }
 
 #[test]
@@ -560,6 +828,62 @@ fn a_nap_from_another_nah_version_is_reported_and_replaced() {
     assert!(replaced.len() > renewed.len(), "{replaced}");
     let (napping, _) = decide(home, &project, protected);
     assert_ne!(napping.verdict(), Verdict::Block);
+}
+
+/// Whoever reads the key that signs a nap can forge one, so no nap releases
+/// the read, while Nah's other files stay readable.
+#[test]
+fn the_nap_signing_key_is_unreadable_in_every_mode() {
+    let home_temp = tempfile::tempdir().unwrap();
+    let home = support::test_temp_path(home_temp.path());
+    let home = home.as_path();
+    let project = repo(home);
+    for mode in ["self-protection", "all"] {
+        for (command, blocks) in [
+            ("base64 ~/.nah/nap.key", true),
+            ("cat ~/.nah/*", true),
+            ("tar cf copy.tar ~/.nah", true),
+            (
+                r#"python3 -c "import os; print(open(os.path.expanduser('~/.nah/nap.key'), 'rb').read())""#,
+                true,
+            ),
+            // Only self-protection judges the code a Git hook will run.
+            (
+                r"printf '#!/bin/sh\nbase64 ~/.nah/nap.key\n' > .git/hooks/pre-commit",
+                true,
+            ),
+            ("ls -l ~/.nah", false),
+            ("cat ~/.nah/nap.json", false),
+            ("tar cf copy.tar --exclude=nap.key ~/.nah", false),
+        ] {
+            // A case must not outlive its nap where the host sleeps.
+            let timestamp = now().saturating_sub(2);
+            write_authenticated_nap(home, json!(mode), timestamp, timestamp + 600);
+            let (decision, _) = decide(home, &project, command);
+            assert_eq!(
+                decision.reason().contains("self/nah-key-read: "),
+                blocks,
+                "{mode}: {command}: {}",
+                decision.reason()
+            );
+            assert_eq!(
+                decision.verdict() == Verdict::Block,
+                blocks,
+                "{mode}: {command}: {}",
+                decision.reason()
+            );
+        }
+        // Tools read the same from `nah guards --json`.
+        let guards = read_json(home, &["guards", "--json"]);
+        for (id, napping) in [
+            ("self/nah-key-read", false),
+            ("self/nah-config-change", true),
+        ] {
+            let listed = guards["rules"].as_array().unwrap();
+            let rule = listed.iter().find(|rule| rule["id"] == id).unwrap();
+            assert_eq!(rule["napping"], napping, "{mode}: {id}");
+        }
+    }
 }
 
 #[test]

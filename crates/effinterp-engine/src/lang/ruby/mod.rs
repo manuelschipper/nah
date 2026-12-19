@@ -186,8 +186,12 @@ impl Frontend for RubyFrontend {
     const LANGUAGE: &'static str = "ruby";
     const DOMAINS: &'static [&'static str] = &DOMAINS;
     type Ast<'a> = Box<Node>;
-    fn nesting_exceeds(&self, source: &str) -> bool {
-        ruby_nesting_exceeds(source)
+    fn parse_nesting(&self, source: &str) -> crate::lang::frontend::ParseNesting {
+        if ruby_nesting_exceeds(source) {
+            crate::lang::frontend::ParseNesting::PastWalkLimit
+        } else {
+            crate::lang::frontend::ParseNesting::Bounded
+        }
     }
     fn parse<'a>(&'a self, source: &'a str) -> ParseOutcome<Self::Ast<'a>> {
         let ast = parse(source);
@@ -212,6 +216,7 @@ impl Frontend for RubyFrontend {
         _file: &str,
         _scope: crate::ScopeKey,
         _value_limits: crate::ValueLimits,
+        _nesting: &crate::nesting_budget::NestingBudget,
     ) -> crate::module_summary::ModuleSummary {
         summarize_ast(source, ast)
     }

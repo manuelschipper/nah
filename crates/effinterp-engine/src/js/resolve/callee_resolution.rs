@@ -2,7 +2,8 @@
 
 use oxc_ast::ast::{Expression, NewExpression};
 
-use super::api_module_bindings::{require_module, resolve_js_api_module};
+use super::api_module_bindings::resolve_js_api_module;
+use super::local_references::JsLocalReference;
 use crate::js::bindings::Bindings;
 use crate::js::expression_values::unwrap_awaited_expression;
 
@@ -31,6 +32,24 @@ pub(in crate::js) fn resolve_js_api_callee(
         // A named import/destructured binding: `rm(...)` where
         // `import { rm } from 'fs/promises'`.
         Expression::Identifier(id) => {
+            if let Some(local) = bindings.local_reference(id) {
+                return match local {
+                    JsLocalReference::Member(module, function) => Some(JsModuleCall {
+                        module: module.clone(),
+                        function: function.clone(),
+                    }),
+                    JsLocalReference::Module(module)
+                        if id.name.as_str() == "fetch"
+                            && matches!(module.as_str(), "node-fetch" | "node-fetch-native") =>
+                    {
+                        Some(JsModuleCall {
+                            module: module.clone(),
+                            function: "fetch".to_string(),
+                        })
+                    }
+                    JsLocalReference::Module(_) | JsLocalReference::Other => None,
+                };
+            }
             if let Some((module, function)) = bindings.named.get(id.name.as_str()) {
                 Some(JsModuleCall {
                     module: module.clone(),
@@ -119,21 +138,22 @@ pub(in crate::js) fn resolve_js_imported_callee(
             if bindings.member_was_reassigned(&format!("{name}.{}", members.join("."))) {
                 return None;
             }
-            imported_symbol(name, bindings).or_else(|| {
-                let producer = bindings.member_producers.get(name)?;
-                imported_symbol(producer, bindings)
-            })?
+            match bindings.local_reference(identifier) {
+                Some(JsLocalReference::Module(module)) => (module.clone(), String::new()),
+                Some(JsLocalReference::Member(module, member)) => (module.clone(), member.clone()),
+                Some(JsLocalReference::Other) => return None,
+                None => imported_symbol(name, bindings).or_else(|| {
+                    let producer = bindings.member_producers.get(name)?;
+                    imported_symbol(producer, bindings)
+                })?,
+            }
         }
         Expression::CallExpression(call) => {
             let module = bindings
                 .loaded_literals
                 .get(&(call.span.start, call.span.end))
                 .cloned()
-                .or_else(|| {
-                    (!bindings.require_shadowed)
-                        .then(|| require_module(head))
-                        .flatten()
-                })?;
+                .or_else(|| bindings.runtime_require_module(head))?;
             (module, String::new())
         }
         _ => return None,

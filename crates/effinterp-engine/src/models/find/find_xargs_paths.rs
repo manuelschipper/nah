@@ -11,7 +11,7 @@ use super::find_listed_matches::find_listed_matches;
 use super::{FindAction, FindDepths, FindTraversal};
 use crate::builder::{PlanBuilder, WrittenSource};
 use crate::models::subprocess::xargs::{xargs_input_items, xargs_replacement_lines};
-use crate::models::{InvocationCtx, PrintedPathConsumer, PrintedPaths};
+use crate::models::{InvocationCtx, PrintedPathConsumer, PrintedPathDelimiter, PrintedPaths};
 use crate::word::Word;
 
 /// Records the path operands a single-root find listing hands to its reader.
@@ -69,7 +69,7 @@ pub(super) fn record_find_printed_paths(
             keeps_item_effects: false,
         }),
         // A loop is judged only by what it deletes or empties of each item.
-        Some(PrintedPathConsumer::LoopItems { nul, lines }) => Some(PathItemReader {
+        Some(PrintedPathConsumer::LoopItems { nul, lines, .. }) => Some(PathItemReader {
             removes: true,
             nul,
             lines,
@@ -157,7 +157,11 @@ pub(super) fn record_find_printed_paths(
                 *unmodeled_tests |= unmodeled;
                 builder.record_stdout_paths(crate::models::PrintedPaths {
                     paths: matches,
-                    nul: consumer.nul,
+                    delimiter: if consumer.nul {
+                        PrintedPathDelimiter::Nul
+                    } else {
+                        PrintedPathDelimiter::Newline
+                    },
                     condition: None,
                     under: None,
                     filtered: false,
@@ -175,7 +179,7 @@ pub(super) fn record_find_printed_paths(
                         vec![Word::new(vec![crate::word::WordPart::Unknown])],
                     ]
                     .concat(),
-                    nul: false,
+                    delimiter: PrintedPathDelimiter::Newline,
                     condition: None,
                     under: None,
                     filtered: false,
@@ -193,7 +197,11 @@ pub(super) fn record_find_printed_paths(
             if !unmodeled || removes {
                 builder.record_stdout_paths(crate::models::PrintedPaths {
                     paths: items,
-                    nul: consumer.nul,
+                    delimiter: if consumer.nul {
+                        PrintedPathDelimiter::Nul
+                    } else {
+                        PrintedPathDelimiter::Newline
+                    },
                     condition: None,
                     under: None,
                     filtered: false,
@@ -209,7 +217,7 @@ pub(super) fn record_find_printed_paths(
                 !find_names_survive_splitting(builder, ctx, model_node, root, traversal, false);
             builder.record_stdout_paths(crate::models::PrintedPaths {
                 paths: matches,
-                nul: false,
+                delimiter: PrintedPathDelimiter::Newline,
                 condition: None,
                 under: None,
                 filtered: false,
@@ -296,7 +304,11 @@ fn record_tar_paths(
     {
         builder.record_stdout_paths(PrintedPaths {
             paths,
-            nul,
+            delimiter: if nul {
+                PrintedPathDelimiter::Nul
+            } else {
+                PrintedPathDelimiter::Newline
+            },
             condition: None,
             under: None,
             filtered: false,

@@ -34,7 +34,8 @@ pub(super) fn object_store_transfer(
     delete: bool,
     recursive: bool,
 ) {
-    let tool = crate::models::args::basename(ctx.argv[0].as_literal().unwrap_or(""));
+    let tool = crate::models::invoked_utility(ctx.argv, ctx.os_dialect(builder));
+    let tool = tool.as_ref();
     let value_flags = transfer_value_flags(tool);
     let spec = FlagSpec {
         allow_abbreviation: false,
@@ -54,7 +55,8 @@ pub(super) fn object_store_transfer_from_scan(
     delete: bool,
     recursive: bool,
 ) {
-    let tool = crate::models::args::basename(ctx.argv[0].as_literal().unwrap_or(""));
+    let tool = crate::models::invoked_utility(ctx.argv, ctx.os_dialect(builder));
+    let tool = tool.as_ref();
     let mut ops = transfer_operands(scanned, start);
     if tool == "azcopy" && ops.len() > 2 {
         // Copy and sync require two operands. A symbolic word can be a flag
@@ -335,9 +337,13 @@ fn transfer_operands<'a>(scanned: &Scanned<'a>, start: usize) -> Vec<(u32, &'a W
 /// `aws s3 cp - OBJECT`, `gsutil cp - OBJECT` and `gcloud storage cp - OBJECT`
 /// upload their stdin, so it flows exactly into the transfer's upload. As in
 /// `object_store_transfer`, a `-` anywhere before an object destination counts, since
-/// an unlisted flag's value may sit among the operands.
-pub(super) fn object_store_stdin_upload(argv: &[Word]) -> Vec<crate::models::ModelCausalBinding> {
-    let tool = crate::models::args::basename(argv[0].as_literal().unwrap_or(""));
+/// an unlisted flag's value may sit among the operands. `tool` is the CLI
+/// whose model asks (`aws`, `gcloud` or `gsutil`), which its causal bindings
+/// know without reading argv's program name.
+pub(super) fn object_store_stdin_upload(
+    tool: &str,
+    argv: &[Word],
+) -> Vec<crate::models::ModelCausalBinding> {
     let at = |index: usize| argv.get(index).and_then(Word::as_literal);
     let start = match tool {
         "aws" | "gcloud" => {

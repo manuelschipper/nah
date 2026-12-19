@@ -668,6 +668,96 @@ fn a_literal_created_symlink_binds_a_later_content_write() {
 }
 
 #[test]
+fn launch_reads_source_from_each_created_link_alternative() {
+    use effinterp_engine::{SourceRequest, SourceResolver, SourceResponse, UnavailableReason};
+    struct FixtureScripts;
+    impl SourceResolver for FixtureScripts {
+        fn resolve(&self, request: SourceRequest<'_>) -> SourceResponse {
+            let bytes = match request.path {
+                "/work/left-script" => b"#!/bin/sh\n: > left-output\n".to_vec(),
+                "/work/right-script" => b"#!/bin/sh\n: > right-output\n".to_vec(),
+                "/work/left-python" => b"open('left-output', 'w')".to_vec(),
+                "/work/right-python" => b"open('right-output', 'w')".to_vec(),
+                "/work/left-node" => b"require('fs').writeFileSync('left-output', '')".to_vec(),
+                "/work/right-node" => b"require('fs').writeFileSync('right-output', '')".to_vec(),
+                _ => {
+                    return SourceResponse::Refused(effinterp_engine::SourceRefusal::Unavailable(
+                        UnavailableReason::Missing,
+                    ));
+                }
+            };
+            SourceResponse::Source(bytes)
+        }
+
+        fn source_mutation_disjoint(
+            &self,
+            resource: &ResourceExpr,
+            request: SourceRequest<'_>,
+        ) -> bool {
+            matches!(
+                request.path,
+                "/work/left-script"
+                    | "/work/right-script"
+                    | "/work/left-python"
+                    | "/work/right-python"
+                    | "/work/left-node"
+                    | "/work/right-node"
+            ) && matches!(resource, ResourceExpr::Concrete {
+                    identity: ResourceIdentity::FsPath { path },
+                } if path == "/work/selected")
+        }
+
+        fn siblings(&self, _: &str) -> Option<Vec<String>> {
+            None
+        }
+    }
+    for (left, right, launch) in [
+        ("left-script", "right-script", "./selected"),
+        ("left-script", "right-script", "sh selected"),
+        ("left-script", "right-script", "bash selected"),
+        ("left-script", "right-script", "source selected"),
+        ("left-script", "right-script", ". ./selected"),
+        ("left-script", "right-script", "PATH=/work selected"),
+        ("left-python", "right-python", "python3 selected"),
+        ("left-node", "right-node", "node selected"),
+        ("left-script", "\"$unknown\"", "./selected"),
+    ] {
+        let paths = Paths::new([
+            ("/work/left-script", regular("/work/left-script")),
+            ("/work/right-script", regular("/work/right-script")),
+        ]);
+        let plan = Engine::new()
+            .analyze_with_observations(
+                &Subject::Shell {
+                    source: format!(
+                        "if test -e choice; then ln -s {left} selected; else ln -s {right} selected; fi; {launch}",
+                    ),
+                    cwd: Some("/work".into()),
+                    context: effinterp_proto::HostContext {
+                        os_dialect: effinterp_proto::OsDialect::Linux,
+                        ..Default::default()
+                    },
+                },
+                None,
+                Some(&FixtureScripts),
+                Some(paths),
+            )
+            .unwrap();
+        validate_plan(&plan).unwrap();
+        assert!(
+            has(&plan, "filesystem.write", "/work/left-output"),
+            "{launch}"
+        );
+        if right != "\"$unknown\"" {
+            assert!(
+                has(&plan, "filesystem.write", "/work/right-output"),
+                "{launch}"
+            );
+        }
+    }
+}
+
+#[test]
 fn an_unanswered_identity_keeps_its_effect_and_cannot_read_as_full_coverage() {
     let link_without_target =
         effinterp_proto::ObservationOutcome::Path(effinterp_proto::PathFact {

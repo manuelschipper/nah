@@ -7,6 +7,12 @@ use crate::realm::ExecutionRealm;
 use crate::resource::ResourceExpr;
 use crate::{Condition, DispatchIdentity, ExecutionNodeRef, FactId, FactIdentity, OccurrenceId};
 
+/// A path lookup through created links exceeded its finite target bound.
+pub const CREATED_LINK_TARGETS_UNBOUNDED: &str = "created_link_targets_unbounded";
+
+/// The boundary limit name for an effect marked with unbounded created link targets.
+pub const CREATED_LINK_ALTERNATIVES_LIMIT: &str = "created_link_alternatives";
+
 /// Directory of a download's filesystem write when the remote filename is not known.
 pub const UNNAMED_DOWNLOAD_DIRECTORY: &str = "unnamed_download_directory";
 
@@ -170,6 +176,20 @@ impl EffectFact {
 
     pub fn expected_fact_id(&self) -> FactId {
         FactId::derive(&self.identity())
+    }
+}
+
+/// Index into the `effects` list of the plan that holds the reference. A
+/// causal resource interaction names the effect it is the occurrence of with
+/// one; it is plan-local and means nothing in another plan.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct EffectRef(pub u32);
+
+impl EffectRef {
+    /// The referenced effect's position in `Plan.effects`.
+    pub fn index(self) -> usize {
+        self.0 as usize
     }
 }
 

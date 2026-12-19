@@ -118,7 +118,7 @@ pub(super) fn disk_overwrite_storage_volume() -> GuardDefinition {
                     },
                     vec![],
                     None,
-                    Some(ExecutionAssurance::Exact),
+                    Some(ExecutionAssurance::Named),
                 ),
                 attribute_absent_or_not_equal(
                     "system.storage_destroy",

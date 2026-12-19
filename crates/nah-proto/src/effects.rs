@@ -102,11 +102,12 @@ pub struct EffectCall {
     pub identity: Knowledge<String>,
     #[serde(skip)]
     pub input: Option<ToolCallInput>,
-    /// The command text of a shell or PowerShell tool call holds characters
+    /// The characters in the command text of a shell or PowerShell tool call
     /// that make the operator's display of it differ from what runs
-    /// (`labels::hidden_characters`). Only the root call carries it.
+    /// (`labels::hidden_characters`), and where each lies. Only the root
+    /// call carries any.
     #[serde(skip)]
-    pub hidden_characters: bool,
+    pub hidden_characters: Vec<crate::labels::hidden_characters::HiddenCharacterFinding>,
     /// Exact arguments for a visible command, omitted for source-bearing invocations.
     /// This is the whole argv, program at index zero, unlike
     /// `FactPayload::ProcessExecution`'s arguments after the program. It is
@@ -142,6 +143,8 @@ pub enum ResourceKind {
     ManagedInfrastructure,
     Service,
     Job,
+    /// A Windows registry key or one of its values.
+    RegistryKey,
     HostSystem,
     Unknown,
     Other,
@@ -206,6 +209,13 @@ pub enum ResourceDetails {
         unit: Knowledge<String>,
         owner: Knowledge<String>,
     },
+    /// A Windows registry key below its hive (`HKCU`, `HKLM`, ...), and the
+    /// value named in it; `value` is unknown for an effect on the key itself.
+    Registry {
+        hive: String,
+        key: String,
+        value: Knowledge<String>,
+    },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
@@ -231,6 +241,8 @@ pub enum Selection {
         pattern: String,
         bound: Bound,
     },
+    /// One of several selections that each have their own effect fact.
+    Alternatives,
     Unknown,
 }
 
@@ -976,6 +988,8 @@ pub struct EngineClaim {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct EngineBoundary {
     pub reason: String,
+    /// The name of the engine limit that raised this boundary, when present.
+    pub limit: Option<String>,
     /// Nah reads it as what the environment does once the invocation runs,
     /// not as missing understanding of the invocation, and so reports no
     /// analysis gap for it.

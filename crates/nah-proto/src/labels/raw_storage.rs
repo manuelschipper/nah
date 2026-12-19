@@ -22,21 +22,27 @@ pub fn pattern_selects_raw_storage(bound: &str) -> bool {
 
 /// A raw storage device, the physical memory devices, or the sysrq trigger.
 /// A Windows physical drive is `\\.\PhysicalDriveN` or `\\?\PhysicalDriveN`
-/// under either separator; the engine's plan drops the `.` component, so its
-/// `//PhysicalDriveN`, which names no share and so no network path, is one too.
+/// under either separator, and a whole volume `\\.\X:`; the engine's plan
+/// drops the `.` component, so its `//PhysicalDriveN` and `//X:`, which name
+/// no share and so no network path, are ones too.
 pub fn is_raw_storage_or_sysrq(target: &str) -> bool {
     if target == "/proc/sysrq-trigger" {
         return true;
     }
     let lower = target.to_ascii_lowercase().replace('\\', "/");
-    if let Some(drive) = lower.strip_prefix("//").and_then(|device| {
+    if let Some(device) = lower.strip_prefix("//").map(|device| {
         device
             .strip_prefix("./")
             .or_else(|| device.strip_prefix("?/"))
             .unwrap_or(device)
-            .strip_prefix("physicaldrive")
     }) {
-        return ascii_digits(drive);
+        if let Some(drive) = device.strip_prefix("physicaldrive") {
+            return ascii_digits(drive);
+        }
+        let volume = device.as_bytes();
+        if volume.len() == 2 && volume[0].is_ascii_alphabetic() && volume[1] == b':' {
+            return true;
+        }
     }
     let Some(device) = target.strip_prefix("/dev/") else {
         return false;

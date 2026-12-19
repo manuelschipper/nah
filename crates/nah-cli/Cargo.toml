@@ -31,6 +31,7 @@ test-unmanaged-host = []
 # The guard knowledge test regenerates the referenced corpus commands.
 [dev-dependencies]
 effinterp-engine = { path = "../effinterp-engine" }
+effinterp-testkit = { path = "../effinterp-testkit" }
 # The `nah` binary the integration suite launches gets `test-unmanaged-host`.
 nah-cli = { path = ".", features = ["test-unmanaged-host"] }
 nah-corpus-schema = { path = "../nah-corpus-schema" }
@@ -71,3 +72,6 @@ windows-sys = { version = "0.61", features = [
 [[bin]]
 name = "nah"
 path = "src/main.rs"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

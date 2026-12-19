@@ -60,12 +60,19 @@ Bash command.
 
 A row under `corpus/hook/` decides through the runtime's real hook instead
 of frozen fixtures, for behavior that depends on the host. The runner builds the row's
-repository in a fresh folder and sends `command` as a Bash call to
-`nah hook <runtime> run` under a scratch HOME. Hook rows run on Unix hosts
-only, must pass (`TRIAGE.md` lists none), and are not read by the bench.
+repository in a fresh folder and sends its call to `nah hook <runtime> run`
+under a scratch HOME: `command` as a call of the runtime's shell tool, or
+`tool` with its `input` exactly as that runtime names and sends it. A tool row
+runs only in its own runtime; a command row also runs in others. Hook rows run
+on Unix hosts only, must pass (`TRIAGE.md` lists none), and are not read by
+the bench. The hook's working directory is the work tree, and HOME is its
+sibling `../home`.
 
 ```text
 "runtime": "claude"                       the hook runtime to check
+"command": "git reset --hard"             a shell command, or instead
+"tool": "read_file",                      a call of the runtime's own tool
+"input": {"target_file": "a.md"}
 "work": "defaults"                        every work rule at its default, or all-on
 "env": {"GIT_LITERAL_PATHSPECS": "1"}     added to the hook's environment
 "repository": {                          built in this order, on branch main

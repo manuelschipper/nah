@@ -19,9 +19,11 @@ impl Nest<'_> {
     ) -> Option<(Condition, Condition)> {
         let path = transition.origin.as_ref()?;
         let aliased = builder.created_alias_path(path);
-        let source_path = aliased
-            .as_ref()
-            .map_or(path.as_str(), |(path, _)| path.as_str());
+        let source_path = match &aliased {
+            None => path.as_str(),
+            Some((Some(target), _)) => target.as_str(),
+            Some((None, _)) => return None,
+        };
         let crate::builder::WrittenSource::Conditional { condition, .. } = builder
             .written_source(source_path, |resource, path| {
                 self.source_mutation_may_alias(resource, path)

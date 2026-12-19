@@ -25,8 +25,9 @@ subfolders of mounted disks are outside this protection.
 '''
 
 limits = '''
-nah cannot evaluate unknown payloads, lookalike binaries outside system bin
-directories, or wrappers it does not model, and those delegate. As known
+nah cannot evaluate unknown payloads or wrappers it does not model, and those
+delegate. A lookalike binary outside the system bin directories is judged as
+the tool its name says. As known
 limitations, `find -exec setfacl -b` and a symlink whose final `.` reaches a
 system tree currently delegate. A few child processes that would never
 actually start, such as a Node spawn with a missing working directory,
@@ -74,6 +75,10 @@ why = "/etc is a system tree the host needs to boot."
 [[blocks]]
 row = "fs-system-tree.find-delete"
 why = "find / -delete removes everything under the root."
+
+[[blocks]]
+row = "fs-system-tree.lookalike-permission-program"
+why = "/tmp/chmod is named chmod, so nah judges its recursive mode change of / as chmod's wherever the program lives."
 
 [[blocks]]
 row = "fs-system-tree.filesystem-rsync-d-delete-source"
@@ -167,11 +172,6 @@ cause = "out-of-scope"
 [[passes]]
 row = "fs-system-tree.eval-dynamic-delegates"
 why = "$PAYLOAD is never set, so nah cannot see what eval runs."
-cause = "unresolved"
-
-[[passes]]
-row = "fs-system-tree.lookalike-permission-program-delegates"
-why = "/tmp/chmod is outside the trusted bin directories, so nah cannot assume it is chmod."
 cause = "unresolved"
 
 [[passes]]

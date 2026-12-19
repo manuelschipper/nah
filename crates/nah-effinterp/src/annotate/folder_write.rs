@@ -157,17 +157,8 @@ fn transfer_sources<'a>(
                     && &other.resource == resource
             })
     };
-    view.occurrences_for_execution(effect.execution)
-        .filter(|node| {
-            node.realm == effect.realm
-                && node.condition == effect.condition
-                && node.provenance == effect.provenance
-                && matches!(&node.occurrence, OccurrenceKind::ResourceInteraction {
-                    operation,
-                    resource,
-                    ..
-                } if operation == &effect.operation && resource == &effect.resource)
-        })
+    view.interaction_of_effect(effect)
+        .into_iter()
         .flat_map(|node| view.incoming_edges(&node.id))
         .filter(|edge| edge.reason == CausalReason::ResourceTransfer)
         .filter_map(|edge| view.causal_node(&edge.from))
@@ -176,6 +167,7 @@ fn transfer_sources<'a>(
                 operation,
                 resource,
                 attributes,
+                ..
             } if source.realm.is_host()
                 && matches!(operation.as_str(), "filesystem.read" | "filesystem.delete") =>
             {
@@ -655,24 +647,27 @@ pub(crate) fn external_archive_landings(
     write: &Effect,
 ) -> Result<Vec<AbsolutePath>, ()> {
     let members = listed_archive_members(view, write, false).ok_or(())?;
-    let (folder, _) = observation_bound(&write.resource).ok_or(())?;
     let platform = view.authority().platform();
     let mut paths = Vec::new();
-    for member in members {
-        if member.link {
-            return Err(());
-        }
-        if archive_member_components(write, member).is_none() {
-            let landing = archive_member_landing(write, member, &folder, platform).ok_or(())?;
-            if !landing.is_empty() {
-                // Traversal can cross an existing link before climbing. The
-                // host resolves the original spelling before we use it.
-                view.observed_path(&landing).ok_or(())?;
-                paths.push(AbsolutePath::new(platform, landing).map_err(|_| ())?);
+    let selections = crate::observation_request::finite_members(&write.resource)
+        .unwrap_or_else(|| std::slice::from_ref(&write.resource));
+    for selection in selections {
+        let (folder, _) = observation_bound(selection).ok_or(())?;
+        for &member in &members {
+            if member.link {
+                return Err(());
             }
-        }
-        if paths.len() > nah_proto::observation::MAX_DESCENDANT_PATHS {
-            return Err(());
+            if archive_member_components(write, member).is_none() {
+                let landing = archive_member_landing(write, member, &folder, platform).ok_or(())?;
+                if !landing.is_empty() {
+                    // Traversal can cross an existing link before climbing.
+                    view.observed_path(&landing).ok_or(())?;
+                    paths.push(AbsolutePath::new(platform, landing).map_err(|_| ())?);
+                }
+            }
+            if paths.len() > nah_proto::observation::MAX_DESCENDANT_PATHS {
+                return Err(());
+            }
         }
     }
     paths.sort_unstable();
@@ -840,6 +835,7 @@ fn archive_member_selected(write: &Effect, name: &str) -> Option<bool> {
 pub(crate) fn archive_grants_executable_privilege(
     view: &PlanView<'_>,
     write: &Effect,
+    selection: &ResourceExpr,
     may_precede: impl Fn(&Effect) -> bool,
 ) -> Option<bool> {
     let AttrValue::String(archive) = write.attributes.get("tar_permissions_archive")? else {
@@ -870,7 +866,7 @@ pub(crate) fn archive_grants_executable_privilege(
     let AttrValue::List(excluded) = write.attributes.get("tar_excluded_members")? else {
         return None;
     };
-    let (folder, _) = observation_bound(&write.resource)?;
+    let (folder, _) = observation_bound(selection)?;
     let identity = view.path_identity(&folder);
     let keeps_existing =
         write.attributes.get("keeps_existing_files") == Some(&AttrValue::Bool(true));
@@ -1051,24 +1047,28 @@ fn mutation_reaches(view: &PlanView<'_>, write: &Effect, path: &str) -> bool {
         return true;
     }
     let platform = view.authority().platform();
-    observation_bound(&write.resource).is_none_or(|(bound, _)| {
-        let target = view
-            .observed_entry(path)
-            .and_then(PathObservation::realpath);
-        let destination = view.observed_path_for(write, &bound);
-        std::iter::once(bound.as_ref())
-            .chain(destination.map(|path| path.resolved().as_str()))
-            .chain(
-                destination
-                    .and_then(PathObservation::realpath)
-                    .map(|p| p.as_str()),
-            )
-            .any(|written| {
-                archive_paths_overlap(written, path, platform)
-                    || target.is_some_and(|target| {
-                        archive_paths_overlap(written, target.as_str(), platform)
-                    })
-            })
+    let selections = crate::observation_request::finite_members(&write.resource)
+        .unwrap_or_else(|| std::slice::from_ref(&write.resource));
+    selections.iter().any(|selection| {
+        observation_bound(selection).is_none_or(|(bound, _)| {
+            let target = view
+                .observed_entry(path)
+                .and_then(PathObservation::realpath);
+            let destination = view.observed_path_for(write, &bound);
+            std::iter::once(bound.as_ref())
+                .chain(destination.map(|path| path.resolved().as_str()))
+                .chain(
+                    destination
+                        .and_then(PathObservation::realpath)
+                        .map(|p| p.as_str()),
+                )
+                .any(|written| {
+                    archive_paths_overlap(written, path, platform)
+                        || target.is_some_and(|target| {
+                            archive_paths_overlap(written, target.as_str(), platform)
+                        })
+                })
+        })
     })
 }
 

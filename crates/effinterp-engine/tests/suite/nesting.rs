@@ -464,15 +464,17 @@ fn runtime_module_selection_distinguishes_code_and_data() {
 }
 
 #[test]
-fn php_unknown_include_path_keeps_named_writes_as_possible_code() {
+fn unresolved_module_search_keeps_named_writes_as_possible_code() {
     use effinterp_proto::{
         CausalReason, ExecutionAssurance, ExecutionContent, ExecutionInputReason,
-        ExecutionInputRole, ExecutionSelection, OccurrenceKind,
+        ExecutionSelection, OccurrenceKind,
     };
 
     // With unobserved include_path, the known fallback directories remain
-    // possible source inputs, not proven winners. Both dropping the read
-    // and upgrading the possible selection to exact would misjudge the call.
+    // possible source inputs, not proven winners. So does a Python module
+    // file this resolver cannot prove that a native extension of the same
+    // name does not shadow. Both dropping the read and upgrading the possible
+    // selection to exact would misjudge the call.
     for (file, launch, files) in [
         ("helper.php", r#"php -r 'include "helper.php";'"#, vec![]),
         (
@@ -495,6 +497,8 @@ fn php_unknown_include_path_keeps_named_writes_as_possible_code() {
             "php app/run.php",
             vec![("w/app/run.php", "<?php include 'helper.php';")],
         ),
+        ("helper.py", "python3 -m helper", vec![]),
+        ("pkg/mod.py", "python3 -m pkg.mod", vec![]),
     ] {
         let plan = Engine::new()
             .with_causality_detail(true)
@@ -518,12 +522,11 @@ fn php_unknown_include_path_keeps_named_writes_as_possible_code() {
             .iter()
             .find_map(|node| {
                 let input = node.input.as_ref()?;
-                (input.role == ExecutionInputRole::DependencyRequest
+                (input.assurance == ExecutionAssurance::Alternatives
                     && node.selected_source_path() == Some(path.as_str()))
                 .then_some(input)
             })
-            .unwrap_or_else(|| panic!("{launch}: missing possible include {path}"));
-        assert_eq!(input.assurance, ExecutionAssurance::Alternatives);
+            .unwrap_or_else(|| panic!("{launch}: missing possible module {path}"));
         assert!(matches!(
             input.selection,
             ExecutionSelection::Search { selected: None, .. }
@@ -2736,7 +2739,7 @@ fn source_alternatives_isolate_argument_restoration_and_written_content() {
 }
 
 #[test]
-fn invoked_source_patterns_use_runtime_cwd_and_keep_bare_search_opaque() {
+fn invoked_source_patterns_use_runtime_cwd_and_keep_bare_search_doubted() {
     for operand in ["lib/helper.sh", "lib/${HELPER}.sh", "helper.sh"] {
         let plan = Engine::new()
             .with_resolver(Box::new(MapResolver(HashMap::from([
@@ -2767,7 +2770,16 @@ fn invoked_source_patterns_use_runtime_cwd_and_keep_bare_search_opaque() {
         if operand.contains('/') {
             assert_eq!(deletes, ["fs:/runtime-cwd", "fs:/after"], "{operand}");
         } else {
-            assert_eq!(deletes, ["fs:/after"]);
+            // Bash falls back to the cwd file unless the PATH the host never
+            // reported holds the name first: that file is still read, only
+            // where the search reaches it, and the unread PATH stays a gap.
+            assert_eq!(deletes, ["fs:/unobserved-path-winner", "fs:/after"]);
+            assert!(plan.effects.iter().any(|effect| {
+                effect.operation.0 == "filesystem.delete"
+                    && effinterp_proto::display_resource(&effect.resource)
+                        == "fs:/unobserved-path-winner"
+                    && effect.condition.is_some()
+            }));
             assert!(plan.execution_graph.nodes.iter().any(|node| {
                 node.boundary.is_some()
                     && node.input.as_ref().is_some_and(|input| {
@@ -5149,7 +5161,8 @@ fn a_file_sourced_after_a_chained_cd_is_read_from_the_entered_directory() {
 #[test]
 fn a_chained_source_follows_the_host_and_the_runtime_shell() {
     // `sub` is a directory and `not-dir` a file; `alt` holds a `prep.sh` that
-    // PATH names, `/proj/bin` none.
+    // PATH names, `/proj/bin` none. `sub` also holds helpers that change
+    // the cwd, redefine a function and read `$1`.
     struct Host;
     impl effinterp_engine::ObservationResolver for Host {
         fn observe(
@@ -5164,9 +5177,17 @@ fn a_chained_source_follows_the_host_and_the_runtime_shell() {
                 );
             };
             let kind = match path.as_str() {
-                "/proj" | "/proj/sub" => PathKind::Directory,
-                "/proj/not-dir" | "/proj/alt/prep.sh" | "/proj/sub/prep.sh" => PathKind::File,
-                "/proj/bin/prep.sh" | "/proj/sub/not-dir" => PathKind::Missing,
+                "/proj" | "/proj/sub" | "/proj/alt" => PathKind::Directory,
+                "/proj/not-dir"
+                | "/proj/alt/prep.sh"
+                | "/proj/sub/prep.sh"
+                | "/proj/sub/away.sh"
+                | "/proj/sub/shadow.sh"
+                | "/proj/sub/arg.sh" => PathKind::File,
+                "/proj/bin/prep.sh"
+                | "/proj/bin/away.sh"
+                | "/proj/bin/shadow.sh"
+                | "/proj/sub/not-dir" => PathKind::Missing,
                 _ => {
                     return ObservationOutcome::Refused(
                         effinterp_proto::ObservationRefusal::Unobserved,
@@ -5190,6 +5211,9 @@ fn a_chained_source_follows_the_host_and_the_runtime_shell() {
         ("proj/prep.sh".into(), ": > /proj/root.seen".into()),
         ("proj/sub/prep.sh".into(), ": > /proj/sub.seen".into()),
         ("proj/alt/prep.sh".into(), ": > /proj/alt.seen".into()),
+        ("proj/sub/away.sh".into(), "cd /proj/alt".into()),
+        ("proj/sub/shadow.sh".into(), "w() { :; }".into()),
+        ("proj/sub/arg.sh".into(), r#": > "/proj/$1.seen""#.into()),
     ]);
     let touched = |script: &str, shell: effinterp_proto::CommandShell| {
         let plan = Engine::new()
@@ -5262,17 +5286,53 @@ fn a_chained_source_follows_the_host_and_the_runtime_shell() {
         )
         .contains(&"fs:/proj/sub/fallback".to_string())
     );
-    // zsh's `.` searches PATH alone; a shell the runtime does not name may
-    // be either.
-    for shell in [
-        effinterp_proto::CommandShell::Zsh,
-        effinterp_proto::CommandShell::Unknown,
-    ] {
-        assert!(
-            touched("PATH=/proj/bin; cd sub && . prep.sh", shell).is_empty(),
-            "{shell:?}"
-        );
-    }
+    // zsh's `.` searches PATH alone and its `source` the cwd first. A shell
+    // the runtime does not name keeps both readings, each in its own arm.
+    let zsh = effinterp_proto::CommandShell::Zsh;
+    let unknown = effinterp_proto::CommandShell::Unknown;
+    assert!(touched("PATH=/proj/bin; cd sub && . prep.sh", zsh).is_empty());
+    assert_eq!(
+        touched("PATH=/proj/bin; cd sub && . prep.sh", unknown),
+        ["fs:/proj/sub.seen"]
+    );
+    let both = "PATH=/proj/alt; cd sub && source prep.sh";
+    assert_eq!(touched(both, bash), ["fs:/proj/alt.seen"]);
+    assert_eq!(touched(both, zsh), ["fs:/proj/sub.seen"]);
+    let mut either = touched(both, unknown);
+    either.sort();
+    assert_eq!(either, ["fs:/proj/alt.seen", "fs:/proj/sub.seen"]);
+    // The reading that takes no file keeps the caller's cwd and functions
+    // beside the one that reads the helper.
+    let moved = "PATH=/proj/bin; cd sub && . away.sh; : > here.seen";
+    let stayed = "fs:/proj/sub/here.seen".to_string();
+    assert!(!touched(moved, bash).contains(&stayed));
+    assert!(touched(moved, unknown).contains(&stayed));
+    let shadowed = "w() { : > /proj/w.seen; }; PATH=/proj/bin; cd sub && . shadow.sh; w";
+    assert!(touched(shadowed, bash).is_empty());
+    assert_eq!(touched(shadowed, unknown), ["fs:/proj/w.seen"]);
+    // Bash with `sourcepath` off reads the cwd file, in POSIX mode PATH
+    // alone; turning either back to bash's default restores PATH, then cwd.
+    assert_eq!(
+        touched(
+            "shopt -u sourcepath; PATH=/proj/alt; cd sub && . prep.sh",
+            bash
+        ),
+        ["fs:/proj/sub.seen"]
+    );
+    assert!(touched("set -o posix; PATH=/proj/bin; cd sub && . prep.sh", bash).is_empty());
+    assert_eq!(
+        touched(
+            "set -o posix; shopt -u sourcepath; set +o posix; shopt -s sourcepath; PATH=/proj/bin; cd sub && . prep.sh",
+            bash
+        ),
+        ["fs:/proj/sub.seen"]
+    );
+    // A launched bash's unreported PATH may hold another helper, but the
+    // cwd one still starts from the caller's positional parameters.
+    assert_eq!(
+        touched("bash -c 'set -- one; cd sub && . arg.sh'", bash),
+        ["fs:/proj/one.seen"]
+    );
 }
 
 #[test]
@@ -6740,5 +6800,306 @@ fn sourced_polyglot_exec_keeps_the_callers_file_origin() {
                 effinterp_proto::display_resource(&effect.resource) == "fs:/dead"
             })
         );
+    }
+}
+
+/// Each script of a launch chain stays within its own walk bound, but every
+/// script's walk nests inside the walk of the script that launched it. All
+/// their frames share one nesting budget, so the deepest chain the per-level
+/// caps admit stops at a nesting limit within the stack the hook gives an
+/// analysis (`ANALYSIS_STACK_BYTES`), instead of overflowing it: a crashed
+/// hook reads as "did not block". `for` loops have among the costliest walk
+/// frames measured; this chain fills the budget in its eighth script.
+#[test]
+fn script_chain_stops_at_the_shared_nesting_budget() {
+    const SCRIPTS: usize = 9;
+    const LOOPS: usize = 120;
+    let nested = |inner: String| {
+        format!(
+            "{}{inner}{}",
+            "for x in a; do ".repeat(LOOPS),
+            "; done".repeat(LOOPS)
+        )
+    };
+    let scripts = (1..=SCRIPTS)
+        .map(|script| {
+            let inner = if script < SCRIPTS {
+                format!("sh /opt/t/c{}.sh", script + 1)
+            } else {
+                "true".into()
+            };
+            (format!("opt/t/c{script}.sh"), nested(inner))
+        })
+        .collect();
+    let plan = std::thread::Builder::new()
+        .stack_size(effinterp_engine::ANALYSIS_STACK_BYTES)
+        .spawn(move || {
+            Engine::new()
+                .with_resolver(Box::new(MapResolver(scripts)))
+                .analyze(&Subject::Shell {
+                    source: nested("sh /opt/t/c1.sh".into()),
+                    cwd: Some("/w".into()),
+                    context: Default::default(),
+                })
+                .unwrap()
+        })
+        .expect("spawn")
+        .join()
+        .expect("the chain's walk stays within the analysis stack");
+    validate_plan(&plan).unwrap();
+    assert!(
+        plan.execution_graph
+            .nodes
+            .iter()
+            .any(|node| node.selected_source_path() == Some("/opt/t/c3.sh")),
+        "the chain was not followed past its first script"
+    );
+    assert_eq!(
+        plan.analysis.outcome,
+        effinterp_proto::AnalysisOutcome::Refused {
+            kind: effinterp_proto::AnalysisRefusalKind::NestingLimit,
+        }
+    );
+    assert!(
+        plan.boundaries
+            .iter()
+            .any(|boundary| boundary.class == effinterp_proto::BoundaryClass::Limit),
+        "the unread interior has no limit boundary: {:?}",
+        plan.boundaries
+    );
+}
+
+/// Rust async blocks and futures awaiting the one bound before them nest
+/// with no per-level bound of their own, in the analysis and in summary
+/// extraction alike, and a shadowed future name reads as the future itself.
+/// Nested past the shared nesting budget, both stop at it on the stack a hook
+/// analysis gets (`ANALYSIS_STACK_BYTES`), as a nesting-limit refusal and a
+/// summary limit boundary, instead of overflowing it. Nested blocks that deep
+/// are refused before the parse, so their summary carries the stop for the
+/// module rather than for `main`. (PHP closures nest the
+/// same way, but its walk is too slow at this depth for the suite; its
+/// reduced-budget case is in the engine's `nesting_budget` tests.)
+#[test]
+fn rust_nesting_past_the_nesting_budget_stops_at_it() {
+    const DEPTH: usize = 1100;
+    let blocks = format!(
+        "fn main() {{ {}std::fs::remove_file(\"x\");{} }}\n",
+        "async { ".repeat(DEPTH),
+        " }.await;".repeat(DEPTH)
+    );
+    let mut chain = String::from("async fn main() { let f0 = async {};\n");
+    for i in 1..=DEPTH {
+        chain += &format!("let f{i} = async {{ f{}.await; }};\n", i - 1);
+    }
+    chain += &format!("f{DEPTH}.await; }}\n");
+    let shadowed =
+        "async fn main() { let f = async {}; let f = async { f.await; }; f.await; }\n".to_string();
+    for source in [blocks, chain, shadowed] {
+        let (plan, summary) = std::thread::Builder::new()
+            .stack_size(effinterp_engine::ANALYSIS_STACK_BYTES)
+            .spawn(move || {
+                let plan = Engine::new()
+                    .analyze(&Subject::Source {
+                        language: "rust".to_string(),
+                        dialect: None,
+                        source: source.clone(),
+                        cwd: None,
+                        context: Default::default(),
+                    })
+                    .unwrap();
+                let summary = effinterp_engine::module_summaries(
+                    &source,
+                    effinterp_engine::Lang::Rust,
+                    "/m.rs",
+                    effinterp_engine::ScopeKey::Module {
+                        key: "/m.rs".into(),
+                    },
+                    &effinterp_engine::SummaryBudget::new(20_000),
+                );
+                (plan, summary)
+            })
+            .expect("spawn")
+            .join()
+            .expect("the walks stay within the analysis stack");
+        let budget_stop = |boundary: &effinterp_proto::Boundary| {
+            boundary.class == effinterp_proto::BoundaryClass::Limit
+                && boundary.detail.as_deref()
+                    == Some("nesting budget across execution levels reached")
+        };
+        validate_plan(&plan).unwrap();
+        assert_eq!(
+            plan.analysis.outcome,
+            effinterp_proto::AnalysisOutcome::Refused {
+                kind: effinterp_proto::AnalysisRefusalKind::NestingLimit,
+            }
+        );
+        assert!(
+            plan.boundaries.iter().any(budget_stop),
+            "{:?}",
+            plan.boundaries
+        );
+        let main_stopped = summary
+            .functions
+            .iter()
+            .filter(|function| function.name == "main")
+            .any(|main| main.summary.boundaries.iter().any(budget_stop));
+        assert!(
+            main_stopped || summary.module_boundaries.iter().any(budget_stop),
+            "{:?}",
+            summary.module_boundaries
+        );
+    }
+}
+
+/// `syn` and `gosyn` descend once per nesting level with no bound of their
+/// own: a Rust or Go source nested deep enough overflowed the stack a hook
+/// analysis gets (`ANALYSIS_STACK_BYTES`) inside the parser, before any walk
+/// began, and aborted nah. Such a source is refused before the parser runs,
+/// with the nesting-limit refusal, in the analysis and in summary
+/// extraction. A source just inside the budget is still parsed and walked
+/// on that stack: the parser, the AST's drop and the walks all fit.
+#[test]
+fn deep_rust_and_go_sources_are_refused_before_the_parser_recurses() {
+    let rust_main = |body: String| format!("fn main() {{ {body} }}\n");
+    let go_main = |body: String| format!("package main\nimport \"os\"\nfunc main() {{ {body} }}\n");
+    let refused = [
+        // The reviewer's 3,000-level async input: 51 KB, which aborted even
+        // in the standalone parser.
+        (
+            "rust",
+            rust_main(format!(
+                "{}std::fs::remove_file(\"x\");{}",
+                "async { ".repeat(3000),
+                " }.await;".repeat(3000)
+            )),
+        ),
+        (
+            "rust",
+            rust_main(format!(
+                "{}let _ = 1;{}",
+                "{ ".repeat(3000),
+                " }".repeat(3000)
+            )),
+        ),
+        (
+            "rust",
+            rust_main(format!("let x = {}1;", "!".repeat(50_000))),
+        ),
+        (
+            "rust",
+            rust_main(format!("let x = 1{};", " + 1".repeat(50_000))),
+        ),
+        (
+            "go",
+            go_main(format!("x := {}a; _ = x", "!".repeat(50_000))),
+        ),
+        (
+            "go",
+            go_main(format!("x := 1{}; _ = x", " + 1".repeat(50_000))),
+        ),
+        (
+            "go",
+            go_main(format!(
+                "{}{}",
+                "if func() bool { ".repeat(3000),
+                " return true }() {}".repeat(3000)
+            )),
+        ),
+        (
+            "go",
+            go_main(format!("{}{{}}", "if a {} else ".repeat(50_000))),
+        ),
+        // A closure's parameter commas, an `@` binding, an `if` header's
+        // init statement and a label leave every enclosing level open.
+        (
+            "rust",
+            rust_main(format!("let f = {}1;", "|a, b| ".repeat(5000))),
+        ),
+        (
+            "rust",
+            rust_main(format!("let {}_ = 1;", "a @ ".repeat(15_000))),
+        ),
+        (
+            "go",
+            go_main(format!(
+                "{}{{}}",
+                "if x := 1; x > 0 && y {} else ".repeat(8000)
+            )),
+        ),
+        ("go", go_main(format!("{}return", "L: ".repeat(15_000)))),
+    ];
+    let admitted = [
+        (
+            "rust",
+            rust_main(format!(
+                "let _ = std::fs::remove_file(\"/data\"); let x = {}1;",
+                "!".repeat(900)
+            )),
+        ),
+        (
+            "go",
+            go_main(format!(
+                "os.Remove(\"/data\"); x := 1{}; _ = x",
+                " + 1".repeat(900)
+            )),
+        ),
+    ];
+    let budget_stop = |boundary: &effinterp_proto::Boundary| {
+        boundary.class == effinterp_proto::BoundaryClass::Limit
+            && boundary.detail.as_deref() == Some("nesting budget across execution levels reached")
+    };
+    let cases = refused
+        .into_iter()
+        .map(|case| (case, true))
+        .chain(admitted.into_iter().map(|case| (case, false)));
+    for ((language, source), deep) in cases {
+        let head: String = source.chars().take(60).collect();
+        let (plan, summary) = std::thread::Builder::new()
+            .stack_size(effinterp_engine::ANALYSIS_STACK_BYTES)
+            .spawn(move || {
+                let plan = Engine::new()
+                    .analyze(&Subject::Source {
+                        language: language.to_string(),
+                        dialect: None,
+                        source: source.clone(),
+                        cwd: Some("/w".into()),
+                        context: Default::default(),
+                    })
+                    .unwrap();
+                let lang = if language == "rust" {
+                    effinterp_engine::Lang::Rust
+                } else {
+                    effinterp_engine::Lang::Go
+                };
+                let summary = effinterp_engine::module_summaries(
+                    &source,
+                    lang,
+                    "/m",
+                    effinterp_engine::ScopeKey::Module { key: "/m".into() },
+                    &effinterp_engine::SummaryBudget::new(20_000),
+                );
+                (plan, summary)
+            })
+            .expect("spawn")
+            .join()
+            .expect("the parse stays within the analysis stack");
+        validate_plan(&plan).unwrap();
+        let nesting_refusal = effinterp_proto::AnalysisOutcome::Refused {
+            kind: effinterp_proto::AnalysisRefusalKind::NestingLimit,
+        };
+        if deep {
+            assert_eq!(plan.analysis.outcome, nesting_refusal, "{head}");
+            assert!(plan.boundaries.iter().any(budget_stop), "{head}");
+            assert!(summary.module_boundaries.iter().any(budget_stop), "{head}");
+        } else {
+            assert_ne!(plan.analysis.outcome, nesting_refusal, "{head}");
+            assert!(
+                plan.effects
+                    .iter()
+                    .any(|effect| effect.operation.0 == "filesystem.delete"),
+                "{head}: the walk dropped the delete"
+            );
+            assert!(!summary.module_boundaries.iter().any(budget_stop), "{head}");
+        }
     }
 }

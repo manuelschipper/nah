@@ -30,7 +30,7 @@
         "kind": "fact_assertions",
         "name": "p18b/devtools/mktemp@v1",
         "path": "../../tests/fixtures/model_tranche/mktemp.json",
-        "digest": "blake3:b33b75e13ef6e36a60781cd92d971a811de253817d592218ce60227ca62ac4b3"
+        "digest": "blake3:cdfa14a543a4bca678fac439a3d557b1c729a1a3a7e19807b7534cd64ab7ba6b"
       }
     ],
     "negative_tests": [

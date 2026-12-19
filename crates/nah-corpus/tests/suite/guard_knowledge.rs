@@ -169,15 +169,15 @@ fn socket_shell_rows_block_in_every_runtime() {
         for (runtime, shell) in nah_cli::hook_runtime_shells() {
             match decide_case_in_shell(case, &fixtures, shell) {
                 Ok(result)
-                    if result.core().verdict() == Verdict::Block
+                    if result.core.verdict() == Verdict::Block
                         && result
-                            .matched_parts()
+                            .matched_parts
                             .iter()
                             .any(|part| shipped.definitions()[*part].rule == rule) => {}
                 Ok(result) => errors.push(format!(
                     "{rule}: `{}` in {runtime} ({shell:?}): {:?}",
                     case.id,
-                    result.core().verdict()
+                    result.core.verdict()
                 )),
                 Err(error) => errors.push(format!("{runtime}: {error}")),
             }
@@ -190,7 +190,7 @@ fn socket_shell_rows_block_in_every_runtime() {
 /// forms each fails in (``under `sudo`` covers every sudo spelling), with
 /// why. These are gaps, not forms that ask for something else; an entry
 /// that blocks in every form it names must leave the list.
-const FORM_GAPS: [(&str, &[&str], &str); 11] = [
+const FORM_GAPS: [(&str, &[&str], &str); 12] = [
     (
         "secrets-env.credential-expansion",
         &[
@@ -233,11 +233,6 @@ const FORM_GAPS: [(&str, &[&str], &str); 11] = [
         LISTING_AFTER_UNLISTED_WRITES,
     ),
     (
-        "fs-home.macos-mv-desktop-away",
-        UNLISTED_WRITES,
-        "a step whose writes Nah cannot list may have removed or replaced the folder, so what the move takes is not observed",
-    ),
-    (
         "git-force-push.delete-custom-default",
         &["after `sudo apt-get"],
         "apt-get's package scripts may rewrite the repository, so the remote's default branch is not observed",
@@ -249,6 +244,16 @@ const FORM_GAPS: [(&str, &[&str], &str); 11] = [
             "after `sudo apt-get install -y tar &&`",
         ],
         "apt-get's package scripts may rewrite the archive, so the pre-call listing cannot establish its members",
+    ),
+    (
+        "git-new-remote-push.unconfigured-url",
+        &["after `eval"],
+        CONFIGURATION_AFTER_EVAL,
+    ),
+    (
+        "git-new-remote-push.same-host-other-repository",
+        &["after `eval"],
+        CONFIGURATION_AFTER_EVAL,
     ),
     (
         "exec.exfil-credential-search-mail",
@@ -266,6 +271,8 @@ const UNLISTED_WRITES: &[&str] = &[
 ];
 
 const STAGING_AFTER_BOUNDARY: &str = "a boundary that may come before the staging read, sudo's own target selection or an earlier step's, leaves the staged files unlabelled";
+
+const CONFIGURATION_AFTER_EVAL: &str = "text an `eval` runs unread may change HOME, the Git environment or the working directory, so the Git configuration a pushed URL is compared with is not located";
 
 const LISTING_AFTER_UNLISTED_WRITES: &str = "a step whose writes Nah cannot list may have changed what the listing selects, so the selection is not observed";
 

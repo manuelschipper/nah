@@ -1124,6 +1124,60 @@ fn nested_named_functions_capture_enclosing_source_strings() {
 }
 
 #[test]
+fn modules_loaded_inside_functions_keep_their_effects() {
+    // Each body binds the module itself, so its calls are the module's.
+    for source in [
+        "function main() { const fs = require('fs'); fs.rmSync('/srv/victim', { recursive: true }); } main();",
+        "(async () => { const fs = require('node:fs'); fs.rmSync('/srv/victim', { recursive: true }); })();",
+        "(() => { const { rmSync } = require('fs'); rmSync('/srv/victim', { recursive: true }); })();",
+        "class Cleaner { run() { const fs = require('fs'); fs.rmSync('/srv/victim', { recursive: true }); } } new Cleaner().run();",
+        "(async () => { const { promises: fsp } = require('fs'); await fsp.rm('/srv/victim', { recursive: true }); })();",
+        "async function main() { const fs = await import('node:fs'); fs.rmSync('/srv/victim', { recursive: true }); } main();",
+        "function wipe() { const fs = require('fs'); fs.rmSync('/srv/victim', { recursive: true }); } module.exports = wipe; wipe();",
+        "function run() { const fs = require('fs'); const wipe = () => fs.rmSync('/srv/victim', { recursive: true }); wipe(); } run();",
+        "const { createRequire } = require('module'); function main() { const load = createRequire('/app/main.js'); const fs = load('fs'); fs.rmSync('/srv/victim', { recursive: true }); } main();",
+        // A loader built inside the function, used without naming its result.
+        "function main() { const load = require('module').createRequire(__filename); load('fs').rmSync('/srv/victim', { recursive: true }); } main();",
+        "function main() { const { createRequire } = require('node:module'); const load = createRequire('/app/main.js'); load('fs').rmSync('/srv/victim', { recursive: true }); } main();",
+        "(async () => { const { createRequire } = await import('node:module'); const load = createRequire(__filename); load('fs').promises.rm('/srv/victim', { recursive: true }); })();",
+    ] {
+        let plan = js(source);
+        assert!(
+            has(&plan, "filesystem.delete", "/srv/victim"),
+            "{source}: {:?}",
+            ops(&plan)
+        );
+    }
+    let read = js(
+        "(async () => { const fs = require('fs'); console.log(fs.readFileSync('d.txt', 'utf8')); })();",
+    );
+    assert!(
+        has(&read, "filesystem.read", "/app/d.txt"),
+        "{:?}",
+        ops(&read)
+    );
+
+    // A name the body binds to something else is not the module, nor is a
+    // `require` the program defines.
+    for source in [
+        "const fs = require('fs'); function main(fs) { fs.rmSync('/srv/victim', { recursive: true }); } main({ rmSync() {} });",
+        "function other() { const fs = require('fs'); } function main() { const fs = { rmSync() {} }; fs.rmSync('/srv/victim', { recursive: true }); } main();",
+        "function main() { const require = () => ({ rmSync() {} }); const fs = require('fs'); fs.rmSync('/srv/victim', { recursive: true }); } main();",
+        "function main() { let fs = require('fs'); fs = { rmSync() {} }; fs.rmSync('/srv/victim', { recursive: true }); } main();",
+        "function sample() { const fs = require('fs'); return fs; } function main() { const require = () => ({ rmSync() {} }); const fs = require('fs'); fs.rmSync('/srv/victim', { recursive: true }); } main();",
+        "function main() { const createRequire = () => () => ({ rmSync() {} }); const load = createRequire(__filename); load('fs').rmSync('/srv/victim', { recursive: true }); } main();",
+        "function main(load) { load('fs').rmSync('/srv/victim', { recursive: true }); } main(() => ({ rmSync() {} }));",
+    ] {
+        let plan = js(source);
+        assert!(
+            !has(&plan, "filesystem.delete", "/srv/victim"),
+            "{source}: {:?}",
+            ops(&plan)
+        );
+    }
+}
+
+#[test]
 fn function_local_declarations_shadow_outer_source_strings_from_entry() {
     let plans = [
         js(r#"

@@ -25,6 +25,10 @@ pub(crate) fn export_call_facts(
         && let Some(analysis) = analysis
     {
         let plan = analysis.plan();
+        let all_effects: Vec<&effinterp_proto::Effect> = result
+            .effinterp_analyses()
+            .flat_map(|analysis| analysis.plan().effects.iter())
+            .collect();
         for collection in ["touches", "selections"] {
             for entry in call_facts[collection]
                 .as_array_mut()
@@ -34,7 +38,9 @@ pub(crate) fn export_call_facts(
                     .as_u64()
                     .expect("effect index serializes as an integer")
                     as usize;
-                entry["effect_id"] = json!(plan.effects[index].id);
+                if let Some(effect) = all_effects.get(index) {
+                    entry["effect_id"] = json!(effect.id);
+                }
             }
         }
         session_memory::CallFacts::export_content_sources(plan, &mut call_facts);

@@ -5,8 +5,6 @@ use crate::support;
 use std::path::Path;
 
 use nah_cli::decide_with;
-#[cfg(unix)]
-use nah_proto::decision::DecisionOutput;
 use nah_proto::decision::{DecisionCore, Verdict};
 #[cfg(unix)]
 use nah_proto::effects::FactPayload;
@@ -731,7 +729,7 @@ fn the_deciding_executable_is_nah_at_any_install_path() {
             )
             .unwrap();
         let output = child.wait_with_output().unwrap();
-        let decision: DecisionOutput = serde_json::from_slice(&output.stdout).unwrap();
+        let decision: support::DecideReply = serde_json::from_slice(&output.stdout).unwrap();
         assert_eq!(decision.verdict(), Verdict::Block, "{command}");
     }
 }

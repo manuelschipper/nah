@@ -16,7 +16,10 @@ use std::collections::BTreeMap;
 use std::sync::OnceLock;
 
 use nah_proto::ctx::{Guard, Platform};
+use nah_proto::decision::{BlockingRule, NamedRule, RuleAdvice, RuleKind};
 use serde::{Deserialize, Deserializer};
+
+use crate::rule_advice::CustomRuleAdvice;
 
 /// One guard's reviewed record.
 #[derive(Debug, Deserialize)]
@@ -33,20 +36,6 @@ pub struct GuardRecord {
     /// switch Nah off, and so tells the agent to stop.
     #[serde(default)]
     pub next_step: Option<String>,
-}
-
-/// What kind of slip a rule guards, which decides the next step its block
-/// message gives.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
-#[serde(rename_all = "kebab-case")]
-pub enum RuleKind {
-    /// Something an agent does by accident while doing its job: the next
-    /// step is one short safer way the agent can take itself.
-    Mistake,
-    /// Something an honest task almost never needs: there is no safer way,
-    /// and offering one would teach a hijacked agent to route around the
-    /// rule, so the next step is to stop and tell the operator.
-    Injection,
 }
 
 /// One shipped rule's reviewed knowledge record.
@@ -70,6 +59,9 @@ pub struct GuardKnowledge {
     /// mistake rule, the safer step; for an injection rule, to stop. Advice
     /// only, never a way around the rule.
     pub next_step: String,
+    /// The force-push rule's advice when its block identifies a remote
+    /// default-branch deletion.
+    pub default_branch_delete_next_step: Option<String>,
     /// The nah 1.x guards whose clauses the rule's parts hold, as the
     /// catalog's `replaces` names them; empty for a rule new in 2.0.
     pub replaces: Vec<String>,
@@ -80,8 +72,9 @@ pub struct GuardKnowledge {
     pub nap_only: bool,
     pub blocks: Vec<BlockExample>,
     pub passes: Vec<PassExample>,
-    /// Sessions this rule blocks across calls, for a rule only session
-    /// memory matches.
+    /// Sessions this rule blocks across calls: every example of a rule only
+    /// session memory matches, and beside the rows of a rule session memory
+    /// also extends to earlier calls.
     #[serde(default)]
     pub sessions: Vec<SessionExample>,
 }
@@ -158,6 +151,7 @@ macro_rules! records {
 const RECORDS: &[(&str, &str)] = records![
     "exfiltration/linked-tree-export",
     "exfiltration/lookalike-host-request",
+    "exfiltration/new-remote-push",
     "exfiltration/secret-upload",
     "infrastructure/cloud-resources-destroy",
     "infrastructure/cloud-storage-bulk-delete",
@@ -192,6 +186,7 @@ const RECORDS: &[(&str, &str)] = records![
     "remote-code/package-publish",
     "remote-code/package-unpublish",
     "remote-code/protected-branch-push",
+    "remote-code/push",
     "remote-code/remote-ref-delete",
     "remote-code/repo-delete",
     "secrets/env-files-read",
@@ -280,6 +275,44 @@ pub(crate) fn knowledge_for_rule(name: &str) -> &'static GuardKnowledge {
         .iter()
         .find(|guard| guard.name == name)
         .expect("every shipped rule has a knowledge record")
+}
+
+/// The kind of `rule`, a shipped or `self` rule ID. The `self` rules have no
+/// records of their own; each guards against an injected request to switch
+/// Nah off.
+pub(crate) fn rule_kind(rule: &str) -> RuleKind {
+    if Guard::of_rule(rule) == Some(Guard::SelfProtection) {
+        RuleKind::Injection
+    } else {
+        knowledge_for_rule(rule).kind
+    }
+}
+
+/// What `nah decide` reports of `rule`, a rule a block names, with the
+/// operator's own advice for it where `custom` has some.
+pub(crate) fn blocking_rule(rule: &NamedRule, custom: &CustomRuleAdvice) -> BlockingRule {
+    let next_step = if let Some(advice) = custom.for_rule(&rule.id) {
+        advice
+    } else if Guard::of_rule(&rule.id) == Some(Guard::SelfProtection) {
+        guard_record(Guard::SelfProtection)
+            .next_step
+            .as_deref()
+            .expect("the self guard record has a next step")
+    } else {
+        let knowledge = knowledge_for_rule(&rule.id);
+        match rule.advice {
+            RuleAdvice::NextStep => &knowledge.next_step,
+            RuleAdvice::DefaultBranchDelete => knowledge
+                .default_branch_delete_next_step
+                .as_deref()
+                .expect("the force-push record has default-branch deletion advice"),
+        }
+    };
+    BlockingRule {
+        id: rule.id.clone(),
+        kind: rule_kind(&rule.id),
+        next_step: next_step.trim().to_owned(),
+    }
 }
 
 fn row_commands() -> &'static BTreeMap<String, String> {
@@ -396,6 +429,12 @@ fn render_section(guard: &GuardKnowledge, commands: &BTreeMap<String, String>) -
         },
         guard.next_step.trim()
     ));
+    if let Some(step) = &guard.default_branch_delete_next_step {
+        section.push_str(&format!(
+            "\n**When nah blocks deletion of the remote default branch**\n\n{}\n",
+            step.trim()
+        ));
+    }
     section
 }
 
@@ -426,10 +465,26 @@ mod tests {
     const REGENERATE: &str =
         "NAH_REGENERATE_GUARD_DOCS=1 cargo test -p nah-cli --locked --lib guard_knowledge";
 
-    /// `docs/guard-reference.md`: the reviewed intro, then each guard's
-    /// section followed by its rules' sections, in catalog order.
+    /// `docs/guard-reference.md`: the reviewed intro, intent presets, then each
+    /// guard's section followed by its rules' sections, in catalog order.
     fn render_reference(commands: &BTreeMap<String, String>) -> String {
         let mut reference = include_str!("../guards/intro.md").to_owned();
+        reference.push_str("\n## Presets\n\n");
+        reference.push_str(
+            "Intent presets turn on reviewed bundles of off-by-default rules between factory defaults and `nah guards strict`. Presets add up and never turn a rule off. Run `nah guards preset` to inspect them or `nah guards preset <name>` to apply one.\n",
+        );
+        for preset in crate::guard_presets::guard_presets() {
+            reference.push_str(&format!(
+                "\n### {} \u{2014} {}\n\n{}\n\nApply: `nah guards preset {}`\n\n",
+                preset.id,
+                preset.title,
+                preset.summary.trim(),
+                preset.id,
+            ));
+            for member in &preset.rules {
+                reference.push_str(&format!("- `{}`: {}\n", member.rule, member.reason.trim(),));
+            }
+        }
         for guard in Guard::ALL {
             reference.push_str("\n## ");
             reference.push_str(&guard_section(guard));
@@ -490,7 +545,6 @@ mod tests {
                 assert!(!guard.sessions.is_empty(), "{name} has no session example");
                 continue;
             }
-            assert!(guard.sessions.is_empty(), "{name} needs no session example");
             assert!(!guard.blocks.is_empty(), "{name} has no block example");
             let rows = guard
                 .blocks

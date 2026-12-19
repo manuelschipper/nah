@@ -30,7 +30,11 @@ use crate::value::unresolved_resource;
 impl<'a> JsSummaryVisitor<'_, 'a> {
     /// Modeled calls contribute direct effects. Other nameable calls can become call edges.
     pub(super) fn capture_call(&mut self, call: &CallExpression<'a>) {
-        if self.bindings.dynamic_imports.is_quiet_import_call(call) {
+        // A loader use is no call edge: `LoadSites` records the module it
+        // loads, or a dependency gap.
+        if self.bindings.dynamic_imports.is_quiet_import_call(call)
+            || (self.bindings.loader_uses).contains_key(&(call.span.start, call.span.end))
+        {
             return;
         }
         let callee = unparen(&call.callee);

@@ -62,16 +62,22 @@ mod tests {
     /// Rules and their 1.x counterparts whose default changes to on.
     /// For resolved recursive deletes outside the project, this protects
     /// paths under the observed home.
-    const INTENDED_DEFAULT_CHANGES: [(&str, &str); 2] = [
+    const INTENDED_DEFAULT_CHANGES: [(&str, &str); 4] = [
+        (
+            "infrastructure/cloud-resources-destroy",
+            "infra-iac-destroy",
+        ),
         (
             "machine/outside-workspace-delete",
             "fs-outside-workspace-delete",
         ),
         ("persistence/setuid-setgid", "fs-permission-weaken"),
+        ("remote-code/package-publish", "registry-publish"),
     ];
 
     /// Rules new in 2.0 whose part with no 1.x guard is on by default.
-    const NEW_ON_BY_DEFAULT: [&str; 2] = [
+    const NEW_ON_BY_DEFAULT: [&str; 3] = [
+        "exfiltration/new-remote-push",
         "persistence/privileged-command-shadow",
         "untrusted-code/lookalike-package",
     ];

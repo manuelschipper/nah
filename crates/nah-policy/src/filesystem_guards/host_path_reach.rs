@@ -64,7 +64,9 @@ pub enum PathRule {
     /// The `/*` pattern: every entry of the root.
     EveryRootEntry,
     /// The home root, or a standard personal folder directly under it.
-    Home,
+    Home {
+        matched_entries_taken_whole: bool,
+    },
     /// An observed project root, or a pattern that selects every entry of one.
     ProjectRoot,
     /// Home, system or outside any project, except below a temporary or cache
@@ -102,6 +104,7 @@ pub struct ReachedPath<'a> {
     /// A recursive delete's pattern as the observed links on its way read it
     /// (`ReachedHostPath::linked_readings`).
     pub linked_readings: Option<&'a [LinkedReading]>,
+    pub matched_entries_taken_whole: bool,
 }
 
 impl ReachRule {
@@ -174,12 +177,13 @@ impl PathRule {
                 })
             }
             Self::EveryRootEntry => pattern && target == Some("/*"),
-            Self::Home => {
-                unresolved
+            Self::Home { matched_entries_taken_whole } => {
+                (!matched_entries_taken_whole || reached.matched_entries_taken_whole)
+                    && (unresolved
                     || labels.is_some_and(|labels| {
                         labels.selects_home == Reach::Yes
                             || labels.selects_home_folder == Reach::Yes
-                    })
+                    }))
             }
             Self::ProjectRoot => labels.is_some_and(|labels| {
                 labels.selects_project == Reach::Yes

@@ -1,6 +1,6 @@
 {
   "schema": "effinterp/model/v1",
-  "identity": "blake3:37629b1926c84daeb0774665d3b6f1c85d402329d7dcbb733c357f866786ea62",
+  "identity": "blake3:b15c6abf89bf129bd56099a834c9c4ef0ea6470076ea8833adb6b464ff302909",
   "provenance": {
     "author": "human",
     "sources": [
@@ -631,6 +631,96 @@
                   },
                   "archive_project_input": "python_project",
                   "attributes": {},
+                  "modality": "may"
+                }
+              ]
+            }
+          ],
+          "invocations": [],
+          "bindings": [],
+          "unsupported": {
+            "reason": "unrecognized_arguments",
+            "class": "unmodeled",
+            "domains": [
+              "filesystem",
+              "network",
+              "process"
+            ],
+            "unknown_flags": true,
+            "extra_operands": true
+          }
+        },
+        {
+          "names": [
+            "uninstall"
+          ],
+          "index": 0,
+          "flags": [
+            {
+              "names": [
+                "-h",
+                "--help"
+              ],
+              "takes_value": false
+            },
+            {
+              "names": [
+                "-q",
+                "--quiet",
+                "-v",
+                "--verbose",
+                "--global",
+                "--skip-maintenance"
+              ],
+              "takes_value": false
+            },
+            {
+              "names": [
+                "--output"
+              ],
+              "takes_value": true
+            }
+          ],
+          "positionals": [
+            {
+              "name": "packages",
+              "index": 0,
+              "variadic": false,
+              "required": true,
+              "unless_value_flags": []
+            }
+          ],
+          "mutually_exclusive": [],
+          "effects": [
+            {
+              "source": {
+                "kind": "argument",
+                "index": 0
+              },
+              "when": {
+                "flag_present": [],
+                "flag_absent": [
+                  "-h",
+                  "--help"
+                ],
+                "flag_value_present": [],
+                "flag_value_absent": [],
+                "reads_stdin": false
+              },
+              "skip_literals": [],
+              "emit": [
+                {
+                  "operation": "filesystem.delete",
+                  "resource": {
+                    "kind": "unresolved",
+                    "family": "filesystem"
+                  },
+                  "attributes": {
+                    "requested_packages": {
+                      "kind": "positional_literals",
+                      "name": "packages"
+                    }
+                  },
                   "modality": "may"
                 }
               ]

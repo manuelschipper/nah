@@ -34,7 +34,9 @@ use effinterp_proto::{
 };
 
 use crate::builder::PlanBuilder;
-use crate::lang::frontend::{Frontend, FrontendInput, ParseFailure, ParseOutcome, WalkOutcome};
+use crate::lang::frontend::{
+    Frontend, FrontendInput, ParseFailure, ParseNesting, ParseOutcome, WalkOutcome,
+};
 use crate::limits::DEFAULT_MAX_RUST_NODES;
 use crate::nest::Nest;
 
@@ -58,6 +60,9 @@ impl Frontend for RustFrontend {
     const LANGUAGE: &'static str = "rust";
     const DOMAINS: &'static [&'static str] = &RUST_DOMAINS;
     type Ast<'a> = syn::File;
+    fn parse_nesting(&self, source: &str) -> ParseNesting {
+        ParseNesting::Units(crate::lang::parse_stack::rust_parse_units(source))
+    }
     fn parse<'a>(&'a self, source: &'a str) -> ParseOutcome<Self::Ast<'a>> {
         match syn::parse_file(source) {
             Ok(ast) => ParseOutcome {
@@ -109,8 +114,9 @@ impl Frontend for RustFrontend {
         _file: &str,
         _scope: crate::ScopeKey,
         value_limits: crate::ValueLimits,
+        nesting: &crate::nesting_budget::NestingBudget,
     ) -> crate::module_summary::ModuleSummary {
-        summary::summarize_ast(source, ast, value_limits)
+        summary::summarize_ast(source, ast, value_limits, nesting)
     }
 }
 

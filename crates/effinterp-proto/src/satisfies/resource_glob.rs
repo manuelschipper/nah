@@ -219,7 +219,10 @@ impl RelationEvaluator<'_> {
         }
         self.budget
             .charge(glob.len(), glob.len().saturating_mul(64))?;
-        Ok((crate::glob::normalize_glob(&glob), steps))
+        Ok((
+            crate::glob::normalize_glob(&glob, self.bindings.platform),
+            steps,
+        ))
     }
     pub(super) fn match_relation_glob(
         &mut self,

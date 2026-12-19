@@ -8,10 +8,11 @@ use crate::builder::PlanBuilder;
 use crate::models::InvocationCtx;
 use crate::models::args::strip_literal_prefix;
 use crate::models::common::{content_read_effect, program_input_attrs};
+use crate::process_paths::names_stdin_descriptor;
 use crate::word::{Word, WordPart};
 
-use super::option_boundary;
 use super::options::CurlFlag;
+use super::{curl_file_is_stdin, option_boundary};
 
 #[derive(Default)]
 struct FormInputs<'a> {
@@ -100,8 +101,23 @@ fn form_inputs(value: &str) -> FormInputs<'_> {
     inputs
 }
 
+/// Whether a literal `--form` value sends standard input as a part's file
+/// (`@-`) or content (`<-`).
 pub(super) fn form_uses_stdin(value: &str) -> bool {
-    form_inputs(value).files.iter().any(|file| file == "-")
+    form_inputs(value)
+        .files
+        .iter()
+        .any(|file| curl_file_is_stdin(file))
+}
+
+/// Whether a literal `--form` value reads a part's headers from standard
+/// input. curl opens that file with `fopen`, so only a descriptor path
+/// (`/dev/stdin`) reaches stdin; `-` names a file.
+pub(super) fn form_headers_use_stdin(value: &str) -> bool {
+    form_inputs(value)
+        .headers
+        .iter()
+        .any(|path| names_stdin_descriptor(path, false))
 }
 
 pub(super) fn emit_form_reads(
@@ -121,14 +137,18 @@ pub(super) fn emit_form_reads(
         let inputs = form_inputs(value);
         // Header files are opened while curl parses argv, before a display
         // option can end the invocation. The MIME file data is sent later.
-        for path in inputs.headers.into_iter().filter(|path| !path.is_empty()) {
+        for path in inputs
+            .headers
+            .into_iter()
+            .filter(|path| !path.is_empty() && !names_stdin_descriptor(path, false))
+        {
             read(builder, &Word::literal(path));
         }
         if transfer {
             for path in inputs
                 .files
                 .into_iter()
-                .filter(|path| !matches!(path.as_ref(), "" | "-"))
+                .filter(|path| !path.is_empty() && !curl_file_is_stdin(path))
             {
                 read(builder, &Word::literal(path));
             }
@@ -198,6 +218,9 @@ fn symbolic_files(value: &Word) -> Vec<Word> {
     paths
         .into_iter()
         .map(Word::new)
-        .filter(|word| !matches!(word.as_literal(), Some("" | "-")))
+        .filter(|word| {
+            word.as_literal()
+                .is_none_or(|path| !path.is_empty() && !curl_file_is_stdin(path))
+        })
         .collect()
 }

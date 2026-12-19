@@ -58,9 +58,11 @@ pub(super) fn classify_stdin_program_input(
 /// execution from the same argument; how sure the request is plays no part,
 /// since the bytes are read as the program either way.
 pub(super) fn classify_script_program_input(builder: &mut PlanBuilder, spec: &StageSpec) {
+    // The operation first: whether the effect is the stage's climbs the
+    // execution graph, and every effect of the stage is asked.
     let stated = |operation: &str, index: &u32| {
-        effect_is_within_stage_execution(builder, spec, *index)
-            && builder.effect_operation(*index as usize) == Some(operation)
+        builder.effect_operation(*index as usize) == Some(operation)
+            && effect_is_within_stage_execution(builder, spec, *index)
     };
     let scripts = (spec.effect_start..spec.effect_end)
         .filter(|index| {

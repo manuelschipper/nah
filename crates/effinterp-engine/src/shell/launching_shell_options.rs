@@ -11,6 +11,7 @@ use effinterp_proto::{OsDialect, ResourceExpr, ResourceIdentity};
 use crate::builder::{PlanBuilder, ScriptInterpreter};
 use crate::models::BashOptions;
 
+use super::eval::source_search::{BashSourceSearch, BashSourceSetting};
 use super::shell_env::VarEntry;
 
 /// The program that launched this script and its arguments, or None when
@@ -137,20 +138,39 @@ pub(super) fn inherited_set_option(
     listed || launched().unwrap_or(false)
 }
 
-/// Whether the bash that launched this script starts with a `source NAME`
-/// search other than its default: in POSIX mode (`--posix`, `-o posix`, or
-/// `posix` in the inherited `SHELLOPTS`) or with `+O sourcepath`. An option
-/// word Nah cannot read may select either.
-pub(super) fn inherited_source_search_changed(
+/// The states the `source NAME` search of the bash that launched this script
+/// starts in: POSIX mode from `--posix`, `-o posix` or `posix` in the
+/// inherited `SHELLOPTS`, and `sourcepath` from `-O`/`+O sourcepath`. An
+/// option word or `SHELLOPTS` value Nah cannot read may select either.
+pub(super) fn inherited_bash_source_search(
     bash: Option<&BashOptions>,
     vars: &HashMap<String, VarEntry>,
-) -> bool {
-    let listed = bash.is_none_or(BashOptions::imports_shellopts)
-        && environment_lists(vars, "SHELLOPTS", "posix");
-    listed
-        || bash.is_some_and(|options| {
-            options.set_option(None, "posix") || options.shopt("sourcepath") == Some(false)
-        })
+) -> BashSourceSearch {
+    let mut search = BashSourceSearch::default();
+    if bash.is_none_or(BashOptions::imports_shellopts)
+        && let Some(entry) = vars.get("SHELLOPTS")
+    {
+        match entry.value.as_deref() {
+            Some(value) if value.split(':').any(|name| name == "posix") => {
+                search.assign(BashSourceSetting::Posix, Some(true), false);
+            }
+            Some(_) => {}
+            None => search.assign(BashSourceSetting::Posix, Some(true), true),
+        }
+    }
+    if let Some(options) = bash {
+        if let Some(posix) = options.posix_option() {
+            search.assign(BashSourceSetting::Posix, Some(posix), false);
+        }
+        if let Some(sourcepath) = options.shopt("sourcepath") {
+            search.assign(BashSourceSetting::Sourcepath, Some(sourcepath), false);
+        }
+        if options.uncertain {
+            search.assign(BashSourceSetting::Posix, None, true);
+            search.assign(BashSourceSetting::Sourcepath, None, true);
+        }
+    }
+    search
 }
 
 /// Whether the shell reading this script expands aliases before any `shopt`,

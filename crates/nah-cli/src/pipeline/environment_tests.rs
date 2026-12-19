@@ -203,6 +203,8 @@ where
                 },
                 ObservationQuery::CommittedFiles { .. } => ObservationValue::CommittedFiles {
                     paths: Default::default(),
+                    worktree_credential_free: Default::default(),
+                    index_credential_free: Default::default(),
                 },
                 ObservationQuery::GrepNonMatching { .. } => {
                     ObservationValue::GrepNonMatching { paths: Vec::new() }
@@ -471,6 +473,132 @@ fn only_the_converged_environment_round_observes_paths() {
         } if requested == "/"
     )));
     assert!(has_delete(&result, "/"));
+}
+
+#[cfg(unix)]
+#[test]
+fn mismatched_first_round_skips_finalization_and_profile_subplanning() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountingSources {
+        inner: nah_effinterp::DeclaredSourceObservations,
+        reads: AtomicUsize,
+    }
+
+    impl effinterp_engine::SourceResolver for CountingSources {
+        fn resolve(
+            &self,
+            request: effinterp_engine::SourceRequest<'_>,
+        ) -> effinterp_engine::SourceResponse {
+            if request.path.ends_with("helper.sh") {
+                self.reads.fetch_add(1, Ordering::Relaxed);
+            }
+            self.inner.resolve(request)
+        }
+
+        fn siblings(&self, directory: &str) -> Option<Vec<String>> {
+            self.inner.siblings(directory)
+        }
+    }
+
+    impl nah_effinterp::SourceProvider for CountingSources {
+        fn observations(&self) -> Vec<nah_effinterp::SourceObservation> {
+            self.inner.observations()
+        }
+    }
+
+    let sources = CountingSources {
+        inner: nah_effinterp::DeclaredSourceObservations::new(
+            Platform::Linux,
+            AbsolutePath::new(Platform::Linux, "/repo").unwrap(),
+            AbsolutePath::new(Platform::Linux, "/home/test").unwrap(),
+            std::collections::BTreeMap::from([(
+                "/repo/helper.sh".into(),
+                nah_effinterp::DeclaredSource::Contents(b"echo helper\n".to_vec()),
+            )]),
+            std::collections::BTreeMap::new(),
+            std::collections::BTreeMap::new(),
+        ),
+        reads: AtomicUsize::new(0),
+    };
+    let call = input("cp /repo/helper.sh /home/test/.profile; $TOOL ok");
+    let mut reads_at_first_env_observation = None;
+    let mut env_rounds = 0usize;
+    let analysis = super::observed_evidence::build_observed_evidence(
+        nah_effinterp::SelectedInput::Shell(&call),
+        &context(),
+        &budget(),
+        &nah_proto::runtime_protection::SelfProtectionProjection::default(),
+        Some(&sources),
+        &mut |request| {
+            if env_only(request) {
+                env_rounds += 1;
+                if env_rounds == 1 {
+                    reads_at_first_env_observation = Some(sources.reads.load(Ordering::Relaxed));
+                }
+            }
+            Ok(observed(request, |name| match name {
+                "TOOL" => value("echo"),
+                _ => Observed::Ok {
+                    value: EnvObservation::Unset,
+                },
+            }))
+        },
+        &mut None,
+    )
+    .unwrap();
+    assert_eq!(
+        env_rounds, 2,
+        "round 0 discovers TOOL and round 1 converges"
+    );
+    assert_eq!(
+        reads_at_first_env_observation,
+        Some(0),
+        "mismatched round 0 must not run finish/written-profile planning before checking the host"
+    );
+    assert_eq!(
+        sources.reads.load(Ordering::Relaxed),
+        1,
+        "converged round 1 finishes and plans the written profile once"
+    );
+    assert!(!analysis.written_startup.is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn expired_mismatched_round_with_autorun_write_retains_failed_plan() {
+    let call = input("printf '#!/bin/sh\\necho hook\\n' > /repo/.git/hooks/pre-commit; $TOOL ok");
+    let late_budget = budget();
+    let mut failed_plan = None;
+    let refusal = super::observed_evidence::build_observed_evidence(
+        nah_effinterp::SelectedInput::Shell(&call),
+        &context(),
+        &late_budget,
+        &nah_proto::runtime_protection::SelfProtectionProjection::default(),
+        None,
+        &mut |request| {
+            late_budget.expire();
+            Ok(observed(request, |name| match name {
+                "TOOL" => value("echo"),
+                _ => Observed::Ok {
+                    value: EnvObservation::Unset,
+                },
+            }))
+        },
+        &mut failed_plan,
+    )
+    .unwrap_err();
+    assert_eq!(refusal.kind, nah_effinterp::RefusalKind::DeadlineExceeded);
+    let retained = failed_plan.expect(
+        "deadline expiry on a mismatched round with an autorun write must still retain failed_plan",
+    );
+    assert!(
+        retained
+            .effects
+            .iter()
+            .any(|effect| effect.operation.as_str() == "filesystem.write"),
+        "retained failed_plan keeps the walked write effect"
+    );
 }
 
 // The engine's lazy path queries reach the live host, which cannot observe
@@ -847,6 +975,7 @@ fn optional_direct_inputs_preserve_literals_and_typed_refusals() {
         (SourceLanguage::JavaScript, "console.log('ok')"),
         (SourceLanguage::TypeScript, "const x: number = 1;"),
         (SourceLanguage::PowerShell, "Write-Output ok"),
+        (SourceLanguage::Cmd, "echo ok"),
     ] {
         let input = python_input(source);
         let EvidenceAnalysis { evidence, .. } = build_observed_evidence_for_test(
@@ -866,24 +995,27 @@ fn optional_direct_inputs_preserve_literals_and_typed_refusals() {
         );
     }
     let input = python_input("anything");
-    for language in [SourceLanguage::Pwsh, SourceLanguage::Cmd] {
-        let result = build_observed_evidence_for_test(
-            SelectedInput::Source {
-                input: &input,
-                source: "anything",
-                language,
-            },
-            &context(),
-            &budget(),
-            |_| panic!("refuse before observation"),
-        );
-        assert_eq!(result.unwrap_err().kind, RefusalKind::UnsupportedInput);
-    }
+    let result = build_observed_evidence_for_test(
+        SelectedInput::Source {
+            input: &input,
+            source: "anything",
+            language: SourceLanguage::Pwsh,
+        },
+        &context(),
+        &budget(),
+        |_| panic!("refuse before observation"),
+    );
+    assert_eq!(result.unwrap_err().kind, RefusalKind::UnsupportedInput);
     for (tool, fields, kind) in [
-        ("AmpUpload", json!({}), RefusalKind::InvalidInput),
         (
             "Edit",
             json!({"file_path":"/repo/a","edits":[]}),
+            RefusalKind::InvalidInput,
+        ),
+        // A fetch states its URL once, so neither spelling hides the other.
+        (
+            "WebFetch",
+            json!({"url":"https://docs.example.com","urls":["https://other.example"]}),
             RefusalKind::InvalidInput,
         ),
         (

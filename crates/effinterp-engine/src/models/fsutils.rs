@@ -13,7 +13,7 @@ mod sed;
 mod tee;
 mod vim_ex;
 
-pub(crate) use dest_in_dir::dest_in_dir;
+pub(crate) use dest_in_dir::{dest_in_dir, resolve_fs_pattern_in_directory};
 use head_tail::HeadTail;
 pub(super) use listed_glob_members::listed_glob_members;
 use metadata_reads::{LsMetadata, StatMetadata};

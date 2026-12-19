@@ -54,7 +54,8 @@ impl CommandModel for Sed {
     /// names the input, and the files it reads otherwise. In-place editing
     /// writes the files back. GNU's debug trace still prints input to stdout.
     fn causal_bindings(&self, argv: &[Word]) -> Vec<ModelCausalBinding> {
-        let sed = gnu_sed_invocation(argv, false);
+        // Causal bindings have no host to read the program's name with.
+        let sed = gnu_sed_invocation(argv, false, effinterp_proto::OsDialect::Unknown);
         if sed.terminal || sed.in_place && !sed.debug {
             return Vec::new();
         }
@@ -84,8 +85,11 @@ impl CommandModel for Sed {
         if dialect != effinterp_proto::OsDialect::Macos
             || !crate::models::common::system_directory_program(builder, &ctx.argv[0])
         {
-            let reading =
-                gnu_sed_invocation(ctx.argv, ctx.environment_value("POSIXLY_CORRECT").is_some());
+            let reading = gnu_sed_invocation(
+                ctx.argv,
+                ctx.environment_value("POSIXLY_CORRECT").is_some(),
+                ctx.os_dialect(builder),
+            );
             gnu = !reading.terminal;
             readings.push(reading);
         }
@@ -124,7 +128,10 @@ impl CommandModel for Sed {
         for (index, script_file) in script_files {
             if script_file.as_literal().is_some_and(|path| {
                 path == "-"
-                    || crate::models::subprocess::shell_invocation::names_stdin_descriptor(path)
+                    || crate::process_paths::names_stdin_descriptor(
+                        path,
+                        builder.proc_filesystem_here(),
+                    )
             }) {
                 declare_code_input(builder, ctx, model_node, CodeInput::Stdin);
                 continue;

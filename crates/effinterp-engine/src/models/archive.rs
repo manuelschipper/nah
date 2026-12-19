@@ -2,8 +2,10 @@
 
 use crate::models::CommandModel;
 
+mod ar;
 mod cpio_extract;
 mod creation_filters;
+mod debian_package;
 mod ditto;
 mod extraction;
 mod gtar_create;
@@ -11,10 +13,15 @@ mod member_exclusions;
 mod member_selection;
 mod tar;
 
+use ar::Ar;
 pub(super) use cpio_extract::with_cpio_extract;
 pub(super) use creation_filters::apply_creation_filters;
+use debian_package::{Dpkg, DpkgDeb};
 use ditto::Ditto;
-pub(super) use extraction::{emit_whole_archive_extraction, extraction_target};
+pub(super) use extraction::{
+    ExtractionBase, emit_stdin_archive_extraction, emit_whole_archive_extraction,
+    extraction_directory,
+};
 pub(crate) use extraction::{extraction_scope, note_extracted_entries};
 use gtar_create::Gtar;
 pub(super) use member_exclusions::excluded_names;
@@ -73,5 +80,8 @@ pub(super) fn archive_models() -> Vec<Box<dyn CommandModel>> {
         Box::new(Tar(TarDialect::Bsd, ExtractionScope::Descendants)),
         Box::new(Gtar),
         Box::new(Ditto),
+        Box::new(DpkgDeb),
+        Box::new(Dpkg),
+        Box::new(Ar),
     ]
 }

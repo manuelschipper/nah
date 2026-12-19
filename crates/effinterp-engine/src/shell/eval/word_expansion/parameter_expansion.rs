@@ -8,7 +8,7 @@ use crate::shell::bash_variable::{BashShell, assign_startup_bash_default, startu
 use crate::shell::lex::{ParamTransform, Seg, ShellSpan, WordTok};
 use crate::shell::shell_env::ShellEnv;
 use crate::shell::{PendingAssign, SHELL_INTERNAL_VARS, Shell, lex};
-use crate::word::WordPart;
+use crate::word::{Word, WordPart};
 
 use super::super::source_and_eval::note_expanded_assignments;
 use super::pathname_expansion::expand_unquoted_globs;
@@ -50,6 +50,10 @@ impl Shell<'_> {
             resolve_transforms,
         } = mode;
         let positional = name.parse::<u32>().ok();
+        let binding_name = positional
+            .is_none()
+            .then(|| env.reference_target(name))
+            .flatten();
         let is_set = default.as_ref().and_then(|default| {
             self.default_parameter_is_set(builder, env, name, positional, default.colon)
         });
@@ -88,7 +92,7 @@ impl Shell<'_> {
         if uses_binding_value
             && !matches!(transform, Some(ParamTransform::Indirect))
             && !expands_variable
-            && let Some(entry) = env.vars.get(name)
+            && let Some(entry) = binding_name.as_ref().and_then(|name| env.vars.get(name))
         {
             let observed = entry.producers_in_condition(builder, &env.chain_held);
             crate::shell::observed_producers::record_loop_read(
@@ -128,6 +132,173 @@ impl Shell<'_> {
             parts.push(WordPart::Unknown);
             return;
         };
+        let uncertain_binding = (is_set.is_none() && positional.is_none() && transform.is_none())
+            .then(|| binding_name.as_ref().and_then(|name| env.vars.get(name)))
+            .flatten()
+            .filter(|entry| {
+                let conditional_unknown = entry.value.is_none()
+                    && entry.word.is_none()
+                    && entry.conditional_literal.is_none()
+                    && entry.producers_condition.is_some();
+                entry.script_may_set
+                    && (!entry.may.is_empty()
+                        || entry.may_be_unset
+                        || entry.unresolved_default_override
+                        || conditional_unknown)
+            })
+            .map(|entry| {
+                let conditional_unknown = entry.value.is_none()
+                    && entry.word.is_none()
+                    && entry.conditional_literal.is_none()
+                    && entry.producers_condition.is_some();
+                (
+                    entry.may.clone(),
+                    entry.may_be_unset,
+                    entry.unresolved_default_override
+                        || conditional_unknown
+                        || entry.word.as_ref().is_some_and(|word| {
+                            word.finite_alternatives(
+                                self.nest.limits.max_value_cardinality as usize,
+                            )
+                            .map_or_else(
+                                || word.as_literal().is_none(),
+                                |alternatives| {
+                                    alternatives
+                                        .iter()
+                                        .any(|alternative| alternative.as_literal().is_none())
+                                },
+                            )
+                        }),
+                )
+            });
+        if let Some((known_values, may_be_unset, unknown_override)) = uncertain_binding
+            && !default.error
+        {
+            let selects_default = |set: bool| set == default.alternate;
+            let default_needed = known_values
+                .iter()
+                .any(|value| selects_default(!default.colon || !value.is_empty()))
+                || may_be_unset && selects_default(false)
+                || unknown_override;
+            let expanded = (default_needed && default.quoted_literal.is_none())
+                .then(|| {
+                    if default
+                        .word
+                        .match_indices("${")
+                        .nth(MAX_PARAMETER_DEFAULT_MARKERS)
+                        .is_some()
+                    {
+                        self.opaque_boundary(
+                            builder,
+                            BoundaryReason::UNSUPPORTED_SHELL_SYNTAX,
+                            BoundaryClass::Unsupported,
+                            "nested parameter default word exceeds the analysis depth",
+                            tok.span,
+                        );
+                        None
+                    } else {
+                        lex::lex_parameter_word(&default.word, *quoted, tok.span).map(|word| {
+                            self.convert_word(builder, env, &word, expand_variable_patterns, true)
+                        })
+                    }
+                })
+                .flatten();
+            let default_word = if !default_needed {
+                Word::literal("")
+            } else if let Some(literal) = &default.quoted_literal {
+                if *quoted {
+                    Word::literal(literal)
+                } else {
+                    Word::new(vec![WordPart::Unknown])
+                }
+            } else {
+                expanded
+                    .as_ref()
+                    .map(|expanded| expanded.word.clone())
+                    .unwrap_or_else(|| Word::new(vec![WordPart::Unknown]))
+            };
+            let mut alternatives = Vec::new();
+            for value in known_values {
+                let set = !default.colon || !value.is_empty();
+                let word = if selects_default(set) {
+                    default_word.clone()
+                } else if default.alternate {
+                    Word::literal("")
+                } else {
+                    Word::literal(value)
+                };
+                Word::push_alternative(&mut alternatives, word);
+            }
+            if may_be_unset {
+                let word = if selects_default(false) {
+                    default_word.clone()
+                } else {
+                    Word::literal("")
+                };
+                Word::push_alternative(&mut alternatives, word);
+            }
+            if unknown_override {
+                Word::push_alternative(&mut alternatives, default_word);
+                Word::push_alternative(&mut alternatives, Word::new(vec![WordPart::Unknown]));
+            }
+            let result = if alternatives.len() == 1 {
+                alternatives.pop().unwrap()
+            } else {
+                Word::new(vec![WordPart::Union(alternatives)])
+            };
+            if let Some(expanded) = expanded {
+                pending_assigns.extend(expanded.pending_assigns);
+                assign_nodes.extend(expanded.assign_nodes);
+                producers.extend(expanded.producers);
+            }
+            if default.assign {
+                pending_assigns.push(PendingAssign {
+                    name: name.clone(),
+                    word: result.clone(),
+                    span: tok.span,
+                });
+            }
+            if tok.segs.len() == 1 {
+                alts.extend(
+                    result
+                        .finite_alternatives(self.nest.limits.max_value_cardinality as usize)
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|word| {
+                            word.as_literal()
+                                .filter(|value| !value.is_empty())
+                                .map(str::to_string)
+                        }),
+                );
+                *unresolved_default_override |= unknown_override;
+            }
+            let mut value = result.parts;
+            if expand_variable_patterns && !quoted {
+                let mixed_whitespace = Word::new(value.clone())
+                    .finite_alternatives(self.nest.limits.max_value_cardinality as usize)
+                    .is_some_and(|alternatives| {
+                        alternatives.iter().any(|alternative| {
+                            alternative.parts.iter().any(|part| {
+                                matches!(part, WordPart::Literal(text)
+                                    if text.contains([' ', '\t', '\n']))
+                            })
+                        })
+                    });
+                if mixed_whitespace {
+                    self.opaque_boundary(
+                        builder,
+                        BoundaryReason::UNSUPPORTED_SHELL_SYNTAX,
+                        BoundaryClass::Unsupported,
+                        "field splitting in a mixed unquoted expansion",
+                        tok.span,
+                    );
+                }
+                expand_unquoted_globs(&mut value, false, self.nest.path_platform);
+                unquoted_expansions.push(parts.len()..parts.len() + value.len());
+            }
+            parts.extend(value);
+            return;
+        }
         if is_set == Some(default.alternate) && !default.error {
             if let Some(literal) = &default.quoted_literal {
                 // A lone unquoted expansion goes through the argv splitter,
@@ -164,7 +335,7 @@ impl Shell<'_> {
             if default.assign && positional.is_none() {
                 pending_assigns.push(PendingAssign {
                     name: name.clone(),
-                    value: expanded.word.as_literal().map(str::to_string),
+                    word: expanded.word.clone(),
                     span: tok.span,
                 });
             }
@@ -183,11 +354,11 @@ impl Shell<'_> {
         if is_set == Some(true) && !default.alternate {
             let mut value = if let Some(index) = positional {
                 let argument = if index == 0 {
-                    env.argv0.as_deref()
+                    env.argv0.as_deref().map(std::borrow::Cow::Borrowed)
                 } else {
                     env.positional
                         .as_ref()
-                        .and_then(|args| args.get(index as usize - 1))
+                        .and_then(|args| args.argument(index as usize - 1))
                 };
                 let Some(argument) = argument else {
                     parts.push(WordPart::Unknown);
@@ -223,7 +394,7 @@ impl Shell<'_> {
                         tok.span,
                     );
                 }
-                expand_unquoted_globs(&mut value, false);
+                expand_unquoted_globs(&mut value, false, self.nest.path_platform);
                 unquoted_expansions.push(parts.len()..parts.len() + value.len());
             }
             parts.extend(value);
@@ -392,17 +563,18 @@ impl Shell<'_> {
         colon: bool,
     ) -> Option<bool> {
         if let Some(index) = positional {
-            let argument = if index == 0 {
-                env.argv0.as_deref().map(Some)
-            } else {
-                env.positional
-                    .as_ref()
-                    .map(|args| args.get(index as usize - 1))
-            };
-            return match argument? {
-                None => Some(false),
-                Some(_) if !colon => Some(true),
-                Some(argument) => argument.word.as_literal().map(|value| !value.is_empty()),
+            return match index {
+                0 if !colon => env.argv0.as_ref().map(|_| true),
+                0 => env
+                    .argv0
+                    .as_ref()?
+                    .word
+                    .as_literal()
+                    .map(|value| !value.is_empty()),
+                index => env
+                    .positional
+                    .as_ref()?
+                    .argument_is_set(index as usize - 1, colon),
             };
         }
         let name = env.reference_target(name)?;
@@ -449,15 +621,11 @@ impl Shell<'_> {
         positional: Option<u32>,
     ) -> Option<String> {
         if let Some(index) = positional {
-            return match index {
-                0 => env.argv0.as_ref().and_then(|arg| arg.word.as_literal()),
-                index => env
-                    .positional
-                    .as_ref()?
-                    .get(index as usize - 1)
-                    .and_then(|arg| arg.word.as_literal()),
-            }
-            .map(str::to_string);
+            let arg = match index {
+                0 => std::borrow::Cow::Borrowed(env.argv0.as_deref()?),
+                index => env.positional.as_ref()?.argument(index as usize - 1)?,
+            };
+            return arg.word.as_literal().map(str::to_string);
         }
         if self.names_script_source(env, name) {
             return env
@@ -520,6 +688,26 @@ impl Shell<'_> {
                 .is_some_and(|context| context.env_unset.contains(name))
     }
 
+    /// Whether `name` is set, where the script itself established it: an
+    /// `unset` or an assignment of a value on every path to here. A name
+    /// only the host environment shows is not decided, since the agent's
+    /// shell may hold a variable the host does not.
+    pub(in crate::shell) fn script_established_set(
+        &self,
+        env: &ShellEnv,
+        name: &str,
+    ) -> Option<bool> {
+        let target = env.reference_target(name)?;
+        let by_script = env.unset.contains(target.as_str())
+            || env
+                .vars
+                .get(target.as_str())
+                .is_some_and(|entry| entry.script_set);
+        by_script
+            .then(|| self.parameter_is_set(env, name, None, false))
+            .flatten()
+    }
+
     /// An unknown shell value gives `None`. The colon form also requires a non-empty value.
     pub(in crate::shell::eval) fn parameter_is_set(
         &self,
@@ -533,10 +721,14 @@ impl Shell<'_> {
         if let Some(index) = positional {
             let argument = match index {
                 0 => env.argv0.as_deref().map(Some),
-                index => env
-                    .positional
-                    .as_ref()
-                    .map(|pos| pos.get(index as usize - 1)),
+                index => {
+                    let args = env.positional.as_ref()?;
+                    let index = index as usize - 1;
+                    let Some(definite) = args.definite() else {
+                        return args.argument_is_set(index, colon);
+                    };
+                    Some(definite.get(index))
+                }
             };
             return match argument? {
                 Some(argument) => Some(!colon || argument.word.as_literal() != Some("")),

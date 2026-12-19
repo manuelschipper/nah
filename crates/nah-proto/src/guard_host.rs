@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 
 use crate::ctx::{AbsolutePath, Platform};
 use crate::effects::{CallId, Domain, EffectResource, Reach};
+use crate::labels::hidden_characters::HiddenCharacterFinding;
 use effinterp_proto::{Bindings, ExecutionNodeRef};
 
 /// One host path a plan effect reaches, as the bridge labeled it.
@@ -24,6 +25,9 @@ pub struct ReachedHostPath<'a> {
     /// a link the walk never reached may lead anywhere. Empty for any other
     /// selection.
     pub linked_readings: Option<Vec<LinkedReading>>,
+    /// The observed pattern matches files and takes each matched entry
+    /// whole, so a nonrecursive delete or overwrite empties the folder.
+    pub matched_entries_taken_whole: bool,
 }
 
 /// One reading of a delete's pattern through a directory link
@@ -103,7 +107,9 @@ pub trait GuardHostFacts {
     /// The effect's target has an identified resource kind.
     fn target_identified(&self, effect: usize) -> bool;
     /// The model that planned the effect is trusted to be the program its
-    /// call runs. The bridge records a refusal as a coverage gap on the call.
+    /// call runs, in every domain. The bridge records a refusal as a coverage
+    /// gap on the call. Excuse checks only: a danger holds whatever path named
+    /// the program, and every excuse that needs the program itself refuses.
     fn model_identity_established(&self, effect: usize) -> bool;
     /// The shell proves that this capture is used only locally, or, when
     /// `header` is true, only locally and in a modeled authentication header.
@@ -133,16 +139,24 @@ pub trait GuardHostFacts {
     /// The effect is a Git staging read (`git add`, a commit's `-a` or
     /// pathspecs, a stash), or the file read of one, that takes only
     /// environment files the `HEAD` commit of their repository already
-    /// holds and that no earlier step of the call writes. The change goes
-    /// where Git already keeps the file's earlier content.
+    /// holds, whose observed working copy adds no literal credential
+    /// assignment to that commit, and that no earlier step of the call
+    /// writes. The change goes where Git already keeps the file's earlier
+    /// content. Excuse check: an unread change, or one by a program whose
+    /// identity is not established (`model_identity_established`), gets no
+    /// excuse.
     fn stages_only_committed_environment_files(&self, effect: usize) -> bool;
     /// The files the call's Git staging selections take that the `HEAD`
     /// commit of their repository holds, as absolute paths
     /// (`ObservationValue::CommittedFiles`). Empty when none is observed.
     fn head_committed_files(&self) -> Vec<String>;
-    /// The root call's command text holds characters that make the operator's
-    /// display of it differ from what runs (`EffectCall::hidden_characters`).
-    fn command_has_hidden_characters(&self) -> bool;
+    /// Of `head_committed_files`, the environment files whose observed
+    /// working copy adds no literal credential assignment to that commit.
+    fn worktree_credential_free_committed_files(&self) -> Vec<String>;
+    /// The characters in the root call's command text that make the
+    /// operator's display of it differ from what runs, and where each lies
+    /// (`EffectCall::hidden_characters`). Empty when it holds none.
+    fn command_hidden_characters(&self) -> Vec<HiddenCharacterFinding>;
     /// The call's command or source text, or content it writes, holds the
     /// exact value of a catalogued credential variable that the hook's
     /// environment holds, at least 16 characters long.
@@ -160,12 +174,14 @@ pub trait GuardHostFacts {
     /// deleted paths, and in a project no Git repository holds lossless only
     /// for folders tools rebuild or paths observed missing that nothing
     /// before it fills. False whenever
-    /// that is not established, and for startup code, which runs later.
+    /// that is not established, for a program whose identity is not
+    /// (`model_identity_established`), and for startup code, which runs later.
     fn git_discard_loses_nothing(&self, effect: usize) -> bool;
     /// The observation establishes that the Git history rewrite the effect
     /// requests leaves every commit it replaces in the reach of a ref or a
     /// reflog, and nothing else in the invocation could take one out of it.
-    /// False whenever that is not established.
+    /// False whenever that is not established, and for a program whose
+    /// identity is not (`model_identity_established`).
     fn git_rewrite_loses_nothing(&self, effect: usize) -> bool;
     /// What the observation establishes the Git discard, stash drop, ref
     /// delete or recursive project delete the effect requests loses:
@@ -174,8 +190,10 @@ pub trait GuardHostFacts {
     /// rewrite among them, and for startup code.
     fn git_discard_loss(&self, effect: usize) -> DiscardLoss;
     /// For a recursive delete on this host of paths inside the call's
-    /// project, the project and what it deletes there; `None` for any other
-    /// effect, and for one Nah did not observe inside the project.
+    /// project, the project and what it deletes there other than output
+    /// tools rebuild; `None` for any other effect, for one Nah did not
+    /// observe inside the project, and for one that deletes only rebuilt
+    /// output.
     /// `git_discard_loses_nothing` answers whether it loses anything.
     fn project_delete(&self, effect: usize) -> Option<ProjectDelete>;
     /// An ordinary recursive search discloses no selected environment
@@ -188,6 +206,17 @@ pub trait GuardHostFacts {
     /// discloses nothing. False whenever that is not established, and for
     /// startup code, which runs later.
     fn reads_missing_file(&self, effect: usize) -> bool;
+    /// The effect opens a file some listing of the call named, the plan does
+    /// not say which, and the names may include Nah's signing key
+    /// (`find ~/.nah -type f | xargs cat`).
+    fn reads_listed_signing_key(&self, effect: usize) -> bool;
+    /// The effect is a literal read-back: it reads one host file that the
+    /// call's own script has just written whole from the request's literal
+    /// text, after that write succeeded or over a file observed missing, and
+    /// nothing else the invocation does may change the file first. The read
+    /// discloses only text the request already shows. False whenever that is
+    /// not established, and for startup code, which runs later.
+    fn reads_back_literal_write(&self, effect: usize) -> bool;
     /// The effect writes one private key file the observation found
     /// missing, and nothing else the invocation does may put anything there
     /// first, so the write creates the key and replaces none. False whenever
@@ -199,27 +228,25 @@ pub trait GuardHostFacts {
     /// file, which a recursive delete removes alone, and the invocation
     /// cannot put pre-existing work where the delete reaches.
     fn deletes_missing_tree(&self, effect: usize) -> bool;
-    /// The effect deletes, truncates or overwrites a glob without recursing
-    /// (an `rmdir` removes no file), and the complete listing of the glob's
-    /// bound shows it matching at least one file and no entry holding a file
-    /// below it, so it takes each entry whole and empties the bound, as a
-    /// recursive delete would: `rm -f ~/Documents/*` empties a `Documents`
-    /// that holds only files, and an empty or missing one loses nothing.
-    fn takes_matched_entries_whole(&self, effect: usize) -> bool;
     /// The move's named source is an observed regular file and no other
     /// operation can change its type before the move.
     fn moves_observed_regular_file(&self, effect: usize) -> bool;
     /// This delete takes only output from a clone this call made at a
     /// previously absent destination, or the move renames its Git directory.
     fn removes_fresh_clone_output(&self, effect: usize) -> bool;
+    /// This delete takes only a direct entry of a recursive copy this call
+    /// made into a staging folder it reset, which was missing at call start,
+    /// and the copy's source keeps a real directory of the same name.
+    fn removes_fresh_copy_entry(&self, effect: usize) -> bool;
     /// A recursive delete confined to an ignored, untracked build directory
     /// that holds no nested repository or work moved there by the invocation.
     fn deletes_ignored_build_output(&self, effect: usize) -> bool;
     /// The effect is a permission or ownership change that locks nobody out
     /// of what they own: a chmod whose mode leaves the owner's read and write
     /// on every entry it changes and the owner's search on every directory,
-    /// or a chown to the observed invoking user. False for any other effect
-    /// and whenever that is not established.
+    /// or a chown to the observed invoking user. False for any other effect,
+    /// whenever that is not established, and for a program whose identity is
+    /// not (`model_identity_established`).
     fn permission_change_keeps_owner_access(&self, effect: usize) -> bool;
     /// The effect's concrete target is a path the host observed as a
     /// directory, or as a link to one. False whenever that is not observed.
@@ -254,7 +281,8 @@ pub struct ProjectDelete {
     pub git: bool,
     /// The deleted paths, absolute, as the host resolved them: each named
     /// entry, a link as the link itself, and for a pattern the folder its
-    /// literal start names, which holds everything it can select.
+    /// literal start names, which holds everything it can select. Output
+    /// tools rebuild is left out.
     pub paths: Vec<String>,
 }
 
@@ -274,6 +302,8 @@ pub struct ShippedGuardGap {
 pub struct ShippedGuardMatches {
     /// In evaluation order.
     pub matched: Vec<MatchedPart>,
+    /// The `self` rules whose query matched. They block in every mode.
+    pub self_rules: Vec<crate::labels::SelfRule>,
     pub gaps: Vec<ShippedGuardGap>,
     /// Rules with a part that matched nothing within the work it was
     /// allowed, by rule ID. Its silence is no evidence of absence, and it
@@ -296,6 +326,9 @@ pub struct MatchedPart {
     pub part: usize,
     /// The reason when the match calls for another text than the part's own.
     pub reason: Option<String>,
+    /// What the rule found that a reader needs even where another rule
+    /// leads the block message (`GuardContribution::with_finding`).
+    pub finding: Option<String>,
 }
 
 impl ShippedGuardMatches {
@@ -303,4 +336,34 @@ impl ShippedGuardMatches {
     pub fn matched(&self, rule: &str) -> bool {
         self.matched.iter().any(|part| part.rule == rule)
     }
+}
+
+/// Whether `boundary` is the one a git command whose pathspec Nah cannot read
+/// as a plain path states beside `effect`, the discard of that pathspec: its
+/// arguments are unrecognized, it concerns Git alone, the effect's repository
+/// and the words it was found in. Git itself matches such a pathspec when Nah
+/// observes what it reaches.
+/// Reads only the discard's own boundary, for danger and excuse checks alike.
+pub fn boundary_names_git_pathspec(
+    boundary: &effinterp_proto::Boundary,
+    effect: &effinterp_proto::Effect,
+) -> bool {
+    use effinterp_proto::{BoundaryReason, ResourceExpr, ResourceIdentity};
+    let repository = |resource: &ResourceExpr| match resource {
+        ResourceExpr::Concrete {
+            identity:
+                ResourceIdentity::GitRepository {
+                    worktree, git_dir, ..
+                },
+        } => Some((worktree.clone(), git_dir.clone())),
+        _ => None,
+    };
+    boundary.reason == BoundaryReason::UNRECOGNIZED_ARGUMENTS
+        && matches!(&boundary.domains[..], [domain] if domain.0 == "git")
+        && !boundary.provenance.is_empty()
+        && boundary
+            .provenance
+            .iter()
+            .all(|node| effect.provenance.contains(node))
+        && boundary.affected_resource.as_ref().and_then(repository) == repository(&effect.resource)
 }

@@ -56,8 +56,12 @@ pub(super) fn resolve_tar_archive_endpoint(
     force_local: bool,
     unknown: &mut Vec<(u32, String)>,
 ) -> TarArchiveEndpoint {
-    // Without `--file`, GNU tar takes the archive from TAPE before falling
-    // back to a compiled-in default device.
+    // Without `--file`, tar takes the archive from TAPE before falling back
+    // to a compiled default. Common builds set it to standard input (GNU
+    // tar's DEFAULT_ARCHIVE is usually `-`; bsdtar reads stdin unless TAPE
+    // is set), so an extraction reads standard input as a possible archive
+    // (`extract.rs`, `value_flow.rs`'s ExtractStdoutDefaultArchive); the
+    // build's choice and an unread TAPE stay a boundary.
     if archive.is_none() {
         tar_environment_read(builder, ctx, model_node, "TAPE");
         match ctx.environment_value("TAPE") {
@@ -66,7 +70,9 @@ pub(super) fn resolve_tar_archive_endpoint(
             }
             _ => unknown.push((
                 0,
-                "tar archive selected by TAPE or a compiled default is unmodeled".into(),
+                "tar archive selected by TAPE or a compiled default is unmodeled: \
+                 standard input is read as a possible archive"
+                    .into(),
             )),
         }
     }

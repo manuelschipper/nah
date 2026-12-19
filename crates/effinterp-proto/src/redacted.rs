@@ -45,7 +45,9 @@ pub use resource_scope::{RedactedResourceScope, RedactedScopeEvidence};
 pub use resource_shape::ResourceShape;
 pub use subject::{RedactedSubject, RedactedSubjectKind};
 
-pub const REDACTED_SCHEMA_V1: &str = "effinterp/plan-redacted/v1";
+/// Schema identifier of a redacted plan, versioned with the plan schema
+/// (`SCHEMA_V2`).
+pub const REDACTED_SCHEMA_V2: &str = "effinterp/plan-redacted/v2";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -67,7 +69,7 @@ pub struct RedactedPlan {
 impl RedactedPlan {
     fn from(value: &Plan) -> Self {
         Self {
-            schema: REDACTED_SCHEMA_V1.to_string(),
+            schema: REDACTED_SCHEMA_V2.to_string(),
             subject: RedactedSubject::from(&value.subject),
             analysis: value.analysis.clone(),
             effects: value.effects.iter().map(RedactedEffect::from).collect(),

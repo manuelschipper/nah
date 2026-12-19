@@ -144,15 +144,24 @@ pub(super) fn wire_pipeline_edges(
             }
         }
         for (spec, stage) in stages.iter().zip(stage_ids) {
-            if !echo_printf_writes_stdout(spec) {
+            if !echo_printf_writes_stdout(builder, spec) {
                 continue;
             }
             let Some(stage) = stage else {
                 continue;
             };
             for producer in spec.argument_producers.iter().skip(1).flatten() {
+                let execution = spec
+                    .execution
+                    .unwrap_or_else(|| builder.current_execution());
+                let assurance =
+                    if builder.environment_value_producer_crosses_execution(producer, execution) {
+                        CausalAssurance::Exact
+                    } else {
+                        CausalAssurance::Conservative
+                    };
                 builder.pending_flow_edge(Flow {
-                    assurance: effinterp_proto::CausalAssurance::Conservative,
+                    assurance,
                     from: producer.clone(),
                     to: FlowRef {
                         stage: *stage,
@@ -171,7 +180,8 @@ pub(super) fn wire_pipeline_edges(
         if spec.execution.is_some()
             || fd_tables[index].get(&Descriptor::Number(1))
                 != Some(&DescriptorDestination::External(Descriptor::Number(1)))
-            || !(environment_stdout_stage(builder, spec) || echo_printf_has_producers(spec))
+            || !(environment_stdout_stage(builder, spec)
+                || echo_printf_has_producers(builder, spec))
         {
             continue;
         }
@@ -191,7 +201,11 @@ pub(super) fn wire_pipeline_edges(
         };
         let Some(to) = owner else { continue };
         let edge = Flow {
-            assurance: effinterp_proto::CausalAssurance::Conservative,
+            assurance: if echo_printf_has_producers(builder, spec) {
+                CausalAssurance::Exact
+            } else {
+                CausalAssurance::Conservative
+            },
             from: FlowRef {
                 stage: from,
                 port: Port::Stdout,

@@ -4,6 +4,7 @@ use nah_proto::observation::{
 };
 
 use super::DiscardState;
+use nah_proto::labels::lexical_path::same_slash_path_spelling;
 
 /// The pathspec magic a deleted path is handed to Git with.
 const DELETED_PATH_MAGIC: &str = ":(literal,icase)";
@@ -26,13 +27,25 @@ pub(in crate::bridge) fn judged_deleted_paths(
     plan: &effinterp_proto::Plan,
     effect: &effinterp_proto::Effect,
 ) -> Vec<String> {
-    recursive_delete_state(plan, effect).map_or_else(Vec::new, |state| {
-        state
-            .pathspecs
-            .iter()
-            .map(|pathspec| deleted_path(pathspec).to_owned())
-            .collect()
-    })
+    judged_deleted_paths_from_parts(&plan.effects, &plan.execution_graph.nodes, effect)
+}
+
+/// Same as [`judged_deleted_paths`], over pre-finalization plan slices.
+pub(in crate::bridge) fn judged_deleted_paths_from_parts(
+    effects: &[effinterp_proto::Effect],
+    execution_nodes: &[effinterp_proto::ExecutionNode],
+    effect: &effinterp_proto::Effect,
+) -> Vec<String> {
+    recursive_delete_state_from_parts(effects, execution_nodes, effect).map_or_else(
+        Vec::new,
+        |state| {
+            state
+                .pathspecs
+                .iter()
+                .map(|pathspec| deleted_path(pathspec).to_owned())
+                .collect()
+        },
+    )
 }
 
 /// The nearest rebuildable directory in a normalized path, including the
@@ -113,12 +126,20 @@ pub(super) fn recursive_delete_state<'a>(
     plan: &'a effinterp_proto::Plan,
     effect: &'a effinterp_proto::Effect,
 ) -> Option<DiscardState<'a>> {
+    recursive_delete_state_from_parts(&plan.effects, &plan.execution_graph.nodes, effect)
+}
+
+fn recursive_delete_state_from_parts<'a>(
+    effects: &'a [effinterp_proto::Effect],
+    execution_nodes: &'a [effinterp_proto::ExecutionNode],
+    effect: &'a effinterp_proto::Effect,
+) -> Option<DiscardState<'a>> {
     use effinterp_proto::{AttrValue, ResourceExpr, ResourceIdentity, ResourcePattern};
     let flag = |name| effect.attributes.get(name) == Some(&AttrValue::Bool(true));
     let tracked_only = flag("tracked_only");
     if unforced_git_rm(effect)
         || tracked_only
-            && plan.effects.iter().any(|other| {
+            && effects.iter().any(|other| {
                 other.execution == effect.execution
                     && other.operation.as_str() == "git.worktree_discard"
                     && other.attributes.get("discard_mode") == Some(&AttrValue::String("rm".into()))
@@ -128,15 +149,15 @@ pub(super) fn recursive_delete_state<'a>(
     }
     if !effect.realm.is_host()
         || effect.attributes.get("recursive") != Some(&AttrValue::Bool(true))
-            && !crate::observation_request::subtree_reached_whole(plan, effect)
+            && !crate::observation_request::subtree_reached_whole_in_effects(effects, effect)
     {
         return None;
     }
-    // A Unix path, or a Windows one with its drive.
-    let absolute = |path: &str| path.starts_with('/') || path.get(1..3) == Some(":\\");
-    let directory = match plan
-        .execution_graph
-        .nodes
+    // A Unix path, or a Windows one with its drive, which the plan spells
+    // `C:/...` and a host `C:\...`.
+    let absolute =
+        |path: &str| path.starts_with('/') || matches!(path.get(1..3), Some(":\\" | ":/"));
+    let directory = match execution_nodes
         .get(effect.execution.0 as usize)?
         .cwd
         .as_ref()?
@@ -209,6 +230,7 @@ pub(super) fn recursive_delete_state<'a>(
 pub(in crate::bridge) fn observed_nested_repository(
     observation: &Observation,
     target: &str,
+    platform: nah_proto::ctx::Platform,
 ) -> Option<NestedRepositoryObservation> {
     observation
         .facts()
@@ -219,8 +241,10 @@ pub(in crate::bridge) fn observed_nested_repository(
                 ObservationValue::NestedRepository {
                     observed: Observed::Ok { value },
                 },
-            ) if requested == target
-                || resolved_directory(observation, requested) == Some(target) =>
+            ) if same_slash_path_spelling(requested, target, platform)
+                || resolved_directory(observation, requested, platform).is_some_and(
+                    |resolved| same_slash_path_spelling(resolved, target, platform),
+                ) =>
             {
                 Some(*value)
             }
@@ -232,7 +256,11 @@ pub(in crate::bridge) fn observed_nested_repository(
 /// under any key: None for a link, which a delete takes as the link and
 /// whose target it names no folder by, and for a path the host did not
 /// resolve to a directory.
-fn resolved_directory<'o>(observation: &'o Observation, requested: &str) -> Option<&'o str> {
+fn resolved_directory<'o>(
+    observation: &'o Observation,
+    requested: &str,
+    platform: nah_proto::ctx::Platform,
+) -> Option<&'o str> {
     observation
         .facts()
         .iter()
@@ -244,7 +272,9 @@ fn resolved_directory<'o>(observation: &'o Observation, requested: &str) -> Opti
                 ObservationValue::Path {
                     observed: Observed::Ok { value },
                 },
-            ) if asked == requested && value.kind() == PathKind::Directory => {
+            ) if same_slash_path_spelling(asked, requested, platform)
+                && value.kind() == PathKind::Directory =>
+            {
                 value.realpath().map(|path| path.as_str())
             }
             _ => None,

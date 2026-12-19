@@ -7,6 +7,7 @@ use effinterp_proto::{
 
 use super::container_options::scan_container_operand_options;
 use super::container_storage::{parse_container_storage, project_bind_mount_effects};
+use super::daemon_transport::DaemonTransport;
 use super::{DOMAINS, container_runtime, emit_container_effect};
 use crate::builder::PlanBuilder;
 use crate::models::InvocationCtx;
@@ -35,6 +36,7 @@ pub(super) fn model_container_exec(
     model_node: ProvenanceRef,
     start: usize,
     compose: bool,
+    transport: DaemonTransport,
 ) {
     let ContainerExecContext {
         operand_index: i,
@@ -90,6 +92,7 @@ pub(super) fn model_container_exec(
         environment_sources,
         latest,
         stdin_attached,
+        transport,
     );
 }
 
@@ -100,6 +103,7 @@ pub(super) fn model_container_run(
     model_node: ProvenanceRef,
     start: usize,
     mode: ContainerRunMode,
+    transport: DaemonTransport,
 ) {
     // Volume mounts expose host paths into the container.
     let spec = if mode == ContainerRunMode::Compose {
@@ -120,6 +124,11 @@ pub(super) fn model_container_run(
     let mut environment_sources = BTreeMap::new();
     let mut entrypoint = None;
     let mut attributes = Attrs::new();
+    // Only a positive `--pids-limit` bounds the container's processes: -1
+    // and 0 mean no limit. Without one the daemon's default applies, which
+    // the analysis does not read (Docker's is none; Podman's
+    // `containers.conf` may set one), so the container counts as unbounded.
+    let mut pids_limited = false;
     for flag in scanned.flags {
         if flag.name == "--privileged" {
             attributes.insert("privileged".to_string(), AttrValue::Bool(true));
@@ -213,6 +222,12 @@ pub(super) fn model_container_run(
             }
             "--entrypoint" => {
                 entrypoint = (value.as_literal() != Some("")).then_some((index as usize, value))
+            }
+            "--pids-limit" => {
+                pids_limited = value
+                    .as_literal()
+                    .and_then(|limit| limit.parse::<i64>().ok())
+                    .is_some_and(|limit| limit > 0);
             }
             option => record_container_value_attribute(&mut attributes, option, &value),
         }
@@ -316,6 +331,9 @@ pub(super) fn model_container_run(
                         .argv_provenance(Some(argv_provenance.as_slice()))
                         .kind(ExecutionEdgeKind::ContainerRealm)
                         .realm(realm.clone())
+                        .process_table(
+                            transport.process_table(builder.current_process_table(), pids_limited),
+                        )
                         .mounts(storage.clone())
                         .environment(
                             environment,
@@ -350,6 +368,7 @@ fn exec_in_container(
     environment_sources: BTreeMap<String, u32>,
     latest: bool,
     stdin_attached: bool,
+    transport: DaemonTransport,
 ) {
     // The command after the container runs inside it: its effects belong
     // to the container's realm, not the host.
@@ -408,6 +427,9 @@ fn exec_in_container(
                 .argv_provenance(Some(argv_provenance.as_slice()))
                 .kind(ExecutionEdgeKind::ContainerRealm)
                 .realm(realm)
+                // The container's limits were set when it was created,
+                // which this invocation does not show.
+                .process_table(transport.process_table(builder.current_process_table(), false))
                 .mounts(Vec::new())
                 .environment(environment, environment_nodes, Default::default()),
                 &transition_provenance,

@@ -21,8 +21,10 @@ mod unresolved_tree_delete;
 pub(crate) use filesystem_block_reasons::{
     describes_every_filesystem_effect, filesystem_effects_reason,
 };
+pub(crate) use filesystem_queries::unbounded_created_link_clause;
 pub use host_path_reach::{HostRule, ReachEndpoint, ReachedPath};
 pub(crate) use protected_tree_changes::PROJECT_DELETE_HOST_RULE;
+pub(crate) use startup_changes::startup_registry_entry_qualifies;
 pub(crate) use unresolved_tree_delete::{
     delete_target_from_previous_directory, delete_target_from_program_output,
     unresolved_tree_delete,
@@ -33,6 +35,7 @@ pub(crate) fn filesystem_guard_definitions() -> Vec<GuardDefinition> {
     vec![
         host_integrity::auth_files_modify(),
         protected_tree_changes::system_files_modify(),
+        protected_tree_changes::system_files_modify_unbounded_created_link(),
         protected_tree_changes::home_folder_modify(),
         protected_tree_changes::outside_workspace_delete_known_path(),
         protected_tree_changes::outside_home_delete(),

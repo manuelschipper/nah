@@ -14,7 +14,10 @@ use std::path::Path;
 /// a file staged but never committed are in the index with no commit
 /// behind them, and staging them puts a new file in the repository. A
 /// selection asked from a subdirectory names files from the top of the
-/// work tree.
+/// work tree. Of the committed files, a working copy or an index entry is
+/// credential free only when it adds no credential to the `HEAD` blob, each
+/// judged on its own: a credential staged and then edited out of the
+/// working copy stays in the index, which a stash saves.
 #[test]
 fn committed_files_are_those_head_holds() {
     let temp = tempfile::tempdir().unwrap();
@@ -36,6 +39,14 @@ fn committed_files_are_those_head_holds() {
     ] {
         fs::write(repo.join(file), "PORT=3001\n").unwrap();
     }
+    fs::write(
+        repo.join("sub/.env"),
+        "PORT=3001\nOPENAI_API_KEY=sk-fixture-value\n",
+    )
+    .unwrap();
+    fs::write(repo.join(".env"), "PORT=3001\nGITHUB_TOKEN=ghp_fixture\n").unwrap();
+    git(&["add", ".env"]);
+    fs::write(repo.join(".env"), "PORT=3001\n").unwrap();
     git(&["add", "-N", ".env.local"]);
     git(&["add", ".env.production"]);
     fs::write(repo.join(".env.production"), "PORT=3002\n").unwrap();
@@ -73,12 +84,23 @@ fn committed_files_are_those_head_holds() {
         })
         .collect::<Vec<_>>();
     let committed = committed_staged_files(&facts, Path::new("git"), wait);
-    assert_eq!(
-        committed
+    let names = |paths: &std::collections::BTreeSet<nah_proto::ctx::AbsolutePath>| {
+        paths
             .iter()
-            .map(|path| path.as_str())
-            .collect::<Vec<_>>(),
+            .map(|path| path.as_str().to_owned())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        names(&committed.paths),
         [".env", "sub/.env"].map(|file| format!("{}/{file}", canonical(&repo))),
+    );
+    assert_eq!(
+        names(&committed.worktree_credential_free),
+        [format!("{}/.env", canonical(&repo))],
+    );
+    assert_eq!(
+        names(&committed.index_credential_free),
+        [format!("{}/sub/.env", canonical(&repo))],
     );
     // A second selection of the same files through different metadata must
     // not borrow the first repository's HEAD as its committed-files proof.
@@ -116,5 +138,10 @@ fn committed_files_are_those_head_holds() {
         )
         .unwrap(),
     );
-    assert!(committed_staged_files(&facts, Path::new("git"), wait).is_empty());
+    let committed = committed_staged_files(&facts, Path::new("git"), wait);
+    assert!(
+        committed.paths.is_empty()
+            && committed.worktree_credential_free.is_empty()
+            && committed.index_credential_free.is_empty()
+    );
 }

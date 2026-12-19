@@ -1,15 +1,17 @@
 //! Runtime bindings and callee identity for Node.js, Deno, and Bun.
 
-use effinterp_proto::ResourceExpr;
-use oxc_ast::ast::Expression;
+use effinterp_proto::{HostContext, JavaScriptRuntime, ResourceExpr};
+use oxc_ast::ast::{Expression, IdentifierReference};
 
+use crate::builder::PlanBuilder;
 use crate::js::expression_values::unparen;
 use crate::js::resolve::{self, JsModuleCall};
 use crate::js::walker::JsWalker;
 use crate::value::unresolved_resource;
 
 /// The JavaScript runtime executing a program, from the command that launched
-/// it. Deno and Bun expose their own globals; Deno has no `require`.
+/// it or the host's stated runtime. Deno and Bun expose their own globals;
+/// Deno has no `require`.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(in crate::js) enum JsRuntime {
     Node,
@@ -18,8 +20,24 @@ pub(in crate::js) enum JsRuntime {
 }
 
 impl JsRuntime {
+    /// The runtime running the current execution: the host's stated runtime
+    /// for source the analyzed subject runs itself (OpenCode Code Mode runs
+    /// its script with Bun's globals), else the program that launched it.
+    pub(in crate::js) fn of_current_execution(
+        builder: &PlanBuilder,
+        context: Option<&HostContext>,
+    ) -> Self {
+        if builder.runs_in_root_process() {
+            return match context.map(|context| context.javascript_runtime) {
+                Some(JavaScriptRuntime::Bun) => Self::Bun,
+                Some(JavaScriptRuntime::Node) | None => Self::Node,
+            };
+        }
+        Self::launched_by(builder.launching_command())
+    }
+
     /// Derive the runtime from the launch spelling, defaulting to Node.js without a known launcher.
-    pub(in crate::js) fn launched_by(command: Option<&str>) -> Self {
+    fn launched_by(command: Option<&str>) -> Self {
         // The launch records the spelling typed, such as `DENO` or `bun.exe`.
         let command = command
             .map(|command| crate::models::folded_program(command).unwrap_or(command.to_string()));
@@ -181,11 +199,18 @@ pub(crate) fn is_node_builtin_module(specifier: &str) -> bool {
 
 /// Find the identifier under calls or member access so callers can check for shadowing.
 pub(in crate::js) fn js_callee_base_name<'a>(expr: &'a Expression<'_>) -> Option<&'a str> {
+    js_callee_base_identifier(expr).map(|id| id.name.as_str())
+}
+
+/// The identifier [`js_callee_base_name`] names.
+fn js_callee_base_identifier<'e, 'a>(
+    expr: &'e Expression<'a>,
+) -> Option<&'e IdentifierReference<'a>> {
     match unparen(expr) {
-        Expression::Identifier(id) => Some(id.name.as_str()),
-        Expression::StaticMemberExpression(m) => js_callee_base_name(&m.object),
-        Expression::ComputedMemberExpression(m) => js_callee_base_name(&m.object),
-        Expression::CallExpression(c) => js_callee_base_name(&c.callee),
+        Expression::Identifier(id) => Some(id),
+        Expression::StaticMemberExpression(m) => js_callee_base_identifier(&m.object),
+        Expression::ComputedMemberExpression(m) => js_callee_base_identifier(&m.object),
+        Expression::CallExpression(c) => js_callee_base_identifier(&c.callee),
         _ => None,
     }
 }
@@ -202,15 +227,50 @@ impl<'a> JsWalker<'_, 'a> {
         {
             return None;
         }
-        if js_callee_base_name(callee).is_some_and(|name| {
-            self.active_bodies
-                .last()
-                .is_some_and(|body| body.local_names.contains(name))
-        }) {
+        if self.callee_base_shadowed_locally(callee) {
             return None;
         }
         self.runtime_global_callee(callee)
             .or_else(|| resolve::resolve_js_api_callee(callee, self.bindings))
+    }
+
+    /// Whether the name a callee starts from is a local of the running body
+    /// that holds something other than a module it loaded
+    /// (`function f(fs) { fs.rmSync(p) }`, unlike
+    /// `function f() { const fs = require('fs'); fs.rmSync(p) }`). A module
+    /// load the loader owner named is the module, whatever local holds the
+    /// loader (`const r = createRequire(__filename); r('fs').rmSync(p)`).
+    pub(in crate::js) fn callee_base_shadowed_locally(&self, callee: &Expression<'a>) -> bool {
+        if self.names_loaded_module(callee) {
+            return false;
+        }
+        js_callee_base_identifier(callee).is_some_and(|id| {
+            self.active_bodies
+                .last()
+                .is_some_and(|body| body.local_names.contains(id.name.as_str()))
+                && !matches!(
+                    self.bindings.local_reference(id),
+                    Some(
+                        resolve::JsLocalReference::Module(_)
+                            | resolve::JsLocalReference::Member(..)
+                    )
+                )
+        })
+    }
+
+    /// Whether a member callee reads its members from a module load the
+    /// loader owner named (`r('fs').rmSync`, `load('fs').promises.rm`).
+    fn names_loaded_module(&self, callee: &Expression<'a>) -> bool {
+        match unparen(callee) {
+            Expression::StaticMemberExpression(member) => match unparen(&member.object) {
+                Expression::CallExpression(call) => self
+                    .bindings
+                    .loaded_literals
+                    .contains_key(&(call.span.start, call.span.end)),
+                object => self.names_loaded_module(object),
+            },
+            _ => false,
+        }
     }
 
     /// A call on the runtime's own global the program does not rebind:

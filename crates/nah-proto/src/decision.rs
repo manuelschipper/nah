@@ -8,7 +8,9 @@ use serde::{Deserialize, Serialize};
 
 mod output;
 
-pub use output::{Decision, DecisionEnvelope, DecisionOutput, ExitCode};
+pub use output::{
+    BlockingRule, CheckFailure, Decision, DecisionEnvelope, DecisionOutput, ExitCode,
+};
 
 /// nah either blocks a call or leaves the decision to the agent runtime.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -16,6 +18,35 @@ pub use output::{Decision, DecisionEnvelope, DecisionOutput, ExitCode};
 pub enum Verdict {
     Block,
     Delegate,
+}
+
+/// Why a call blocked: what the leading sentence of its reason rests on.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum BlockCause {
+    /// The call matched the rules the block names, shipped or `self`.
+    Rules,
+    /// Nah could not finish checking the call. The block may name one rule,
+    /// which what Nah saw so far resembles but did not establish.
+    UnfinishedCheck,
+    /// Session memory blocked the call under no rule, as when it could not
+    /// read the session's ledger. Only a runtime hook has session memory, so
+    /// `nah decide` never reports it.
+    SessionMemory,
+}
+
+/// What kind of slip a rule guards, which decides the next step its block
+/// message gives.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum RuleKind {
+    /// Something an agent does by accident while doing its job: the next
+    /// step is one short safer way the agent can take itself.
+    Mistake,
+    /// Something an honest task almost never needs: there is no safer way,
+    /// and offering one would teach a hijacked agent to route around the
+    /// rule, so the next step is to stop and tell the operator.
+    Injection,
 }
 
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize)]
@@ -55,10 +86,51 @@ impl<'de> Deserialize<'de> for GuardAttribution {
     }
 }
 
+/// Which advice of a rule's record fits what the rule matched.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum RuleAdvice {
+    /// The record's `next_step`.
+    #[default]
+    NextStep,
+    /// The record's `default_branch_delete_next_step`: the force-push rule
+    /// matched the deletion of a remote's default branch.
+    DefaultBranchDelete,
+}
+
+impl RuleAdvice {
+    fn is_next_step(&self) -> bool {
+        *self == Self::NextStep
+    }
+}
+
+/// One rule a block names. Its advice is chosen where the rule matched,
+/// because the block's reason describes only the leading rule's match.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NamedRule {
+    /// The rule ID, shipped or `self`.
+    pub id: String,
+    #[serde(default, skip_serializing_if = "RuleAdvice::is_next_step")]
+    pub advice: RuleAdvice,
+}
+
+impl NamedRule {
+    /// `rule` with the ordinary advice of its record.
+    fn with_next_step(rule: &str) -> Self {
+        Self {
+            id: rule.to_owned(),
+            advice: RuleAdvice::NextStep,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct GuardContribution {
     guard: GuardAttribution,
     reason: String,
+    finding: Option<String>,
+    advice: RuleAdvice,
 }
 
 impl GuardContribution {
@@ -66,6 +138,31 @@ impl GuardContribution {
         Ok(Self {
             guard,
             reason: text(reason)?,
+            finding: None,
+            advice: RuleAdvice::NextStep,
+        })
+    }
+
+    /// The contribution, with the advice its match calls for.
+    pub fn with_advice(self, advice: RuleAdvice) -> Self {
+        Self { advice, ..self }
+    }
+
+    fn named_rule(&self) -> NamedRule {
+        NamedRule {
+            id: self.guard.name().to_owned(),
+            advice: self.advice,
+        }
+    }
+
+    /// The contribution, with what its rule found that a reader needs even
+    /// where another rule leads the block message: a rule that does not
+    /// lead is then named with its finding, not by name alone. A leading
+    /// rule's reason states it already.
+    pub fn with_finding(self, finding: &str) -> Result<Self, DecisionError> {
+        Ok(Self {
+            finding: Some(text(finding)?),
+            ..self
         })
     }
 
@@ -78,22 +175,31 @@ impl GuardContribution {
 pub struct DecisionCore {
     verdict: Verdict,
     reason: String,
+    /// Set exactly when the verdict is Block.
+    cause: Option<BlockCause>,
+    /// Every rule the block names, `self` rules included, the one that leads
+    /// the reason first.
+    rules: Vec<NamedRule>,
+    /// The shipped rules that matched, sorted by name.
     policy_attributions: Vec<GuardAttribution>,
     coverage: Coverage,
 }
 
 impl DecisionCore {
-    /// A block no guard contribution decided: self-protection, a suspicion
-    /// after a failed evaluation, or a fail-closed refusal. `rule` is the
-    /// rule ID the block falls under, when it has one.
+    /// A block no guard contribution decided: a suspicion after a failed
+    /// evaluation, a fail-closed refusal, or session memory without a rule.
+    /// `rule` is the rule ID the block falls under, when it has one.
     pub fn structural_block_with_coverage(
         coverage: Coverage,
+        cause: BlockCause,
         rule: Option<&str>,
         reason: &str,
     ) -> Result<Self, DecisionError> {
         Ok(Self {
             verdict: Verdict::Block,
-            reason: headline(rule, &text(reason)?, &[]),
+            reason: headline(rule, &text(reason)?, &[], &[]),
+            cause: Some(cause),
+            rules: rule.map(NamedRule::with_next_step).into_iter().collect(),
             policy_attributions: Vec::new(),
             coverage,
         })
@@ -122,19 +228,26 @@ impl DecisionCore {
         {
             return Err(DecisionError::DuplicateAttribution);
         }
-        let (lead, rules) = rules.split_first().ok_or(DecisionError::EmptyText)?;
-        let others = rules
+        let named = rules
             .iter()
-            .map(|rule| (*rule).to_owned())
-            .chain(
-                contributions
-                    .iter()
-                    .map(|contribution| contribution.guard.name().to_owned()),
-            )
+            .map(|rule| NamedRule::with_next_step(rule))
+            .chain(contributions.iter().map(GuardContribution::named_rule))
+            .collect::<Vec<_>>();
+        let lead = rules.first().ok_or(DecisionError::EmptyText)?;
+        let others = named[1..]
+            .iter()
+            .map(|rule| rule.id.clone())
             .collect::<Vec<_>>();
         Ok(Self {
             verdict,
-            reason: headline(Some(lead), &text(reason)?, &others),
+            reason: headline(
+                Some(lead),
+                &text(reason)?,
+                &others,
+                &findings(&contributions, None),
+            ),
+            cause: Some(BlockCause::Rules),
+            rules: named,
             policy_attributions: contributions
                 .into_iter()
                 .map(|contribution| contribution.guard)
@@ -167,14 +280,25 @@ impl DecisionCore {
         if reason.is_empty() {
             return Err(DecisionError::MissingVerdictContribution);
         }
+        let mut rules = contributions
+            .iter()
+            .map(GuardContribution::named_rule)
+            .collect::<Vec<_>>();
+        let policy_attributions = contributions
+            .into_iter()
+            .map(|contribution| contribution.guard)
+            .collect::<Vec<_>>();
+        if let Some(lead) = lead(&policy_attributions) {
+            // A stable sort: the others keep their attribution order.
+            rules.sort_by_key(|rule| rule.id != lead.name());
+        }
 
         Ok(Self {
             verdict,
             reason,
-            policy_attributions: contributions
-                .into_iter()
-                .map(|contribution| contribution.guard)
-                .collect(),
+            cause: (verdict == Verdict::Block).then_some(BlockCause::Rules),
+            rules,
+            policy_attributions,
             coverage,
         })
     }
@@ -187,18 +311,41 @@ impl DecisionCore {
         &self.reason
     }
 
+    /// Why the call blocked; `None` for a delegate.
+    pub const fn cause(&self) -> Option<BlockCause> {
+        self.cause
+    }
+
+    /// Every rule the block names, `self` rules included, the one that leads
+    /// the reason first.
+    pub fn rules(&self) -> &[NamedRule] {
+        &self.rules
+    }
+
     pub fn policy_attributions(&self) -> &[GuardAttribution] {
         &self.policy_attributions
     }
 
+    /// Names the candidate shell that produced this block while keeping the
+    /// leading rule ID and its recovery guidance intact.
+    pub fn name_blocking_shell(&mut self, shell: &str) {
+        if self.verdict == Verdict::Block {
+            use std::fmt::Write;
+            write!(self.reason, " Blocked under `{shell}`.").expect("writing to a string succeeds");
+        }
+    }
+
     /// Adds an independent blocker discovered after policy reduction while
-    /// retaining the original reason and coverage.
+    /// retaining the original reason, cause and coverage.
     pub fn with_additional_block(&self, guard: GuardAttribution, detail: &str) -> Self {
         assert_eq!(self.verdict, Verdict::Block);
         let mut core = self.clone();
         use std::fmt::Write;
         write!(core.reason, " Also blocked by {} ({detail}).", guard.name())
             .expect("writing to a string succeeds");
+        if !core.rules.iter().any(|rule| rule.id == guard.name()) {
+            core.rules.push(NamedRule::with_next_step(guard.name()));
+        }
         if let Err(index) = core.policy_attributions.binary_search(&guard) {
             core.policy_attributions.insert(index, guard);
         }
@@ -220,6 +367,8 @@ impl<'de> Deserialize<'de> for DecisionCore {
         struct Wire {
             verdict: Verdict,
             reason: String,
+            cause: Option<BlockCause>,
+            rules: Vec<NamedRule>,
             policy_attributions: Vec<GuardAttribution>,
             coverage: Coverage,
         }
@@ -227,6 +376,8 @@ impl<'de> Deserialize<'de> for DecisionCore {
         let core = Self {
             verdict: wire.verdict,
             reason: wire.reason,
+            cause: wire.cause,
+            rules: wire.rules,
             policy_attributions: wire.policy_attributions,
             coverage: wire.coverage,
         };
@@ -252,6 +403,14 @@ fn validate_core_wire(wire: &DecisionCore) -> Result<(), DecisionError> {
     if wire.verdict() == Verdict::Delegate && !wire.policy_attributions().is_empty() {
         return Err(DecisionError::UnexpectedAttribution);
     }
+    validate_block_cause(wire.verdict(), wire.cause(), wire.rules().len())?;
+    if wire
+        .policy_attributions()
+        .iter()
+        .any(|guard| !wire.rules().iter().any(|rule| rule.id == guard.name()))
+    {
+        return Err(DecisionError::InconsistentCause);
+    }
 
     if wire.verdict() == Verdict::Delegate {
         let expected = if wire.coverage() == Coverage::Partial {
@@ -266,12 +425,31 @@ fn validate_core_wire(wire: &DecisionCore) -> Result<(), DecisionError> {
     Ok(())
 }
 
+/// A block has a cause, and names a rule when rules caused it; a delegate has
+/// neither.
+fn validate_block_cause(
+    verdict: Verdict,
+    cause: Option<BlockCause>,
+    rules: usize,
+) -> Result<(), DecisionError> {
+    let consistent = match (verdict, cause) {
+        (Verdict::Delegate, None) => rules == 0,
+        (Verdict::Block, Some(BlockCause::Rules)) => rules > 0,
+        (Verdict::Block, Some(_)) => true,
+        (Verdict::Delegate, Some(_)) | (Verdict::Block, None) => false,
+    };
+    consistent
+        .then_some(())
+        .ok_or(DecisionError::InconsistentCause)
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DecisionError {
     EmptyText,
     DuplicateAttribution,
     MissingVerdictContribution,
     NonCanonicalOrder,
+    InconsistentCause,
     InconsistentReason,
     InvalidTimestamp,
     UnexpectedAttribution,
@@ -284,6 +462,7 @@ impl DecisionError {
             Self::DuplicateAttribution => "duplicate-attribution",
             Self::MissingVerdictContribution => "missing-verdict-contribution",
             Self::NonCanonicalOrder => "non-canonical-order",
+            Self::InconsistentCause => "inconsistent-cause",
             Self::InconsistentReason => "inconsistent-reason",
             Self::InvalidTimestamp => "invalid-timestamp",
             Self::UnexpectedAttribution => "unexpected-attribution",
@@ -328,9 +507,15 @@ pub fn led_by_self_rule(reason: &str) -> bool {
 
 /// The first sentences of a block message, `<rule-id>: <risk>. <recovery>.`,
 /// for the rule that leads it, then every other blocking rule by name:
-/// `Also blocked by A and B.` The caller adds the `nah · ` prefix and the
-/// next step.
-fn headline(lead: Option<&str>, reason: &str, others: &[String]) -> String {
+/// `Also blocked by A and B.`, then each finding of a rule that does not
+/// lead, as `<rule-id>: <finding>.` The caller adds the `nah · ` prefix and
+/// the next step.
+fn headline(
+    lead: Option<&str>,
+    reason: &str,
+    others: &[String],
+    findings: &[(&str, &str)],
+) -> String {
     let mut headline = match lead {
         Some(rule) => format!("{rule}: {}", sentence(reason)),
         None => sentence(reason),
@@ -344,7 +529,27 @@ fn headline(lead: Option<&str>, reason: &str, others: &[String]) -> String {
         headline.push_str(last);
         headline.push('.');
     }
+    for (rule, finding) in findings {
+        headline.push_str(&format!(" {rule}: {}", sentence(finding)));
+    }
     headline
+}
+
+/// The findings of `contributions` other than `lead`'s, in attribution order.
+fn findings<'a>(
+    contributions: &'a [GuardContribution],
+    lead: Option<&GuardAttribution>,
+) -> Vec<(&'a str, &'a str)> {
+    contributions
+        .iter()
+        .filter(|contribution| Some(&contribution.guard) != lead)
+        .filter_map(|contribution| {
+            contribution
+                .finding
+                .as_deref()
+                .map(|finding| (contribution.guard.name(), finding))
+        })
+        .collect()
 }
 
 /// `text` closed as a sentence: a reason may already end in one.
@@ -371,7 +576,12 @@ fn lead_headline(contributions: &[GuardContribution]) -> String {
         .iter()
         .find(|contribution| contribution.guard == *lead)
         .map_or("", |contribution| contribution.reason.as_str());
-    headline(Some(lead.name()), reason, &others(&guards, lead))
+    headline(
+        Some(lead.name()),
+        reason,
+        &others(&guards, lead),
+        &findings(contributions, Some(lead)),
+    )
 }
 
 /// The guard that leads a block message: the first rule in catalog order,

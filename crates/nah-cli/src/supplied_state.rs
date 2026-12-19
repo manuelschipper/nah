@@ -99,6 +99,16 @@ pub struct ObservationFixture {
     /// commit holds. A file not listed is not known to be committed.
     #[serde(default)]
     committed_files: Vec<String>,
+    /// The environment files of `committed_files` whose working copy adds
+    /// no literal credential assignment to the `HEAD` blob. A file not
+    /// listed is not known to stage no new credential.
+    #[serde(default)]
+    committed_worktree_credential_free: Vec<String>,
+    /// The environment files of `committed_files` whose index entry adds
+    /// no literal credential assignment to the `HEAD` blob, which a stash
+    /// also saves. A file not listed is not known to.
+    #[serde(default)]
+    committed_index_credential_free: Vec<String>,
     /// The entries Git's ignore rules leave out of a search, by the
     /// directory searched. A directory the fixture does not declare cannot
     /// be observed, as one outside any repository.
@@ -144,9 +154,34 @@ struct RootFixture {
     path: String,
 }
 
+/// The stand-in host's working directory and each folder above it, the
+/// root left out: `/workspace/project` and `/workspace`, or
+/// `C:\workspace\project` and `C:\workspace`.
+fn stand_in_working_directories(cwd: &str, platform: Platform) -> Vec<String> {
+    let separator = if platform == Platform::Windows {
+        '\\'
+    } else {
+        '/'
+    };
+    let mut directories = Vec::new();
+    let mut directory = cwd.trim_end_matches(separator);
+    while let Some((parent, name)) = directory.rsplit_once(separator) {
+        if name.is_empty() {
+            break;
+        }
+        directories.push(directory.to_owned());
+        if parent.is_empty() || parent.ends_with(':') {
+            break;
+        }
+        directory = parent;
+    }
+    directories
+}
+
 impl ObservationFixture {
-    /// Declares only a stand-in home and conventional desktop home directories.
-    /// The contents of those directories are unknown, not empty.
+    /// Declares only a stand-in home, conventional desktop home directories,
+    /// and the working directory with its parents, each a plain folder. The
+    /// contents of those directories are unknown, not empty.
     pub(crate) fn stand_in(ctx: &Ctx, cwd: String) -> Self {
         let home = ctx.home().as_str();
         let platform = ctx.platform();
@@ -157,9 +192,14 @@ impl ObservationFixture {
         };
         let folders = nah_proto::labels::home_selection::conventional_home_folders(platform)
             .map(|folder| nah_proto::labels::join_lexical_path(home, folder, platform));
+        // The synthetic working directory and its parents are plain
+        // folders, so a `..` an operand spells resolves as on a host whose
+        // working directory is reached through no link.
+        let working_directories = stand_in_working_directories(&cwd, platform);
         let paths = std::iter::once(home.to_owned())
             .chain(folders)
-            .map(|path| PathFixture::stand_in_home_directory(path, platform))
+            .chain(working_directories)
+            .map(|path| PathFixture::stand_in_directory(path, platform))
             .collect();
         Self {
             platform,
@@ -182,6 +222,8 @@ impl ObservationFixture {
             archives: vec![],
             git_reads: vec![],
             committed_files: vec![],
+            committed_worktree_credential_free: vec![],
+            committed_index_credential_free: vec![],
             ignored_entries: vec![],
             processes: None,
             crontab: None,
@@ -347,6 +389,16 @@ impl ObservationFixture {
                 ObservationQuery::CommittedFiles { .. } => ObservationValue::CommittedFiles {
                     paths: self
                         .committed_files
+                        .iter()
+                        .map(|path| absolute(path))
+                        .collect::<Result<_, _>>()?,
+                    worktree_credential_free: self
+                        .committed_worktree_credential_free
+                        .iter()
+                        .map(|path| absolute(path))
+                        .collect::<Result<_, _>>()?,
+                    index_credential_free: self
+                        .committed_index_credential_free
                         .iter()
                         .map(|path| absolute(path))
                         .collect::<Result<_, _>>()?,

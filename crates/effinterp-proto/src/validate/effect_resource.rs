@@ -184,5 +184,6 @@ fn identity_name(identity: &ResourceIdentity) -> &'static str {
         ResourceIdentity::BlockDevice { .. } => "block-device",
         ResourceIdentity::CredentialStore { .. } => "credential-store",
         ResourceIdentity::HostSystem { .. } => "host-system",
+        ResourceIdentity::RegistryKey { .. } => "registry-key",
     }
 }

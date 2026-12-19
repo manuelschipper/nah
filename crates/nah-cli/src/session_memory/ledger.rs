@@ -72,6 +72,11 @@ pub(crate) struct SessionState {
     pub(crate) fetched: BTreeMap<String, Fetched>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub(crate) fetched_digests: BTreeSet<String>,
+    /// Remotes a call pointed at another repository, by the work tree of
+    /// the repository that owns them and then by name, with the repository
+    /// each now names (`<host>/<path>`) where the URL was read.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) repointed_remotes: BTreeMap<String, BTreeMap<String, Option<String>>>,
     /// Calls whose changes wait for the post-call hook, oldest first.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) in_flight: Vec<Intent>,
@@ -115,8 +120,23 @@ pub(crate) struct Fetched {
     /// A folder: everything under it came from outside.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) tree: bool,
+    /// The key is a folder and a name glob ([`fetched_pattern_names`]): a
+    /// download stored one file there under a name the glob fixes.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) pattern: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) digest: Option<String>,
+}
+
+/// Whether the fetched pattern `pattern`, a folder and a name glob, names
+/// `path`: a file directly in that folder whose name the glob matches.
+pub(crate) fn fetched_pattern_names(pattern: &str, path: &str) -> bool {
+    let (Some((folder, glob)), Some((parent, name))) =
+        (pattern.rsplit_once('/'), path.rsplit_once('/'))
+    else {
+        return false;
+    };
+    folder == parent && nah_proto::effinterp_proto::glob_match(glob, name) == Ok(true)
 }
 
 /// One call's proposed changes, keyed by the runtime's tool use id.
@@ -164,9 +184,26 @@ pub(crate) enum Change {
         source: String,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         tree: bool,
+        /// `path` is a folder and a name glob, as [`Fetched::pattern`].
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        pattern: bool,
         /// What the path held before the call: a file's digest, or a
-        /// folder's modification time. A call that failed counts only if it
-        /// changed it.
+        /// folder's modification time (a pattern's folder's). A call that
+        /// failed counts only if it changed it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        found: Option<String>,
+    },
+    /// The call points `remote` of the repository whose work tree is
+    /// `worktree` at another repository.
+    RepointedRemote {
+        worktree: String,
+        remote: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        repository: Option<String>,
+        /// The repository's configuration file and its digest before the
+        /// call. A call that failed counts only if it changed the file.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        config: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         found: Option<String>,
     },
@@ -596,9 +633,13 @@ impl SessionState {
                 self.labels.remove(path);
             }
             Change::Fetched {
-                path, source, tree, ..
+                path,
+                source,
+                tree,
+                pattern,
+                ..
             } => {
-                let digest = (!tree).then(|| world.digest(path)).flatten();
+                let digest = (!tree && !pattern).then(|| world.digest(path)).flatten();
                 if let Some(digest) = &digest {
                     self.fetched_digests.insert(digest.clone());
                 }
@@ -607,9 +648,21 @@ impl SessionState {
                     Fetched {
                         source: source.clone(),
                         tree: *tree,
+                        pattern: *pattern,
                         digest,
                     },
                 );
+            }
+            Change::RepointedRemote {
+                worktree,
+                remote,
+                repository,
+                ..
+            } => {
+                self.repointed_remotes
+                    .entry(worktree.clone())
+                    .or_default()
+                    .insert(remote.clone(), repository.clone());
             }
         }
     }

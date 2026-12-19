@@ -338,6 +338,7 @@ impl CommandModel for Grep {
         // A grep that reads its stdin and prints whole lines prints some of
         // the names a listing piped into it printed.
         if let Some(paths) = ctx.stdin.and_then(|stdin| stdin.paths.as_ref())
+            && paths.delimiter != crate::models::PrintedPathDelimiter::Nul
             && ctx.environment_value("GREP_OPTIONS").is_none()
             && grep_prints_whole_stdin_lines(&scan_getopt(
                 ctx.argv,
@@ -572,7 +573,8 @@ impl Grep {
                             !mode.eq_ignore_ascii_case("read") && !mode.eq_ignore_ascii_case("skip")
                         })
             });
-        let command = Some(crate::models::utility_name(ctx.argv));
+        let command = crate::models::utility_name(ctx.argv, ctx.os_dialect(builder));
+        let command = Some(command.as_ref());
         let invalid_attached_value = scanned.flags.iter().any(|flag| {
             GREP_NO_VALUE_FLAGS.contains(&flag.name)
                 && argv[flag.index as usize]
@@ -701,6 +703,31 @@ impl Grep {
             "output_mode".into(),
             effinterp_proto::AttrValue::String(output_mode.into()),
         );
+        // Which files a recursive search opens by base name: its --include and
+        // --exclude globs in the order given. An --exclude-from file adds
+        // globs this model does not read, so nothing is stated beside one.
+        if recursive && !uncertain_inputs && !scanned.has(&["--exclude-from"]) {
+            let globs = scanned
+                .flags
+                .iter()
+                .filter_map(|flag| match flag.name {
+                    "--include" => Some(("include", &flag.value)),
+                    "--exclude" => Some(("exclude", &flag.value)),
+                    _ => None,
+                })
+                .map(|(role, glob)| {
+                    let glob = glob.as_ref()?.as_literal()?;
+                    Some(effinterp_proto::AttrValue::String(format!("{role}:{glob}")))
+                })
+                .collect::<Option<Vec<_>>>()
+                .unwrap_or_default();
+            if !globs.is_empty() {
+                input_attributes.insert(
+                    "file_name_globs".into(),
+                    effinterp_proto::AttrValue::List(globs),
+                );
+            }
+        }
         let patterns = scanned.values_of(&["-e", "--regexp"]);
         let query = if !patterns.is_empty() {
             Some(

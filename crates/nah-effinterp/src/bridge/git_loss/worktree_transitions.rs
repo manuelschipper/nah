@@ -367,8 +367,8 @@ fn patch_destination<'a>(plan: &'a Plan, patch: &Effect) -> Option<(usize, &'a s
     if destinations.next().is_some() || !destination.realm.is_host() {
         return None;
     }
-    let execution = destination.execution?;
     let OccurrenceKind::ResourceInteraction {
+        effect,
         operation,
         resource:
             ResourceExpr::Concrete {
@@ -382,10 +382,6 @@ fn patch_destination<'a>(plan: &'a Plan, patch: &Effect) -> Option<(usize, &'a s
     if operation.as_str() != "filesystem.write" {
         return None;
     }
-    let index = plan.effects.iter().position(|effect| {
-        effect.operation == *operation && effect.execution == execution
-            && matches!(&effect.resource, ResourceExpr::Concrete { identity: ResourceIdentity::FsPath { path: other } } if path == other)
-            && effect.provenance == destination.provenance
-    })?;
+    let index = effect.index();
     Some((index, path))
 }

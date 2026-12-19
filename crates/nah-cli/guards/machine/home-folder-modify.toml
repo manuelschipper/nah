@@ -18,8 +18,8 @@ place, and turning this one off leaves deletes outside home in place.
 
 limits = '''
 nah decides from the paths it observes and the command's spelling. A target it
-cannot identify delegates, and so does a program whose filesystem behavior nah
-does not trust, such as a lookalike binary outside a system bin directory.
+cannot identify delegates. A lookalike binary outside a system bin directory
+is judged as the tool its name says.
 Only the default personal folder names count, not localized or redirected ones.
 A pattern naming only entries inside a personal folder, such as
 `~/Documents/*/Documents` for fixing permissions on projects kept there, does

@@ -18,6 +18,8 @@ mod docker_login;
 mod image_registry;
 mod nerdctl;
 
+pub(crate) use container_storage::project_bind_mount_effects;
+
 use effinterp_model_schema::EffectSelection;
 use effinterp_proto::{
     Boundary, BoundaryClass, BoundaryReason, BoundaryScope, CausalAssurance, CoverageLevel, Domain,
@@ -121,7 +123,7 @@ impl CommandModel for Docker {
         if ctx
             .argv
             .first()
-            .and_then(crate::exec::dispatch_program_name)
+            .and_then(|word| crate::exec::dispatch_program_name(word, ctx.os_dialect(builder)))
             .is_some_and(|command| matches!(command, "docker-compose" | "podman-compose"))
         {
             model_compose(builder, ctx, model_node, 1);
@@ -232,14 +234,13 @@ impl CommandModel for Docker {
         {
             return;
         }
+        // `exec`, `run` and `create` read it where they start the command,
+        // whose process table depends on which daemon runs it.
         if matches!(
             sub.as_str(),
             "push"
                 | "pull"
                 | "buildx"
-                | "exec"
-                | "run"
-                | "create"
                 | "cp"
                 | "build"
                 | "rm"
@@ -328,30 +329,29 @@ impl CommandModel for Docker {
             }
             "compose" => model_compose(builder, ctx, model_node, sub_index + 1),
             "container" if verb == Some("run") => {
-                model_daemon_transport(builder, ctx, model_node, sub_index);
+                let transport = model_daemon_transport(builder, ctx, model_node, sub_index);
                 model_container_run(
                     builder,
                     ctx,
                     model_node,
                     sub_index + 2,
                     ContainerRunMode::Run,
+                    transport,
                 );
             }
-            "exec" => model_container_exec(builder, ctx, model_node, sub_index + 1, false),
-            "run" => model_container_run(
-                builder,
-                ctx,
-                model_node,
-                sub_index + 1,
-                ContainerRunMode::Run,
-            ),
-            "create" => model_container_run(
-                builder,
-                ctx,
-                model_node,
-                sub_index + 1,
-                ContainerRunMode::Create,
-            ),
+            "exec" => {
+                let transport = model_daemon_transport(builder, ctx, model_node, i);
+                model_container_exec(builder, ctx, model_node, sub_index + 1, false, transport)
+            }
+            "run" | "create" => {
+                let transport = model_daemon_transport(builder, ctx, model_node, i);
+                let mode = if sub == "run" {
+                    ContainerRunMode::Run
+                } else {
+                    ContainerRunMode::Create
+                };
+                model_container_run(builder, ctx, model_node, sub_index + 1, mode, transport)
+            }
             "cp" => model_container_copy(builder, ctx, model_node, sub_index + 1),
             "build" => model_container_build(builder, ctx, model_node, sub_index + 1, false),
             "rm" | "kill" | "stop" | "start" | "restart" | "pause" | "unpause" => {

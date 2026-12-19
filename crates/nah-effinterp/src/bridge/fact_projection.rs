@@ -11,8 +11,9 @@ use super::guard_host_facts::{HostReach, ReachedResource, observed_git_root};
 use super::input_selection::native_access_purpose;
 use super::invocation_calls::{add_gap, add_untranslated_effect_gap};
 use super::resource_projection::{
-    add_structural_path_resource, convert_condition, convert_modality, convert_realm,
-    effect_target_resource, identify_package_target, label_effect_target_path, whole_environment,
+    add_structural_path_resource, convert_condition, convert_domain, convert_modality,
+    convert_realm, effect_target_resource, identify_package_target, label_effect_target_path,
+    whole_environment,
 };
 
 /// A boolean effect attribute; any other value or none is unknown.
@@ -105,9 +106,11 @@ pub(super) struct EffectProjection {
     pub(super) content_searches: Vec<(effects::FactId, effects::FactPayload)>,
 }
 
-/// The gap on a call whose program the filesystem models are not trusted to
-/// describe: it runs by an absolute path outside the standard executable
-/// directories (`nah_proto::labels::standard_executable_directory`).
+/// The gap on a call whose program its model is not trusted to describe
+/// (`model_identity::model_identity_unestablished`): it runs by a path
+/// outside the standard executable directories
+/// (`effinterp_proto::standard_program_directory`), or PATH left it
+/// unresolved.
 pub(super) const MODEL_IDENTITY_GAP: &str = "model-identity-unestablished";
 
 /// Project every plan effect, and each member of a finite selection, into
@@ -130,6 +133,7 @@ pub(super) fn project_effect_facts(
     let mut unbounded_archives = BTreeSet::new();
     for (index, effect) in view.effects() {
         for member in crate::observation_request::finite_members(&effect.resource)
+            .or_else(|| crate::observation_request::process_members(effect))
             .into_iter()
             .flatten()
         {
@@ -190,6 +194,11 @@ pub(super) fn project_effect_facts(
         effect_resources.push(target);
         let reached = ReachedResource {
             resource: target,
+            pattern: matches!(
+                effect.resource,
+                effinterp_proto::ResourceExpr::Pattern { .. }
+            )
+            .then(|| effect.resource.clone()),
             // A pattern ending in `**` selects every entry at every depth
             // below its bound, as a recursive operation does.
             recursive: crate::observation_request::subtree_reached_whole(view.plan(), effect)
@@ -369,25 +378,26 @@ pub(super) fn project_effect_facts(
         let payload = effect_fact_payload(view, graph, effect, call, target, control_tier, guards);
         // A model selected by basename does not establish that an arbitrary
         // absolute-path executable, or one PATH left unresolved, implements
-        // that basename's filesystem API. The refusal is a gap on the call, so
-        // coverage says the effect was not understood and the host rules of
-        // the filesystem guards read it back instead of matching.
-        let filesystem_model_path_untrusted = nah_proto::labels::filesystem_model_untrusted(
+        // that basename's API, in any domain. The refusal is a gap on the
+        // call, so coverage says the effect was not understood and no excuse
+        // clears it (`model_identity_established`); its dangers still match.
+        let model_identity_unestablished = super::model_identity::model_identity_unestablished(
             view.plan(),
             effect,
             view.authority().platform(),
-        ) || (effect.operation.domain() == "filesystem"
-            && crate::annotate::process_protection::model_identity_unresolved(view.plan(), effect));
-        if filesystem_model_path_untrusted
-            && !graph
-                .gaps
-                .iter()
-                .any(|gap| gap.call == call && gap.code == MODEL_IDENTITY_GAP)
+        );
+        let effect_domain = convert_domain(effect.operation.domain());
+        if model_identity_unestablished
+            && !graph.gaps.iter().any(|gap| {
+                gap.call == call
+                    && gap.code == MODEL_IDENTITY_GAP
+                    && gap.domain == Some(effect_domain)
+            })
         {
             add_gap(
                 graph,
                 call,
-                Some(Domain::Filesystem),
+                Some(effect_domain),
                 GapPhase::Translation,
                 MODEL_IDENTITY_GAP,
             );
@@ -414,7 +424,7 @@ pub(super) fn project_effect_facts(
                 // describe alternatives, rather than execution of every member.
                 let owner = member_effects[effect_index - plan.effects.len()].0;
                 graph.facts[effect_facts[owner].0 as usize].certainty
-            } else if filesystem_model_path_untrusted {
+            } else if model_identity_unestablished {
                 Certainty::Conservative
             } else if matches!(payload, FactPayload::ExecutionInput { .. })
                 || MODEL_CERTIFIED_OPERATIONS.contains(&effect.operation.as_str())
@@ -559,6 +569,7 @@ pub(super) fn project_effect_facts(
                         resource: target,
                         recursive: false,
                         device: None,
+                        pattern: None,
                     });
                 }
                 graph.facts.push(EffectFact {

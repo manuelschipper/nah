@@ -61,7 +61,7 @@ impl Shell<'_> {
                     if arm_index == 0 {
                         probe.chain_held.extend_from_slice(then_held);
                     }
-                    self.walk(builder, &mut probe, arm, true, walk_depth + 1);
+                    self.walk_conditional_region(builder, &mut probe, arm, walk_depth + 1);
                     budget.set_measuring(false);
                     demands.push(budget.consumed_since(&snap));
                     // Speculative mutations in one arm cannot invalidate another.
@@ -156,14 +156,14 @@ impl Shell<'_> {
         if let Some(condition) = condition {
             builder.push_condition(condition);
         }
-        let termination = self.walk(builder, env, region, true, walk_depth);
+        let termination = self.walk_conditional_region(builder, env, region, walk_depth);
         if matches!(termination, Some((Termination::Return, _))) {
             env.record_directory_return(self.nest.limits);
         }
         if parse::shell_items_span(items).is_some() {
             builder.pop_condition();
         }
-        self.walk(builder, env, spawn, true, walk_depth);
+        self.walk_conditional_region(builder, env, spawn, walk_depth);
         env.jobs.join(&jobs_before);
         let directory = if termination.is_none() {
             directory.join(WorkingDirectory::read(env), self.nest.limits)
@@ -173,6 +173,21 @@ impl Shell<'_> {
         directory.restore(env);
         env.directory_outcomes = None;
         downgrade_script_set(env, &before);
+    }
+
+    /// Walk `items` as conditional, as a region that runs on some paths
+    /// only, counted in `ShellEnv::conditional_regions`.
+    fn walk_conditional_region(
+        &self,
+        builder: &mut PlanBuilder,
+        env: &mut ShellEnv,
+        items: &[ShellItem],
+        walk_depth: u32,
+    ) -> Option<(Termination, u32)> {
+        env.conditional_regions += 1;
+        let termination = self.walk(builder, env, items, true, walk_depth);
+        env.conditional_regions -= 1;
+        termination
     }
 
     /// Walk one alternative. The condition names the construct's nesting
@@ -201,7 +216,7 @@ impl Shell<'_> {
         env.exhaustive_branch_writes &= !arm_may_leave_scope(items);
         let before = script_set_names(env);
         let exported_before = env.exported.clone();
-        let termination = self.walk(builder, env, items, true, walk_depth);
+        let termination = self.walk_conditional_region(builder, env, items, walk_depth);
         env.chain_held.truncate(held_depth);
         for name in exported_before.symmetric_difference(&env.exported) {
             if let Some(entry) = env.vars.get_mut(name) {
@@ -270,7 +285,7 @@ impl Shell<'_> {
         let initial = env.name_tables();
         builder.push_condition(condition.clone());
         let before = script_set_names(env);
-        let termination = self.walk(builder, env, items, true, walk_depth);
+        let termination = self.walk_conditional_region(builder, env, items, walk_depth);
         downgrade_script_set(env, &before);
         builder.pop_condition();
         let ran = env.name_tables();

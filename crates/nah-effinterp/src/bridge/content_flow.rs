@@ -4,6 +4,7 @@
 
 use nah_proto::effects;
 use nah_proto::effects::Knowledge::{Known, Unknown};
+use nah_proto::labels::lexical_path::slash_path_spelling;
 use nah_proto::observation::{
     EnvObservation, Observation, ObservationQuery, ObservationValue, Observed, PathKind,
 };
@@ -40,13 +41,6 @@ pub(super) fn project_content_flow(
         ..
     } = effects;
     if let Some(causality) = &plan.causality.graph {
-        // Each occurrence binds the first effect of its operation, in plan
-        // order, that it describes and no earlier occurrence bound. Where
-        // each operation's effects start to hold an unbound one is kept, so
-        // occurrences that come in their effects' order, as the thousands of
-        // deletes of a listed cleanup do, search past no bound effect.
-        let mut bound_effects = BTreeSet::new();
-        let mut first_unbound = BTreeMap::<&str, usize>::new();
         let ids = causality
             .nodes
             .iter()
@@ -57,59 +51,13 @@ pub(super) fn project_content_flow(
             let mut owning_fact = None;
             let (port, resource) = match &node.occurrence {
                 effinterp_proto::OccurrenceKind::Port { port } => (convert_port(port), None),
-                effinterp_proto::OccurrenceKind::ResourceInteraction {
-                    operation,
-                    resource,
-                    attributes,
-                } => {
-                    let first = first_unbound.entry(operation.as_str()).or_default();
-                    let found = view
-                        .effect_indices_exact(operation.as_str())
-                        .enumerate()
-                        .skip(*first)
-                        .find(|(_, index)| {
-                            let effect = &plan.effects[*index];
-                            !bound_effects.contains(index)
-                                && effect.operation == *operation
-                                && effect.resource == *resource
-                                && effect.attributes == *attributes
-                                && effect.realm == node.realm
-                                && Some(effect.execution) == node.execution
-                                && effect.condition == node.condition
-                                && effect.modality == node.modality
-                                && effect.provenance == node.provenance
-                        });
-                    let target = if let Some((position, index)) = found {
-                        bound_effects.insert(index);
-                        if position == *first {
-                            *first += 1 + view
-                                .effect_indices_exact(operation.as_str())
-                                .skip(position + 1)
-                                .take_while(|index| bound_effects.contains(index))
-                                .count();
-                        }
-                        owning_fact = Some(effect_facts[index]);
-                        effect_resources[index]
-                    } else {
-                        add_gap(
-                            graph,
-                            CallId(node.execution.map_or(0, |id| id.0)),
-                            Some(Domain::Causal),
-                            GapPhase::Translation,
-                            "effect-occurrence-binding-unavailable",
-                        );
-                        let indexed = view
-                            .occurrence_resource_id(&node.id)
-                            .map(|id| view.resource(id));
-                        add_resource(
-                            graph,
-                            indexed.map_or(resource, |resource| resource.expression),
-                            indexed.map_or(&node.realm, |resource| resource.realm),
-                            view.authority().platform(),
-                            true,
-                        )
-                    };
-                    (PortKind::Interaction, Some(target))
+                effinterp_proto::OccurrenceKind::ResourceInteraction { effect, .. } => {
+                    // A validated plan names the interaction's own effect.
+                    owning_fact = Some(effect_facts[effect.index()]);
+                    (
+                        PortKind::Interaction,
+                        Some(effect_resources[effect.index()]),
+                    )
                 }
                 effinterp_proto::OccurrenceKind::Value { value } => (
                     PortKind::Value,
@@ -264,10 +212,14 @@ pub(super) fn project_content_flow(
             // to a directory, as macOS spells `/etc`, `/tmp` and `/var`, takes
             // the tree off its path the same way. Moving every entry of home
             // (`~/*`) or of a personal folder empties it.
-            let complete_source_selection = {
-                let resource = &graph.resources[effect_resources[index].0 as usize];
+            // `member`: `target` is one path of a finite union, which is
+            // exact though its resource keeps the union's selection.
+            let complete_selection = |target: ResourceId,
+                                      requested: &effinterp_proto::ResourceExpr,
+                                      member: bool| {
+                let resource = &graph.resources[target.0 as usize];
                 resource.labels.as_ref().is_some_and(|labels| {
-                    let observed_system_tree = resource.selection == Selection::Exact
+                    let observed_system_tree = (member || resource.selection == Selection::Exact)
                         && matches!(&labels.lexical, Known(path)
                         if (labels.scope == Known(nah_proto::labels::PathScope::System)
                             || labels.selects_home == Reach::Yes
@@ -275,18 +227,24 @@ pub(super) fn project_content_flow(
                             || nah_proto::labels::system_tree::selects_root_or_system_tree(
                                 path.as_str(), view.path_identity(path.as_str()),
                             ))
-                            && view
-                                .observed_path(path.as_str())
+                            // The host answered the move's path as the
+                            // plan spells it; a Windows label spells it with
+                            // backslashes.
+                            && crate::observation_request::observation_bound(requested)
+                                .and_then(|(requested, _)| view.observed_path(&requested))
                                 .is_some_and(observed_as_directory));
-                    let home_pattern = format!(
-                        "{}/*",
-                        view.authority().home().as_str().trim_end_matches('/')
-                    );
+                    // The pattern and home compared in the plan's spelling,
+                    // which a Windows home (`C:\Users\me`) gets by its
+                    // separators: the engine spells the glob `C:/Users/me/*`.
+                    let platform = view.authority().platform();
+                    let home = slash_path_spelling(view.authority().home().as_str(), platform);
+                    let home_pattern = format!("{}/*", home.trim_end_matches('/'));
                     // Every entry of home, moved to a directory the host
                     // showed, as a personal folder's entries are below.
                     let complete_home_selection = matches!(
                         &resource.selection,
-                        Selection::Pattern { pattern, .. } if pattern == &home_pattern
+                        Selection::Pattern { pattern, .. }
+                            if slash_path_spelling(pattern, platform) == home_pattern
                     ) && labels.selects_home == Reach::Yes
                         && labels.scope == Known(nah_proto::labels::PathScope::Home)
                         && matches!(destinations.as_slice(), [(_, _, _, true)]);
@@ -303,6 +261,33 @@ pub(super) fn project_content_flow(
                     observed_system_tree || complete_home_selection || complete_folder_selection
                 })
             };
+            // A finite union of sources moves one of its members, so the
+            // move takes whichever member it is whole, as a move beneath a
+            // link whose target differs by alternative does.
+            let complete_source_selection =
+                complete_selection(effect_resources[index], &effect.resource, false)
+                    || member_effects
+                        .iter()
+                        .enumerate()
+                        .any(|(member, (owner, selected))| {
+                            *owner == index
+                                && complete_selection(
+                                    effect_resources[plan.effects.len() + member],
+                                    &selected.resource,
+                                    true,
+                                )
+                        });
+            // Danger check: an exact request, or one a model stated for a
+            // program it did not establish, whose name raises the request's
+            // dangers (`model_identity_unestablished`) as an exact one.
+            let named_request = |fact: usize, stated: &effinterp_proto::Effect| {
+                graph.facts[fact].certainty == Certainty::Exact
+                    || super::model_identity::model_identity_unestablished(
+                        plan,
+                        stated,
+                        view.authority().platform(),
+                    )
+            };
             let exact_source_deletion = if complete_source_selection
                 && matches!(destinations.as_slice(), [(_, _, true, _)])
                 && plan
@@ -314,25 +299,35 @@ pub(super) fn project_content_flow(
                         // reading withholds its paired deletion, and an
                         // argument boundary from this model leaves other argv
                         // readings open without retracting the transfer and
-                        // deletion this reading already established.
+                        // deletion this reading already established. An
+                        // unavailable listing of this very source doubts
+                        // which entries land, never that the source departs
+                        // from its path.
                         if claim.gaps.is_empty() {
                             return claim.level == effinterp_proto::CoverageLevel::Full;
                         }
+                        let own_provenance = |boundary: &effinterp_proto::Boundary| {
+                            !boundary.provenance.is_empty()
+                                && boundary
+                                    .provenance
+                                    .iter()
+                                    .all(|reference| effect.provenance.contains(reference))
+                        };
                         claim.gaps.iter().all(|gap| {
                             let boundary = &plan.boundaries[gap.0 as usize];
                             !GapCheck::Danger.weighs(plan, effect, gap.0 as usize)
                                 || boundary.reason
+                                    == effinterp_proto::BoundaryReason::OBSERVATION_UNAVAILABLE
+                                    && boundary.affected_resource.as_ref() == Some(&effect.resource)
+                                    && own_provenance(boundary)
+                                || boundary.reason
                                     == effinterp_proto::BoundaryReason::UNRECOGNIZED_ARGUMENTS
                                     && boundary.class == effinterp_proto::BoundaryClass::Unmodeled
                                     && boundary.scope == effinterp_proto::BoundaryScope::Invocation
-                                    && !boundary.provenance.is_empty()
-                                    && boundary
-                                        .provenance
-                                        .iter()
-                                        .all(|reference| effect.provenance.contains(reference))
+                                    && own_provenance(boundary)
                         })
                     })
-                && graph.facts[fact_id].certainty == Certainty::Exact
+                && named_request(fact_id, effect)
                 && effect.attributes.get("recursive")
                     == Some(&effinterp_proto::AttrValue::Bool(true))
             {
@@ -341,8 +336,7 @@ pub(super) fn project_content_flow(
                     .enumerate()
                     .find(|(deletion_index, deletion)| {
                         deletion.operation.as_str() == "filesystem.delete"
-                            && graph.facts[effect_facts[*deletion_index].0 as usize].certainty
-                                == Certainty::Exact
+                            && named_request(effect_facts[*deletion_index].0 as usize, deletion)
                             && deletion.resource == effect.resource
                             && deletion.execution == effect.execution
                             && deletion.realm == effect.realm
@@ -355,10 +349,15 @@ pub(super) fn project_content_flow(
             } else {
                 None
             };
-            if let Some((deletion_index, _)) = exact_source_deletion
-                && let Some(source) = &mut reach[deletion_index].own
-            {
-                source.recursive = true;
+            if let Some((deletion_index, _)) = exact_source_deletion {
+                // The move takes its source whole, and a finite union of
+                // sources is one of its members, each taken whole: the
+                // paths a move beneath a link whose target differs by
+                // alternative reaches.
+                let deletion = &mut reach[deletion_index];
+                for source in deletion.own.iter_mut().chain(&mut deletion.selected) {
+                    source.recursive = true;
+                }
             }
             if !matches!(destinations.as_slice(), [(_, assurance, _, _)]
                 if *assurance == effinterp_proto::CausalAssurance::Exact || graph.facts[fact_id].certainty == Certainty::Conservative)
@@ -406,6 +405,7 @@ pub(super) fn project_content_flow(
                         resource: *resource,
                         recursive: own.recursive,
                         device: None,
+                        pattern: None,
                     });
                 }
             }
@@ -443,6 +443,58 @@ pub(super) fn project_content_flow(
                     GapPhase::Translation,
                     "move-destination-unavailable",
                 );
+            }
+        }
+        // A member of a finite move source goes where the move takes it, so
+        // each member's move names the destination its owner's names.
+        for (member_index, (owner, _)) in member_effects.iter().enumerate() {
+            let FactPayload::FilesystemAccess {
+                operation: FilesystemOperation::Move,
+                destination: owner_destination,
+                ..
+            } = graph.facts[effect_facts[*owner].0 as usize].payload
+            else {
+                continue;
+            };
+            let member_fact = effect_facts[plan.effects.len() + member_index].0 as usize;
+            let realm = graph.facts[member_fact].realm.clone();
+            let FactPayload::FilesystemAccess {
+                operation: FilesystemOperation::Move,
+                target,
+                destination,
+                ..
+            } = &graph.facts[member_fact].payload
+            else {
+                continue;
+            };
+            if destination.is_some() {
+                continue;
+            }
+            let landing = match owner_destination.filter(|landing| {
+                landing != target && graph.resources[landing.0 as usize].realm == realm
+            }) {
+                Some(landing) => landing,
+                None => {
+                    let unknown = ResourceId(graph.resources.len() as u32);
+                    graph.resources.push(EffectResource {
+                        id: unknown,
+                        realm,
+                        identity: ResourceIdentity {
+                            kind: ResourceKind::HostPath,
+                            name: Unknown,
+                            provider: Unknown,
+                            details: Unknown,
+                        },
+                        selection: Selection::Unknown,
+                        labels: None,
+                    });
+                    unknown
+                }
+            };
+            if let FactPayload::FilesystemAccess { destination, .. } =
+                &mut graph.facts[member_fact].payload
+            {
+                *destination = Some(landing);
             }
         }
         for (member_index, (owner, _)) in member_effects.iter().enumerate() {

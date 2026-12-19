@@ -27,6 +27,9 @@ pub(crate) enum PrintedPathConsumer {
     LoopItems {
         nul: bool,
         lines: bool,
+        /// `true` for a `while read` loop reading one line or NUL-delimited
+        /// record per iteration; `false` for a `for` list over a capture.
+        from_read: bool,
     },
 }
 
@@ -51,13 +54,28 @@ pub struct ModelCausalBinding {
     pub to: ModelBindingEnd,
 }
 
+/// How a producer separates the path names it prints on stdout.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PrintedPathDelimiter {
+    /// One path per line (`\n`-separated: `find -print`, `ls`, `git ls-files`,
+    /// `printf '%s\n'`).
+    Newline,
+    /// NUL-separated (`\0`-separated: `find -print0`, `git diff -z`,
+    /// `printf '%s\0'`).
+    Nul,
+    /// Whitespace-separated on one or more lines (`echo`, `printf '%s '`,
+    /// `printf '%s\t'`). Splits under default `xargs` or default shell IFS,
+    /// not under line-oriented `-I`, `-d '\n'`, or `while read`.
+    Whitespace,
+}
+
 /// Printed path names, not bytes read from the named files.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PrintedPaths {
     /// Printed names, possibly containing unknown word parts.
     pub paths: Vec<Word>,
-    /// Whether the producer separates names with NUL rather than newlines.
-    pub nul: bool,
+    /// How the producer separates printed names.
+    pub delimiter: PrintedPathDelimiter,
     /// A possible producer's launch condition. Other output is unknown.
     pub condition: Option<effinterp_proto::Condition>,
     /// The directory whose entry names `paths` are, printed without it, as
@@ -77,6 +95,11 @@ pub struct StdinValue {
     pub(crate) piped: bool,
     /// The file that supplies stdin, such as a `<` redirection or a `cat` pipe.
     pub(crate) file: Option<StdinFile>,
+    /// A pipe whose producer only unpacks files on disk: every transform it
+    /// states is a decompression or archive-member extraction of them
+    /// (`stream_decode::DECOMPRESSED_FROM`), as `ar p tool.deb data.tar.gz`
+    /// is. An unpacking of these bytes reveals what those files hold.
+    pub(crate) unpacked_from_files: bool,
     /// The file whose text a here-string's lone `"$(cat FILE)"` supplies.
     /// The stream's bytes stay the here-string's value; only a model that
     /// runs stdin as a script demands FILE's bytes.
@@ -155,6 +178,7 @@ impl StdinValue {
             captured_file: None,
             piped: true,
             file: None,
+            unpacked_from_files: false,
             word: Word::new(vec![crate::word::WordPart::Unknown]),
             paths: Some(paths),
             provenance: vec![provenance],
@@ -304,13 +328,27 @@ impl<'a> InvocationCtx<'a> {
         }
     }
 
-    /// The tool dialect this invocation runs under: the host's, since only
-    /// the host realm carries host context. A container or remote realm runs
-    /// tools of its own, so there it is unknown.
+    /// The tool dialect this invocation runs under (`Nest::os_dialect`).
     pub(crate) fn os_dialect(&self, builder: &PlanBuilder) -> effinterp_proto::OsDialect {
-        match self.nest.context {
-            Some(context) if builder.is_host_realm() => context.os_dialect,
-            _ => effinterp_proto::OsDialect::Unknown,
+        self.nest.os_dialect(builder)
+    }
+
+    /// Whether this invocation runs the Windows tool whose program file is
+    /// `program_file` (such as `shutdown.exe`) rather than a Unix namesake:
+    /// on a Windows host every shell, Git Bash included, finds the System32
+    /// tool, and with no host context a Windows working directory or a launch
+    /// resolved to that file says the same. A Linux or macOS host runs its own.
+    pub(crate) fn runs_windows_tool(&self, builder: &PlanBuilder, program_file: &str) -> bool {
+        match self.os_dialect(builder) {
+            effinterp_proto::OsDialect::Windows => true,
+            effinterp_proto::OsDialect::Unknown => {
+                self.nest.path_platform == effinterp_proto::PathPlatform::Windows
+                    || builder.certified_executable.as_deref().is_some_and(|path| {
+                        let path = path.to_ascii_lowercase();
+                        path.rsplit(['\\', '/']).next() == Some(program_file)
+                    })
+            }
+            effinterp_proto::OsDialect::Linux | effinterp_proto::OsDialect::Macos => false,
         }
     }
 
@@ -444,6 +482,35 @@ impl<'a> InvocationCtx<'a> {
         }
     }
 
+    /// Analyze each known file an interpreter's script operand can select.
+    /// The caller retains the operand's spelling for argv and flow evidence.
+    pub(crate) fn for_launched_script_source(
+        &self,
+        builder: &mut PlanBuilder,
+        path: Option<&str>,
+        mut analyze: impl FnMut(&mut PlanBuilder, SourceResolution),
+    ) {
+        let Some(path) = path else {
+            analyze(builder, SourceResolution::Unavailable);
+            return;
+        };
+        let mut visit = |builder: &mut PlanBuilder, target: &str| {
+            let resolution =
+                self.resolve_source_operand(builder, target, SourcePurpose::LaunchedScript);
+            analyze(builder, resolution);
+        };
+        if let Some((crate::SourceNamespace::Host, absolute)) =
+            crate::paths::join_source_path(self.runtime_cwd, path)
+            && let Some(alternatives) = builder.created_source_alternatives(&absolute)
+        {
+            builder.for_created_source_target(&absolute, &alternatives, |builder, target| {
+                visit(builder, target.unwrap_or(path));
+            });
+        } else {
+            visit(builder, path);
+        }
+    }
+
     /// Select a source operand in the invocation's source namespace before requesting its bytes.
     pub(crate) fn resolve_source_operand(
         &self,
@@ -561,10 +628,12 @@ impl<'a> InvocationCtx<'a> {
         provenance: &[ProvenanceRef],
         authorship: Option<SourceAuthorship>,
     ) {
+        let source_value_producers = builder.nested_source_value_producers(provenance);
         let transition = Transition::file(subject)
             .source_cwd(self.runtime_cwd)
             .runtime_cwd(self.runtime_cwd)
-            .cwd(builder.current_execution_cwd(), self.cwd_node);
+            .cwd(builder.current_execution_cwd(), self.cwd_node)
+            .source_value_producers(source_value_producers);
         self.nest.nest(
             builder,
             if let Some(authorship) = authorship {

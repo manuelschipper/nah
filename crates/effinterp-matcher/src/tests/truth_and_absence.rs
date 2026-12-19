@@ -548,6 +548,7 @@ fn invalid_queries_and_exhausted_work_are_refused() {
         traversal: Traversal::ByteFlow {
             assurance: ByteFlowAssurance::Exact,
             edges: all_byte_edges(),
+            avoiding: None,
         },
         provenance: RouteProvenance::Any,
         absence: FlowAbsence::CausalCoverage,

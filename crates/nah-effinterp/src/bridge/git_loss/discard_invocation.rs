@@ -1,4 +1,3 @@
-use super::discard_states::names_pathspec;
 use super::git_hook_boundaries::git_hook_boundary;
 use crate::bridge::gap_classes::GapCheck;
 use crate::bridge::missing_delete::invocation_file_output;
@@ -6,6 +5,7 @@ use crate::bridge::shell_order::{
     AfterDelete, runs_after_command, shell_boundary_runs_after_delete, shell_effect_span,
     shell_source, shell_unmerged_checkout_finishes_before,
 };
+use nah_proto::guard_host::boundary_names_git_pathspec;
 use nah_proto::observation::PathKind;
 
 /// The shell recognizes this stream before it walks a deferred pipeline
@@ -96,10 +96,9 @@ pub(super) fn discard_state_unchanged_before(
                 .any(|domain| matches!(domain.0.as_str(), "filesystem" | "git" | "process"))
             || git_hook_boundary(plan, index, effect)
             || unmerged_listing && bound_xargs_items(view, effect, boundary)
-            || plan
-                .effects
-                .iter()
-                .any(|other| other.execution == effect.execution && names_pathspec(boundary, other))
+            || plan.effects.iter().any(|other| {
+                other.execution == effect.execution && boundary_names_git_pathspec(boundary, other)
+            })
             || !tied.is_empty() && tied.iter().all(|other| after(other))
     }) && plan
         .effects
@@ -152,7 +151,10 @@ pub(in crate::bridge) fn invocation_adds_no_discarded_work(
     )
 }
 
-/// Excuse check: a gap is spared only where `boundary_spared` proves it cannot run first.
+/// Excuse check: a gap is spared only where `boundary_spared` proves it cannot
+/// run first, and an effect of a program whose identity is not established
+/// (`model_identity_unestablished`) only where `spared` proves it, since what
+/// that program does is unknown.
 pub(in crate::bridge) fn discard_invocation_preserves(
     view: &crate::plan_view::PlanView<'_>,
     spared: &dyn Fn(usize, &effinterp_proto::Effect) -> bool,
@@ -160,22 +162,21 @@ pub(in crate::bridge) fn discard_invocation_preserves(
     unchanged: impl Fn(usize, &effinterp_proto::Effect) -> bool,
 ) -> bool {
     let plan = view.plan();
+    let platform = view.authority().platform();
     view.boundaries().all(|(boundary_index, boundary)| {
         !boundary
             .domains
             .iter()
             .any(|domain| matches!(domain.0.as_str(), "filesystem" | "git" | "process"))
             || boundary_spared(boundary_index, boundary)
-            || plan
-                .effects
-                .iter()
-                .enumerate()
-                .any(|(index, other)| names_pathspec(boundary, other) && spared(index, other))
-    }) && plan
-        .effects
-        .iter()
-        .enumerate()
-        .all(|(index, other)| unchanged(index, other) || spared(index, other))
+            || plan.effects.iter().enumerate().any(|(index, other)| {
+                boundary_names_git_pathspec(boundary, other) && spared(index, other)
+            })
+    }) && plan.effects.iter().enumerate().all(|(index, other)| {
+        unchanged(index, other)
+            && !crate::bridge::model_identity::model_identity_unestablished(plan, other, platform)
+            || spared(index, other)
+    })
 }
 
 /// The ignore and index facts must still hold when this delete starts. Git

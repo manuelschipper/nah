@@ -2,9 +2,12 @@
 
 use crate::action::Coverage;
 use crate::ctx::SchemaVersion;
+use crate::nap_status::NapStatus;
 use serde::{Deserialize, Serialize};
 
-use super::{DecisionCore, DecisionError, GuardAttribution, Verdict, ensure_sorted_unique, text};
+use super::{
+    BlockCause, DecisionCore, DecisionError, GuardAttribution, NamedRule, RuleKind, Verdict, text,
+};
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct DecisionEnvelope {
@@ -107,13 +110,50 @@ impl<'de> Deserialize<'de> for Decision {
     }
 }
 
+/// One rule a block names, as `nah decide` reports it.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct BlockingRule {
+    /// The rule ID, `guard/rule`, as `nah guards --json` lists it.
+    pub id: String,
+    pub kind: RuleKind,
+    /// The advice of the rule's record for the agent. Advice only, never a
+    /// way around the rule.
+    pub next_step: String,
+}
+
+/// One typed reason a check stopped short of a full evaluation, such as
+/// `analysis` / `effinterp-engine` / `deadline-exceeded`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct CheckFailure {
+    /// `nah` for a component that failed, `analysis` for a stop the analysis
+    /// made itself, as at a limit or its deadline.
+    pub source: String,
+    pub component: String,
+    pub code: String,
+}
+
+/// The machine contract `nah decide` prints. Within a schema version fields
+/// and codes are only added; removing or changing one takes a new version.
+/// Unsupported: reading it back into this type, whose closed codes would
+/// reject the ones a later build adds. Nothing in Nah reads it.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct DecisionOutput {
     schema: &'static str,
     v: SchemaVersion,
     verdict: Verdict,
     reason: String,
+    /// The shipped rules that matched, sorted by name. A `self` rule or one an
+    /// unfinished check only suspects is in `rules` alone.
     policy_attributions: Vec<GuardAttribution>,
+    /// Why the call blocked; null for a delegate.
+    cause: Option<BlockCause>,
+    /// Every rule the block names, the one that leads `reason` first.
+    rules: Vec<BlockingRule>,
+    /// Why the check stopped short, with either verdict; empty when it did
+    /// not.
+    failures: Vec<CheckFailure>,
+    /// The nap this decision honoured; null while awake.
+    nap: Option<NapStatus>,
     id: String,
     coverage: Coverage,
     duration_us: u64,
@@ -122,115 +162,34 @@ pub struct DecisionOutput {
 impl DecisionOutput {
     pub const SCHEMA: &'static str = "nah/decide/v1";
 
-    pub fn new(core: &DecisionCore, id: &str, duration_us: u64) -> Result<Self, DecisionError> {
-        Ok(Self::from_validated(core, text(id)?, duration_us))
-    }
-
-    fn from_validated(core: &DecisionCore, id: String, duration_us: u64) -> Self {
-        let reason = core.reason.clone();
-        Self {
+    /// The output for `core`. `describe_rule` gives the record of each rule the
+    /// block names.
+    pub fn new(
+        core: &DecisionCore,
+        id: &str,
+        duration_us: u64,
+        failures: Vec<CheckFailure>,
+        nap: Option<NapStatus>,
+        describe_rule: impl Fn(&NamedRule) -> BlockingRule,
+    ) -> Result<Self, DecisionError> {
+        Ok(Self {
             schema: Self::SCHEMA,
             v: SchemaVersion::V1,
             verdict: core.verdict,
-            reason,
+            reason: core.reason.clone(),
             policy_attributions: core.policy_attributions.clone(),
-            id,
+            cause: core.cause,
+            rules: core.rules.iter().map(describe_rule).collect(),
+            failures,
+            nap,
+            id: text(id)?,
             coverage: core.coverage,
             duration_us,
-        }
-    }
-
-    pub const fn version(&self) -> SchemaVersion {
-        self.v
-    }
-
-    pub const fn schema(&self) -> &'static str {
-        self.schema
+        })
     }
 
     pub const fn verdict(&self) -> Verdict {
         self.verdict
-    }
-
-    pub fn reason(&self) -> &str {
-        &self.reason
-    }
-
-    pub fn policy_attributions(&self) -> &[GuardAttribution] {
-        &self.policy_attributions
-    }
-
-    pub fn id(&self) -> &str {
-        &self.id
-    }
-
-    pub const fn coverage(&self) -> Coverage {
-        self.coverage
-    }
-
-    pub const fn duration_us(&self) -> u64 {
-        self.duration_us
-    }
-}
-
-impl<'de> Deserialize<'de> for DecisionOutput {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        let value = serde_json::Value::deserialize(deserializer)?;
-        if value.get("v").and_then(serde_json::Value::as_u64) != Some(1) {
-            return Err(serde::de::Error::custom("unsupported-version"));
-        }
-        #[derive(Deserialize)]
-        #[serde(deny_unknown_fields)]
-        struct Wire {
-            schema: String,
-            v: SchemaVersion,
-            verdict: Verdict,
-            reason: String,
-            policy_attributions: Vec<GuardAttribution>,
-            id: String,
-            coverage: Coverage,
-            duration_us: u64,
-        }
-        let wire: Wire = serde_json::from_value(value).map_err(serde::de::Error::custom)?;
-        if wire.schema != Self::SCHEMA {
-            return Err(serde::de::Error::custom("unsupported-decision-schema"));
-        }
-        text(&wire.reason).map_err(serde::de::Error::custom)?;
-        text(&wire.id).map_err(serde::de::Error::custom)?;
-        ensure_sorted_unique(
-            &wire.policy_attributions,
-            DecisionError::NonCanonicalOrder,
-            DecisionError::DuplicateAttribution,
-        )
-        .map_err(serde::de::Error::custom)?;
-        if wire.verdict == Verdict::Delegate && !wire.policy_attributions.is_empty() {
-            return Err(serde::de::Error::custom(
-                DecisionError::UnexpectedAttribution,
-            ));
-        }
-        Ok(Self {
-            schema: Self::SCHEMA,
-            v: wire.v,
-            verdict: wire.verdict,
-            reason: wire.reason,
-            policy_attributions: wire.policy_attributions,
-            id: wire.id,
-            coverage: wire.coverage,
-            duration_us: wire.duration_us,
-        })
-    }
-}
-
-impl From<&Decision> for DecisionOutput {
-    fn from(decision: &Decision) -> Self {
-        Self::from_validated(
-            &decision.core,
-            decision.envelope.id.clone(),
-            decision.envelope.duration_us,
-        )
     }
 }
 

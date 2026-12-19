@@ -34,7 +34,7 @@
         "kind": "fact_assertions",
         "name": "p18b/devtools/prefix-wrappers@v1",
         "path": "../../tests/fixtures/model_tranche/prefix-wrappers.json",
-        "digest": "blake3:83e84fa7ac511a77fd26adc57789ae951532c055797f4f1767769dd3e268e7d9"
+        "digest": "blake3:dbfa7c204dc6ef3f4fcbbc8405645f114ba4c0ddea8eb2a0c5e2c5edc5b16183"
       }
     ],
     "negative_tests": [

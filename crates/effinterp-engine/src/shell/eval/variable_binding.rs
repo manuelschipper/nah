@@ -8,8 +8,8 @@
 use std::collections::BTreeSet;
 
 use effinterp_proto::{
-    Boundary, BoundaryClass, BoundaryReason, Domain, Port, ProvenanceKind, ProvenanceRef,
-    ResourceExpr,
+    Boundary, BoundaryClass, BoundaryReason, Condition, Domain, Port, ProvenanceKind,
+    ProvenanceRef, ResourceExpr,
 };
 
 use crate::builder::PlanBuilder;
@@ -22,10 +22,11 @@ use crate::shell::{CapturedName, Converted, Shell, parse};
 use crate::word::{Word, WordPart};
 
 use super::source_and_eval::expand_sourced_assignments;
+use scalar_assignment::{join_scalar_words, prior_scalar_word};
 
 mod array_assignment;
-pub(in crate::shell) mod branch_coverage;
 mod export_variable;
+mod keyed_array_assignment;
 pub(in crate::shell) mod loop_variable_binding;
 mod mapfile_builtin;
 pub(in crate::shell) mod read_builtin;
@@ -34,7 +35,8 @@ pub(super) mod transparent_writes;
 pub(in crate::shell) mod variable_declaration;
 pub(in crate::shell) mod variable_narrowing;
 
-use array_assignment::bind_array_variable;
+use array_assignment::{assign_scalar_over_array, bind_array_variable};
+use keyed_array_assignment::{bind_keyed_array_variable, declared_associative};
 use variable_declaration::{CaseAttribute, convert_declared_case};
 
 /// Cap on the candidate value lists an array binding retains.
@@ -62,7 +64,38 @@ impl Shell<'_> {
         if assign.subscript.is_none()
             && let [Seg::ArrayLit { source, span }] = assign.value.segs.as_slice()
         {
-            let expansion = self.expand_array_literal(builder, env, source, *span);
+            let case = env
+                .value_attributes
+                .get(&assign.name)
+                .map_or(CaseAttribute::None, |attributes| attributes.case);
+            let associative = declared_associative(env, &assign.name);
+            if case != CaseAttribute::None {
+                self.record_shell_locale_match(
+                    builder,
+                    env,
+                    assign.span,
+                    "shell_declared_case",
+                    crate::locale_match::LocaleCategory::CharacterType,
+                );
+            }
+            if let Some(literal) =
+                self.expand_keyed_array_literal(builder, env, source, *span, associative, case)
+            {
+                bind_keyed_array_variable(
+                    builder,
+                    env,
+                    assign.name.clone(),
+                    literal,
+                    assign.append,
+                    conditional,
+                    self.nest.limits.max_shell_words,
+                );
+                return;
+            }
+            let mut expansion = self.expand_array_literal(builder, env, source, *span);
+            for element in expansion.variants.iter_mut().flatten() {
+                convert_declared_case(&mut element.word, case);
+            }
             bind_array_variable(
                 builder,
                 env,
@@ -154,19 +187,216 @@ impl Shell<'_> {
         guarded: bool,
     ) {
         for assign in converted.pending_assigns.drain(..) {
-            bind_scalar_variable(
+            let target = env.reference_target(&assign.name);
+            let previous_word = target
+                .as_deref()
+                .filter(|_| conditional || guarded)
+                .map(|target| prior_scalar_word(builder, env, target));
+            let literal = assign.word.as_literal().map(str::to_string);
+            if !bind_scalar_variable(
                 builder,
                 env,
-                assign.name,
-                assign.value,
+                assign.name.clone(),
+                literal,
                 conditional,
                 guarded,
                 assign.span,
                 converted.assign_nodes.clone(),
                 converted.producers.clone(),
-            );
+            ) {
+                continue;
+            }
+            let Some(target) = target else {
+                continue;
+            };
+            if let Some(entry) = env.vars.get_mut(&target)
+                && assign.word.as_literal().is_none()
+            {
+                let assigned = assign.word;
+                let alternatives =
+                    assigned.finite_alternatives(self.nest.limits.max_value_cardinality as usize);
+                let literals = alternatives
+                    .map(|alternatives| {
+                        alternatives
+                            .into_iter()
+                            .filter_map(|word| word.as_literal().map(str::to_string))
+                            .collect::<BTreeSet<_>>()
+                    })
+                    .unwrap_or_default();
+                if conditional || guarded {
+                    entry.may.extend(literals);
+                } else {
+                    entry.may = literals;
+                }
+                entry.word = Some(join_scalar_words(
+                    builder,
+                    previous_word,
+                    assigned,
+                    self.nest.limits.max_value_cardinality,
+                ));
+                entry.saturation_key = variable_saturation_key(
+                    None,
+                    &entry.may,
+                    entry.word.as_ref(),
+                    entry.script_may_set,
+                    entry.unresolved_default_override,
+                );
+            }
         }
     }
+}
+
+/// A local's enclosing call can be conditional without adding a path inside
+/// the call that skips an exhaustive set of its own branch writes.
+fn scalar_branch_condition(
+    builder: &PlanBuilder,
+    env: &ShellEnv,
+    name: &str,
+    condition: &Condition,
+) -> Option<Condition> {
+    if name != "PATH"
+        && !env.exported.contains(name)
+        && let Some(frame) = env.local_frames.last()
+        && frame.bindings.contains_key(name)
+    {
+        if env.readonly_unsure.contains(name) {
+            return None;
+        }
+        builder.condition_since(frame.condition_depth)
+    } else {
+        Some(condition.clone())
+    }
+}
+
+/// Record `unset NAME` of a scalar. Where it runs, the name holds no value:
+/// a plain `$NAME` expands to nothing, and a set test (`${NAME+...}`,
+/// `[ -v NAME ]`) finds it unset, which an empty value does not give. So
+/// the unset adds no literal to the values the name may hold (`VarEntry::may`);
+/// it marks the name as possibly unset instead. An unset that may not run
+/// keeps what the paths that skip it hold, and its word joins their word
+/// with the empty text a plain expansion reads where it ran, so it is a
+/// known write, not an unknown one. Returns whether the name is unset on
+/// every path: the unset certainly ran, or it completes an exhaustive branch
+/// whose every arm unsets the name.
+pub(in crate::shell::eval) fn unset_scalar_variable(
+    builder: &mut PlanBuilder,
+    env: &mut ShellEnv,
+    name: &str,
+    conditional: bool,
+    guarded: bool,
+    span: ShellSpan,
+    max_cardinality: u64,
+) -> bool {
+    let may_not_run = conditional || guarded;
+    let skipped_values = env
+        .vars
+        .get(name)
+        .map(|entry| entry.may.clone())
+        .unwrap_or_default();
+    let skipped_word = may_not_run.then(|| prior_scalar_word(builder, env, name));
+    bind_scalar_variable(
+        builder,
+        env,
+        name.to_string(),
+        Some(String::new()),
+        conditional,
+        guarded,
+        span,
+        Vec::new(),
+        Vec::new(),
+    );
+    let Some(entry) = env.vars.get_mut(name) else {
+        return !may_not_run;
+    };
+    entry.conditional_literal = None;
+    entry.spelled_by_call = !may_not_run;
+    entry.may_be_unset = true;
+    if let Some(branch) = entry.branches.last_mut()
+        && branch.span == span
+    {
+        branch.unset = true;
+    }
+    let unset_everywhere = match skipped_word {
+        None => {
+            entry.may.clear();
+            true
+        }
+        Some(skipped_word) => {
+            entry.may = skipped_values;
+            entry.word = Some(join_scalar_words(
+                builder,
+                Some(skipped_word),
+                Word::literal(""),
+                max_cardinality,
+            ));
+            entry.word_condition = None;
+            match settle_covering_branch_writes(entry, max_cardinality) {
+                Some(CoveringBranchWrites::EveryArmUnsets) => {
+                    // No path keeps the value from before the branch.
+                    entry.value = Some(String::new());
+                    entry.may.clear();
+                    entry.word = None;
+                    entry.producers_condition = None;
+                    entry.earlier_producers.clear();
+                    true
+                }
+                Some(CoveringBranchWrites::SomeArmSets) | None => false,
+            }
+        }
+    };
+    entry.saturation_key = variable_saturation_key(
+        entry.value.as_deref(),
+        &entry.may,
+        entry.word.as_ref(),
+        true,
+        entry.unresolved_default_override,
+    );
+    unset_everywhere
+}
+
+/// What the writes of one exhaustive branch leave once they cover its every
+/// arm (`settle_covering_branch_writes`).
+pub(super) enum CoveringBranchWrites {
+    /// Some arm assigns a value; the others may unset the name.
+    SomeArmSets,
+    /// Every arm unsets the name.
+    EveryArmUnsets,
+}
+
+/// Where the recorded writes of one exhaustive branch (`VarEntry::branches`)
+/// cover its every arm, every path ran one of them, so the value from before
+/// the branch is no longer an alternative. The name then holds one of the
+/// arms' literals, or is unset where an arm unset it. Sets the word, the
+/// values the name may hold and whether it may be unset, except where every
+/// arm unsets it, which the caller records. `None` where the writes do not
+/// cover every arm.
+pub(super) fn settle_covering_branch_writes(
+    entry: &mut VarEntry,
+    max_cardinality: u64,
+) -> Option<CoveringBranchWrites> {
+    let arm = entry.branches.first()?.exhaustive_arm()?;
+    if entry.branches.len() != arm.arms as usize || entry.branches.len() as u64 > max_cardinality {
+        return None;
+    }
+    if entry.branches.iter().all(|branch| branch.unset) {
+        return Some(CoveringBranchWrites::EveryArmUnsets);
+    }
+    let mut alternatives = Vec::new();
+    for branch in &entry.branches {
+        let mut word = Word::literal(&branch.value);
+        word.model_argument_choice = branch.local_branch.is_some();
+        Word::push_alternative(&mut alternatives, word);
+    }
+    entry.word = Some(Word::new(vec![WordPart::Union(alternatives)]));
+    entry.word_condition = None;
+    entry.may = entry
+        .branches
+        .iter()
+        .filter(|branch| !branch.unset)
+        .map(|branch| branch.value.clone())
+        .collect();
+    entry.may_be_unset = entry.branches.iter().any(|branch| branch.unset);
+    Some(CoveringBranchWrites::SomeArmSets)
 }
 
 /// A conditional scalar binding keeps producers of earlier writes on
@@ -209,10 +439,12 @@ pub(super) fn bind_scalar_variable(
         });
         return false;
     };
-    // A readonly name keeps the value it was fixed with.
+    // A readonly name keeps the value it was fixed with, and one that may be
+    // readonly may keep it.
     if env.readonly.contains(&name) {
         return false;
     }
+    let conditional = conditional || env.readonly_unsure.contains(&name);
     // The shell expands `PS4` itself, before each command it traces.
     if name == "PS4" {
         env.observes_later_bindings = true;
@@ -258,6 +490,8 @@ pub(super) fn bind_scalar_variable(
         builder.note_saturated_at("max_analysis_bytes", Some((span.start, span.end)));
         return false;
     }
+    let may_be_unset =
+        (conditional || guarded) && env.vars.get(&name).is_none_or(|entry| entry.may_be_unset);
     env.unset.remove(&name);
     let previous = env.vars.get(&name);
     let mut branches = Vec::new();
@@ -265,15 +499,20 @@ pub(super) fn bind_scalar_variable(
         && !guarded
         && env.exhaustive_branch_writes
         && let Some(value) = &literal
-        && let Some(condition @ effinterp_proto::Condition::Atom { .. }) =
-            builder.current_condition()
-        && let effinterp_proto::Condition::Atom { atom } = &condition
+        && let Some(condition) = builder.current_condition()
+        && let Some(Condition::Atom { atom }) =
+            scalar_branch_condition(builder, env, &name, &condition)
         && atom.origin.kind == effinterp_proto::ConditionKind::Branch
         && atom.exhaustive
     {
-        let prior = previous.into_iter().flat_map(|entry| &entry.branches).filter(|branch| {
-            matches!(&branch.condition, effinterp_proto::Condition::Atom { atom: old } if old.origin == atom.origin && old.arm != atom.arm)
-        });
+        let prior = previous
+            .into_iter()
+            .flat_map(|entry| &entry.branches)
+            .filter(|branch| {
+                branch
+                    .exhaustive_arm()
+                    .is_some_and(|old| old.origin == atom.origin && old.arm != atom.arm)
+            });
         let bytes = prior
             .clone()
             .map(|branch| crate::limits::NODE_BYTES + branch.value.len() as u64)
@@ -282,6 +521,9 @@ pub(super) fn bind_scalar_variable(
             branches.extend(prior.cloned());
             branches.push(BranchValue {
                 value: value.clone(),
+                unset: false,
+                local_branch: (!matches!(condition, Condition::Atom { .. }))
+                    .then(|| Box::new(atom.origin)),
                 condition,
                 held_conditions: env.chain_held.clone(),
                 span,
@@ -312,7 +554,9 @@ pub(super) fn bind_scalar_variable(
         if builder.budget().try_charge_bytes(bytes) {
             branches.push(BranchValue {
                 value: value.clone(),
+                unset: false,
                 condition,
+                local_branch: None,
                 held_conditions: env.chain_held.clone(),
                 span,
                 antecedents: antecedents.clone(),
@@ -377,6 +621,16 @@ pub(super) fn bind_scalar_variable(
     }
     // A write that may not have run keeps its literal for the uses where it
     // certainly did.
+    assign_scalar_over_array(
+        builder,
+        env,
+        &name,
+        literal.as_deref(),
+        conditional || guarded,
+        span,
+        &antecedents,
+        &producers,
+    );
     let conditional_literal = producers_condition
         .as_ref()
         .and(value.is_none().then_some(literal))
@@ -408,6 +662,8 @@ pub(super) fn bind_scalar_variable(
             earlier_producers,
             script_set,
             script_may_set: true,
+            may_be_unset,
+            spelled_by_call: false,
             captured_name: CapturedName::Visible,
             transparent_writes: Vec::new(),
         },

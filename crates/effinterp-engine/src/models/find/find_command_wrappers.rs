@@ -17,9 +17,13 @@ const FIND_ENV_SWITCHES: &[&str] = &["-i", "--ignore-environment"];
 /// The command left once the prefix wrappers around it are stripped
 /// (`sudo tee`, `env LC_ALL=C rm`), or `None` where a wrapper option this
 /// does not read may change what runs.
-fn find_unwrapped_command(mut command: &[Word]) -> Option<&[Word]> {
+fn find_unwrapped_command(
+    mut command: &[Word],
+    dialect: effinterp_proto::OsDialect,
+) -> Option<&[Word]> {
     loop {
-        let name = crate::models::utility_name(command);
+        let name = crate::models::utility_name(command, dialect);
+        let name = name.as_ref();
         if !wrapper_has_capability(name, ProgramCapability::CommandPrefix) {
             return Some(command);
         }
@@ -53,10 +57,10 @@ fn find_unwrapped_command(mut command: &[Word]) -> Option<&[Word]> {
 /// `tee` empties each file it opens unless it appends, which depends on how
 /// the host's tee reads its options.
 pub(crate) fn find_command_discards(command: &[Word], dialect: effinterp_proto::OsDialect) -> bool {
-    let Some(command) = find_unwrapped_command(command) else {
+    let Some(command) = find_unwrapped_command(command, dialect) else {
         return false;
     };
-    match crate::models::utility_name(command) {
+    match crate::models::utility_name(command, dialect).as_ref() {
         "rm" | "unlink" | "shred" | "truncate" => true,
         "tee" => tee_truncates(command, crate::models::utility_dialect(command, dialect)),
         _ => false,
@@ -147,7 +151,7 @@ fn find_standard_model_id(
     ctx: &InvocationCtx,
     executable: &Word,
 ) -> Option<&'static str> {
-    let name = crate::exec::dispatch_program_name(executable)?;
+    let name = crate::exec::dispatch_program_name(executable, ctx.os_dialect(builder))?;
     if executable.as_literal() == Some(name) {
         if ctx
             .environment_value("PATH")
@@ -171,19 +175,24 @@ pub(super) fn find_expression_only_lists(words: &[Word]) -> bool {
 }
 
 /// The spelling of a `find` that only lists, run by name, by path
-/// (`/usr/bin/find`) or behind prefix wrappers (`sudo find`). `env` and a
-/// `NAME=VALUE` word may change which program `find` names, so neither is
-/// seen through.
-pub(crate) fn find_listing_program(argv: &[Word]) -> Option<&str> {
-    let command = find_unwrapped_command(argv)?;
-    (crate::models::utility_name(command) == "find"
+/// (`/usr/bin/find`, `C:\msys64\usr\bin\find.exe`) or behind prefix
+/// wrappers (`sudo find`): its command word as written, the key a shell
+/// function or alias of that name would have. `env` and a `NAME=VALUE` word
+/// may change which program `find` names, so neither is seen through.
+pub(crate) fn find_listing_program(
+    argv: &[Word],
+    dialect: effinterp_proto::OsDialect,
+) -> Option<&str> {
+    let command = find_unwrapped_command(argv, dialect)?;
+    (crate::models::utility_name(command, dialect) == "find"
         && argv[..argv.len() - command.len()].iter().all(|word| {
             crate::models::assignment(word).is_none()
                 && word.as_literal().is_some()
-                && crate::models::utility_name(std::slice::from_ref(word)) != "env"
+                && crate::models::utility_name(std::slice::from_ref(word), dialect) != "env"
         })
         && find_expression_only_lists(&argv[1..]))
-    .then(|| crate::models::invoked_utility(command))
+    .then(|| command.first().and_then(Word::as_literal))
+    .flatten()
 }
 
 #[cfg(test)]

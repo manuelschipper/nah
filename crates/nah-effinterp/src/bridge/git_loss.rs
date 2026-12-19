@@ -12,6 +12,8 @@ mod discard_invocation;
 mod discard_states;
 mod git_hook_boundaries;
 mod history_rewrite;
+#[cfg(kani)]
+mod kani_proofs;
 mod observed_discard_loss;
 mod recursive_delete;
 mod ref_deletion;
@@ -33,7 +35,6 @@ use discard_invocation::{
     discard_state_unchanged_before, file_output_path, reads_only_for_ref_loss,
     unmerged_listing_producer, writes_only_invocation_output,
 };
-pub use discard_states::names_pathspec;
 use discard_states::{checkout_discard_mode, discard_states};
 pub(super) use history_rewrite::git_rewrite_loses_nothing;
 use history_rewrite::{reset_target, rewrite_state_path};
@@ -43,7 +44,8 @@ use observed_discard_loss::{
 };
 use recursive_delete::unforced_git_rm;
 pub(super) use recursive_delete::{
-    deleted_path, judged_deleted_paths, observed_nested_repository, rebuildable_ancestor,
+    deleted_path, judged_deleted_paths, judged_deleted_paths_from_parts,
+    observed_nested_repository, rebuildable_ancestor,
 };
 use ref_deletion::{
     deletes_stash, ref_deletion, unforced_branch_delete, unforced_branch_delete_keeps,
@@ -397,6 +399,18 @@ pub(super) fn git_discard_loses_nothing(
         }
 }
 
+/// Pure check for whether a prior invocation output's path was already clean
+/// before a later restore or clean touches it.
+const fn earlier_output_is_clean_core(
+    restores_nothing: Option<bool>,
+    finishes_before: bool,
+    checks_restores: bool,
+    index_has_entries: Option<bool>,
+) -> bool {
+    matches!(restores_nothing, Some(true))
+        && (!finishes_before || !checks_restores || matches!(index_has_entries, Some(false)))
+}
+
 /// Check what an existing path holds before the writer touches it, even
 /// when the discard selects other paths. A completed edit to a tracked
 /// file is available work when a later restore starts.
@@ -412,10 +426,12 @@ fn earlier_output_is_clean(
             &prior_output_state(state.directory.clone(), state.repository.clone(), path),
         )
         .is_some_and(|value| {
-            value.restores_nothing() == Some(true)
-                && (!finishes_before
-                    || state.restores.is_none()
-                    || value.index_has_entries() == Some(false))
+            earlier_output_is_clean_core(
+                value.restores_nothing(),
+                finishes_before,
+                state.restores.is_some(),
+                value.index_has_entries(),
+            )
         })
     })
 }

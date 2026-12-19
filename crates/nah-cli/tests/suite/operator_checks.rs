@@ -25,13 +25,16 @@ fn weakening_requires_both_operator_streams_before_any_mutation() {
     for args in [
         vec!["guards", "strict"],
         vec!["rule", "on", "machine/system-services-stop"],
+        vec!["rule", "advice", "set", "work/project-delete", "Stop."],
     ] {
         let output = support::nah(&home, &home, &args, None);
         assert!(output.status.success(), "{args:?}: {output:?}");
     }
     let before = snapshot(&home);
-    // Each turns some rule off.
+    // Each turns some rule off, or changes what a block tells the agent.
     let mut commands = vec![
+        vec!["rule", "advice", "set", "work/stash-clear", "Go on."],
+        vec!["rule", "advice", "clear", "work/project-delete"],
         vec!["rule", "off", "machine/outside-workspace-delete"],
         vec!["guard", "off", "infrastructure"],
         vec!["guards", "reset"],

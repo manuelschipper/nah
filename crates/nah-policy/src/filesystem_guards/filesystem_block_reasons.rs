@@ -53,6 +53,13 @@ pub(crate) fn filesystem_effects_reason(
                 _ => Change::Overwrite,
             };
             let target = match (rule, change) {
+                _ if plan.effects[effect]
+                    .attributes
+                    .get(effinterp_proto::CREATED_LINK_TARGETS_UNBOUNDED)
+                    == Some(&effinterp_proto::AttrValue::Bool(true)) =>
+                {
+                    "a location reached through a link with too many possible targets".to_owned()
+                }
                 ("machine/outside-workspace-delete", _)
                     if unresolved_tree_delete(plan, host, effect) =>
                 {
@@ -258,6 +265,7 @@ fn selects_path(host: &dyn GuardHostFacts, effect: usize, path: PathRule, recurs
                 recursive: reached.recursive,
                 device: reached.device,
                 linked_readings: reached.linked_readings.as_deref(),
+                matched_entries_taken_whole: reached.matched_entries_taken_whole,
             },
             host,
         )

@@ -155,8 +155,13 @@ const AZ_COMMON_SWITCHES: &[&str] = &[
 /// certificate deletes, and the reviewed deletes of other provisioned
 /// resources: compute, networking, edge, identity and account scopes. Other
 /// verbs keep their existing handling.
-pub(super) fn cloud_resource_delete(argv: &[Word]) -> Option<CloudResourceDelete> {
-    let tool = crate::models::args::basename(argv.first()?.as_literal()?);
+pub(super) fn cloud_resource_delete(
+    argv: &[Word],
+    dialect: effinterp_proto::OsDialect,
+) -> Option<CloudResourceDelete> {
+    argv.first()?.as_literal()?;
+    let tool = crate::models::invoked_utility(argv, dialect);
+    let tool = tool.as_ref();
     let (common_values, common_switches, scope_values) = match tool {
         "aws" => (AWS_COMMON_VALUES, AWS_COMMON_SWITCHES, CLOUD_SCOPE_FLAGS),
         "gcloud" => (
@@ -562,6 +567,9 @@ impl<'a> DeleteArguments<'a> {
 
 /// Whether argv is a reviewed delete that [`cloud_resource_delete_effect`] emits
 /// without a boundary of its own.
-pub(super) fn cloud_resource_delete_resolved(argv: &[Word]) -> bool {
-    cloud_resource_delete(argv).is_some_and(|delete| delete.resolved(argv))
+pub(super) fn cloud_resource_delete_resolved(
+    argv: &[Word],
+    dialect: effinterp_proto::OsDialect,
+) -> bool {
+    cloud_resource_delete(argv, dialect).is_some_and(|delete| delete.resolved(argv))
 }

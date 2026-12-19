@@ -10,6 +10,7 @@
 
 mod builder;
 mod condition_budget;
+mod condition_coverage;
 mod control_flow;
 mod data_file;
 mod dependency_calls;
@@ -29,9 +30,11 @@ mod locale_match;
 mod models;
 mod module_summary;
 mod nest;
+mod nesting_budget;
 pub mod operand;
 mod paths;
 mod permission_mode;
+mod process_paths;
 pub mod program_roles;
 pub use paths::SourcePattern;
 pub use shell::shell_rubylib_paths;
@@ -50,11 +53,13 @@ use std::collections::BTreeMap;
 pub use builder::PlanBuilder;
 /// The modeled creation evidence behind a content read's resolved link target.
 pub const FOLLOWED_CREATED_LINK_MODEL: &str = "filesystem/follow-created-link@v1";
+pub(crate) const UNBOUNDED_CREATED_LINK_MODEL: &str =
+    "filesystem/created-link-targets-unbounded@v1";
 pub use control_flow::{CallContract, ControlFact, ControlFlow, Exn, Requirements, Symbol};
 pub(crate) use exec::deferred_launch;
 pub use exec::{
-    DEFERRED_LAUNCH_MODEL, DETACHED_LAUNCH_MODEL, PATH_SEARCH_MODEL, UNRESOLVED_IDENTITY_MODEL,
-    executable_subject,
+    DEFERRED_LAUNCH_MODEL, DETACHED_LAUNCH_MODEL, PATH_SEARCH_MODEL, UNESTABLISHED_IDENTITY_MODEL,
+    executable_subject, unestablished_identity_effects,
 };
 pub use external::{
     ALL_DOMAINS, Domains, ExternalCall, canonical_rust_std_type, classify_go_call,
@@ -65,24 +70,28 @@ pub use ir::{Assurance, ScopeKey, TypeRef, ValueOrigin};
 pub use js::{js_external_effects, js_runs_module_scope_call};
 pub use lang::go::go_external_effects;
 pub use lang::ruby::{ruby_package_metadata, ruby_runs_top_level};
-pub use lang::{RUST_DEFERRED_COMMAND, rust_is_entry_macro_line, scope_rust_branch_groups};
+pub use lang::{
+    RUST_DEFERRED_COMMAND, powershell_command_definitions, rust_is_entry_macro_line,
+    scope_rust_branch_groups,
+};
 pub use limits::{AnalysisLimits, LimitsError};
 pub use limits::{CpuClock, InvocationDeadline, SummaryBudget};
 pub use models::pkgmgr::{PACKAGE_BINARY_INFERENCE_MODEL, PACKAGE_LAUNCH_MODELS};
 pub use models::pyexec::{PythonLaunchSource, python_launch_source};
 pub use models::sysutils::process_signals::{literal_kill_pid, positive_pid};
 pub use models::{
-    ArchiveReadSelection, Catalog, FrameworkLifecycle, GITHUB_ACTIONS_DRIVER, LIFECYCLE_CATALOG,
-    LifecycleSig, RegistryError, SUDO_TARGET_PATH_BOUNDARY_DETAIL, SystemdTimerService,
-    compile_registry, compile_registry_with_builtin, executable_permission_mode,
-    git_boundary_options, git_config_settings, sed_substitution, systemd_private_tmp_value,
-    systemd_timer_service,
+    ArchiveReadSelection, Catalog, FindPrintedPaths, FrameworkLifecycle, GITHUB_ACTIONS_DRIVER,
+    LIFECYCLE_CATALOG, LifecycleSig, RegistryError, SUDO_TARGET_PATH_BOUNDARY_DETAIL,
+    SystemdTimerService, compile_registry, compile_registry_with_builtin,
+    executable_permission_mode, git_boundary_options, git_config_settings, sed_substitution,
+    systemd_private_tmp_value, systemd_timer_service,
 };
+pub use nesting_budget::ANALYSIS_STACK_BYTES;
 pub use shell::{
-    RUNTIME_HOME_SELECTORS, ShellCaptureUse, ShellCommandOrder, ShellLeftState,
+    RUNTIME_HOME_SELECTORS, ShellCaptureUse, ShellCommandOrder, ShellLeftState, ShellSourcePlace,
     bash_initial_syntax_error, literal_for_body_precedes, sequential_shell_command,
     shell_capture_use, shell_command_rebindings, shell_commands_in_walk_cuts,
-    shell_disowned_commands, shell_left_state, shell_reported_background_pid,
+    shell_disowned_commands, shell_left_state, shell_reported_background_pid, shell_source_places,
 };
 pub use toolcall::patch::{patch_added_lines, patch_header_lines};
 // Model-document types named through the engine by crates that do not depend on
@@ -96,7 +105,7 @@ pub use module_summary::{
 };
 pub use python::{python_external_method_effects, python_plugin_path_pattern};
 pub use registration::{Registration, RegistrationKind, registrations};
-pub use resource_transfer::{TransferBinding, ln_target, resolved_symlink_target};
+pub use resource_transfer::{TransferBinding, created_link_target, resolved_symlink_target};
 pub(crate) use summary::replay_transfers;
 pub use summary::{Summary, substitute_resource_expr};
 pub use value::{
@@ -168,7 +177,7 @@ pub enum SourcePurpose {
 }
 
 /// The path namespace that the caller must resolve against.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SourceNamespace {
     /// A path in the caller's host filesystem view.
     Host,
@@ -632,6 +641,32 @@ impl Engine {
         .map(|(plan, _)| plan)
     }
 
+    /// Walk `subject` under `deadline` with supplied source bytes and lazy
+    /// observations of initial host state, stopping before
+    /// `PlanBuilder::finish` so a caller that needs to check host environment
+    /// bindings can discard a mismatched round without building causality or
+    /// validating the plan.
+    pub fn walk_with_observations(
+        &self,
+        subject: &Subject,
+        deadline: Option<&InvocationDeadline>,
+        sources: Option<&dyn SourceResolver>,
+        observations: Option<Arc<dyn ObservationResolver>>,
+    ) -> Result<WalkedPlan, EngineError> {
+        let (source_cwd, runtime_cwd) = subject_cwds(subject);
+        self.walk_observed(
+            subject,
+            source_cwd,
+            runtime_cwd,
+            sources.or(self.resolver.as_deref()),
+            None,
+            true,
+            deadline,
+            None,
+            observations,
+        )
+    }
+
     /// Analyze with both host channels: source bytes and lazy observations of
     /// initial host state. Either may be absent; without an observation
     /// resolver the engine demands no facts and emits no observation-backed
@@ -643,19 +678,8 @@ impl Engine {
         sources: Option<&dyn SourceResolver>,
         observations: Option<Arc<dyn ObservationResolver>>,
     ) -> Result<Plan, EngineError> {
-        let (source_cwd, runtime_cwd) = subject_cwds(subject);
-        self.analyze_observed(
-            subject,
-            source_cwd,
-            runtime_cwd,
-            sources.or(self.resolver.as_deref()),
-            None,
-            true,
-            deadline,
-            None,
-            observations,
-        )
-        .map(|(plan, _)| plan)
+        self.walk_with_observations(subject, deadline, sources, observations)?
+            .finish()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -696,6 +720,33 @@ impl Engine {
         registration: Option<&Registration>,
         observations: Option<Arc<dyn ObservationResolver>>,
     ) -> Result<(Plan, AnalysisStats), EngineError> {
+        self.walk_observed(
+            subject,
+            source_cwd,
+            runtime_cwd,
+            resolver,
+            source_origin,
+            inline_source,
+            deadline,
+            registration,
+            observations,
+        )?
+        .finish_with_stats()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn walk_observed(
+        &self,
+        subject: &Subject,
+        source_cwd: Option<&str>,
+        runtime_cwd: Option<&str>,
+        resolver: Option<&dyn SourceResolver>,
+        source_origin: Option<&str>,
+        inline_source: bool,
+        deadline: Option<&InvocationDeadline>,
+        registration: Option<&Registration>,
+        observations: Option<Arc<dyn ObservationResolver>>,
+    ) -> Result<WalkedPlan, EngineError> {
         if let Subject::Exec { argv, .. } = subject
             && argv.is_empty()
         {
@@ -763,6 +814,15 @@ impl Engine {
             registration,
             path_platform: builder.path_platform(),
             script_origins: RefCell::new(vec![source_origin.map(str::to_string)]),
+            source_value_producers: RefCell::new(vec![nest::SourceValueFrame {
+                source: match subject {
+                    Subject::Shell { source, .. } | Subject::Source { source, .. } => {
+                        source.clone()
+                    }
+                    _ => String::new(),
+                },
+                values: Vec::new(),
+            }]),
             current_script: RefCell::new(None),
             package_manifest: RefCell::new(None),
             sql_routines: RefCell::new(None),
@@ -777,13 +837,7 @@ impl Engine {
                 Subject::Shell { source, .. } if self.subject_from_request => Some(source),
                 _ => None,
             },
-            context: match subject {
-                Subject::Exec { context, .. }
-                | Subject::Shell { context, .. }
-                | Subject::Source { context, .. }
-                | Subject::ToolCall { context, .. } => Some(context),
-                Subject::Sql { .. } => None,
-            },
+            context: nest::subject_context(subject),
             source_cwds: RefCell::new(vec![source_cwd.map(str::to_string)]),
             runtime_cwds: RefCell::new(vec![runtime_cwd.map(str::to_string)]),
             cwd_nodes: RefCell::new(vec![None]),
@@ -809,6 +863,7 @@ impl Engine {
             environment_closed: RefCell::new(vec![false]),
             independent_environment: Default::default(),
             source_resolution_disabled: Default::default(),
+            sources_before_call: Default::default(),
             selected_source_inputs: RefCell::new(Default::default()),
             resolved_invocation_sources: RefCell::new(Default::default()),
             probed_sources: Default::default(),
@@ -840,28 +895,13 @@ impl Engine {
         if budget.timed_out() {
             builder.note_deadline();
         }
-        budget.begin_finalization();
-        let mut plan = builder.finish().map_err(EngineError::InvalidPlan)?;
-        // Source alternatives cannot be enumerated without a resolver. Keep
-        // resolver-free plans byte-stable rather than reporting an unused bound.
-        if resolver.is_none() {
-            plan.analysis.limits.remove("max_source_alternatives");
-        }
-        // The same rule for the observation channel: an analysis that could
-        // not ask reports no bound it never drew on.
-        if !observed {
-            plan.analysis.limits.remove("max_observation_requests");
-        }
-        if !self.causality_detail {
-            plan.causality.graph = None;
-        }
-        let stats = AnalysisStats {
-            steps: budget.steps(),
-            retained_bytes: budget.retained_bytes(),
-            state_scan_entries: budget.state_scan_entries(),
-            execution_edges_examined: budget.execution_edges_examined(),
-        };
-        Ok((plan, stats))
+        Ok(WalkedPlan {
+            builder,
+            budget,
+            observed,
+            resolver_present: resolver.is_some(),
+            causality_detail: self.causality_detail,
+        })
     }
 }
 
@@ -881,6 +921,72 @@ fn subject_cwds(subject: &Subject) -> (Option<&str>, Option<&str>) {
         Subject::Source { cwd, .. } => (Some(cwd.as_deref().unwrap_or("")), cwd.as_deref()),
         Subject::ToolCall { cwd, .. } => (None, cwd.as_deref()),
         Subject::Sql { .. } => (None, None),
+    }
+}
+
+/// A walked subject ready for plan finalization (`build_causality`, stamping,
+/// and validation). Inspecting its effects, boundaries, provenance, and
+/// execution nodes before calling [`WalkedPlan::finish`] lets a caller discard
+/// a round whose host environment does not match without paying for causality
+/// construction or validation.
+pub struct WalkedPlan {
+    builder: PlanBuilder,
+    budget: std::rc::Rc<nest::Budget>,
+    observed: bool,
+    resolver_present: bool,
+    causality_detail: bool,
+}
+
+impl WalkedPlan {
+    pub fn effects(&self) -> &[effinterp_proto::Effect] {
+        self.builder.effects()
+    }
+
+    pub fn boundaries(&self) -> &[effinterp_proto::Boundary] {
+        self.builder.boundaries()
+    }
+
+    pub fn provenance(&self) -> &[effinterp_proto::ProvenanceNode] {
+        self.builder.provenance()
+    }
+
+    pub fn execution_nodes(&self) -> &[effinterp_proto::ExecutionNode] {
+        self.builder.execution_nodes()
+    }
+
+    pub fn command_walk_cuts(&self) -> &[effinterp_proto::CommandWalkCut] {
+        self.builder.command_walk_cuts()
+    }
+
+    /// Build causality, stamp identifiers, and validate the walked plan.
+    pub fn finish(self) -> Result<Plan, EngineError> {
+        self.finish_with_stats().map(|(plan, _)| plan)
+    }
+
+    fn finish_with_stats(self) -> Result<(Plan, AnalysisStats), EngineError> {
+        let _condition_scope = condition_budget::enter_budget(self.budget.clone());
+        self.budget.begin_finalization();
+        let mut plan = self.builder.finish().map_err(EngineError::InvalidPlan)?;
+        // Source alternatives cannot be enumerated without a resolver. Keep
+        // resolver-free plans byte-stable rather than reporting an unused bound.
+        if !self.resolver_present {
+            plan.analysis.limits.remove("max_source_alternatives");
+        }
+        // The same rule for the observation channel: an analysis that could
+        // not ask reports no bound it never drew on.
+        if !self.observed {
+            plan.analysis.limits.remove("max_observation_requests");
+        }
+        if !self.causality_detail {
+            plan.causality.graph = None;
+        }
+        let stats = AnalysisStats {
+            steps: self.budget.steps(),
+            retained_bytes: self.budget.retained_bytes(),
+            state_scan_entries: self.budget.state_scan_entries(),
+            execution_edges_examined: self.budget.execution_edges_examined(),
+        };
+        Ok((plan, stats))
     }
 }
 

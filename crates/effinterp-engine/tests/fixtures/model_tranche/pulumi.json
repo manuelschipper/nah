@@ -546,9 +546,9 @@
           "query": {
             "assertion": {
               "boundary": {
-                "class": "unmodeled",
+                "class": "unresolved",
                 "detail": {
-                  "equals": "no model for command \"pulumi\""
+                  "equals": "execution input unobserved: ResolverUnavailable"
                 },
                 "domains": {
                   "all_of": [
@@ -563,17 +563,15 @@
                     "cloud",
                     "messaging",
                     "system",
-                    "credential",
-                    "dataflow"
+                    "credential"
                   ]
                 },
-                "provenance": "nonempty",
-                "reason": "unmodeled_command"
+                "reason": "unrecoverable_source"
               }
             },
             "schema_version": 2
           },
-          "class": "unmodeled",
+          "class": "unresolved",
           "domains": [
             "artifact",
             "filesystem",
@@ -586,95 +584,107 @@
             "cloud",
             "messaging",
             "system",
-            "credential",
-            "dataflow"
+            "credential"
+          ]
+        },
+        {
+          "query": {
+            "assertion": {
+              "boundary": {
+                "class": "unresolved",
+                "detail": {
+                  "equals": "Pulumi target selection requires stack state; selected URNs remain in invocation arguments"
+                },
+                "domains": {
+                  "all_of": [
+                    "cloud"
+                  ]
+                },
+                "provenance": "nonempty",
+                "reason": "live_inventory"
+              }
+            },
+            "schema_version": 2
+          },
+          "class": "unresolved",
+          "domains": [
+            "cloud"
           ]
         }
       ],
       "coverage": {
         "artifact": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "cloud": {
-          "level": "none",
           "gaps": [
             0,
             1
-          ]
+          ],
+          "level": "partial"
         },
         "container": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "credential": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "database": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "environment": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "filesystem": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "git": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "messaging": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "network": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "process": {
-          "level": "partial",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "system": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         }
       }
     },
@@ -699,9 +709,9 @@
           "query": {
             "assertion": {
               "boundary": {
-                "class": "unmodeled",
+                "class": "unresolved",
                 "detail": {
-                  "equals": "no model for command \"pulumi\""
+                  "equals": "execution input unobserved: ResolverUnavailable"
                 },
                 "domains": {
                   "all_of": [
@@ -716,17 +726,15 @@
                     "cloud",
                     "messaging",
                     "system",
-                    "credential",
-                    "dataflow"
+                    "credential"
                   ]
                 },
-                "provenance": "nonempty",
-                "reason": "unmodeled_command"
+                "reason": "unrecoverable_source"
               }
             },
             "schema_version": 2
           },
-          "class": "unmodeled",
+          "class": "unresolved",
           "domains": [
             "artifact",
             "filesystem",
@@ -739,95 +747,107 @@
             "cloud",
             "messaging",
             "system",
-            "credential",
-            "dataflow"
+            "credential"
+          ]
+        },
+        {
+          "query": {
+            "assertion": {
+              "boundary": {
+                "class": "unresolved",
+                "detail": {
+                  "equals": "Pulumi exclude selection requires stack state; selected URNs remain in invocation arguments"
+                },
+                "domains": {
+                  "all_of": [
+                    "cloud"
+                  ]
+                },
+                "provenance": "nonempty",
+                "reason": "live_inventory"
+              }
+            },
+            "schema_version": 2
+          },
+          "class": "unresolved",
+          "domains": [
+            "cloud"
           ]
         }
       ],
       "coverage": {
         "artifact": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "cloud": {
-          "level": "none",
           "gaps": [
             0,
             1
-          ]
+          ],
+          "level": "partial"
         },
         "container": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "credential": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "database": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "environment": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "filesystem": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "git": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "messaging": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "network": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "process": {
-          "level": "partial",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "system": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         }
       }
     },
@@ -852,9 +872,9 @@
           "query": {
             "assertion": {
               "boundary": {
-                "class": "unmodeled",
+                "class": "unresolved",
                 "detail": {
-                  "equals": "no model for command \"pulumi\""
+                  "equals": "execution input unobserved: ResolverUnavailable"
                 },
                 "domains": {
                   "all_of": [
@@ -869,17 +889,15 @@
                     "cloud",
                     "messaging",
                     "system",
-                    "credential",
-                    "dataflow"
+                    "credential"
                   ]
                 },
-                "provenance": "nonempty",
-                "reason": "unmodeled_command"
+                "reason": "unrecoverable_source"
               }
             },
             "schema_version": 2
           },
-          "class": "unmodeled",
+          "class": "unresolved",
           "domains": [
             "artifact",
             "filesystem",
@@ -892,95 +910,107 @@
             "cloud",
             "messaging",
             "system",
-            "credential",
-            "dataflow"
+            "credential"
+          ]
+        },
+        {
+          "query": {
+            "assertion": {
+              "boundary": {
+                "class": "unmodeled",
+                "detail": {
+                  "equals": "Pulumi rejects exclude-protected and ignore-protect when both options are supplied"
+                },
+                "domains": {
+                  "all_of": [
+                    "cloud"
+                  ]
+                },
+                "provenance": "nonempty",
+                "reason": "unrecognized_arguments"
+              }
+            },
+            "schema_version": 2
+          },
+          "class": "unmodeled",
+          "domains": [
+            "cloud"
           ]
         }
       ],
       "coverage": {
         "artifact": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "cloud": {
-          "level": "none",
           "gaps": [
             0,
             1
-          ]
+          ],
+          "level": "partial"
         },
         "container": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "credential": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "database": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "environment": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "filesystem": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "git": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "messaging": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "network": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "process": {
-          "level": "partial",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         },
         "system": {
-          "level": "none",
           "gaps": [
-            0,
-            1
-          ]
+            0
+          ],
+          "level": "partial"
         }
       }
     },

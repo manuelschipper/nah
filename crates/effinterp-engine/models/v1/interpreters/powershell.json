@@ -1,6 +1,6 @@
 {
   "schema": "effinterp/model/v1",
-  "identity": "blake3:1022b41acf23e5202e54862e8f35ca2f48638d55cad3948c63b291a654e365ec",
+  "identity": "blake3:ebf786eaca33c2a2f8b26f023affbd98f00f18b637007540fc06ac0aa4a9f428",
   "provenance": {
     "author": "human",
     "sources": [
@@ -949,6 +949,38 @@
             "flag_value_absent": [],
             "reads_stdin": false
           },
+          "nested_source": [
+            {
+              "when": {
+                "literal_values": [
+                  {
+                    "source": {
+                      "kind": "positional",
+                      "name": "file"
+                    },
+                    "shape": {
+                      "kind": "one_of",
+                      "values": [
+                        "-"
+                      ]
+                    },
+                    "allow_missing": false,
+                    "matches": false
+                  }
+                ],
+                "flag_present": [],
+                "flag_absent": [],
+                "flag_value_present": [],
+                "flag_value_absent": [],
+                "reads_stdin": false
+              },
+              "language": "powershell",
+              "from": {
+                "kind": "positional",
+                "name": "file"
+              }
+            }
+          ],
           "flags": [],
           "positionals": [
             {
@@ -960,74 +992,9 @@
             }
           ],
           "mutually_exclusive": [],
-          "effects": [
-            {
-              "source": {
-                "kind": "positional",
-                "name": "file"
-              },
-              "when": {
-                "flag_present": [],
-                "flag_absent": [],
-                "flag_value_present": [],
-                "flag_value_absent": [],
-                "reads_stdin": false
-              },
-              "skip_literals": [
-                "-"
-              ],
-              "emit": [
-                {
-                  "operation": "filesystem.read",
-                  "resource": {
-                    "kind": "filesystem",
-                    "path": {
-                      "kind": "current"
-                    }
-                  },
-                  "attributes": {},
-                  "modality": "may"
-                },
-                {
-                  "operation": "process.code_execution",
-                  "resource": {
-                    "kind": "process",
-                    "executable": {
-                      "kind": "argument",
-                      "index": 0
-                    },
-                    "argv": []
-                  },
-                  "attributes": {
-                    "source": {
-                      "kind": "constant_string",
-                      "value": "file"
-                    }
-                  },
-                  "modality": "may"
-                }
-              ]
-            }
-          ],
+          "effects": [],
           "invocations": [],
-          "bindings": [],
-          "boundaries": [
-            {
-              "when": {
-                "flag_present": [],
-                "flag_absent": [],
-                "flag_value_present": [],
-                "flag_value_absent": [],
-                "reads_stdin": false
-              },
-              "reason": "dynamic_source",
-              "class": "unresolved",
-              "domains": [
-                "filesystem",
-                "process"
-              ]
-            }
-          ]
+          "bindings": []
         },
         {
           "name": "file-stdin",

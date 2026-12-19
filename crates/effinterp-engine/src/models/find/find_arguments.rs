@@ -72,6 +72,7 @@ struct FindPrimary {
     gnu: Option<Primary>,
     operator: Option<FindOperator>,
     always_true: bool,
+    prints_entry: bool,
 }
 
 include!(concat!(env!("OUT_DIR"), "/find_options.rs"));
@@ -732,6 +733,14 @@ pub(super) fn find_operator(word: &str) -> Option<FindOperator> {
 /// Whether this primary leaves the expression true regardless of the current entry.
 pub(super) fn find_always_true(word: &str) -> bool {
     find_primary(word).is_some_and(|row| row.always_true)
+}
+
+/// Whether this action writes the current entry's path to standard output, or
+/// hands the path to a command that may.
+pub(super) fn find_may_print_entry(word: &str) -> bool {
+    word == "-exec-batch"
+        || find_exec_primary(word).is_some()
+        || find_primary(word).is_some_and(|row| row.prints_entry)
 }
 
 /// Only fixed spellings belong to the list of value-taking tests accepted

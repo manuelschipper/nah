@@ -28,7 +28,7 @@ pub(crate) fn system_halt() -> GuardDefinition {
             resource_variant(ResourceVariant::HostSystem),
             system_controls(),
             None,
-            Some(ExecutionAssurance::Exact),
+            Some(ExecutionAssurance::Named),
         ))),
     }
 }
@@ -58,7 +58,7 @@ pub(crate) fn system_services_stop() -> GuardDefinition {
                     },
                     system_controls(),
                     None,
-                    Some(ExecutionAssurance::Exact),
+                    Some(ExecutionAssurance::Named),
                 ),
                 success_path_effect(
                     "container.stop",

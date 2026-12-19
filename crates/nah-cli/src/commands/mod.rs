@@ -21,9 +21,12 @@ mod openclaw_installation;
 mod opencode_installation;
 mod pi_installation;
 pub(crate) mod retired_runtime;
+mod rule_advice_setting;
 mod runtime;
 mod shell_word;
 mod shipped_guard;
+mod shipped_rules_json;
+mod status;
 mod tamper_evidence_setting;
 mod test;
 
@@ -52,8 +55,8 @@ pub(crate) use grok_installation::{
     grok_hook_status, grok_self_protection_paths, mutate_grok_hook,
 };
 pub(crate) use guard_config::{
-    GuardChange, GuardEntry, GuardTarget, apply_guard_changes, entry_settings, guard_entries,
-    reset_rule_defaults, set_guard_switch, set_rule_switch, set_strict_preset,
+    GuardChange, GuardEntry, GuardTarget, apply_guard_changes, apply_guard_preset, entry_settings,
+    guard_entries, reset_rule_defaults, set_guard_switch, set_rule_switch, set_strict_preset,
 };
 pub(crate) use hermes_installation::{
     hermes_hook_status, hermes_self_protection_paths, mutate_hermes_hook,
@@ -69,6 +72,7 @@ pub(crate) use opencode_installation::{
     mutate_opencode_hook, opencode_hook_status, opencode_self_protection_paths,
 };
 pub(crate) use pi_installation::{mutate_pi_hook, pi_hook_status, pi_self_protection_paths};
+pub(crate) use rule_advice_setting::{clear_rule_advice, list_rule_advice, set_rule_advice};
 pub(crate) use runtime::{
     LAST_MANAGED_DECISION_CAVEAT, RuntimeEntry, RuntimeHookInspection, RuntimeHookStatus,
     RuntimeMutation, check_runtime_hook_platform, runtime_entries, runtime_entry,
@@ -77,10 +81,14 @@ pub(crate) use runtime::{
 #[cfg(test)]
 pub(crate) use runtime::{LastManagedDecision, ManagedRuntimeStatus, ManagedWiringStatus};
 pub(crate) use shell_word::quote_posix_shell_word;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(crate) use shipped_guard::off_rules_install_line_at;
 pub(crate) use shipped_guard::{
-    default_name, list_shipped_guards, reset_shipped_rules, set_shipped_rules,
-    shipped_guard_entries,
+    apply_shipped_preset, default_name, list_guard_presets, list_shipped_guards,
+    off_rules_install_line, reset_shipped_rules, set_shipped_rules, shipped_guard_entries,
 };
+pub(crate) use shipped_rules_json::shipped_rules_json;
+pub(crate) use status::status;
 pub(crate) use tamper_evidence_setting::{
     rotate_tamper_evidence_records, set_tamper_evidence, show_tamper_evidence,
 };

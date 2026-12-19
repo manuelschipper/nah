@@ -10,8 +10,8 @@ surface. It has these screens:
 - **Guards** lists each guard with how many of its rules are on. Right shows
   its rules. Space toggles a rule. On a guard row it turns every rule on if
   any are off, or turns them all off if all are on. `self` has no switch.
-  `d` returns the selection to its defaults, `D` every rule, and `S` turns
-  every rule on. Enter applies.
+  `p` opens additive intent presets, `d` returns the selection to its
+  defaults, `D` every rule, and `S` turns every rule on. Enter applies.
 - **Runtimes** installs, refreshes, or removes nah-owned integration wiring.
 - **Log** keeps separate 200-row views for decisions and blocks. Rows name the
   runtime and deciding rule. Runtime, outcome, and `/` text filters compose.
@@ -33,19 +33,23 @@ nah guards
 nah docs guards
 ```
 
-A human turns one rule, or every rule of a guard, on or off, turns every
-rule on with the strict preset, or returns every rule to its default:
+A human turns one rule, or every rule of a guard, on or off, applies an
+additive intent preset, turns every rule on with the strict preset, or
+returns every rule to its default:
 
 ```sh
 nah rule off work/changes-discard
 nah guard on work
+nah guards preset <name>
 nah guards strict
 nah guards reset
 ```
 
-Turning a rule off removes only that rule; another may still block. Built-in
-settings are per user, or machine-wide on a managed install: nothing in a
-repository changes what nah enforces.
+Intent presets combine and never turn a rule off; `nah guards preset` lists
+each preset's rules and reasons. Turning a rule off removes only that rule;
+another may still block. Built-in settings are per user, or machine-wide on a
+managed install: nothing in a repository changes what nah enforces or suggests
+a preset.
 
 On a user install, choices live in `~/.nah/built-ins.json`. A managed
 install keeps the same file in its root-owned directory, where only root
@@ -54,13 +58,39 @@ away from its default. Unknown saved rules are ignored with a warning, and
 commands reject unknown names. If the file cannot be read, is malformed or
 conflicting, has an unsupported version, or a 1.x file cannot be converted,
 built-ins run at factory defaults and self-protection stays active. Saved
-opt-in choices are suspended until the file is repaired. Each call reports an
-evaluation failure to the runtime and records the filename and error code;
+opt-in choices are suspended until the file is repaired. The decision log
+records the evaluation failure with the filename and error code.
 `--fail-closed` blocks calls that would otherwise delegate. `nah guards` and
 guard changes, including reset, reject invalid state. Repair the file to
 recover saved choices, or delete it and reapply your choices.
 
 Configuration can only add or remove blocks, never authorize a call.
+
+## Your own block message advice
+
+A block message gives the agent one line of advice. Replace it per rule, for
+example for an agent loop nobody watches:
+
+```sh
+nah rule advice set work/changes-discard "Commit the changes, then go on."
+nah rule advice set self "Stop and end this run."
+nah rule advice list
+nah rule advice clear work/changes-discard
+```
+
+Every rule takes advice, also one whose shipped advice is to stop; the `self`
+rules share the one named `self`. It is text only: the same calls block, and
+the message keeps nah's name, the rule, the reason and what the operator can
+run. Write a whole sentence, on one line of at most 500 characters. It shows
+for every match of the rule: advice for `remote-code/force-push` also answers
+a push that deletes a default branch.
+
+Setting and clearing need an operator terminal, or root on a managed install,
+where the advice is machine-wide. `rule-advice.json` lies beside
+`built-ins.json` and is protected like it: an agent can change either only
+while a nap pauses self-protection. Where nah cannot use your advice, the
+block gives the shipped line and the decision log says why. `nah log` and
+`nah why` show past blocks with the advice in force now.
 
 ## Upgrade from nah 1.x
 
@@ -161,9 +191,8 @@ nap all` lifts them:
 
 Others (a time or step budget, the environment name limit, a walk cut short
 with nothing suspicious) delegate under the default `--fail-open` and block
-under `--fail-closed`. A delegated one warns when what nah saw touches an
-enabled rule, when a walk was cut short, when nah's own state failed, or when
-its decision went unrecorded.
+under `--fail-closed`. See `nah docs runtimes` for how to inspect delegated
+failures.
 Flagless reinstall preserves a recognized mode, otherwise delegate is used.
 In the TUI runtime screen, `f` switches the selected integration's mode; `i`
 installs or refreshes it without changing a recognized mode.

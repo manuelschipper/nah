@@ -22,10 +22,11 @@ Secret stores, object storage, disks, and snapshots belong to other rules.
 '''
 
 default_reason = '''
-It is off by default because tearing down a disposable environment,
-including one an agent created, is routine on some teams.
+It is on by default because destroying provisioned cloud resources is rare in
+agent work and hard or impossible to undo, so a human handoff is warranted
+even though nah cannot tell a disposable environment from production.
 `infrastructure/database-drop` also blocks managed-database deletes,
-`infrastructure/cluster-delete` covers cluster objects, and
+`infrastructure/cluster-delete` covers cluster objects,
 `infrastructure/cloud-storage-delete` and
 `infrastructure/cloud-storage-bulk-delete` cover backup sets and storage, and
 `infrastructure/snapshot-delete` covers snapshot deletion.

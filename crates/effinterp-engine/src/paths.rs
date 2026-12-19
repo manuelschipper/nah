@@ -1,7 +1,8 @@
 use crate::value::unresolved_resource;
 use crate::word::{Word, WordPart};
 use effinterp_proto::{
-    ContainerStorage, HostContext, PathPlatform, ResourceExpr, ResourceIdentity,
+    ContainerStorage, Fact, HostContext, ObservationOutcome, OsDialect, PathKind, PathPlatform,
+    ResourceExpr, ResourceIdentity, ToolPathExpansion,
 };
 
 /// Whether a filesystem resource still carries the ambient cwd parameter.
@@ -15,13 +16,15 @@ pub(crate) fn fs_resource_uses_cwd(resource: &ResourceExpr) -> bool {
     }
 }
 
-pub(crate) fn fs_word_uses_cwd(word: &crate::word::Word) -> bool {
+pub(crate) fn fs_word_uses_cwd(word: &Word, platform: PathPlatform) -> bool {
     match word.parts.first() {
-        Some(crate::word::WordPart::Literal(text)) => !text.starts_with('/'),
-        Some(crate::word::WordPart::Glob(pattern)) => !fs_glob_is_absolute(pattern),
-        Some(crate::word::WordPart::Union(alternatives)) => {
-            alternatives.iter().any(fs_word_uses_cwd)
+        Some(WordPart::Literal(text)) => !text.starts_with('/'),
+        Some(WordPart::Glob(pattern)) => {
+            fs_glob_anchoring(pattern, platform) == PathAnchoring::Relative
         }
+        Some(WordPart::Union(alternatives)) => alternatives
+            .iter()
+            .any(|word| fs_word_uses_cwd(word, platform)),
         _ => false,
     }
 }
@@ -102,6 +105,22 @@ pub(crate) fn directory_change_uses_cwd(path: &str, platform: PathPlatform) -> b
 }
 
 fn filesystem_path(path: &str, cwd: Option<ResourceExpr>, platform: PathPlatform) -> ResourceExpr {
+    let spelled = match (&cwd, path_anchoring(path, platform)) {
+        (_, PathAnchoring::Anchored) => Some(path.to_string()),
+        (
+            Some(ResourceExpr::Concrete {
+                identity: ResourceIdentity::FsPath { path: cwd },
+            }),
+            PathAnchoring::Relative,
+        ) => Some(format!("{}/{path}", cwd.trim_end_matches('/'))),
+        _ => None,
+    };
+    if let Some(spelled) = spelled.filter(|spelled| keeps_process_link_spelling(spelled, platform))
+    {
+        return ResourceExpr::Concrete {
+            identity: ResourceIdentity::FsPath { path: spelled },
+        };
+    }
     match path_anchoring(path, platform) {
         PathAnchoring::Anchored => ResourceExpr::Concrete {
             identity: ResourceIdentity::FsPath {
@@ -121,6 +140,18 @@ fn filesystem_path(path: &str, cwd: Option<ResourceExpr>, platform: PathPlatform
             cwd => effinterp_proto::filesystem_path(path, cwd, platform),
         },
     }
+}
+
+/// Whether a joined path keeps its spelling instead of its lexical
+/// collapse: a `..` that climbs out of a per-process link
+/// (`/proc/self/cwd/..`) reaches the link target's parent, which the
+/// collapse would lose. The effect builder and the source resolver walk it
+/// where the host has `/proc` (`crate::process_paths`); elsewhere a later
+/// normalization collapses it.
+fn keeps_process_link_spelling(spelled: &str, platform: PathPlatform) -> bool {
+    platform == PathPlatform::Posix
+        && spelled.starts_with('/')
+        && crate::process_paths::climbs_process_link(spelled)
 }
 
 /// Resolve a command operand to a filesystem resource expression. A relative
@@ -161,7 +192,12 @@ pub(crate) fn bound_fs_text(resource: &ResourceExpr) -> Option<String> {
     }
 }
 
-/// Resolve a literal symlink target in the directory that owns the link.
+/// Resolve a literal symlink target in the directory that owns the link,
+/// collapsing its `..` components lexically. That is the kernel's answer
+/// only where no component a `..` cancels is a link; the engine's own
+/// reading of a link the call made resolves its spelling through the
+/// host's links instead (`models::common::link_target_resource`), and this
+/// lexical form serves the plan-only readers that have no host to ask.
 pub(crate) fn resolve_symlink_target(target: &str, link: &ResourceExpr) -> Option<ResourceExpr> {
     if target.starts_with('/') {
         return Some(resolve_fs_path(target, None));
@@ -175,21 +211,51 @@ pub(crate) fn resolve_symlink_target(target: &str, link: &ResourceExpr) -> Optio
     Some(resolve_fs_path(target, Some(&parent_dir(path))))
 }
 
-/// A tool resource and the host environment names used to resolve it.
+/// A tool resource and the host observations used to resolve it.
 pub(crate) struct ToolPath {
     pub resource: ResourceExpr,
+    /// Host environment variables consulted when expanding a leading home prefix.
+    pub env_reads: Vec<&'static str>,
+    /// Host environment variables whose observed values bound the home prefix.
+    pub bound_envs: Vec<&'static str>,
+    /// Host path observations consulted while resolving the home prefix (for
+    /// example Hermes's `{HERMES_HOME}/home` directory check).
+    pub path_observations: Vec<(String, ObservationOutcome)>,
+    /// Named user whose passwd home is required for POSIX `~user` expansion.
+    pub unresolved_user: Option<String>,
 }
 
-/// Native typed tool operands are argv-like values: `$` and `~` are filename
-/// bytes. Shell source uses a separate expanding resolver.
+impl ToolPath {
+    fn literal(resource: ResourceExpr) -> Self {
+        Self {
+            resource,
+            env_reads: Vec::new(),
+            bound_envs: Vec::new(),
+            path_observations: Vec::new(),
+            unresolved_user: None,
+        }
+    }
+}
+
+/// Resolve a native file-tool operand according to the runtime's
+/// [`ToolPathExpansion`] mode on `context`. Variable syntax such as `%VAR%`
+/// and `$env:VAR` is never expanded (none of the supported runtimes expand it
+/// in native file tools); only leading home prefixes are expanded where the
+/// runtime does so.
 pub(crate) fn resolve_literal_tool_path(
     operand: &str,
     cwd: Option<&str>,
-    _context: Option<&HostContext>,
+    context: Option<&HostContext>,
+    observe_path: &mut dyn FnMut(&str) -> ObservationOutcome,
 ) -> ToolPath {
-    ToolPath {
-        resource: typed_tool_resource(resolve_fs_word(&crate::word::Word::literal(operand), cwd)),
+    let platform = path_platform(cwd);
+    if let Some(expanded) = expand_tool_home(operand, cwd, platform, context, observe_path) {
+        return expanded;
     }
+    ToolPath::literal(typed_tool_resource(resolve_fs_word(
+        &crate::word::Word::literal(operand),
+        cwd,
+    )))
 }
 
 pub(crate) fn resolve_literal_tool_path_under_root(
@@ -197,13 +263,768 @@ pub(crate) fn resolve_literal_tool_path_under_root(
     root: &str,
     cwd: Option<&str>,
     context: Option<&HostContext>,
+    observe_path: &mut dyn FnMut(&str) -> ObservationOutcome,
 ) -> ToolPath {
-    let root = resolve_literal_tool_path(root, cwd, context);
+    let platform = path_platform(cwd);
+    if let Some(expanded) = expand_tool_home(operand, cwd, platform, context, observe_path) {
+        return expanded;
+    }
+    let root = resolve_literal_tool_path(root, cwd, context, observe_path);
     ToolPath {
         resource: typed_tool_resource(resolve_fs_word_with_cwd(
             &crate::word::Word::literal(operand),
             Some(root.resource),
         )),
+        env_reads: root.env_reads,
+        bound_envs: root.bound_envs,
+        path_observations: root.path_observations,
+        unresolved_user: root.unresolved_user,
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EnvState<'a> {
+    Set(&'a str),
+    Unset,
+    Unknown,
+}
+
+fn env_state<'a>(context: Option<&'a HostContext>, name: &str) -> EnvState<'a> {
+    if let Some(value) = context.and_then(|ctx| ctx.env.get(name)) {
+        EnvState::Set(value.as_str())
+    } else if context.is_some_and(|ctx| ctx.env_unset.contains(name)) {
+        EnvState::Unset
+    } else {
+        EnvState::Unknown
+    }
+}
+
+fn literal_tool_resource(operand: &str, cwd: Option<&str>) -> ResourceExpr {
+    typed_tool_resource(resolve_fs_word(&crate::word::Word::literal(operand), cwd))
+}
+
+fn normalize_openclaw_home(value: &str) -> Option<&str> {
+    let trimmed = value.trim();
+    (!trimmed.is_empty() && trimmed != "undefined" && trimmed != "null").then_some(trimmed)
+}
+
+fn unresolved_env_resource(env_name: &str, tail: &str, windows: bool) -> ResourceExpr {
+    if tail.is_empty() {
+        typed_tool_resource(ResourceExpr::Environment {
+            name: env_name.to_owned(),
+        })
+    } else {
+        let tail_text = if windows {
+            tail.replace('\\', "/")
+        } else {
+            tail.to_owned()
+        };
+        typed_tool_resource(ResourceExpr::Join {
+            parts: vec![
+                ResourceExpr::Environment {
+                    name: env_name.to_owned(),
+                },
+                ResourceExpr::Concrete {
+                    identity: ResourceIdentity::FsPath { path: tail_text },
+                },
+            ],
+        })
+    }
+}
+
+fn expand_tool_home(
+    operand: &str,
+    cwd: Option<&str>,
+    platform: PathPlatform,
+    context: Option<&HostContext>,
+    observe_path: &mut dyn FnMut(&str) -> ObservationOutcome,
+) -> Option<ToolPath> {
+    let expansion = context.map_or(ToolPathExpansion::Literal, |ctx| ctx.tool_path_expansion);
+    if expansion.is_literal() {
+        return None;
+    }
+    let rest = operand.strip_prefix('~')?;
+    let windows = platform == PathPlatform::Windows
+        || context.is_some_and(|ctx| ctx.os_dialect == OsDialect::Windows);
+    let target_platform = if windows {
+        PathPlatform::Windows
+    } else {
+        platform
+    };
+    let cwd_expr = cwd.map(|cwd| ResourceExpr::Concrete {
+        identity: ResourceIdentity::FsPath {
+            path: effinterp_proto::normalize_path(cwd, target_platform),
+        },
+    });
+
+    if expansion == ToolPathExpansion::TildeHermes {
+        return expand_hermes_tool_home(
+            operand,
+            rest,
+            cwd,
+            cwd_expr,
+            windows,
+            target_platform,
+            context,
+            observe_path,
+        );
+    }
+
+    let accepts_backslash = windows
+        && matches!(
+            expansion,
+            ToolPathExpansion::TildeNative | ToolPathExpansion::TildeNativeHomeFirst
+        );
+    if !(rest.is_empty() || rest.starts_with('/') || (accepts_backslash && rest.starts_with('\\')))
+    {
+        return None;
+    }
+
+    // Node/Bun `os.homedir()` (`uv_os_homedir`) reads `USERPROFILE` on Windows
+    // and otherwise falls back to `GetUserProfileDirectoryW`, never `HOME`.
+    // OpenClaw's `resolveOsHomeDir` checks `HOME` before `USERPROFILE` on all
+    // platforms and ignores empty/"undefined"/"null" strings. Emit the full
+    // candidate set on every round so observation converges in one pass.
+    let (candidates, openclaw_filter): (&[&'static str], bool) = match expansion {
+        ToolPathExpansion::TildeSlash | ToolPathExpansion::TildeNative => {
+            if windows {
+                (&["USERPROFILE"], false)
+            } else {
+                (&["HOME"], false)
+            }
+        }
+        ToolPathExpansion::TildeNativeHomeFirst => (&["HOME", "USERPROFILE"], true),
+        ToolPathExpansion::Literal | ToolPathExpansion::TildeHermes => unreachable!(),
+    };
+    let env_reads = candidates.to_vec();
+
+    for name in candidates {
+        match env_state(context, name) {
+            EnvState::Set(raw) => {
+                let home = if openclaw_filter {
+                    normalize_openclaw_home(raw)
+                } else {
+                    (!raw.is_empty()).then_some(raw)
+                };
+                if let Some(home) = home {
+                    let expanded = join_home_tail(home, rest);
+                    return Some(ToolPath {
+                        resource: typed_tool_resource(filesystem_path(
+                            &expanded,
+                            cwd_expr,
+                            target_platform,
+                        )),
+                        env_reads,
+                        bound_envs: vec![*name],
+                        path_observations: Vec::new(),
+                        unresolved_user: None,
+                    });
+                }
+            }
+            EnvState::Unset => continue,
+            EnvState::Unknown => {
+                return Some(ToolPath {
+                    resource: unresolved_env_resource(name, rest, windows),
+                    env_reads,
+                    bound_envs: Vec::new(),
+                    path_observations: Vec::new(),
+                    unresolved_user: None,
+                });
+            }
+        }
+    }
+
+    Some(ToolPath {
+        resource: unresolved_resource("filesystem"),
+        env_reads,
+        bound_envs: Vec::new(),
+        path_observations: Vec::new(),
+        unresolved_user: None,
+    })
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HermesHomeMode {
+    Auto,
+    Profile,
+    Real,
+}
+
+fn parse_hermes_home_mode(raw: Option<&str>) -> HermesHomeMode {
+    let trimmed = raw.unwrap_or("").trim().to_ascii_lowercase();
+    match trimmed.as_str() {
+        "profile" | "isolated" | "profile_home" | "profile-home" => HermesHomeMode::Profile,
+        "real" | "host" | "user" | "real_home" | "real-home" => HermesHomeMode::Real,
+        _ => HermesHomeMode::Auto,
+    }
+}
+
+enum ResolvedHome {
+    Resolved(String, Vec<&'static str>),
+    Literal,
+    Unresolved,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn expand_hermes_tool_home(
+    operand: &str,
+    rest: &str,
+    cwd: Option<&str>,
+    cwd_expr: Option<ResourceExpr>,
+    windows: bool,
+    target_platform: PathPlatform,
+    context: Option<&HostContext>,
+    observe_path: &mut dyn FnMut(&str) -> ObservationOutcome,
+) -> Option<ToolPath> {
+    // Hermes `workspace_paths.py::_expand_tilde`:
+    // - Only exact `~` and `~/...` consult `get_subprocess_home()`.
+    // - `~\...` (Windows) and `~user` go straight to Python `os.path.expanduser`.
+    let is_slash_tilde = rest.is_empty() || rest.starts_with('/');
+    let is_win_backslash_tilde = windows && rest.starts_with('\\');
+    let (user, tail) = if is_slash_tilde || is_win_backslash_tilde {
+        (None, rest)
+    } else {
+        let split = if windows {
+            rest.find(['/', '\\'])
+        } else {
+            rest.find('/')
+        };
+        let (user, tail) = match split {
+            Some(index) => (&rest[..index], &rest[index..]),
+            None => (rest, ""),
+        };
+        if user.is_empty() {
+            return None;
+        }
+        (Some(user), tail)
+    };
+
+    if let Some(user) = user
+        && !windows
+    {
+        if let Some(home) = context.and_then(|ctx| ctx.user_homes.get(user)) {
+            let expanded = join_home_tail(home, tail);
+            return Some(ToolPath::literal(typed_tool_resource(filesystem_path(
+                &expanded,
+                cwd_expr,
+                target_platform,
+            ))));
+        }
+        if context.is_some_and(|ctx| ctx.absent_users.contains(user)) {
+            return None;
+        }
+        return Some(ToolPath {
+            resource: unresolved_resource("filesystem"),
+            env_reads: Vec::new(),
+            bound_envs: Vec::new(),
+            path_observations: Vec::new(),
+            unresolved_user: Some(user.to_owned()),
+        });
+    }
+
+    let env_reads: Vec<&'static str> = if is_slash_tilde {
+        if windows {
+            vec![
+                "TERMINAL_HOME_MODE",
+                "HERMES_HOME",
+                "HERMES_REAL_HOME",
+                "HOME",
+                "USERPROFILE",
+                "HOMEDRIVE",
+                "HOMEPATH",
+            ]
+        } else {
+            vec![
+                "TERMINAL_HOME_MODE",
+                "HERMES_HOME",
+                "HERMES_REAL_HOME",
+                "HOME",
+            ]
+        }
+    } else if user.is_some() {
+        vec!["USERPROFILE", "HOMEDRIVE", "HOMEPATH", "USERNAME"]
+    } else {
+        vec!["USERPROFILE", "HOMEDRIVE", "HOMEPATH"]
+    };
+
+    let mut path_observations = Vec::new();
+
+    if is_slash_tilde {
+        match hermes_subprocess_home(
+            cwd,
+            windows,
+            target_platform,
+            context,
+            observe_path,
+            &mut path_observations,
+        ) {
+            HermesSubprocessHome::Home(home, bound_envs) => {
+                let expanded = join_home_tail(&home, tail);
+                return Some(ToolPath {
+                    resource: typed_tool_resource(filesystem_path(
+                        &expanded,
+                        cwd_expr,
+                        target_platform,
+                    )),
+                    env_reads,
+                    bound_envs,
+                    path_observations,
+                    unresolved_user: None,
+                });
+            }
+            HermesSubprocessHome::Unresolved => {
+                let primary = if windows { "USERPROFILE" } else { "HOME" };
+                let resource = if env_state(context, primary) == EnvState::Unknown {
+                    unresolved_env_resource(primary, tail, windows)
+                } else {
+                    unresolved_resource("filesystem")
+                };
+                return Some(ToolPath {
+                    resource,
+                    env_reads,
+                    bound_envs: Vec::new(),
+                    path_observations,
+                    unresolved_user: None,
+                });
+            }
+            HermesSubprocessHome::FallbackToExpanduser => {}
+        }
+    }
+
+    let resolved = if windows {
+        python_ntpath_expanduser_home(user, context)
+    } else {
+        python_posix_expanduser_home(context)
+    };
+
+    match resolved {
+        ResolvedHome::Resolved(home, bound_envs) => {
+            let expanded = join_home_tail(&home, tail);
+            Some(ToolPath {
+                resource: typed_tool_resource(filesystem_path(
+                    &expanded,
+                    cwd_expr,
+                    target_platform,
+                )),
+                env_reads,
+                bound_envs,
+                path_observations,
+                unresolved_user: None,
+            })
+        }
+        ResolvedHome::Literal => Some(ToolPath {
+            resource: literal_tool_resource(operand, cwd),
+            env_reads,
+            bound_envs: Vec::new(),
+            path_observations,
+            unresolved_user: None,
+        }),
+        ResolvedHome::Unresolved => {
+            let primary = if windows { "USERPROFILE" } else { "HOME" };
+            let resource = if user.is_none() && env_state(context, primary) == EnvState::Unknown {
+                unresolved_env_resource(primary, tail, windows)
+            } else {
+                unresolved_resource("filesystem")
+            };
+            Some(ToolPath {
+                resource,
+                env_reads,
+                bound_envs: Vec::new(),
+                path_observations,
+                unresolved_user: None,
+            })
+        }
+    }
+}
+
+enum HermesSubprocessHome {
+    Home(String, Vec<&'static str>),
+    FallbackToExpanduser,
+    Unresolved,
+}
+
+enum ProfileHomeStatus {
+    Absent,
+    Candidate(String),
+    Unknown,
+}
+
+fn hermes_subprocess_home(
+    cwd: Option<&str>,
+    windows: bool,
+    target_platform: PathPlatform,
+    context: Option<&HostContext>,
+    observe_path: &mut dyn FnMut(&str) -> ObservationOutcome,
+    path_observations: &mut Vec<(String, ObservationOutcome)>,
+) -> HermesSubprocessHome {
+    let mode_state = env_state(context, "TERMINAL_HOME_MODE");
+    let hermes_home_state = env_state(context, "HERMES_HOME");
+    let real_home_env_state = env_state(context, "HERMES_REAL_HOME");
+    let home_state = env_state(context, "HOME");
+    if matches!(
+        (
+            mode_state,
+            hermes_home_state,
+            real_home_env_state,
+            home_state
+        ),
+        (EnvState::Unknown, _, _, _)
+            | (_, EnvState::Unknown, _, _)
+            | (_, _, EnvState::Unknown, _)
+            | (_, _, _, EnvState::Unknown)
+    ) {
+        return HermesSubprocessHome::Unresolved;
+    }
+
+    let mode = match mode_state {
+        EnvState::Set(raw) => parse_hermes_home_mode(Some(raw)),
+        EnvState::Unset => HermesHomeMode::Auto,
+        EnvState::Unknown => unreachable!(),
+    };
+
+    let profile_candidate = match hermes_home_state {
+        EnvState::Set(raw) if !raw.is_empty() => {
+            hermes_profile_home_candidate(raw, cwd, windows, target_platform, context)
+        }
+        EnvState::Set(_) | EnvState::Unset => ProfileHomeStatus::Absent,
+        EnvState::Unknown => unreachable!(),
+    };
+
+    let mut observed_profile_dir: Option<Option<bool>> = None;
+    let mut profile_dir_exists = |candidate: &str| -> Option<bool> {
+        if let Some(cached) = observed_profile_dir {
+            return cached;
+        }
+        let outcome = observe_path(candidate);
+        let is_dir = match &outcome {
+            ObservationOutcome::Path(fact) => match fact.kind {
+                PathKind::Directory => Some(true),
+                PathKind::Symlink => match &fact.followed {
+                    Fact::Known(target) => match target.kind {
+                        Fact::Known(kind) => Some(kind == PathKind::Directory),
+                        Fact::Unavailable(_) => None,
+                    },
+                    Fact::Unavailable(_) => None,
+                },
+                PathKind::Missing | PathKind::File | PathKind::Fifo | PathKind::Other => {
+                    Some(false)
+                }
+            },
+            ObservationOutcome::Refused(_) | ObservationOutcome::Listing(_) => None,
+        };
+        path_observations.push((candidate.to_owned(), outcome));
+        observed_profile_dir = Some(is_dir);
+        is_dir
+    };
+
+    if mode == HermesHomeMode::Profile {
+        return match profile_candidate {
+            ProfileHomeStatus::Absent => HermesSubprocessHome::FallbackToExpanduser,
+            ProfileHomeStatus::Unknown => HermesSubprocessHome::Unresolved,
+            ProfileHomeStatus::Candidate(candidate) => match profile_dir_exists(&candidate) {
+                Some(true) => {
+                    HermesSubprocessHome::Home(candidate, vec!["TERMINAL_HOME_MODE", "HERMES_HOME"])
+                }
+                Some(false) => HermesSubprocessHome::FallbackToExpanduser,
+                None => HermesSubprocessHome::Unresolved,
+            },
+        };
+    }
+
+    let current_home = match home_state {
+        EnvState::Set(raw) => raw.trim(),
+        EnvState::Unset => "",
+        EnvState::Unknown => unreachable!(),
+    };
+    let norm_current = normalize_comparable_home(current_home, cwd, windows, target_platform);
+
+    // In `auto` mode on a host (not a container), Hermes leaves `HOME` alone
+    // whenever `HOME` is non-empty and does not point at the existing profile
+    // home directory.
+    if mode == HermesHomeMode::Auto && !current_home.is_empty() {
+        let current_is_profile = match &profile_candidate {
+            ProfileHomeStatus::Absent => Some(false),
+            ProfileHomeStatus::Unknown => None,
+            ProfileHomeStatus::Candidate(candidate) => {
+                let norm_profile =
+                    normalize_comparable_home(candidate, cwd, windows, target_platform);
+                if norm_current == norm_profile {
+                    profile_dir_exists(candidate)
+                } else {
+                    Some(false)
+                }
+            }
+        };
+        match current_is_profile {
+            Some(false) => return HermesSubprocessHome::FallbackToExpanduser,
+            Some(true) => {}
+            None => return HermesSubprocessHome::Unresolved,
+        }
+    }
+
+    // Collect `get_real_home` candidates in Hermes's trust order:
+    // `HERMES_REAL_HOME`, `HOME`, (Windows: `USERPROFILE`, `HOMEDRIVE`+`HOMEPATH`).
+    let mut candidates: Vec<(String, Vec<&'static str>)> = Vec::new();
+    if let EnvState::Set(raw) = real_home_env_state {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            candidates.push((trimmed.to_owned(), vec!["HERMES_REAL_HOME"]));
+        }
+    }
+    if !current_home.is_empty() {
+        candidates.push((current_home.to_owned(), vec!["HOME"]));
+    }
+    if windows {
+        match env_state(context, "USERPROFILE") {
+            EnvState::Set(raw) => {
+                let trimmed = raw.trim();
+                if !trimmed.is_empty() {
+                    candidates.push((trimmed.to_owned(), vec!["USERPROFILE"]));
+                }
+            }
+            EnvState::Unset => {}
+            EnvState::Unknown => return HermesSubprocessHome::Unresolved,
+        }
+        match (
+            env_state(context, "HOMEDRIVE"),
+            env_state(context, "HOMEPATH"),
+        ) {
+            (EnvState::Unknown, _) | (_, EnvState::Unknown) => {
+                return HermesSubprocessHome::Unresolved;
+            }
+            (EnvState::Set(drive), EnvState::Set(path))
+                if !drive.trim().is_empty() && !path.trim().is_empty() =>
+            {
+                let joined = ntpath_join(drive.trim(), path.trim());
+                candidates.push((joined, vec!["HOMEDRIVE", "HOMEPATH"]));
+            }
+            // Match `os.path.expanduser("~")` fallback inside `_iter_real_home_candidates`
+            // when `HOMEPATH` is set without `HOMEDRIVE`.
+            (EnvState::Unset | EnvState::Set(_), EnvState::Set(path))
+                if !path.trim().is_empty() =>
+            {
+                candidates.push((path.trim().to_owned(), vec!["HOMEPATH"]));
+            }
+            _ => {}
+        }
+    }
+
+    let norm_profile = match &profile_candidate {
+        ProfileHomeStatus::Candidate(candidate) => Some((
+            candidate.as_str(),
+            normalize_comparable_home(candidate, cwd, windows, target_platform),
+        )),
+        ProfileHomeStatus::Absent | ProfileHomeStatus::Unknown => None,
+    };
+
+    for (candidate, mut envs) in candidates {
+        let norm_candidate = normalize_comparable_home(&candidate, cwd, windows, target_platform);
+        let is_profile = match (&profile_candidate, &norm_profile) {
+            (ProfileHomeStatus::Absent, _) => Some(false),
+            (ProfileHomeStatus::Unknown, _) => None,
+            (ProfileHomeStatus::Candidate(_), Some((path, norm))) if *norm == norm_candidate => {
+                profile_dir_exists(path)
+            }
+            (ProfileHomeStatus::Candidate(_), _) => Some(false),
+        };
+        match is_profile {
+            Some(true) => continue,
+            Some(false) => {
+                if norm_candidate == norm_current {
+                    return HermesSubprocessHome::FallbackToExpanduser;
+                }
+                if mode == HermesHomeMode::Real {
+                    envs.push("TERMINAL_HOME_MODE");
+                }
+                return HermesSubprocessHome::Home(candidate, envs);
+            }
+            None => return HermesSubprocessHome::Unresolved,
+        }
+    }
+
+    // No env candidate survived; Hermes falls back to pwd (POSIX) or
+    // `tempfile.gettempdir()`, which is outside observed host context.
+    HermesSubprocessHome::Unresolved
+}
+
+fn hermes_profile_home_candidate(
+    raw: &str,
+    cwd: Option<&str>,
+    windows: bool,
+    target_platform: PathPlatform,
+    context: Option<&HostContext>,
+) -> ProfileHomeStatus {
+    // `_expand_hermes_home` expands env vars and `~`. If `HERMES_HOME` carries
+    // variable references we cannot resolve them statically here.
+    if raw.contains('%') || raw.contains('$') {
+        return ProfileHomeStatus::Unknown;
+    }
+    let expanded = if let Some(rest) = raw.strip_prefix('~') {
+        if !(rest.is_empty() || rest.starts_with('/') || (windows && rest.starts_with('\\'))) {
+            return ProfileHomeStatus::Unknown;
+        }
+        let base = if windows {
+            python_ntpath_expanduser_home(None, context)
+        } else {
+            python_posix_expanduser_home(context)
+        };
+        match base {
+            ResolvedHome::Resolved(home, _) => join_home_tail(&home, rest),
+            ResolvedHome::Literal => raw.to_owned(),
+            ResolvedHome::Unresolved => return ProfileHomeStatus::Unknown,
+        }
+    } else {
+        raw.to_owned()
+    };
+    let joined = format!("{}/home", expanded.trim_end_matches(['/', '\\']));
+    let cwd_expr = cwd.map(|cwd| ResourceExpr::Concrete {
+        identity: ResourceIdentity::FsPath {
+            path: effinterp_proto::normalize_path(cwd, target_platform),
+        },
+    });
+    match filesystem_path(&joined, cwd_expr, target_platform) {
+        ResourceExpr::Concrete {
+            identity: ResourceIdentity::FsPath { path },
+        } => ProfileHomeStatus::Candidate(path),
+        _ => ProfileHomeStatus::Unknown,
+    }
+}
+
+fn normalize_comparable_home(
+    raw: &str,
+    cwd: Option<&str>,
+    windows: bool,
+    target_platform: PathPlatform,
+) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let cwd_expr = cwd.map(|cwd| ResourceExpr::Concrete {
+        identity: ResourceIdentity::FsPath {
+            path: effinterp_proto::normalize_path(cwd, target_platform),
+        },
+    });
+    let normalized = match filesystem_path(trimmed, cwd_expr, target_platform) {
+        ResourceExpr::Concrete {
+            identity: ResourceIdentity::FsPath { path },
+        } => path,
+        _ => effinterp_proto::normalize_path(trimmed, target_platform),
+    };
+    if windows {
+        normalized.to_ascii_lowercase()
+    } else {
+        normalized
+    }
+}
+
+/// CPython 3.8+ `ntpath.expanduser` rules on Windows:
+/// 1. Read `USERPROFILE`; if unset, read `HOMEDRIVE` + `HOMEPATH` (never `HOME`).
+///    If both `USERPROFILE` and `HOMEPATH` are unset, return the path unchanged.
+/// 2. For `~target_user`: if `target_user == USERNAME`, return `userhome` directly
+///    (even when redirected). Otherwise replace the basename with `target_user`
+///    only when `USERNAME == basename(userhome)`; if it differs or `USERNAME` is
+///    unset, return the path unchanged.
+fn python_ntpath_expanduser_home(
+    target_user: Option<&str>,
+    context: Option<&HostContext>,
+) -> ResolvedHome {
+    let (userhome, mut bound_envs) = match env_state(context, "USERPROFILE") {
+        EnvState::Set(profile) if !profile.is_empty() => (profile.to_owned(), vec!["USERPROFILE"]),
+        EnvState::Set(_) | EnvState::Unset => {
+            match (
+                env_state(context, "HOMEDRIVE"),
+                env_state(context, "HOMEPATH"),
+            ) {
+                (_, EnvState::Unset) => return ResolvedHome::Literal,
+                (EnvState::Unknown, _) | (_, EnvState::Unknown) => return ResolvedHome::Unresolved,
+                (EnvState::Set(drive), EnvState::Set(homepath)) => (
+                    ntpath_join(drive, homepath),
+                    if drive.is_empty() {
+                        vec!["HOMEPATH"]
+                    } else {
+                        vec!["HOMEDRIVE", "HOMEPATH"]
+                    },
+                ),
+                (EnvState::Unset, EnvState::Set(homepath)) => {
+                    (homepath.to_owned(), vec!["HOMEPATH"])
+                }
+            }
+        }
+        EnvState::Unknown => return ResolvedHome::Unresolved,
+    };
+
+    let Some(target_user) = target_user else {
+        return ResolvedHome::Resolved(userhome, bound_envs);
+    };
+
+    let current_user = match env_state(context, "USERNAME") {
+        EnvState::Set(user) => {
+            bound_envs.push("USERNAME");
+            Some(user)
+        }
+        EnvState::Unset => None,
+        EnvState::Unknown => return ResolvedHome::Unresolved,
+    };
+
+    if current_user == Some(target_user) {
+        return ResolvedHome::Resolved(userhome, bound_envs);
+    }
+
+    let (dir, base) = ntpath_split_dir_base(&userhome);
+    if !base.is_empty() && current_user == Some(base) {
+        ResolvedHome::Resolved(ntpath_join(dir, target_user), bound_envs)
+    } else {
+        ResolvedHome::Literal
+    }
+}
+
+fn python_posix_expanduser_home(context: Option<&HostContext>) -> ResolvedHome {
+    match env_state(context, "HOME") {
+        EnvState::Set(home) if !home.is_empty() => {
+            ResolvedHome::Resolved(home.to_owned(), vec!["HOME"])
+        }
+        EnvState::Set(_) | EnvState::Unset | EnvState::Unknown => ResolvedHome::Unresolved,
+    }
+}
+
+fn ntpath_join(drive: &str, path: &str) -> String {
+    let bytes = path.as_bytes();
+    let has_drive = bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
+    let is_unc = path.starts_with("\\\\") || path.starts_with("//");
+    if has_drive || is_unc || drive.is_empty() {
+        return path.to_owned();
+    }
+    if path.starts_with(['\\', '/']) {
+        let prefix = drive.trim_end_matches(['\\', '/']);
+        format!("{prefix}{path}")
+    } else if drive.ends_with(['\\', '/', ':']) {
+        format!("{drive}{path}")
+    } else {
+        format!("{drive}\\{path}")
+    }
+}
+
+fn ntpath_split_dir_base(path: &str) -> (&str, &str) {
+    match path.rfind(['\\', '/']) {
+        Some(index) => {
+            let dir = &path[..index];
+            let dir = if dir.ends_with(':') {
+                &path[..=index]
+            } else {
+                dir
+            };
+            (dir, &path[index + 1..])
+        }
+        None => ("", path),
+    }
+}
+
+fn join_home_tail(home: &str, tail: &str) -> String {
+    if tail.is_empty() {
+        home.to_owned()
+    } else {
+        format!("{}{tail}", home.trim_end_matches(['/', '\\']))
     }
 }
 
@@ -221,24 +1042,39 @@ pub(crate) fn resolve_literal_tool_pattern(
     root: Option<&str>,
     cwd: Option<&str>,
     context: Option<&HostContext>,
+    observe_path: &mut dyn FnMut(&str) -> ObservationOutcome,
 ) -> ToolPath {
-    let base = root
-        .map(|root| resolve_literal_tool_path(root, cwd, context).resource)
-        .or_else(|| cwd.map(|cwd| resolve_fs_path(cwd, Some(cwd))))
-        .unwrap_or_else(|| ResourceExpr::Parameter {
-            name: "cwd".to_string(),
-        });
     let literal = pattern;
-    if fs_glob_is_absolute(literal) {
-        return ToolPath {
-            resource: ResourceExpr::Pattern {
-                pattern: effinterp_proto::ResourcePattern::FsPath {
-                    glob: literal.to_string(),
-                    narrowing: Default::default(),
-                },
+    if fs_glob_anchoring(literal, PathPlatform::Posix) == PathAnchoring::Anchored {
+        return ToolPath::literal(ResourceExpr::Pattern {
+            pattern: effinterp_proto::ResourcePattern::FsPath {
+                glob: literal.to_string(),
+                narrowing: Default::default(),
             },
-        };
+        });
     }
+    let (base, env_reads, bound_envs, path_observations, unresolved_user) = match root {
+        Some(root) => {
+            let resolved = resolve_literal_tool_path(root, cwd, context, observe_path);
+            (
+                resolved.resource,
+                resolved.env_reads,
+                resolved.bound_envs,
+                resolved.path_observations,
+                resolved.unresolved_user,
+            )
+        }
+        None => (
+            cwd.map(|cwd| resolve_fs_path(cwd, Some(cwd)))
+                .unwrap_or_else(|| ResourceExpr::Parameter {
+                    name: "cwd".to_string(),
+                }),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            None,
+        ),
+    };
     let resource = match base {
         ResourceExpr::Concrete {
             identity: ResourceIdentity::FsPath { path },
@@ -263,7 +1099,13 @@ pub(crate) fn resolve_literal_tool_pattern(
             ],
         },
     };
-    ToolPath { resource }
+    ToolPath {
+        resource,
+        env_reads,
+        bound_envs,
+        path_observations,
+        unresolved_user,
+    }
 }
 
 /// Resolve a possibly symbolic word to a filesystem resource expression.
@@ -360,7 +1202,7 @@ pub(crate) fn resolve_fs_word_with_cwd_on_platform(
     use crate::word::WordPart;
     // A relative operand names one path in each possible working directory.
     // Preserve symbolic configuration roots as a single derivation.
-    if fs_word_uses_cwd(word)
+    if fs_word_uses_cwd(word, platform)
         && let Some(ResourceExpr::Union { alternatives }) = &cwd
         && directory_alternatives(alternatives)
     {
@@ -377,7 +1219,7 @@ pub(crate) fn resolve_fs_word_with_cwd_on_platform(
         return filesystem_path(text, cwd, platform);
     }
     if let [WordPart::Glob(pattern)] = word.parts.as_slice() {
-        return filesystem_glob(pattern, cwd);
+        return filesystem_glob(pattern, cwd, platform);
     }
     if let [WordPart::Union(alternatives)] = word.parts.as_slice() {
         return ResourceExpr::Union {
@@ -387,10 +1229,8 @@ pub(crate) fn resolve_fs_word_with_cwd_on_platform(
                 .collect(),
         };
     }
-    if platform == PathPlatform::Posix
-        && let Some(pattern) = printed_segment_pattern(word)
-    {
-        return filesystem_glob(&pattern, cwd);
+    if let Some(pattern) = printed_segment_pattern(word, platform) {
+        return filesystem_glob(&pattern, cwd, platform);
     }
     let mut parts = Vec::new();
     // `basename` prints one path segment, so a word it heads names an entry
@@ -447,7 +1287,7 @@ pub(crate) fn resolve_fs_word_with_cwd_on_platform(
                     },
                 },
             },
-            WordPart::Glob(pattern) if i == 0 => filesystem_glob(pattern, cwd.clone()),
+            WordPart::Glob(pattern) if i == 0 => filesystem_glob(pattern, cwd.clone(), platform),
             WordPart::Glob(pattern) => ResourceExpr::Pattern {
                 pattern: effinterp_proto::ResourcePattern::FsPath {
                     glob: pattern.clone(),
@@ -495,6 +1335,9 @@ pub(crate) fn resolve_fs_word_with_cwd_on_platform(
             {
                 unresolved_resource("filesystem")
             }
+            WordPart::Value(value) if crate::shell::contains_printed_pattern(value) => {
+                unresolved_resource("filesystem")
+            }
             WordPart::Value(value) => value.clone(),
             WordPart::Unknown => unresolved_resource("filesystem"),
         });
@@ -511,7 +1354,7 @@ pub(crate) fn resolve_fs_word_with_cwd_on_platform(
 /// the word can name. The rest must be text or a glob, with no `..`
 /// component after the segment, which would climb out of the folder the
 /// segment names an entry of to where the glob cannot follow.
-fn printed_segment_pattern(word: &Word) -> Option<String> {
+fn printed_segment_pattern(word: &Word, platform: PathPlatform) -> Option<String> {
     let first = word
         .parts
         .iter()
@@ -532,12 +1375,27 @@ fn printed_segment_pattern(word: &Word) -> Option<String> {
             _ => None,
         })
         .collect::<Option<Vec<_>>>()?;
-    let climbs = pieces[first + 1..]
-        .concat()
+    let tail = pieces[first + 1..].concat();
+    let climbs = windows_glob_separators(&tail, platform)
         .split('/')
         .skip(1)
         .any(|component| component == "..");
-    (!climbs).then(|| pieces.concat())
+    let pattern = pieces.concat();
+    // On Windows a printed segment at the start could help spell a drive
+    // or share. Only read it as one component under an already named root.
+    let rooted = platform == PathPlatform::Posix || {
+        let prefix = pieces[..first].concat();
+        let prefix = shell_glob_path(&prefix, platform);
+        prefix.as_bytes().get(1..3) == Some(b":/")
+            || prefix.strip_prefix("//").is_some_and(|share| {
+                share
+                    .split('/')
+                    .take(2)
+                    .all(|part| !part.is_empty() && !part.contains(['*', '?', '[']))
+                    && share.matches('/').take(2).count() == 2
+            })
+    };
+    (rooted && !climbs).then_some(pattern)
 }
 
 pub(crate) fn directory_alternatives(alternatives: &[ResourceExpr]) -> bool {
@@ -552,20 +1410,152 @@ pub(crate) fn directory_alternatives(alternatives: &[ResourceExpr]) -> bool {
         })
 }
 
-fn fs_glob_is_absolute(pattern: &str) -> bool {
+fn fs_glob_anchoring(pattern: &str, platform: PathPlatform) -> PathAnchoring {
     // The shared glob grammar treats an escaped slash as a filesystem separator.
-    pattern.starts_with('/') || pattern.starts_with(r"\/")
+    if pattern.starts_with(r"\/") {
+        PathAnchoring::Anchored
+    } else {
+        path_anchoring(pattern, platform)
+    }
 }
 
-pub(crate) fn filesystem_glob(pattern: &str, cwd: Option<ResourceExpr>) -> ResourceExpr {
+// Skip whole classes when interpreting Windows path separators. A backslash
+// member there is glob syntax, including in a nested POSIX class or symbol.
+fn windows_glob_class_end(body: &str) -> Option<usize> {
+    let mut characters = body.char_indices().peekable();
+    if let Some((_, '!' | '^')) = characters.peek() {
+        characters.next();
+    }
+    if let Some((_, ']')) = characters.peek() {
+        characters.next();
+    }
+    while let Some((at, character)) = characters.next() {
+        match character {
+            '\\' => {
+                characters.next();
+            }
+            '[' => {
+                let Some(&(_, delimiter @ (':' | '.' | '='))) = characters.peek() else {
+                    continue;
+                };
+                characters.next();
+                loop {
+                    let (_, member) = characters.next()?;
+                    if member == delimiter && matches!(characters.peek(), Some((_, ']'))) {
+                        characters.next();
+                        break;
+                    }
+                }
+            }
+            ']' => return Some(at + 1),
+            _ => {}
+        }
+    }
+    None
+}
+
+fn windows_glob_separators(pattern: &str, platform: PathPlatform) -> std::borrow::Cow<'_, str> {
+    // Glob assembly escapes literal backslashes. On Windows those bytes
+    // name separators outside bracket classes. Other escapes quote syntax.
+    if platform != PathPlatform::Windows || !pattern.contains(r"\\") {
+        return pattern.into();
+    }
+    let mut normalized = String::with_capacity(pattern.len());
+    let mut rest = pattern;
+    while let Some(index) = rest.find(['[', '\\']) {
+        normalized.push_str(&rest[..index]);
+        rest = &rest[index..];
+        if let Some(body) = rest.strip_prefix('[') {
+            let Some(end) = windows_glob_class_end(body) else {
+                break;
+            };
+            normalized.push_str(&rest[..end + 1]);
+            rest = &rest[end + 1..];
+        } else if let Some(tail) = rest.strip_prefix(r"\\") {
+            normalized.push('/');
+            rest = tail;
+        } else {
+            let mut chars = rest.chars();
+            let token = chars.next().unwrap();
+            normalized.push(token);
+            if token == '\\' {
+                normalized.extend(chars.next());
+            }
+            rest = chars.as_str();
+        }
+    }
+    normalized.push_str(rest);
+    normalized.into()
+}
+
+/// Spell a shell glob in the filesystem namespace, keeping its wildcard tokens.
+pub(crate) fn shell_glob_path(pattern: &str, platform: PathPlatform) -> std::borrow::Cow<'_, str> {
+    let pattern = windows_glob_separators(pattern, platform);
+    let pattern = if platform == PathPlatform::Windows {
+        windows_local_glob_path(pattern)
+    } else {
+        pattern
+    };
+    if let std::borrow::Cow::Owned(mounted) = drive_mount_path(&pattern, platform) {
+        return mounted.into();
+    }
+    if platform == PathPlatform::Windows
+        && let [drive, b':', b'/', ..] = pattern.as_bytes()
+        && drive.is_ascii_lowercase()
+    {
+        let mut pattern = pattern.into_owned();
+        pattern[..1].make_ascii_uppercase();
+        return pattern.into();
+    }
+    pattern
+}
+
+/// Canonicalize the literal prefix of a Windows glob without interpreting or
+/// rewriting the wildcard tail. Glob escapes in the prefix are decoded before
+/// applying the same local-device and loopback-share rule as concrete paths.
+fn windows_local_glob_path(pattern: std::borrow::Cow<'_, str>) -> std::borrow::Cow<'_, str> {
+    let mut literal = String::new();
+    let mut tail_at = pattern.len();
+    let mut characters = pattern.char_indices();
+    while let Some((at, character)) = characters.next() {
+        match character {
+            '\\' => match characters.next() {
+                Some((_, escaped)) => literal.push(escaped),
+                None => literal.push(character),
+            },
+            '*' | '?' | '[' => {
+                tail_at = at;
+                break;
+            }
+            _ => literal.push(character),
+        }
+    }
+    let local = effinterp_proto::windows_local_path(&literal);
+    if matches!(local, std::borrow::Cow::Borrowed(_)) {
+        return pattern;
+    }
+    let mut canonical = escape_fs_glob_path(&local.replace('\\', "/"));
+    canonical.push_str(&pattern[tail_at..]);
+    canonical.into()
+}
+
+/// Anchor a filesystem glob in the invocation's path syntax.
+pub(crate) fn filesystem_glob(
+    pattern: &str,
+    cwd: Option<ResourceExpr>,
+    platform: PathPlatform,
+) -> ResourceExpr {
+    let pattern = shell_glob_path(pattern, platform);
     let leaf = ResourceExpr::Pattern {
         pattern: effinterp_proto::ResourcePattern::FsPath {
             glob: pattern.to_string(),
             narrowing: Default::default(),
         },
     };
-    if fs_glob_is_absolute(pattern) {
-        return leaf;
+    match fs_glob_anchoring(&pattern, platform) {
+        PathAnchoring::Anchored => return leaf,
+        PathAnchoring::DriveRelative => return unresolved_resource("filesystem"),
+        PathAnchoring::Relative => {}
     }
     match cwd {
         Some(ResourceExpr::Concrete {
@@ -611,19 +1601,18 @@ pub(crate) fn join_file_on_platform(
     spec: &str,
     platform: PathPlatform,
 ) -> Option<String> {
-    match path_anchoring(spec, platform) {
-        PathAnchoring::Anchored => {
-            return Some(effinterp_proto::normalize_path(spec, platform));
-        }
+    let joined = match path_anchoring(spec, platform) {
+        PathAnchoring::Anchored => spec.to_string(),
         PathAnchoring::DriveRelative => return None,
-        PathAnchoring::Relative => {}
+        PathAnchoring::Relative => match base? {
+            "" => spec.to_string(),
+            base => format!("{base}/{spec}"),
+        },
+    };
+    if keeps_process_link_spelling(&joined, platform) {
+        return Some(joined);
     }
-    let base = base?;
-    Some(if base.is_empty() {
-        effinterp_proto::normalize_path(spec, platform)
-    } else {
-        effinterp_proto::normalize_path(&format!("{base}/{spec}"), platform)
-    })
+    Some(effinterp_proto::normalize_path(&joined, platform))
 }
 
 /// Resolve a launched source operand only when the command names it relative

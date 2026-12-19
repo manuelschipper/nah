@@ -1,6 +1,6 @@
 {
   "schema": "effinterp/model/v1",
-  "identity": "blake3:31d71ec98d35f1b5e2a06d23982f05ea653fe2b28ff3356658025a7981abfa2a",
+  "identity": "blake3:b9153e2634fc33f8f237b3df4a0985fffc2eef4ef87f991cfefd586e2edd7b96",
   "provenance": {
     "author": "human",
     "sources": [
@@ -30,7 +30,7 @@
         "kind": "fact_assertions",
         "name": "p18b/interpreters/pwsh@v1",
         "path": "../../tests/fixtures/model_tranche/pwsh.json",
-        "digest": "blake3:138eb50a19bf5bf9c760bdd08b21d0c737f397ad74e922e3b2e1ce99e34a14fa"
+        "digest": "blake3:dc7306d59d4a9a36198218cafbd0b1c450710aef5fde995f157079717b1c44a7"
       }
     ],
     "negative_tests": [
@@ -66,7 +66,9 @@
     ],
     "expected_boundaries": [
       "dynamic_source",
-      "unrecognized_arguments"
+      "unmodeled_dynamic",
+      "unrecognized_arguments",
+      "unrecoverable_source"
     ]
   },
   "entries": [
@@ -78,6 +80,87 @@
         "pwsh"
       ],
       "fragments": [],
+      "nested_source": [
+        {
+          "when": {
+            "literal_values": [
+              {
+                "source": {
+                  "kind": "argument",
+                  "index": 1
+                },
+                "shape": {
+                  "kind": "one_of",
+                  "values": [
+                    "-?",
+                    "/?",
+                    "--help",
+                    "--version",
+                    "-Help",
+                    "-Version",
+                    "-h",
+                    "-v"
+                  ]
+                },
+                "allow_missing": false,
+                "matches": false
+              },
+              {
+                "source": {
+                  "kind": "positional",
+                  "name": "script"
+                },
+                "shape": {
+                  "kind": "one_of",
+                  "values": [
+                    "-",
+                    "/?"
+                  ]
+                },
+                "allow_missing": false,
+                "matches": false
+              }
+            ],
+            "flag_present": [],
+            "flag_absent": [
+              "-c",
+              "-Command",
+              "-EncodedCommand",
+              "-File",
+              "-co",
+              "-com",
+              "-comm",
+              "-comma",
+              "-comman",
+              "-e",
+              "-ec",
+              "-en",
+              "-enc",
+              "-enco",
+              "-encod",
+              "-encode",
+              "-encoded",
+              "-encodedc",
+              "-encodedco",
+              "-encodedcom",
+              "-encodedcomm",
+              "-encodedcomma",
+              "-encodedcomman",
+              "-f",
+              "-fi",
+              "-fil"
+            ],
+            "flag_value_present": [],
+            "flag_value_absent": [],
+            "reads_stdin": false
+          },
+          "language": "powershell",
+          "from": {
+            "kind": "positional",
+            "name": "script"
+          }
+        }
+      ],
       "flags": [
         {
           "names": [
@@ -185,104 +268,6 @@
       ],
       "mutually_exclusive": [],
       "effects": [
-        {
-          "source": {
-            "kind": "positional",
-            "name": "script"
-          },
-          "when": {
-            "literal_values": [
-              {
-                "source": {
-                  "kind": "argument",
-                  "index": 1
-                },
-                "shape": {
-                  "kind": "one_of",
-                  "values": [
-                    "-?",
-                    "/?",
-                    "--help",
-                    "--version",
-                    "-Help",
-                    "-Version",
-                    "-h",
-                    "-v"
-                  ]
-                },
-                "allow_missing": false,
-                "matches": false
-              }
-            ],
-            "flag_present": [],
-            "flag_absent": [
-              "-c",
-              "-Command",
-              "-EncodedCommand",
-              "-File",
-              "-co",
-              "-com",
-              "-comm",
-              "-comma",
-              "-comman",
-              "-e",
-              "-ec",
-              "-en",
-              "-enc",
-              "-enco",
-              "-encod",
-              "-encode",
-              "-encoded",
-              "-encodedc",
-              "-encodedco",
-              "-encodedcom",
-              "-encodedcomm",
-              "-encodedcomma",
-              "-encodedcomman",
-              "-f",
-              "-fi",
-              "-fil"
-            ],
-            "flag_value_present": [],
-            "flag_value_absent": [],
-            "reads_stdin": false
-          },
-          "skip_literals": [
-            "-",
-            "/?"
-          ],
-          "emit": [
-            {
-              "operation": "filesystem.read",
-              "resource": {
-                "kind": "filesystem",
-                "path": {
-                  "kind": "current"
-                }
-              },
-              "attributes": {},
-              "modality": "may"
-            },
-            {
-              "operation": "process.code_execution",
-              "resource": {
-                "kind": "process",
-                "executable": {
-                  "kind": "argument",
-                  "index": 0
-                },
-                "argv": []
-              },
-              "attributes": {
-                "source": {
-                  "kind": "constant_string",
-                  "value": "file"
-                }
-              },
-              "modality": "may"
-            }
-          ]
-        },
         {
           "source": {
             "kind": "argument",
@@ -1012,6 +997,38 @@
             "flag_value_absent": [],
             "reads_stdin": false
           },
+          "nested_source": [
+            {
+              "when": {
+                "literal_values": [
+                  {
+                    "source": {
+                      "kind": "positional",
+                      "name": "file"
+                    },
+                    "shape": {
+                      "kind": "one_of",
+                      "values": [
+                        "-"
+                      ]
+                    },
+                    "allow_missing": false,
+                    "matches": false
+                  }
+                ],
+                "flag_present": [],
+                "flag_absent": [],
+                "flag_value_present": [],
+                "flag_value_absent": [],
+                "reads_stdin": false
+              },
+              "language": "powershell",
+              "from": {
+                "kind": "positional",
+                "name": "file"
+              }
+            }
+          ],
           "flags": [],
           "positionals": [
             {
@@ -1023,74 +1040,9 @@
             }
           ],
           "mutually_exclusive": [],
-          "effects": [
-            {
-              "source": {
-                "kind": "positional",
-                "name": "file"
-              },
-              "when": {
-                "flag_present": [],
-                "flag_absent": [],
-                "flag_value_present": [],
-                "flag_value_absent": [],
-                "reads_stdin": false
-              },
-              "skip_literals": [
-                "-"
-              ],
-              "emit": [
-                {
-                  "operation": "filesystem.read",
-                  "resource": {
-                    "kind": "filesystem",
-                    "path": {
-                      "kind": "current"
-                    }
-                  },
-                  "attributes": {},
-                  "modality": "may"
-                },
-                {
-                  "operation": "process.code_execution",
-                  "resource": {
-                    "kind": "process",
-                    "executable": {
-                      "kind": "argument",
-                      "index": 0
-                    },
-                    "argv": []
-                  },
-                  "attributes": {
-                    "source": {
-                      "kind": "constant_string",
-                      "value": "file"
-                    }
-                  },
-                  "modality": "may"
-                }
-              ]
-            }
-          ],
+          "effects": [],
           "invocations": [],
-          "bindings": [],
-          "boundaries": [
-            {
-              "when": {
-                "flag_present": [],
-                "flag_absent": [],
-                "flag_value_present": [],
-                "flag_value_absent": [],
-                "reads_stdin": false
-              },
-              "reason": "dynamic_source",
-              "class": "unresolved",
-              "domains": [
-                "filesystem",
-                "process"
-              ]
-            }
-          ]
+          "bindings": []
         },
         {
           "name": "file-stdin",

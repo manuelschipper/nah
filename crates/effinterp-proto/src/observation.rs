@@ -206,18 +206,28 @@ impl ListingFact {
     /// The listing of `directory`, down to `depth` components, when it holds
     /// exactly `entries`, absolute paths beneath it with their kinds, and the
     /// directories above them. `None` when an entry does not lie beneath
-    /// `directory`.
+    /// `directory`. Beneath a Windows drive (`C:\`), `\` separates
+    /// components as `/` does, and the entries are spelled with `/`.
     pub fn of_entries<'a>(
         directory: &str,
         listed: impl IntoIterator<Item = (&'a str, PathKind)>,
         depth: Option<u32>,
     ) -> Option<Self> {
-        let prefix = format!("{}/", directory.trim_end_matches('/'));
+        let bytes = directory.as_bytes();
+        let windows = bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
+        let separators = |path: &str| {
+            if windows {
+                path.replace('\\', "/")
+            } else {
+                path.to_owned()
+            }
+        };
+        let prefix = format!("{}/", separators(directory).trim_end_matches('/'));
         let mut entries = std::collections::BTreeMap::new();
         for (path, kind) in listed {
-            let relative = path.strip_prefix(&prefix)?;
+            let relative = separators(path).strip_prefix(&prefix)?.to_owned();
             for (at, _) in relative.match_indices('/') {
-                entries.insert(&relative[..at], PathKind::Directory);
+                entries.insert(relative[..at].to_owned(), PathKind::Directory);
             }
             entries.entry(relative).or_insert(kind);
         }
@@ -228,10 +238,7 @@ impl ListingFact {
                 .filter(|(path, _)| {
                     depth.is_none_or(|depth| path.split('/').count() <= depth as usize)
                 })
-                .map(|(path, kind)| ListedEntry {
-                    path: path.to_owned(),
-                    kind,
-                })
+                .map(|(path, kind)| ListedEntry { path, kind })
                 .collect(),
         })
     }

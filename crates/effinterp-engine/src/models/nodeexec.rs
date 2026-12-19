@@ -12,7 +12,7 @@ use crate::SourcePurpose;
 use crate::builder::PlanBuilder;
 use crate::models::common::{
     RuntimeSourceLanguage, arg_effect, arg_node, code_execution, code_execution_resource,
-    dynamic_source, operand_effect, runtime_searched_source, runtime_selected_source,
+    dynamic_source, executed_file_read, runtime_searched_source, runtime_selected_source,
     runtime_unobserved_input, syntax_check_operand, unrecognized_arguments_boundary,
 };
 use crate::models::registry::launcher::{LauncherArgument, LauncherBoundary, LauncherInvocation};
@@ -405,21 +405,20 @@ fn node_script_with_argv<'a>(
         "file",
         Default::default(),
     );
-    operand_effect(
+    executed_file_read(
         builder,
         ctx,
         model_node,
         index as u32,
         script,
-        "filesystem.read",
         Default::default(),
     );
     let Some(path) = ctx.script_operand_path(script) else {
         node_source_unavailable(builder, model_node, "node script target is dynamic");
         return;
     };
-    let resolved = ctx.resolve_source_operand(builder, &path, SourcePurpose::LaunchedScript);
-    match resolved {
+    let program_argv = program_argv.collect::<Vec<_>>();
+    ctx.for_launched_script_source(builder, Some(&path), |builder, resolved| match resolved {
         SourceResolution::Source {
             origin: path,
             source,
@@ -431,7 +430,7 @@ fn node_script_with_argv<'a>(
                 provenance.push(executable_arg);
             }
             let argv = std::iter::once(crate::nest::word_resource(&ctx.argv[0]))
-                .chain(program_argv.map(|(index, word)| {
+                .chain(program_argv.iter().copied().map(|(index, word)| {
                     let arg = arg_node(builder, ctx, index as u32);
                     if !provenance.contains(&arg) {
                         provenance.push(arg);
@@ -472,7 +471,7 @@ fn node_script_with_argv<'a>(
         SourceResolution::Unavailable => {
             node_source_unavailable(builder, model_node, "node script source is unavailable")
         }
-    }
+    });
 }
 
 /// The argv index of the code `bun -e CODE` (also `--eval`, `-p`, `--print`)
@@ -701,62 +700,64 @@ pub(crate) fn deno_runtime_inputs(
     let Some((index, path)) = parsed.operand else {
         return;
     };
-    let resolved = ctx.resolve_source_operand(builder, path, SourcePurpose::LaunchedScript);
-    let SourceResolution::Source {
-        origin,
-        source: main_source,
-    } = resolved
-    else {
-        node_source_unavailable(builder, model_node, "deno main source is unavailable");
-        return;
-    };
-    if !deno_http_url(map_path)
-        && let SourceResolution::Source {
-            origin: map_origin,
-            source: map_source,
-        } = ctx.resolve_source_operand(builder, map_path, SourcePurpose::InvocationInput)
-        && let Ok(map) = serde_json::from_str::<serde_json::Value>(&map_source)
-        && let Some(imports) = map.get("imports").and_then(|imports| imports.as_object())
-    {
-        for specifier in
-            crate::js::runtime_imports(&main_source, js_dialect(path)).unwrap_or_default()
-        {
-            let Some(target) = imports.get(&specifier).and_then(|target| target.as_str()) else {
-                continue;
-            };
-            let target = crate::paths::join_relative_file(
-                Some(&crate::paths::parent_dir(&map_origin)),
-                target,
-            )
-            .unwrap_or_else(|| target.to_string());
-            runtime_selected_source(
-                builder,
-                ctx,
-                model_node,
-                &target,
-                ExecutionInputRole::UnexpectedSelected,
-                ExecutionPhase::Import,
-                ExecutionSelector::RuntimeOption {
-                    option: option.to_string(),
-                },
-                RuntimeSourceLanguage::JavaScript(js_dialect(&target)),
-            );
-        }
-    }
-    let arg = arg_node(builder, ctx, index as u32);
-    ctx.nest_script_subject(
-        builder,
-        Subject::Source {
-            language: "js".into(),
+    ctx.for_launched_script_source(builder, Some(path), |builder, resolved| {
+        let SourceResolution::Source {
+            origin,
             source: main_source,
-            dialect: Some(js_dialect(path)),
-            cwd: ctx.cwd.map(str::to_string),
-            context: Default::default(),
-        },
-        &[model_node, arg],
-        origin,
-        index,
-    );
+        } = resolved
+        else {
+            node_source_unavailable(builder, model_node, "deno main source is unavailable");
+            return;
+        };
+        if !deno_http_url(map_path)
+            && let SourceResolution::Source {
+                origin: map_origin,
+                source: map_source,
+            } = ctx.resolve_source_operand(builder, map_path, SourcePurpose::InvocationInput)
+            && let Ok(map) = serde_json::from_str::<serde_json::Value>(&map_source)
+            && let Some(imports) = map.get("imports").and_then(|imports| imports.as_object())
+        {
+            for specifier in
+                crate::js::runtime_imports(&main_source, js_dialect(path)).unwrap_or_default()
+            {
+                let Some(target) = imports.get(&specifier).and_then(|target| target.as_str())
+                else {
+                    continue;
+                };
+                let target = crate::paths::join_relative_file(
+                    Some(&crate::paths::parent_dir(&map_origin)),
+                    target,
+                )
+                .unwrap_or_else(|| target.to_string());
+                runtime_selected_source(
+                    builder,
+                    ctx,
+                    model_node,
+                    &target,
+                    ExecutionInputRole::UnexpectedSelected,
+                    ExecutionPhase::Import,
+                    ExecutionSelector::RuntimeOption {
+                        option: option.to_string(),
+                    },
+                    RuntimeSourceLanguage::JavaScript(js_dialect(&target)),
+                );
+            }
+        }
+        let arg = arg_node(builder, ctx, index as u32);
+        ctx.nest_script_subject(
+            builder,
+            Subject::Source {
+                language: "js".into(),
+                source: main_source,
+                dialect: Some(js_dialect(path)),
+                cwd: ctx.cwd.map(str::to_string),
+                context: Default::default(),
+            },
+            &[model_node, arg],
+            origin,
+            index,
+        );
+    });
 }
 
 /// `deno eval` options that take no value, as the deno model declares them.
@@ -1639,13 +1640,12 @@ impl CommandModel for DenoRun {
                     "file",
                     Default::default(),
                 );
-                operand_effect(
+                executed_file_read(
                     builder,
                     ctx,
                     model_node,
                     index as u32,
                     &ctx.argv[index],
-                    "filesystem.read",
                     Default::default(),
                 );
                 node_source_unavailable(

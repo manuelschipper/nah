@@ -3,6 +3,7 @@ use effinterp_proto::{OsDialect, ProvenanceRef};
 use crate::builder::PlanBuilder;
 use crate::models::InvocationCtx;
 use crate::models::common::{Attrs, arg_effect};
+use crate::word::Word;
 
 use super::{
     POWER, flag_attr, host_system, set_system_change_attrs, system_unmodeled_subcommand, text_attr,
@@ -166,4 +167,78 @@ fn valid_power_option(command: &str, value: &str) -> bool {
         value,
         "--no-wall" | "--no-sync" | "--force" | "--wtmp-only" | "--no-wtmp"
     ) || !value.starts_with("--") && value[1..].chars().all(|flag| "dfnw".contains(flag))
+}
+
+/// Model Windows `shutdown.exe`, whose switches start with `/` or `-` in any
+/// case: `/s`, `/sg`, `/p` and `/hybrid` power off, `/r`, `/g` and `/o`
+/// restart, `/h` hibernates, `/a` aborts a pending shutdown, and `/?`, `/i`
+/// (the remote dialog) and `/e` (documenting a past shutdown) change no power
+/// state. `/l` logs the user off, which leaves the computer running, so it is
+/// not a power change either. `/t SECONDS`, `/d REASON`, `/c COMMENT` and
+/// `/m \\COMPUTER` take values; `/f`, `/soft` and `/fw` only qualify the
+/// action. Without an action shutdown.exe prints its usage. An unknown switch,
+/// a second action or an out-of-range timeout makes it print usage and change
+/// nothing, so those keep the action with an argument rejection.
+pub(super) fn model_windows_shutdown(
+    builder: &mut PlanBuilder,
+    ctx: &InvocationCtx,
+    node: ProvenanceRef,
+) {
+    let mut actions = Vec::new();
+    let mut uncertain = false;
+    let mut words = ctx.argv.iter().skip(1);
+    while let Some(word) = words.next() {
+        let Some(value) = word.as_literal() else {
+            uncertain = true;
+            continue;
+        };
+        let Some(switch) = value
+            .strip_prefix('/')
+            .or_else(|| value.strip_prefix('-'))
+            .map(str::to_ascii_lowercase)
+        else {
+            uncertain = true;
+            continue;
+        };
+        match switch.as_str() {
+            "?" | "i" | "e" | "l" => return,
+            "s" | "sg" | "p" | "hybrid" => actions.push("poweroff"),
+            "r" | "g" | "o" => actions.push("reboot"),
+            "h" => actions.push("hibernate"),
+            "a" => actions.push("cancel"),
+            "f" | "soft" | "fw" => {}
+            "t" => {
+                // The timeout runs from 0 to 315360000 seconds (ten years).
+                let seconds = words.next().and_then(|word| word.as_literal());
+                if !seconds.is_some_and(|seconds| {
+                    !seconds.is_empty()
+                        && seconds.bytes().all(|byte| byte.is_ascii_digit())
+                        && seconds.parse::<u64>().is_ok_and(|n| n <= 315_360_000)
+                }) {
+                    uncertain = true;
+                }
+            }
+            "d" | "c" | "m" => uncertain |= words.next().and_then(Word::as_literal).is_none(),
+            _ => uncertain = true,
+        }
+    }
+    // `/hybrid` and `/o` qualify `/s` and `/r`; they name no second action.
+    actions.dedup();
+    let Some(&action) = actions.first() else {
+        return;
+    };
+    uncertain |= actions.len() > 1;
+    let mut attributes = Attrs::new();
+    if action == "cancel" {
+        flag_attr(&mut attributes, "cancel");
+        set_system_change_attrs(&mut attributes, false, true, false, false, false);
+    } else {
+        text_attr(&mut attributes, "action", action);
+        set_system_change_attrs(&mut attributes, true, false, false, false, false);
+    }
+    if uncertain {
+        builder.argument_rejection(node, "shutdown.exe may reject these arguments");
+        system_unmodeled_subcommand(builder, node);
+    }
+    arg_effect(builder, ctx, node, 0, POWER, host_system(), attributes);
 }

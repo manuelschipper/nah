@@ -440,60 +440,98 @@ pub enum ScopeMatch {
     Exact,
 }
 
-pub fn compare_scope(expected: &ResourceScope, actual: &ResourceScope) -> ScopeMatch {
-    use ScopeMatch::*;
-    if expected.kind != actual.kind
-        && expected.kind != NamespaceKind::Unsupported
-        && actual.kind != NamespaceKind::Unsupported
+fn compare_namespace_kinds(expected: NamespaceKind, actual: NamespaceKind) -> ScopeMatch {
+    if expected != actual
+        && expected != NamespaceKind::Unsupported
+        && actual != NamespaceKind::Unsupported
     {
-        return None;
-    }
-    let mut result = if expected.kind == NamespaceKind::Unsupported
-        || actual.kind == NamespaceKind::Unsupported
-    {
-        Possible
+        ScopeMatch::None
+    } else if expected == NamespaceKind::Unsupported || actual == NamespaceKind::Unsupported {
+        ScopeMatch::Possible
     } else {
-        Exact
-    };
-    for dimension in DIMENSIONS {
-        let matched = match (
-            expected.identity.get(&dimension),
-            actual.identity.get(&dimension),
-        ) {
-            (Some(ScopeValue::Any), _) => Exact,
-            (Some(ScopeValue::NotApplicable), Some(ScopeValue::NotApplicable)) => Exact,
-            (Some(ScopeValue::Value(a)), Some(ScopeValue::Value(b))) => compare_scope_expr(a, b),
-            _ => Possible,
-        };
-        if matched == None {
-            return None;
-        }
-        if matched == Possible {
-            result = Possible;
-        }
+        ScopeMatch::Exact
     }
+}
+
+fn compare_dimension_values<T>(
+    expected: Option<&ScopeValue<T>>,
+    actual: Option<&ScopeValue<T>>,
+    compare_val: impl FnOnce(&T, &T) -> ScopeMatch,
+) -> ScopeMatch {
+    match (expected, actual) {
+        (Some(ScopeValue::Any), _) => ScopeMatch::Exact,
+        (Some(ScopeValue::NotApplicable), Some(ScopeValue::NotApplicable)) => ScopeMatch::Exact,
+        (Some(ScopeValue::Value(a)), Some(ScopeValue::Value(b))) => compare_val(a, b),
+        _ => ScopeMatch::Possible,
+    }
+}
+
+fn combine_scope_match(acc: ScopeMatch, next: ScopeMatch) -> ScopeMatch {
+    match (acc, next) {
+        (ScopeMatch::None, _) | (_, ScopeMatch::None) => ScopeMatch::None,
+        (ScopeMatch::Possible, _) | (_, ScopeMatch::Possible) => ScopeMatch::Possible,
+        (ScopeMatch::Exact, ScopeMatch::Exact) => ScopeMatch::Exact,
+    }
+}
+
+fn weaken_scope_for_access(
+    result: ScopeMatch,
+    expected_kind: NamespaceKind,
+    has_endpoint: bool,
+    actual_has_config_or_unresolved: bool,
+) -> ScopeMatch {
+    if result == ScopeMatch::None {
+        return ScopeMatch::None;
+    }
+    let mut result = result;
     // Custom service endpoints may select a namespace outside the provider's namespace.
-    if expected
-        .access
-        .iter()
-        .chain(&actual.access)
-        .any(|e| e.kind == ScopeEvidenceKind::Endpoint)
+    if has_endpoint
         && matches!(
-            expected.kind,
+            expected_kind,
             NamespaceKind::S3Bucket | NamespaceKind::AwsRegional
         )
     {
-        result = Possible;
+        result = ScopeMatch::Possible;
     }
-    if actual.access.iter().any(|e| {
+    if actual_has_config_or_unresolved {
+        result = ScopeMatch::Possible;
+    }
+    result
+}
+
+pub fn compare_scope(expected: &ResourceScope, actual: &ResourceScope) -> ScopeMatch {
+    let mut result = compare_namespace_kinds(expected.kind, actual.kind);
+    if result == ScopeMatch::None {
+        return ScopeMatch::None;
+    }
+    for dimension in DIMENSIONS {
+        let matched = compare_dimension_values(
+            expected.identity.get(&dimension),
+            actual.identity.get(&dimension),
+            compare_scope_expr,
+        );
+        result = combine_scope_match(result, matched);
+        if result == ScopeMatch::None {
+            return ScopeMatch::None;
+        }
+    }
+    let has_endpoint = expected
+        .access
+        .iter()
+        .chain(&actual.access)
+        .any(|e| e.kind == ScopeEvidenceKind::Endpoint);
+    let actual_has_config_or_unresolved = actual.access.iter().any(|e| {
         matches!(
             e.kind,
             ScopeEvidenceKind::ConfigurationFile | ScopeEvidenceKind::UnresolvedConfiguration
         )
-    }) {
-        result = Possible;
-    }
-    result
+    });
+    weaken_scope_for_access(
+        result,
+        expected.kind,
+        has_endpoint,
+        actual_has_config_or_unresolved,
+    )
 }
 
 fn compare_scope_expr(a: &ResourceExpr, b: &ResourceExpr) -> ScopeMatch {
@@ -696,3 +734,6 @@ pub fn namespace_resource(expr: &ResourceExpr) -> ResourceExpr {
     }
     result
 }
+
+#[cfg(kani)]
+mod kani_proofs;

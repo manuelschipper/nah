@@ -3,8 +3,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use effinterp_proto::{
     AttrValue, CausalAssurance, CausalReason, Effect, ExecutionGraph, Modality, ObservationOutcome,
-    OccurrenceId, PathKind, ResourceExpr, UNNAMED_DOWNLOAD_DIRECTORY, UNNAMED_DOWNLOAD_NAME_GLOBS,
-    UNNAMED_DOWNLOAD_RECURSIVE, UNNAMED_DOWNLOAD_REJECT_GLOBS,
+    OccurrenceId, PathKind, ProvenanceNode, ResourceExpr, UNNAMED_DOWNLOAD_DIRECTORY,
+    UNNAMED_DOWNLOAD_NAME_GLOBS, UNNAMED_DOWNLOAD_RECURSIVE, UNNAMED_DOWNLOAD_REJECT_GLOBS,
 };
 
 use crate::resource_transfer::{TransferBinding, condition_requires_short_circuit_success};
@@ -13,18 +13,22 @@ use super::causal_graph::{CausalGraphBuilder, causal_edge_condition, causal_edge
 use super::{BindEnd, FlowStage, effect_fs_path, fs_path_contains};
 
 /// Resource transitions preserve the possible latest state on each branch, plus overlapping writes for filesystem reads.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn add_resource_transitions(
     graph: &mut CausalGraphBuilder<'_>,
     effects: &[Effect],
+    provenance: &[ProvenanceNode],
     execution_graph: &ExecutionGraph,
     effect_nodes: &[Option<OccurrenceId>],
     transfer_bindings: &[TransferBinding],
     stages: &[FlowStage],
     budget: &crate::nest::Budget,
+    path_platform: effinterp_proto::PathPlatform,
 ) {
     // The extraction or file execution's own bindings identify its input,
     // including reads made by frontends as well as by command models. Earlier
     // reads of the same file participate in the same initial-absence rule.
+    let unestablished_identity = crate::exec::unestablished_identity_effects(provenance, effects);
     let mut selected_paths = BTreeMap::new();
     let mut direct_execution_paths = BTreeSet::new();
     // Inputs named by one path segment Nah cannot read, keyed by their
@@ -61,7 +65,8 @@ pub(super) fn add_resource_transitions(
                         .attributes
                         .get(crate::models::common::ARCHIVE_MEMBERS)
                         == Some(&AttrValue::Bool(true)))
-                && let Some((path, key)) = effect_fs_path(input).zip(resource_transition_key(input))
+                && let Some((path, key)) =
+                    effect_fs_path(input).zip(resource_transition_key(input, path_platform))
             {
                 selected_paths.insert(path, key);
                 if file_execution {
@@ -77,7 +82,7 @@ pub(super) fn add_resource_transitions(
                 && let Some((directory, key)) = input
                     .resource
                     .unread_entry_directory()
-                    .zip(resource_transition_key(input))
+                    .zip(resource_transition_key(input, path_platform))
             {
                 unread_entries.push((directory, key));
             }
@@ -142,7 +147,7 @@ pub(super) fn add_resource_transitions(
                 continue;
             }
         }
-        let key = resource_transition_key(effect);
+        let key = resource_transition_key(effect, path_platform);
         let mut selected_keys = Vec::new();
         // A later extraction already has a modeled source for the files it
         // supplies. Put that replacement into the same selected-file frontier
@@ -168,14 +173,21 @@ pub(super) fn add_resource_transitions(
         for key in key.into_iter().chain(selected_keys) {
             let frontier = frontiers.entry(key).or_default();
             frontier.enter(&causal_branch_path(effect.condition.as_ref()));
+            // A change by a program whose launch did not establish it says
+            // nothing of what the program did to the resource: it joins the
+            // states that may hold, and no earlier one ends there.
+            if unestablished_identity[index] && effect.operation.as_str() != "filesystem.read" {
+                frontier.current.push(index);
+                continue;
+            }
             for previous in std::mem::replace(&mut frontier.current, vec![index]) {
                 let previous_effect = &effects[previous];
                 let exact_stored_read = unnamed_download_directory(previous_effect).is_none()
                     && previous_effect.operation.as_str() == "filesystem.write"
                     && effect.operation.as_str() == "filesystem.read"
                     && previous_effect.realm == effect.realm
-                    && effect_fs_path(previous_effect)
-                        .zip(effect_fs_path(effect))
+                    && effect_comparison_path(previous_effect, path_platform)
+                        .zip(effect_comparison_path(effect, path_platform))
                         .is_some_and(|(written, read)| written == read)
                     && transfer_bindings.iter().any(|binding| {
                         binding.destination as usize == previous
@@ -203,13 +215,14 @@ pub(super) fn add_resource_transitions(
                         {
                             return false;
                         }
-                        let Some(written) = effect_fs_path(previous_effect) else {
+                        let Some(written) = effect_comparison_path(previous_effect, path_platform)
+                        else {
                             return true;
                         };
-                        effect_fs_path(candidate).is_none_or(|path| {
+                        effect_comparison_path(candidate, path_platform).is_none_or(|path| {
                             path == written
-                                || fs_path_contains(path, written)
-                                || fs_path_contains(written, path)
+                                || fs_path_contains(&path, &written)
+                                || fs_path_contains(&written, &path)
                         })
                     });
                 graph.add_causal_edge(
@@ -252,13 +265,62 @@ pub(super) fn add_resource_transitions(
     let mut written_paths: BTreeMap<Cow<'_, str>, Vec<usize>> = BTreeMap::new();
     let mut written_patterns: Vec<(usize, Cow<'_, str>)> = Vec::new();
     let mut archive_subtrees: BTreeMap<Cow<'_, str>, Vec<usize>> = BTreeMap::new();
+    let mut unnamed_writes: Vec<usize> = Vec::new();
     for (index, effect) in effects.iter().enumerate() {
         let pattern = match &effect.resource {
             ResourceExpr::Pattern {
                 pattern: effinterp_proto::ResourcePattern::FsPath { glob, .. },
-            } => Some(Cow::Borrowed(glob.as_str())),
-            resource => resource.bound_shell_path_glob().map(Cow::Owned),
+            } => Some(effinterp_proto::path_comparison_text(glob, path_platform)),
+            resource => resource
+                .bound_shell_path_glob(path_platform)
+                .map(Cow::Owned),
         };
+        // A glob read, such as `dpkg-deb -x curl_*.deb`, reads whatever an
+        // earlier write may have put at a path it matches: a named file, a
+        // pattern write's entries, or the file an unnamed download names.
+        if effect.operation.0 == "filesystem.read"
+            && let Some(glob) = &pattern
+        {
+            let writers = written_patterns
+                .iter()
+                .filter(|(_, written)| effinterp_proto::globs_may_overlap(written, glob))
+                .map(|(writer, _)| *writer)
+                .chain(
+                    written_paths
+                        .iter()
+                        .filter(|(path, _)| effinterp_proto::glob_match(glob, path).unwrap_or(true))
+                        .flat_map(|(_, writers)| writers.iter().copied()),
+                )
+                .chain(
+                    unnamed_writes
+                        .iter()
+                        .copied()
+                        .filter(|writer| unnamed_download_may_supply(&effects[*writer], glob)),
+                )
+                .collect::<BTreeSet<_>>();
+            for writer in writers {
+                if effects[writer].realm != effect.realm {
+                    continue;
+                }
+                graph.add_causal_edge(
+                    effect_nodes.get(writer).and_then(Option::as_ref),
+                    effect_nodes.get(index).and_then(Option::as_ref),
+                    CausalReason::ResourceTransition,
+                    CausalAssurance::Conservative,
+                    Modality::May,
+                    causal_edge_condition(
+                        effects[writer].condition.as_ref(),
+                        effect.condition.as_ref(),
+                    ),
+                    effect.provenance.clone(),
+                );
+            }
+            continue;
+        }
+        if effect.operation.0 == "filesystem.write" && unnamed_download_directory(effect).is_some()
+        {
+            unnamed_writes.push(index);
+        }
         if effect.operation.0 == "filesystem.write"
             && let Some(glob) = pattern
         {
@@ -271,10 +333,7 @@ pub(super) fn add_resource_transitions(
             }
             continue;
         }
-        let Some(path) = effect_fs_path(effect)
-            .map(Cow::Borrowed)
-            .or_else(|| effect.resource.bound_shell_path_text().map(Cow::Owned))
-        else {
+        let Some(path) = effect_comparison_path(effect, path_platform) else {
             continue;
         };
         let path_text = path.as_ref();
@@ -358,6 +417,59 @@ pub(super) fn add_resource_transitions(
             archive_subtrees.entry(path).or_default().push(index);
         }
     }
+    add_unwalked_spelling_transitions(graph, effects, effect_nodes);
+}
+
+/// A read of an unwalked spelling ([`effinterp_proto::UNWALKED_SPELLING`])
+/// sees every earlier write of that spelling, or of a pattern beneath it,
+/// made from the same working directory with no link change between: the
+/// path is unresolved, but both name one file wherever it is. These writes
+/// only add edges and never supersede one another, so the spelling can make
+/// a route that serves a danger and never removes one an excuse rests on.
+fn add_unwalked_spelling_transitions(
+    graph: &mut CausalGraphBuilder<'_>,
+    effects: &[Effect],
+    effect_nodes: &[Option<OccurrenceId>],
+) {
+    let mut writes: Vec<usize> = Vec::new();
+    for (index, effect) in effects.iter().enumerate() {
+        match effect.operation.as_str() {
+            "filesystem.write"
+                if effect
+                    .attributes
+                    .contains_key(effinterp_proto::UNWALKED_SPELLING) =>
+            {
+                writes.push(index);
+            }
+            "filesystem.read" => {
+                let Some(read) = effect.resource.unwalked_path_text(&effect.attributes) else {
+                    continue;
+                };
+                for writer in &writes {
+                    let written = &effects[*writer];
+                    let reaches = written
+                        .resource
+                        .unwalked_write_reaches(&written.attributes, read);
+                    if !reaches || effects[*writer].realm != effect.realm {
+                        continue;
+                    }
+                    graph.add_causal_edge(
+                        effect_nodes.get(*writer).and_then(Option::as_ref),
+                        effect_nodes.get(index).and_then(Option::as_ref),
+                        CausalReason::ResourceTransition,
+                        CausalAssurance::Conservative,
+                        Modality::May,
+                        causal_edge_condition(
+                            effects[*writer].condition.as_ref(),
+                            effect.condition.as_ref(),
+                        ),
+                        effect.provenance.clone(),
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 // Match the same archive-member outputs that emit overlapping read
@@ -376,6 +488,32 @@ fn archive_write_reaches_selected_path(effect: &Effect, path: &str) -> bool {
                 && effect_fs_path(effect).is_some_and(|directory| fs_path_contains(directory, path))
         }
     }
+}
+
+/// Whether the unnamed download `effect` may store the file a read of
+/// `glob` reads: a name it may choose in its directory (or below it, when
+/// recursive) that the glob may match.
+fn unnamed_download_may_supply(effect: &Effect, glob: &str) -> bool {
+    let Some(directory) = unnamed_download_directory(effect) else {
+        return false;
+    };
+    let directory = directory.trim_end_matches('/');
+    if effect.attributes.get(UNNAMED_DOWNLOAD_RECURSIVE) == Some(&AttrValue::Bool(true)) {
+        return effinterp_proto::globs_may_overlap(glob, &format!("{directory}/**"));
+    }
+    let Some((parent, name)) = glob.rsplit_once('/') else {
+        return false;
+    };
+    let names_overlap = |value: &AttrValue| match value {
+        AttrValue::String(allowed) => effinterp_proto::globs_may_overlap(name, allowed),
+        _ => true,
+    };
+    effinterp_proto::globs_may_overlap(parent, directory)
+        && match effect.attributes.get(UNNAMED_DOWNLOAD_NAME_GLOBS) {
+            Some(AttrValue::List(allowed)) => allowed.iter().any(names_overlap),
+            Some(allowed) => names_overlap(allowed),
+            None => true,
+        }
 }
 
 fn unnamed_download_directory(effect: &Effect) -> Option<&str> {
@@ -533,7 +671,10 @@ impl ResourceFrontier {
 }
 
 /// Symbolic resource transitions stay within their execution; concrete identity uses realm and domain.
-pub(super) fn resource_transition_key(effect: &Effect) -> Option<String> {
+pub(super) fn resource_transition_key(
+    effect: &Effect,
+    path_platform: effinterp_proto::PathPlatform,
+) -> Option<String> {
     fn has_single_resource_expression(resource: &ResourceExpr) -> bool {
         match resource {
             ResourceExpr::Concrete { .. } => true,
@@ -554,12 +695,34 @@ pub(super) fn resource_transition_key(effect: &Effect) -> Option<String> {
         let execution = (!matches!(effect.resource, ResourceExpr::Concrete { .. })
             && !effect.resource.is_bound_shell_path())
         .then_some(effect.execution.0);
+        let resource = effect_comparison_path(effect, path_platform).map_or_else(
+            || {
+                effinterp_proto::canonical_json(&effinterp_proto::namespace_resource(
+                    &effect.resource,
+                ))
+            },
+            |path| effinterp_proto::canonical_json(&path),
+        );
         format!(
             "{}\u{1}{}\u{1}{}\u{1}{}",
             effinterp_proto::canonical_json(&effect.realm),
             effect.operation.domain(),
             effinterp_proto::canonical_json(&execution),
-            effinterp_proto::canonical_json(&effinterp_proto::namespace_resource(&effect.resource))
+            resource,
         )
     })
+}
+
+fn effect_comparison_path<'a>(
+    effect: &'a Effect,
+    path_platform: effinterp_proto::PathPlatform,
+) -> Option<Cow<'a, str>> {
+    effect_fs_path(effect)
+        .map(|path| effinterp_proto::path_comparison_text(path, path_platform))
+        .or_else(|| {
+            effect
+                .resource
+                .bound_shell_path_text(path_platform)
+                .map(Cow::Owned)
+        })
 }

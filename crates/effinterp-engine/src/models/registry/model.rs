@@ -20,7 +20,7 @@ use effinterp_proto::{
 };
 
 use crate::builder::PlanBuilder;
-use crate::models::{CommandModel, InvocationCtx, ModelCausalBinding};
+use crate::models::{CommandModel, InvocationCtx, ModelCausalBinding, PrintedShape};
 use crate::word::Word;
 
 use super::compile::{leak_string, leak_strings};
@@ -146,7 +146,7 @@ impl CommandModel for DeclarativeCommandModel {
         Some(self.digest)
     }
 
-    fn applies_under_unresolved_identity(&self, _ctx: &InvocationCtx) -> bool {
+    fn keeps_unanswered_path_candidate(&self, _ctx: &InvocationCtx) -> bool {
         self.declaration.protected_control
     }
 
@@ -165,14 +165,28 @@ impl CommandModel for DeclarativeCommandModel {
         causal_bindings::declarative_stdout_value_bindings(self, argv)
     }
 
+    fn printed_shape(&self, argv: &[Word]) -> Option<PrintedShape> {
+        if self.id != "p18b/devtools/inert/seq@v1"
+            || argv.first().and_then(|word| {
+                // `printed_shape` sees only argv: a spelled path is judged
+                // by the POSIX program directories.
+                crate::exec::dispatch_program_name(word, effinterp_proto::OsDialect::Unknown)
+            }) != Some("seq")
+        {
+            return None;
+        }
+        seq_printed_lines(&argv[1..]).map(PrintedShape::LiteralLines)
+    }
+
     fn causal_bindings(&self, argv: &[Word]) -> Vec<ModelCausalBinding> {
         causal_bindings::declarative_causal_bindings(self, argv)
     }
 
     fn apply(&self, builder: &mut PlanBuilder, ctx: &InvocationCtx, model_node: ProvenanceRef) {
-        if ctx.os_dialect(builder) == OsDialect::Macos
+        let dialect = ctx.os_dialect(builder);
+        if dialect == OsDialect::Macos
             && crate::program_roles::wrapper_has_capability(
-                super::super::invoked_utility(ctx.argv),
+                &super::super::invoked_utility(ctx.argv, dialect),
                 crate::program_roles::ProgramCapability::ArchitectureSelection,
             )
         {
@@ -180,7 +194,7 @@ impl CommandModel for DeclarativeCommandModel {
             return;
         }
         if crate::program_roles::shell_has_capability(
-            super::super::invoked_utility(ctx.argv),
+            &super::super::invoked_utility(ctx.argv, dialect),
             crate::program_roles::ProgramCapability::SimpleCommandSource,
         ) && super::super::subprocess::shell_invocation::apply_simple_command_source(
             builder, ctx, model_node,
@@ -366,4 +380,36 @@ impl CommandModel for DeclarativeCommandModel {
             );
         }
     }
+}
+
+/// Default seq output shared by GNU and BSD for canonical integers whose
+/// spelling is unchanged by BSD's six-significant-digit format. The two
+/// implementations disagree on the implicit step of a descending range.
+fn seq_printed_lines(args: &[Word]) -> Option<String> {
+    let numbers = args
+        .iter()
+        .map(|arg| {
+            let text = arg.as_literal()?;
+            let number = text.parse::<i64>().ok()?;
+            (number.unsigned_abs() < 1_000_000 && number.to_string() == text).then_some(number)
+        })
+        .collect::<Option<Vec<_>>>()?;
+    let (first, step, last) = match numbers.as_slice() {
+        [last] => (1, 1, *last),
+        [first, last] => (*first, 1, *last),
+        [first, step, last] => (*first, *step, *last),
+        _ => return None,
+    };
+    if step == 0 || (first != last && (last - first).signum() != step.signum()) {
+        return None;
+    }
+    let count = (last - first) / step + 1;
+    if count > 64 {
+        return None;
+    }
+    Some(
+        (0..count)
+            .map(|i| format!("{}\n", first + i * step))
+            .collect(),
+    )
 }

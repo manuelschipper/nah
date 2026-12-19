@@ -82,14 +82,16 @@ impl Shell<'_> {
                 || !enclosing_writes.git_config.is_empty())
             && starts_background(item, env, &mut Default::default(), 0);
         let unordered = background
-            || matches!(
-                item,
-                ShellItem::For { .. }
-                    | ShellItem::Group {
-                        kind: ShellGroupKind::Conditional { .. } | ShellGroupKind::CompoundPipeline,
-                        ..
-                    }
-            )
+            || match item {
+                ShellItem::For { .. } => {
+                    !ordered_literal_for_loop(item, self.nest.limits.value_limits().max_cardinality)
+                }
+                ShellItem::Group {
+                    kind: ShellGroupKind::Conditional { .. } | ShellGroupKind::CompoundPipeline,
+                    ..
+                } => true,
+                _ => false,
+            }
             || matches!(item, ShellItem::Pipeline { cmds, .. } if cmds.len() > 1)
             // A compound command feeding its consumer runs beside it.
             || matches!(item, ShellItem::Group {
@@ -381,6 +383,56 @@ fn starts_background(
     }
 }
 
+/// Whether a `for` loop expands purely to a fixed, literal-only member list
+/// within `max_cardinality.min(MAX_BRACE_EXPANSIONS)` and has no remote
+/// commands in its body. Because list expansion touches neither the filesystem
+/// nor sources and `walk_for_loop` (`walk_iterations` or the first-iteration
+/// `break` path) walks the concrete iterations sequentially in order, the
+/// loop's iterations do not race one another. Races inside the body
+/// (pipelines, inner unordered loops, background jobs) are still probed by
+/// those items' own `probe_racing_writes` calls, and a background job that can
+/// outlive the loop still enters via `nested_background`. Skipping the
+/// loop-level probe also removes the over-conservative loop-wide hazards
+/// previously left active on the first-iteration `break` path and avoids
+/// absorbing speculative probe filesystem notes after the loop
+/// (`walk_from_region_entry`), leaving only the ordered mutations the real
+/// walk records.
+fn ordered_literal_for_loop(item: &ShellItem, max_cardinality: usize) -> bool {
+    let ShellItem::For {
+        var: Some(_),
+        values: Some(values),
+        arithmetic: None,
+        select: false,
+        items,
+    } = item
+    else {
+        return false;
+    };
+    if values.is_empty() || super::loop_values::body_has_remote_command(items) {
+        return false;
+    }
+    // Never accept more brace-expanded words than `brace_words` expands
+    // (`MAX_BRACE_EXPANSIONS`), so a higher `max_cardinality` profile cannot
+    // skip the probe on a token `brace_words` replaces with `Seg::Special`.
+    let cap = max_cardinality.min(super::MAX_BRACE_EXPANSIONS);
+    let mut expanded_count = 0usize;
+    for tok in values {
+        let super::brace::BraceExpansion::Words(words) = super::brace::expand(tok, cap) else {
+            return false;
+        };
+        for word in words {
+            if !super::is_fixed_literal_word(&word, super::WordExpansions::POST_BRACE) {
+                return false;
+            }
+            expanded_count += 1;
+            if expanded_count > cap {
+                return false;
+            }
+        }
+    }
+    expanded_count > 0
+}
+
 /// Whether the item at `at` waits for the background job before it: a bare
 /// `wait`, or `wait $!` when that job is the only one the list started
 /// earlier, since `$!` names only the latest. A `wait` inside a group or
@@ -422,5 +474,66 @@ fn waits_for_background(source: &str, env: &ShellEnv, items: &[ShellItem], at: u
                 == 1
         }
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ordered_literal_for_loop;
+    use crate::shell::{lex, parse};
+
+    fn parse_for_item(source: &str) -> parse::ShellItem {
+        let lexed = lex::lex(source);
+        assert!(lexed.error.is_none(), "lex failed for {source}");
+        let mut items = parse::parse_shell_items(&lexed.toks, source.len() as u32);
+        assert_eq!(items.len(), 1, "expected one item for {source}");
+        items.pop().unwrap()
+    }
+
+    #[test]
+    fn ordered_literal_for_loop_respects_brace_cap_and_expansion_chars() {
+        // Brace expansion caps at min(max_cardinality, MAX_BRACE_EXPANSIONS) so
+        // a higher limit profile cannot skip probing a list `brace_words` turns
+        // into `Seg::Special`.
+        let at_brace_cap = parse_for_item("for x in {1..256}; do echo \"$x\"; done");
+        assert!(ordered_literal_for_loop(&at_brace_cap, 512));
+        assert!(!ordered_literal_for_loop(&at_brace_cap, 64));
+
+        let over_brace_cap = parse_for_item("for x in {1..257}; do echo \"$x\"; done");
+        assert!(!ordered_literal_for_loop(&over_brace_cap, 512));
+
+        let split_over_brace_cap =
+            parse_for_item("for x in {1..200} {1..200}; do echo \"$x\"; done");
+        assert!(!ordered_literal_for_loop(&split_over_brace_cap, 512));
+
+        for rejected in [
+            "for x in *.sh; do echo \"$x\"; done",
+            "for x in ?.sh; do echo \"$x\"; done",
+            "for x in [ab].sh; do echo \"$x\"; done",
+            "for x in ~/file; do echo \"$x\"; done",
+            "for x in +(a|b); do echo \"$x\"; done",
+            "for x in @(a|b); do echo \"$x\"; done",
+            "for x in !(a|b); do echo \"$x\"; done",
+            "for x in {Z..a}; do echo \"$x\"; done",
+        ] {
+            let item = parse_for_item(rejected);
+            assert!(
+                !ordered_literal_for_loop(&item, 64),
+                "expected rejection for {rejected}"
+            );
+        }
+
+        for accepted in [
+            "for x in a b c; do echo \"$x\"; done",
+            "for x in {a,b}; do echo \"$x\"; done",
+            "for x in {a} {foo; do echo \"$x\"; done",
+            "for x in '*.sh' '?.sh' '[ab]' '~' '+(a|b)'; do echo \"$x\"; done",
+        ] {
+            let item = parse_for_item(accepted);
+            assert!(
+                ordered_literal_for_loop(&item, 64),
+                "expected acceptance for {accepted}"
+            );
+        }
     }
 }

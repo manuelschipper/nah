@@ -1053,6 +1053,16 @@ pub(super) fn resource_delete_row(
                 &["--yes", "-y"],
             )
         }
+        ("az", Some("repos"), Some("policy"), Some("delete"), _) => resource(
+            AZURE_DEVOPS,
+            "repos",
+            "policy",
+            3,
+            &["--id", "--policy-id"],
+            &[],
+            AZURE_DEVOPS_PROJECT_VALUES,
+            &["--yes", "-y"],
+        ),
         ("az", Some("devops"), Some("project"), Some("delete"), _) => resource(
             AZURE_DEVOPS,
             "devops",

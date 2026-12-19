@@ -1281,6 +1281,7 @@
             "execution": 1,
             "id": "occurrence:blake3:a33bd93f8a2fb72db7ad9aab357257cd74ec6f05a8c080fdb4e2c8eac4dcb3b0",
             "kind": "resource_interaction",
+            "effect": 0,
             "modality": "may",
             "operation": "process.exec",
             "order": 34,
@@ -1337,6 +1338,7 @@
             "execution": 1,
             "id": "occurrence:blake3:3cab16f057b86c14b5d6b7fad1cefff4fc58b4149072731d210818ce890751cb",
             "kind": "resource_interaction",
+            "effect": 1,
             "modality": "may",
             "operation": "container.exec",
             "order": 35,
@@ -1361,6 +1363,7 @@
             "execution": 2,
             "id": "occurrence:blake3:5601bded3a5e31ae7e405e9f3a0b3f295486f8dfc0af9e5f4a7d35b998b3f874",
             "kind": "resource_interaction",
+            "effect": 2,
             "modality": "may",
             "operation": "process.exec",
             "order": 36,
@@ -1399,6 +1402,7 @@
             "execution": 3,
             "id": "occurrence:blake3:5bf5bfa35cd8c3cff1f3acbecbb6d02d53450a741c62193d789054a838fdc2a5",
             "kind": "resource_interaction",
+            "effect": 3,
             "modality": "may",
             "operation": "database.schema_drop",
             "order": 37,
@@ -1914,7 +1918,7 @@
         "model": "sql/dml@v0"
       }
     ],
-    "schema": "effinterp/plan-redacted/v1",
+    "schema": "effinterp/plan-redacted/v2",
     "subject": {
       "digest": "blake3:464e665fa8f25d014735fdbc1991c3fd53186032bf2a8ebc66c06104f27b4fbf",
       "kind": "shell"
@@ -3213,6 +3217,7 @@
               "max": 1,
               "min": 0
             },
+            "effect": 0,
             "execution": 1,
             "id": "occurrence:blake3:a33bd93f8a2fb72db7ad9aab357257cd74ec6f05a8c080fdb4e2c8eac4dcb3b0",
             "kind": "resource_interaction",
@@ -3269,6 +3274,7 @@
               "max": 1,
               "min": 0
             },
+            "effect": 1,
             "execution": 1,
             "id": "occurrence:blake3:3cab16f057b86c14b5d6b7fad1cefff4fc58b4149072731d210818ce890751cb",
             "kind": "resource_interaction",
@@ -3293,6 +3299,7 @@
               "max": 1,
               "min": 0
             },
+            "effect": 2,
             "execution": 2,
             "id": "occurrence:blake3:5601bded3a5e31ae7e405e9f3a0b3f295486f8dfc0af9e5f4a7d35b998b3f874",
             "kind": "resource_interaction",
@@ -3332,6 +3339,7 @@
               "max": 1,
               "min": 0
             },
+            "effect": 3,
             "execution": 3,
             "id": "occurrence:blake3:5bf5bfa35cd8c3cff1f3acbecbb6d02d53450a741c62193d789054a838fdc2a5",
             "kind": "resource_interaction",
@@ -3875,7 +3883,7 @@
         "model": "sql/dml@v0"
       }
     ],
-    "schema": "effinterp/plan/v1",
+    "schema": "effinterp/plan/v2",
     "subject": {
       "context": {
         "env": {

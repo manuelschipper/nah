@@ -1,5 +1,5 @@
 {
-  "schema": "effinterp/plan/v1",
+  "schema": "effinterp/plan/v2",
   "subject": {
     "kind": "shell",
     "source": "cleanup --purge"
@@ -203,6 +203,7 @@
         {
           "id": "occurrence:blake3:53b6b6f5eb751d1500dfb4fdd41b7434698d831b68f1aa2556cdac6b2e825566",
           "kind": "resource_interaction",
+          "effect": 0,
           "operation": "filesystem.delete",
           "resource": {
             "expr": "join",
@@ -259,6 +260,7 @@
         {
           "id": "occurrence:blake3:f0e3c059282e643b5c7dbc9b57312b9dc17d2295c994712f86fc44c2db7bcde7",
           "kind": "resource_interaction",
+          "effect": 1,
           "operation": "filesystem.delete",
           "resource": {
             "expr": "pattern",
@@ -281,6 +283,7 @@
         {
           "id": "occurrence:blake3:070187785b53a486cefabac27de8dd029f1399ffb46c1155477eb0e04d2e65cb",
           "kind": "resource_interaction",
+          "effect": 2,
           "operation": "filesystem.read",
           "resource": {
             "expr": "union",
@@ -315,6 +318,7 @@
         {
           "id": "occurrence:blake3:e5530d9f984dd4c6693906a20b144b0cbe2fddb65c3438699f100cff38f1c9c4",
           "kind": "resource_interaction",
+          "effect": 3,
           "operation": "network.request",
           "resource": {
             "expr": "unresolved",

@@ -1,9 +1,9 @@
 //! Whether transparent writes make an earlier concealed value unreachable.
 
+use crate::condition_coverage::{branch_arms_cover_paths, exhaustive_branch_arms};
 use crate::shell::shell_env::VarEntry;
 
 use super::MAX_TRANSPARENT_WRITES;
-use super::branch_coverage::{branch_arms_cover_paths, exhaustive_branch_arms};
 
 /// Whether a variable definitely holds a source-visible literal value on
 /// every reachable path, so a concealed capture assigned earlier can no longer

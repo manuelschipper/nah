@@ -6,15 +6,6 @@ pub const PATH_SEARCH_MODEL: &str = "process/path-search@v0";
 /// An observed executable that PATH can select if earlier entries do not win.
 pub const PATH_CANDIDATE_MODEL: &str = "process/path-candidate@v0";
 
-/// Homebrew prefix for GNU tar's stable plain-name PATH entry.
-pub fn homebrew_gnu_tar_prefix(entry: &str) -> Option<&'static str> {
-    match entry {
-        "/opt/homebrew/opt/gnu-tar/libexec/gnubin/tar" => Some("/opt/homebrew"),
-        "/usr/local/opt/gnu-tar/libexec/gnubin/tar" => Some("/usr/local"),
-        _ => None,
-    }
-}
-
 /// Index into a plan's `provenance` list.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(transparent)]

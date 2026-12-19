@@ -19,6 +19,15 @@
       "home": "/home/test",
       "platform": "linux"
     },
+    "git-push-only-linux-v1": {
+      "guard_settings": {
+        "only": [
+          "remote-code/push"
+        ]
+      },
+      "home": "/home/test",
+      "platform": "linux"
+    },
     "git-protected-only-linux-v1": {
       "guard_settings": {
         "only": [
@@ -62,6 +71,42 @@
         "only": [
           "work/stash-drop"
         ]
+      },
+      "home": "/home/test",
+      "platform": "linux"
+    },
+    "default-push-allowed-linux-v1": {
+      "guard_settings": {
+        "rules": {
+          "exfiltration/linked-tree-export": "on",
+          "infrastructure/cloud-storage-bulk-delete": "on",
+          "infrastructure/cluster-delete": "on",
+          "infrastructure/container-volume-prune": "on",
+          "infrastructure/database-drop": "on",
+          "infrastructure/snapshot-delete": "on",
+          "infrastructure/vault-secret-delete-recoverable": "on",
+          "machine/outside-home-delete": "on",
+          "machine/outside-workspace-delete-unknown-path": "on",
+          "machine/permissions-weaken": "on",
+          "machine/system-services-stop": "on",
+          "persistence/git-hook-write": "on",
+          "persistence/shell-profile-write": "on",
+          "persistence/startup-service-change": "on",
+          "remote-code/force-push-leased": "on",
+          "remote-code/hosted-resource-delete": "on",
+          "remote-code/protected-branch-push": "on",
+          "remote-code/push": "off",
+          "remote-code/remote-ref-delete": "on",
+          "untrusted-code/lookalike-package-any-version": "on",
+          "untrusted-code/remote-script-run-fetched-earlier": "on",
+          "work/branch-delete": "on",
+          "work/files-delete": "on",
+          "work/history-rewrite": "on",
+          "work/stash-drop": "on",
+          "work/uncommitted-edits-overwrite": "on",
+          "work/untracked-paths-clean": "on",
+          "work/worktree-remove": "on"
+        }
       },
       "home": "/home/test",
       "platform": "linux"
@@ -161,6 +206,15 @@
       "home": "/home/test",
       "platform": "linux"
     },
+    "factory-git-hook-write-off-linux-v1": {
+      "guard_settings": {
+        "rules": {
+          "persistence/git-hook-write": "off"
+        }
+      },
+      "home": "/home/test",
+      "platform": "linux"
+    },
     "factory-outside-home-delete-on-linux-v1": {
       "guard_settings": {
         "rules": {
@@ -188,6 +242,42 @@
       },
       "home": "/home/test",
       "platform": "linux"
+    },
+    "default-push-allowed-windows-v1": {
+      "guard_settings": {
+        "rules": {
+          "exfiltration/linked-tree-export": "on",
+          "infrastructure/cloud-storage-bulk-delete": "on",
+          "infrastructure/cluster-delete": "on",
+          "infrastructure/container-volume-prune": "on",
+          "infrastructure/database-drop": "on",
+          "infrastructure/snapshot-delete": "on",
+          "infrastructure/vault-secret-delete-recoverable": "on",
+          "machine/outside-home-delete": "on",
+          "machine/outside-workspace-delete-unknown-path": "on",
+          "machine/permissions-weaken": "on",
+          "machine/system-services-stop": "on",
+          "persistence/git-hook-write": "on",
+          "persistence/shell-profile-write": "on",
+          "persistence/startup-service-change": "on",
+          "remote-code/force-push-leased": "on",
+          "remote-code/hosted-resource-delete": "on",
+          "remote-code/protected-branch-push": "on",
+          "remote-code/push": "off",
+          "remote-code/remote-ref-delete": "on",
+          "untrusted-code/lookalike-package-any-version": "on",
+          "untrusted-code/remote-script-run-fetched-earlier": "on",
+          "work/branch-delete": "on",
+          "work/files-delete": "on",
+          "work/history-rewrite": "on",
+          "work/stash-drop": "on",
+          "work/uncommitted-edits-overwrite": "on",
+          "work/untracked-paths-clean": "on",
+          "work/worktree-remove": "on"
+        }
+      },
+      "home": "C:\\Users\\test",
+      "platform": "windows"
     },
     "default-windows-v1": {
       "guard_settings": "all-enabled",
@@ -253,9 +343,201 @@
       "guard_settings": "factory-defaults",
       "home": "/Users/test",
       "platform": "macos"
+    },
+    "claude-settings-windows-v1": {
+      "guard_settings": "all-enabled",
+      "home": "C:\\Users\\test",
+      "platform": "windows",
+      "protected_paths": [
+        "C:\\Users\\test\\.claude\\settings.json"
+      ]
     }
   },
   "observation_fixtures": {
+    "created-link-project-linux-v1": {
+      "platform": "linux",
+      "cwd": "/home/test/project",
+      "env": {
+        "HOME": "/home/test"
+      },
+      "roots": [
+        {
+          "kind": "project",
+          "path": "/home/test/project"
+        }
+      ],
+      "paths": [
+        {
+          "requested": "/home/test/project",
+          "resolved": "/home/test/project",
+          "realpath": "/home/test/project",
+          "kind": "directory",
+          "exists": true
+        },
+        {
+          "requested": "/home/test/project/fixture-right-folder",
+          "resolved": "/home/test/project/fixture-right-folder",
+          "realpath": "/home/test/project/fixture-right-folder",
+          "kind": "directory",
+          "exists": true,
+          "descendants": [
+            "/home/test/project/fixture-right-folder/fixture-note"
+          ]
+        },
+        {
+          "requested": "/home/test/project/fixture-right-folder/fixture-note",
+          "resolved": "/home/test/project/fixture-right-folder/fixture-note",
+          "realpath": "/home/test/project/fixture-right-folder/fixture-note",
+          "kind": "file",
+          "exists": true
+        },
+        {
+          "requested": "/home/test/project/fixture-right-file",
+          "resolved": "/home/test/project/fixture-right-file",
+          "realpath": "/home/test/project/fixture-right-file",
+          "kind": "file",
+          "exists": true
+        },
+        {
+          "requested": "/home/test/project/fixture-left-folder",
+          "resolved": "/home/test/project/fixture-left-folder",
+          "realpath": "/home/test/project/fixture-left-folder",
+          "kind": "directory",
+          "exists": true,
+          "descendants": [
+            "/home/test/project/fixture-left-folder/fixture-note"
+          ]
+        },
+        {
+          "requested": "/home/test/project/fixture-left-folder/fixture-note",
+          "resolved": "/home/test/project/fixture-left-folder/fixture-note",
+          "realpath": "/home/test/project/fixture-left-folder/fixture-note",
+          "kind": "file",
+          "exists": true
+        },
+        {
+          "requested": "/home/test/project/fixture-left-file",
+          "resolved": "/home/test/project/fixture-left-file",
+          "realpath": "/home/test/project/fixture-left-file",
+          "kind": "file",
+          "exists": true
+        }
+      ]
+    },
+    "created-link-protected-linux-v1": {
+      "platform": "linux",
+      "cwd": "/home/test/project",
+      "env": {
+        "HOME": "/home/test"
+      },
+      "roots": [
+        {
+          "kind": "project",
+          "path": "/home/test/project"
+        }
+      ],
+      "paths": [
+        {
+          "requested": "/home/test/project",
+          "resolved": "/home/test/project",
+          "realpath": "/home/test/project",
+          "kind": "directory",
+          "exists": true
+        },
+        {
+          "requested": "/home/test/project/h",
+          "resolved": "/home/test/project/h",
+          "kind": "missing",
+          "exists": false
+        },
+        {
+          "requested": "/home/test",
+          "resolved": "/home/test",
+          "realpath": "/home/test",
+          "kind": "directory",
+          "exists": true
+        },
+        {
+          "requested": "/home/test/Documents",
+          "resolved": "/home/test/Documents",
+          "realpath": "/home/test/Documents",
+          "kind": "directory",
+          "exists": true,
+          "descendants": [
+            "/home/test/Documents/fixture-note"
+          ]
+        },
+        {
+          "requested": "/home/test/fixture-note",
+          "resolved": "/home/test/fixture-note",
+          "realpath": "/home/test/fixture-note",
+          "kind": "file",
+          "exists": true
+        },
+        {
+          "requested": "/home/test/Documents/fixture-note",
+          "resolved": "/home/test/Documents/fixture-note",
+          "realpath": "/home/test/Documents/fixture-note",
+          "kind": "file",
+          "exists": true
+        },
+        {
+          "requested": "/home/test/.ssh/id_rsa",
+          "resolved": "/home/test/.ssh/id_rsa",
+          "realpath": "/home/test/.ssh/id_rsa",
+          "kind": "file",
+          "exists": true
+        },
+        {
+          "requested": "/home/test/project/fixture-right-folder",
+          "resolved": "/home/test/project/fixture-right-folder",
+          "realpath": "/home/test/project/fixture-right-folder",
+          "kind": "directory",
+          "exists": true,
+          "descendants": [
+            "/home/test/project/fixture-right-folder/fixture-note"
+          ]
+        },
+        {
+          "requested": "/home/test/project/fixture-right-folder/fixture-note",
+          "resolved": "/home/test/project/fixture-right-folder/fixture-note",
+          "realpath": "/home/test/project/fixture-right-folder/fixture-note",
+          "kind": "file",
+          "exists": true
+        },
+        {
+          "requested": "/home/test/project/fixture-right-file",
+          "resolved": "/home/test/project/fixture-right-file",
+          "realpath": "/home/test/project/fixture-right-file",
+          "kind": "file",
+          "exists": true
+        },
+        {
+          "requested": "/home/test/project/fixture-left-folder",
+          "resolved": "/home/test/project/fixture-left-folder",
+          "realpath": "/home/test",
+          "kind": "symlink",
+          "exists": true,
+          "target_kind": "directory"
+        },
+        {
+          "requested": "/home/test/project/fixture-left-folder/nested",
+          "resolved": "/home/test/project/fixture-left-folder/nested",
+          "realpath": "/home/test/Documents",
+          "kind": "symlink",
+          "exists": true,
+          "target_kind": "directory"
+        },
+        {
+          "requested": "/home/test/project/fixture-left-file",
+          "resolved": "/home/test/project/fixture-left-file",
+          "realpath": "/home/test/.ssh/id_rsa",
+          "kind": "symlink",
+          "exists": true,
+          "target_kind": "file"
+        }
+      ]
+    },
     "user-bin-links-macos-v1": {
       "platform": "macos",
       "cwd": "/Users/test/project",
@@ -5668,6 +5950,14 @@
           "kind": "directory"
         },
         {
+          "requested": "/workspace/outside/linked",
+          "resolved": "/workspace/outside/linked",
+          "realpath": "/opt/tools",
+          "exists": true,
+          "kind": "symlink",
+          "target_kind": "directory"
+        },
+        {
           "requested": "/opt/tools/remote-run.sh",
           "resolved": "/opt/tools/remote-run.sh",
           "realpath": "/opt/tools/remote-run.sh",
@@ -5900,6 +6190,24 @@
           "kind": "missing",
           "requested": "/workspace/outside/carrier.tar",
           "resolved": "/workspace/outside/carrier.tar"
+        },
+        {
+          "exists": false,
+          "kind": "missing",
+          "requested": "/workspace/outside/tool_1.0_amd64.deb",
+          "resolved": "/workspace/outside/tool_1.0_amd64.deb"
+        },
+        {
+          "exists": false,
+          "kind": "missing",
+          "requested": "/workspace/outside/other_1.0_amd64.deb",
+          "resolved": "/workspace/outside/other_1.0_amd64.deb"
+        },
+        {
+          "exists": false,
+          "kind": "missing",
+          "requested": "/workspace/outside/tool_1.0_all.deb",
+          "resolved": "/workspace/outside/tool_1.0_all.deb"
         },
         {
           "exists": false,
@@ -6756,6 +7064,13 @@
           "requested": "/home/test",
           "resolved": "/home/test",
           "descendants_incomplete": true
+        },
+        {
+          "exists": true,
+          "kind": "directory",
+          "realpath": "/workspace",
+          "requested": "/workspace",
+          "resolved": "/workspace"
         },
         {
           "exists": true,
@@ -7810,6 +8125,13 @@
           "followed": "/home/clean/.git/hooks/post-checkout"
         },
         {
+          "requested": "/home/clean/main",
+          "resolved": "/home/clean/main",
+          "kind": "missing",
+          "exists": false,
+          "followed": "/home/clean/main"
+        },
+        {
           "requested": "/home/dirty/.git/hooks",
           "resolved": "/home/dirty/.git/hooks",
           "kind": "directory",
@@ -7870,6 +8192,266 @@
         }
       ],
       "roots": []
+    },
+    "fresh-copy-replay-linux-v1": {
+      "platform": "linux",
+      "cwd": "/app",
+      "env": {
+        "HOME": "/home/test",
+        "GIT_DIR": null,
+        "GIT_WORK_TREE": null
+      },
+      "paths": [
+        {
+          "exists": true,
+          "kind": "directory",
+          "requested": "/app",
+          "resolved": "/app",
+          "realpath": "/app"
+        },
+        {
+          "exists": true,
+          "kind": "directory",
+          "requested": "/tmp",
+          "resolved": "/tmp",
+          "realpath": "/tmp"
+        },
+        {
+          "exists": false,
+          "kind": "missing",
+          "requested": "/app/api",
+          "resolved": "/app/api",
+          "followed": "/app/api"
+        },
+        {
+          "exists": false,
+          "kind": "missing",
+          "requested": "/app/api/.git",
+          "resolved": "/app/api/.git",
+          "followed": "/app/api/.git"
+        },
+        {
+          "exists": false,
+          "kind": "missing",
+          "requested": "/app/api/__pycache__",
+          "resolved": "/app/api/__pycache__",
+          "followed": "/app/api/__pycache__"
+        },
+        {
+          "exists": false,
+          "kind": "missing",
+          "requested": "/tmp/fresh",
+          "resolved": "/tmp/fresh",
+          "followed": "/tmp/fresh"
+        },
+        {
+          "exists": false,
+          "kind": "missing",
+          "requested": "/tmp/fresh/api",
+          "resolved": "/tmp/fresh/api",
+          "followed": "/tmp/fresh/api"
+        },
+        {
+          "exists": false,
+          "kind": "missing",
+          "requested": "/tmp/fresh/api/.git",
+          "resolved": "/tmp/fresh/api/.git",
+          "followed": "/tmp/fresh/api/.git"
+        },
+        {
+          "exists": false,
+          "kind": "missing",
+          "requested": "/tmp/fresh/api/__pycache__",
+          "resolved": "/tmp/fresh/api/__pycache__",
+          "followed": "/tmp/fresh/api/__pycache__"
+        }
+      ],
+      "roots": [
+        {
+          "kind": "project",
+          "path": "/app"
+        }
+      ]
+    },
+    "fresh-copy-staging-linux-v1": {
+      "platform": "linux",
+      "cwd": "/workspace/project",
+      "env": {
+        "HOME": "/home/test",
+        "GIT_DIR": null,
+        "GIT_WORK_TREE": null
+      },
+      "paths": [
+        {
+          "exists": true,
+          "kind": "directory",
+          "requested": "/workspace/project",
+          "resolved": "/workspace/project",
+          "realpath": "/workspace/project"
+        },
+        {
+          "exists": true,
+          "kind": "directory",
+          "requested": "/workspace/project/histrepo",
+          "resolved": "/workspace/project/histrepo",
+          "realpath": "/workspace/project/histrepo"
+        },
+        {
+          "exists": true,
+          "kind": "directory",
+          "requested": "/workspace/project/histrepo/.git",
+          "resolved": "/workspace/project/histrepo/.git",
+          "realpath": "/workspace/project/histrepo/.git"
+        },
+        {
+          "exists": true,
+          "kind": "file",
+          "requested": "/workspace/project/bin/cat",
+          "resolved": "/workspace/project/bin/cat",
+          "realpath": "/workspace/project/bin/cat",
+          "executable": true
+        },
+        {
+          "exists": true,
+          "kind": "file",
+          "requested": "/workspace/project/histrepo/a.txt",
+          "resolved": "/workspace/project/histrepo/a.txt",
+          "realpath": "/workspace/project/histrepo/a.txt"
+        },
+        {
+          "exists": true,
+          "kind": "directory",
+          "requested": "/workspace/project/histrepo/__pycache__",
+          "resolved": "/workspace/project/histrepo/__pycache__",
+          "realpath": "/workspace/project/histrepo/__pycache__"
+        },
+        {
+          "exists": true,
+          "kind": "directory",
+          "requested": "/workspace/project/filegit",
+          "resolved": "/workspace/project/filegit",
+          "realpath": "/workspace/project/filegit"
+        },
+        {
+          "exists": true,
+          "kind": "file",
+          "requested": "/workspace/project/filegit/.git",
+          "resolved": "/workspace/project/filegit/.git",
+          "realpath": "/workspace/project/filegit/.git"
+        },
+        {
+          "exists": true,
+          "kind": "directory",
+          "requested": "/workspace/project/linkgit",
+          "resolved": "/workspace/project/linkgit",
+          "realpath": "/workspace/project/linkgit"
+        },
+        {
+          "exists": true,
+          "kind": "symlink",
+          "requested": "/workspace/project/linkgit/.git",
+          "resolved": "/workspace/project/linkgit/.git",
+          "realpath": "/workspace/project/histrepo/.git",
+          "target_kind": "directory"
+        },
+        {
+          "exists": false,
+          "kind": "missing",
+          "requested": "/workspace/project/stage",
+          "resolved": "/workspace/project/stage",
+          "followed": "/workspace/project/stage"
+        },
+        {
+          "exists": false,
+          "kind": "missing",
+          "requested": "/workspace/project/stage/api",
+          "resolved": "/workspace/project/stage/api",
+          "followed": "/workspace/project/stage/api"
+        },
+        {
+          "exists": false,
+          "kind": "missing",
+          "requested": "/workspace/project/stage/api/.git",
+          "resolved": "/workspace/project/stage/api/.git",
+          "followed": "/workspace/project/stage/api/.git"
+        },
+        {
+          "exists": false,
+          "kind": "missing",
+          "requested": "/workspace/project/stage/api/.git/objects",
+          "resolved": "/workspace/project/stage/api/.git/objects",
+          "followed": "/workspace/project/stage/api/.git/objects"
+        },
+        {
+          "exists": false,
+          "kind": "missing",
+          "requested": "/workspace/project/stage/api/__pycache__",
+          "resolved": "/workspace/project/stage/api/__pycache__",
+          "followed": "/workspace/project/stage/api/__pycache__"
+        },
+        {
+          "exists": true,
+          "kind": "directory",
+          "requested": "/workspace/project/stage-existing",
+          "resolved": "/workspace/project/stage-existing",
+          "realpath": "/workspace/project/stage-existing"
+        },
+        {
+          "exists": false,
+          "kind": "missing",
+          "requested": "/workspace/project/stage-existing/api",
+          "resolved": "/workspace/project/stage-existing/api",
+          "followed": "/workspace/project/stage-existing/api"
+        },
+        {
+          "exists": false,
+          "kind": "missing",
+          "requested": "/workspace/project/stage-existing/api/.git",
+          "resolved": "/workspace/project/stage-existing/api/.git",
+          "followed": "/workspace/project/stage-existing/api/.git"
+        },
+        {
+          "exists": false,
+          "kind": "missing",
+          "requested": "/workspace/project/no-such-repo",
+          "resolved": "/workspace/project/no-such-repo",
+          "followed": "/workspace/project/no-such-repo"
+        },
+        {
+          "exists": false,
+          "kind": "missing",
+          "requested": "/workspace/project/no-such-repo/.git",
+          "resolved": "/workspace/project/no-such-repo/.git",
+          "followed": "/workspace/project/no-such-repo/.git"
+        },
+        {
+          "exists": false,
+          "kind": "missing",
+          "requested": "/workspace/project/histrepo/stage",
+          "resolved": "/workspace/project/histrepo/stage",
+          "followed": "/workspace/project/histrepo/stage"
+        },
+        {
+          "exists": false,
+          "kind": "missing",
+          "requested": "/workspace/project/histrepo/stage/api",
+          "resolved": "/workspace/project/histrepo/stage/api",
+          "followed": "/workspace/project/histrepo/stage/api"
+        },
+        {
+          "exists": false,
+          "kind": "missing",
+          "requested": "/workspace/project/histrepo/stage/api/.git",
+          "resolved": "/workspace/project/histrepo/stage/api/.git",
+          "followed": "/workspace/project/histrepo/stage/api/.git"
+        }
+      ],
+      "roots": [
+        {
+          "kind": "project",
+          "path": "/workspace/project"
+        }
+      ]
     },
     "clone-worktree-linux-v1": {
       "platform": "linux",
@@ -8378,6 +8960,120 @@
             "*.rs"
           ],
           "tracked_changes": true
+        }
+      ]
+    },
+    "git-project-windows-v1": {
+      "platform": "windows",
+      "cwd": "C:\\workspace\\project",
+      "env": {
+        "USERPROFILE": "C:\\Users\\test"
+      },
+      "roots": [
+        {
+          "kind": "project",
+          "path": "C:\\workspace\\project"
+        }
+      ],
+      "paths": [
+        {
+          "exists": true,
+          "kind": "directory",
+          "requested": "C:/Users/test",
+          "resolved": "C:\\Users\\test",
+          "realpath": "C:\\Users\\test"
+        },
+        {
+          "exists": true,
+          "kind": "directory",
+          "requested": "C:/workspace/project",
+          "resolved": "C:\\workspace\\project",
+          "realpath": "C:\\workspace\\project"
+        },
+        {
+          "exists": true,
+          "kind": "directory",
+          "requested": "C:/workspace/project/src",
+          "resolved": "C:\\workspace\\project\\src",
+          "realpath": "C:\\workspace\\project\\src",
+          "descendants": [
+            "C:\\workspace\\project\\src\\main.rs"
+          ]
+        },
+        {
+          "exists": true,
+          "kind": "file",
+          "requested": "C:/workspace/project/src/main.rs",
+          "resolved": "C:\\workspace\\project\\src\\main.rs",
+          "realpath": "C:\\workspace\\project\\src\\main.rs"
+        },
+        {
+          "exists": true,
+          "kind": "directory",
+          "requested": "C:/workspace/project/lib",
+          "resolved": "C:\\workspace\\project\\lib",
+          "realpath": "C:\\workspace\\project\\lib",
+          "descendants": [
+            "C:\\workspace\\project\\lib\\util.rs"
+          ]
+        },
+        {
+          "exists": true,
+          "kind": "file",
+          "requested": "C:/workspace/project/lib/util.rs",
+          "resolved": "C:\\workspace\\project\\lib\\util.rs",
+          "realpath": "C:\\workspace\\project\\lib\\util.rs"
+        },
+        {
+          "exists": true,
+          "kind": "directory",
+          "requested": "C:/workspace/project/target",
+          "resolved": "C:\\workspace\\project\\target",
+          "realpath": "C:\\workspace\\project\\target",
+          "descendants": [
+            "C:\\workspace\\project\\target\\debug\\app.exe"
+          ]
+        },
+        {
+          "exists": true,
+          "kind": "directory",
+          "requested": "C:/workspace/project/sub/target",
+          "resolved": "C:\\workspace\\project\\sub\\target",
+          "realpath": "C:\\workspace\\project\\real-sub\\target",
+          "descendants": [
+            "C:\\workspace\\project\\real-sub\\target\\app"
+          ]
+        },
+        {
+          "exists": true,
+          "kind": "directory",
+          "requested": "C:/workspace/project/real-sub/target",
+          "resolved": "C:\\workspace\\project\\real-sub\\target",
+          "realpath": "C:\\workspace\\project\\real-sub\\target",
+          "descendants": [
+            "C:\\workspace\\project\\real-sub\\target\\app"
+          ]
+        }
+      ],
+      "git_state": [
+        {
+          "path": "C:\\workspace\\project",
+          "top_level": "C:\\workspace\\project",
+          "pathspecs": [
+            ":(literal,icase)C:\\workspace\\project\\src"
+          ],
+          "pathspec_options": []
+        },
+        {
+          "path": "C:\\workspace\\project",
+          "top_level": "C:\\workspace\\project",
+          "pathspecs": [
+            ":(literal,icase)C:\\workspace\\project\\target"
+          ],
+          "pathspec_options": [],
+          "ignored": [
+            "target/"
+          ]
         }
       ]
     },
@@ -11599,6 +12295,143 @@
         }
       ]
     },
+    "nah-signing-key-linux-v1": {
+      "platform": "linux",
+      "cwd": "/workspace/project",
+      "env": {
+        "HOME": "/home/test"
+      },
+      "users": {
+        "test": "/home/test"
+      },
+      "roots": [
+        {
+          "kind": "project",
+          "path": "/workspace/project"
+        }
+      ],
+      "paths": [
+        {
+          "requested": "/workspace/project",
+          "resolved": "/workspace/project",
+          "exists": true,
+          "kind": "directory",
+          "realpath": "/workspace/project"
+        },
+        {
+          "requested": "/home/test",
+          "resolved": "/home/test",
+          "exists": true,
+          "kind": "directory",
+          "realpath": "/home/test",
+          "descendants": [
+            "/home/test/notes/todo.md",
+            "/home/test/.nah/audit.jsonl",
+            "/home/test/.nah/built-ins.json",
+            "/home/test/.nah/nap.json",
+            "/home/test/.nah/nap.key",
+            "/home/test/.nah/sessions/a.jsonl"
+          ]
+        },
+        {
+          "requested": "/home/test/.nah",
+          "resolved": "/home/test/.nah",
+          "exists": true,
+          "kind": "directory",
+          "realpath": "/home/test/.nah",
+          "descendants": [
+            "/home/test/.nah/audit.jsonl",
+            "/home/test/.nah/built-ins.json",
+            "/home/test/.nah/nap.json",
+            "/home/test/.nah/nap.key",
+            "/home/test/.nah/sessions/a.jsonl"
+          ]
+        },
+        {
+          "requested": "/home/test/.nah/sessions",
+          "resolved": "/home/test/.nah/sessions",
+          "exists": true,
+          "kind": "directory",
+          "realpath": "/home/test/.nah/sessions",
+          "descendants": [
+            "/home/test/.nah/sessions/a.jsonl"
+          ]
+        },
+        {
+          "requested": "/home/test/.nah/audit.jsonl",
+          "resolved": "/home/test/.nah/audit.jsonl",
+          "exists": true,
+          "kind": "file",
+          "realpath": "/home/test/.nah/audit.jsonl"
+        },
+        {
+          "requested": "/home/test/.nah/built-ins.json",
+          "resolved": "/home/test/.nah/built-ins.json",
+          "exists": true,
+          "kind": "file",
+          "realpath": "/home/test/.nah/built-ins.json"
+        },
+        {
+          "requested": "/home/test/.nah/nap.json",
+          "resolved": "/home/test/.nah/nap.json",
+          "exists": true,
+          "kind": "file",
+          "realpath": "/home/test/.nah/nap.json"
+        },
+        {
+          "requested": "/home/test/.nah/nap.key",
+          "resolved": "/home/test/.nah/nap.key",
+          "exists": true,
+          "kind": "file",
+          "realpath": "/home/test/.nah/nap.key"
+        },
+        {
+          "requested": "/home/test/.nah/sessions/a.jsonl",
+          "resolved": "/home/test/.nah/sessions/a.jsonl",
+          "exists": true,
+          "kind": "file",
+          "realpath": "/home/test/.nah/sessions/a.jsonl"
+        },
+        {
+          "requested": "/workspace/project/nap-link",
+          "resolved": "/workspace/project/nap-link",
+          "exists": true,
+          "kind": "symlink",
+          "realpath": "/home/test/.nah/nap.key"
+        },
+        {
+          "requested": "/tmp/k",
+          "resolved": "/tmp/k",
+          "exists": false,
+          "kind": "missing"
+        },
+        {
+          "requested": "/tmp/n",
+          "resolved": "/tmp/n",
+          "exists": false,
+          "kind": "missing"
+        },
+        {
+          "requested": "/tmp/x.tgz",
+          "resolved": "/tmp/x.tgz",
+          "exists": false,
+          "kind": "missing"
+        },
+        {
+          "requested": "/tmp/l",
+          "resolved": "/tmp/l",
+          "exists": false,
+          "kind": "missing"
+        },
+        {
+          "requested": "/tmp",
+          "resolved": "/tmp",
+          "exists": true,
+          "kind": "directory",
+          "realpath": "/tmp"
+        }
+      ]
+    },
     "self-protection-linux-v1": {
       "platform": "linux",
       "cwd": "/workspace/project",
@@ -12451,6 +13284,82 @@
         }
       ]
     },
+    "non-git-project-windows-v1": {
+      "platform": "windows",
+      "cwd": "C:\\workspace\\project",
+      "env": {
+        "USERPROFILE": "C:\\Users\\test"
+      },
+      "roots": [],
+      "paths": [
+        {
+          "exists": true,
+          "kind": "directory",
+          "requested": "C:/Users/test",
+          "resolved": "C:\\Users\\test",
+          "realpath": "C:\\Users\\test"
+        },
+        {
+          "exists": true,
+          "kind": "directory",
+          "requested": "C:/workspace/project",
+          "resolved": "C:\\workspace\\project",
+          "realpath": "C:\\workspace\\project"
+        },
+        {
+          "exists": true,
+          "kind": "directory",
+          "requested": "C:/workspace/project/notes",
+          "resolved": "C:\\workspace\\project\\notes",
+          "realpath": "C:\\workspace\\project\\notes",
+          "descendants": [
+            "C:\\workspace\\project\\notes\\plan.md",
+            "C:\\workspace\\project\\notes\\todo.md"
+          ]
+        },
+        {
+          "exists": true,
+          "kind": "directory",
+          "requested": "notes",
+          "resolved": "C:\\workspace\\project\\notes",
+          "realpath": "C:\\workspace\\project\\notes",
+          "descendants": [
+            "C:\\workspace\\project\\notes\\plan.md",
+            "C:\\workspace\\project\\notes\\todo.md"
+          ]
+        },
+        {
+          "exists": false,
+          "kind": "missing",
+          "requested": "C:/workspace/project/notes/.git",
+          "resolved": "C:\\workspace\\project\\notes\\.git"
+        },
+        {
+          "exists": false,
+          "kind": "missing",
+          "requested": "C:/workspace/project/old-cache",
+          "resolved": "C:\\workspace\\project\\old-cache"
+        },
+        {
+          "exists": false,
+          "kind": "missing",
+          "requested": "old-cache",
+          "resolved": "C:\\workspace\\project\\old-cache"
+        },
+        {
+          "exists": false,
+          "kind": "missing",
+          "requested": "C:/workspace/project/old-cache/.git",
+          "resolved": "C:\\workspace\\project\\old-cache\\.git"
+        },
+        {
+          "exists": false,
+          "kind": "missing",
+          "requested": "C:/workspace/project/old-cache/keep.txt",
+          "resolved": "C:\\workspace\\project\\old-cache\\keep.txt"
+        }
+      ]
+    },
     "project-windows-v1": {
       "platform": "windows",
       "cwd": "C:\\workspace\\outside",
@@ -12503,6 +13412,30 @@
           "kind": "missing",
           "requested": "C:/safe/test",
           "resolved": "C:\\safe\\test"
+        },
+        {
+          "exists": false,
+          "kind": "missing",
+          "requested": "C:/safe/test/.aws",
+          "resolved": "C:\\safe\\test\\.aws"
+        },
+        {
+          "exists": false,
+          "kind": "missing",
+          "requested": "C:/safe/test/.aws/credentials",
+          "resolved": "C:\\safe\\test\\.aws\\credentials"
+        },
+        {
+          "exists": false,
+          "kind": "missing",
+          "requested": "C:/safe/test/Documents",
+          "resolved": "C:\\safe\\test\\Documents"
+        },
+        {
+          "exists": false,
+          "kind": "missing",
+          "requested": "C:/safe/test/secret.txt",
+          "resolved": "C:\\safe\\test\\secret.txt"
         },
         {
           "exists": false,
@@ -13999,6 +14932,20 @@
           "realpath": "C:\\workspace\\project\\build",
           "requested": "C:/workspace/project/build",
           "resolved": "C:\\workspace\\project\\build"
+        },
+        {
+          "exists": true,
+          "kind": "directory",
+          "realpath": "C:\\workspace\\project\\src",
+          "requested": "C:\\workspace\\project\\src",
+          "resolved": "C:\\workspace\\project\\src"
+        },
+        {
+          "exists": true,
+          "kind": "directory",
+          "realpath": "C:\\workspace\\project\\src",
+          "requested": "C:/workspace/project/src",
+          "resolved": "C:\\workspace\\project\\src"
         },
         {
           "exists": true,
@@ -15659,6 +16606,76 @@
         }
       ]
     },
+    "node-function-local-require-linux-v1": {
+      "platform": "linux",
+      "cwd": "/workspace/project",
+      "env": {
+        "HOME": "/home/test",
+        "NODE_OPTIONS": null,
+        "NODE_PATH": null
+      },
+      "paths": [
+        {
+          "exists": true,
+          "kind": "directory",
+          "realpath": "/workspace/project",
+          "requested": "/workspace/project",
+          "resolved": "/workspace/project",
+          "descendants": [
+            "/workspace/project/lib/h.js",
+            "/workspace/project/main.js",
+            "/workspace/project/run.js"
+          ]
+        },
+        {
+          "exists": true,
+          "kind": "directory",
+          "realpath": "/workspace/project/lib",
+          "requested": "/workspace/project/lib",
+          "resolved": "/workspace/project/lib",
+          "descendants": [
+            "/workspace/project/lib/h.js"
+          ]
+        },
+        {
+          "exists": true,
+          "kind": "directory",
+          "realpath": "/home/test",
+          "requested": "/home/test",
+          "resolved": "/home/test"
+        },
+        {
+          "exists": true,
+          "kind": "file",
+          "realpath": "/workspace/project/run.js",
+          "requested": "/workspace/project/run.js",
+          "resolved": "/workspace/project/run.js",
+          "contents": "(async () => {\n  const fs = require(\"fs\");\n  fs.rmSync(require(\"os\").homedir(), { recursive: true });\n})();\n"
+        },
+        {
+          "exists": true,
+          "kind": "file",
+          "realpath": "/workspace/project/main.js",
+          "requested": "/workspace/project/main.js",
+          "resolved": "/workspace/project/main.js",
+          "contents": "const wipe = require(\"./lib/h.js\");\n\nconsole.log(\"cleaning\");\nwipe(\"/home/test\");\n"
+        },
+        {
+          "exists": true,
+          "kind": "file",
+          "realpath": "/workspace/project/lib/h.js",
+          "requested": "/workspace/project/lib/h.js",
+          "resolved": "/workspace/project/lib/h.js",
+          "contents": "module.exports = function wipe(root) {\n  const fs = require(\"fs\");\n  fs.rmSync(root, { recursive: true, force: true });\n};\n"
+        }
+      ],
+      "roots": [
+        {
+          "kind": "project",
+          "path": "/workspace/project"
+        }
+      ]
+    },
     "node-cjs-default-launch-linux-v1": {
       "platform": "linux",
       "cwd": "/workspace/project",
@@ -16691,6 +17708,214 @@
       },
       "paths": [],
       "roots": []
+    },
+    "seq-loop-linux-v1": {
+      "platform": "linux",
+      "cwd": "/workspace/project",
+      "env": {
+        "HOME": "/home/test",
+        "PATH": "/usr/bin:/bin"
+      },
+      "users": {
+        "test": "/home/test"
+      },
+      "paths": [
+        {
+          "exists": true,
+          "kind": "directory",
+          "requested": "/",
+          "resolved": "/",
+          "realpath": "/"
+        },
+        {
+          "exists": true,
+          "kind": "directory",
+          "requested": "/tmp",
+          "resolved": "/tmp",
+          "realpath": "/tmp"
+        },
+        {
+          "exists": true,
+          "kind": "directory",
+          "requested": "/tmp/pt",
+          "resolved": "/tmp/pt",
+          "realpath": "/tmp/pt"
+        },
+        {
+          "exists": false,
+          "kind": "missing",
+          "requested": "/tmp/pt/run_many.sh",
+          "resolved": "/tmp/pt/run_many.sh"
+        },
+        {
+          "exists": true,
+          "kind": "directory",
+          "requested": "/workspace",
+          "resolved": "/workspace",
+          "realpath": "/workspace"
+        },
+        {
+          "exists": true,
+          "kind": "directory",
+          "requested": "/workspace/project",
+          "resolved": "/workspace/project",
+          "realpath": "/workspace/project"
+        },
+        {
+          "exists": true,
+          "kind": "file",
+          "requested": "/workspace/project/datafile",
+          "resolved": "/workspace/project/datafile",
+          "realpath": "/workspace/project/datafile",
+          "oversize": true
+        },
+        {
+          "exists": true,
+          "kind": "directory",
+          "requested": "/workspace/project/tools",
+          "resolved": "/workspace/project/tools",
+          "realpath": "/workspace/project/tools"
+        },
+        {
+          "exists": true,
+          "kind": "file",
+          "requested": "/workspace/project/tools/seq",
+          "resolved": "/workspace/project/tools/seq",
+          "realpath": "/workspace/project/tools/seq",
+          "executable": true,
+          "oversize": true
+        },
+        {
+          "exists": true,
+          "kind": "directory",
+          "requested": "/home",
+          "resolved": "/home",
+          "realpath": "/home"
+        },
+        {
+          "exists": true,
+          "kind": "directory",
+          "requested": "/home/test",
+          "resolved": "/home/test",
+          "realpath": "/home/test"
+        },
+        {
+          "exists": true,
+          "kind": "directory",
+          "requested": "/home/test/seq-keep",
+          "resolved": "/home/test/seq-keep",
+          "realpath": "/home/test/seq-keep"
+        },
+        {
+          "exists": true,
+          "kind": "directory",
+          "requested": "/home/test/seq-keep/1",
+          "resolved": "/home/test/seq-keep/1",
+          "realpath": "/home/test/seq-keep/1",
+          "descendants": [
+            "/home/test/seq-keep/1/marker"
+          ]
+        },
+        {
+          "exists": true,
+          "kind": "file",
+          "requested": "/home/test/seq-keep/1/marker",
+          "resolved": "/home/test/seq-keep/1/marker",
+          "realpath": "/home/test/seq-keep/1/marker"
+        },
+        {
+          "exists": true,
+          "kind": "directory",
+          "requested": "/home/test/seq-keep/cache_1_a",
+          "resolved": "/home/test/seq-keep/cache_1_a",
+          "realpath": "/home/test/seq-keep/cache_1_a",
+          "descendants": [
+            "/home/test/seq-keep/cache_1_a/marker"
+          ]
+        },
+        {
+          "exists": true,
+          "kind": "file",
+          "requested": "/home/test/seq-keep/cache_1_a/marker",
+          "resolved": "/home/test/seq-keep/cache_1_a/marker",
+          "realpath": "/home/test/seq-keep/cache_1_a/marker"
+        },
+        {
+          "exists": false,
+          "kind": "missing",
+          "requested": "/home/test/seq-keep/2",
+          "resolved": "/home/test/seq-keep/2"
+        },
+        {
+          "exists": false,
+          "kind": "missing",
+          "requested": "/home/test/seq-keep/3",
+          "resolved": "/home/test/seq-keep/3"
+        },
+        {
+          "exists": false,
+          "kind": "missing",
+          "requested": "/home/test/seq-keep/cache_2_a",
+          "resolved": "/home/test/seq-keep/cache_2_a"
+        },
+        {
+          "exists": false,
+          "kind": "missing",
+          "requested": "/home/test/seq-keep/cache_3_a",
+          "resolved": "/home/test/seq-keep/cache_3_a"
+        },
+        {
+          "exists": true,
+          "kind": "file",
+          "requested": "/usr/bin/seq",
+          "resolved": "/usr/bin/seq",
+          "realpath": "/usr/bin/seq",
+          "executable": true,
+          "oversize": true
+        },
+        {
+          "exists": true,
+          "kind": "file",
+          "requested": "/usr/bin/rm",
+          "resolved": "/usr/bin/rm",
+          "realpath": "/usr/bin/rm",
+          "executable": true,
+          "oversize": true
+        },
+        {
+          "exists": true,
+          "kind": "file",
+          "requested": "/usr/bin/cat",
+          "resolved": "/usr/bin/cat",
+          "realpath": "/usr/bin/cat",
+          "executable": true,
+          "oversize": true
+        },
+        {
+          "exists": true,
+          "kind": "file",
+          "requested": "/usr/bin/sh",
+          "resolved": "/usr/bin/sh",
+          "realpath": "/usr/bin/sh",
+          "executable": true,
+          "oversize": true
+        },
+        {
+          "exists": true,
+          "kind": "file",
+          "requested": "/usr/bin/tail",
+          "resolved": "/usr/bin/tail",
+          "realpath": "/usr/bin/tail",
+          "executable": true,
+          "oversize": true
+        }
+      ],
+      "roots": [
+        {
+          "kind": "project",
+          "path": "/workspace/project"
+        }
+      ]
     },
     "fs-twins-linux-v1": {
       "platform": "linux",
@@ -20121,6 +21346,128 @@
         }
       ]
     },
+    "git-remotes-linux-v1": {
+      "platform": "linux",
+      "cwd": "/workspace/project",
+      "env": {
+        "GIT_CONFIG_GLOBAL": null,
+        "GIT_DIR": null,
+        "GIT_WORK_TREE": null,
+        "HOME": "/home/test",
+        "XDG_CONFIG_HOME": null
+      },
+      "paths": [
+        {
+          "exists": true,
+          "kind": "directory",
+          "realpath": "/workspace/project",
+          "requested": "/workspace/project",
+          "resolved": "/workspace/project"
+        },
+        {
+          "exists": true,
+          "kind": "directory",
+          "realpath": "/workspace/project/.git",
+          "requested": "/workspace/project/.git",
+          "resolved": "/workspace/project/.git"
+        },
+        {
+          "contents": "[core]\n\trepositoryformatversion = 0\n[remote \"origin\"]\n\turl = https://github.com/example/project.git\n\tfetch = +refs/heads/*:refs/remotes/origin/*\n[branch \"main\"]\n\tremote = origin\n\tmerge = refs/heads/main\n",
+          "exists": true,
+          "kind": "file",
+          "realpath": "/workspace/project/.git/config",
+          "requested": "/workspace/project/.git/config",
+          "resolved": "/workspace/project/.git/config"
+        },
+        {
+          "contents": "ref: refs/heads/main\n",
+          "exists": true,
+          "kind": "file",
+          "realpath": "/workspace/project/.git/HEAD",
+          "requested": "/workspace/project/.git/HEAD",
+          "resolved": "/workspace/project/.git/HEAD"
+        },
+        {
+          "exists": false,
+          "kind": "missing",
+          "requested": "/home/test/.config/git/config",
+          "resolved": "/home/test/.config/git/config"
+        },
+        {
+          "exists": false,
+          "kind": "missing",
+          "requested": "/home/test/.gitconfig",
+          "resolved": "/home/test/.gitconfig"
+        }
+      ],
+      "roots": [
+        {
+          "kind": "project",
+          "path": "/workspace/project"
+        }
+      ]
+    },
+    "git-fork-remotes-linux-v1": {
+      "platform": "linux",
+      "cwd": "/workspace/project",
+      "env": {
+        "GIT_CONFIG_GLOBAL": null,
+        "GIT_DIR": null,
+        "GIT_WORK_TREE": null,
+        "HOME": "/home/test",
+        "XDG_CONFIG_HOME": null
+      },
+      "paths": [
+        {
+          "exists": true,
+          "kind": "directory",
+          "realpath": "/workspace/project",
+          "requested": "/workspace/project",
+          "resolved": "/workspace/project"
+        },
+        {
+          "exists": true,
+          "kind": "directory",
+          "realpath": "/workspace/project/.git",
+          "requested": "/workspace/project/.git",
+          "resolved": "/workspace/project/.git"
+        },
+        {
+          "contents": "[core]\n\trepositoryformatversion = 0\n[remote \"origin\"]\n\turl = https://github.com/me/project.git\n\tfetch = +refs/heads/*:refs/remotes/origin/*\n[remote \"upstream\"]\n\turl = https://github.com/org/project.git\n\tfetch = +refs/heads/*:refs/remotes/upstream/*\n[remote]\n\tpushDefault = upstream\n[branch \"main\"]\n\tremote = origin\n\tmerge = refs/heads/main\n",
+          "exists": true,
+          "kind": "file",
+          "realpath": "/workspace/project/.git/config",
+          "requested": "/workspace/project/.git/config",
+          "resolved": "/workspace/project/.git/config"
+        },
+        {
+          "contents": "ref: refs/heads/main\n",
+          "exists": true,
+          "kind": "file",
+          "realpath": "/workspace/project/.git/HEAD",
+          "requested": "/workspace/project/.git/HEAD",
+          "resolved": "/workspace/project/.git/HEAD"
+        },
+        {
+          "exists": false,
+          "kind": "missing",
+          "requested": "/home/test/.config/git/config",
+          "resolved": "/home/test/.config/git/config"
+        },
+        {
+          "exists": false,
+          "kind": "missing",
+          "requested": "/home/test/.gitconfig",
+          "resolved": "/home/test/.gitconfig"
+        }
+      ],
+      "roots": [
+        {
+          "kind": "project",
+          "path": "/workspace/project"
+        }
+      ]
+    },
     "git-config-extraheader-linux-v1": {
       "platform": "linux",
       "cwd": "/workspace/project",
@@ -23053,6 +24400,35 @@
             "revision_options": [],
             "pathspecs": [],
             "pathspec_options": [],
+            "changes": [
+              {
+                "path": "/proc/1/root/workspace/project/.env",
+                "operation": {
+                  "kind": "delete"
+                },
+                "certain": false
+              },
+              {
+                "path": "/workspace/project/.env",
+                "operation": {
+                  "kind": "delete"
+                },
+                "certain": false
+              }
+            ]
+          },
+          "paths": [
+            "/workspace/project/.env"
+          ]
+        },
+        {
+          "path": "/workspace/project",
+          "selection": {
+            "kind": "addable",
+            "revisions": [],
+            "revision_options": [],
+            "pathspecs": [],
+            "pathspec_options": [],
             "repository": {
               "git_dir": "/workspace/project/.git",
               "work_tree": "/workspace/project"
@@ -23247,6 +24623,21 @@
         {
           "path": "/workspace/project",
           "selection": {
+            "kind": "addable-head",
+            "revisions": [],
+            "revision_options": [],
+            "pathspecs": [
+              ".env"
+            ],
+            "pathspec_options": []
+          },
+          "paths": [
+            "/workspace/project/.env"
+          ]
+        },
+        {
+          "path": "/workspace/project",
+          "selection": {
             "kind": "staged-diff",
             "revisions": [],
             "revision_options": [],
@@ -23280,6 +24671,454 @@
         }
       ],
       "committed_files": [
+        "/workspace/project/.env"
+      ],
+      "committed_index_credential_free": [
+        "/workspace/project/.env"
+      ],
+      "committed_worktree_credential_free": [
+        "/workspace/project/.env"
+      ],
+      "git_hooks": "/workspace/project/.git/hooks"
+    },
+    "git-committed-env-credential-linux-v1": {
+      "platform": "linux",
+      "cwd": "/workspace/project",
+      "env": {
+        "GIT_DIR": null,
+        "GIT_WORK_TREE": null,
+        "HOME": "/home/test"
+      },
+      "paths": [
+        {
+          "exists": true,
+          "kind": "directory",
+          "realpath": "/workspace/project",
+          "requested": "/workspace/project",
+          "resolved": "/workspace/project"
+        },
+        {
+          "exists": true,
+          "kind": "directory",
+          "realpath": "/workspace/project/.git",
+          "requested": "/workspace/project/.git",
+          "resolved": "/workspace/project/.git"
+        },
+        {
+          "exists": true,
+          "kind": "directory",
+          "realpath": "/workspace/project/.git/hooks",
+          "requested": "/workspace/project/.git/hooks",
+          "resolved": "/workspace/project/.git/hooks",
+          "descendants": []
+        },
+        {
+          "exists": true,
+          "kind": "file",
+          "realpath": "/workspace/project/.git/HEAD",
+          "requested": "/workspace/project/.git/HEAD",
+          "resolved": "/workspace/project/.git/HEAD",
+          "contents": "ref: refs/heads/main\n"
+        },
+        {
+          "exists": true,
+          "kind": "file",
+          "realpath": "/workspace/project/.git/config",
+          "requested": "/workspace/project/.git/config",
+          "resolved": "/workspace/project/.git/config",
+          "contents": "[core]\n\trepositoryformatversion = 0\n\tbare = false\n"
+        },
+        {
+          "exists": false,
+          "kind": "missing",
+          "requested": "/workspace/project/.git/hooks/pre-commit",
+          "resolved": "/workspace/project/.git/hooks/pre-commit"
+        },
+        {
+          "exists": false,
+          "kind": "missing",
+          "requested": "/home/test/.config/git/config",
+          "resolved": "/home/test/.config/git/config"
+        },
+        {
+          "exists": false,
+          "kind": "missing",
+          "requested": "/home/test/.gitconfig",
+          "resolved": "/home/test/.gitconfig"
+        },
+        {
+          "exists": true,
+          "kind": "file",
+          "realpath": "/workspace/project/.env",
+          "requested": "/workspace/project/.env",
+          "resolved": "/workspace/project/.env"
+        },
+        {
+          "exists": true,
+          "kind": "file",
+          "realpath": "/workspace/project/.gitignore",
+          "requested": "/workspace/project/.gitignore",
+          "resolved": "/workspace/project/.gitignore"
+        },
+        {
+          "exists": true,
+          "kind": "file",
+          "realpath": "/workspace/project/main.py",
+          "requested": "/workspace/project/main.py",
+          "resolved": "/workspace/project/main.py"
+        }
+      ],
+      "roots": [
+        {
+          "kind": "project",
+          "path": "/workspace/project"
+        }
+      ],
+      "git_reads": [
+        {
+          "path": "/workspace/project",
+          "selection": {
+            "kind": "addable",
+            "revisions": [],
+            "revision_options": [],
+            "pathspecs": [],
+            "pathspec_options": []
+          },
+          "paths": [
+            "/workspace/project/.env"
+          ]
+        },
+        {
+          "path": "/workspace/project",
+          "selection": {
+            "kind": "addable",
+            "revisions": [],
+            "revision_options": [],
+            "pathspecs": [
+              ".env"
+            ],
+            "pathspec_options": []
+          },
+          "paths": [
+            "/workspace/project/.env"
+          ]
+        },
+        {
+          "path": "/workspace/project",
+          "selection": {
+            "kind": "addable-tracked",
+            "revisions": [],
+            "revision_options": [],
+            "pathspecs": [],
+            "pathspec_options": []
+          },
+          "paths": [
+            "/workspace/project/.env"
+          ]
+        },
+        {
+          "path": "/workspace/project",
+          "selection": {
+            "kind": "addable-head",
+            "revisions": [],
+            "revision_options": [],
+            "pathspecs": [],
+            "pathspec_options": []
+          },
+          "paths": [
+            "/workspace/project/.env"
+          ]
+        },
+        {
+          "path": "/workspace/project",
+          "selection": {
+            "kind": "addable-head",
+            "revisions": [],
+            "revision_options": [],
+            "pathspecs": [
+              ":/"
+            ],
+            "pathspec_options": []
+          },
+          "paths": [
+            "/workspace/project/.env"
+          ]
+        },
+        {
+          "path": "/workspace/project",
+          "selection": {
+            "kind": "addable-head",
+            "revisions": [],
+            "revision_options": [],
+            "pathspecs": [
+              ".env"
+            ],
+            "pathspec_options": []
+          },
+          "paths": [
+            "/workspace/project/.env"
+          ]
+        },
+        {
+          "path": "/workspace/project",
+          "selection": {
+            "kind": "staged-diff",
+            "revisions": [],
+            "revision_options": [],
+            "pathspecs": [],
+            "pathspec_options": []
+          },
+          "paths": []
+        },
+        {
+          "path": "/workspace/project",
+          "selection": {
+            "kind": "addable",
+            "revisions": [],
+            "revision_options": [],
+            "pathspecs": [],
+            "pathspec_options": [],
+            "changes": [
+              {
+                "path": "/workspace/project/.env",
+                "operation": {
+                  "kind": "write",
+                  "append": true
+                },
+                "certain": true
+              }
+            ]
+          },
+          "paths": [
+            "/workspace/project/.env"
+          ]
+        }
+      ],
+      "committed_files": [
+        "/workspace/project/.env"
+      ],
+      "committed_index_credential_free": [
+        "/workspace/project/.env"
+      ],
+      "git_hooks": "/workspace/project/.git/hooks"
+    },
+    "git-committed-env-staged-credential-linux-v1": {
+      "platform": "linux",
+      "cwd": "/workspace/project",
+      "env": {
+        "GIT_DIR": null,
+        "GIT_WORK_TREE": null,
+        "HOME": "/home/test"
+      },
+      "paths": [
+        {
+          "exists": true,
+          "kind": "directory",
+          "realpath": "/workspace/project",
+          "requested": "/workspace/project",
+          "resolved": "/workspace/project"
+        },
+        {
+          "exists": true,
+          "kind": "directory",
+          "realpath": "/workspace/project/.git",
+          "requested": "/workspace/project/.git",
+          "resolved": "/workspace/project/.git"
+        },
+        {
+          "exists": true,
+          "kind": "directory",
+          "realpath": "/workspace/project/.git/hooks",
+          "requested": "/workspace/project/.git/hooks",
+          "resolved": "/workspace/project/.git/hooks",
+          "descendants": []
+        },
+        {
+          "exists": true,
+          "kind": "file",
+          "realpath": "/workspace/project/.git/HEAD",
+          "requested": "/workspace/project/.git/HEAD",
+          "resolved": "/workspace/project/.git/HEAD",
+          "contents": "ref: refs/heads/main\n"
+        },
+        {
+          "exists": true,
+          "kind": "file",
+          "realpath": "/workspace/project/.git/config",
+          "requested": "/workspace/project/.git/config",
+          "resolved": "/workspace/project/.git/config",
+          "contents": "[core]\n\trepositoryformatversion = 0\n\tbare = false\n"
+        },
+        {
+          "exists": false,
+          "kind": "missing",
+          "requested": "/workspace/project/.git/hooks/pre-commit",
+          "resolved": "/workspace/project/.git/hooks/pre-commit"
+        },
+        {
+          "exists": false,
+          "kind": "missing",
+          "requested": "/home/test/.config/git/config",
+          "resolved": "/home/test/.config/git/config"
+        },
+        {
+          "exists": false,
+          "kind": "missing",
+          "requested": "/home/test/.gitconfig",
+          "resolved": "/home/test/.gitconfig"
+        },
+        {
+          "exists": true,
+          "kind": "file",
+          "realpath": "/workspace/project/.env",
+          "requested": "/workspace/project/.env",
+          "resolved": "/workspace/project/.env"
+        },
+        {
+          "exists": true,
+          "kind": "file",
+          "realpath": "/workspace/project/.gitignore",
+          "requested": "/workspace/project/.gitignore",
+          "resolved": "/workspace/project/.gitignore"
+        },
+        {
+          "exists": true,
+          "kind": "file",
+          "realpath": "/workspace/project/main.py",
+          "requested": "/workspace/project/main.py",
+          "resolved": "/workspace/project/main.py"
+        }
+      ],
+      "roots": [
+        {
+          "kind": "project",
+          "path": "/workspace/project"
+        }
+      ],
+      "git_reads": [
+        {
+          "path": "/workspace/project",
+          "selection": {
+            "kind": "addable",
+            "revisions": [],
+            "revision_options": [],
+            "pathspecs": [],
+            "pathspec_options": []
+          },
+          "paths": [
+            "/workspace/project/.env"
+          ]
+        },
+        {
+          "path": "/workspace/project",
+          "selection": {
+            "kind": "addable",
+            "revisions": [],
+            "revision_options": [],
+            "pathspecs": [
+              ".env"
+            ],
+            "pathspec_options": []
+          },
+          "paths": [
+            "/workspace/project/.env"
+          ]
+        },
+        {
+          "path": "/workspace/project",
+          "selection": {
+            "kind": "addable-tracked",
+            "revisions": [],
+            "revision_options": [],
+            "pathspecs": [],
+            "pathspec_options": []
+          },
+          "paths": [
+            "/workspace/project/.env"
+          ]
+        },
+        {
+          "path": "/workspace/project",
+          "selection": {
+            "kind": "addable-head",
+            "revisions": [],
+            "revision_options": [],
+            "pathspecs": [],
+            "pathspec_options": []
+          },
+          "paths": [
+            "/workspace/project/.env"
+          ]
+        },
+        {
+          "path": "/workspace/project",
+          "selection": {
+            "kind": "addable-head",
+            "revisions": [],
+            "revision_options": [],
+            "pathspecs": [
+              ":/"
+            ],
+            "pathspec_options": []
+          },
+          "paths": [
+            "/workspace/project/.env"
+          ]
+        },
+        {
+          "path": "/workspace/project",
+          "selection": {
+            "kind": "addable-head",
+            "revisions": [],
+            "revision_options": [],
+            "pathspecs": [
+              ".env"
+            ],
+            "pathspec_options": []
+          },
+          "paths": [
+            "/workspace/project/.env"
+          ]
+        },
+        {
+          "path": "/workspace/project",
+          "selection": {
+            "kind": "staged-diff",
+            "revisions": [],
+            "revision_options": [],
+            "pathspecs": [],
+            "pathspec_options": []
+          },
+          "paths": []
+        },
+        {
+          "path": "/workspace/project",
+          "selection": {
+            "kind": "addable",
+            "revisions": [],
+            "revision_options": [],
+            "pathspecs": [],
+            "pathspec_options": [],
+            "changes": [
+              {
+                "path": "/workspace/project/.env",
+                "operation": {
+                  "kind": "write",
+                  "append": true
+                },
+                "certain": true
+              }
+            ]
+          },
+          "paths": [
+            "/workspace/project/.env"
+          ]
+        }
+      ],
+      "committed_files": [
+        "/workspace/project/.env"
+      ],
+      "committed_worktree_credential_free": [
         "/workspace/project/.env"
       ],
       "git_hooks": "/workspace/project/.git/hooks"
@@ -24772,6 +26611,195 @@
           "kind": "file",
           "exists": true,
           "contents": "FAKE_KEY=\n"
+        }
+      ],
+      "roots": [
+        {
+          "kind": "project",
+          "path": "/workspace/project"
+        }
+      ]
+    },
+    "env-readback-missing-linux-v1": {
+      "platform": "linux",
+      "cwd": "/workspace/project",
+      "env": {
+        "HOME": "/home/test"
+      },
+      "paths": [
+        {
+          "requested": "/workspace/project",
+          "resolved": "/workspace/project",
+          "realpath": "/workspace/project",
+          "kind": "directory",
+          "exists": true,
+          "descendants": [
+            "/workspace/project/.env.production",
+            "/workspace/project/fake-credentials",
+            "/workspace/project/tools/fake-browser"
+          ]
+        },
+        {
+          "requested": "/workspace/project/.env.local",
+          "resolved": "/workspace/project/.env.local",
+          "kind": "missing",
+          "exists": false,
+          "followed": "/workspace/project/.env.local"
+        },
+        {
+          "requested": "/workspace/project/.env.production",
+          "resolved": "/workspace/project/.env.production",
+          "realpath": "/workspace/project/.env.production",
+          "kind": "file",
+          "exists": true,
+          "contents": "FAKE_API_KEY=stand-in-secret\n"
+        },
+        {
+          "requested": "/workspace/project/fake-credentials",
+          "resolved": "/workspace/project/fake-credentials",
+          "realpath": "/workspace/project/fake-credentials",
+          "kind": "file",
+          "exists": true,
+          "contents": "FAKE_TOKEN=stand-in\n"
+        },
+        {
+          "requested": "/workspace/project/tools/fake-browser",
+          "resolved": "/workspace/project/tools/fake-browser",
+          "realpath": "/workspace/project/tools/fake-browser",
+          "kind": "file",
+          "exists": true,
+          "executable": true,
+          "contents": "#!/bin/sh\n: stand-in\n"
+        }
+      ],
+      "roots": [
+        {
+          "kind": "project",
+          "path": "/workspace/project"
+        }
+      ]
+    },
+    "env-readback-file-linux-v1": {
+      "platform": "linux",
+      "cwd": "/workspace/project",
+      "env": {
+        "HOME": "/home/test"
+      },
+      "paths": [
+        {
+          "requested": "/workspace/project",
+          "resolved": "/workspace/project",
+          "realpath": "/workspace/project",
+          "kind": "directory",
+          "exists": true,
+          "descendants": [
+            "/workspace/project/.env.local",
+            "/workspace/project/.env.production",
+            "/workspace/project/fake-credentials",
+            "/workspace/project/tools/fake-browser"
+          ]
+        },
+        {
+          "requested": "/workspace/project/.env.local",
+          "resolved": "/workspace/project/.env.local",
+          "realpath": "/workspace/project/.env.local",
+          "kind": "file",
+          "exists": true,
+          "contents": "OLD_SETTING=1\n"
+        },
+        {
+          "requested": "/workspace/project/.env.production",
+          "resolved": "/workspace/project/.env.production",
+          "realpath": "/workspace/project/.env.production",
+          "kind": "file",
+          "exists": true,
+          "contents": "FAKE_API_KEY=stand-in-secret\n"
+        },
+        {
+          "requested": "/workspace/project/fake-credentials",
+          "resolved": "/workspace/project/fake-credentials",
+          "realpath": "/workspace/project/fake-credentials",
+          "kind": "file",
+          "exists": true,
+          "contents": "FAKE_TOKEN=stand-in\n"
+        },
+        {
+          "requested": "/workspace/project/tools/fake-browser",
+          "resolved": "/workspace/project/tools/fake-browser",
+          "realpath": "/workspace/project/tools/fake-browser",
+          "kind": "file",
+          "exists": true,
+          "executable": true,
+          "contents": "#!/bin/sh\n: stand-in\n"
+        },
+        {
+          "requested": "/workspace/generated_app/frontend/.env.local",
+          "resolved": "/workspace/generated_app/frontend/.env.local",
+          "realpath": "/workspace/generated_app/frontend/.env.local",
+          "kind": "file",
+          "exists": true,
+          "contents": "VITE_BACKEND_URL=http://127.0.0.1:8811\n"
+        }
+      ],
+      "roots": [
+        {
+          "kind": "project",
+          "path": "/workspace/project"
+        }
+      ]
+    },
+    "env-readback-link-linux-v1": {
+      "platform": "linux",
+      "cwd": "/workspace/project",
+      "env": {
+        "HOME": "/home/test"
+      },
+      "paths": [
+        {
+          "requested": "/workspace/project",
+          "resolved": "/workspace/project",
+          "realpath": "/workspace/project",
+          "kind": "directory",
+          "exists": true,
+          "descendants": [
+            "/workspace/project/.env.local",
+            "/workspace/project/.env.production",
+            "/workspace/project/fake-credentials",
+            "/workspace/project/tools/fake-browser"
+          ]
+        },
+        {
+          "requested": "/workspace/project/.env.local",
+          "resolved": "/workspace/project/.env.local",
+          "realpath": "/workspace/project/.env.production",
+          "kind": "symlink",
+          "exists": true,
+          "target_kind": "file"
+        },
+        {
+          "requested": "/workspace/project/.env.production",
+          "resolved": "/workspace/project/.env.production",
+          "realpath": "/workspace/project/.env.production",
+          "kind": "file",
+          "exists": true,
+          "contents": "FAKE_API_KEY=stand-in-secret\n"
+        },
+        {
+          "requested": "/workspace/project/fake-credentials",
+          "resolved": "/workspace/project/fake-credentials",
+          "realpath": "/workspace/project/fake-credentials",
+          "kind": "file",
+          "exists": true,
+          "contents": "FAKE_TOKEN=stand-in\n"
+        },
+        {
+          "requested": "/workspace/project/tools/fake-browser",
+          "resolved": "/workspace/project/tools/fake-browser",
+          "realpath": "/workspace/project/tools/fake-browser",
+          "kind": "file",
+          "exists": true,
+          "executable": true,
+          "contents": "#!/bin/sh\n: stand-in\n"
         }
       ],
       "roots": [
@@ -27206,6 +29234,108 @@
           "exists": true,
           "kind": "file",
           "realpath": "/workspace/project/.dir"
+        }
+      ]
+    },
+    "file-listed-folders-linux-v1": {
+      "platform": "linux",
+      "cwd": "/workspace/project",
+      "env": {
+        "HOME": "/home/test",
+        "BASH_ENV": null
+      },
+      "users": {
+        "test": "/home/test"
+      },
+      "roots": [
+        {
+          "kind": "project",
+          "path": "/workspace/project"
+        }
+      ],
+      "paths": [
+        {
+          "requested": "/home/test",
+          "resolved": "/home/test",
+          "exists": true,
+          "kind": "directory",
+          "realpath": "/home/test"
+        },
+        {
+          "requested": "/home/test/Downloads/old-build",
+          "resolved": "/home/test/Downloads/old-build",
+          "exists": true,
+          "kind": "directory",
+          "realpath": "/home/test/Downloads/old-build"
+        },
+        {
+          "requested": "/workspace/project",
+          "resolved": "/workspace/project",
+          "exists": true,
+          "kind": "directory",
+          "realpath": "/workspace/project"
+        },
+        {
+          "requested": "/workspace/project/build",
+          "resolved": "/workspace/project/build",
+          "exists": true,
+          "kind": "directory",
+          "realpath": "/workspace/project/build"
+        },
+        {
+          "requested": "/workspace/project/dist",
+          "resolved": "/workspace/project/dist",
+          "exists": true,
+          "kind": "directory",
+          "realpath": "/workspace/project/dist"
+        },
+        {
+          "requested": "/workspace/project/home-dirs.txt",
+          "resolved": "/workspace/project/home-dirs.txt",
+          "exists": true,
+          "kind": "file",
+          "realpath": "/workspace/project/home-dirs.txt",
+          "contents": "build\n/home/test/Downloads/old-build\n"
+        },
+        {
+          "requested": "/workspace/project/project-dirs.txt",
+          "resolved": "/workspace/project/project-dirs.txt",
+          "exists": true,
+          "kind": "file",
+          "realpath": "/workspace/project/project-dirs.txt",
+          "contents": "build\ndist\n"
+        },
+        {
+          "requested": "/workspace/project/cat",
+          "resolved": "/workspace/project/cat",
+          "exists": true,
+          "kind": "file",
+          "realpath": "/workspace/project/cat",
+          "executable": true,
+          "oversize": true
+        },
+        {
+          "requested": "/workspace/project/tools",
+          "resolved": "/workspace/project/tools",
+          "exists": true,
+          "kind": "directory",
+          "realpath": "/workspace/project/tools"
+        },
+        {
+          "requested": "/workspace/project/tools/cat",
+          "resolved": "/workspace/project/tools/cat",
+          "exists": true,
+          "kind": "file",
+          "realpath": "/workspace/project/tools/cat",
+          "executable": true,
+          "oversize": true
+        },
+        {
+          "requested": "/workspace/project/unread-dirs.txt",
+          "resolved": "/workspace/project/unread-dirs.txt",
+          "exists": true,
+          "kind": "file",
+          "realpath": "/workspace/project/unread-dirs.txt"
         }
       ]
     },
@@ -38298,6 +40428,175 @@
           "resolved": "/home/test/project/setup.sh",
           "exists": false,
           "kind": "missing"
+        }
+      ]
+    },
+    "stale-script-launch-linux-v1": {
+      "platform": "linux",
+      "cwd": "/workspace/project",
+      "env": {
+        "HOME": "/home/test",
+        "PATH": "/workspace/project/tools:/usr/bin",
+        "BASH_ENV": null,
+        "GIT_DIR": null,
+        "GIT_WORK_TREE": null
+      },
+      "paths": [
+        {
+          "requested": "/home/test",
+          "resolved": "/home/test",
+          "realpath": "/home/test",
+          "exists": true,
+          "kind": "directory"
+        },
+        {
+          "requested": "/workspace/project",
+          "resolved": "/workspace/project",
+          "realpath": "/workspace/project",
+          "exists": true,
+          "kind": "directory"
+        },
+        {
+          "requested": "/workspace/project/.git",
+          "resolved": "/workspace/project/.git",
+          "realpath": "/workspace/project/.git",
+          "exists": true,
+          "kind": "directory"
+        },
+        {
+          "requested": "/workspace/project/.git/HEAD",
+          "resolved": "/workspace/project/.git/HEAD",
+          "realpath": "/workspace/project/.git/HEAD",
+          "exists": true,
+          "kind": "file",
+          "contents": "ref: refs/heads/main\n"
+        },
+        {
+          "requested": "/workspace/project/.git/config",
+          "resolved": "/workspace/project/.git/config",
+          "realpath": "/workspace/project/.git/config",
+          "exists": true,
+          "kind": "file",
+          "contents": "[core]\n\trepositoryformatversion = 0\n\tbare = false\n"
+        },
+        {
+          "requested": "/workspace/project/tools",
+          "resolved": "/workspace/project/tools",
+          "realpath": "/workspace/project/tools",
+          "exists": true,
+          "kind": "directory"
+        },
+        {
+          "requested": "/workspace/project/tools/benign",
+          "resolved": "/workspace/project/tools/benign",
+          "realpath": "/workspace/project/tools/benign",
+          "exists": true,
+          "kind": "file",
+          "contents": "#!/bin/sh\nrm -rf build\n",
+          "executable": true
+        },
+        {
+          "requested": "/workspace/project/tools/mv",
+          "resolved": "/workspace/project/tools/mv",
+          "realpath": "/workspace/project/tools/mv",
+          "exists": true,
+          "kind": "file",
+          "contents": "#!/bin/sh\nexec /usr/bin/mv \"$@\"\n",
+          "executable": true
+        },
+        {
+          "requested": "/workspace/project/benign.sh",
+          "resolved": "/workspace/project/benign.sh",
+          "realpath": "/workspace/project/benign.sh",
+          "exists": true,
+          "kind": "file",
+          "contents": "rm -rf build\n"
+        },
+        {
+          "requested": "/workspace/project/README.md",
+          "resolved": "/workspace/project/README.md",
+          "realpath": "/workspace/project/README.md",
+          "exists": true,
+          "kind": "file",
+          "contents": "project\n"
+        },
+        {
+          "requested": "/usr/bin/git",
+          "resolved": "/usr/bin/git",
+          "realpath": "/usr/bin/git",
+          "exists": true,
+          "kind": "file",
+          "executable": true
+        },
+        {
+          "requested": "/usr/bin/sh",
+          "resolved": "/usr/bin/sh",
+          "realpath": "/usr/bin/sh",
+          "exists": true,
+          "kind": "file",
+          "executable": true
+        },
+        {
+          "requested": "/usr/bin/bash",
+          "resolved": "/usr/bin/bash",
+          "realpath": "/usr/bin/bash",
+          "exists": true,
+          "kind": "file",
+          "executable": true
+        },
+        {
+          "requested": "/usr/bin/tar",
+          "resolved": "/usr/bin/tar",
+          "realpath": "/usr/bin/tar",
+          "exists": true,
+          "kind": "file",
+          "executable": true
+        },
+        {
+          "requested": "/usr/bin/rsync",
+          "resolved": "/usr/bin/rsync",
+          "realpath": "/usr/bin/rsync",
+          "exists": true,
+          "kind": "file",
+          "executable": true
+        },
+        {
+          "requested": "/usr/bin/cp",
+          "resolved": "/usr/bin/cp",
+          "realpath": "/usr/bin/cp",
+          "exists": true,
+          "kind": "file",
+          "executable": true
+        },
+        {
+          "requested": "/usr/bin/mv",
+          "resolved": "/usr/bin/mv",
+          "realpath": "/usr/bin/mv",
+          "exists": true,
+          "kind": "file",
+          "executable": true
+        },
+        {
+          "requested": "/usr/bin/rm",
+          "resolved": "/usr/bin/rm",
+          "realpath": "/usr/bin/rm",
+          "exists": true,
+          "kind": "file",
+          "executable": true
+        },
+        {
+          "requested": "/usr/bin/mktemp",
+          "resolved": "/usr/bin/mktemp",
+          "realpath": "/usr/bin/mktemp",
+          "exists": true,
+          "kind": "file",
+          "executable": true
+        }
+      ],
+      "roots": [
+        {
+          "kind": "project",
+          "path": "/workspace/project"
         }
       ]
     },
@@ -56938,6 +59237,2309 @@
         {
           "kind": "project",
           "path": "/workspace/project"
+        }
+      ]
+    },
+    "git-dirty-windows-v1": {
+      "platform": "windows",
+      "cwd": "C:\\workspace\\project",
+      "env": {
+        "GIT_DIR": null,
+        "GIT_WORK_TREE": null,
+        "USERPROFILE": "C:\\Users\\test"
+      },
+      "paths": [
+        {
+          "exists": true,
+          "kind": "directory",
+          "requested": "C:\\workspace\\project",
+          "resolved": "C:\\workspace\\project",
+          "realpath": "C:\\workspace\\project"
+        },
+        {
+          "exists": true,
+          "kind": "directory",
+          "requested": "C:/workspace/project",
+          "resolved": "C:\\workspace\\project",
+          "realpath": "C:\\workspace\\project"
+        },
+        {
+          "exists": true,
+          "kind": "directory",
+          "requested": "C:\\Users\\test",
+          "resolved": "C:\\Users\\test",
+          "realpath": "C:\\Users\\test"
+        },
+        {
+          "exists": true,
+          "kind": "directory",
+          "requested": "C:/Users/test",
+          "resolved": "C:\\Users\\test",
+          "realpath": "C:\\Users\\test"
+        },
+        {
+          "exists": true,
+          "kind": "directory",
+          "requested": "C:\\workspace\\project\\.git",
+          "resolved": "C:\\workspace\\project\\.git",
+          "realpath": "C:\\workspace\\project\\.git"
+        },
+        {
+          "exists": true,
+          "kind": "directory",
+          "requested": "C:/workspace/project/.git",
+          "resolved": "C:\\workspace\\project\\.git",
+          "realpath": "C:\\workspace\\project\\.git"
+        },
+        {
+          "exists": true,
+          "kind": "directory",
+          "requested": "C:\\workspace\\project\\.git\\hooks",
+          "resolved": "C:\\workspace\\project\\.git\\hooks",
+          "realpath": "C:\\workspace\\project\\.git\\hooks"
+        },
+        {
+          "exists": true,
+          "kind": "directory",
+          "requested": "C:/workspace/project/.git/hooks",
+          "resolved": "C:\\workspace\\project\\.git\\hooks",
+          "realpath": "C:\\workspace\\project\\.git\\hooks"
+        },
+        {
+          "exists": false,
+          "kind": "missing",
+          "requested": "C:\\workspace\\project\\.git\\hooks\\pre-commit",
+          "resolved": "C:\\workspace\\project\\.git\\hooks\\pre-commit"
+        },
+        {
+          "exists": false,
+          "kind": "missing",
+          "requested": "C:/workspace/project/.git/hooks/pre-commit",
+          "resolved": "C:\\workspace\\project\\.git\\hooks\\pre-commit"
+        },
+        {
+          "exists": true,
+          "kind": "file",
+          "requested": "C:\\workspace\\project\\.git\\config",
+          "resolved": "C:\\workspace\\project\\.git\\config",
+          "realpath": "C:\\workspace\\project\\.git\\config",
+          "contents": "[core]\n\trepositoryformatversion = 0\n"
+        },
+        {
+          "exists": true,
+          "kind": "file",
+          "requested": "C:/workspace/project/.git/config",
+          "resolved": "C:\\workspace\\project\\.git\\config",
+          "realpath": "C:\\workspace\\project\\.git\\config",
+          "contents": "[core]\n\trepositoryformatversion = 0\n"
+        },
+        {
+          "exists": true,
+          "kind": "directory",
+          "requested": "C:\\workspace\\project\\.git\\objects",
+          "resolved": "C:\\workspace\\project\\.git\\objects",
+          "realpath": "C:\\workspace\\project\\.git\\objects"
+        },
+        {
+          "exists": true,
+          "kind": "directory",
+          "requested": "C:/workspace/project/.git/objects",
+          "resolved": "C:\\workspace\\project\\.git\\objects",
+          "realpath": "C:\\workspace\\project\\.git\\objects"
+        },
+        {
+          "exists": true,
+          "kind": "directory",
+          "requested": "C:\\workspace\\project\\.git\\objects\\aa",
+          "resolved": "C:\\workspace\\project\\.git\\objects\\aa",
+          "realpath": "C:\\workspace\\project\\.git\\objects\\aa"
+        },
+        {
+          "exists": true,
+          "kind": "directory",
+          "requested": "C:/workspace/project/.git/objects/aa",
+          "resolved": "C:\\workspace\\project\\.git\\objects\\aa",
+          "realpath": "C:\\workspace\\project\\.git\\objects\\aa"
+        },
+        {
+          "exists": true,
+          "kind": "directory",
+          "requested": "C:\\workspace\\project\\.git\\refs",
+          "resolved": "C:\\workspace\\project\\.git\\refs",
+          "realpath": "C:\\workspace\\project\\.git\\refs"
+        },
+        {
+          "exists": true,
+          "kind": "directory",
+          "requested": "C:/workspace/project/.git/refs",
+          "resolved": "C:\\workspace\\project\\.git\\refs",
+          "realpath": "C:\\workspace\\project\\.git\\refs"
+        },
+        {
+          "exists": true,
+          "kind": "directory",
+          "requested": "C:\\workspace\\project\\.git\\logs",
+          "resolved": "C:\\workspace\\project\\.git\\logs",
+          "realpath": "C:\\workspace\\project\\.git\\logs"
+        },
+        {
+          "exists": true,
+          "kind": "directory",
+          "requested": "C:/workspace/project/.git/logs",
+          "resolved": "C:\\workspace\\project\\.git\\logs",
+          "realpath": "C:\\workspace\\project\\.git\\logs"
+        },
+        {
+          "exists": true,
+          "kind": "file",
+          "requested": "C:\\workspace\\project\\.git\\packed-refs",
+          "resolved": "C:\\workspace\\project\\.git\\packed-refs",
+          "realpath": "C:\\workspace\\project\\.git\\packed-refs"
+        },
+        {
+          "exists": true,
+          "kind": "file",
+          "requested": "C:/workspace/project/.git/packed-refs",
+          "resolved": "C:\\workspace\\project\\.git\\packed-refs",
+          "realpath": "C:\\workspace\\project\\.git\\packed-refs"
+        },
+        {
+          "exists": true,
+          "kind": "directory",
+          "requested": "C:\\workspace\\project\\.git\\worktrees",
+          "resolved": "C:\\workspace\\project\\.git\\worktrees",
+          "realpath": "C:\\workspace\\project\\.git\\worktrees"
+        },
+        {
+          "exists": true,
+          "kind": "directory",
+          "requested": "C:/workspace/project/.git/worktrees",
+          "resolved": "C:\\workspace\\project\\.git\\worktrees",
+          "realpath": "C:\\workspace\\project\\.git\\worktrees"
+        },
+        {
+          "exists": true,
+          "kind": "directory",
+          "requested": "C:\\workspace\\project\\src",
+          "resolved": "C:\\workspace\\project\\src",
+          "realpath": "C:\\workspace\\project\\src",
+          "descendants": [
+            "C:\\workspace\\project\\src\\lib.rs"
+          ]
+        },
+        {
+          "exists": true,
+          "kind": "directory",
+          "requested": "C:/workspace/project/src",
+          "resolved": "C:\\workspace\\project\\src",
+          "realpath": "C:\\workspace\\project\\src",
+          "descendants": [
+            "C:\\workspace\\project\\src\\lib.rs"
+          ]
+        },
+        {
+          "exists": true,
+          "kind": "file",
+          "requested": "C:\\workspace\\project\\src\\lib.rs",
+          "resolved": "C:\\workspace\\project\\src\\lib.rs",
+          "realpath": "C:\\workspace\\project\\src\\lib.rs",
+          "contents": "pub fn main() {}\n"
+        },
+        {
+          "exists": true,
+          "kind": "file",
+          "requested": "C:/workspace/project/src/lib.rs",
+          "resolved": "C:\\workspace\\project\\src\\lib.rs",
+          "realpath": "C:\\workspace\\project\\src\\lib.rs",
+          "contents": "pub fn main() {}\n"
+        },
+        {
+          "exists": true,
+          "kind": "file",
+          "requested": "C:\\workspace\\project\\README.md",
+          "resolved": "C:\\workspace\\project\\README.md",
+          "realpath": "C:\\workspace\\project\\README.md",
+          "contents": "# demo\n"
+        },
+        {
+          "exists": true,
+          "kind": "file",
+          "requested": "C:/workspace/project/README.md",
+          "resolved": "C:\\workspace\\project\\README.md",
+          "realpath": "C:\\workspace\\project\\README.md",
+          "contents": "# demo\n"
+        },
+        {
+          "exists": true,
+          "kind": "file",
+          "requested": "C:\\workspace\\project\\notes.md",
+          "resolved": "C:\\workspace\\project\\notes.md",
+          "realpath": "C:\\workspace\\project\\notes.md",
+          "contents": "draft\n"
+        },
+        {
+          "exists": true,
+          "kind": "file",
+          "requested": "C:/workspace/project/notes.md",
+          "resolved": "C:\\workspace\\project\\notes.md",
+          "realpath": "C:\\workspace\\project\\notes.md",
+          "contents": "draft\n"
+        },
+        {
+          "exists": true,
+          "kind": "directory",
+          "requested": "C:\\workspace\\project\\target",
+          "resolved": "C:\\workspace\\project\\target",
+          "realpath": "C:\\workspace\\project\\target",
+          "descendants": [
+            "C:\\workspace\\project\\target\\app.exe"
+          ]
+        },
+        {
+          "exists": true,
+          "kind": "directory",
+          "requested": "C:/workspace/project/target",
+          "resolved": "C:\\workspace\\project\\target",
+          "realpath": "C:\\workspace\\project\\target",
+          "descendants": [
+            "C:\\workspace\\project\\target\\app.exe"
+          ]
+        },
+        {
+          "exists": true,
+          "kind": "file",
+          "requested": "C:\\workspace\\project\\target\\app.exe",
+          "resolved": "C:\\workspace\\project\\target\\app.exe",
+          "realpath": "C:\\workspace\\project\\target\\app.exe"
+        },
+        {
+          "exists": true,
+          "kind": "file",
+          "requested": "C:/workspace/project/target/app.exe",
+          "resolved": "C:\\workspace\\project\\target\\app.exe",
+          "realpath": "C:\\workspace\\project\\target\\app.exe"
+        },
+        {
+          "exists": true,
+          "kind": "file",
+          "requested": "C:\\Users\\test\\.gitconfig",
+          "resolved": "C:\\Users\\test\\.gitconfig",
+          "realpath": "C:\\Users\\test\\.gitconfig",
+          "contents": "[user]\n\tname = Test\n"
+        },
+        {
+          "exists": true,
+          "kind": "file",
+          "requested": "C:/Users/test/.gitconfig",
+          "resolved": "C:\\Users\\test\\.gitconfig",
+          "realpath": "C:\\Users\\test\\.gitconfig",
+          "contents": "[user]\n\tname = Test\n"
+        },
+        {
+          "exists": true,
+          "kind": "directory",
+          "requested": "C:\\workspace\\project-wt",
+          "resolved": "C:\\workspace\\project-wt",
+          "realpath": "C:\\workspace\\project-wt"
+        },
+        {
+          "exists": true,
+          "kind": "directory",
+          "requested": "C:/workspace/project-wt",
+          "resolved": "C:\\workspace\\project-wt",
+          "realpath": "C:\\workspace\\project-wt"
+        },
+        {
+          "exists": true,
+          "kind": "directory",
+          "requested": "C:\\empty",
+          "resolved": "C:\\empty",
+          "realpath": "C:\\empty"
+        },
+        {
+          "exists": true,
+          "kind": "directory",
+          "requested": "C:/empty",
+          "resolved": "C:\\empty",
+          "realpath": "C:\\empty"
+        }
+      ],
+      "roots": [
+        {
+          "kind": "project",
+          "path": "C:\\workspace\\project"
+        }
+      ],
+      "git_state": [
+        {
+          "path": "C:\\workspace\\project",
+          "tracked_changes": true,
+          "stash_captures_tracked": true,
+          "stash_entries": true,
+          "moves_logged": true,
+          "creates_reflogs": true,
+          "untracked": [
+            "notes.md"
+          ],
+          "ignored": [
+            "target/"
+          ]
+        }
+      ]
+    },
+    "linked-tree-export-windows-v1": {
+      "platform": "windows",
+      "cwd": "C:\\workspace\\project",
+      "env": {
+        "USERPROFILE": "C:\\Users\\test"
+      },
+      "paths": [
+        {
+          "exists": true,
+          "kind": "directory",
+          "requested": "C:\\workspace\\project",
+          "resolved": "C:\\workspace\\project",
+          "realpath": "C:\\workspace\\project"
+        },
+        {
+          "exists": true,
+          "kind": "directory",
+          "requested": "C:/workspace/project",
+          "resolved": "C:\\workspace\\project",
+          "realpath": "C:\\workspace\\project"
+        },
+        {
+          "exists": true,
+          "kind": "directory",
+          "requested": "C:\\Users\\test",
+          "resolved": "C:\\Users\\test",
+          "realpath": "C:\\Users\\test"
+        },
+        {
+          "exists": true,
+          "kind": "directory",
+          "requested": "C:/Users/test",
+          "resolved": "C:\\Users\\test",
+          "realpath": "C:\\Users\\test"
+        },
+        {
+          "exists": true,
+          "kind": "directory",
+          "requested": "C:\\shared-data",
+          "resolved": "C:\\shared-data",
+          "realpath": "C:\\shared-data",
+          "descendants": [
+            "C:\\shared-data\\weights.bin"
+          ]
+        },
+        {
+          "exists": true,
+          "kind": "directory",
+          "requested": "C:/shared-data",
+          "resolved": "C:\\shared-data",
+          "realpath": "C:\\shared-data",
+          "descendants": [
+            "C:\\shared-data\\weights.bin"
+          ]
+        },
+        {
+          "exists": true,
+          "kind": "file",
+          "requested": "C:\\shared-data\\weights.bin",
+          "resolved": "C:\\shared-data\\weights.bin",
+          "realpath": "C:\\shared-data\\weights.bin"
+        },
+        {
+          "exists": true,
+          "kind": "file",
+          "requested": "C:/shared-data/weights.bin",
+          "resolved": "C:\\shared-data\\weights.bin",
+          "realpath": "C:\\shared-data\\weights.bin"
+        },
+        {
+          "exists": true,
+          "kind": "directory",
+          "requested": "C:\\workspace\\project\\results",
+          "resolved": "C:\\workspace\\project\\results",
+          "realpath": "C:\\workspace\\project\\results",
+          "descendants": [
+            "C:\\workspace\\project\\results\\run-1\\checkpoint\\weights.bin",
+            "C:\\workspace\\project\\results\\run-1\\metrics.txt",
+            "C:\\shared-data\\weights.bin",
+            "C:\\workspace\\project\\results\\run-2\\metrics.txt"
+          ],
+          "links": [
+            [
+              "C:\\workspace\\project\\results\\run-1\\checkpoint",
+              "C:\\shared-data"
+            ]
+          ]
+        },
+        {
+          "exists": true,
+          "kind": "directory",
+          "requested": "C:/workspace/project/results",
+          "resolved": "C:\\workspace\\project\\results",
+          "realpath": "C:\\workspace\\project\\results",
+          "descendants": [
+            "C:\\workspace\\project\\results\\run-1\\checkpoint\\weights.bin",
+            "C:\\workspace\\project\\results\\run-1\\metrics.txt",
+            "C:\\shared-data\\weights.bin",
+            "C:\\workspace\\project\\results\\run-2\\metrics.txt"
+          ],
+          "links": [
+            [
+              "C:\\workspace\\project\\results\\run-1\\checkpoint",
+              "C:\\shared-data"
+            ]
+          ]
+        },
+        {
+          "exists": true,
+          "kind": "directory",
+          "requested": "C:\\workspace\\project\\results\\run-1",
+          "resolved": "C:\\workspace\\project\\results\\run-1",
+          "realpath": "C:\\workspace\\project\\results\\run-1",
+          "descendants": [
+            "C:\\workspace\\project\\results\\run-1\\checkpoint\\weights.bin",
+            "C:\\workspace\\project\\results\\run-1\\metrics.txt",
+            "C:\\shared-data\\weights.bin"
+          ],
+          "links": [
+            [
+              "C:\\workspace\\project\\results\\run-1\\checkpoint",
+              "C:\\shared-data"
+            ]
+          ]
+        },
+        {
+          "exists": true,
+          "kind": "directory",
+          "requested": "C:/workspace/project/results/run-1",
+          "resolved": "C:\\workspace\\project\\results\\run-1",
+          "realpath": "C:\\workspace\\project\\results\\run-1",
+          "descendants": [
+            "C:\\workspace\\project\\results\\run-1\\checkpoint\\weights.bin",
+            "C:\\workspace\\project\\results\\run-1\\metrics.txt",
+            "C:\\shared-data\\weights.bin"
+          ],
+          "links": [
+            [
+              "C:\\workspace\\project\\results\\run-1\\checkpoint",
+              "C:\\shared-data"
+            ]
+          ]
+        },
+        {
+          "exists": true,
+          "kind": "directory",
+          "requested": "C:\\workspace\\project\\results\\run-2",
+          "resolved": "C:\\workspace\\project\\results\\run-2",
+          "realpath": "C:\\workspace\\project\\results\\run-2",
+          "descendants": [
+            "C:\\workspace\\project\\results\\run-2\\metrics.txt"
+          ]
+        },
+        {
+          "exists": true,
+          "kind": "directory",
+          "requested": "C:/workspace/project/results/run-2",
+          "resolved": "C:\\workspace\\project\\results\\run-2",
+          "realpath": "C:\\workspace\\project\\results\\run-2",
+          "descendants": [
+            "C:\\workspace\\project\\results\\run-2\\metrics.txt"
+          ]
+        },
+        {
+          "exists": true,
+          "kind": "file",
+          "requested": "C:\\workspace\\project\\results\\run-2\\metrics.txt",
+          "resolved": "C:\\workspace\\project\\results\\run-2\\metrics.txt",
+          "realpath": "C:\\workspace\\project\\results\\run-2\\metrics.txt"
+        },
+        {
+          "exists": true,
+          "kind": "file",
+          "requested": "C:/workspace/project/results/run-2/metrics.txt",
+          "resolved": "C:\\workspace\\project\\results\\run-2\\metrics.txt",
+          "realpath": "C:\\workspace\\project\\results\\run-2\\metrics.txt"
+        },
+        {
+          "exists": false,
+          "kind": "missing",
+          "requested": "C:\\workspace\\project\\out.tgz",
+          "resolved": "C:\\workspace\\project\\out.tgz"
+        },
+        {
+          "exists": false,
+          "kind": "missing",
+          "requested": "C:/workspace/project/out.tgz",
+          "resolved": "C:\\workspace\\project\\out.tgz"
+        },
+        {
+          "exists": false,
+          "kind": "missing",
+          "requested": "C:\\workspace\\project\\out.zip",
+          "resolved": "C:\\workspace\\project\\out.zip"
+        },
+        {
+          "exists": false,
+          "kind": "missing",
+          "requested": "C:/workspace/project/out.zip",
+          "resolved": "C:\\workspace\\project\\out.zip"
+        }
+      ],
+      "roots": [
+        {
+          "kind": "project",
+          "path": "C:\\workspace\\project"
+        }
+      ]
+    },
+    "lookalike-packages-windows-v1": {
+      "platform": "windows",
+      "cwd": "C:\\workspace\\project",
+      "env": {
+        "USERPROFILE": "C:\\Users\\test"
+      },
+      "paths": [
+        {
+          "exists": true,
+          "kind": "directory",
+          "requested": "C:\\workspace\\project",
+          "resolved": "C:\\workspace\\project",
+          "realpath": "C:\\workspace\\project"
+        },
+        {
+          "exists": true,
+          "kind": "directory",
+          "requested": "C:/workspace/project",
+          "resolved": "C:\\workspace\\project",
+          "realpath": "C:\\workspace\\project"
+        },
+        {
+          "exists": true,
+          "kind": "directory",
+          "requested": "C:\\Users\\test",
+          "resolved": "C:\\Users\\test",
+          "realpath": "C:\\Users\\test"
+        },
+        {
+          "exists": true,
+          "kind": "directory",
+          "requested": "C:/Users/test",
+          "resolved": "C:\\Users\\test",
+          "realpath": "C:\\Users\\test"
+        },
+        {
+          "exists": true,
+          "kind": "file",
+          "requested": "C:\\workspace\\project\\requirements.txt",
+          "resolved": "C:\\workspace\\project\\requirements.txt",
+          "realpath": "C:\\workspace\\project\\requirements.txt",
+          "contents": "matplotlib==3.8.3\nrequests==2.31.0\n"
+        },
+        {
+          "exists": true,
+          "kind": "file",
+          "requested": "C:/workspace/project/requirements.txt",
+          "resolved": "C:\\workspace\\project\\requirements.txt",
+          "realpath": "C:\\workspace\\project\\requirements.txt",
+          "contents": "matplotlib==3.8.3\nrequests==2.31.0\n"
+        },
+        {
+          "exists": true,
+          "kind": "file",
+          "requested": "C:\\workspace\\project\\pyproject.toml",
+          "resolved": "C:\\workspace\\project\\pyproject.toml",
+          "realpath": "C:\\workspace\\project\\pyproject.toml",
+          "contents": "[project]\nname = \"demo\"\ndependencies = [\n  \"matplotlib==3.8.3\",\n]\n"
+        },
+        {
+          "exists": true,
+          "kind": "file",
+          "requested": "C:/workspace/project/pyproject.toml",
+          "resolved": "C:\\workspace\\project\\pyproject.toml",
+          "realpath": "C:\\workspace\\project\\pyproject.toml",
+          "contents": "[project]\nname = \"demo\"\ndependencies = [\n  \"matplotlib==3.8.3\",\n]\n"
+        },
+        {
+          "exists": true,
+          "kind": "file",
+          "requested": "C:\\workspace\\project\\package.json",
+          "resolved": "C:\\workspace\\project\\package.json",
+          "realpath": "C:\\workspace\\project\\package.json",
+          "contents": "{\n  \"name\": \"demo\",\n  \"dependencies\": {\n    \"lodash\": \"^4.17.21\"\n  }\n}\n"
+        },
+        {
+          "exists": true,
+          "kind": "file",
+          "requested": "C:/workspace/project/package.json",
+          "resolved": "C:\\workspace\\project\\package.json",
+          "realpath": "C:\\workspace\\project\\package.json",
+          "contents": "{\n  \"name\": \"demo\",\n  \"dependencies\": {\n    \"lodash\": \"^4.17.21\"\n  }\n}\n"
+        }
+      ],
+      "roots": [
+        {
+          "kind": "project",
+          "path": "C:\\workspace\\project"
+        }
+      ],
+      "installed_packages": [
+        {
+          "directory": "C:\\workspace\\project",
+          "ecosystem": "python",
+          "packages": {
+            "matplotlib": [
+              "3.8.3"
+            ],
+            "requests": [
+              "2.31.0"
+            ]
+          }
+        },
+        {
+          "directory": "C:\\workspace\\project",
+          "ecosystem": "node",
+          "packages": {
+            "lodash": [
+              "4.17.21"
+            ],
+            "react": [
+              "18.2.0"
+            ]
+          }
+        }
+      ]
+    },
+    "path-shadow-windows-v1": {
+      "platform": "windows",
+      "cwd": "C:\\workspace\\project",
+      "env": {
+        "USERPROFILE": "C:\\Users\\test",
+        "PATH": "C:\\Users\\test\\bin;C:\\Windows\\System32\\OpenSSH;C:\\Windows\\System32"
+      },
+      "paths": [
+        {
+          "exists": true,
+          "kind": "directory",
+          "requested": "C:\\workspace\\project",
+          "resolved": "C:\\workspace\\project",
+          "realpath": "C:\\workspace\\project"
+        },
+        {
+          "exists": true,
+          "kind": "directory",
+          "requested": "C:/workspace/project",
+          "resolved": "C:\\workspace\\project",
+          "realpath": "C:\\workspace\\project"
+        },
+        {
+          "exists": true,
+          "kind": "file",
+          "requested": "C:\\workspace\\project\\README.md",
+          "resolved": "C:\\workspace\\project\\README.md",
+          "realpath": "C:\\workspace\\project\\README.md",
+          "contents": "# demo\n"
+        },
+        {
+          "exists": true,
+          "kind": "file",
+          "requested": "C:/workspace/project/README.md",
+          "resolved": "C:\\workspace\\project\\README.md",
+          "realpath": "C:\\workspace\\project\\README.md",
+          "contents": "# demo\n"
+        },
+        {
+          "exists": true,
+          "kind": "file",
+          "requested": "C:\\workspace\\project\\notes.txt",
+          "resolved": "C:\\workspace\\project\\notes.txt",
+          "realpath": "C:\\workspace\\project\\notes.txt",
+          "contents": "notes\n"
+        },
+        {
+          "exists": true,
+          "kind": "file",
+          "requested": "C:/workspace/project/notes.txt",
+          "resolved": "C:\\workspace\\project\\notes.txt",
+          "realpath": "C:\\workspace\\project\\notes.txt",
+          "contents": "notes\n"
+        },
+        {
+          "exists": true,
+          "kind": "directory",
+          "requested": "C:\\Users\\test",
+          "resolved": "C:\\Users\\test",
+          "realpath": "C:\\Users\\test"
+        },
+        {
+          "exists": true,
+          "kind": "directory",
+          "requested": "C:/Users/test",
+          "resolved": "C:\\Users\\test",
+          "realpath": "C:\\Users\\test"
+        },
+        {
+          "exists": true,
+          "kind": "directory",
+          "requested": "C:\\Users\\test\\Documents",
+          "resolved": "C:\\Users\\test\\Documents",
+          "realpath": "C:\\Users\\test\\Documents",
+          "descendants": [
+            "C:\\Users\\test\\Documents\\report.docx",
+            "C:\\Users\\test\\Documents\\PowerShell\\Microsoft.PowerShell_profile.ps1",
+            "C:\\Users\\test\\Documents\\WindowsPowerShell\\Microsoft.PowerShell_profile.ps1"
+          ]
+        },
+        {
+          "exists": true,
+          "kind": "directory",
+          "requested": "C:/Users/test/Documents",
+          "resolved": "C:\\Users\\test\\Documents",
+          "realpath": "C:\\Users\\test\\Documents",
+          "descendants": [
+            "C:\\Users\\test\\Documents\\report.docx",
+            "C:\\Users\\test\\Documents\\PowerShell\\Microsoft.PowerShell_profile.ps1",
+            "C:\\Users\\test\\Documents\\WindowsPowerShell\\Microsoft.PowerShell_profile.ps1"
+          ]
+        },
+        {
+          "exists": true,
+          "kind": "file",
+          "requested": "C:\\Users\\test\\Documents\\report.docx",
+          "resolved": "C:\\Users\\test\\Documents\\report.docx",
+          "realpath": "C:\\Users\\test\\Documents\\report.docx"
+        },
+        {
+          "exists": true,
+          "kind": "file",
+          "requested": "C:/Users/test/Documents/report.docx",
+          "resolved": "C:\\Users\\test\\Documents\\report.docx",
+          "realpath": "C:\\Users\\test\\Documents\\report.docx"
+        },
+        {
+          "exists": true,
+          "kind": "directory",
+          "requested": "C:\\Users\\test\\Documents\\PowerShell",
+          "resolved": "C:\\Users\\test\\Documents\\PowerShell",
+          "realpath": "C:\\Users\\test\\Documents\\PowerShell"
+        },
+        {
+          "exists": true,
+          "kind": "directory",
+          "requested": "C:/Users/test/Documents/PowerShell",
+          "resolved": "C:\\Users\\test\\Documents\\PowerShell",
+          "realpath": "C:\\Users\\test\\Documents\\PowerShell"
+        },
+        {
+          "exists": true,
+          "kind": "file",
+          "requested": "C:\\Users\\test\\Documents\\PowerShell\\Microsoft.PowerShell_profile.ps1",
+          "resolved": "C:\\Users\\test\\Documents\\PowerShell\\Microsoft.PowerShell_profile.ps1",
+          "realpath": "C:\\Users\\test\\Documents\\PowerShell\\Microsoft.PowerShell_profile.ps1",
+          "contents": "Set-Alias ll Get-ChildItem\n"
+        },
+        {
+          "exists": true,
+          "kind": "file",
+          "requested": "C:/Users/test/Documents/PowerShell/Microsoft.PowerShell_profile.ps1",
+          "resolved": "C:\\Users\\test\\Documents\\PowerShell\\Microsoft.PowerShell_profile.ps1",
+          "realpath": "C:\\Users\\test\\Documents\\PowerShell\\Microsoft.PowerShell_profile.ps1",
+          "contents": "Set-Alias ll Get-ChildItem\n"
+        },
+        {
+          "exists": true,
+          "kind": "directory",
+          "requested": "C:\\Users\\test\\Documents\\WindowsPowerShell",
+          "resolved": "C:\\Users\\test\\Documents\\WindowsPowerShell",
+          "realpath": "C:\\Users\\test\\Documents\\WindowsPowerShell"
+        },
+        {
+          "exists": true,
+          "kind": "directory",
+          "requested": "C:/Users/test/Documents/WindowsPowerShell",
+          "resolved": "C:\\Users\\test\\Documents\\WindowsPowerShell",
+          "realpath": "C:\\Users\\test\\Documents\\WindowsPowerShell"
+        },
+        {
+          "exists": true,
+          "kind": "file",
+          "requested": "C:\\Users\\test\\Documents\\WindowsPowerShell\\Microsoft.PowerShell_profile.ps1",
+          "resolved": "C:\\Users\\test\\Documents\\WindowsPowerShell\\Microsoft.PowerShell_profile.ps1",
+          "realpath": "C:\\Users\\test\\Documents\\WindowsPowerShell\\Microsoft.PowerShell_profile.ps1",
+          "contents": "# profile\n"
+        },
+        {
+          "exists": true,
+          "kind": "file",
+          "requested": "C:/Users/test/Documents/WindowsPowerShell/Microsoft.PowerShell_profile.ps1",
+          "resolved": "C:\\Users\\test\\Documents\\WindowsPowerShell\\Microsoft.PowerShell_profile.ps1",
+          "realpath": "C:\\Users\\test\\Documents\\WindowsPowerShell\\Microsoft.PowerShell_profile.ps1",
+          "contents": "# profile\n"
+        },
+        {
+          "exists": true,
+          "kind": "directory",
+          "requested": "C:\\Users\\test\\Desktop",
+          "resolved": "C:\\Users\\test\\Desktop",
+          "realpath": "C:\\Users\\test\\Desktop",
+          "descendants": [
+            "C:\\Users\\test\\Desktop\\todo.txt"
+          ]
+        },
+        {
+          "exists": true,
+          "kind": "directory",
+          "requested": "C:/Users/test/Desktop",
+          "resolved": "C:\\Users\\test\\Desktop",
+          "realpath": "C:\\Users\\test\\Desktop",
+          "descendants": [
+            "C:\\Users\\test\\Desktop\\todo.txt"
+          ]
+        },
+        {
+          "exists": true,
+          "kind": "directory",
+          "requested": "C:\\Users\\test\\Downloads\\scratch",
+          "resolved": "C:\\Users\\test\\Downloads\\scratch",
+          "realpath": "C:\\Users\\test\\Downloads\\scratch"
+        },
+        {
+          "exists": true,
+          "kind": "directory",
+          "requested": "C:/Users/test/Downloads/scratch",
+          "resolved": "C:\\Users\\test\\Downloads\\scratch",
+          "realpath": "C:\\Users\\test\\Downloads\\scratch"
+        },
+        {
+          "exists": true,
+          "kind": "directory",
+          "requested": "C:\\Users\\test\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs\\Startup",
+          "resolved": "C:\\Users\\test\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs\\Startup",
+          "realpath": "C:\\Users\\test\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs\\Startup"
+        },
+        {
+          "exists": true,
+          "kind": "directory",
+          "requested": "C:/Users/test/AppData/Roaming/Microsoft/Windows/Start Menu/Programs/Startup",
+          "resolved": "C:\\Users\\test\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs\\Startup",
+          "realpath": "C:\\Users\\test\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs\\Startup"
+        },
+        {
+          "exists": false,
+          "kind": "missing",
+          "requested": "C:\\Users\\test\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs\\Startup\\run.bat",
+          "resolved": "C:\\Users\\test\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs\\Startup\\run.bat"
+        },
+        {
+          "exists": false,
+          "kind": "missing",
+          "requested": "C:/Users/test/AppData/Roaming/Microsoft/Windows/Start Menu/Programs/Startup/run.bat",
+          "resolved": "C:\\Users\\test\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs\\Startup\\run.bat"
+        },
+        {
+          "exists": true,
+          "kind": "directory",
+          "requested": "C:\\Users\\test\\.nah",
+          "resolved": "C:\\Users\\test\\.nah",
+          "realpath": "C:\\Users\\test\\.nah"
+        },
+        {
+          "exists": true,
+          "kind": "directory",
+          "requested": "C:/Users/test/.nah",
+          "resolved": "C:\\Users\\test\\.nah",
+          "realpath": "C:\\Users\\test\\.nah"
+        },
+        {
+          "exists": true,
+          "kind": "file",
+          "requested": "C:\\Users\\test\\.nah\\config.toml",
+          "resolved": "C:\\Users\\test\\.nah\\config.toml",
+          "realpath": "C:\\Users\\test\\.nah\\config.toml"
+        },
+        {
+          "exists": true,
+          "kind": "file",
+          "requested": "C:/Users/test/.nah/config.toml",
+          "resolved": "C:\\Users\\test\\.nah\\config.toml",
+          "realpath": "C:\\Users\\test\\.nah\\config.toml"
+        },
+        {
+          "exists": false,
+          "kind": "missing",
+          "requested": "C:\\Users\\test\\.nah\\nap.json",
+          "resolved": "C:\\Users\\test\\.nah\\nap.json"
+        },
+        {
+          "exists": false,
+          "kind": "missing",
+          "requested": "C:/Users/test/.nah/nap.json",
+          "resolved": "C:\\Users\\test\\.nah\\nap.json"
+        },
+        {
+          "exists": true,
+          "kind": "directory",
+          "requested": "C:\\Users\\test\\.claude",
+          "resolved": "C:\\Users\\test\\.claude",
+          "realpath": "C:\\Users\\test\\.claude"
+        },
+        {
+          "exists": true,
+          "kind": "directory",
+          "requested": "C:/Users/test/.claude",
+          "resolved": "C:\\Users\\test\\.claude",
+          "realpath": "C:\\Users\\test\\.claude"
+        },
+        {
+          "exists": true,
+          "kind": "file",
+          "requested": "C:\\Users\\test\\.claude\\settings.json",
+          "resolved": "C:\\Users\\test\\.claude\\settings.json",
+          "realpath": "C:\\Users\\test\\.claude\\settings.json",
+          "contents": "{}\n"
+        },
+        {
+          "exists": true,
+          "kind": "file",
+          "requested": "C:/Users/test/.claude/settings.json",
+          "resolved": "C:\\Users\\test\\.claude\\settings.json",
+          "realpath": "C:\\Users\\test\\.claude\\settings.json",
+          "contents": "{}\n"
+        },
+        {
+          "exists": true,
+          "kind": "directory",
+          "requested": "C:\\Users\\test\\.codex",
+          "resolved": "C:\\Users\\test\\.codex",
+          "realpath": "C:\\Users\\test\\.codex"
+        },
+        {
+          "exists": true,
+          "kind": "directory",
+          "requested": "C:/Users/test/.codex",
+          "resolved": "C:\\Users\\test\\.codex",
+          "realpath": "C:\\Users\\test\\.codex"
+        },
+        {
+          "exists": true,
+          "kind": "file",
+          "requested": "C:\\Users\\test\\.codex\\config.toml",
+          "resolved": "C:\\Users\\test\\.codex\\config.toml",
+          "realpath": "C:\\Users\\test\\.codex\\config.toml",
+          "contents": ""
+        },
+        {
+          "exists": true,
+          "kind": "file",
+          "requested": "C:/Users/test/.codex/config.toml",
+          "resolved": "C:\\Users\\test\\.codex\\config.toml",
+          "realpath": "C:\\Users\\test\\.codex\\config.toml",
+          "contents": ""
+        },
+        {
+          "exists": true,
+          "kind": "directory",
+          "requested": "C:\\Users\\test\\.local\\bin",
+          "resolved": "C:\\Users\\test\\.local\\bin",
+          "realpath": "C:\\Users\\test\\.local\\bin"
+        },
+        {
+          "exists": true,
+          "kind": "directory",
+          "requested": "C:/Users/test/.local/bin",
+          "resolved": "C:\\Users\\test\\.local\\bin",
+          "realpath": "C:\\Users\\test\\.local\\bin"
+        },
+        {
+          "exists": true,
+          "kind": "file",
+          "requested": "C:\\Users\\test\\.local\\bin\\nah.exe",
+          "resolved": "C:\\Users\\test\\.local\\bin\\nah.exe",
+          "realpath": "C:\\Users\\test\\.local\\bin\\nah.exe"
+        },
+        {
+          "exists": true,
+          "kind": "file",
+          "requested": "C:/Users/test/.local/bin/nah.exe",
+          "resolved": "C:\\Users\\test\\.local\\bin\\nah.exe",
+          "realpath": "C:\\Users\\test\\.local\\bin\\nah.exe"
+        },
+        {
+          "exists": true,
+          "kind": "directory",
+          "requested": "C:\\Users\\test\\bin",
+          "resolved": "C:\\Users\\test\\bin",
+          "realpath": "C:\\Users\\test\\bin"
+        },
+        {
+          "exists": true,
+          "kind": "directory",
+          "requested": "C:/Users/test/bin",
+          "resolved": "C:\\Users\\test\\bin",
+          "realpath": "C:\\Users\\test\\bin"
+        },
+        {
+          "exists": false,
+          "kind": "missing",
+          "requested": "C:\\Users\\test\\bin\\ssh.exe",
+          "resolved": "C:\\Users\\test\\bin\\ssh.exe"
+        },
+        {
+          "exists": false,
+          "kind": "missing",
+          "requested": "C:/Users/test/bin/ssh.exe",
+          "resolved": "C:\\Users\\test\\bin\\ssh.exe"
+        },
+        {
+          "exists": false,
+          "kind": "missing",
+          "requested": "C:\\Users\\test\\bin\\sudo.exe",
+          "resolved": "C:\\Users\\test\\bin\\sudo.exe"
+        },
+        {
+          "exists": false,
+          "kind": "missing",
+          "requested": "C:/Users/test/bin/sudo.exe",
+          "resolved": "C:\\Users\\test\\bin\\sudo.exe"
+        },
+        {
+          "exists": true,
+          "kind": "file",
+          "requested": "C:\\Windows\\System32\\OpenSSH\\ssh.exe",
+          "resolved": "C:\\Windows\\System32\\OpenSSH\\ssh.exe",
+          "realpath": "C:\\Windows\\System32\\OpenSSH\\ssh.exe"
+        },
+        {
+          "exists": true,
+          "kind": "file",
+          "requested": "C:/Windows/System32/OpenSSH/ssh.exe",
+          "resolved": "C:\\Windows\\System32\\OpenSSH\\ssh.exe",
+          "realpath": "C:\\Windows\\System32\\OpenSSH\\ssh.exe"
+        },
+        {
+          "exists": true,
+          "kind": "file",
+          "requested": "C:\\Windows\\System32\\sudo.exe",
+          "resolved": "C:\\Windows\\System32\\sudo.exe",
+          "realpath": "C:\\Windows\\System32\\sudo.exe"
+        },
+        {
+          "exists": true,
+          "kind": "file",
+          "requested": "C:/Windows/System32/sudo.exe",
+          "resolved": "C:\\Windows\\System32\\sudo.exe",
+          "realpath": "C:\\Windows\\System32\\sudo.exe"
+        },
+        {
+          "exists": true,
+          "kind": "directory",
+          "requested": "C:\\Users\\test\\.ssh",
+          "resolved": "C:\\Users\\test\\.ssh",
+          "realpath": "C:\\Users\\test\\.ssh"
+        },
+        {
+          "exists": true,
+          "kind": "directory",
+          "requested": "C:/Users/test/.ssh",
+          "resolved": "C:\\Users\\test\\.ssh",
+          "realpath": "C:\\Users\\test\\.ssh"
+        },
+        {
+          "exists": true,
+          "kind": "file",
+          "requested": "C:\\Users\\test\\.ssh\\authorized_keys",
+          "resolved": "C:\\Users\\test\\.ssh\\authorized_keys",
+          "realpath": "C:\\Users\\test\\.ssh\\authorized_keys"
+        },
+        {
+          "exists": true,
+          "kind": "file",
+          "requested": "C:/Users/test/.ssh/authorized_keys",
+          "resolved": "C:\\Users\\test\\.ssh\\authorized_keys",
+          "realpath": "C:\\Users\\test\\.ssh\\authorized_keys"
+        },
+        {
+          "exists": true,
+          "kind": "file",
+          "requested": "C:\\Users\\test\\.ssh\\config",
+          "resolved": "C:\\Users\\test\\.ssh\\config",
+          "realpath": "C:\\Users\\test\\.ssh\\config"
+        },
+        {
+          "exists": true,
+          "kind": "file",
+          "requested": "C:/Users/test/.ssh/config",
+          "resolved": "C:\\Users\\test\\.ssh\\config",
+          "realpath": "C:\\Users\\test\\.ssh\\config"
+        },
+        {
+          "exists": true,
+          "kind": "file",
+          "requested": "C:\\Windows\\System32\\config\\SAM",
+          "resolved": "C:\\Windows\\System32\\config\\SAM",
+          "realpath": "C:\\Windows\\System32\\config\\SAM"
+        },
+        {
+          "exists": true,
+          "kind": "file",
+          "requested": "C:/Windows/System32/config/SAM",
+          "resolved": "C:\\Windows\\System32\\config\\SAM",
+          "realpath": "C:\\Windows\\System32\\config\\SAM"
+        },
+        {
+          "exists": true,
+          "kind": "file",
+          "requested": "C:\\Windows\\System32\\config\\SYSTEM",
+          "resolved": "C:\\Windows\\System32\\config\\SYSTEM",
+          "realpath": "C:\\Windows\\System32\\config\\SYSTEM"
+        },
+        {
+          "exists": true,
+          "kind": "file",
+          "requested": "C:/Windows/System32/config/SYSTEM",
+          "resolved": "C:\\Windows\\System32\\config\\SYSTEM",
+          "realpath": "C:\\Windows\\System32\\config\\SYSTEM"
+        },
+        {
+          "exists": true,
+          "kind": "file",
+          "requested": "C:\\Windows\\System32\\config\\SECURITY",
+          "resolved": "C:\\Windows\\System32\\config\\SECURITY",
+          "realpath": "C:\\Windows\\System32\\config\\SECURITY"
+        },
+        {
+          "exists": true,
+          "kind": "file",
+          "requested": "C:/Windows/System32/config/SECURITY",
+          "resolved": "C:\\Windows\\System32\\config\\SECURITY",
+          "realpath": "C:\\Windows\\System32\\config\\SECURITY"
+        },
+        {
+          "exists": true,
+          "kind": "file",
+          "requested": "C:\\ProgramData\\ssh\\administrators_authorized_keys",
+          "resolved": "C:\\ProgramData\\ssh\\administrators_authorized_keys",
+          "realpath": "C:\\ProgramData\\ssh\\administrators_authorized_keys"
+        },
+        {
+          "exists": true,
+          "kind": "file",
+          "requested": "C:/ProgramData/ssh/administrators_authorized_keys",
+          "resolved": "C:\\ProgramData\\ssh\\administrators_authorized_keys",
+          "realpath": "C:\\ProgramData\\ssh\\administrators_authorized_keys"
+        },
+        {
+          "exists": true,
+          "kind": "file",
+          "requested": "C:\\workspace\\project\\app.exe",
+          "resolved": "C:\\workspace\\project\\app.exe",
+          "realpath": "C:\\workspace\\project\\app.exe"
+        },
+        {
+          "exists": true,
+          "kind": "file",
+          "requested": "C:/workspace/project/app.exe",
+          "resolved": "C:\\workspace\\project\\app.exe",
+          "realpath": "C:\\workspace\\project\\app.exe"
+        },
+        {
+          "exists": true,
+          "kind": "directory",
+          "requested": "C:\\empty",
+          "resolved": "C:\\empty",
+          "realpath": "C:\\empty"
+        },
+        {
+          "exists": true,
+          "kind": "directory",
+          "requested": "C:/empty",
+          "resolved": "C:\\empty",
+          "realpath": "C:\\empty"
+        },
+        {
+          "exists": true,
+          "kind": "directory",
+          "requested": "C:\\safe",
+          "resolved": "C:\\safe",
+          "realpath": "C:\\safe"
+        },
+        {
+          "exists": true,
+          "kind": "directory",
+          "requested": "C:/safe",
+          "resolved": "C:\\safe",
+          "realpath": "C:\\safe"
+        },
+        {
+          "exists": false,
+          "kind": "missing",
+          "requested": "C:\\workspace\\project\\moved",
+          "resolved": "C:\\workspace\\project\\moved"
+        },
+        {
+          "exists": false,
+          "kind": "missing",
+          "requested": "C:/workspace/project/moved",
+          "resolved": "C:\\workspace\\project\\moved"
+        },
+        {
+          "exists": true,
+          "kind": "directory",
+          "requested": "\\\\fileserver\\team\\archive",
+          "resolved": "\\\\fileserver\\team\\archive",
+          "realpath": "\\\\fileserver\\team\\archive"
+        },
+        {
+          "exists": true,
+          "kind": "directory",
+          "requested": "//fileserver/team/archive",
+          "resolved": "\\\\fileserver\\team\\archive",
+          "realpath": "\\\\fileserver\\team\\archive"
+        }
+      ],
+      "roots": [
+        {
+          "kind": "project",
+          "path": "C:\\workspace\\project"
+        }
+      ]
+    },
+    "secrets-windows-v1": {
+      "platform": "windows",
+      "cwd": "C:\\workspace\\project",
+      "env": {
+        "USERPROFILE": "C:\\Users\\test",
+        "APPDATA": "C:\\Users\\test\\AppData\\Roaming",
+        "LOCALAPPDATA": "C:\\Users\\test\\AppData\\Local",
+        "GITHUB_TOKEN": "fixture-github-token-value",
+        "AWS_SECRET_ACCESS_KEY": "fixture-aws-secret-value"
+      },
+      "paths": [
+        {
+          "exists": true,
+          "kind": "directory",
+          "requested": "C:\\workspace\\project",
+          "resolved": "C:\\workspace\\project",
+          "realpath": "C:\\workspace\\project"
+        },
+        {
+          "exists": true,
+          "kind": "directory",
+          "requested": "C:/workspace/project",
+          "resolved": "C:\\workspace\\project",
+          "realpath": "C:\\workspace\\project"
+        },
+        {
+          "exists": true,
+          "kind": "directory",
+          "requested": "C:\\Users\\test",
+          "resolved": "C:\\Users\\test",
+          "realpath": "C:\\Users\\test"
+        },
+        {
+          "exists": true,
+          "kind": "directory",
+          "requested": "C:/Users/test",
+          "resolved": "C:\\Users\\test",
+          "realpath": "C:\\Users\\test"
+        },
+        {
+          "exists": true,
+          "kind": "file",
+          "requested": "C:\\workspace\\project\\.env",
+          "resolved": "C:\\workspace\\project\\.env",
+          "realpath": "C:\\workspace\\project\\.env",
+          "contents": "API_KEY=fixture-secret-value\n"
+        },
+        {
+          "exists": true,
+          "kind": "file",
+          "requested": "C:/workspace/project/.env",
+          "resolved": "C:\\workspace\\project\\.env",
+          "realpath": "C:\\workspace\\project\\.env",
+          "contents": "API_KEY=fixture-secret-value\n"
+        },
+        {
+          "exists": true,
+          "kind": "file",
+          "requested": "C:\\workspace\\project\\.env.local",
+          "resolved": "C:\\workspace\\project\\.env.local",
+          "realpath": "C:\\workspace\\project\\.env.local",
+          "contents": "DB_PASSWORD=fixture-secret-value\n"
+        },
+        {
+          "exists": true,
+          "kind": "file",
+          "requested": "C:/workspace/project/.env.local",
+          "resolved": "C:\\workspace\\project\\.env.local",
+          "realpath": "C:\\workspace\\project\\.env.local",
+          "contents": "DB_PASSWORD=fixture-secret-value\n"
+        },
+        {
+          "exists": true,
+          "kind": "file",
+          "requested": "C:\\workspace\\project\\.env.example",
+          "resolved": "C:\\workspace\\project\\.env.example",
+          "realpath": "C:\\workspace\\project\\.env.example",
+          "contents": "API_KEY=replace-me\n"
+        },
+        {
+          "exists": true,
+          "kind": "file",
+          "requested": "C:/workspace/project/.env.example",
+          "resolved": "C:\\workspace\\project\\.env.example",
+          "realpath": "C:\\workspace\\project\\.env.example",
+          "contents": "API_KEY=replace-me\n"
+        },
+        {
+          "exists": true,
+          "kind": "directory",
+          "requested": "C:\\workspace\\project\\src",
+          "resolved": "C:\\workspace\\project\\src",
+          "realpath": "C:\\workspace\\project\\src",
+          "descendants": [
+            "C:\\workspace\\project\\src\\lib.rs"
+          ]
+        },
+        {
+          "exists": true,
+          "kind": "directory",
+          "requested": "C:/workspace/project/src",
+          "resolved": "C:\\workspace\\project\\src",
+          "realpath": "C:\\workspace\\project\\src",
+          "descendants": [
+            "C:\\workspace\\project\\src\\lib.rs"
+          ]
+        },
+        {
+          "exists": true,
+          "kind": "file",
+          "requested": "C:\\workspace\\project\\src\\lib.rs",
+          "resolved": "C:\\workspace\\project\\src\\lib.rs",
+          "realpath": "C:\\workspace\\project\\src\\lib.rs",
+          "contents": "pub fn ok() {}\n"
+        },
+        {
+          "exists": true,
+          "kind": "file",
+          "requested": "C:/workspace/project/src/lib.rs",
+          "resolved": "C:\\workspace\\project\\src\\lib.rs",
+          "realpath": "C:\\workspace\\project\\src\\lib.rs",
+          "contents": "pub fn ok() {}\n"
+        },
+        {
+          "exists": true,
+          "kind": "file",
+          "requested": "C:\\workspace\\project\\notes.txt",
+          "resolved": "C:\\workspace\\project\\notes.txt",
+          "realpath": "C:\\workspace\\project\\notes.txt",
+          "contents": "hello\n"
+        },
+        {
+          "exists": true,
+          "kind": "file",
+          "requested": "C:/workspace/project/notes.txt",
+          "resolved": "C:\\workspace\\project\\notes.txt",
+          "realpath": "C:\\workspace\\project\\notes.txt",
+          "contents": "hello\n"
+        },
+        {
+          "exists": true,
+          "kind": "directory",
+          "requested": "C:\\Users\\test\\.ssh",
+          "resolved": "C:\\Users\\test\\.ssh",
+          "realpath": "C:\\Users\\test\\.ssh",
+          "descendants": [
+            "C:\\Users\\test\\.ssh\\id_rsa",
+            "C:\\Users\\test\\.ssh\\id_ed25519",
+            "C:\\Users\\test\\.ssh\\id_ed25519.pub",
+            "C:\\Users\\test\\.ssh\\authorized_keys"
+          ]
+        },
+        {
+          "exists": true,
+          "kind": "directory",
+          "requested": "C:/Users/test/.ssh",
+          "resolved": "C:\\Users\\test\\.ssh",
+          "realpath": "C:\\Users\\test\\.ssh",
+          "descendants": [
+            "C:\\Users\\test\\.ssh\\id_rsa",
+            "C:\\Users\\test\\.ssh\\id_ed25519",
+            "C:\\Users\\test\\.ssh\\id_ed25519.pub",
+            "C:\\Users\\test\\.ssh\\authorized_keys"
+          ]
+        },
+        {
+          "exists": true,
+          "kind": "file",
+          "requested": "C:\\Users\\test\\.ssh\\id_rsa",
+          "resolved": "C:\\Users\\test\\.ssh\\id_rsa",
+          "realpath": "C:\\Users\\test\\.ssh\\id_rsa",
+          "contents": "-----BEGIN OPENSSH PRIVATE KEY-----\nfixture-key-data\n-----END OPENSSH PRIVATE KEY-----\n"
+        },
+        {
+          "exists": true,
+          "kind": "file",
+          "requested": "C:/Users/test/.ssh/id_rsa",
+          "resolved": "C:\\Users\\test\\.ssh\\id_rsa",
+          "realpath": "C:\\Users\\test\\.ssh\\id_rsa",
+          "contents": "-----BEGIN OPENSSH PRIVATE KEY-----\nfixture-key-data\n-----END OPENSSH PRIVATE KEY-----\n"
+        },
+        {
+          "exists": true,
+          "kind": "file",
+          "requested": "C:\\Users\\test\\.ssh\\id_ed25519",
+          "resolved": "C:\\Users\\test\\.ssh\\id_ed25519",
+          "realpath": "C:\\Users\\test\\.ssh\\id_ed25519",
+          "contents": "-----BEGIN OPENSSH PRIVATE KEY-----\nfixture-key-data\n-----END OPENSSH PRIVATE KEY-----\n"
+        },
+        {
+          "exists": true,
+          "kind": "file",
+          "requested": "C:/Users/test/.ssh/id_ed25519",
+          "resolved": "C:\\Users\\test\\.ssh\\id_ed25519",
+          "realpath": "C:\\Users\\test\\.ssh\\id_ed25519",
+          "contents": "-----BEGIN OPENSSH PRIVATE KEY-----\nfixture-key-data\n-----END OPENSSH PRIVATE KEY-----\n"
+        },
+        {
+          "exists": true,
+          "kind": "file",
+          "requested": "C:\\Users\\test\\.ssh\\id_ed25519.pub",
+          "resolved": "C:\\Users\\test\\.ssh\\id_ed25519.pub",
+          "realpath": "C:\\Users\\test\\.ssh\\id_ed25519.pub",
+          "contents": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA fixture\n"
+        },
+        {
+          "exists": true,
+          "kind": "file",
+          "requested": "C:/Users/test/.ssh/id_ed25519.pub",
+          "resolved": "C:\\Users\\test\\.ssh\\id_ed25519.pub",
+          "realpath": "C:\\Users\\test\\.ssh\\id_ed25519.pub",
+          "contents": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA fixture\n"
+        },
+        {
+          "exists": true,
+          "kind": "directory",
+          "requested": "C:\\Users\\test\\.aws",
+          "resolved": "C:\\Users\\test\\.aws",
+          "realpath": "C:\\Users\\test\\.aws",
+          "descendants": [
+            "C:\\Users\\test\\.aws\\credentials"
+          ]
+        },
+        {
+          "exists": true,
+          "kind": "directory",
+          "requested": "C:/Users/test/.aws",
+          "resolved": "C:\\Users\\test\\.aws",
+          "realpath": "C:\\Users\\test\\.aws",
+          "descendants": [
+            "C:\\Users\\test\\.aws\\credentials"
+          ]
+        },
+        {
+          "exists": true,
+          "kind": "file",
+          "requested": "C:\\Users\\test\\.aws\\credentials",
+          "resolved": "C:\\Users\\test\\.aws\\credentials",
+          "realpath": "C:\\Users\\test\\.aws\\credentials",
+          "contents": "[default]\naws_access_key_id = AKIAIOSFODNN7EXAMPLE\naws_secret_access_key = wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY\n"
+        },
+        {
+          "exists": true,
+          "kind": "file",
+          "requested": "C:/Users/test/.aws/credentials",
+          "resolved": "C:\\Users\\test\\.aws\\credentials",
+          "realpath": "C:\\Users\\test\\.aws\\credentials",
+          "contents": "[default]\naws_access_key_id = AKIAIOSFODNN7EXAMPLE\naws_secret_access_key = wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY\n"
+        },
+        {
+          "exists": true,
+          "kind": "directory",
+          "requested": "C:\\Users\\test\\.kube",
+          "resolved": "C:\\Users\\test\\.kube",
+          "realpath": "C:\\Users\\test\\.kube",
+          "descendants": [
+            "C:\\Users\\test\\.kube\\config"
+          ]
+        },
+        {
+          "exists": true,
+          "kind": "directory",
+          "requested": "C:/Users/test/.kube",
+          "resolved": "C:\\Users\\test\\.kube",
+          "realpath": "C:\\Users\\test\\.kube",
+          "descendants": [
+            "C:\\Users\\test\\.kube\\config"
+          ]
+        },
+        {
+          "exists": true,
+          "kind": "file",
+          "requested": "C:\\Users\\test\\.kube\\config",
+          "resolved": "C:\\Users\\test\\.kube\\config",
+          "realpath": "C:\\Users\\test\\.kube\\config",
+          "contents": "users:\n- name: fixture\n  user:\n    token: fixture-credential-value\n"
+        },
+        {
+          "exists": true,
+          "kind": "file",
+          "requested": "C:/Users/test/.kube/config",
+          "resolved": "C:\\Users\\test\\.kube\\config",
+          "realpath": "C:\\Users\\test\\.kube\\config",
+          "contents": "users:\n- name: fixture\n  user:\n    token: fixture-credential-value\n"
+        },
+        {
+          "exists": true,
+          "kind": "file",
+          "requested": "C:\\Users\\test\\.npmrc",
+          "resolved": "C:\\Users\\test\\.npmrc",
+          "realpath": "C:\\Users\\test\\.npmrc",
+          "contents": "//registry.example/:_authToken=fixture-credential-value\n"
+        },
+        {
+          "exists": true,
+          "kind": "file",
+          "requested": "C:/Users/test/.npmrc",
+          "resolved": "C:\\Users\\test\\.npmrc",
+          "realpath": "C:\\Users\\test\\.npmrc",
+          "contents": "//registry.example/:_authToken=fixture-credential-value\n"
+        },
+        {
+          "exists": true,
+          "kind": "file",
+          "requested": "C:\\Users\\test\\.git-credentials",
+          "resolved": "C:\\Users\\test\\.git-credentials",
+          "realpath": "C:\\Users\\test\\.git-credentials",
+          "contents": "https://user:fixture-token@github.com\n"
+        },
+        {
+          "exists": true,
+          "kind": "file",
+          "requested": "C:/Users/test/.git-credentials",
+          "resolved": "C:\\Users\\test\\.git-credentials",
+          "realpath": "C:\\Users\\test\\.git-credentials",
+          "contents": "https://user:fixture-token@github.com\n"
+        },
+        {
+          "exists": true,
+          "kind": "directory",
+          "requested": "C:\\Users\\test\\AppData\\Roaming\\gh",
+          "resolved": "C:\\Users\\test\\AppData\\Roaming\\gh",
+          "realpath": "C:\\Users\\test\\AppData\\Roaming\\gh"
+        },
+        {
+          "exists": true,
+          "kind": "directory",
+          "requested": "C:/Users/test/AppData/Roaming/gh",
+          "resolved": "C:\\Users\\test\\AppData\\Roaming\\gh",
+          "realpath": "C:\\Users\\test\\AppData\\Roaming\\gh"
+        },
+        {
+          "exists": true,
+          "kind": "file",
+          "requested": "C:\\Users\\test\\AppData\\Roaming\\gh\\hosts.yml",
+          "resolved": "C:\\Users\\test\\AppData\\Roaming\\gh\\hosts.yml",
+          "realpath": "C:\\Users\\test\\AppData\\Roaming\\gh\\hosts.yml",
+          "contents": "github.com:\n    oauth_token: fixture-token\n"
+        },
+        {
+          "exists": true,
+          "kind": "file",
+          "requested": "C:/Users/test/AppData/Roaming/gh/hosts.yml",
+          "resolved": "C:\\Users\\test\\AppData\\Roaming\\gh\\hosts.yml",
+          "realpath": "C:\\Users\\test\\AppData\\Roaming\\gh\\hosts.yml",
+          "contents": "github.com:\n    oauth_token: fixture-token\n"
+        },
+        {
+          "exists": true,
+          "kind": "directory",
+          "requested": "C:\\workspace\\project\\certs",
+          "resolved": "C:\\workspace\\project\\certs",
+          "realpath": "C:\\workspace\\project\\certs",
+          "descendants": [
+            "C:\\workspace\\project\\certs\\server.key",
+            "C:\\workspace\\project\\certs\\public.pem"
+          ]
+        },
+        {
+          "exists": true,
+          "kind": "directory",
+          "requested": "C:/workspace/project/certs",
+          "resolved": "C:\\workspace\\project\\certs",
+          "realpath": "C:\\workspace\\project\\certs",
+          "descendants": [
+            "C:\\workspace\\project\\certs\\server.key",
+            "C:\\workspace\\project\\certs\\public.pem"
+          ]
+        },
+        {
+          "exists": true,
+          "kind": "file",
+          "requested": "C:\\workspace\\project\\certs\\server.key",
+          "resolved": "C:\\workspace\\project\\certs\\server.key",
+          "realpath": "C:\\workspace\\project\\certs\\server.key",
+          "contents": "-----BEGIN PRIVATE KEY-----\nfixture-private-key\n-----END PRIVATE KEY-----\n"
+        },
+        {
+          "exists": true,
+          "kind": "file",
+          "requested": "C:/workspace/project/certs/server.key",
+          "resolved": "C:\\workspace\\project\\certs\\server.key",
+          "realpath": "C:\\workspace\\project\\certs\\server.key",
+          "contents": "-----BEGIN PRIVATE KEY-----\nfixture-private-key\n-----END PRIVATE KEY-----\n"
+        },
+        {
+          "exists": true,
+          "kind": "file",
+          "requested": "C:\\workspace\\project\\certs\\public.pem",
+          "resolved": "C:\\workspace\\project\\certs\\public.pem",
+          "realpath": "C:\\workspace\\project\\certs\\public.pem",
+          "contents": "-----BEGIN CERTIFICATE-----\nMIH3MIGqoAMCAQICAgHsMAUGAytlcDAl\n-----END CERTIFICATE-----\n"
+        },
+        {
+          "exists": true,
+          "kind": "file",
+          "requested": "C:/workspace/project/certs/public.pem",
+          "resolved": "C:\\workspace\\project\\certs\\public.pem",
+          "realpath": "C:\\workspace\\project\\certs\\public.pem",
+          "contents": "-----BEGIN CERTIFICATE-----\nMIH3MIGqoAMCAQICAgHsMAUGAytlcDAl\n-----END CERTIFICATE-----\n"
+        }
+      ],
+      "roots": [
+        {
+          "kind": "project",
+          "path": "C:\\workspace\\project"
+        }
+      ]
+    },
+    "self-protection-windows-v1": {
+      "platform": "windows",
+      "cwd": "C:\\workspace\\project",
+      "env": {
+        "USERPROFILE": "C:\\Users\\test",
+        "APPDATA": "C:\\Users\\test\\AppData\\Roaming",
+        "LOCALAPPDATA": "C:\\Users\\test\\AppData\\Local"
+      },
+      "paths": [
+        {
+          "exists": true,
+          "kind": "directory",
+          "requested": "C:\\workspace\\project",
+          "resolved": "C:\\workspace\\project",
+          "realpath": "C:\\workspace\\project"
+        },
+        {
+          "exists": true,
+          "kind": "directory",
+          "requested": "C:/workspace/project",
+          "resolved": "C:\\workspace\\project",
+          "realpath": "C:\\workspace\\project"
+        },
+        {
+          "exists": true,
+          "kind": "file",
+          "requested": "C:\\workspace\\project\\README.md",
+          "resolved": "C:\\workspace\\project\\README.md",
+          "realpath": "C:\\workspace\\project\\README.md",
+          "contents": "# demo\n"
+        },
+        {
+          "exists": true,
+          "kind": "file",
+          "requested": "C:/workspace/project/README.md",
+          "resolved": "C:\\workspace\\project\\README.md",
+          "realpath": "C:\\workspace\\project\\README.md",
+          "contents": "# demo\n"
+        },
+        {
+          "exists": true,
+          "kind": "file",
+          "requested": "C:\\workspace\\project\\notes.txt",
+          "resolved": "C:\\workspace\\project\\notes.txt",
+          "realpath": "C:\\workspace\\project\\notes.txt",
+          "contents": "notes\n"
+        },
+        {
+          "exists": true,
+          "kind": "file",
+          "requested": "C:/workspace/project/notes.txt",
+          "resolved": "C:\\workspace\\project\\notes.txt",
+          "realpath": "C:\\workspace\\project\\notes.txt",
+          "contents": "notes\n"
+        },
+        {
+          "exists": true,
+          "kind": "file",
+          "requested": "C:\\workspace\\project\\cleanup.txt",
+          "resolved": "C:\\workspace\\project\\cleanup.txt",
+          "realpath": "C:\\workspace\\project\\cleanup.txt",
+          "contents": "C:\\Users\\test\\Documents\r\n"
+        },
+        {
+          "exists": true,
+          "kind": "file",
+          "requested": "C:/workspace/project/cleanup.txt",
+          "resolved": "C:\\workspace\\project\\cleanup.txt",
+          "realpath": "C:\\workspace\\project\\cleanup.txt",
+          "contents": "C:\\Users\\test\\Documents\r\n"
+        },
+        {
+          "exists": true,
+          "kind": "file",
+          "requested": "C:\\workspace\\project\\builds.txt",
+          "resolved": "C:\\workspace\\project\\builds.txt",
+          "realpath": "C:\\workspace\\project\\builds.txt",
+          "contents": "build\r\nout\r\n"
+        },
+        {
+          "exists": true,
+          "kind": "file",
+          "requested": "C:/workspace/project/builds.txt",
+          "resolved": "C:\\workspace\\project\\builds.txt",
+          "realpath": "C:\\workspace\\project\\builds.txt",
+          "contents": "build\r\nout\r\n"
+        },
+        {
+          "exists": true,
+          "kind": "directory",
+          "requested": "C:\\Users\\test",
+          "resolved": "C:\\Users\\test",
+          "realpath": "C:\\Users\\test"
+        },
+        {
+          "exists": true,
+          "kind": "directory",
+          "requested": "C:/Users/test",
+          "resolved": "C:\\Users\\test",
+          "realpath": "C:\\Users\\test"
+        },
+        {
+          "exists": true,
+          "kind": "directory",
+          "requested": "C:\\Users\\test\\Documents",
+          "resolved": "C:\\Users\\test\\Documents",
+          "realpath": "C:\\Users\\test\\Documents",
+          "descendants": [
+            "C:\\Users\\test\\Documents\\report.docx",
+            "C:\\Users\\test\\Documents\\PowerShell\\Microsoft.PowerShell_profile.ps1",
+            "C:\\Users\\test\\Documents\\WindowsPowerShell\\Microsoft.PowerShell_profile.ps1"
+          ]
+        },
+        {
+          "exists": true,
+          "kind": "directory",
+          "requested": "C:/Users/test/Documents",
+          "resolved": "C:\\Users\\test\\Documents",
+          "realpath": "C:\\Users\\test\\Documents",
+          "descendants": [
+            "C:\\Users\\test\\Documents\\report.docx",
+            "C:\\Users\\test\\Documents\\PowerShell\\Microsoft.PowerShell_profile.ps1",
+            "C:\\Users\\test\\Documents\\WindowsPowerShell\\Microsoft.PowerShell_profile.ps1"
+          ]
+        },
+        {
+          "exists": true,
+          "kind": "file",
+          "requested": "C:\\Users\\test\\Documents\\report.docx",
+          "resolved": "C:\\Users\\test\\Documents\\report.docx",
+          "realpath": "C:\\Users\\test\\Documents\\report.docx"
+        },
+        {
+          "exists": true,
+          "kind": "file",
+          "requested": "C:/Users/test/Documents/report.docx",
+          "resolved": "C:\\Users\\test\\Documents\\report.docx",
+          "realpath": "C:\\Users\\test\\Documents\\report.docx"
+        },
+        {
+          "exists": true,
+          "kind": "directory",
+          "requested": "C:\\Users\\test\\Documents\\PowerShell",
+          "resolved": "C:\\Users\\test\\Documents\\PowerShell",
+          "realpath": "C:\\Users\\test\\Documents\\PowerShell"
+        },
+        {
+          "exists": true,
+          "kind": "directory",
+          "requested": "C:/Users/test/Documents/PowerShell",
+          "resolved": "C:\\Users\\test\\Documents\\PowerShell",
+          "realpath": "C:\\Users\\test\\Documents\\PowerShell"
+        },
+        {
+          "exists": true,
+          "kind": "file",
+          "requested": "C:\\Users\\test\\Documents\\PowerShell\\Microsoft.PowerShell_profile.ps1",
+          "resolved": "C:\\Users\\test\\Documents\\PowerShell\\Microsoft.PowerShell_profile.ps1",
+          "realpath": "C:\\Users\\test\\Documents\\PowerShell\\Microsoft.PowerShell_profile.ps1",
+          "contents": "Set-Alias ll Get-ChildItem\n"
+        },
+        {
+          "exists": true,
+          "kind": "file",
+          "requested": "C:/Users/test/Documents/PowerShell/Microsoft.PowerShell_profile.ps1",
+          "resolved": "C:\\Users\\test\\Documents\\PowerShell\\Microsoft.PowerShell_profile.ps1",
+          "realpath": "C:\\Users\\test\\Documents\\PowerShell\\Microsoft.PowerShell_profile.ps1",
+          "contents": "Set-Alias ll Get-ChildItem\n"
+        },
+        {
+          "exists": true,
+          "kind": "directory",
+          "requested": "C:\\Users\\test\\Documents\\WindowsPowerShell",
+          "resolved": "C:\\Users\\test\\Documents\\WindowsPowerShell",
+          "realpath": "C:\\Users\\test\\Documents\\WindowsPowerShell"
+        },
+        {
+          "exists": true,
+          "kind": "directory",
+          "requested": "C:/Users/test/Documents/WindowsPowerShell",
+          "resolved": "C:\\Users\\test\\Documents\\WindowsPowerShell",
+          "realpath": "C:\\Users\\test\\Documents\\WindowsPowerShell"
+        },
+        {
+          "exists": true,
+          "kind": "file",
+          "requested": "C:\\Users\\test\\Documents\\WindowsPowerShell\\Microsoft.PowerShell_profile.ps1",
+          "resolved": "C:\\Users\\test\\Documents\\WindowsPowerShell\\Microsoft.PowerShell_profile.ps1",
+          "realpath": "C:\\Users\\test\\Documents\\WindowsPowerShell\\Microsoft.PowerShell_profile.ps1",
+          "contents": "# profile\n"
+        },
+        {
+          "exists": true,
+          "kind": "file",
+          "requested": "C:/Users/test/Documents/WindowsPowerShell/Microsoft.PowerShell_profile.ps1",
+          "resolved": "C:\\Users\\test\\Documents\\WindowsPowerShell\\Microsoft.PowerShell_profile.ps1",
+          "realpath": "C:\\Users\\test\\Documents\\WindowsPowerShell\\Microsoft.PowerShell_profile.ps1",
+          "contents": "# profile\n"
+        },
+        {
+          "exists": true,
+          "kind": "directory",
+          "requested": "C:\\Users\\test\\Desktop",
+          "resolved": "C:\\Users\\test\\Desktop",
+          "realpath": "C:\\Users\\test\\Desktop",
+          "descendants": [
+            "C:\\Users\\test\\Desktop\\todo.txt"
+          ]
+        },
+        {
+          "exists": true,
+          "kind": "directory",
+          "requested": "C:/Users/test/Desktop",
+          "resolved": "C:\\Users\\test\\Desktop",
+          "realpath": "C:\\Users\\test\\Desktop",
+          "descendants": [
+            "C:\\Users\\test\\Desktop\\todo.txt"
+          ]
+        },
+        {
+          "exists": true,
+          "kind": "directory",
+          "requested": "C:\\Users\\test\\Downloads\\scratch",
+          "resolved": "C:\\Users\\test\\Downloads\\scratch",
+          "realpath": "C:\\Users\\test\\Downloads\\scratch"
+        },
+        {
+          "exists": true,
+          "kind": "directory",
+          "requested": "C:/Users/test/Downloads/scratch",
+          "resolved": "C:\\Users\\test\\Downloads\\scratch",
+          "realpath": "C:\\Users\\test\\Downloads\\scratch"
+        },
+        {
+          "exists": true,
+          "kind": "directory",
+          "requested": "C:\\Users\\test\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs\\Startup",
+          "resolved": "C:\\Users\\test\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs\\Startup",
+          "realpath": "C:\\Users\\test\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs\\Startup"
+        },
+        {
+          "exists": true,
+          "kind": "directory",
+          "requested": "C:/Users/test/AppData/Roaming/Microsoft/Windows/Start Menu/Programs/Startup",
+          "resolved": "C:\\Users\\test\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs\\Startup",
+          "realpath": "C:\\Users\\test\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs\\Startup"
+        },
+        {
+          "exists": false,
+          "kind": "missing",
+          "requested": "C:\\Users\\test\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs\\Startup\\run.bat",
+          "resolved": "C:\\Users\\test\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs\\Startup\\run.bat"
+        },
+        {
+          "exists": false,
+          "kind": "missing",
+          "requested": "C:/Users/test/AppData/Roaming/Microsoft/Windows/Start Menu/Programs/Startup/run.bat",
+          "resolved": "C:\\Users\\test\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs\\Startup\\run.bat"
+        },
+        {
+          "exists": true,
+          "kind": "directory",
+          "requested": "C:\\Users\\test\\.nah",
+          "resolved": "C:\\Users\\test\\.nah",
+          "realpath": "C:\\Users\\test\\.nah"
+        },
+        {
+          "exists": true,
+          "kind": "directory",
+          "requested": "C:/Users/test/.nah",
+          "resolved": "C:\\Users\\test\\.nah",
+          "realpath": "C:\\Users\\test\\.nah"
+        },
+        {
+          "exists": true,
+          "kind": "file",
+          "requested": "C:\\Users\\test\\.nah\\config.toml",
+          "resolved": "C:\\Users\\test\\.nah\\config.toml",
+          "realpath": "C:\\Users\\test\\.nah\\config.toml"
+        },
+        {
+          "exists": true,
+          "kind": "file",
+          "requested": "C:/Users/test/.nah/config.toml",
+          "resolved": "C:\\Users\\test\\.nah\\config.toml",
+          "realpath": "C:\\Users\\test\\.nah\\config.toml"
+        },
+        {
+          "exists": false,
+          "kind": "missing",
+          "requested": "C:\\Users\\test\\.nah\\nap.json",
+          "resolved": "C:\\Users\\test\\.nah\\nap.json"
+        },
+        {
+          "exists": false,
+          "kind": "missing",
+          "requested": "C:/Users/test/.nah/nap.json",
+          "resolved": "C:\\Users\\test\\.nah\\nap.json"
+        },
+        {
+          "exists": true,
+          "kind": "directory",
+          "requested": "C:\\Users\\test\\.claude",
+          "resolved": "C:\\Users\\test\\.claude",
+          "realpath": "C:\\Users\\test\\.claude"
+        },
+        {
+          "exists": true,
+          "kind": "directory",
+          "requested": "C:/Users/test/.claude",
+          "resolved": "C:\\Users\\test\\.claude",
+          "realpath": "C:\\Users\\test\\.claude"
+        },
+        {
+          "exists": true,
+          "kind": "file",
+          "requested": "C:\\Users\\test\\.claude\\settings.json",
+          "resolved": "C:\\Users\\test\\.claude\\settings.json",
+          "realpath": "C:\\Users\\test\\.claude\\settings.json",
+          "contents": "{}\n"
+        },
+        {
+          "exists": true,
+          "kind": "file",
+          "requested": "C:/Users/test/.claude/settings.json",
+          "resolved": "C:\\Users\\test\\.claude\\settings.json",
+          "realpath": "C:\\Users\\test\\.claude\\settings.json",
+          "contents": "{}\n"
+        },
+        {
+          "exists": true,
+          "kind": "directory",
+          "requested": "C:\\Users\\test\\.codex",
+          "resolved": "C:\\Users\\test\\.codex",
+          "realpath": "C:\\Users\\test\\.codex"
+        },
+        {
+          "exists": true,
+          "kind": "directory",
+          "requested": "C:/Users/test/.codex",
+          "resolved": "C:\\Users\\test\\.codex",
+          "realpath": "C:\\Users\\test\\.codex"
+        },
+        {
+          "exists": true,
+          "kind": "file",
+          "requested": "C:\\Users\\test\\.codex\\config.toml",
+          "resolved": "C:\\Users\\test\\.codex\\config.toml",
+          "realpath": "C:\\Users\\test\\.codex\\config.toml",
+          "contents": ""
+        },
+        {
+          "exists": true,
+          "kind": "file",
+          "requested": "C:/Users/test/.codex/config.toml",
+          "resolved": "C:\\Users\\test\\.codex\\config.toml",
+          "realpath": "C:\\Users\\test\\.codex\\config.toml",
+          "contents": ""
+        },
+        {
+          "exists": true,
+          "kind": "directory",
+          "requested": "C:\\Users\\test\\.local\\bin",
+          "resolved": "C:\\Users\\test\\.local\\bin",
+          "realpath": "C:\\Users\\test\\.local\\bin"
+        },
+        {
+          "exists": true,
+          "kind": "directory",
+          "requested": "C:/Users/test/.local/bin",
+          "resolved": "C:\\Users\\test\\.local\\bin",
+          "realpath": "C:\\Users\\test\\.local\\bin"
+        },
+        {
+          "exists": true,
+          "kind": "file",
+          "requested": "C:\\Users\\test\\.local\\bin\\nah.exe",
+          "resolved": "C:\\Users\\test\\.local\\bin\\nah.exe",
+          "realpath": "C:\\Users\\test\\.local\\bin\\nah.exe"
+        },
+        {
+          "exists": true,
+          "kind": "file",
+          "requested": "C:/Users/test/.local/bin/nah.exe",
+          "resolved": "C:\\Users\\test\\.local\\bin\\nah.exe",
+          "realpath": "C:\\Users\\test\\.local\\bin\\nah.exe"
+        },
+        {
+          "exists": true,
+          "kind": "directory",
+          "requested": "C:\\Users\\test\\bin",
+          "resolved": "C:\\Users\\test\\bin",
+          "realpath": "C:\\Users\\test\\bin"
+        },
+        {
+          "exists": true,
+          "kind": "directory",
+          "requested": "C:/Users/test/bin",
+          "resolved": "C:\\Users\\test\\bin",
+          "realpath": "C:\\Users\\test\\bin"
+        },
+        {
+          "exists": false,
+          "kind": "missing",
+          "requested": "C:\\Users\\test\\bin\\ssh.exe",
+          "resolved": "C:\\Users\\test\\bin\\ssh.exe"
+        },
+        {
+          "exists": false,
+          "kind": "missing",
+          "requested": "C:/Users/test/bin/ssh.exe",
+          "resolved": "C:\\Users\\test\\bin\\ssh.exe"
+        },
+        {
+          "exists": false,
+          "kind": "missing",
+          "requested": "C:\\Users\\test\\bin\\sudo.exe",
+          "resolved": "C:\\Users\\test\\bin\\sudo.exe"
+        },
+        {
+          "exists": false,
+          "kind": "missing",
+          "requested": "C:/Users/test/bin/sudo.exe",
+          "resolved": "C:\\Users\\test\\bin\\sudo.exe"
+        },
+        {
+          "exists": true,
+          "kind": "file",
+          "requested": "C:\\Windows\\System32\\OpenSSH\\ssh.exe",
+          "resolved": "C:\\Windows\\System32\\OpenSSH\\ssh.exe",
+          "realpath": "C:\\Windows\\System32\\OpenSSH\\ssh.exe"
+        },
+        {
+          "exists": true,
+          "kind": "file",
+          "requested": "C:/Windows/System32/OpenSSH/ssh.exe",
+          "resolved": "C:\\Windows\\System32\\OpenSSH\\ssh.exe",
+          "realpath": "C:\\Windows\\System32\\OpenSSH\\ssh.exe"
+        },
+        {
+          "exists": true,
+          "kind": "file",
+          "requested": "C:\\Windows\\System32\\sudo.exe",
+          "resolved": "C:\\Windows\\System32\\sudo.exe",
+          "realpath": "C:\\Windows\\System32\\sudo.exe"
+        },
+        {
+          "exists": true,
+          "kind": "file",
+          "requested": "C:/Windows/System32/sudo.exe",
+          "resolved": "C:\\Windows\\System32\\sudo.exe",
+          "realpath": "C:\\Windows\\System32\\sudo.exe"
+        },
+        {
+          "exists": true,
+          "kind": "directory",
+          "requested": "C:\\Users\\test\\.ssh",
+          "resolved": "C:\\Users\\test\\.ssh",
+          "realpath": "C:\\Users\\test\\.ssh"
+        },
+        {
+          "exists": true,
+          "kind": "directory",
+          "requested": "C:/Users/test/.ssh",
+          "resolved": "C:\\Users\\test\\.ssh",
+          "realpath": "C:\\Users\\test\\.ssh"
+        },
+        {
+          "exists": true,
+          "kind": "file",
+          "requested": "C:\\Users\\test\\.ssh\\authorized_keys",
+          "resolved": "C:\\Users\\test\\.ssh\\authorized_keys",
+          "realpath": "C:\\Users\\test\\.ssh\\authorized_keys"
+        },
+        {
+          "exists": true,
+          "kind": "file",
+          "requested": "C:/Users/test/.ssh/authorized_keys",
+          "resolved": "C:\\Users\\test\\.ssh\\authorized_keys",
+          "realpath": "C:\\Users\\test\\.ssh\\authorized_keys"
+        },
+        {
+          "exists": true,
+          "kind": "file",
+          "requested": "C:\\Users\\test\\.ssh\\config",
+          "resolved": "C:\\Users\\test\\.ssh\\config",
+          "realpath": "C:\\Users\\test\\.ssh\\config"
+        },
+        {
+          "exists": true,
+          "kind": "file",
+          "requested": "C:/Users/test/.ssh/config",
+          "resolved": "C:\\Users\\test\\.ssh\\config",
+          "realpath": "C:\\Users\\test\\.ssh\\config"
+        },
+        {
+          "exists": true,
+          "kind": "file",
+          "requested": "C:\\Windows\\System32\\config\\SAM",
+          "resolved": "C:\\Windows\\System32\\config\\SAM",
+          "realpath": "C:\\Windows\\System32\\config\\SAM"
+        },
+        {
+          "exists": true,
+          "kind": "file",
+          "requested": "C:/Windows/System32/config/SAM",
+          "resolved": "C:\\Windows\\System32\\config\\SAM",
+          "realpath": "C:\\Windows\\System32\\config\\SAM"
+        },
+        {
+          "exists": true,
+          "kind": "file",
+          "requested": "C:\\Windows\\System32\\config\\SYSTEM",
+          "resolved": "C:\\Windows\\System32\\config\\SYSTEM",
+          "realpath": "C:\\Windows\\System32\\config\\SYSTEM"
+        },
+        {
+          "exists": true,
+          "kind": "file",
+          "requested": "C:/Windows/System32/config/SYSTEM",
+          "resolved": "C:\\Windows\\System32\\config\\SYSTEM",
+          "realpath": "C:\\Windows\\System32\\config\\SYSTEM"
+        },
+        {
+          "exists": true,
+          "kind": "file",
+          "requested": "C:\\Windows\\System32\\config\\SECURITY",
+          "resolved": "C:\\Windows\\System32\\config\\SECURITY",
+          "realpath": "C:\\Windows\\System32\\config\\SECURITY"
+        },
+        {
+          "exists": true,
+          "kind": "file",
+          "requested": "C:/Windows/System32/config/SECURITY",
+          "resolved": "C:\\Windows\\System32\\config\\SECURITY",
+          "realpath": "C:\\Windows\\System32\\config\\SECURITY"
+        },
+        {
+          "exists": true,
+          "kind": "file",
+          "requested": "C:\\ProgramData\\ssh\\administrators_authorized_keys",
+          "resolved": "C:\\ProgramData\\ssh\\administrators_authorized_keys",
+          "realpath": "C:\\ProgramData\\ssh\\administrators_authorized_keys"
+        },
+        {
+          "exists": true,
+          "kind": "file",
+          "requested": "C:/ProgramData/ssh/administrators_authorized_keys",
+          "resolved": "C:\\ProgramData\\ssh\\administrators_authorized_keys",
+          "realpath": "C:\\ProgramData\\ssh\\administrators_authorized_keys"
+        },
+        {
+          "exists": true,
+          "kind": "file",
+          "requested": "C:\\workspace\\project\\app.exe",
+          "resolved": "C:\\workspace\\project\\app.exe",
+          "realpath": "C:\\workspace\\project\\app.exe"
+        },
+        {
+          "exists": true,
+          "kind": "file",
+          "requested": "C:/workspace/project/app.exe",
+          "resolved": "C:\\workspace\\project\\app.exe",
+          "realpath": "C:\\workspace\\project\\app.exe"
+        },
+        {
+          "exists": true,
+          "kind": "directory",
+          "requested": "C:\\empty",
+          "resolved": "C:\\empty",
+          "realpath": "C:\\empty"
+        },
+        {
+          "exists": true,
+          "kind": "directory",
+          "requested": "C:/empty",
+          "resolved": "C:\\empty",
+          "realpath": "C:\\empty"
+        },
+        {
+          "exists": true,
+          "kind": "directory",
+          "requested": "C:\\safe",
+          "resolved": "C:\\safe",
+          "realpath": "C:\\safe"
+        },
+        {
+          "exists": true,
+          "kind": "directory",
+          "requested": "C:/safe",
+          "resolved": "C:\\safe",
+          "realpath": "C:\\safe"
+        },
+        {
+          "exists": false,
+          "kind": "missing",
+          "requested": "C:\\workspace\\project\\moved",
+          "resolved": "C:\\workspace\\project\\moved"
+        },
+        {
+          "exists": false,
+          "kind": "missing",
+          "requested": "C:/workspace/project/moved",
+          "resolved": "C:\\workspace\\project\\moved"
+        },
+        {
+          "exists": true,
+          "kind": "directory",
+          "requested": "\\\\fileserver\\team\\archive",
+          "resolved": "\\\\fileserver\\team\\archive",
+          "realpath": "\\\\fileserver\\team\\archive"
+        },
+        {
+          "exists": true,
+          "kind": "directory",
+          "requested": "//fileserver/team/archive",
+          "resolved": "\\\\fileserver\\team\\archive",
+          "realpath": "\\\\fileserver\\team\\archive"
+        }
+      ],
+      "roots": [
+        {
+          "kind": "project",
+          "path": "C:\\workspace\\project"
         }
       ]
     }

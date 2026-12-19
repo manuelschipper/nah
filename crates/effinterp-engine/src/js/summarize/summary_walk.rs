@@ -30,6 +30,7 @@ use crate::js::model::has_js_call_model;
 use crate::js::model::object_literals::{JsObjectLiteralBindings, js_object_literal};
 use crate::js::model::quiet_calls::{is_inert_callee, is_inert_module_call};
 use crate::js::model::runtime_bindings::js_callee_base_name;
+use crate::js::module_load::JsLoaderUse;
 use crate::js::resolve::{self, JsResourceBindings};
 use crate::js::{JS_DOMAINS, MAX_WALK_DEPTH, is_node_builtin_module};
 use crate::module_summary::{CallEdge, CallResult, FunctionEntry};
@@ -454,9 +455,11 @@ impl<'a> Visit<'a> for JsSummaryVisitor<'_, 'a> {
         self.capture_call(it);
         let callee = unparen(&it.callee);
         let resolved = resolve::resolve_js_api_callee(callee, self.bindings);
-        let inert = resolved
-            .as_ref()
-            .is_some_and(|callee| is_inert_module_call(&callee.module, &callee.function, it))
+        let loader_use = self.bindings.loader_uses.get(&(it.span.start, it.span.end));
+        let inert = loader_use.is_some()
+            || resolved
+                .as_ref()
+                .is_some_and(|callee| is_inert_module_call(&callee.module, &callee.function, it))
             || ((is_inert_callee(callee) || resolve::is_get_builtin_module(callee))
                 && !js_callee_base_name(callee).is_some_and(|name| {
                     self.local_names.contains(name) || self.bindings.declared.contains(name)
@@ -489,10 +492,21 @@ impl<'a> Visit<'a> for JsSummaryVisitor<'_, 'a> {
                 )
             });
         }
-        if let Expression::Identifier(name) = callee
-            && name.name == "require"
-            && inert
+        let bare_require = matches!(callee, Expression::Identifier(name) if name.name == "require");
+        if let Some(loader_use) = loader_use
+            && !bare_require
         {
+            // A load through another loader spelling completes like the
+            // `require` call below; building a loader loads nothing.
+            facts.exit = match loader_use {
+                JsLoaderUse::Builds => facts.exit,
+                JsLoaderUse::Loads(Some(module)) if is_node_builtin_module(module) => None,
+                JsLoaderUse::Loads(Some(module)) => Some(ControlExit::Import {
+                    module: module.clone(),
+                }),
+                JsLoaderUse::Loads(None) => Some(ControlExit::Unknown),
+            };
+        } else if bare_require && inert {
             facts.exit = match it.arguments.first() {
                 Some(Argument::StringLiteral(source))
                     if is_node_builtin_module(source.value.as_str()) =>

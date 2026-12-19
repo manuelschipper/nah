@@ -15,6 +15,7 @@ use crate::commands::{
     GuardChange, GuardEntry, GuardTarget, RuntimeEntry, RuntimeHookStatus, apply_guard_changes,
     entry_settings, guard_entries, runtime_entries, set_runtime_configured,
 };
+use crate::guard_presets::{GuardPreset, guard_presets};
 use crate::managed_mode::{machine_mode, refresh_machine_mode};
 use crate::nap::{ActiveNap, NapMode};
 use crate::records::{DecisionRecord, FailureSummary, LogSummary};
@@ -250,6 +251,10 @@ pub(crate) struct App {
     pub(crate) help_open: bool,
     /// Overlays the log screen with the summary of the whole retained log.
     pub(crate) summary_open: bool,
+    /// Overlays the guards screen with the additive intent presets picker.
+    pub(crate) presets_open: bool,
+    /// Selected preset row in the intent presets overlay.
+    pub(crate) preset_index: usize,
     pub(crate) confirmation: Option<Confirmation>,
     pub(crate) message: Option<Message>,
     /// The mode-dependent legacy import warning, when one exists.
@@ -338,6 +343,8 @@ impl App {
             operator_program: operator_program(&mode),
             help_open: false,
             summary_open: false,
+            presets_open: false,
+            preset_index: 0,
             confirmation: None,
             message,
             import_notice,
@@ -503,8 +510,107 @@ impl App {
         (on, rules.len())
     }
 
+    /// How many rules are off under the staged settings (regardless of any
+    /// active nap), and how many rules are in the catalog.
+    pub(crate) fn rules_off(&self) -> (usize, usize) {
+        let settings = self.staged_settings();
+        let mut off = 0;
+        let mut total = 0;
+        for entry in &self.guards {
+            if let GuardTarget::Rule { rule } = &entry.target {
+                total += 1;
+                if !is_on(&settings, rule) {
+                    off += 1;
+                }
+            }
+        }
+        (off, total)
+    }
+
     pub(crate) fn open_summary(&mut self) {
         self.summary_open = true;
+    }
+
+    pub(crate) fn open_presets(&mut self) {
+        self.presets_open = true;
+        self.dialog_scroll = 0;
+        self.message = None;
+    }
+
+    pub(crate) fn close_presets(&mut self) {
+        self.presets_open = false;
+    }
+
+    pub(crate) fn move_preset_selection(&mut self, down: bool) {
+        let len = guard_presets().len();
+        if len == 0 {
+            self.preset_index = 0;
+        } else if down {
+            self.preset_index = (self.preset_index + 1).min(len - 1);
+        } else {
+            self.preset_index = self.preset_index.saturating_sub(1);
+        }
+        self.dialog_scroll = 0;
+        self.message = None;
+    }
+
+    pub(crate) fn selected_preset(&self) -> Option<&'static GuardPreset> {
+        guard_presets().get(self.preset_index)
+    }
+
+    /// How many of `preset`'s rules are on, as staged, and how many it holds.
+    pub(crate) fn preset_rules_on(&self, preset: &GuardPreset) -> (usize, usize) {
+        let settings = self.staged_settings();
+        let on = preset
+            .rules
+            .iter()
+            .filter(|member| is_on(&settings, &member.rule))
+            .count();
+        (on, preset.rules.len())
+    }
+
+    /// Whether `rule` has a staged switch in the pending batch.
+    pub(crate) fn is_rule_pending(&self, rule: &str) -> bool {
+        self.pending.iter().any(|pending| pending.rule == rule)
+    }
+
+    /// Whether any rule in `preset` has a staged switch in the pending batch.
+    pub(crate) fn preset_has_pending(&self, preset: &GuardPreset) -> bool {
+        preset
+            .rules
+            .iter()
+            .any(|member| self.is_rule_pending(&member.rule))
+    }
+
+    /// Stages every currently-off rule of the selected intent preset on.
+    /// Additive: never clears other staged changes and never turns a rule off.
+    pub(crate) fn stage_selected_preset(&mut self) {
+        if let Some(preset) = self.selected_preset() {
+            self.stage_preset(preset);
+        }
+    }
+
+    /// Stages every currently-off rule of `preset` on without turning any rule
+    /// off.
+    pub(crate) fn stage_preset(&mut self, preset: &GuardPreset) {
+        let mut added = 0usize;
+        for member in &preset.rules {
+            if !self.rule_on(&member.rule) {
+                self.stage_change(member.rule.clone(), true);
+                added += 1;
+            }
+        }
+        match added {
+            0 => self.info(format!(
+                "preset {} is already on ({} rule(s))",
+                preset.id,
+                preset.rules.len()
+            )),
+            staged => self.info(format!(
+                "preset {} staged: {staged} rule(s) added; Esc then Enter to apply",
+                preset.id
+            )),
+        }
     }
 
     /// The log summary's rows with their counts, a row with none left
@@ -1108,7 +1214,6 @@ impl App {
                 status: Ok(RuntimeHookStatus::WiringCurrent),
                 previous_programs: vec![],
                 managed: None,
-                coverage_notice: None,
                 last_managed_decision: None,
                 user_wiring_ignored: None,
             }],
@@ -1172,6 +1277,8 @@ impl App {
             operator_program: None,
             help_open: false,
             summary_open: false,
+            presets_open: false,
+            preset_index: 0,
             confirmation: None,
             message: None,
             import_notice: None,

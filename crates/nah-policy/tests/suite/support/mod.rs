@@ -200,6 +200,7 @@ pub(crate) fn guard_matches(
                     .unwrap_or_else(|| panic!("{rule} has no part {nth}"))
                     .0,
                 reason: None,
+                finding: None,
             })
             .collect(),
         ..Default::default()
@@ -215,7 +216,7 @@ fn graph(resources: Vec<EffectResource>, facts: Vec<EffectFact>) -> EffectGraph 
             kind: InvocationKind::Native,
             identity: Knowledge::Unknown,
             input: None,
-            hidden_characters: false,
+            hidden_characters: Vec::new(),
             cwd: Knowledge::Unknown,
             payload_group: Knowledge::Unknown,
             visibility_ordinal: Knowledge::Unknown,

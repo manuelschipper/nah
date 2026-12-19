@@ -12,12 +12,14 @@ use crate::models::common::{
     unrecognized_arguments_boundary,
 };
 use crate::models::{CommandModel, InvocationCtx};
+use crate::process_paths::names_stdin_descriptor;
 use crate::value::unresolved_resource;
 use crate::word::{Word, WordPart};
 
 use super::http_transfer::{
-    declare_full_network_coverage, http_transfer_endpoint_expr, names_stdout, record_http_transfer,
-    url_basename,
+    SentArguments, authentication_header_kind, certifiable_https_url,
+    declare_full_network_coverage, host_environment_header, http_transfer_endpoint_expr,
+    names_stdout, plain_literal_header, record_http_transfer, url_basename,
 };
 use super::network_endpoint::parse_network_endpoint_operand;
 
@@ -94,20 +96,21 @@ fn at_file_read(
     value: &Word,
     option: &OptionSpec,
 ) {
-    let urlencode = matches!(option.name, "--data-urlencode" | "--url-query");
+    let urlencode = option_effects::at_input_grammar(option.name)
+        == Some(option_effects::AtInputGrammar::UrlEncoded);
     let head = value.literal_prefix();
     // The name=content form takes precedence over name@file for URL encoding.
     if option.name == "--url-query" && head.starts_with('+') || urlencode && head.contains('=') {
         return;
     }
-    let marker = if urlencode {
-        head.find('@').unwrap_or(head.len())
+    let selects_later = if urlencode {
+        !head.contains('@')
     } else {
-        0
+        head.is_empty()
     };
-    if head.as_bytes().get(marker) == Some(&b'@') {
-        option_effects::at_input(builder, ctx, model_node, index, value, marker + 1);
-    } else if value.as_literal().is_none() && marker >= head.len() {
+    if let Some(offset) = option_effects::at_input_offset(option.name, head) {
+        option_effects::at_input(builder, ctx, model_node, index, value, offset);
+    } else if value.as_literal().is_none() && selects_later {
         option_boundary(
             builder,
             ctx,
@@ -175,8 +178,117 @@ fn upload_flags(scanned: CurlArgs<'_>) -> impl Iterator<Item = &CurlFlag> {
         .filter(|flag| flag.option.name == "--upload-file")
 }
 
+/// `-T -` and `-T .` upload curl's standard input, as does a path that
+/// opens it.
 fn upload_uses_stdin(value: &Word) -> bool {
-    matches!(value.as_literal(), Some("-" | "."))
+    value
+        .as_literal()
+        .is_some_and(|file| file == "." || curl_file_is_stdin(file))
+}
+
+/// A file name curl reads its standard input through: the `-` its manual
+/// gives for stdin, or a path of descriptor 0 that every host curl runs on
+/// has (`/dev/stdin`, `/dev/fd/0`), which curl opens like any file. The
+/// `/proc` spellings are left to the builder's process-path reading, since
+/// `curl_flow_info` sees only words, not the host.
+pub(super) fn curl_file_is_stdin(file: &str) -> bool {
+    file == "-" || names_stdin_descriptor(file, false)
+}
+
+/// The file a literal `--data-urlencode` or `--url-query` value names after
+/// its `@` marker. A `=` anywhere makes the rest inline content, and
+/// `--url-query` sends a value that starts with `+` as it is.
+fn urlencoded_file<'a>(option: &OptionSpec, value: &'a str) -> Option<&'a str> {
+    if option.name == "--url-query" && value.starts_with('+') || value.contains('=') {
+        return None;
+    }
+    value.split_once('@').map(|(_, file)| file)
+}
+
+/// Whether this option sends the bytes of curl's standard input with the
+/// request, by the file marker curl's manual gives each option: `@-` for
+/// `--data`, `--data-ascii`, `--data-binary`, `--json` and `--header`;
+/// `@-` or `name@-` for `--data-urlencode` and `--url-query`; an `@-` or
+/// `<-` part of `--form`. `--data-raw` and `--form-string` read no file.
+fn option_sends_stdin(flag: &CurlFlag) -> bool {
+    let Some(value) = flag.value.as_ref().and_then(Word::as_literal) else {
+        return false;
+    };
+    match flag.option.name {
+        "--data" | "--data-binary" | "--data-ascii" | "--json" | "--header" => {
+            value.strip_prefix('@').is_some_and(curl_file_is_stdin)
+        }
+        "--data-urlencode" | "--url-query" => {
+            urlencoded_file(flag.option, value).is_some_and(curl_file_is_stdin)
+        }
+        "--form" => form_input::form_uses_stdin(value),
+        _ => false,
+    }
+}
+
+/// Whether this option reads curl's standard input, as request bytes
+/// (`option_sends_stdin`) or as other program input, by the file name its
+/// value gives in curl's manual: `-T -` or `-T .`; `-K -`; `-b -`; `@-`
+/// for `--proxy-header`, `--write-out` and `--url`; `name@-` for
+/// `--variable`; `ecl:@-` for `--ech`; and a `--form` part's headers file
+/// (`;headers=@/dev/stdin`), which curl only opens, so `-` there is a file.
+/// Options curl reads only for a transfer count when `transfer` is set; the
+/// others curl reads while parsing argv, before a display option ends it.
+fn option_reads_stdin(flag: &CurlFlag, transfer: bool) -> bool {
+    let Some(value) = flag.value.as_ref().and_then(Word::as_literal) else {
+        return false;
+    };
+    let at_stdin = |offset: usize| {
+        value
+            .get(offset..)
+            .and_then(|rest| rest.strip_prefix('@'))
+            .is_some_and(curl_file_is_stdin)
+    };
+    match flag.option.name {
+        "--upload-file" | "--cookie" if !transfer => false,
+        "--upload-file" => flag.value.as_ref().is_some_and(upload_uses_stdin),
+        "--cookie" | "--config" => curl_file_is_stdin(value),
+        "--proxy-header" | "--write-out" | "--url" => at_stdin(0),
+        "--variable" => value
+            .find(['@', '='])
+            .is_some_and(|marker| value.as_bytes()[marker] == b'@' && at_stdin(marker)),
+        "--ech" => {
+            value
+                .get(..4)
+                .is_some_and(|head| head.eq_ignore_ascii_case("ecl:"))
+                && at_stdin(4)
+        }
+        "--form" => {
+            form_input::form_headers_use_stdin(value)
+                || transfer && form_input::form_uses_stdin(value)
+        }
+        _ => option_sends_stdin(flag),
+    }
+}
+
+/// Whether curl reads its standard input as program input in this
+/// invocation: an option above, or a URL-list operand (`curl @-`).
+fn curl_reads_stdin(scanned: CurlArgs<'_>, transfer: bool) -> bool {
+    scanned
+        .flags
+        .iter()
+        .any(|flag| option_reads_stdin(flag, transfer))
+        || scanned.operands.iter().any(|(_, word)| {
+            word.as_literal()
+                .and_then(|value| value.strip_prefix('@'))
+                .is_some_and(curl_file_is_stdin)
+        })
+}
+
+/// Whether the last `--write-out` reads its format from standard input
+/// (`-w @-`): curl prints that text, its variables replaced, after the
+/// transfer.
+fn write_out_reads_stdin(scanned: CurlArgs<'_>) -> bool {
+    scanned
+        .last("--write-out")
+        .and_then(|flag| flag.value.as_ref()?.as_literal())
+        .and_then(|value| value.strip_prefix('@'))
+        .is_some_and(curl_file_is_stdin)
 }
 
 fn remote_output(scanned: CurlArgs<'_>, output: Option<&CurlFlag>, url_index: u32) -> bool {
@@ -336,6 +448,9 @@ fn curl_output_parent(path: &Word) -> Option<Word> {
 pub(crate) struct CurlFlowInfo {
     pub(crate) assurance: effinterp_proto::CausalAssurance,
     pub(crate) stdin_upload: bool,
+    /// `-w @-` prints the format curl read from its standard input, with
+    /// the assurance of that route.
+    pub(crate) stdin_printed: Option<effinterp_proto::CausalAssurance>,
     pub(crate) body_read_arguments: Vec<u32>,
     pub(crate) body_value_arguments: Vec<u32>,
     pub(crate) header_arguments: Vec<u32>,
@@ -354,6 +469,9 @@ pub(crate) struct CurlFlowInfo {
     /// filesystem. Their reads carry the bytes a network response otherwise
     /// would.
     pub(crate) local_file_arguments: Vec<u32>,
+    /// The words whose own text the request sends
+    /// (`request_sent_arguments`).
+    pub(crate) sent_arguments: SentArguments,
     pub(crate) transfers: Vec<CurlFlowTransfer>,
     pub(crate) trace: Option<CurlTrace>,
 }
@@ -415,8 +533,27 @@ fn trace_destination(scan: CurlArgs<'_>) -> Result<Option<(u32, CurlTraceOutput)
     Ok(Some((index, output)))
 }
 
-fn trace_inputs(scan: CurlArgs<'_>, stdin_upload: bool) -> Option<CurlTrace> {
+fn trace_inputs(
+    scan: CurlArgs<'_>,
+    sent_arguments: &[u32],
+    stdin_upload: bool,
+) -> Option<CurlTrace> {
     let (_, output) = trace_destination(scan).ok()??;
+    Some(CurlTrace {
+        output,
+        arguments: sent_arguments.to_vec(),
+        stdin_upload,
+    })
+}
+
+/// The words whose own text the request sends: a URL's path, query or
+/// userinfo, and the inline values of header, body, form, query, cookie,
+/// user and bearer options. A value expanded into one leaves with the
+/// request. An option that names a file (`-d @file`, `-F name=<file`)
+/// sends that file, not its own text; a URL's fragment, userinfo another
+/// option replaces, and a bearer token another option or an
+/// `Authorization` header replaces are not sent.
+fn request_sent_arguments(scan: CurlArgs<'_>) -> SentArguments {
     let bearer = scan
         .flags
         .iter()
@@ -430,61 +567,73 @@ fn trace_inputs(scan: CurlArgs<'_>, stdin_upload: bool) -> Option<CurlTrace> {
             .is_some_and(|name| name.eq_ignore_ascii_case("authorization"))
     });
     let replaces_url_auth = custom_auth || scan.has(&["--user", "--oauth2-bearer"]);
-    let arguments = scan
+    let mut sent = SentArguments::default();
+    for (index, word) in scan
         .operands
         .iter()
         .map(|(index, word)| (*index, *word))
         .chain(scan.values_of(&["--url"]))
-        .filter_map(|(index, word)| trace_url(word, replaces_url_auth).then_some(index))
-        .chain(scan.flags.iter().filter_map(|flag| {
-            let value = flag.value.as_ref()?;
-            let index = flag.value_index?;
-            let prefix = value.literal_prefix();
-            // For options that can select a file, follow the inline forms
-            // whose request data comes from the argument itself.
-            let inline = match flag.option.name {
-                "--header" | "--data" | "--data-binary" | "--data-ascii" | "--json" => {
-                    !prefix.is_empty() && !prefix.starts_with('@')
-                }
-                "--cookie" | "--form-string" => prefix.contains('='),
-                "--data-urlencode" => {
-                    prefix.contains('=')
-                        || value.as_literal().is_some_and(|text| !text.contains('@'))
-                }
-                "--form" => value
-                    .as_literal()
-                    .and_then(|text| text.split_once('='))
-                    .is_some_and(|(_, content)| {
-                        !content.trim_start().starts_with(['@', '<', '(']) && !content.contains(';')
-                    }),
-                "--oauth2-bearer" => !custom_auth && bearer == Some(index),
-                "--data-raw" | "--user" | "--user-agent" | "--referer" => true,
-                _ => false,
-            };
-            inline.then_some(index)
-        }))
-        .collect();
-    Some(CurlTrace {
-        output,
-        arguments,
-        stdin_upload,
-    })
+    {
+        if sent_url(word, replaces_url_auth) {
+            sent.push_url(index, word);
+        }
+    }
+    sent.whole.extend(scan.flags.iter().filter_map(|flag| {
+        let value = flag.value.as_ref()?;
+        let index = flag.value_index?;
+        let prefix = value.literal_prefix();
+        // Text the analysis does not know (a variable the call may have
+        // changed) may be inline data, so it counts unless the known
+        // part already selects a file.
+        let unknown = value.as_literal().is_none();
+        // For options that can select a file, follow the inline forms
+        // whose request data comes from the argument itself.
+        let inline = match flag.option.name {
+            // A header is sent once its name is known. A wholly computed
+            // header (`-H "$h"`) may be the request's authentication,
+            // which nothing here can establish.
+            "--header" => !prefix.is_empty() && !prefix.starts_with('@'),
+            "--data" | "--data-binary" | "--data-ascii" | "--json" => {
+                (unknown || !prefix.is_empty()) && !prefix.starts_with('@')
+            }
+            "--cookie" | "--form-string" => prefix.contains('=') || unknown,
+            // `--url-query` reads `--data-urlencode`'s forms, after a
+            // `+` that only turns its encoding off.
+            "--data-urlencode" | "--url-query" => {
+                let prefix = prefix.strip_prefix('+').unwrap_or(prefix);
+                prefix.contains('=')
+                    || value.as_literal().is_some_and(|text| !text.contains('@'))
+                    || unknown && !prefix.contains('@')
+            }
+            // Inline content is sent whatever `;type=` or other field
+            // parameters follow it.
+            "--form" => match prefix.split_once('=') {
+                Some((_, content)) => !content.trim_start().starts_with(['@', '<', '(']),
+                None => unknown,
+            },
+            "--oauth2-bearer" => !custom_auth && bearer == Some(index),
+            "--data-raw" | "--user" | "--user-agent" | "--referer" => true,
+            _ => false,
+        };
+        inline.then_some(index)
+    }));
+    sent.normalize();
+    sent
 }
 
-fn trace_url(word: &Word, replaces_url_auth: bool) -> bool {
-    let Some((scheme, rest)) = word
-        .as_literal()
-        .filter(|url| !url.contains('#'))
-        .and_then(|url| url.split_once("://"))
-    else {
-        return false;
-    };
-    // The producer covers the whole argument. A fragment or overridden
-    // userinfo cannot establish which part of the word carried the value.
-    (scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"))
+/// Whether curl sends a URL word's text to its server: an `http` or
+/// `https` URL, or one without a scheme, which curl sends over HTTP, unless
+/// another option replaces the userinfo it spells. Which of its bytes leave
+/// is `SentArguments::push_url`'s.
+fn sent_url(word: &Word, replaces_url_auth: bool) -> bool {
+    // A URL whose end the analysis does not know is read up to that point.
+    let known = word.as_literal().unwrap_or(word.literal_prefix());
+    let (scheme, rest) = known.split_once("://").unwrap_or(("http", known));
+    !rest.is_empty()
+        && (scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"))
         && !(replaces_url_auth
             && rest
-                .split(['/', '?'])
+                .split(['/', '?', '#'])
                 .next()
                 .is_some_and(|authority| authority.contains('@')))
 }
@@ -511,19 +660,7 @@ pub(crate) fn curl_flow_info(words: &[Word]) -> CurlFlowInfo {
         .collect::<Vec<_>>();
     body_read_arguments.sort_unstable();
     body_read_arguments.dedup();
-    let stdin_upload = scanned.flags.iter().any(|flag| {
-        let value = flag.value.as_ref().and_then(Word::as_literal);
-        match flag.option.name {
-            "--data" | "--data-binary" | "--data-ascii" | "--json" | "--header" => {
-                value == Some("@-")
-            }
-            "--data-urlencode" | "--url-query" => value.is_some_and(|value| {
-                !value.starts_with('+') && !value.contains('=') && value.ends_with("@-")
-            }),
-            "--form" => value.is_some_and(form_input::form_uses_stdin),
-            _ => false,
-        }
-    });
+    let stdin_upload = scanned.flags.iter().any(option_sends_stdin);
     let transfers = if invocation.display {
         Vec::new()
     } else {
@@ -645,6 +782,7 @@ pub(crate) fn curl_flow_info(words: &[Word]) -> CurlFlowInfo {
             local_file_arguments.extend(flag.value_index);
         }
     }
+    let sent_arguments = request_sent_arguments(value_scanned);
     // This proof covers one request with one body source and one destination.
     // Other accepted options still need an audit of their byte-routing semantics.
     let audited = invocation.issues.is_empty()
@@ -695,11 +833,9 @@ pub(crate) fn curl_flow_info(words: &[Word]) -> CurlFlowInfo {
         && scanned.flags.iter().all(|flag| match flag.option.name {
             "--silent" | "--show-error" | "--fail" | "--location" | "--insecure"
             | "--remote-name" => true,
-            "--data" | "--data-binary" | "--data-ascii" | "--json" => flag
-                .value
-                .as_ref()
-                .and_then(Word::as_literal)
-                .is_some_and(|value| !stdin_upload || value == "@-"),
+            // Whichever of these and `-H @-` reads stdin first sends it.
+            "--data" | "--data-binary" | "--data-ascii" | "--json" | "--data-urlencode"
+            | "--url-query" => flag.value.as_ref().and_then(Word::as_literal).is_some(),
             "--form" => flag
                 .value
                 .as_ref()
@@ -719,17 +855,18 @@ pub(crate) fn curl_flow_info(words: &[Word]) -> CurlFlowInfo {
                                     && files
                                         .split(',')
                                         .all(|file| !file.is_empty() && file.trim() == file)
-                                    && (!files.split(',').any(|file| file == "-")
-                                        || files == "-" && value.starts_with('@'))
+                                    && (!files.split(',').any(curl_file_is_stdin)
+                                        || curl_file_is_stdin(files))
                             })
                 }),
-            // curl sends each line of a header file as a request header.
+            // curl sends each line of a header file, or of its standard
+            // input, as a request header.
             "--header" => flag
                 .value
                 .as_ref()
                 .and_then(Word::as_literal)
                 .and_then(|value| value.strip_prefix('@'))
-                .is_some_and(|file| !file.is_empty() && file != "-"),
+                .is_some_and(|file| !file.is_empty()),
             "--upload-file" | "--output" | "--url" => flag
                 .value
                 .as_ref()
@@ -737,6 +874,25 @@ pub(crate) fn curl_flow_info(words: &[Word]) -> CurlFlowInfo {
                 .is_some_and(|value| !value.is_empty()),
             _ => false,
         });
+    // The printed format is all of stdin only when nothing else reads it
+    // first and the scan understood every argument.
+    let stdin_printed = write_out_reads_stdin(scanned).then(|| {
+        let shared = stdin_upload
+            || transfers.iter().any(|transfer| transfer.upload_stdin)
+            || scanned.flags.iter().any(|flag| {
+                matches!(flag.option.name, "--config" | "--cookie")
+                    && flag
+                        .value
+                        .as_ref()
+                        .and_then(Word::as_literal)
+                        .is_some_and(curl_file_is_stdin)
+            });
+        if shared || !invocation.issues.is_empty() || !invocation.unknown_flags.is_empty() {
+            effinterp_proto::CausalAssurance::Conservative
+        } else {
+            effinterp_proto::CausalAssurance::Exact
+        }
+    });
     CurlFlowInfo {
         assurance: if audited {
             effinterp_proto::CausalAssurance::Exact
@@ -744,6 +900,7 @@ pub(crate) fn curl_flow_info(words: &[Word]) -> CurlFlowInfo {
             effinterp_proto::CausalAssurance::Conservative
         },
         stdin_upload,
+        stdin_printed,
         body_read_arguments,
         body_value_arguments: value_scanned
             .values_of(CURL_UPLOAD_FLAGS)
@@ -761,29 +918,25 @@ pub(crate) fn curl_flow_info(words: &[Word]) -> CurlFlowInfo {
         local_file_arguments,
         trace: trace_inputs(
             value_scanned,
+            &sent_arguments.whole,
             stdin_upload || transfers.iter().any(|transfer| transfer.upload_stdin),
         ),
+        sent_arguments,
         transfers,
     }
 }
 
 /// A single HTTPS request whose only computed input is its authentication
 /// header. Explicit options that may reroute, log or copy the header leave
-/// the use uncertified.
-fn authentication_header(scanned: CurlArgs<'_>, url: &Word) -> Option<(u32, &'static str)> {
-    let url = url.as_literal()?;
-    let (scheme, rest) = url.split_once("://")?;
-    let authority = rest.split(['/', '?', '#']).next()?;
-    if !scheme.eq_ignore_ascii_case("https")
-        || authority.is_empty()
-        || authority
-            .rsplit_once(':')
-            .is_some_and(|(_, port)| port.parse::<u16>() != Ok(443))
-        || !authority
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':'))
-        || url.contains(['{', '}', '[', ']', '\\', '\r', '\n'])
-    {
+/// the use uncertified. `expanded` gives the header word an argument held
+/// before a host environment value was expanded into it
+/// (`host_environment_header`), which counts as computed.
+fn authentication_header(
+    scanned: CurlArgs<'_>,
+    url: &Word,
+    expanded: impl Fn(u32, &str) -> Option<Word>,
+) -> Option<(u32, &'static str)> {
+    if !certifiable_https_url(url.as_literal()?) {
         return None;
     }
     let mut authentication = None;
@@ -795,14 +948,13 @@ fn authentication_header(scanned: CurlArgs<'_>, url: &Word) -> Option<(u32, &'st
             "--silent" | "--show-error" | "--fail" | "--compressed" | "--head" => {}
             "--location" => follows_redirects = flag.enabled,
             "--header" => {
-                let value = value?;
-                if let Some(literal) = literal {
-                    let (name, _) = literal.split_once(':')?;
-                    if name.eq_ignore_ascii_case("host")
-                        || name.is_empty()
-                        || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
-                        || literal.contains(['\r', '\n'])
-                    {
+                let expanded = flag
+                    .value_index
+                    .zip(literal)
+                    .and_then(|(index, text)| expanded(index, text));
+                let value = expanded.as_ref().or(value)?;
+                if let Some(literal) = value.as_literal() {
+                    if !plain_literal_header(literal) {
                         return None;
                     }
                     continue;
@@ -825,42 +977,6 @@ fn authentication_header(scanned: CurlArgs<'_>, url: &Word) -> Option<(u32, &'st
     authentication.filter(|(_, kind)| !follows_redirects || matches!(*kind, "bearer" | "token"))
 }
 
-fn authentication_header_kind(value: &Word) -> Option<&'static str> {
-    let prefix = match value.parts.as_slice() {
-        [WordPart::Union(alternatives)] => {
-            // A conditional assignment may leave the credential absent. Each
-            // possible expansion must still select the same header.
-            let (first, rest) = alternatives.split_first()?;
-            let kind = authentication_header_kind(first)?;
-            return rest
-                .iter()
-                .all(|word| authentication_header_kind(word) == Some(kind))
-                .then_some(kind);
-        }
-        [WordPart::Literal(prefix)]
-        | [
-            WordPart::Literal(prefix),
-            WordPart::Env(_) | WordPart::Unknown | WordPart::Value(_),
-        ] => prefix,
-        _ => return None,
-    };
-    if prefix.contains(['\r', '\n']) {
-        return None;
-    }
-    let (name, contents) = prefix.split_once(':')?;
-    let scheme = contents.trim_start();
-    if name.eq_ignore_ascii_case("authorization") && scheme.eq_ignore_ascii_case("bearer ") {
-        Some("bearer")
-    } else if name.eq_ignore_ascii_case("authorization") && scheme.eq_ignore_ascii_case("token ") {
-        // GitHub's own scheme for the same token.
-        Some("token")
-    } else if name.eq_ignore_ascii_case("x-amz-security-token") && contents.trim().is_empty() {
-        Some("aws_session_token")
-    } else {
-        None
-    }
-}
-
 impl CommandModel for Curl {
     fn domains(&self) -> &'static [&'static str] {
         &[
@@ -881,6 +997,31 @@ impl CommandModel for Curl {
         &["curl", "curlie"]
     }
 
+    /// The file an `@FILE` value reads, as `-d @/dev/stdin` reads standard
+    /// input: the file part names a descriptor when it is a descriptor path.
+    fn descriptor_operands(&self, argv: &[Word]) -> Vec<(u32, Word)> {
+        let invocation = options::scan(argv);
+        let all = invocation.all();
+        let flags = all
+            .flags
+            .iter()
+            .filter_map(|flag| Some((flag.value_index?, flag.option.name, flag.value.as_ref()?)));
+        let operands = all
+            .operands
+            .iter()
+            .map(|&(index, value)| (index, "--url", value));
+        flags
+            .chain(operands)
+            .filter_map(|(index, option, value)| {
+                let offset = option_effects::at_input_offset(option, value.literal_prefix())?;
+                Some((
+                    index,
+                    crate::models::args::strip_literal_prefix(value, offset),
+                ))
+            })
+            .collect()
+    }
+
     fn apply(&self, builder: &mut PlanBuilder, ctx: &InvocationCtx, model_node: ProvenanceRef) {
         let invocation = options::scan(ctx.argv);
         let all = invocation.all();
@@ -890,8 +1031,8 @@ impl CommandModel for Curl {
         }
         default_config_read(builder, ctx, model_node, invocation.default_config_disabled);
         for &(index, value) in all.operands {
-            if value.literal_prefix().starts_with('@') {
-                option_effects::at_input(builder, ctx, model_node, index, value, 1);
+            if let Some(offset) = option_effects::at_input_offset("--url", value.literal_prefix()) {
+                option_effects::at_input(builder, ctx, model_node, index, value, offset);
                 option_boundary(
                     builder,
                     ctx,
@@ -908,7 +1049,7 @@ impl CommandModel for Curl {
                 if flag.option.name == "--config"
                     && let (Some(index), Some(value)) = (flag.value_index, flag.value.as_ref())
                 {
-                    if value.as_literal() != Some("-") {
+                    if !value.as_literal().is_some_and(curl_file_is_stdin) {
                         operand_effect(
                             builder,
                             ctx,
@@ -951,6 +1092,11 @@ impl CommandModel for Curl {
                 option_effect(builder, ctx, model_node, all, flag);
             }
             emit_trace(builder, ctx, model_node, all);
+        }
+        // A file redirected onto curl's standard input is then its program
+        // input, as the file the option could name instead would be.
+        if curl_reads_stdin(all, !invocation.display) {
+            builder.note_stdin_consumed();
         }
         fs_full_no_spawn(builder);
         declare_full_network_coverage(builder);
@@ -1032,7 +1178,7 @@ impl Curl {
 
         let mut stdin_cookie = false;
         for (index, value) in scanned.values_of(&["--cookie"]) {
-            if value.as_literal() == Some("-") {
+            if value.as_literal().is_some_and(curl_file_is_stdin) {
                 stdin_cookie = true;
             } else if value
                 .as_literal()
@@ -1071,7 +1217,7 @@ impl Curl {
             {
                 continue;
             }
-            if is_config && value.as_literal() == Some("-") {
+            if is_config && value.as_literal().is_some_and(curl_file_is_stdin) {
                 stdin_config = true;
             } else {
                 let read = operand_effect(
@@ -1434,7 +1580,9 @@ impl Curl {
             }
         }
         if let [(.., url)] = urls.as_slice()
-            && let Some((index, kind)) = authentication_header(scanned, url)
+            && let Some((index, kind)) = authentication_header(scanned, url, |index, value| {
+                host_environment_header(builder, ctx, index, value)
+            })
         {
             request_attrs.insert(
                 "authentication_argument".into(),

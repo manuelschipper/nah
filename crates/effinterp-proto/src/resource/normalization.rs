@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use serde::Serialize;
 
 use super::{
@@ -44,8 +46,15 @@ pub(super) fn normalize_resource_context(
                 },
         } if !fragment => ResourceExpr::Pattern {
             pattern: crate::ResourcePattern::FsPath {
-                glob: crate::glob::normalize_glob(&pattern),
+                glob: crate::glob::normalize_glob(&pattern, platform),
                 narrowing: directories_only(&pattern, narrowing),
+            },
+        },
+        ResourceExpr::Pattern {
+            pattern: crate::ResourcePattern::EnvironmentVariable { name_glob },
+        } => ResourceExpr::Pattern {
+            pattern: crate::ResourcePattern::EnvironmentVariable {
+                name_glob: canonical_environment_name(&name_glob, platform).into_owned(),
             },
         },
         ResourceExpr::Property { base, name } => ResourceExpr::Property {
@@ -285,7 +294,25 @@ pub(crate) fn normalize_identity(
             database: nonempty(database),
             schema: nonempty(schema),
         },
+        ResourceIdentity::EnvironmentVariable { name } => ResourceIdentity::EnvironmentVariable {
+            name: canonical_environment_name(&name, platform).into_owned(),
+        },
         other => other,
+    }
+}
+
+/// The one spelling of an environment variable name on `platform`. Windows
+/// keeps one variable per name whatever its case (`%userprofile%` reads
+/// `USERPROFILE`), so its names are spelled in upper case, as Python's
+/// `os.environ` spells them there; every other host compares names exactly.
+///
+/// Unsupported: a POSIX container realm under a Windows host, whose
+/// variables are case-sensitive, is still read with Windows names.
+pub fn canonical_environment_name(name: &str, platform: PathPlatform) -> Cow<'_, str> {
+    if platform == PathPlatform::Windows && name.bytes().any(|byte| byte.is_ascii_lowercase()) {
+        Cow::Owned(name.to_ascii_uppercase())
+    } else {
+        Cow::Borrowed(name)
     }
 }
 

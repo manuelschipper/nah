@@ -23,7 +23,7 @@ pub(super) fn registry_ownership_dispatch(
     ctx: &InvocationCtx,
     node: ProvenanceRef,
 ) -> bool {
-    let command = dispatch_program_name(&ctx.argv[0]).unwrap_or("");
+    let command = dispatch_program_name(&ctx.argv[0], ctx.os_dialect(builder)).unwrap_or("");
     if !matches!(command, "npm" | "cargo" | "gem" | "yarn" | "pnpm") {
         return false;
     }

@@ -8,27 +8,45 @@ use effinterp_proto::{
 };
 use effinterp_trace::causal_path_in_graph_with;
 
-use crate::query::{ByteFlowAssurance, ByteFlowEdgeKind, Refusal, Truth};
+use crate::query::{ByteFlowAssurance, ByteFlowEdgeKind, Refusal, Selector, Truth};
 
 use super::Evaluator;
 
-/// Byte-flow reach by source occurrence and traversal.
+/// Byte-flow reach by source occurrence and traversal. An avoided selector
+/// is keyed by its address in the query under evaluation, so
+/// `Evaluator::evaluate_in` drops those entries before the next query.
 pub(super) type ByteFlowReaches<'a> = BTreeMap<
-    (&'a OccurrenceId, ByteFlowAssurance, Vec<ByteFlowEdgeKind>),
+    (
+        &'a OccurrenceId,
+        ByteFlowAssurance,
+        Vec<ByteFlowEdgeKind>,
+        Option<*const Selector>,
+    ),
     std::rc::Rc<BTreeSet<&'a OccurrenceId>>,
 >;
 
 impl<'a> Evaluator<'a> {
-    /// A byte-flow path prefers a proved route to any route with unknown evidence.
+    /// A byte-flow path prefers a proved route to any route with unknown
+    /// evidence. Neither passes through an interaction `avoiding` matches
+    /// between its endpoints; one it may match leaves the route unknown.
     pub(super) fn byte_flow_path(
         &self,
         from: &OccurrenceId,
         to: &OccurrenceId,
         assurance: ByteFlowAssurance,
         edges: &[ByteFlowEdgeKind],
+        avoiding: Option<&Selector>,
     ) -> Result<Option<(Vec<OccurrenceId>, Truth)>, Refusal> {
         let (Some(source), Some(destination)) = (self.nodes.get(from), self.nodes.get(to)) else {
             return Ok(None);
+        };
+        let open = |node: &OccurrenceNode| -> Result<Truth, Refusal> {
+            if node.id == source.id || node.id == destination.id {
+                return Ok(Truth::True);
+            }
+            avoiding.map_or(Ok(Truth::True), |avoiding| {
+                Ok(self.avoided_occurrence(node, avoiding)?.not())
+            })
         };
         if let Some(route) = causal_path_in_graph_with(
             &self.nodes,
@@ -39,7 +57,7 @@ impl<'a> Evaluator<'a> {
                 matches!(
                     self.byte_occurrence(node, source, destination),
                     Ok(Truth::True)
-                )
+                ) && matches!(open(node), Ok(Truth::True))
             },
             |edge| {
                 matches!(
@@ -59,7 +77,7 @@ impl<'a> Evaluator<'a> {
                 !matches!(
                     self.byte_occurrence(node, source, destination),
                     Ok(Truth::False)
-                )
+                ) && !matches!(open(node), Ok(Truth::False))
             },
             |edge| {
                 !matches!(
@@ -77,6 +95,7 @@ impl<'a> Evaluator<'a> {
                 return Ok(None);
             };
             truth = truth.and(|| self.byte_occurrence(node, source, destination))?;
+            truth = truth.and(|| open(node))?;
         }
         for pair in route.windows(2) {
             truth = truth.and(|| {
@@ -93,14 +112,21 @@ impl<'a> Evaluator<'a> {
     /// [`Self::launch_stdin_edge`]). A byte route needs such a chain, so a destination outside
     /// this set is never searched; one search per source then serves every
     /// destination. Like the route search it narrows, it costs no steps: a
-    /// step is charged for each destination it reaches instead.
+    /// step is charged for each destination it reaches instead. An
+    /// interaction `avoiding` surely matches is reached but never passed.
     pub(super) fn byte_flow_reach(
         &self,
         from: &'a OccurrenceId,
         assurance: ByteFlowAssurance,
         edges: &[ByteFlowEdgeKind],
+        avoiding: Option<&Selector>,
     ) -> std::rc::Rc<BTreeSet<&'a OccurrenceId>> {
-        let key = (from, assurance, edges.to_vec());
+        let key = (
+            from,
+            assurance,
+            edges.to_vec(),
+            avoiding.map(std::ptr::from_ref),
+        );
         if let Some(reached) = self.byte_reaches.borrow().get(&key) {
             return reached.clone();
         }
@@ -120,7 +146,10 @@ impl<'a> Evaluator<'a> {
                 }
                 // From the other realm only the launched command's stdin is
                 // followed onward, to the code it runs from it.
-                let onward = node.realm == source.realm || stdin_code_occurrence(node);
+                let onward = (node.realm == source.realm || stdin_code_occurrence(node))
+                    && avoiding.is_none_or(|avoiding| {
+                        !matches!(self.avoided_occurrence(node, avoiding), Ok(Truth::True))
+                    });
                 if reached.insert(&edge.to) && onward {
                     pending.push(&edge.to);
                 }
@@ -129,6 +158,31 @@ impl<'a> Evaluator<'a> {
         let reached = std::rc::Rc::new(reached);
         self.byte_reaches.borrow_mut().insert(key, reached.clone());
         reached
+    }
+
+    /// Whether a route's occurrence is an interaction the traversal avoids.
+    fn avoided_occurrence(
+        &self,
+        node: &OccurrenceNode,
+        avoiding: &Selector,
+    ) -> Result<Truth, Refusal> {
+        let OccurrenceKind::ResourceInteraction {
+            operation,
+            resource,
+            attributes,
+            ..
+        } = &node.occurrence
+        else {
+            return Ok(Truth::False);
+        };
+        self.match_selector(
+            avoiding,
+            self.occurrence_target(node, operation, resource, attributes),
+            node.execution,
+            node.execution
+                .and_then(|execution| self.bindings.get(&execution)),
+            self.interaction_effect_id(node),
+        )
     }
 
     fn byte_occurrence(
@@ -140,12 +194,13 @@ impl<'a> Evaluator<'a> {
         // Only the destination may lie in another realm, with the stdin
         // that carries code to it, and only a launch argument or launch
         // stdin edge leads there (`byte_edge_kind`).
-        if node.realm != source.realm
-            && node.id != destination.id
-            && !(node.realm == destination.realm
-                && stdin_code_occurrence(node)
-                && stdin_code_occurrence(destination))
-        {
+        if !byte_occurrence_realm_allowed(
+            node.realm == source.realm,
+            node.id == destination.id,
+            node.realm == destination.realm,
+            stdin_code_occurrence(node),
+            stdin_code_occurrence(destination),
+        ) {
             return Ok(Truth::False);
         }
         self.byte_flow_route_condition(
@@ -199,40 +254,23 @@ impl<'a> Evaluator<'a> {
         edges: &[ByteFlowEdgeKind],
     ) -> Truth {
         let realm = |id| self.nodes.get(id).map(|node| &node.realm);
-        if realm(&edge.from) != realm(&edge.to)
-            && !self.launch_argument_edge(edge)
-            && !self.launch_stdin_edge(edge)
-        {
-            return Truth::False;
-        }
-        match edge.reason {
-            CausalReason::ValueDependency if edges.contains(&ByteFlowEdgeKind::ValueDependency) => {
-                match assurance {
-                    ByteFlowAssurance::Exact => (edge.assurance == CausalAssurance::Exact).into(),
-                    ByteFlowAssurance::Conservative => Truth::True,
-                }
-            }
-            CausalReason::ResourceTransfer
-                if edges.contains(&ByteFlowEdgeKind::ContentPreservingTransfer) =>
-            {
-                Truth::True
-            }
-            CausalReason::Alias if edges.contains(&ByteFlowEdgeKind::Alias) => {
-                (edge.assurance == CausalAssurance::Exact).into()
-            }
-            CausalReason::ResourceTransition
-                if edges.contains(&ByteFlowEdgeKind::StateTransition) =>
-            {
-                self.resource_transition_carries_state(edge).into()
-            }
-            CausalReason::ValueDependency
-            | CausalReason::ResourceTransfer
-            | CausalReason::Alias
-            | CausalReason::ResourceTransition
-            | CausalReason::ControlDependency
-            | CausalReason::Launch
-            | CausalReason::Containment => Truth::False,
-        }
+        let same_realm = realm(&edge.from) == realm(&edge.to);
+        let launch_argument = !same_realm && self.launch_argument_edge(edge);
+        let launch_stdin = !same_realm && !launch_argument && self.launch_stdin_edge(edge);
+        let transition_carries_state = edge.reason == CausalReason::ResourceTransition
+            && edges.contains(&ByteFlowEdgeKind::StateTransition)
+            && self.resource_transition_carries_state(edge);
+        byte_edge_kind_core(
+            same_realm,
+            launch_argument,
+            launch_stdin,
+            edge.reason,
+            edge.assurance,
+            assurance,
+            edges,
+            transition_carries_state,
+        )
+        .into()
     }
 
     /// A launcher's own argument that the command it starts in another realm
@@ -312,3 +350,63 @@ fn occurrence_attribute<'a>(node: &'a OccurrenceNode, name: &str) -> Option<&'a 
         _ => None,
     }
 }
+
+/// Pure realm boundary rule for occurrences along a byte-flow route.
+const fn byte_occurrence_realm_allowed(
+    same_as_source_realm: bool,
+    is_destination: bool,
+    same_as_destination_realm: bool,
+    node_is_stdin_code: bool,
+    dest_is_stdin_code: bool,
+) -> bool {
+    same_as_source_realm
+        || is_destination
+        || (same_as_destination_realm && node_is_stdin_code && dest_is_stdin_code)
+}
+
+/// Pure edge-kind, realm-crossing, and assurance gating rule for byte-flow
+/// traversal.
+#[allow(clippy::too_many_arguments)]
+fn byte_edge_kind_core(
+    same_realm: bool,
+    launch_argument: bool,
+    launch_stdin: bool,
+    reason: CausalReason,
+    edge_assurance: CausalAssurance,
+    requested_assurance: ByteFlowAssurance,
+    edges: &[ByteFlowEdgeKind],
+    transition_carries_state: bool,
+) -> bool {
+    if !same_realm && !launch_argument && !launch_stdin {
+        return false;
+    }
+    match reason {
+        CausalReason::ValueDependency if edges.contains(&ByteFlowEdgeKind::ValueDependency) => {
+            match requested_assurance {
+                ByteFlowAssurance::Exact => edge_assurance == CausalAssurance::Exact,
+                ByteFlowAssurance::Conservative => true,
+            }
+        }
+        CausalReason::ResourceTransfer
+            if edges.contains(&ByteFlowEdgeKind::ContentPreservingTransfer) =>
+        {
+            true
+        }
+        CausalReason::Alias if edges.contains(&ByteFlowEdgeKind::Alias) => {
+            edge_assurance == CausalAssurance::Exact
+        }
+        CausalReason::ResourceTransition if edges.contains(&ByteFlowEdgeKind::StateTransition) => {
+            transition_carries_state
+        }
+        CausalReason::ValueDependency
+        | CausalReason::ResourceTransfer
+        | CausalReason::Alias
+        | CausalReason::ResourceTransition
+        | CausalReason::ControlDependency
+        | CausalReason::Launch
+        | CausalReason::Containment => false,
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs;

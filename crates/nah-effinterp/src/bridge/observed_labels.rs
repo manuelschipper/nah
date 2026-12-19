@@ -163,11 +163,18 @@ impl ObservedLabels<'_> {
     /// The staging selections that take only environment files Git already
     /// holds, each with those files: a `git add`, commit or stash selection
     /// that takes at least one file labelled `EnvironmentSecret`, where
-    /// every such file is one the `HEAD` commit holds
-    /// (`ObservationValue::CommittedFiles`) and no earlier step of the call
-    /// writes or deletes. Staging, committing or stashing a change to such a
-    /// file stores it where its earlier content already is. What the file
-    /// holds is not read for this. A call that also prints Git contents
+    /// every such file is one the `HEAD` commit holds, whose working copy
+    /// the observer read and found to add no literal credential assignment
+    /// to that commit (`worktree_credential_free` of
+    /// `ObservationValue::CommittedFiles`), and that no earlier step of the
+    /// call writes or deletes. A stash also saves the index, so a stash
+    /// selection further needs the file's index entry proven the same way
+    /// (`index_credential_free`) and no earlier Git step of the call that
+    /// may change the index. Staging, committing or stashing such a change
+    /// stores settings where the file's earlier content already is; a new
+    /// or rotated credential in an earlier call's edit (`OPENAI_API_KEY=` in
+    /// a tracked `.env`, then `git commit -am`) gets no excuse, nor does a
+    /// file whose change was not read. A call that also prints Git contents
     /// (`git add -A && git diff --cached`, `git stash && git stash show -p`)
     /// or holds a Git step Nah does not read gets none: what such a step
     /// shows after the call's own staging is not observed, and it may print
@@ -178,12 +185,16 @@ impl ObservedLabels<'_> {
         use super::git_content_selection::{may_precede, staging_changes};
         use super::shell_order::shell_effects_spelled_in_order;
         use super::startup_sources::file_mutation;
-        let Some(committed) = self
+        let Some((worktree_credential_free, index_credential_free)) = self
             .observation
             .facts()
             .iter()
             .find_map(|fact| match fact.value() {
-                ObservationValue::CommittedFiles { paths } => Some(paths),
+                ObservationValue::CommittedFiles {
+                    worktree_credential_free,
+                    index_credential_free,
+                    ..
+                } => Some((worktree_credential_free, index_credential_free)),
                 _ => None,
             })
         else {
@@ -247,7 +258,7 @@ impl ObservedLabels<'_> {
                 }) {
                     return None;
                 }
-                let (described, _) = staging_changes(plan, effect);
+                let (described, _) = staging_changes(plan, effect, self.view.authority().platform());
                 // Any earlier step that may change what the path holds,
                 // also one the staging changes do not describe, such as the
                 // hard link of `ln -f .env.local .env`.
@@ -267,9 +278,28 @@ impl ObservedLabels<'_> {
                     .filter(|(_, labels)| labels.contains(&Sensitivity::EnvironmentSecret))
                     .map(|(path, _)| path)
                     .collect::<Vec<_>>();
+                // A stash saves the index beside the working copy. The
+                // observed index is the one before the call, so an earlier
+                // Git step that may write it (`git add .env && git stash`)
+                // leaves what the stash saves unproven.
+                let stash = effect.attributes.get("stash")
+                    == Some(&effinterp_proto::AttrValue::Bool(true));
+                let index_changed_first = plan.effects.iter().any(|other| {
+                    (other.operation.as_str() == "git.index_write"
+                        || stages_git_add_selection(other))
+                        && may_precede(plan, effect, Some(other.execution.0))
+                });
+                let proven = |free: &BTreeSet<_>, path: &str| {
+                    free.iter()
+                        .any(|held: &nah_proto::ctx::AbsolutePath| held.as_str() == path)
+                };
+                if stash && index_changed_first {
+                    return None;
+                }
                 (!environment.is_empty()
                     && environment.iter().all(|path| {
-                        committed.iter().any(|held| held.as_str() == path)
+                        proven(worktree_credential_free, path)
+                            && (!stash || proven(index_credential_free, path))
                             && !changed_first(path)
                             && !described
                                 .iter()
@@ -357,11 +387,16 @@ impl ObservedLabels<'_> {
             return None;
         }
         let (described, others) = if stages_git_add_selection(effect) {
-            staging_changes(plan, effect)
+            staging_changes(plan, effect, self.view.authority().platform())
         } else {
             (Vec::new(), earlier_changes(plan, effect))
         };
-        let paths = observed_paths(plan, self.observation, effect)?;
+        let paths = observed_paths(
+            plan,
+            self.observation,
+            effect,
+            self.view.authority().platform(),
+        )?;
         if !others.iter().all(|change| {
             ordered_intent(plan, change, effect)
                 || change_leaves_add_candidates(plan, change, Some(paths))
@@ -369,9 +404,13 @@ impl ObservedLabels<'_> {
             return None;
         }
         let platform = self.view.authority().platform();
-        let observed_content = super::git_content_selection::selection_in(plan, effect)
-            .filter(|(_, selection)| selection.kind.takes_worktree_files())
-            .and_then(|_| file_content_labels(self.observation));
+        let observed_content = super::git_content_selection::selection_in(
+            plan,
+            effect,
+            self.view.authority().platform(),
+        )
+        .filter(|(_, selection)| selection.kind.takes_worktree_files())
+        .and_then(|_| file_content_labels(self.observation));
         Some(
             paths
                 .iter()
@@ -526,6 +565,29 @@ impl ObservedLabels<'_> {
         {
             labels.insert(label);
         }
+    }
+
+    /// Read the labels of one filesystem alternative, using its selection
+    /// labels for a pattern and its path labels for a concrete entry.
+    fn filesystem_selection_labels(
+        &self,
+        effect: &effinterp_proto::EffectId,
+        selection: &effinterp_proto::ResourceExpr,
+        label_selection: effinterp_matcher::LabelSelection,
+    ) -> Option<BTreeSet<effinterp_matcher::LabelId>> {
+        let (bound, _) = crate::observation_request::observation_bound(selection)?;
+        if matches!(selection, effinterp_proto::ResourceExpr::Concrete { .. }) {
+            return self.path_labels(effect, &bound, label_selection);
+        }
+        let (_, _, recorded) = self
+            .selections
+            .iter()
+            .find(|(owner, recorded, _)| owner == effect && recorded == selection)?;
+        let mut labels = recorded.clone();
+        if label_selection == effinterp_matcher::LabelSelection::ResourceOrAncestorDirectory {
+            labels.extend(self.enclosing_directory_labels(&bound, true));
+        }
+        Some(labels)
     }
 
     /// Record the labels `effect` resolved for a pattern or subtree selection.
@@ -720,6 +782,7 @@ impl effinterp_matcher::LabelProvider for ObservedLabels<'_> {
                                     nah_proto::labels::Sensitivity::EnvironmentSecret,
                                     nah_proto::labels::Sensitivity::CredentialSecret,
                                     nah_proto::labels::Sensitivity::KeyMaterial,
+                                    nah_proto::labels::Sensitivity::NahSigningKey,
                                     nah_proto::labels::Sensitivity::OtherSensitive,
                                 ])
                                 .contains(label)
@@ -782,7 +845,7 @@ impl effinterp_matcher::LabelProvider for ObservedLabels<'_> {
         observation: &effinterp_matcher::ObservationBinding,
         resource: effinterp_matcher::SelectionLabelResource<'_>,
     ) -> effinterp_matcher::LabelStatus {
-        use effinterp_matcher::{LabelSelection, LabelStatus, SelectionTarget};
+        use effinterp_matcher::{LabelStatus, SelectionTarget};
         if observation.0 != nah_proto::labels::LABEL_OBSERVATION {
             return LabelStatus::Unknown;
         }
@@ -791,40 +854,28 @@ impl effinterp_matcher::LabelProvider for ObservedLabels<'_> {
             SelectionTarget::Filesystem(_) if resource.effect.is_none() => None,
             SelectionTarget::Filesystem(selection) => {
                 let effect = resource.effect.expect("an effect's own selection");
-                if let Some((_, _, recorded)) = self
-                    .selections
-                    .iter()
-                    .find(|(owner, recorded, _)| owner == effect && recorded == selection)
-                {
-                    // A pattern or subtree selects what lies within the
-                    // directory that bounds it.
-                    let mut labels = recorded.clone();
-                    if resource.selection == LabelSelection::ResourceOrAncestorDirectory
-                        && let Some((bound, _)) =
-                            crate::observation_request::observation_bound(selection)
-                    {
-                        labels.extend(self.enclosing_directory_labels(&bound, true));
+                if let Some(members) = crate::observation_request::finite_members(selection) {
+                    let mut labels = BTreeSet::new();
+                    let mut complete = true;
+                    for member in members {
+                        if let Some(found) =
+                            self.filesystem_selection_labels(effect, member, resource.selection)
+                        {
+                            labels.extend(found);
+                        } else {
+                            complete = false;
+                        }
                     }
-                    Some(labels)
-                } else {
-                    // A finite union selects exactly one member, so it
-                    // carries every label a member might, and is known only
-                    // when every member is.
-                    crate::observation_request::finite_members(selection).and_then(|members| {
-                        members
-                            .iter()
-                            .try_fold(BTreeSet::new(), |mut labels, member| {
-                                let (path, _) =
-                                    crate::observation_request::observation_bound(member)?;
-                                labels.extend(self.path_labels(
-                                    effect,
-                                    &path,
-                                    resource.selection,
-                                )?);
-                                Some(labels)
-                            })
-                    })
+                    let labels: Vec<_> = labels.into_iter().collect();
+                    return if complete {
+                        LabelStatus::Known(labels)
+                    } else if labels.is_empty() {
+                        LabelStatus::Unknown
+                    } else {
+                        LabelStatus::Partial(labels)
+                    };
                 }
+                self.filesystem_selection_labels(effect, selection, resource.selection)
             }
             // The catalog classifies the stated tree path without observing
             // a host file, as the bridge classifies a Git read's contents.

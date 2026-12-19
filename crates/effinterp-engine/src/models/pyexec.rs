@@ -19,8 +19,9 @@ use effinterp_proto::{
 
 use crate::builder::PlanBuilder;
 use crate::models::common::{
-    RuntimeSourceLanguage, RuntimeSourceOutcome, arg_node, boundary, code_execution, opaque_source,
-    operand_effect, runtime_searched_source, runtime_selected_source, runtime_unobserved_input,
+    RuntimeSourceLanguage, RuntimeSourceOutcome, arg_node, boundary, code_execution,
+    executed_file_read, opaque_source, operand_effect, runtime_searched_source,
+    runtime_selected_source, runtime_unobserved_input,
 };
 use crate::models::registry::launcher::{LauncherBoundary, LauncherInvocation, ipython_option};
 use crate::models::{InvocationCtx, source_refusal_detail};
@@ -1220,30 +1221,39 @@ pub(crate) fn python_module_candidate_roles(
             if !builder.is_host_realm()
                 || nest.source_resolution_disabled.get()
                 || search_roots.len() as u64 > nest.limits.max_resolved_source_files
-                || !nest
-                    .budget
-                    .try_charge_steps(search_roots.len() as u64 * 512)
             {
                 return None;
             }
-            let resolver = nest.resolver?;
+            let mut stems = Vec::new();
             for root in search_roots {
                 for stem in [
                     python_search_path(root, &format!("{module}/__init__")),
                     python_search_path(root, &module),
                 ] {
-                    let (namespace, path) = crate::paths::join_source_path(runtime_cwd, &stem)?;
-                    if nest.budget.timed_out()
-                        || !resolver.python_native_candidates_absent(crate::SourceRequest {
-                            path: &path,
-                            namespace,
-                            purpose: crate::SourcePurpose::InvocationInput,
-                            requester_language: None,
-                        })
-                    {
-                        return None;
-                    }
+                    stems.push(crate::paths::join_source_path(runtime_cwd, &stem)?);
                 }
+            }
+            // The resolver answers from the host's directories, never from
+            // the walk's writes, so its answer holds for every launch: a loop
+            // that starts the interpreter once per member lists each stem once.
+            stems.retain(|stem| !nest.python_imports.native_candidates_absent(stem));
+            if !stems.is_empty() && !nest.budget.try_charge_steps(stems.len() as u64 * 256) {
+                return None;
+            }
+            for (namespace, path) in stems {
+                let resolver = nest.resolver?;
+                if nest.budget.timed_out()
+                    || !resolver.python_native_candidates_absent(crate::SourceRequest {
+                        path: &path,
+                        namespace,
+                        purpose: crate::SourcePurpose::InvocationInput,
+                        requester_language: None,
+                    })
+                {
+                    return None;
+                }
+                nest.python_imports
+                    .record_native_candidates_absent(namespace, path);
             }
             Vec::new()
         }
@@ -1647,6 +1657,21 @@ fn nest_local_module(
                         python_module_gap(builder, ctx, module, ExecutionInputReason::Ambiguous),
                     ));
                 }
+                // A native extension may win here, but a source file this
+                // call writes may be the one that runs.
+                let sources =
+                    python_candidates_with_suffixes(std::slice::from_ref(&root), component, &[])
+                        .into_iter()
+                        .filter_map(|(path, _)| {
+                            crate::paths::join_source_path(ctx.runtime_cwd, &path)
+                        })
+                        .collect::<Vec<_>>();
+                if ctx
+                    .nest
+                    .record_possible_written_modules(builder, &sources, &input)
+                {
+                    break;
+                }
                 namespaces.roots.push(python_search_path(&root, component));
                 continue;
             };
@@ -1658,6 +1683,7 @@ fn nest_local_module(
                 })
                 .unzip();
             let mut package = false;
+            let searched = candidates.clone();
             let (candidate, _) = ctx.nest.resolve_execution_search_with(
                 builder,
                 candidates,
@@ -1676,6 +1702,20 @@ fn nest_local_module(
                 },
                 |_, path, input| gaps.push((path.to_string(), input)),
             );
+            if matches!(
+                candidate,
+                SourceResolution::Unavailable | SourceResolution::Refused(_)
+            ) {
+                // The search stopped short of a winner; a candidate this call
+                // writes may still be the module that runs, and one written on
+                // every path leaves no later root a chance.
+                if ctx
+                    .nest
+                    .record_possible_written_modules(builder, &searched, &input)
+                {
+                    break;
+                }
+            }
             match candidate {
                 SourceResolution::Unavailable => {
                     namespaces.roots.push(python_search_path(&root, component));
@@ -1732,7 +1772,17 @@ fn nest_local_module(
                         analyzed_main |= final_component;
                         continue;
                     }
-                    _ => unreachable!(),
+                    // The search above keeps only winners; a stopped search
+                    // that got here stays unmodeled rather than crashing.
+                    SourceResolution::Unavailable | SourceResolution::Refused(_) => {
+                        crate::exec::unmodeled(
+                            builder,
+                            model_node,
+                            &format!("no Python module source selected for {module:?}"),
+                        );
+                        analyzed_main |= final_component;
+                        continue;
+                    }
                 };
                 if !origin.ends_with(".py") {
                     ctx.nest.record_unsupported_source(builder, &origin);
@@ -1868,6 +1918,7 @@ fn module_command(module: &str) -> Option<&'static str> {
     match module {
         // `django/__main__.py` runs `management.execute_from_command_line()`.
         "django" => Some("django-admin"),
+        "keyring" => Some("keyring"),
         "pip" => Some("pip"),
         "twine" => Some("twine"),
         "uv" => Some("uv"),
@@ -1948,77 +1999,75 @@ fn nest_script(
         "file",
         controls.program_attributes(),
     );
-    operand_effect(
+    executed_file_read(
         builder,
         ctx,
         model_node,
         index as u32,
         script,
-        "filesystem.read",
         BTreeMap::new(),
     );
-    let resolved = ctx
-        .script_operand_path(script)
-        .map_or(SourceResolution::Unavailable, |path| {
-            ctx.resolve_source_operand(builder, &path, SourcePurpose::LaunchedScript)
-        });
-    match resolved {
-        SourceResolution::Source {
-            origin: path,
-            mut source,
-        } => {
-            if controls.skip_first_line {
-                // CPython keeps the newline to preserve source line numbers.
-                let start = source.find('\n').unwrap_or(source.len());
-                source.drain(..start);
+    ctx.for_launched_script_source(
+        builder,
+        ctx.script_operand_path(script).as_deref(),
+        |builder, resolved| match resolved {
+            SourceResolution::Source {
+                origin: path,
+                mut source,
+            } => {
+                if controls.skip_first_line {
+                    // CPython keeps the newline to preserve source line numbers.
+                    let start = source.find('\n').unwrap_or(source.len());
+                    source.drain(..start);
+                }
+                if controls.unknown_code_selector.is_none() && reviewed_runtime {
+                    python_base64_struct_import_inputs(
+                        builder,
+                        ctx,
+                        model_node,
+                        &source,
+                        controls,
+                        Some(&crate::paths::parent_dir(&path)),
+                    );
+                }
+                let arg = arg_node(builder, ctx, index as u32);
+                let launch_root = crate::paths::parent_dir(&path);
+                nest_python_program(ctx, controls, reviewed_runtime, Some(&launch_root), || {
+                    ctx.nest_script_subject(
+                        builder,
+                        Subject::Source {
+                            dialect: None,
+                            language: "python".into(),
+                            source,
+                            cwd: ctx.cwd.map(str::to_string),
+                            context: Default::default(),
+                        },
+                        &[model_node, arg],
+                        path,
+                        index,
+                    )
+                });
             }
-            if controls.unknown_code_selector.is_none() && reviewed_runtime {
-                python_base64_struct_import_inputs(
-                    builder,
-                    ctx,
-                    model_node,
-                    &source,
-                    controls,
-                    Some(&crate::paths::parent_dir(&path)),
-                );
+            SourceResolution::Refused(refusal) => {
+                if let Some(detail) =
+                    source_refusal_detail(builder, refusal, "python script source unavailable")
+                {
+                    opaque_source(builder, model_node, &detail);
+                    unobserved_entry_script(builder, ctx, model_node, index, script);
+                }
             }
-            let arg = arg_node(builder, ctx, index as u32);
-            let launch_root = crate::paths::parent_dir(&path);
-            nest_python_program(ctx, controls, reviewed_runtime, Some(&launch_root), || {
-                ctx.nest_script_subject(
-                    builder,
-                    Subject::Source {
-                        dialect: None,
-                        language: "python".into(),
-                        source,
-                        cwd: ctx.cwd.map(str::to_string),
-                        context: Default::default(),
-                    },
-                    &[model_node, arg],
-                    path,
-                    index,
-                )
-            });
-        }
-        SourceResolution::Refused(refusal) => {
-            if let Some(detail) =
-                source_refusal_detail(builder, refusal, "python script source unavailable")
-            {
-                opaque_source(builder, model_node, &detail);
+            SourceResolution::UnsupportedEncoding => opaque_source(
+                builder,
+                model_node,
+                "python script source is not valid UTF-8",
+            ),
+            SourceResolution::AlreadySelected => (),
+            SourceResolution::Unavailable => {
+                opaque_source(builder, model_node, "python script source unavailable");
                 unobserved_entry_script(builder, ctx, model_node, index, script);
             }
-        }
-        SourceResolution::UnsupportedEncoding => opaque_source(
-            builder,
-            model_node,
-            "python script source is not valid UTF-8",
-        ),
-        SourceResolution::AlreadySelected => (),
-        SourceResolution::Unavailable => {
-            opaque_source(builder, model_node, "python script source unavailable");
-            unobserved_entry_script(builder, ctx, model_node, index, script);
-        }
-    }
+        },
+    );
 }
 
 /// A `manage.py` Nah cannot read is taken for Django's generated script,

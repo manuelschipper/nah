@@ -3,13 +3,12 @@
 //! alternatives, function definitions) and dispatches each to the walk that
 //! owns its construct, carrying the environment from one item to the next.
 
-use effinterp_proto::{
-    AttrValue, BoundaryClass, BoundaryReason, ByteSpan, CommandWalkCut, Condition, Effect,
-    ExecutionNodeRef, Modality, Operation, ResourceExpr,
-};
+use effinterp_proto::{BoundaryClass, BoundaryReason, ByteSpan, CommandWalkCut, Condition};
 use std::rc::Rc;
 
 use crate::builder::PlanBuilder;
+use crate::lang::process_growth::{ProcessGrowth, ProcessGrowthSource, state_process_growth};
+use crate::nesting_budget::{NESTING_BUDGET_STOP, NestingFrame};
 use crate::paths::process_identity_with_cwd;
 use crate::word::Word;
 
@@ -101,22 +100,22 @@ impl Shell<'_> {
         force_conditional: bool,
         walk_depth: u32,
     ) -> Option<(Termination, u32)> {
-        if walk_depth >= MAX_WALK_DEPTH {
-            // The frame bound is the same kind of stop as a nest the parser
-            // would not enter: the unread interior must not look like a
-            // finished plan. The default policy blocks on this refusal.
-            builder.note_nesting_limit();
-            if let Some(span) = parse::shell_items_span(items) {
-                self.opaque_boundary(
-                    builder,
-                    BoundaryReason::PARTIAL_ANALYSIS,
-                    BoundaryClass::Limit,
-                    "shell walk depth bound reached",
-                    span,
-                );
+        let admitted = if walk_depth >= MAX_WALK_DEPTH {
+            Err("shell walk depth bound reached")
+        } else {
+            self.nest
+                .budget
+                .nesting()
+                .enter(NestingFrame::Walk)
+                .ok_or(NESTING_BUDGET_STOP)
+        };
+        let _walk_frame = match admitted {
+            Ok(frame) => frame,
+            Err(detail) => {
+                self.record_nesting_stop(builder, parse::shell_items_span(items), detail);
+                return None;
             }
-            return None;
-        }
+        };
         let mut saturated_region_recorded = false;
         // Boxed: `walk_items` recurses once per nested group, so its frame
         // bounds nesting depth.
@@ -451,25 +450,19 @@ impl Shell<'_> {
                         continue;
                     }
                     let node = self.span_node(builder, *span);
-                    builder.effect(Effect {
-                        request_assurance: effinterp_proto::RequestAssurance::Conservative,
-                        id: Default::default(),
-                        operation: Operation::new("process.code_execution"),
-                        resource: ResourceExpr::Concrete {
-                            identity: process_identity_with_cwd(
+                    state_process_growth(
+                        builder,
+                        ProcessGrowth {
+                            process: process_identity_with_cwd(
                                 &[Word::literal("sh")],
                                 env.cwd_resource.clone(),
                             ),
+                            realm: effinterp_proto::ExecutionRealm::Host,
+                            source: ProcessGrowthSource::Loop,
+                            grows: false,
                         },
-                        attributes: [("source".to_string(), AttrValue::String("loop".to_string()))]
-                            .into_iter()
-                            .collect(),
-                        modality: Modality::May,
-                        realm: effinterp_proto::ExecutionRealm::Host,
-                        condition: None,
-                        execution: ExecutionNodeRef(0),
-                        provenance: vec![node],
-                    });
+                        vec![node],
+                    );
                 }
                 item @ ShellItem::Function { .. } => self.define_function(env, item),
                 ShellItem::CaseMatch { name, value, span } => {

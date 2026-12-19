@@ -91,8 +91,8 @@ pub(crate) fn pair_slots(
     bindings
 }
 
-/// What the change at `effects[effect_index]` left at its name, when that
-/// change is a link creation.
+/// What `effect`, the link creation at slot `effect_index` as the caller reads
+/// it, left at its name.
 ///
 /// A symbolic link records the target's spelling, resolved in the directory
 /// that owns the link. The `ln` model supplies its literal operand directly;
@@ -108,31 +108,33 @@ pub(crate) fn pair_slots(
 /// states: the plan made a link there, to somewhere it cannot name.
 /// `entry_named` names the `ln` destination as the effect at the given index
 /// names its entry, from what the host and the effects before it establish.
-pub(crate) fn created_alias_identity(
+/// The caller may supply the recorded effect or the same creation named at
+/// another place it may have landed. `creator_effect` keeps the entry in the
+/// realm where the command ran when `effect` is its projected host landing.
+pub(crate) fn created_alias_identity_of(
+    effect: &Effect,
+    creator_effect: &Effect,
     effects: &[Effect],
-    executions: &[ExecutionNode],
+    creator_execution: Option<&ExecutionNode>,
     transfer_bindings: &[TransferBinding],
     effect_index: usize,
     entry_named: &dyn Fn(&ResourceExpr, usize) -> Option<ResourceExpr>,
 ) -> Option<(Option<ResourceExpr>, Vec<ProvenanceRef>)> {
-    let effect = effects.get(effect_index)?;
     if effect.operation.as_str() != "filesystem.create" {
         return None;
     }
     let symbolic = effect.attributes.get("symlink") == Some(&AttrValue::Bool(true));
-    let ln_target = executions
-        .get(effect.execution.0 as usize)
-        .and_then(|execution| {
-            ln_target(effect, execution, &|spelled| {
-                entry_named(spelled, effect_index)
-            })
-        });
+    let stated_target = creator_execution.and_then(|execution| {
+        created_link_target(creator_effect, execution, &|spelled| {
+            entry_named(spelled, effect_index)
+        })
+    });
     let target = if symbolic {
-        let Some(target) = ln_target else {
+        let Some(target) = stated_target else {
             return Some((None, effect.provenance.clone()));
         };
         target
-    } else if let Some(target) = ln_target {
+    } else if let Some(target) = stated_target {
         target
     } else {
         let bindings = transfer_bindings
@@ -394,10 +396,10 @@ pub(crate) fn archived_symlink_source(
     None
 }
 
-/// The source named by an `ln` effect with a literal source and destination.
+/// The source named by a link creation with literal source and destination.
 /// A relative symlink source is resolved from the destination directory. An
 /// empty source names nothing: `ln` fails on it.
-pub fn ln_target(
+pub fn created_link_target(
     effect: &Effect,
     execution: &ExecutionNode,
     entry_named: &dyn Fn(&ResourceExpr) -> Option<ResourceExpr>,
@@ -408,7 +410,7 @@ pub fn ln_target(
     let Subject::Exec { argv, .. } = &execution.subject else {
         return None;
     };
-    literal_ln_target(
+    literal_link_target(
         argv,
         execution.cwd.as_ref(),
         &effect.resource,
@@ -420,43 +422,121 @@ pub fn ln_target(
     .map(|(target, _)| target)
 }
 
-/// What the link `effect` made by a literal `ln` names once a rename has
-/// moved it to `moved_to`: a hard link still names the same file, and a
-/// symbolic link resolves the text it stores from its new folder. `None`
-/// for a link whose stored text Nah does not know (`ln -r` computes it) or a
-/// creation that is no literal `ln`.
-pub(crate) fn ln_target_after_move(
-    effect: &Effect,
+/// What the link `effect` made by a literal `ln` names, spelled from the
+/// root before its `..` components collapse: a symbolic link's stored text
+/// in the folder holding the link (`/w/p/../t.tar.gz` for `ln -s
+/// ../t.tar.gz t.tar.gz` in `/w/p`), a hard link's operand from the cwd.
+/// Once a transfer placed the link at `transferred_to`, a symbolic link's
+/// text is spelled from its new folder, while a hard link still names the same
+/// file. A `..` there resolves through the host's links, which the lexical
+/// target [`created_link_target`] gives does not show; the builder resolves it
+/// (`models::common::link_target_resource`). `ln -r` computes its stored text
+/// from the creator's directory before that text is resolved at `landed_at`.
+/// `None` for a folder or cwd that is not rooted, or a creation that is no
+/// literal `ln`.
+pub(crate) fn created_link_target_spelling(
+    creator_effect: &Effect,
     execution: &ExecutionNode,
     entry_named: &dyn Fn(&ResourceExpr) -> Option<ResourceExpr>,
-    moved_to: &ResourceExpr,
-) -> Option<ResourceExpr> {
-    if effect.operation.as_str() != "filesystem.create" {
+    landed_at: &ResourceExpr,
+) -> Option<String> {
+    if creator_effect.operation.as_str() != "filesystem.create" {
         return None;
     }
     let Subject::Exec { argv, .. } = &execution.subject else {
         return None;
     };
-    let (target, stored) = literal_ln_target(
+    let (target, stored) = literal_link_target(
         argv,
         execution.cwd.as_ref(),
-        &effect.resource,
-        effect.attributes.get("symlink") == Some(&AttrValue::Bool(true)),
+        &creator_effect.resource,
+        creator_effect.attributes.get("symlink") == Some(&AttrValue::Bool(true)),
         true,
         entry_named,
         |target, _| !target.is_empty(),
     )?;
-    match stored {
-        StoredLinkTarget::Inode => Some(target),
-        StoredLinkTarget::Text(text) => crate::paths::resolve_symlink_target(&text, moved_to),
-        StoredLinkTarget::Computed => None,
+    let (text, base) = match stored {
+        StoredLinkTarget::Text(text) => {
+            let ResourceExpr::Concrete {
+                identity: effinterp_proto::ResourceIdentity::FsPath { path },
+            } = landed_at
+            else {
+                return None;
+            };
+            (text, crate::paths::parent_dir(path))
+        }
+        StoredLinkTarget::Inode(text) => {
+            let Some(ResourceExpr::Concrete {
+                identity: effinterp_proto::ResourceIdentity::FsPath { path },
+            }) = execution.cwd.as_ref()
+            else {
+                return None;
+            };
+            (text, path.clone())
+        }
+        StoredLinkTarget::Computed => {
+            let ResourceExpr::Concrete {
+                identity: effinterp_proto::ResourceIdentity::FsPath { path: creator },
+            } = &creator_effect.resource
+            else {
+                return None;
+            };
+            let ResourceExpr::Concrete {
+                identity: effinterp_proto::ResourceIdentity::FsPath { path: target },
+            } = target
+            else {
+                return None;
+            };
+            let ResourceExpr::Concrete {
+                identity: effinterp_proto::ResourceIdentity::FsPath { path: landed },
+            } = landed_at
+            else {
+                return None;
+            };
+            (
+                relative_link_text(&crate::paths::parent_dir(creator), &target)?,
+                crate::paths::parent_dir(landed),
+            )
+        }
+    };
+    if text.starts_with('/') {
+        Some(text)
+    } else {
+        base.starts_with('/')
+            .then(|| format!("{}/{text}", base.trim_end_matches('/')))
     }
+}
+
+/// The relative text `ln --relative` stores from the link's directory.
+fn relative_link_text(from: &str, target: &str) -> Option<String> {
+    if !from.starts_with('/') || !target.starts_with('/') {
+        return None;
+    }
+    let from = from
+        .split('/')
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>();
+    let target = target
+        .split('/')
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>();
+    let common = from
+        .iter()
+        .zip(&target)
+        .take_while(|(left, right)| left == right)
+        .count();
+    let text = std::iter::repeat_n("..", from.len() - common)
+        .chain(target[common..].iter().copied())
+        .collect::<Vec<_>>()
+        .join("/");
+    Some(if text.is_empty() { ".".into() } else { text })
 }
 
 /// How a link `ln` made holds what it names.
 enum StoredLinkTarget {
-    /// A hard link is the file's inode under another name.
-    Inode,
+    /// A hard link is the file's inode under another name: the one its
+    /// operand, spelled here, names from the cwd.
+    Inode(String),
     /// A symbolic link stores this text, resolved from its own folder.
     Text(String),
     /// `ln -sr` stores a relative text it computes from where it made the
@@ -479,7 +559,7 @@ pub fn resolved_symlink_target(
             _ => None,
         })
         .collect::<Option<Vec<_>>>()?;
-    literal_ln_target(
+    literal_link_target(
         &argv,
         execution.cwd.as_ref(),
         &effect.resource,
@@ -496,7 +576,7 @@ pub fn resolved_symlink_target(
     .map(|(target, _)| target)
 }
 
-fn literal_ln_target(
+fn literal_link_target(
     argv: &[impl AsRef<str>],
     cwd: Option<&ResourceExpr>,
     link: &ResourceExpr,
@@ -506,7 +586,8 @@ fn literal_ln_target(
     accept_operands: impl Fn(&str, &str) -> bool,
 ) -> Option<(ResourceExpr, StoredLinkTarget)> {
     let executable = argv.first()?.as_ref().rsplit('/').next()?;
-    if executable != "ln" {
+    let copy = executable == "cp" && symlink_effect;
+    if executable != "ln" && !copy {
         return None;
     }
     let mut symbolic = false;
@@ -524,9 +605,17 @@ fn literal_ln_target(
             argv.get(i)?;
         } else if flags && argument.starts_with("--") {
             match argument {
-                "--symbolic" => symbolic = true,
-                "--relative" => relative = true,
+                "--symbolic" if !copy => symbolic = true,
+                "--symbolic-link" if copy => symbolic = true,
+                "--relative" if !copy => relative = true,
                 "--force" | "--no-dereference" | "--no-target-directory" | "--backup" => {}
+                "--dereference"
+                | "--no-clobber"
+                | "--interactive"
+                | "--remove-destination"
+                | "--update"
+                | "--verbose"
+                    if copy => {}
                 "--suffix" => {
                     i += 1;
                     argv.get(i)?;
@@ -541,7 +630,8 @@ fn literal_ln_target(
             for (offset, flag) in argument[1..].char_indices() {
                 match flag {
                     's' => symbolic = true,
-                    'r' => relative = true,
+                    'r' if !copy => relative = true,
+                    'H' | 'd' | 'i' | 'p' | 'u' | 'x' | 'Z' if copy => {}
                     'f' | 'n' | 'T' | 'v' | 'b' | 'L' | 'P' => {}
                     't' => {
                         let rest = &argument[2 + offset..];
@@ -588,7 +678,8 @@ fn literal_ln_target(
         }
         _ if !placed_forms => return None,
         (Some(directory), targets) => targets[placed_in(directory, targets)?],
-        (None, [target]) => placed_in(".", &[target]).and(Some(*target))?,
+        (None, [target]) if !copy => placed_in(".", &[target]).and(Some(*target))?,
+        (None, [_]) => return None,
         (None, [targets @ .., directory]) => targets[placed_in(directory, targets)?],
         (None, []) => return None,
     };
@@ -614,7 +705,7 @@ fn literal_ln_target(
         if symbolic {
             StoredLinkTarget::Computed
         } else {
-            StoredLinkTarget::Inode
+            StoredLinkTarget::Inode(target.to_string())
         },
     ))
 }

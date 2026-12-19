@@ -115,6 +115,10 @@ impl PythonWalker<'_, '_> {
             self.partial_walk();
             return;
         }
+        if !self.nest.budget.nesting().enter_walk() {
+            self.nesting_budget_stop();
+            return;
+        }
         self.walk_depth += 1;
         if self.capture.is_some()
             && matches!(
@@ -132,6 +136,7 @@ impl PythonWalker<'_, '_> {
         self.end_default_bindings(stmt);
         self.walk_stmt_inner(stmt, preceding);
         self.walk_depth -= 1;
+        self.nest.budget.nesting().leave_walk();
     }
 
     fn runtime_type_checking_test(&self, test: &Expr, preceding: &[Stmt]) -> bool {

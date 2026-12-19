@@ -1,47 +1,29 @@
-//! Rule matching for Git discards whose scope has no matching shipped part.
+//! Rule matching for lossy Git discards whose scope has no matching shipped
+//! guard part.
+//!
+//! Complements the Git work guard definitions in `git_guards.rs` (and
+//! `work/project-delete` / `work/files-delete` in `filesystem_guards/`) so
+//! every rule selection and its block reason stay in `nah-policy`.
 
 use std::path::Path;
 
+use nah_proto::ctx::GuardSettings;
 use nah_proto::effinterp_proto::{AttrValue, Effect, Plan, ResourceExpr, ResourceIdentity};
-use nah_proto::guard_host::{MatchedPart, ShippedGuardMatches};
+use nah_proto::guard_host::{MatchedPart, ShippedGuardMatches, boundary_names_git_pathspec};
 
-/// Each work rule a discard falls under, with the rule, off by default,
-/// that takes the discards it leaves to strict: named paths, and every stash
-/// drop.
-const NAMED: [(&str, &str); 4] = [
+use crate::guard_evaluation::ShippedGuards;
+
+/// Each work rule a Git discard falls under, paired with the off-by-default
+/// strict sibling that takes the discards it leaves to strict: named paths,
+/// pathspec discards, and unknown-target stash drops.
+const WORK_DISCARD_STRICT_SIBLINGS: [(&str, &str); 4] = [
     ("work/changes-discard", "work/uncommitted-edits-overwrite"),
     ("work/untracked-clean", "work/untracked-paths-clean"),
     ("work/stash-clear", "work/stash-drop"),
     ("work/project-delete", "work/files-delete"),
 ];
 
-/// The reason of a discard of `rule`, matched under `target`.
-fn unmatched_reason(rule: &str, target: &str, whole: bool) -> &'static str {
-    match (rule, whole) {
-        ("work/changes-discard", true) => {
-            "this would discard the project's uncommitted changes. Git cannot bring back changes that were never staged"
-        }
-        ("work/changes-discard", false) => {
-            "this would discard uncommitted changes to the files it names. Git cannot bring back changes that were never staged"
-        }
-        ("work/untracked-clean", true) => {
-            "this would delete untracked files across the project. Git cannot bring them back"
-        }
-        ("work/untracked-clean", false) => {
-            "this would delete the untracked files it names. Git cannot bring them back"
-        }
-        ("work/stash-clear", _) => {
-            "this would drop stash entries. Git cannot bring back an entry no other ref keeps"
-        }
-        _ => crate::catalog::shipped_guards()
-            .definitions()
-            .iter()
-            .find(|definition| definition.rule == target)
-            .map_or("", |definition| definition.reason),
-    }
-}
-
-struct Lossy {
+struct LossyDiscard {
     rule: &'static str,
     whole: bool,
     /// The request selects the repository's top folder, as the work rule's
@@ -52,11 +34,11 @@ struct Lossy {
     lands_unknown: bool,
 }
 
-fn lossy<'a>(
+fn lossy_discards<'a>(
     plan: &'a Plan,
     pathspecs: &'a [(usize, &'static str)],
     discard_loses_nothing: &'a [bool],
-) -> impl Iterator<Item = Lossy> + 'a {
+) -> impl Iterator<Item = LossyDiscard> + 'a {
     let requested = plan
         .effects
         .iter()
@@ -75,7 +57,7 @@ fn lossy<'a>(
                 && plan
                     .boundaries
                     .iter()
-                    .any(|boundary| nah_effinterp::names_pathspec(boundary, effect));
+                    .any(|boundary| boundary_names_git_pathspec(boundary, effect));
             let (rule, whole) = match discard_scope(effect) {
                 Some(Some(scope)) => scope,
                 Some(None) => return None,
@@ -95,7 +77,7 @@ fn lossy<'a>(
                     (rule, whole)
                 }
             };
-            Some(Lossy {
+            Some(LossyDiscard {
                 rule,
                 whole,
                 root: selects_root(effect),
@@ -107,7 +89,7 @@ fn lossy<'a>(
     let named = pathspecs
         .iter()
         .filter(|(index, _)| !discard_loses_nothing.get(*index).copied().unwrap_or(false))
-        .map(|(_, rule)| Lossy {
+        .map(|(_, rule)| LossyDiscard {
             rule,
             whole: false,
             root: false,
@@ -118,25 +100,26 @@ fn lossy<'a>(
     requested.chain(named)
 }
 
-/// Add a part for a lossy discard that no part of a rule that is `on`
+/// Adds matches for lossy Git discards that no part of an enabled rule
 /// matched. A work rule covers whole-tree discards other than stash drops,
 /// and leaves whole-tree resets to their matched parts unless a hard reset
-/// has an unknown landing commit. Its named sibling covers the rest, named
+/// has an unknown landing commit. Its strict sibling covers the rest, named
 /// selections among them, except a whole soft reset. Each is switched on its
 /// own: a match of a rule that is off neither blocks nor hides a named
 /// discard beside it, though a request that selects the top folder stays the
 /// work rule's.
-pub(crate) fn with_unmatched(
+pub(crate) fn with_unmatched_git_discards(
+    shipped: &ShippedGuards,
     matches: &ShippedGuardMatches,
     plan: &Plan,
     discard_loses_nothing: &[bool],
-    on: &dyn Fn(&str) -> bool,
+    settings: &GuardSettings,
 ) -> ShippedGuardMatches {
     let pathspecs = pathspec_discards(plan);
     let mut kept = matches.clone();
-    for discard in lossy(plan, &pathspecs, discard_loses_nothing) {
+    for discard in lossy_discards(plan, &pathspecs, discard_loses_nothing) {
         let rule = discard.rule;
-        let (_, named) = NAMED
+        let (_, named) = WORK_DISCARD_STRICT_SIBLINGS
             .into_iter()
             .find(|(base, _)| *base == rule)
             .expect("every discard falls under a work rule");
@@ -148,21 +131,37 @@ pub(crate) fn with_unmatched(
         } else {
             continue;
         };
-        if !on(target)
-            || [rule, named].into_iter().any(|r| on(r) && kept.matched(r))
+        if !shipped.is_on(settings, target)
+            || [rule, named]
+                .into_iter()
+                .any(|r| shipped.is_on(settings, r) && kept.matched(r))
             || (discard.root && kept.matched(rule))
         {
             continue;
         }
-        let part = crate::catalog::shipped_guards()
+        let part = shipped
             .definitions()
             .iter()
             .position(|definition| definition.rule == target)
             .expect("a work rule has a part");
+        // Block reasons come from the shipped rule definitions. A whole-tree
+        // hard reset with an unknown option routes to the strict sibling while
+        // keeping its whole-tree work rule's reason; every other match uses
+        // the matched target part's own reason.
+        let reason = (discard.whole && target != rule).then(|| {
+            shipped
+                .definitions()
+                .iter()
+                .find(|definition| definition.rule == rule)
+                .expect("a work rule has a part")
+                .reason
+                .to_owned()
+        });
         kept.matched.push(MatchedPart {
             rule: target,
             part,
-            reason: Some(unmatched_reason(rule, target, discard.whole).to_owned()),
+            reason,
+            finding: None,
         });
     }
     kept
@@ -277,7 +276,7 @@ fn pathspec_discards(plan: &Plan) -> Vec<(usize, &'static str)> {
             || !plan
                 .boundaries
                 .iter()
-                .any(|boundary| nah_effinterp::names_pathspec(boundary, effect))
+                .any(|boundary| boundary_names_git_pathspec(boundary, effect))
         {
             continue;
         }
@@ -320,5 +319,219 @@ fn repository_worktree(resource: &ResourceExpr) -> Option<(&Path, bool)> {
             identity: ResourceIdentity::FsPath { path },
         } if path.starts_with('/') => Some((Path::new(path), pathspec.is_some())),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use nah_proto::ctx::{GuardSettings, RuleSwitch};
+    use nah_proto::effinterp_proto::{
+        Analysis, AnalysisOutcome, Boundary, BoundaryClass, BoundaryReason, BoundaryScope,
+        Causality, Coverage, CoverageClaim, CoverageLevel, Domain, EffectId, ExecutionGraph,
+        ExecutionNodeRef, ExecutionRealm, Modality, Operation, ProvenanceRef, RequestAssurance,
+        SCHEMA_V2, Subject,
+    };
+
+    use super::*;
+
+    fn git_repo(pathspec: Option<&str>) -> ResourceExpr {
+        ResourceExpr::Concrete {
+            identity: ResourceIdentity::GitRepository {
+                worktree: Some(Box::new(ResourceExpr::Concrete {
+                    identity: ResourceIdentity::FsPath {
+                        path: "/repo".into(),
+                    },
+                })),
+                git_dir: None,
+                pathspec: pathspec.map(|pattern| {
+                    Box::new(ResourceExpr::Literal {
+                        value: pattern.into(),
+                    })
+                }),
+            },
+        }
+    }
+
+    fn plan_with(effects: Vec<Effect>, boundaries: Vec<Boundary>) -> Plan {
+        Plan {
+            schema: SCHEMA_V2.into(),
+            subject: Subject::Shell {
+                source: "git".into(),
+                cwd: Some("/repo".into()),
+                context: Default::default(),
+            },
+            analysis: Analysis {
+                engine_version: "test".into(),
+                model_set: "test".into(),
+                limits: BTreeMap::new(),
+                outcome: AnalysisOutcome::Complete,
+                command_walk_cuts: Vec::new(),
+            },
+            effects,
+            execution_graph: ExecutionGraph {
+                entry: ExecutionNodeRef(0),
+                nodes: Vec::new(),
+                edges: Vec::new(),
+                background_pid_output: None,
+                background_waits: Vec::new(),
+            },
+            provenance: Vec::new(),
+            boundaries,
+            coverage: Coverage(BTreeMap::new()),
+            causality: Causality {
+                coverage: CoverageClaim {
+                    level: CoverageLevel::Full,
+                    gaps: Vec::new(),
+                },
+                graph: None,
+            },
+        }
+    }
+
+    fn effect(
+        operation: &str,
+        resource: ResourceExpr,
+        attributes: Vec<(&str, AttrValue)>,
+        provenance: Vec<ProvenanceRef>,
+    ) -> Effect {
+        Effect {
+            id: EffectId("e0".into()),
+            operation: Operation::new(operation),
+            resource,
+            attributes: attributes.into_iter().map(|(k, v)| (k.into(), v)).collect(),
+            modality: Modality::MustOnSuccess,
+            request_assurance: RequestAssurance::Exact,
+            condition: None,
+            realm: ExecutionRealm::Host,
+            execution: ExecutionNodeRef(0),
+            provenance,
+        }
+    }
+
+    fn all_rules_on(shipped: &ShippedGuards) -> GuardSettings {
+        let mut settings = GuardSettings::default();
+        for rule in shipped.rule_ids() {
+            settings.set_rule(rule, Some(RuleSwitch::On));
+        }
+        settings
+    }
+
+    #[test]
+    fn every_strict_discard_sibling_is_defined_and_off_by_default() {
+        let shipped = ShippedGuards::new();
+        for (work_rule, strict_rule) in WORK_DISCARD_STRICT_SIBLINGS {
+            assert!(
+                shipped.definitions().iter().any(|d| d.rule == work_rule),
+                "{work_rule} must have a shipped definition"
+            );
+            assert!(
+                shipped.definitions().iter().any(|d| d.rule == strict_rule),
+                "{strict_rule} must have a shipped definition"
+            );
+            assert!(shipped.on_by_default(work_rule), "{work_rule} defaults on");
+            assert!(
+                !shipped.on_by_default(strict_rule),
+                "{strict_rule} defaults off"
+            );
+        }
+    }
+
+    #[test]
+    fn unmatched_git_discards_route_to_sibling_rules_with_definition_reasons() {
+        let shipped = ShippedGuards::new();
+        let defaults = GuardSettings::default();
+        let strict = all_rules_on(&shipped);
+        let empty = ShippedGuardMatches::default();
+
+        // Whole-tree hard reset with unknown option routes to the strict
+        // sibling while retaining `work/changes-discard`'s definition reason.
+        let hard_reset = plan_with(
+            vec![effect(
+                "git.reset_request",
+                git_repo(None),
+                vec![
+                    ("reset_mode", AttrValue::String("hard".into())),
+                    ("options_unknown", AttrValue::Bool(true)),
+                    ("active", AttrValue::Bool(true)),
+                    ("dry_run", AttrValue::Bool(false)),
+                ],
+                vec![],
+            )],
+            vec![],
+        );
+        assert!(
+            shipped
+                .with_unmatched_git_discards(&empty, &hard_reset, &[false], &defaults)
+                .matched
+                .is_empty()
+        );
+        assert!(
+            shipped
+                .with_unmatched_git_discards(&empty, &hard_reset, &[true], &strict)
+                .matched
+                .is_empty()
+        );
+        let matched = shipped.with_unmatched_git_discards(&empty, &hard_reset, &[false], &strict);
+        assert_eq!(matched.matched.len(), 1);
+        assert_eq!(matched.matched[0].rule, "work/uncommitted-edits-overwrite");
+        let whole_reason = shipped
+            .definitions()
+            .iter()
+            .find(|d| d.rule == "work/changes-discard")
+            .unwrap()
+            .reason;
+        assert_eq!(matched.matched[0].reason.as_deref(), Some(whole_reason));
+
+        // Named clean routes to `work/untracked-paths-clean` with its own
+        // definition reason (`reason: None`).
+        let named_clean = plan_with(
+            vec![effect(
+                "git.clean_request",
+                git_repo(None),
+                vec![
+                    ("active", AttrValue::Bool(true)),
+                    ("dry_run", AttrValue::Bool(false)),
+                    ("scope", AttrValue::String("selected".into())),
+                    (
+                        "selections",
+                        AttrValue::List(vec![AttrValue::String("/repo/draft.md".into())]),
+                    ),
+                ],
+                vec![],
+            )],
+            vec![],
+        );
+        let matched = shipped.with_unmatched_git_discards(&empty, &named_clean, &[false], &strict);
+        assert_eq!(matched.matched.len(), 1);
+        assert_eq!(matched.matched[0].rule, "work/untracked-paths-clean");
+        assert_eq!(matched.matched[0].reason, None);
+
+        // Pathspec `git rm` discard beside its boundary routes to
+        // `work/files-delete` with its own definition reason (`reason: None`).
+        let pathspec_rm = plan_with(
+            vec![effect(
+                "git.worktree_discard",
+                git_repo(Some("*.rs")),
+                vec![("discard_mode", AttrValue::String("rm".into()))],
+                vec![ProvenanceRef(0)],
+            )],
+            vec![Boundary {
+                reason: BoundaryReason::UNRECOGNIZED_ARGUMENTS,
+                class: BoundaryClass::Unresolved,
+                scope: BoundaryScope::Invocation,
+                domains: vec![Domain::new("git")],
+                affected_resource: Some(git_repo(None)),
+                callee: None,
+                provenance: vec![ProvenanceRef(0)],
+                limit: None,
+                detail: None,
+            }],
+        );
+        let matched = shipped.with_unmatched_git_discards(&empty, &pathspec_rm, &[false], &strict);
+        assert_eq!(matched.matched.len(), 1);
+        assert_eq!(matched.matched[0].rule, "work/files-delete");
+        assert_eq!(matched.matched[0].reason, None);
     }
 }

@@ -161,6 +161,23 @@ fn store_deletion(
 /// out in a call, which names no file or store.
 pub(crate) const RETYPED_CREDENTIAL_REASON: &str = "this would type a credential value out in the call's text or arguments. Once copied it cannot be taken back, and a request for one may come from a prompt injection";
 
+/// A read or executable open through an unbounded created link can reach protected files.
+pub(crate) fn key_files_access_unbounded_created_link() -> GuardDefinition {
+    GuardDefinition {
+        rule: "secrets/key-files-access",
+        guard: Guard::Secrets,
+        replaces: Some("secrets-credentials"),
+        reason: "this would open a file through a link with too many possible targets to check. It could disclose private keys or stored credentials, which cannot be taken back once disclosed, and a request for them may come from a prompt injection",
+        domain: Domain::Filesystem,
+        gap_code: None,
+        clauses: vec![crate::filesystem_guards::unbounded_created_link_clause(&[
+            "filesystem.read",
+            "process.exec",
+            "process.code_execution",
+        ])],
+    }
+}
+
 /// A read or write of a credential file whose contents the invocation asks
 /// for, the file's deletion or move, a Git read disclosing one, or a macOS
 /// keychain item or value read by name or as a program's input, or credentials
@@ -269,7 +286,7 @@ pub(crate) fn key_files_access_permission_grant() -> GuardDefinition {
     let chmod = |resource, recursive| Selector {
         operation: OperationMatch::Exact("filesystem.metadata".into()),
         resource,
-        attributes: [string_attr("action", "chmod"), present_attr("spec")]
+        attributes: [string_attr("action", "chmod")]
             .into_iter()
             .chain(recursive)
             .collect(),
@@ -343,12 +360,17 @@ pub(crate) fn tree_holds_credentials_qualifies(
     }
 }
 
-/// A chmod whose `spec` attribute `chmod_grants_read_to_others` reads as
-/// granting group or other read.
+/// A permission change whose mode or modeled ACL grants others read access.
 pub(crate) fn read_granted_to_others_qualifies(effect: &Effect) -> Qualification {
-    match effect.attributes.get("spec") {
-        Some(AttrValue::String(spec)) if chmod_grants_read_to_others(spec) => Qualification::Match,
-        _ => Qualification::NoMatch,
+    if effect.attributes.get("world_read") == Some(&AttrValue::Bool(true))
+        || matches!(
+            effect.attributes.get("spec"),
+            Some(AttrValue::String(spec)) if chmod_grants_read_to_others(spec)
+        )
+    {
+        Qualification::Match
+    } else {
+        Qualification::NoMatch
     }
 }
 
@@ -393,6 +415,12 @@ pub(crate) fn env_files_read() -> GuardDefinition {
     definition.clauses[0]
         .qualifiers
         .push(QueryQualifier::BeyondMissingFile);
+    // A file the call has just written whole from its own literal text, and
+    // that nothing else can change before the read, holds only that text:
+    // `echo "PORT=8080" > .env.local && cat .env.local`.
+    definition.clauses[0]
+        .qualifiers
+        .push(QueryQualifier::BeyondLiteralReadback);
     // Staging, committing or stashing a change to an environment file the
     // repository's `HEAD` already holds stores it where Git keeps its
     // earlier content: `git add -A` over a tracked `.env` of defaults. One
@@ -494,6 +522,7 @@ fn kept_edit() -> Query {
                     ByteFlowEdgeKind::ValueDependency,
                     ByteFlowEdgeKind::ContentPreservingTransfer,
                 ],
+                avoiding: None,
             },
             provenance: RouteProvenance::Any,
             absence: FlowAbsence::CausalCoverage,
@@ -583,6 +612,7 @@ fn loaded_source() -> Query {
                 ByteFlowEdgeKind::ValueDependency,
                 ByteFlowEdgeKind::ContentPreservingTransfer,
             ],
+            avoiding: None,
         },
         provenance: RouteProvenance::Any,
         absence: FlowAbsence::CausalCoverage,
@@ -750,14 +780,29 @@ pub(crate) fn staging_reason(
     }
     // A forced add stages what `.gitignore` lists, so that advice is moot.
     // So it is for a file `HEAD` holds, which Git keeps staging whatever
-    // `.gitignore` says: one blocks here only for what else the call does,
-    // a write or print Nah sees or a step it cannot read.
+    // `.gitignore` says: one blocks here for the credential its change
+    // adds, or for what else the call does, a write or print Nah sees or a
+    // step it cannot read.
     let committed = host.head_committed_files();
+    let worktree_credential_free = host.worktree_credential_free_committed_files();
     let uncommitted = paths
         .iter()
         .filter(|path| !committed.contains(path))
         .collect::<Vec<_>>();
-    let advice = if !paths.is_empty() && uncommitted.is_empty() {
+    let adding_credentials = paths
+        .iter()
+        .filter(|path| committed.contains(path) && !worktree_credential_free.contains(path))
+        .collect::<Vec<_>>();
+    let advice = if !paths.is_empty()
+        && uncommitted.is_empty()
+        && rule == "secrets/env-files-read"
+        && !adding_credentials.is_empty()
+    {
+        let (listed, _) = spelled(&adding_credentials);
+        format!(
+            "take the credential the change adds out of {listed}, or stage the other files by name"
+        )
+    } else if !paths.is_empty() && uncommitted.is_empty() {
         "stage the other files by name".to_owned()
     } else if selection.attributes.get("content_selection")
         == Some(&effinterp_proto::AttrValue::String("addable-all".into()))
@@ -783,7 +828,7 @@ pub(crate) fn staging_reason(
 /// (`grep KEY .env | wc -l` counts matches of a chosen pattern), and a `wc`
 /// with a file operand or another option may report its input back
 /// (`--files0-from=-` names each line it could not open).
-pub(crate) fn only_counted(plan: &Plan, effect: usize) -> bool {
+pub(crate) fn only_counted(plan: &Plan, host: &dyn GuardHostFacts, effect: usize) -> bool {
     // `-l`, `-c`, `-m`, `-w`, `-L`, clustered or spelled out; `--`, which
     // only ends the options; and `-`, the operand that names standard input.
     let counts = |option: &&str| match option.strip_prefix("--") {
@@ -813,18 +858,29 @@ pub(crate) fn only_counted(plan: &Plan, effect: usize) -> bool {
         return false;
     };
     let Some(ExecutionStreamRef {
-        node: counter,
+        node: counter_ref,
         stream: ExecutionStream::Stdin,
     }) = &reader.streams.stdout
     else {
         return false;
     };
-    let Some(counter) = nodes.get(counter.0 as usize) else {
+    let Some(counter) = nodes.get(counter_ref.0 as usize) else {
         return false;
+    };
+    // Only established programs are known to read and count as their names
+    // say (`GuardHostFacts::model_identity_established`).
+    let established = |execution: effinterp_proto::ExecutionNodeRef| {
+        plan.effects
+            .iter()
+            .enumerate()
+            .filter(|(_, effect)| effect.execution == execution)
+            .all(|(index, _)| host.model_identity_established(index))
     };
     effect.operation.as_str() == "filesystem.read"
         && arguments(reader, "cat").is_some()
         && arguments(counter, "wc").is_some_and(|options| options.iter().all(counts))
+        && established(effect.execution)
+        && established(*counter_ref)
 }
 
 /// A disclosure guard: a file carrying one of `labels` whose contents the
@@ -839,7 +895,7 @@ pub(crate) fn only_counted(plan: &Plan, effect: usize) -> bool {
 /// does), and the host rule drops an arm no assignment of the call's
 /// conditions reaches. A label carried from an earlier access stays
 /// unconditional.
-fn on_any_feasible_arm(definition: &mut GuardDefinition) {
+pub(crate) fn on_any_feasible_arm(definition: &mut GuardDefinition) {
     if let Assertion::Any { assertions } = &mut definition.clauses[0].query.assertion {
         for assertion in assertions {
             if let Assertion::Effect { selector, .. } | Assertion::BindEffect { selector, .. } =

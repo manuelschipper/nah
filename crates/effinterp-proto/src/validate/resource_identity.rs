@@ -83,6 +83,11 @@ fn identity_fields_are_invalid(identity: &ResourceIdentity) -> bool {
         ResourceIdentity::BlockDevice { device } => device.is_empty(),
         ResourceIdentity::CredentialStore { provider, .. } => provider.is_empty(),
         ResourceIdentity::HostSystem {} => false,
+        // Every key segment is a name: no empty segment, so no leading,
+        // trailing or doubled separator. An empty key is the hive's root.
+        ResourceIdentity::RegistryKey { key, .. } => {
+            !key.is_empty() && key.split('\\').any(str::is_empty)
+        }
     }
 }
 

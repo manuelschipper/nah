@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use nah_proto::action::Coverage;
 use nah_proto::ctx::GuardSettings;
-use nah_proto::decision::{DecisionCore, Verdict};
+use nah_proto::decision::{CheckFailure, DecisionCore, Verdict};
 use nah_proto::observation::Observation;
 
 use super::analysis_refusal::{
@@ -36,11 +36,11 @@ pub struct DecisionResult {
     pub(super) refusals: Vec<AnalysisRefusal>,
     pub(super) blocking_refusal: Option<nah_proto::effinterp_proto::AnalysisRefusalKind>,
     pub(super) effinterp: Option<EffinterpAnalysis>,
+    /// Additional candidate analyses evaluated for one call (Codex Windows
+    /// `Bash`), kept alongside `effinterp` so session memory sees every
+    /// candidate's effects.
+    pub(super) candidate_effinterp: Vec<EffinterpAnalysis>,
     pub(super) matched_parts: Vec<usize>,
-    /// Whether what this decision evaluated shows an operation an enabled
-    /// rule judges (`guarded_evidence::shows_guarded_evidence`); false when
-    /// nothing was evaluated, and read only once the evaluation failed.
-    pub(super) guarded_evidence: bool,
 }
 
 #[derive(Clone)]
@@ -99,6 +99,28 @@ impl DecisionResult {
         &self.refusals
     }
 
+    /// Every typed reason the check stopped short of a full evaluation, as
+    /// `nah decide` and `nah test --json` report them: components that failed,
+    /// then what the analysis refused or had no budget left for
+    /// (`deadline-exceeded`).
+    pub(crate) fn check_failures(&self) -> Vec<CheckFailure> {
+        let failure = |source: &str, component: &str, code: &str| CheckFailure {
+            source: source.to_owned(),
+            component: component.to_owned(),
+            code: code.to_owned(),
+        };
+        self.failures
+            .iter()
+            .map(|failed| failure(failed.source(), failed.component(), failed.code()))
+            .chain(
+                self.refusals
+                    .iter()
+                    .filter(|refused| refused.stopped_check())
+                    .map(|refused| failure(refused.source(), refused.component(), refused.code())),
+            )
+            .collect()
+    }
+
     /// The refusal that changed a delegated decision into a structural block.
     pub fn blocking_refusal(&self) -> Option<nah_proto::effinterp_proto::AnalysisRefusalKind> {
         self.blocking_refusal
@@ -112,12 +134,6 @@ impl DecisionResult {
                 .any(AnalysisRefusal::leaves_evaluation_unfinished)
     }
 
-    /// Whether a delegate of this decision warns the runtime that Nah could
-    /// not finish evaluating it; see `guarded_evidence`.
-    pub(crate) fn warns_delegated_failure(&self) -> bool {
-        super::guarded_evidence::warns_delegated_failure(self)
-    }
-
     pub(crate) fn command_walk_limited(&self) -> bool {
         self.failures
             .iter()
@@ -126,6 +142,12 @@ impl DecisionResult {
 
     pub(crate) fn effinterp(&self) -> Option<&EffinterpAnalysis> {
         self.effinterp.as_ref()
+    }
+
+    /// The primary engine analysis followed by any additional candidate
+    /// analyses evaluated for the same call.
+    pub(crate) fn effinterp_analyses(&self) -> impl Iterator<Item = &EffinterpAnalysis> {
+        self.effinterp.iter().chain(self.candidate_effinterp.iter())
     }
 
     pub(crate) fn replace_core(&mut self, core: DecisionCore) {
@@ -217,8 +239,8 @@ pub(super) fn delegated_with_refusals(
         refusals,
         blocking_refusal: None,
         effinterp: None,
+        candidate_effinterp: vec![],
         matched_parts: vec![],
-        guarded_evidence: false,
     }
 }
 

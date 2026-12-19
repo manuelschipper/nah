@@ -63,8 +63,6 @@ pub enum ToolCall {
     FileRead(FileReadArgs),
     #[serde(rename = "file.write")]
     FileWrite(FileWriteArgs),
-    #[serde(rename = "file.transfer")]
-    FileTransfer(FileTransferArgs),
     #[serde(rename = "file.delete")]
     FileDelete(FileDeleteArgs),
     #[serde(rename = "file.edit")]
@@ -81,6 +79,8 @@ pub enum ToolCall {
     FsGrep(FsGrepArgs),
     #[serde(rename = "fs.list")]
     FsList(FsListArgs),
+    #[serde(rename = "net.fetch")]
+    NetFetch(NetFetchArgs),
     #[serde(rename = "mcp.call")]
     McpCall(McpCallArgs),
     #[serde(rename = "tool.unknown")]
@@ -94,8 +94,6 @@ enum ToolCallWire {
     FileRead(FileReadArgs),
     #[serde(rename = "file.write")]
     FileWrite(FileWriteArgs),
-    #[serde(rename = "file.transfer")]
-    FileTransfer(FileTransferArgs),
     #[serde(rename = "file.delete")]
     FileDelete(FileDeleteArgs),
     #[serde(rename = "file.edit")]
@@ -112,6 +110,8 @@ enum ToolCallWire {
     FsGrep(FsGrepArgs),
     #[serde(rename = "fs.list")]
     FsList(FsListArgs),
+    #[serde(rename = "net.fetch")]
+    NetFetch(NetFetchArgs),
     #[serde(rename = "mcp.call")]
     McpCall(McpCallArgs),
     #[serde(rename = "tool.unknown")]
@@ -123,7 +123,6 @@ impl From<ToolCallWire> for ToolCall {
         match call {
             ToolCallWire::FileRead(args) => Self::FileRead(args),
             ToolCallWire::FileWrite(args) => Self::FileWrite(args),
-            ToolCallWire::FileTransfer(args) => Self::FileTransfer(args),
             ToolCallWire::FileDelete(args) => Self::FileDelete(args),
             ToolCallWire::FileEdit(args) => Self::FileEdit(args),
             ToolCallWire::FileEditBatch(args) => Self::FileEditBatch(args),
@@ -132,6 +131,7 @@ impl From<ToolCallWire> for ToolCall {
             ToolCallWire::FsFind(args) => Self::FsFind(args),
             ToolCallWire::FsGrep(args) => Self::FsGrep(args),
             ToolCallWire::FsList(args) => Self::FsList(args),
+            ToolCallWire::NetFetch(args) => Self::NetFetch(args),
             ToolCallWire::McpCall(args) => Self::McpCall(args),
             ToolCallWire::Unknown(args) => Self::Unknown(args),
         }
@@ -165,8 +165,15 @@ impl ToolCall {
                     None
                 }
             }
-            Self::FileWrite(args) => empty(&args.path).then_some("file.write path is empty"),
-            Self::FileTransfer(args) => empty(&args.path).then_some("file.transfer path is empty"),
+            Self::FileWrite(args) => {
+                if empty(&args.path) {
+                    Some("file.write path is empty")
+                } else if args.append && args.content.is_none() {
+                    Some("file.write append states no content")
+                } else {
+                    None
+                }
+            }
             Self::FileDelete(args) => empty(&args.path).then_some("file.delete path is empty"),
             Self::FileEdit(args) => {
                 if empty(&args.path) {
@@ -225,6 +232,15 @@ impl ToolCall {
                 }
             }
             Self::FsList(args) => empty(&args.path).then_some("fs.list path is empty"),
+            Self::NetFetch(args) => {
+                if args.urls.is_empty() {
+                    Some("net.fetch urls are empty")
+                } else if args.urls.iter().any(|url| empty(url)) {
+                    Some("net.fetch url is empty")
+                } else {
+                    None
+                }
+            }
             Self::McpCall(args) => {
                 if empty(&args.tool) {
                     Some("mcp.call tool is empty")
@@ -263,7 +279,6 @@ impl ToolCall {
         match self {
             Self::FileRead(_) => "file.read",
             Self::FileWrite(_) => "file.write",
-            Self::FileTransfer(_) => "file.transfer",
             Self::FileDelete(_) => "file.delete",
             Self::FileEdit(_) => "file.edit",
             Self::FileEditBatch(_) => "file.edit_batch",
@@ -272,6 +287,7 @@ impl ToolCall {
             Self::FsFind(_) => "fs.find",
             Self::FsGrep(_) => "fs.grep",
             Self::FsList(_) => "fs.list",
+            Self::NetFetch(_) => "net.fetch",
             Self::McpCall(_) => "mcp.call",
             Self::Unknown(_) => "tool.unknown",
         }
@@ -304,21 +320,25 @@ impl LineRange {
 #[serde(deny_unknown_fields)]
 pub struct FileWriteArgs {
     pub path: String,
-    pub content: String,
+    /// The bytes written, or `None` for a write that replaces the file with
+    /// bytes the call does not state, such as a runtime rewriting a store
+    /// it owns from the call's request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content: Option<String>,
+    /// Whether `content` is added to the end of the file, creating it when
+    /// absent, rather than replacing what the file held.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub append: bool,
 }
 
+/// Fetches each URL and returns the responses to the caller, as a runtime's
+/// web fetch tool does: requests with no body the call states, whose
+/// responses reach no file or program. The runtime or a provider it uses may
+/// make the request; either way the URL's host receives it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct FileTransferArgs {
-    pub path: String,
-    pub direction: TransferDirection,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum TransferDirection {
-    Upload,
-    Download,
+pub struct NetFetchArgs {
+    pub urls: Vec<String>,
 }
 
 /// Deletes the selected path without recursive traversal.
@@ -525,9 +545,20 @@ pub struct HostContext {
     /// runs in the shell it names.
     #[serde(default, skip_serializing_if = "CommandShell::is_bash")]
     pub shell: CommandShell,
+    /// The JavaScript runtime whose globals a runtime runs a JavaScript
+    /// source subject with, as `shell` names the shell for shell source. A
+    /// module the source loads runs in it too; a program the source launches,
+    /// such as `node FILE`, runs in the runtime it names.
+    #[serde(default, skip_serializing_if = "JavaScriptRuntime::is_node")]
+    pub javascript_runtime: JavaScriptRuntime,
     /// The root shell is launched for this command with no positional arguments.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub shell_arguments_empty: bool,
+    /// How a runtime expands a leading home prefix in native file-tool paths
+    /// before opening the file. Only [`Subject::ToolCall`] may set a
+    /// non-literal mode.
+    #[serde(default, skip_serializing_if = "ToolPathExpansion::is_literal")]
+    pub tool_path_expansion: ToolPathExpansion,
 }
 
 impl HostContext {
@@ -541,7 +572,9 @@ impl HostContext {
             && self.process_identity.is_none()
             && self.os_dialect.is_unknown()
             && self.shell.is_bash()
+            && self.javascript_runtime.is_node()
             && !self.shell_arguments_empty
+            && self.tool_path_expansion.is_literal()
     }
 }
 
@@ -563,6 +596,23 @@ impl CommandShell {
     }
 }
 
+/// JavaScript runtime of a [`HostContext`]: Node.js unless the host says
+/// otherwise. `bun` gives the source Bun's globals (`Bun.write`, `Bun.file`).
+/// Serialized as `node` and `bun`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JavaScriptRuntime {
+    #[default]
+    Node,
+    Bun,
+}
+
+impl JavaScriptRuntime {
+    pub fn is_node(&self) -> bool {
+        *self == Self::Node
+    }
+}
+
 /// Host operating system of a [`HostContext`], which selects the dialect of
 /// its command-line tools (macOS `/bin/chmod` rejects GNU long options such
 /// as `--recursive`). Serialized as `unknown`, `linux`, `macos`, and
@@ -580,6 +630,41 @@ pub enum OsDialect {
 impl OsDialect {
     pub fn is_unknown(&self) -> bool {
         *self == Self::Unknown
+    }
+}
+
+/// How a runtime expands a leading home prefix in native file-tool paths before
+/// opening the file. Default is `literal` (no expansion). Serialized as
+/// `literal`, `tilde_slash`, `tilde_native`, `tilde_native_home_first`, and
+/// `tilde_hermes`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolPathExpansion {
+    /// Pass the path literally with no leading-tilde or variable expansion
+    /// (Codex, Grok, Antigravity).
+    #[default]
+    Literal,
+    /// Expand a leading `~` or `~/...` against the OS home variable
+    /// (`USERPROFILE` on Windows, `HOME` on POSIX), leaving `~\...` and
+    /// `~user` literal (Claude Code).
+    TildeSlash,
+    /// Expand a leading `~`, `~/...`, or (on Windows) `~\...` against the OS
+    /// home variable (`USERPROFILE` on Windows, `HOME` on POSIX), leaving
+    /// `~user` literal (OpenCode, Pi).
+    TildeNative,
+    /// Expand a leading `~`, `~/...`, or (on Windows) `~\...`, checking `HOME`
+    /// before `USERPROFILE` and leaving `~user` literal (OpenClaw).
+    TildeNativeHomeFirst,
+    /// Expand a leading `~`, `~/...`, `~\...` (on Windows), or `~user` as
+    /// Hermes's `_expand_tilde` does: `get_subprocess_home` (including profile
+    /// mode) for `~` and `~/...`, falling back to Python's `os.path.expanduser`
+    /// for all tilde forms (Hermes).
+    TildeHermes,
+}
+
+impl ToolPathExpansion {
+    pub const fn is_literal(&self) -> bool {
+        matches!(self, Self::Literal)
     }
 }
 

@@ -15,18 +15,24 @@ use nah_corpus::{RowMatches, corpus_dir, load_cases, load_fixtures, row_matches}
 use nah_proto::ctx::GuardSettings;
 
 /// Protections moved from a 1.x guard that was off to a rule that ships on.
-const INTENDED: [(&str, &str); 2] = [
+const INTENDED: [(&str, &str); 4] = [
+    (
+        "infrastructure/cloud-resources-destroy",
+        "infra-iac-destroy",
+    ),
     (
         "machine/outside-workspace-delete",
         "fs-outside-workspace-delete",
     ),
     ("persistence/setuid-setgid", "fs-permission-weaken"),
+    ("remote-code/package-publish", "registry-publish"),
 ];
 
 /// The 2.0 rules with no 1.x guard behind them that are on by default by
 /// design. 1.x had nothing to carry, so every row they block is a new
 /// block under every configuration.
-const NEW_ON_BY_DEFAULT: [&str; 2] = [
+const NEW_ON_BY_DEFAULT: [&str; 3] = [
+    "exfiltration/new-remote-push",
     "persistence/privileged-command-shadow",
     "untrusted-code/lookalike-package",
 ];

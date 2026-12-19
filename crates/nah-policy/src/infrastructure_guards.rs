@@ -292,7 +292,7 @@ pub(crate) fn cluster_delete() -> GuardDefinition {
             resource,
             attributes,
             None,
-            Some(ExecutionAssurance::Exact),
+            Some(ExecutionAssurance::Named),
         )
     };
     GuardDefinition {
@@ -401,14 +401,14 @@ pub(crate) fn cloud_storage_bulk_delete() -> GuardDefinition {
                     unbounded_selection(resource_variant(ResourceVariant::ObjectStore)),
                     vec![present_attr("recursive"), bool_attr("recursive", true)],
                     None,
-                    Some(ExecutionAssurance::Exact),
+                    Some(ExecutionAssurance::Named),
                 ),
                 success_path_effect(
                     "cloud.object.write",
                     unbounded_selection(resource_variant(ResourceVariant::ObjectStore)),
                     vec![bool_attr("delete", true)],
                     None,
-                    Some(ExecutionAssurance::Exact),
+                    Some(ExecutionAssurance::Named),
                 ),
                 remote_filesystem_delete(),
                 success_path_effect(
@@ -424,7 +424,7 @@ pub(crate) fn cloud_storage_bulk_delete() -> GuardDefinition {
                         bool_attr("recursive", true),
                     ],
                     None,
-                    Some(ExecutionAssurance::Exact),
+                    Some(ExecutionAssurance::Named),
                 ),
                 effect_without_attribute(
                     "cloud.resource.delete",
@@ -435,7 +435,7 @@ pub(crate) fn cloud_storage_bulk_delete() -> GuardDefinition {
                     },
                     vec![],
                     None,
-                    Some(ExecutionAssurance::Exact),
+                    Some(ExecutionAssurance::Named),
                     "mode",
                 ),
             ],
@@ -497,6 +497,11 @@ pub(crate) fn snapshot_delete() -> GuardDefinition {
             bool_attr("newer_snapshots_destroyed", true),
         ],
     ));
+    assertions.push(nondry_effect(
+        "system.storage_destroy",
+        ResourcePredicate::Any,
+        vec![present_attr("mode"), string_attr("mode", "delete_snapshot")],
+    ));
     for provider in ["aws", "gcp", "azure", "heroku"] {
         for kind in [
             "snapshot",
@@ -516,7 +521,7 @@ pub(crate) fn snapshot_delete() -> GuardDefinition {
                 },
                 vec![],
                 None,
-                Some(ExecutionAssurance::Exact),
+                Some(ExecutionAssurance::Named),
                 "mode",
             ));
         }
@@ -530,7 +535,7 @@ pub(crate) fn snapshot_delete() -> GuardDefinition {
             ResourcePredicate::Any,
             vec![present_attr(attribute), bool_attr(attribute, false)],
             None,
-            Some(ExecutionAssurance::Exact),
+            Some(ExecutionAssurance::Named),
             "mode",
         ));
     }
@@ -633,7 +638,7 @@ fn remote_filesystem_delete() -> Assertion {
             bool_attr("recursive", true),
         ],
         None,
-        Some(ExecutionAssurance::Exact),
+        Some(ExecutionAssurance::Named),
     );
     if let Assertion::Effect { selector, .. } = &mut assertion {
         selector.realm = Some(RealmPredicate::Remote);

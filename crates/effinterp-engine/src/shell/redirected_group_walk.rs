@@ -215,6 +215,7 @@ impl Shell<'_> {
             .cloned()
             .flatten()
             .map(|(bytes, spelled)| StdinValue {
+                unpacked_from_files: false,
                 spelled,
                 captured_file: None,
                 paths: None,

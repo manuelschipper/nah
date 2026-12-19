@@ -100,14 +100,13 @@ impl ExecutionOwners {
             return false;
         };
         let once = |atom: &ConditionAtom| {
-            matches!(
+            atom_eligible_for_once_exclusion(
                 atom.origin.kind,
-                ConditionKind::Branch | ConditionKind::ShortCircuit
-            ) && atom.origin.call_instance.is_none()
-                && atom.origin.source_digest == *digest
+                atom.origin.call_instance.is_some(),
+                atom.origin.source_digest == *digest,
+            )
         };
-        left.iter()
-            .any(|left| right.iter().any(|right| left.excludes(right, &once)))
+        lineages_exclusive(true, left, right, |l, r| l.excludes(r, &once))
     }
 
     /// Whether the effects at `left` and `right` belong to alternatives
@@ -137,12 +136,43 @@ impl ExecutionOwners {
     ) -> bool {
         let owners = boundary_executions(plan, boundary);
         let effect = self.effect_owner(&plan.effects[effect]);
-        !owners.is_empty()
-            && owners
-                .into_iter()
-                .all(|execution| self.exclusive(&self.lineage(execution), &effect))
+        boundary_owners_exclude(&owners, |execution| {
+            self.exclusive(&self.lineage(*execution), &effect)
+        })
     }
 }
+
+/// Whether a condition atom belongs to a branch or short-circuit construct of
+/// the entry script that runs at most once.
+const fn atom_eligible_for_once_exclusion(
+    kind: ConditionKind,
+    has_call_instance: bool,
+    digest_matches: bool,
+) -> bool {
+    matches!(kind, ConditionKind::Branch | ConditionKind::ShortCircuit)
+        && !has_call_instance
+        && digest_matches
+}
+
+/// Pairwise exclusion between two condition lineages under an optional
+/// once-run entry digest.
+fn lineages_exclusive<T>(
+    has_once_digest: bool,
+    left: &[T],
+    right: &[T],
+    mut excludes: impl FnMut(&T, &T) -> bool,
+) -> bool {
+    has_once_digest && left.iter().any(|l| right.iter().any(|r| excludes(l, r)))
+}
+
+/// A boundary excludes an effect only when it has at least one owning
+/// execution and EVERY owning execution excludes the effect.
+fn boundary_owners_exclude<T>(owners: &[T], excludes_effect: impl FnMut(&T) -> bool) -> bool {
+    !owners.is_empty() && owners.iter().all(excludes_effect)
+}
+
+#[cfg(kani)]
+mod kani_proofs;
 
 /// Whether the `process.exec` effect starts its own execution: its
 /// provenance reaches that execution, as the argv the launch reads does.

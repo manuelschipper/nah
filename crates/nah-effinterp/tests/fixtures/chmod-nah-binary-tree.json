@@ -382,7 +382,7 @@
         "model": "coreutils/chmod@v1#blake3:32668358282c08270c99bec78000b91d66e95fa1f8289579629c3f69bfd8f82e"
       }
     ],
-    "schema": "effinterp/plan/v1",
+    "schema": "effinterp/plan/v2",
     "subject": {
       "context": {
         "env": {

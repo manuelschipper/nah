@@ -7,7 +7,7 @@ use super::ZipAndGzip;
 use crate::builder::PlanBuilder;
 use crate::flow::{BindEnd, FlowStage, PortBinding};
 use crate::models::InvocationCtx;
-use crate::models::archive::{extraction_target, note_extracted_entries};
+use crate::models::archive::note_extracted_entries;
 use crate::models::args::strip_literal_prefix;
 use crate::models::common::{
     ARCHIVE_MEMBER_EXCLUDES, ARCHIVE_MEMBER_INCLUDES, ARCHIVE_MEMBER_MATCH, ARCHIVE_PATH_MODE,
@@ -286,6 +286,12 @@ impl ZipAndGzip {
         let archive_on_stdin = archive
             .as_ref()
             .is_some_and(|(_, word)| word.as_literal() == Some("-"));
+        // Whether the members unzip unpacks come from a file on disk, as
+        // `ar p` and `tar -xO` say; asked before its member writes join the
+        // plan, since they are not earlier steps of the call.
+        let unpacked_from = archive.as_ref().and_then(|(_, word)| {
+            crate::models::stream_decode::unpacked_from_files_attr(builder, ctx, [word])
+        });
         let read = archive
             .as_ref()
             .filter(|_| !archive_on_stdin)
@@ -305,7 +311,14 @@ impl ZipAndGzip {
         }
         let escapes = parent_paths && !junk_paths && (!to_stdout || !options_known);
         let (target_index, target_word) = dir.unwrap_or_else(|| (0, Word::literal(".")));
-        let target = extraction_target(Some(&target_word), ctx.cwd_resource());
+        let target_directory = crate::models::archive::extraction_directory(
+            builder,
+            ctx,
+            model_node,
+            &target_word,
+            crate::models::archive::ExtractionBase::WorkingDirectory,
+        );
+        let target = target_directory.scope();
         // A named member is written at its name under the directory, or at
         // its last component with -j, with its subtree when it is a folder.
         // A member that is a pattern (Info-ZIP matches wildcards) or climbs
@@ -452,6 +465,7 @@ impl ZipAndGzip {
         {
             attributes.insert("keeps_existing_files".into(), AttrValue::Bool(true));
         }
+        let attributes = target_directory.mark(attributes);
         let write = if archive_on_stdin && to_stdout && options_known {
             None
         } else if ctx.tracks_host_context_environment() {
@@ -535,16 +549,15 @@ impl ZipAndGzip {
             }];
             // Like `tar -xO`, the members written to stdout are decompressed
             // archive content.
-            if let Some(transform) = stream_transform(
-                builder,
-                ctx,
-                model_node,
-                &[
-                    ("transform", "extract"),
-                    ("format", "zip"),
-                    ("selection", "archive_member"),
-                ],
-            ) {
+            let attributes = [
+                ("transform", "extract"),
+                ("format", "zip"),
+                ("selection", "archive_member"),
+            ]
+            .into_iter()
+            .chain(unpacked_from)
+            .collect::<Vec<_>>();
+            if let Some(transform) = stream_transform(builder, ctx, model_node, &attributes) {
                 effects.push(transform);
                 bindings.extend([
                     PortBinding {

@@ -4,7 +4,9 @@ use effinterp_proto::{
     ResourceIdentity, ValidationError,
 };
 
-use super::{KNOWN_DOMAINS, MAX_RESOURCE_DEPTH, PlanBuilder, bound_resource_depth};
+use super::{
+    CreatedLinkReach, KNOWN_DOMAINS, MAX_RESOURCE_DEPTH, PlanBuilder, bound_resource_depth,
+};
 use crate::limits::{NODE_BYTES, effect_id_scratch_bytes, retained_bytes, transfer_binding_bytes};
 use crate::resource_transfer::TransferBinding;
 use crate::value::unresolved_resource;
@@ -22,7 +24,8 @@ impl PlanBuilder {
             // Keep the glob for path observation. The bound occurrence
             // below identifies the one selected entry for content flow.
             let mut selection = effect.clone();
-            selection.resource = crate::paths::filesystem_glob(pattern, parts.first().cloned());
+            selection.resource =
+                crate::paths::filesystem_glob(pattern, parts.first().cloned(), self.path_platform);
             self.effect_with_saturation_domains(selection, &KNOWN_DOMAINS, Some(operand));
         }
         self.effect_with_saturation_domains(effect, &KNOWN_DOMAINS, Some(operand))
@@ -59,6 +62,8 @@ impl PlanBuilder {
             self.note_saturated_at("max_analysis_bytes", None);
             return;
         }
+        self.link_making_effects.borrow_mut().clear();
+        self.link_free_effects.set(0);
         self.transfer_bindings.push(binding);
         self.note_move_destination(binding);
     }
@@ -136,8 +141,71 @@ impl PlanBuilder {
         &self.transfer_bindings
     }
 
-    /// Normalize and charge an effect before assigning its slot or recording its source write.
+    /// Normalize and charge an effect before assigning its slot or recording
+    /// its source write. A filesystem path is first read through the
+    /// opening process's per-process aliases (`/proc/self/root/etc` is
+    /// `/etc`), once, before any split below.
     pub(super) fn effect_with_saturation_domains(
+        &mut self,
+        mut effect: Effect,
+        domains: &[&str],
+        path_operand: Option<&Word>,
+    ) -> Option<u32> {
+        if effect.operation.domain() != "filesystem" {
+            return self.record_effect_in_domains(effect, domains, path_operand);
+        }
+        let mut readings = self.read_effect_process_aliases(effect.resource.clone());
+        if readings.len() == 1 {
+            effect.resource = readings.pop().expect("one reading");
+            return self.record_effect_in_domains(effect, domains, path_operand);
+        }
+        // Which reading holds depends on what the path's process is, which
+        // the plan cannot know: each is one arm of a dispatch, as a branch
+        // would hold it, so a danger reads every arm and an excuse none.
+        let spelled = effinterp_proto::display_resource(&effect.resource);
+        let span = effinterp_proto::ByteSpan {
+            start: 0,
+            end: spelled.len() as u32,
+        };
+        let arms = readings.len() as u32;
+        let first = self.effects.len() as u32;
+        let mut last = None;
+        for (arm, resource) in readings.into_iter().enumerate() {
+            let condition = self.source_condition(
+                &spelled,
+                span,
+                effinterp_proto::ConditionKind::Dispatch,
+                arm as u32,
+                arms,
+                true,
+                false,
+            );
+            self.push_condition(condition);
+            let mut one = effect.clone();
+            one.resource = resource;
+            if let Some(slot) = self.record_effect_in_domains(one, domains, path_operand) {
+                last = Some(slot);
+            }
+            self.pop_condition();
+        }
+        let end = self.effects.len() as u32;
+        if end - first > 1 {
+            self.alias_reading_slots.push(first..end);
+        }
+        last
+    }
+
+    /// The other slots recorded for the same effect as `slot`, each one per-process
+    /// alias reading of its path ([`Self::effect_with_saturation_domains`]).
+    pub(crate) fn alias_reading_siblings(&self, slot: u32) -> Vec<u32> {
+        self.alias_reading_slots
+            .iter()
+            .find(|slots| slots.contains(&slot))
+            .map(|slots| slots.clone().filter(|sibling| *sibling != slot).collect())
+            .unwrap_or_default()
+    }
+
+    fn record_effect_in_domains(
         &mut self,
         mut effect: Effect,
         domains: &[&str],
@@ -176,8 +244,7 @@ impl PlanBuilder {
                     ResourceExpr::Join { parts },
                     self.path_platform,
                 );
-                if let Some(slot) = self.effect_with_saturation_domains(one, domains, path_operand)
-                {
+                if let Some(slot) = self.record_effect_in_domains(one, domains, path_operand) {
                     last = Some(slot);
                 }
                 if self.budget.exhausted() {
@@ -206,9 +273,7 @@ impl PlanBuilder {
                 for resource in parts {
                     let mut one = effect.clone();
                     one.resource = resource;
-                    if let Some(slot) =
-                        self.effect_with_saturation_domains(one, domains, path_operand)
-                    {
+                    if let Some(slot) = self.record_effect_in_domains(one, domains, path_operand) {
                         last = Some(slot);
                     }
                 }
@@ -269,7 +334,8 @@ impl PlanBuilder {
         if let ResourceExpr::Pattern {
             pattern: effinterp_proto::ResourcePattern::FsPath { glob, .. },
         } = &mut effect.resource
-            && let Some(collapsed) = effinterp_proto::collapse_wildcard_parents(glob)
+            && let Some(collapsed) =
+                effinterp_proto::collapse_wildcard_parents(glob, self.path_platform)
         {
             let original = std::mem::replace(glob, collapsed);
             self.boundary(Boundary {
@@ -292,19 +358,18 @@ impl PlanBuilder {
         // step keys the effect by its resource.
         if effect.operation.domain() == "filesystem" {
             let lexical = effect.resource.clone();
-            match self.follow_created_parent_links(&mut effect.resource) {
+            let follow_final =
+                effect.attributes.get("follow_final_link") == Some(&AttrValue::Bool(true));
+            match self.follow_created_links(&mut effect.resource, follow_final) {
                 None => {}
-                Some(super::path_identity::CreatedParentLinks::Followed(nodes)) => {
-                    let model = self.node(
-                        ProvenanceKind::ModelApplication {
-                            model: crate::FOLLOWED_CREATED_LINK_MODEL.into(),
-                        },
-                        &nodes,
-                    );
-                    effect.provenance.extend(nodes);
-                    effect.provenance.push(model);
+                Some(
+                    reach @ (CreatedLinkReach::Followed { .. } | CreatedLinkReach::Unbounded(_)),
+                ) => {
+                    effect
+                        .provenance
+                        .extend(self.created_link_provenance(reach));
                 }
-                Some(super::path_identity::CreatedParentLinks::TargetUnknown(nodes)) => {
+                Some(CreatedLinkReach::TargetUnknown(nodes)) => {
                     self.boundary_with_coverage(
                         Boundary {
                             reason: BoundaryReason::OBSERVATION_UNAVAILABLE,
@@ -325,12 +390,29 @@ impl PlanBuilder {
             }
         }
         let mut alias_resource = None;
-        if effect.operation.as_str() == "filesystem.write"
-            && let Some((target, provenance)) = self.created_alias_identity(&effect.resource)
-        {
-            alias_resource = Some(effect.resource.clone());
-            effect.resource = target;
-            effect.provenance.extend(provenance);
+        // An mv landing replaces its final entry; it follows created links
+        // only in parent components. Every other modeled content write opens
+        // its final component and therefore follows a link there.
+        let move_destination = effect.operation.as_str() == "filesystem.write"
+            && effect.provenance.iter().any(|reference| {
+                self.provenance
+                    .get(reference.0 as usize)
+                    .is_some_and(|node| {
+                        matches!(&node.kind, ProvenanceKind::ModelApplication { model }
+                        if model.starts_with("coreutils/mv@v1#"))
+                    })
+            });
+        if effect.operation.as_str() == "filesystem.write" && !move_destination {
+            let lexical = effect.resource.clone();
+            if let Some(
+                reach @ (CreatedLinkReach::Followed { .. } | CreatedLinkReach::Unbounded(_)),
+            ) = self.follow_created_links(&mut effect.resource, true)
+            {
+                alias_resource = Some(lexical);
+                effect
+                    .provenance
+                    .extend(self.created_link_provenance(reach));
+            }
         }
         // `execve` follows the final component too, and a hard link is the
         // same inode, so the program a created name runs is the program its
@@ -340,18 +422,31 @@ impl PlanBuilder {
             effect.operation.as_str(),
             "process.exec" | "process.code_execution"
         ) && let ResourceExpr::Concrete {
-            identity: ResourceIdentity::Process {
-                path: Some(path), ..
-            },
+            identity:
+                identity @ ResourceIdentity::Process {
+                    path: Some(path), ..
+                },
         } = &effect.resource
-            && let Some((target, provenance)) = self.created_alias_path(path)
+            && let Some((target, provenance)) = self.launched_alias_path(path)
         {
-            if let ResourceExpr::Concrete {
-                identity: ResourceIdentity::Process { path, .. },
-            } = &mut effect.resource
-            {
-                *path = Some(target);
-            }
+            let process = |target| {
+                let mut identity = identity.clone();
+                if let ResourceIdentity::Process { path, .. } = &mut identity {
+                    *path = match target {
+                        ResourceExpr::Concrete {
+                            identity: ResourceIdentity::FsPath { path },
+                        } => Some(path),
+                        _ => None,
+                    };
+                }
+                ResourceExpr::Concrete { identity }
+            };
+            effect.resource = match target {
+                ResourceExpr::Union { alternatives } => ResourceExpr::Union {
+                    alternatives: alternatives.into_iter().map(process).collect(),
+                },
+                target => process(target),
+            };
             effect.provenance.extend(provenance);
         }
         // `realpath` prints the canonical path of its operand. When the host
@@ -375,13 +470,40 @@ impl PlanBuilder {
         // component points at. Resolve that identity here, before the resource
         // keys a flow frontier or a transfer pairing: a later rewrite of the
         // displayed resource cannot repair an edge already keyed on the
-        // lexical spelling. Emitters whose operation names the entry itself —
-        // link creation, rename, unlink, metadata — never enter this branch.
+        // lexical spelling. Metadata changes that follow the final link
+        // created by this call have already resolved it above.
         if crate::models::common::reads_operand_contents(&effect) {
             let use_site = effect.provenance.clone();
             let nodes =
                 crate::models::common::follow_final_link(self, &mut effect.resource, &use_site);
             effect.provenance.extend(nodes);
+        }
+        if effect.provenance.iter().any(|reference| {
+            self.provenance
+                .get(reference.0 as usize)
+                .is_some_and(|node| {
+                    matches!(&node.kind, ProvenanceKind::ModelApplication { model }
+                    if model == crate::UNBOUNDED_CREATED_LINK_MODEL)
+                })
+        }) {
+            effect.attributes.insert(
+                effinterp_proto::CREATED_LINK_TARGETS_UNBOUNDED.into(),
+                AttrValue::Bool(true),
+            );
+            self.boundary_with_coverage(
+                Boundary {
+                    reason: BoundaryReason::OBSERVATION_UNAVAILABLE,
+                    class: BoundaryClass::Limit,
+                    scope: BoundaryScope::Invocation,
+                    domains: vec![Domain::new(effect.operation.domain())],
+                    affected_resource: Some(effect.resource.clone()),
+                    callee: None,
+                    provenance: effect.provenance.clone(),
+                    limit: Some(effinterp_proto::CREATED_LINK_ALTERNATIVES_LIMIT.into()),
+                    detail: Some("created link targets exceed the alternative limit".into()),
+                },
+                CoverageLevel::Partial,
+            );
         }
         // Every other host filesystem effect names its entry, with the
         // parents resolved as that read resolves them, so a write and a later
@@ -560,7 +682,7 @@ impl PlanBuilder {
         if !self
             .execution_stack
             .iter()
-            .all(|node| self.execution_is_exact(*node))
+            .all(|node| self.execution_names_program(*node))
             || !effect.provenance.iter().any(|reference| {
                 self.provenance
                     .get(reference.0 as usize)
@@ -676,11 +798,12 @@ impl PlanBuilder {
     pub(crate) fn has_bound_shell_write(&self, path: &ResourceExpr) -> bool {
         let realm = self.current_realm();
         let execution = self.current_execution();
-        let text = path.bound_shell_path_text();
+        let platform = self.path_platform();
+        let text = path.bound_shell_path_text(platform);
         let covers = |resource: &ResourceExpr| {
-            resource == path
+            resource.bound_shell_path_text(platform) == text
                 || resource
-                    .bound_shell_path_glob()
+                    .bound_shell_path_glob(platform)
                     .zip(text.as_deref())
                     .is_some_and(|(glob, text)| {
                         effinterp_proto::glob_match(&glob, text) == Ok(true)
@@ -697,7 +820,7 @@ impl PlanBuilder {
                 selected
                     || text
                         .as_deref()
-                        .is_none_or(|text| may_reach_bound_file(&effect.resource, text))
+                        .is_none_or(|text| may_reach_bound_file(&effect.resource, text, platform))
             };
             match effect.operation.as_str() {
                 "filesystem.write" if selected => return true,
@@ -735,6 +858,15 @@ impl PlanBuilder {
             AttrValue::String(value) => Some(value),
             _ => None,
         }
+    }
+
+    /// Whether the effect at slot `index` carries the boolean attribute
+    /// `name` set to true.
+    pub(crate) fn effect_flag_attribute(&self, index: usize, name: &str) -> bool {
+        self.effects
+            .get(index)
+            .and_then(|effect| effect.attributes.get(name))
+            == Some(&AttrValue::Bool(true))
     }
 
     /// Record that `execution`'s model was also read without the words at
@@ -880,6 +1012,31 @@ impl PlanBuilder {
             }
         }
     }
+
+    /// Set an attribute the effect's own model states once it has emitted
+    /// the effect, as a request's certified authentication header: the
+    /// effect's request assurance stays as the model stated it.
+    pub(crate) fn set_model_effect_attribute(
+        &mut self,
+        index: usize,
+        name: &str,
+        value: AttrValue,
+    ) {
+        if let Some(effect) = self.effects.get_mut(index) {
+            effect.attributes.insert(name.to_string(), value);
+        }
+    }
+
+    /// Set an attribute that a later reading of the invocation learned (a
+    /// flow classification, a request item's role), as
+    /// `set_effect_string_attribute` sets a label.
+    pub(crate) fn set_effect_attribute(&mut self, index: usize, name: &str, value: AttrValue) {
+        if let Some(effect) = self.effects.get_mut(index)
+            && effect.attributes.insert(name.to_string(), value.clone()) != Some(value)
+        {
+            effect.request_assurance = effinterp_proto::RequestAssurance::Conservative;
+        }
+    }
 }
 
 /// Whether a write or removal of `resource` may have reached the bound shell
@@ -887,7 +1044,11 @@ impl PlanBuilder {
 /// a bound path that neither is the file nor holds it. An unresolved path
 /// reaches it only where its literal tail is the file's own tail or one of
 /// its directories; any other spelling may be the file.
-fn may_reach_bound_file(resource: &ResourceExpr, text: &str) -> bool {
+fn may_reach_bound_file(
+    resource: &ResourceExpr,
+    text: &str,
+    platform: effinterp_proto::PathPlatform,
+) -> bool {
     let reaches_tail = |tail: &str| {
         let tail = tail.trim_end_matches('/');
         text.ends_with(tail) || text.contains(&format!("{tail}/"))
@@ -895,7 +1056,7 @@ fn may_reach_bound_file(resource: &ResourceExpr, text: &str) -> bool {
     match resource {
         ResourceExpr::Concrete { .. } => false,
         _ if resource.is_bound_shell_path() => resource
-            .bound_shell_path_text()
+            .bound_shell_path_text(platform)
             .is_none_or(|other| text.starts_with(&format!("{}/", other.trim_end_matches('/')))),
         ResourceExpr::Join { parts } => match parts.last() {
             Some(ResourceExpr::Concrete {

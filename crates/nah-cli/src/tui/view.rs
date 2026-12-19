@@ -13,6 +13,7 @@ use decision_log::{decision_log_titles, render_decision_log};
 use footer::footer_lines;
 use guards::render_guards;
 use log_summary::render_log_summary;
+use presets::render_presets;
 use runtimes::render_runtimes;
 use status_notices::{
     nap_banner_room, other_version_nap_notice, render_nap_banner, status_row_height,
@@ -28,6 +29,7 @@ mod footer;
 mod guards;
 mod log_summary;
 mod panes;
+mod presets;
 mod runtimes;
 mod status_notices;
 mod tab_bar;
@@ -364,6 +366,9 @@ pub(crate) fn render_tui(frame: &mut Frame<'_>, app: &App) {
     }
     if app.summary_open {
         render_log_summary(frame, app, spacing);
+    }
+    if app.presets_open {
+        render_presets(frame, app, spacing);
     }
     if app.help_open {
         render_contextual_help(frame, app, spacing);

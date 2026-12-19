@@ -217,11 +217,22 @@ impl Query {
                 traversal,
                 ..
             } => {
-                if let Traversal::ByteFlow { edges, .. } = traversal {
+                if let Traversal::ByteFlow {
+                    edges, avoiding, ..
+                } = traversal
+                {
                     if schema_version < BINDING_SCHEMA_VERSION {
                         return Err(Refusal::InvalidInput(
                             "byte-flow traversal requires schema version 3",
                         ));
+                    }
+                    if let Some(avoiding) = avoiding {
+                        if schema_version < SCHEMA_VERSION {
+                            return Err(Refusal::InvalidInput(
+                                "byte-flow avoidance requires schema version 7",
+                            ));
+                        }
+                        Self::validate_selector(avoiding, schema_version, limits, budget)?;
                     }
                     if edges.is_empty()
                         || edges

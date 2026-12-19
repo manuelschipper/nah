@@ -9,13 +9,17 @@ mod written_source;
 
 pub(super) use source_hazards::SourceHazard;
 pub(crate) use source_hazards::{HazardDepth, SourceMutation};
-pub(crate) use written_source::WrittenSource;
+pub(crate) use written_source::{PlanReadingMark, WrittenSource};
 
 pub(super) struct SourceWrite {
     resource: ResourceExpr,
     /// A directory placement keeps the directory's identity. An empty list
     /// leaves the names it writes unknown.
     placed_entries: Option<Vec<ResourceExpr>>,
+    /// Whether every alternative places the written entry inside the
+    /// destination directory. False when the destination is only possibly a
+    /// directory.
+    directory_placement_certain: bool,
     changes_identity: bool,
     effect: Option<u32>,
     /// Exact bytes after the mutation, or a suffix of the initial file named by copied_from.
@@ -35,6 +39,52 @@ pub(super) struct SourceWrite {
     /// A create of a name no file held, such as `mktemp`'s: it changes no
     /// existing file's bytes, and the file it makes is empty.
     fresh: bool,
+    /// A copy, move or install whose every source was a file on disk when it
+    /// ran ([`PlanBuilder::note_copy_of_files_on_disk`]): the bytes it
+    /// writes are those files' bytes, not the request's.
+    copies_files_on_disk: bool,
+    /// A Git working-tree write (`Effect::rewritten_filesystem_tree`):
+    /// Git checks out no path with a `.git` component (`verify_path`), so
+    /// the hooks and config below a repository's `.git` keep their bytes.
+    git_worktree_write: bool,
+}
+
+impl SourceWrite {
+    /// Whether this mutation may change the bytes at `path`, as the paths
+    /// it names say; a link it may have redirected through is the reader's
+    /// own question.
+    fn reaches(&self, path: &str) -> bool {
+        source_mutation_reaches(&self.resource, path) && !self.spares_git_folder(path)
+    }
+
+    /// Whether `path` may name a file this mutation changes through a link
+    /// (`may_alias`, the resolver's disjointness question). A Git
+    /// working-tree write follows no link and spares `.git` paths.
+    fn may_alias(&self, path: &str, may_alias: &impl Fn(&ResourceExpr, &str) -> bool) -> bool {
+        !self.spares_git_folder(path) && may_alias(&self.resource, path)
+    }
+
+    fn spares_git_folder(&self, path: &str) -> bool {
+        self.git_worktree_write && below_git_folder(&self.resource, path)
+    }
+}
+
+/// Whether `path` has a `.git` component below the tree `resource` names,
+/// or anywhere when the tree is not a concrete path. Git compares the name
+/// without case (`verify_dotfile`).
+fn below_git_folder(resource: &ResourceExpr, path: &str) -> bool {
+    let below = match resource {
+        ResourceExpr::Concrete {
+            identity: ResourceIdentity::FsPath { path: tree },
+        } => path
+            .strip_prefix(tree.trim_end_matches('/'))
+            .filter(|suffix| suffix.starts_with('/'))
+            .unwrap_or(path),
+        _ => path,
+    };
+    below
+        .split('/')
+        .any(|component| component.eq_ignore_ascii_case(".git"))
 }
 
 impl PlanBuilder {
@@ -58,6 +108,10 @@ impl PlanBuilder {
 
     /// Record the host source mutation before its effect slot is appended.
     /// A write through a created alias keeps the alias's name in the journal.
+    /// An operation outside the filesystem domain that rewrites a tree's
+    /// files (`git pull`'s working-tree write) is journaled as a write over
+    /// that tree (`Effect::rewritten_filesystem_tree`), so a later read
+    /// or launch of a file below it sees bytes the walk cannot name.
     pub(super) fn record_host_source_write(
         &mut self,
         effect: &Effect,
@@ -65,7 +119,11 @@ impl PlanBuilder {
         alias_resource: Option<ResourceExpr>,
         preset_condition: bool,
     ) {
-        let resource = alias_resource.unwrap_or_else(|| effect.resource.clone());
+        let rewritten_tree = effect.rewritten_filesystem_tree(self.path_platform());
+        let git_worktree_write = rewritten_tree.is_some();
+        let resource = alias_resource
+            .or(rewritten_tree)
+            .unwrap_or_else(|| effect.resource.clone());
         // Bytes written to /dev/null are discarded; no file changes.
         let discarded = effect.operation.as_str() == "filesystem.write"
             && matches!(&resource, ResourceExpr::Concrete { identity: ResourceIdentity::FsPath { path } } if path == "/dev/null");
@@ -75,19 +133,25 @@ impl PlanBuilder {
             // below it retain their bytes (or their absence) from the host.
             && !(effect.operation.as_str() == "filesystem.create"
                 && effect.attributes.get("directory") == Some(&AttrValue::Bool(true)))
-            && matches!(
-                effect.operation.as_str(),
-                "filesystem.write"
-                    | "filesystem.create"
-                    | "filesystem.delete"
-                    | "filesystem.move"
-                    | "filesystem.mount"
-                    | "filesystem.unmount"
-            )
+            && (git_worktree_write
+                || matches!(
+                    effect.operation.as_str(),
+                    "filesystem.write"
+                        | "filesystem.create"
+                        | "filesystem.delete"
+                        | "filesystem.move"
+                        | "filesystem.mount"
+                        | "filesystem.unmount"
+                ))
         {
             self.source_writes.push(SourceWrite {
                 resource,
                 placed_entries: None,
+                directory_placement_certain: false,
+                // A rewritten tree is journaled as a write over it, as an
+                // rsync into a folder is: it replaces bytes below, and any
+                // path a model states it creating there carries its own
+                // effect.
                 changes_identity: matches!(
                     effect.operation.as_str(),
                     "filesystem.create"
@@ -110,11 +174,18 @@ impl PlanBuilder {
                     }
                 }),
                 fresh: false,
+                copies_files_on_disk: false,
+                git_worktree_write,
             });
         }
     }
 
-    pub(crate) fn note_directory_placement(&mut self, slot: u32, entries: &[ResourceExpr]) {
+    pub(crate) fn note_directory_placement(
+        &mut self,
+        slot: u32,
+        entries: &[ResourceExpr],
+        certain: bool,
+    ) {
         let entries = entries
             .iter()
             .map(|entry| self.entry_named(entry).unwrap_or_else(|| entry.clone()))
@@ -125,11 +196,22 @@ impl PlanBuilder {
             .filter(|write| write.effect == Some(slot))
         {
             write.placed_entries = Some(entries);
+            write.directory_placement_certain = certain;
         }
     }
 
     pub(super) fn writes_into_directory(&self, slot: u32) -> bool {
         self.placed_entries(slot).is_some()
+    }
+
+    /// Whether the write is a directory placement in every alternative;
+    /// `None` when it is not recorded as a placement.
+    pub(super) fn directory_placement_certain(&self, slot: u32) -> Option<bool> {
+        self.source_writes
+            .iter()
+            .rev()
+            .find(|write| write.effect == Some(slot) && write.placed_entries.is_some())
+            .map(|write| write.directory_placement_certain)
     }
 
     /// The entries the write in `slot` places into the directory it names,
@@ -147,7 +229,23 @@ impl PlanBuilder {
     /// prefix. `spelled` says every byte written is literal text of
     /// the analyzed subject, which the effect records as
     /// `written_from_subject`.
+    ///
+    /// Each per-process alias reading of the written path holds the same
+    /// bytes ([`Self::alias_reading_siblings`]).
     pub(crate) fn predict_written_content(
+        &mut self,
+        slot: u32,
+        content: &[u8],
+        append: bool,
+        spelled: bool,
+        may_alias: impl Fn(&ResourceExpr, &str) -> bool,
+    ) {
+        for slot in std::iter::once(slot).chain(self.alias_reading_siblings(slot)) {
+            self.predict_written_content_at(slot, content, append, spelled, &may_alias);
+        }
+    }
+
+    fn predict_written_content_at(
         &mut self,
         slot: u32,
         content: &[u8],
@@ -202,9 +300,10 @@ impl PlanBuilder {
         }
         let (mut bytes, mut subject_spans, copied_from) = if append {
             let write = &self.source_writes[index];
-            let prior = self.source_writes[..index].iter().rev().find(|prior| {
-                source_mutation_reaches(&prior.resource, path) || may_alias(&prior.resource, path)
-            });
+            let prior = self.source_writes[..index]
+                .iter()
+                .rev()
+                .find(|prior| prior.reaches(path) || prior.may_alias(path, &may_alias));
             match prior {
                 None => (Vec::new(), Vec::new(), Some(path.clone())),
                 Some(prior)
@@ -321,7 +420,12 @@ impl PlanBuilder {
         if require_regular_entry && alias.is_some() {
             return None;
         }
-        let mut path = alias.map_or(path, |(path, _)| path);
+        let mut path = match alias {
+            None => path,
+            Some((Some(target), _)) => target,
+            // The links name nothing a reader can open (ELOOP).
+            Some((None, _)) => return None,
+        };
         if !require_regular_entry
             && path.starts_with('/')
             && self.budget.observations.is_some()
@@ -338,8 +442,32 @@ impl PlanBuilder {
         Some((path, source))
     }
 
-    /// Retain the source state a copy read, before the destination was written.
+    /// Retain the source state a copy read, before the destination was
+    /// written, for each per-process alias reading of the destination
+    /// ([`Self::alias_reading_siblings`]).
     pub(crate) fn predict_copied_content(
+        &mut self,
+        slot: u32,
+        read: u32,
+        source_path: String,
+        source: WrittenSource,
+        plain_copy: bool,
+        may_alias: impl Fn(&ResourceExpr, &str) -> bool,
+    ) {
+        for sibling in self.alias_reading_siblings(slot) {
+            self.predict_copied_content_at(
+                sibling,
+                read,
+                source_path.clone(),
+                source.clone(),
+                plain_copy,
+                &may_alias,
+            );
+        }
+        self.predict_copied_content_at(slot, read, source_path, source, plain_copy, may_alias);
+    }
+
+    fn predict_copied_content_at(
         &mut self,
         slot: u32,
         read: u32,
@@ -505,9 +633,9 @@ impl PlanBuilder {
                             .split_last()
                             .is_some_and(|(_, prefix)| prefix == self.condition_stack.as_slice())
             });
-        let later = self.source_writes[index + 1..].iter().any(|later| {
-            source_mutation_reaches(&later.resource, path) || may_alias(&later.resource, path)
-        });
+        let later = self.source_writes[index + 1..]
+            .iter()
+            .any(|later| later.reaches(path) || later.may_alias(path, &may_alias));
         let hazard = self.source_hazards_at_current_stage().any(|hazard| {
             source_mutation_reaches(&hazard.resource, path) || may_alias(&hazard.resource, path)
         });
@@ -609,9 +737,36 @@ impl PlanBuilder {
             .any(|path| self.source_written_in(writes.clone(), path, &may_alias))
     }
 
-    /// Mark the host write the effect at `slot` recorded as a create of a
-    /// name no file held.
+    /// Mark the write in `slot` as a copy whose every source was a file on
+    /// disk when it ran, so a later reader of what it wrote reads local bytes.
+    pub(crate) fn note_copy_of_files_on_disk(&mut self, slot: u32) {
+        if let Some(write) = self
+            .source_writes
+            .iter_mut()
+            .rev()
+            .find(|write| write.effect == Some(slot))
+        {
+            write.copies_files_on_disk = true;
+        }
+    }
+
+    /// Whether the write in `slot` copies files on disk
+    /// ([`PlanBuilder::note_copy_of_files_on_disk`]).
+    pub(crate) fn copies_files_on_disk(&self, slot: u32) -> bool {
+        self.source_writes
+            .iter()
+            .any(|write| write.effect == Some(slot) && write.copies_files_on_disk)
+    }
+
+    /// Mark the effect at `slot`, and the host write it recorded, as a create
+    /// of a name no file held: a temporary name the tool generates
+    /// (`mktemp`, Python's `tempfile`). The effect carries `fresh_name`, so
+    /// a reader knows nothing that existed before the call lies at or below
+    /// it.
     pub(crate) fn note_fresh_create(&mut self, slot: u32) {
+        self.effects[slot as usize]
+            .attributes
+            .insert("fresh_name".into(), AttrValue::Bool(true));
         if let Some(write) = self
             .source_writes
             .iter_mut()
@@ -729,8 +884,8 @@ impl PlanBuilder {
             .skip(range.start)
             .filter(|(_, write)| !write.fresh)
             .any(|(index, write)| {
-                source_mutation_reaches(&write.resource, path)
-                    || may_alias(&write.resource, path)
+                write.reaches(path)
+                    || write.may_alias(path, &may_alias)
                     || self.source_mutation_redirected(&write.resource, index, &may_alias)
             })
     }
@@ -752,31 +907,28 @@ fn record_subject_span(spans: &mut Vec<ByteSpan>, start: usize, end: usize) {
 /// Whether a mutation of `written` can change the file at `path`: the file
 /// itself or a directory containing it.
 fn written_path_reaches(written: &str, path: &str) -> bool {
-    let (written_folded, path_folded);
-    let (written, path) =
-        if crate::paths::path_platform(Some(path)) == effinterp_proto::PathPlatform::Windows {
-            written_folded = written.replace('\\', "/").to_ascii_lowercase();
-            path_folded = path.replace('\\', "/").to_ascii_lowercase();
-            (written_folded.as_str(), path_folded.as_str())
-        } else {
-            (written, path)
-        };
-    path.strip_prefix(written)
+    let platform = crate::paths::path_platform(Some(path));
+    let written = effinterp_proto::path_comparison_text(written, platform);
+    let path = effinterp_proto::path_comparison_text(path, platform);
+    path.strip_prefix(written.as_ref())
         .is_some_and(|rest| rest.is_empty() || rest.starts_with('/') || written.ends_with('/'))
 }
 
 /// The same source file spelling, including case and separator aliases on Windows.
 fn same_written_path(written: &str, path: &str) -> bool {
-    written == path
-        || (crate::paths::path_platform(Some(path)) == effinterp_proto::PathPlatform::Windows
-            && written
-                .replace('\\', "/")
-                .eq_ignore_ascii_case(&path.replace('\\', "/")))
+    let platform = crate::paths::path_platform(Some(path));
+    effinterp_proto::path_comparison_text(written, platform)
+        == effinterp_proto::path_comparison_text(path, platform)
 }
 
 /// Unknown targets may alias any source; retain disjointness supplied by typed
 /// paths, finite alternatives, and filesystem patterns in reviewed models.
 fn source_mutation_reaches(resource: &ResourceExpr, path: &str) -> bool {
+    // A bound shell path has an opaque expansion identity and is compared
+    // only with another bound shell path, never with a concrete candidate.
+    if resource.is_bound_shell_path() {
+        return false;
+    }
     match resource {
         ResourceExpr::Concrete {
             identity: ResourceIdentity::FsPath { path: written },

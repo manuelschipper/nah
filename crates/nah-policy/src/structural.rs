@@ -1,4 +1,6 @@
-//! Enforces non-disableable structural protection from shared evidence.
+//! Enforces non-disableable structural protection from shared evidence. The
+//! `self` rule a query decides, a read of Nah's signing key, is
+//! `flow_guards::nah_key_read`.
 
 use nah_proto::effects::{
     ControlTransport, FactPayload, FilesystemOperation, GuardEvidence, Knowledge, Reach, Realm,
@@ -22,6 +24,7 @@ pub(crate) fn reason(
         SelfRule::NahConfigChange if tier == NahProtectionTier::Permanent => {
             return "this would pause or forge a nah nap from the agent's side, which switches nah's protection off. A nap must be started by the operator in a separate terminal, so do not retry it another way".into();
         }
+        SelfRule::NahKeyRead => return crate::flow_guards::NAH_KEY_READ_REASON.into(),
         SelfRule::NahConfigChange => {
             "this would change nah's own settings, state or program, which could switch nah off"
         }

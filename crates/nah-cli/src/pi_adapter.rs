@@ -13,7 +13,8 @@ use crate::{
         runtime_field_names_covered, tool_input_non_empty_string, tool_input_object,
         tool_input_optional_non_empty_string, tool_input_string, tool_input_text_edits,
     },
-    hook_adapter,
+    code_input::{CodeInput, CodeIntake},
+    hook_adapter::{self, HookOutcome},
     runtime::{FailurePolicy, HookWiring, Runtime},
 };
 
@@ -37,52 +38,41 @@ pub(crate) fn run<R: Read, W: Write, E: Write>(
     stderr: &mut E,
     failure_policy: FailurePolicy,
 ) -> u8 {
-    let event = serde_json::from_reader::<_, hook_adapter::PluginEvent<PiHookInput>>(stdin)
-        .map(|event| event.call_to_decide(Runtime::Pi, |call| normalize_pi_hook_input(call).ok()));
+    let event =
+        serde_json::from_reader::<_, hook_adapter::PluginEvent<PiHookInput>>(stdin).map(|event| {
+            event.call_to_decide(Runtime::Pi, |call| {
+                normalize_pi_hook_input(call)
+                    .ok()
+                    .map(|(request, _)| request)
+            })
+        });
     let request = match event {
         Ok(Some(call)) => normalize_pi_hook_input(call),
         Ok(None) => return 0,
         Err(error) => Err(error.to_string()),
     };
-    let output = match request {
-        Ok(request) => {
-            match hook_adapter::decide_input(
-                request,
-                stderr,
-                Runtime::Pi,
-                HookWiring::User,
-                failure_policy,
-            ) {
-                hook_adapter::HookOutcome::Decision(decision) => decision.noting_plugin_reply(),
-                hook_adapter::HookOutcome::IrrelevantEvent => return 0,
-                hook_adapter::HookOutcome::MalformedInput => {
-                    hook_adapter::unavailable_plugin_reply(
-                        failure_policy,
-                        Runtime::Pi,
-                        hook_adapter::IntegrationUnavailable::MalformedInput,
-                    )
-                    .unwrap_or_else(|| hook_adapter::delegated_plugin_reply(None))
-                }
-                hook_adapter::HookOutcome::EvaluationUnavailable(kind) => {
-                    { hook_adapter::unavailable_plugin_reply(failure_policy, Runtime::Pi, kind) }
-                        .unwrap_or_else(|| {
-                            hook_adapter::delegated_plugin_reply(Some(
-                                hook_adapter::delegated_unavailable_message(
-                                    Runtime::Pi,
-                                    HookWiring::User,
-                                    kind,
-                                ),
-                            ))
-                        })
-                }
-            }
-        }
-        Err(_) => hook_adapter::unavailable_plugin_reply(
+    let outcome = match request {
+        Ok((request, code)) => hook_adapter::decide_input(
+            (request, code.as_ref()),
+            stderr,
+            Runtime::Pi,
+            HookWiring::User,
+            failure_policy,
+        ),
+        Err(_) => HookOutcome::MalformedInput,
+    };
+    let output = match outcome {
+        HookOutcome::Decision(decision) => decision.noting_plugin_reply(),
+        HookOutcome::IrrelevantEvent => return 0,
+        HookOutcome::MalformedInput => hook_adapter::unavailable_plugin_reply(
+            stderr,
             failure_policy,
             Runtime::Pi,
             hook_adapter::IntegrationUnavailable::MalformedInput,
-        )
-        .unwrap_or_else(|| hook_adapter::delegated_plugin_reply(None)),
+        ),
+        HookOutcome::EvaluationUnavailable(kind) => {
+            hook_adapter::unavailable_plugin_reply(stderr, failure_policy, Runtime::Pi, kind)
+        }
     };
     hook_adapter::write_hook_reply_line(stdout, output);
     0
@@ -93,7 +83,7 @@ pub(crate) fn normalize_call(
     tool_name: &str,
     tool_input: Value,
     cwd: &str,
-) -> Result<ToolCallInput, String> {
+) -> Result<(ToolCallInput, Option<CodeInput>), String> {
     normalize_pi_hook_input(PiHookInput {
         tool_name: tool_name.into(),
         tool_input,
@@ -102,10 +92,22 @@ pub(crate) fn normalize_call(
     })
 }
 
-fn normalize_pi_hook_input(input: PiHookInput) -> Result<ToolCallInput, String> {
+fn normalize_pi_hook_input(
+    input: PiHookInput,
+) -> Result<(ToolCallInput, Option<CodeInput>), String> {
     let original_input = input.tool_input.clone();
-    let lowered = tool_input_object(&input.tool_input, INVALID_PI_TOOL_INPUT)
-        .and_then(|object| lower_pi_tool(&input.tool_name, &input.tool_input, object));
+    let (lowered, code) = match crate::code_input::pi(&input.tool_name, &input.tool_input) {
+        CodeIntake::Code(code) => (
+            Ok((input.tool_name.as_str(), code.canonical_input())),
+            Some(code),
+        ),
+        CodeIntake::NotCode => (
+            tool_input_object(&input.tool_input, INVALID_PI_TOOL_INPUT)
+                .and_then(|object| lower_pi_tool(&input.tool_name, &input.tool_input, object)),
+            None,
+        ),
+        CodeIntake::Invalid => (Err(INVALID_PI_TOOL_INPUT.into()), None),
+    };
     let (tool, tool_input, normalization_complete) = match lowered {
         Ok((tool, tool_input)) => (
             tool,
@@ -129,6 +131,7 @@ fn normalize_pi_hook_input(input: PiHookInput) -> Result<ToolCallInput, String> 
             normalized
         }
     })
+    .map(|normalized| (normalized, code))
     .map_err(|error| error.to_string())
 }
 
@@ -179,6 +182,7 @@ mod tests {
             session_id: None,
         })
         .unwrap()
+        .0
     }
 
     #[test]
@@ -260,10 +264,31 @@ mod tests {
                 cwd: "/repo".into(),
                 session_id: None,
             })
-            .unwrap();
+            .unwrap()
+            .0;
             assert_eq!(call.tool(), name);
             assert_eq!(call.input(), &input);
             assert!(!call.normalization_complete());
         }
+    }
+
+    #[test]
+    fn powershell_takes_the_powershell_code_route() {
+        let source = "Remove-Item -Recurse C:\\repo\\build";
+        let (call, code) = normalize_pi_hook_input(PiHookInput {
+            tool_name: "powershell".into(),
+            tool_input: json!({"command":source,"timeout":30}),
+            cwd: "/repo".into(),
+            session_id: None,
+        })
+        .unwrap();
+        assert_eq!(call.tool(), "powershell");
+        assert!(call.normalization_complete());
+        assert_eq!(
+            code,
+            Some(CodeInput::PowerShell {
+                source: source.into()
+            })
+        );
     }
 }

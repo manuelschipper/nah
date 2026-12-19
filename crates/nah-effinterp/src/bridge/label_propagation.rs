@@ -11,12 +11,14 @@ use super::fact_projection::EffectProjection;
 use super::invocation_calls::add_gap;
 use super::observed_labels::{ObservedLabels, file_content_labels};
 use super::recursive_read_filters::{
-    excluded_name_list, excludes_component, honoured_ignores, ignore_rules_stand,
-    ignored_directories_skipped, observed_ignored_entries, observed_unset,
-    path_below_observed_root, skipped_by_archive_filters, skipped_by_excluded_names,
-    skipped_by_ignore_files, skipped_by_path_filters, skipped_by_search_filters,
+    excluded_name_list, excludes_component, file_skipped_by_name_globs, honoured_ignores,
+    ignore_rules_stand, ignored_directories_skipped, observed_ignored_entries, observed_unset,
+    path_below_observed_root, read_filters_leave_out, skipped_by_archive_filters,
+    skipped_by_excluded_names, skipped_by_ignore_files, skipped_by_path_filters,
+    skipped_by_search_filters,
 };
 use super::resource_projection::unconditionally_selects_path;
+use nah_proto::labels::sensitivity::NAH_SIGNING_KEY_NAME;
 use nah_proto::labels::{Sensitivity, credential_file::CredentialFile};
 
 /// Label each selection's content, propagate the labels along the relations
@@ -327,7 +329,7 @@ pub(super) fn propagate_sensitivity<'a>(
         let reads_through_links = crate::observation_request::reads_through_links(effect);
         // A move takes everything under what it names, so its content is the
         // observed entries exactly as a recursive read's is.
-        if matches!(
+        let takes_entries = matches!(
             effect.operation.as_str(),
             "filesystem.read" | "filesystem.move"
         ) && (effect.attributes.get("recursive") == Some(&effinterp_proto::AttrValue::Bool(true))
@@ -335,8 +337,8 @@ pub(super) fn propagate_sensitivity<'a>(
                 || effect.operation.as_str() == "filesystem.move"
                 // A glob's content is the entries it selects, not the
                 // directory word that bounds it.
-                || matches!(&effect.resource, effinterp_proto::ResourceExpr::Pattern { .. }))
-        {
+                || matches!(&effect.resource, effinterp_proto::ResourceExpr::Pattern { .. }));
+        if takes_entries {
             let observed = crate::observation_request::observation_bound(&effect.resource)
                 .and_then(|(path, _)| view.observed_path_for(effect, &path));
             tree_root = observed;
@@ -487,6 +489,14 @@ pub(super) fn propagate_sensitivity<'a>(
                                 .flatten()
                                 .filter(|label| *label != Sensitivity::None)
                         };
+                        // A search's file name globs decide files alone. The
+                        // signing key's label always marks a file; the others
+                        // also mark folders, which the search still enters.
+                        let opened = !file_skipped_by_name_globs(effect, path.as_str());
+                        let path_labels = |path: &nah_proto::ctx::AbsolutePath| {
+                            path_labels(path)
+                                .filter(move |label| opened || *label != Sensitivity::NahSigningKey)
+                        };
                         let linked_labels = followed.iter().flat_map(path_labels);
                         let direct_labels = path_labels(path);
                         for (values, found) in [
@@ -611,6 +621,21 @@ pub(super) fn propagate_sensitivity<'a>(
                     "descendant-scan-incomplete",
                 );
             }
+        }
+        // A read whose bytes the plan transfers copies what it names, so one
+        // of a folder takes the folder's entries although its model states no
+        // recursion (`shutil.copytree`, `fs.cpSync`).
+        let transfers = || {
+            graph.relations.iter().any(|relation| {
+                relation.kind == RelationKind::ContentPreservingTransfer
+                    && graph.occurrences[relation.from.0 as usize].fact == Some(effect_facts[index])
+            })
+        };
+        let unlisted_signing_key = effect.realm.is_host()
+            && takes_unlisted_nah_signing_key(view, effect)
+            && (takes_entries || transfers());
+        if unlisted_signing_key && !selected.contains(&Sensitivity::NahSigningKey) {
+            through_links.push(Sensitivity::NahSigningKey);
         }
         // A repository's configuration carries no label by its path
         // (`labels::sensitivity`): it is a secret source only when the bytes
@@ -833,8 +858,10 @@ pub(super) fn propagate_sensitivity<'a>(
         // A path with neither an observation nor a positive lexical label
         // keeps its own labels unknown. What a read takes from an earlier copy
         // is known whatever the path holds, as it is for a directory
-        // created in the same call.
-        if effect.realm.is_host() && (labels.sensitivity != Unknown || copied) {
+        // created in the same call, and so is the signing key in Nah's folder.
+        if effect.realm.is_host()
+            && (labels.sensitivity != Unknown || copied || unlisted_signing_key)
+        {
             // A finite union's member labels its owner's selection.
             let owner = &plan.effects[order].id;
             match &effect.resource {
@@ -1068,6 +1095,76 @@ pub(super) fn propagate_sensitivity<'a>(
     observed_labels
 }
 
+/// Whether `effect` reads the contents of Nah's own folder (`~/.nah`), whole
+/// or through a glob, in a way that takes its signing key, where no complete
+/// listing of the folder says whether the key is there. The key is then read
+/// as present: the folder is where Nah writes it, and a missed key cannot be
+/// taken back. The read's own filters still leave it out
+/// (`tar --exclude=nap.key`, `find ! -name 'nap.*'`). A read of a folder
+/// above, such as all of home, takes the key only where a listing shows it.
+fn takes_unlisted_nah_signing_key(
+    view: &crate::plan_view::PlanView<'_>,
+    effect: &effinterp_proto::Effect,
+) -> bool {
+    use nah_proto::observation::{DescendantObservation, PathKind, PathObservation};
+    if effect.operation.as_str() != "filesystem.read" {
+        return false;
+    }
+    let Some((folder, _)) = crate::observation_request::observation_bound(&effect.resource) else {
+        return false;
+    };
+    let observed = view.observed_path_for(effect, &folder);
+    if observed.is_some_and(|path| {
+        path.kind() == PathKind::Missing
+            || path
+                .descendants()
+                .is_some_and(DescendantObservation::complete)
+    }) {
+        return false;
+    }
+    let platform = view.authority().platform();
+    let key = format!(
+        "{}/{NAH_SIGNING_KEY_NAME}",
+        folder.trim_end_matches(['/', '\\'])
+    );
+    let (Ok(folder), Ok(key)) = (
+        nah_proto::ctx::AbsolutePath::new(platform, folder.as_ref()),
+        nah_proto::ctx::AbsolutePath::new(platform, key),
+    ) else {
+        return false;
+    };
+    if nah_proto::labels::sensitivity::sensitivity(
+        key.as_str(),
+        &key,
+        view.authority().home(),
+        view.path_identity(key.as_str()),
+        false,
+    ) != Sensitivity::NahSigningKey
+    {
+        return false;
+    }
+    // A subset chosen by a test that names nothing, such as a file's age,
+    // shows no particular entry among what it takes.
+    if let Some(narrowing) = crate::observation_request::selection_narrowing(&effect.resource)
+        && (narrowing.subset == effinterp_proto::FsSubset::Unnamed
+            || !narrowing.admits(effinterp_proto::FsEntryKind::File, NAH_SIGNING_KEY_NAME))
+    {
+        return false;
+    }
+    if let effinterp_proto::ResourceExpr::Pattern {
+        pattern: effinterp_proto::ResourcePattern::FsPath { glob, .. },
+    } = &effect.resource
+        && effinterp_proto::glob_match(glob, key.as_str()) != Ok(true)
+    {
+        return false;
+    }
+    let root = observed
+        .cloned()
+        .unwrap_or_else(|| PathObservation::new(folder, None, PathKind::Directory));
+    !read_filters_leave_out(effect, &root, &key)
+        && !removed_before(view.plan(), effect, key.as_str(), platform)
+}
+
 fn file_path(effect: &effinterp_proto::Effect) -> Option<&str> {
     match &effect.resource {
         effinterp_proto::ResourceExpr::Concrete {
@@ -1132,8 +1229,16 @@ fn selected_file_label(
             continue;
         }
         let next = written.get(&change.id).copied();
+        // Only an identified program's overwrite clears the label; any
+        // writer's label raises it.
         if next.is_some_and(|next| next != Sensitivity::None)
-            || !partial_file_write(change) && finishes_before(plan, change, read)
+            || !partial_file_write(change)
+                && finishes_before(plan, change, read)
+                && !super::model_identity::model_identity_unestablished(
+                    plan,
+                    change,
+                    identity.platform(),
+                )
         {
             label = next;
         }
@@ -1368,8 +1473,8 @@ fn entry_name(path: &str) -> &str {
 /// Whether an earlier command in the call surely removed the listed entry
 /// `path` before `read` takes it, and nothing put it back: the last change
 /// at it is a delete, of it or of a directory above it, that
-/// `finishes_before` the read. A move's delete is not one, since what it
-/// moves may land back in the tree.
+/// `finishes_before` the read, by a program Nah identified. A move's delete
+/// is not one, since what it moves may land back in the tree.
 fn removed_before(
     plan: &effinterp_proto::Plan,
     read: &effinterp_proto::Effect,
@@ -1403,6 +1508,7 @@ fn removed_before(
                         && other.operation.as_str() == "filesystem.move"
                         && other.resource == change.resource
                 }) && super::git_content_selection::finishes_before(plan, change, read)
+                    && !super::model_identity::model_identity_unestablished(plan, change, platform)
             }
             "filesystem.write" | "filesystem.move" | "filesystem.create" => removed = false,
             _ => {}

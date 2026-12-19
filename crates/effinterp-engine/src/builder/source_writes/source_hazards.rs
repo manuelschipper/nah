@@ -204,6 +204,7 @@ impl PlanBuilder {
                 self.source_writes.push(SourceWrite {
                     resource: hazard.resource,
                     placed_entries: None,
+                    directory_placement_certain: false,
                     changes_identity: hazard.changes_identity,
                     effect: None,
                     content: None,
@@ -214,6 +215,8 @@ impl PlanBuilder {
                     pipeline_stages: self.pipeline_stages.clone(),
                     conditions: None,
                     fresh: false,
+                    copies_files_on_disk: false,
+                    git_worktree_write: false,
                 });
             }
         }
@@ -234,8 +237,7 @@ impl PlanBuilder {
                 && write.effect.is_none_or(|slot| {
                     self.effects[slot as usize].operation.as_str() != "filesystem.move"
                 })
-                && (source_mutation_reaches(&write.resource, path)
-                    || may_alias(&write.resource, path))
+                && (write.reaches(path) || write.may_alias(path, may_alias))
         }) || self.source_hazards_at_current_stage().any(|hazard| {
             hazard.changes_identity
                 && (source_mutation_reaches(&hazard.resource, path)

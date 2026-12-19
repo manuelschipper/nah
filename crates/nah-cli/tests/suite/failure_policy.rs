@@ -231,32 +231,35 @@ fn minimal_irrelevant_event(runtime: &str) -> Option<Value> {
     }
 }
 
-/// What each adapter replies when it hands a call back to its runtime. An
-/// evaluation that failed with no decision log to record it in names no
-/// decision ID.
-fn delegated(runtime: &str, evaluation_failed: bool) -> Value {
-    let message = evaluation_failed.then_some(
-        "nah · could not finish safety evaluation; this call was delegated to the runtime",
-    );
-    let native = |code: i64, stdout: Value| json!({"code":code,"stdout":stdout});
-    match (runtime, evaluation_failed) {
-        ("claude" | "codex" | "grok", true) => {
-            native(0, json!({"systemMessage":message.as_ref().unwrap()}))
-        }
-        // Grok hands a call back with a reply that decides nothing.
-        ("grok", false) => native(0, json!({})),
-        ("pi" | "opencode" | "openclaw", failed) => {
-            let mut response = json!({"block":false,"evaluation_failed":failed});
-            if failed {
-                response["reason"] = json!(message.as_ref().unwrap());
-            }
-            native(0, response)
-        }
-        ("antigravity", _) => native(0, json!({"decision":"ask"})),
-        ("hermes", _) => native(0, json!({})),
-        ("claude" | "codex", false) => native(0, Value::Null),
+/// The neutral reply shape for each runtime, including whether it expects JSON.
+fn delegated(runtime: &str) -> Value {
+    match runtime {
+        "claude" | "codex" => Value::Null,
+        "grok" | "hermes" => json!({}),
+        "pi" | "opencode" | "openclaw" => json!({"block":false,"evaluation_failed":false}),
+        "antigravity" => json!({"decision":"ask"}),
         _ => unreachable!("{runtime}"),
     }
+}
+
+fn assert_silent_delegate(runtime: &str, observed: &Value, recorded: bool) {
+    assert_eq!(observed["code"], 0, "{runtime}: {observed}");
+    let expected = delegated(runtime);
+    if expected.is_null() {
+        assert_eq!(observed["stdout_raw"], "", "{runtime}: {observed}");
+    } else {
+        assert_eq!(observed["stdout"], expected, "{runtime}: {observed}");
+    }
+    let diagnostic = if recorded {
+        ""
+    } else {
+        "nah: delegated call not recorded"
+    };
+    assert_eq!(
+        observed["stderr"].as_str().unwrap().trim_end(),
+        diagnostic,
+        "{runtime}: {observed}"
+    );
 }
 
 #[test]
@@ -266,38 +269,18 @@ fn every_adapter_delegates_when_nah_cannot_decide() {
 
     for (runtime, payload) in danger(&project) {
         let observed = run_without_home(runtime, payload);
-        let expected = delegated(runtime, true);
-        assert!(
-            !observed.to_string().contains("nah why"),
-            "{runtime}: {observed}"
-        );
-        assert_eq!(observed["code"], expected["code"], "{runtime}: {observed}");
-        assert_eq!(
-            observed["stdout"], expected["stdout"],
-            "{runtime}: {observed}"
-        );
-        match runtime {
-            "antigravity" | "hermes" => assert!(
-                observed["stderr"]
-                    .as_str()
-                    .unwrap()
-                    .contains("could not finish safety evaluation"),
-                "{runtime}: {observed}"
-            ),
-            _ => {}
-        }
+        assert_silent_delegate(runtime, &observed, false);
     }
 }
 
 /// A read of one plain file under four hundred names spends the matcher work
 /// of `secrets/env-files-read` and `exfiltration/secret-upload`, so Nah cannot
-/// finish evaluating it and delegates. With those rules on, their unfinished
-/// work is guarded evidence and every adapter warns; with them off, nothing
-/// Nah evaluated shows an operation an enabled rule judges, so no adapter
-/// shows a message, and the decision log still counts each call incomplete,
-/// unless it cannot record the call.
+/// finish evaluating it and delegates. Running out of work warns no one, with
+/// those rules on or off: every adapter hands the call back with no message,
+/// and the decision log keeps each call with its failure for `nah why` and
+/// `nah log`. If the append fails, the hook emits a diagnostic on stderr.
 #[test]
-fn every_adapter_warns_of_an_incomplete_evaluation_only_on_guarded_evidence() {
+fn every_adapter_delegates_a_logged_unfinished_evaluation_silently() {
     let command = format!("cat{}", " f".repeat(400));
     for rules_on in [true, false] {
         let temp = tempfile::tempdir().unwrap();
@@ -318,29 +301,7 @@ fn every_adapter_warns_of_an_incomplete_evaluation_only_on_guarded_evidence() {
                 Some(temp.path()),
                 with_command(runtime, payload.clone(), &command),
             );
-            let expected = delegated(runtime, rules_on);
-            assert_eq!(observed["code"], expected["code"], "{runtime}: {observed}");
-            // The decision log holds each record, so a warning also names
-            // its decision.
-            let mut stdout = observed["stdout"].clone();
-            for key in ["systemMessage", "reason"] {
-                if let Some(text) = stdout.get(key).and_then(Value::as_str) {
-                    let (message, why) = text
-                        .split_once("; run `nah why decision-")
-                        .unwrap_or_else(|| panic!("{runtime}: {observed}"));
-                    assert!(why.ends_with("` for details"), "{runtime}: {observed}");
-                    stdout[key] = json!(message);
-                }
-            }
-            assert_eq!(stdout, expected["stdout"], "{runtime}: {observed}");
-            assert_eq!(
-                observed["stderr"]
-                    .as_str()
-                    .unwrap()
-                    .contains("could not finish safety evaluation"),
-                rules_on && matches!(*runtime, "antigravity" | "hermes"),
-                "{runtime}: {observed}"
-            );
+            assert_silent_delegate(runtime, &observed, true);
         }
         let log = support::nah(temp.path(), &project, &["log", "--json"], None);
         assert!(log.status.success(), "{log:?}");
@@ -365,9 +326,7 @@ fn every_adapter_warns_of_an_incomplete_evaluation_only_on_guarded_evidence() {
         if rules_on {
             continue;
         }
-        // A quiet call the decision log cannot record, here because another
-        // writer holds it past the append's wait, warns anyway and names no
-        // ID: the warning is then the only trace of it.
+        // Another writer holds the log past the append's wait.
         let held = std::fs::File::open(temp.path().join(".nah/audit.jsonl")).unwrap();
         std::fs::File::lock(&held).unwrap();
         for (runtime, payload) in &calls {
@@ -376,20 +335,7 @@ fn every_adapter_warns_of_an_incomplete_evaluation_only_on_guarded_evidence() {
                 Some(temp.path()),
                 with_command(runtime, payload.clone(), &command),
             );
-            let expected = delegated(runtime, true);
-            assert_eq!(observed["code"], expected["code"], "{runtime}: {observed}");
-            assert_eq!(
-                observed["stdout"], expected["stdout"],
-                "{runtime}: {observed}"
-            );
-            assert_eq!(
-                observed["stderr"]
-                    .as_str()
-                    .unwrap()
-                    .contains("could not finish safety evaluation"),
-                matches!(*runtime, "antigravity" | "hermes"),
-                "{runtime}: {observed}"
-            );
+            assert_silent_delegate(runtime, &observed, false);
         }
         std::fs::File::unlock(&held).unwrap();
     }
@@ -428,12 +374,9 @@ fn fail_closed_preserves_healthy_uncertainty() {
             with_command(runtime, payload, "unknown-tool --dynamic"),
             true,
         );
-        let expected = delegated(runtime, false);
-        assert_eq!(observed["code"], expected["code"], "{runtime}: {observed}");
-        assert_eq!(
-            observed["stdout"], expected["stdout"],
-            "{runtime}: {observed}"
-        );
+        let expected = delegated(runtime);
+        assert_eq!(observed["code"], 0, "{runtime}: {observed}");
+        assert_eq!(observed["stdout"], expected, "{runtime}: {observed}");
     }
 
     // OpenCode 2.x shell options that leave the command's effects unchanged.
@@ -450,11 +393,7 @@ fn fail_closed_preserves_healthy_uncertainty() {
             "session_id":"session-1"
         });
         let observed = run_adapter_mode("opencode", Some(temp.path()), payload, true);
-        assert_eq!(
-            observed["stdout"],
-            delegated("opencode", false)["stdout"],
-            "{observed}"
-        );
+        assert_eq!(observed["stdout"], delegated("opencode"), "{observed}");
     }
 }
 
@@ -583,9 +522,20 @@ fn fail_closed_blocks_command_walk_cuts_but_keeps_completed_walk_partials() {
     let flat = "echo hi; ".repeat(20_000);
     // A completed syntax walk can have partial evidence, including when a
     // loop revisits syntax it already entered. Fail-closed still delegates.
+    // A loop that starts Python once per member proves each module stem has
+    // no native extension once, so its imports do not spend the walk's steps
+    // every launch.
+    let imports = format!(
+        "for i in {}; do python -c \"from sglang.srt.function_call.qwen25_detector import D\"; done",
+        (1..=20)
+            .map(|i| i.to_string())
+            .collect::<Vec<_>>()
+            .join(" ")
+    );
     for command in [
         flat.as_str(),
         "for i in {1..30}; do for j in {1..30}; do echo \"$i,$j\" >> /tmp/grid.csv; done; done",
+        imports.as_str(),
     ] {
         let observed = run_adapter_mode("claude", Some(temp.path()), payload(command), true);
         assert_ne!(
@@ -594,14 +544,22 @@ fn fail_closed_blocks_command_walk_cuts_but_keeps_completed_walk_partials() {
         );
     }
     // When the walker never enters all of a benign loop body, its cutoff is
-    // an evaluation failure, not just incomplete evidence.
+    // an evaluation failure, not just incomplete evidence. The default policy
+    // delegates it with no message and logs the failure.
     let command = format!("while read l; do {flat} done < /tmp/input.txt");
     let default = run_adapter_mode("claude", Some(temp.path()), payload(&command), false);
-    assert_ne!(
-        default["stdout"]["hookSpecificOutput"]["permissionDecision"], "deny",
-        "{default}"
+    assert_eq!(default["stdout"], Value::Null, "{default}");
+    let audit = std::fs::read_to_string(temp.path().join(".nah/audit.jsonl")).unwrap();
+    let record: Value = serde_json::from_str(audit.lines().last().unwrap()).unwrap();
+    assert_eq!(record["core"]["verdict"], "delegate", "{record}");
+    assert!(
+        record["failures"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|failure| failure["code"] == "command-walk-limit"),
+        "{record}"
     );
-    assert!(default["stdout"]["systemMessage"].is_string(), "{default}");
     let strict = run_adapter_mode("claude", Some(temp.path()), payload(&command), true);
     assert_native_deny("claude", &strict);
 }
@@ -730,18 +688,17 @@ fn fail_closed_blocks_unknown_fields_on_known_claude_and_codex_tools() {
 }
 
 #[test]
-fn fail_closed_denies_malformed_input_and_records_only_fixed_evidence() {
+fn malformed_input_is_recorded_under_both_failure_policies() {
     let temp = tempfile::tempdir().unwrap();
     let project = repo(temp.path());
     let raw_secret = "malformed-secret-value";
 
-    for (runtime, _) in danger(&project) {
-        let observed = run_adapter_mode(
-            runtime,
-            Some(temp.path()),
-            json!({"unexpected":raw_secret}),
-            true,
-        );
+    let calls = danger(&project);
+    for (runtime, _) in &calls {
+        let malformed = json!({"unexpected":raw_secret});
+        let observed = run_adapter(runtime, Some(temp.path()), malformed.clone());
+        assert_silent_delegate(runtime, &observed, true);
+        let observed = run_adapter_mode(runtime, Some(temp.path()), malformed, true);
         assert_native_deny(runtime, &observed);
         assert!(
             !observed.to_string().contains(raw_secret),
@@ -751,11 +708,13 @@ fn fail_closed_denies_malformed_input_and_records_only_fixed_evidence() {
 
     let records = std::fs::read_to_string(temp.path().join(".nah/audit.jsonl")).unwrap();
     assert!(!records.contains(raw_secret));
+    assert_eq!(records.lines().count(), 2 * calls.len());
     for line in records.lines() {
         let record: Value = serde_json::from_str(line).unwrap();
         assert_eq!(record["status"], "unavailable");
         assert_eq!(record["command"], "[unavailable]");
         assert_eq!(record["failures"][0]["source"], "integration");
+        assert_eq!(record["failures"][0]["code"], "malformed");
     }
 }
 
@@ -827,13 +786,10 @@ fn every_adapter_delegates_malformed_pre_tool_inputs() {
         ];
         for (field, payload) in cases {
             let observed = run_adapter(runtime, Some(temp.path()), payload);
-            let expected = delegated(runtime, false);
+            let expected = delegated(runtime);
+            assert_eq!(observed["code"], 0, "{runtime} {field}: {observed}");
             assert_eq!(
-                observed["code"], expected["code"],
-                "{runtime} {field}: {observed}"
-            );
-            assert_eq!(
-                observed["stdout"], expected["stdout"],
+                observed["stdout"], expected,
                 "{runtime} {field}: {observed}"
             );
         }
@@ -859,12 +815,9 @@ fn every_adapter_delegates_every_json_input_shape() {
                 Some(temp.path()),
                 with_tool_input(runtime, payload.clone(), input),
             );
-            let expected = delegated(runtime, false);
-            assert_eq!(observed["code"], expected["code"], "{runtime}: {observed}");
-            assert_eq!(
-                observed["stdout"], expected["stdout"],
-                "{runtime}: {observed}"
-            );
+            let expected = delegated(runtime);
+            assert_eq!(observed["code"], 0, "{runtime}: {observed}");
+            assert_eq!(observed["stdout"], expected, "{runtime}: {observed}");
         }
     }
 }

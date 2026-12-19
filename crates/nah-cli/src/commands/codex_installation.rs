@@ -8,7 +8,7 @@ mod managed_requirements;
 
 use std::path::{Path, PathBuf};
 
-use nah_proto::ctx::{AbsolutePath, Platform};
+use nah_proto::ctx::AbsolutePath;
 use serde_json::{Value, json};
 
 use crate::{live_state, runtime::FailurePolicy};
@@ -49,16 +49,7 @@ pub(crate) fn mutate_codex_hook(
         Some("Open Codex, run /hooks, and trust the new hooks before use."),
     );
     mutation.replaced_programs = replaced_programs;
-    if install {
-        mutation.coverage_notice = codex_coverage_notice(platform);
-    }
     Ok(mutation)
-}
-
-pub(super) fn codex_coverage_notice(platform: Platform) -> Option<&'static str> {
-    (platform == Platform::Windows).then_some(
-        "coverage: native file tools are guarded; shell commands are not analysed on Windows, even with --fail-closed",
-    )
 }
 
 pub(crate) fn codex_hook_status(home: &AbsolutePath) -> Result<RuntimeHookInspection, String> {

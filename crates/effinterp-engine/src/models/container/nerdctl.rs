@@ -3,6 +3,7 @@ use effinterp_proto::{CoverageLevel, Domain, ProvenanceRef};
 use super::container_cleanup::emit_container_cleanup;
 use super::container_execution::{ContainerRunMode, model_container_exec, model_container_run};
 use super::container_lifecycle::model_container_lifecycle;
+use super::daemon_transport::DaemonTransport;
 use crate::builder::PlanBuilder;
 use crate::models::args::{
     DOCKER_EXEC, DOCKER_RUN, FlagSpec, inner_start, parse_go_cli_bool, scan_pflag,
@@ -139,10 +140,19 @@ impl CommandModel for Nerdctl {
                     model_stack: ctx.model_stack.clone(),
                     ..*ctx
                 };
+                // nerdctl talks only to a containerd socket on this machine.
+                let transport = DaemonTransport::Local;
                 if sub == "exec" {
-                    model_container_exec(builder, &ctx, model, sub_index + 1, false);
+                    model_container_exec(builder, &ctx, model, sub_index + 1, false, transport);
                 } else {
-                    model_container_run(builder, &ctx, model, sub_index + 1, ContainerRunMode::Run);
+                    model_container_run(
+                        builder,
+                        &ctx,
+                        model,
+                        sub_index + 1,
+                        ContainerRunMode::Run,
+                        transport,
+                    );
                 }
             }
             _ => self.owner.apply(builder, ctx, model),

@@ -38,6 +38,18 @@ impl PlanBuilder {
             })
     }
 
+    /// Whether the current execution is source the analyzed subject's own
+    /// process runs: every execution on the stack is a source subject, so no
+    /// program was launched for it.
+    pub(crate) fn runs_in_root_process(&self) -> bool {
+        self.execution_stack.iter().all(|node| {
+            matches!(
+                self.execution_nodes[node.0 as usize].subject,
+                Subject::Source { .. }
+            )
+        })
+    }
+
     /// An explicit shell invocation may load startup files before running
     /// its requested command. A shell subject or an in-process substitution
     /// does not introduce a second shell startup.
@@ -124,6 +136,11 @@ impl PlanBuilder {
         self.execution_stack.last().copied().unwrap_or_default()
     }
 
+    /// The process table the current execution draws on.
+    pub(crate) fn current_process_table(&self) -> effinterp_proto::ProcessTable {
+        self.execution_nodes[self.current_execution().0 as usize].process_table
+    }
+
     /// Charge for the execution node before assigning a reference into the graph.
     pub(crate) fn execution_node(&mut self, node: ExecutionNode) -> Option<ExecutionNodeRef> {
         let span = self.first_source_span(&node.evidence);
@@ -149,6 +166,14 @@ impl PlanBuilder {
 
     pub(crate) fn execution_is_exact(&self, node: ExecutionNodeRef) -> bool {
         self.execution_nodes[node.0 as usize].assurance == ExecutionAssurance::Exact
+    }
+
+    /// Whether a request proof crosses this execution's selection
+    /// ([`ExecutionAssurance::names_program`]).
+    pub(crate) fn execution_names_program(&self, node: ExecutionNodeRef) -> bool {
+        self.execution_nodes[node.0 as usize]
+            .assurance
+            .names_program()
     }
 
     pub(crate) fn execution_environment(
@@ -207,6 +232,7 @@ impl PlanBuilder {
                 && self.stream_origins(&node.streams) == streams
                 && node.mounts == candidate.mounts
                 && node.realm == candidate.realm
+                && node.process_table == candidate.process_table
         })
     }
 
@@ -425,6 +451,24 @@ impl PlanBuilder {
         self.execution_nodes.get(execution.0 as usize)
     }
 
+    /// Record that the current execution launches a program named `name`,
+    /// the name its word fixes wherever its directory points
+    /// (`crate::exec::fixed_program_name`, the one reader of that name).
+    pub(crate) fn record_launch_name(&mut self, name: &str) {
+        let execution = self.current_execution();
+        self.launch_names.push((execution, name.to_string()));
+    }
+
+    /// The program name `execution`'s word fixes, if it fixes one: the key a
+    /// catalog model is found by, and the name a danger binding reads.
+    pub(crate) fn launch_name(&self, execution: ExecutionNodeRef) -> Option<&str> {
+        self.launch_names
+            .iter()
+            .rev()
+            .find(|(launch, _)| *launch == execution)
+            .map(|(_, name)| name.as_str())
+    }
+
     /// Whether `execution` reads the standard input of the child launched as
     /// `root`: each execution from it up to `root` inherits its standard
     /// input from the one that launched it. A pipe, a supplied value or a
@@ -553,10 +597,21 @@ impl PlanBuilder {
         if effect.execution == root {
             return self.source_span(&effect.provenance);
         }
+        self.launched_source_span_in_execution(effect.execution, root)
+    }
+
+    /// The span, in the source parsed by `root`, of the command `root`
+    /// launched that `execution` is or runs beneath. `None` for `root`
+    /// itself, whose own records carry their spans.
+    pub(crate) fn launched_source_span_in_execution(
+        &self,
+        execution: ExecutionNodeRef,
+        root: ExecutionNodeRef,
+    ) -> Option<effinterp_proto::ByteSpan> {
         self.execution_edges
             .iter()
             .filter(|edge| edge.from == root && !edge.cycle)
-            .find(|edge| self.execution_is_within(edge.to, effect.execution))
+            .find(|edge| self.execution_is_within(edge.to, execution))
             .and_then(|edge| self.execution_nodes.get(edge.to.0 as usize)?.source_span)
     }
 

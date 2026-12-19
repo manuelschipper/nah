@@ -18,7 +18,12 @@ use super::shell_word::quote_posix_shell_word;
 use super::{RuntimeHookInspection, RuntimeHookStatus, RuntimeMutation};
 
 const HOOK_NAME: &str = "nah";
-const HOOK_MATCHER: &str = "run_command|view_file|write_to_file|replace_file_content|multi_replace_file_content|list_dir|find_by_name|grep_search";
+/// The tools nah's hook decides. `read_file`, `write_file` and `edit_file`
+/// are agy's current file tools. Every agy from 1.5.4 through 1.5.25, the
+/// newest checked, still ships the legacy file tools (`view_file` to
+/// `multi_replace_file_content`), and keeps `list_dir`, `find_by_name` and
+/// `grep_search` for custom agents that list them, so their names stay.
+const HOOK_MATCHER: &str = "run_command|read_file|write_file|edit_file|view_file|write_to_file|replace_file_content|multi_replace_file_content|list_dir|find_by_name|grep_search";
 
 pub(crate) fn mutate_antigravity_hook(
     install: bool,

@@ -44,6 +44,8 @@ pub(in crate::shell) struct PrintedItemLoop {
     /// lines `read` takes backslashes out of, are cut as xargs cuts its
     /// input.
     lines: bool,
+    /// `true` for a `while read` loop; `false` for a `for` list over a capture.
+    from_read: bool,
     /// The directory the loop runs in, which a relative printed path names
     /// an entry of.
     cwd: Option<ResourceExpr>,
@@ -80,6 +82,7 @@ impl PrintedItemLoop {
             variable: variable.to_owned(),
             nul: false,
             lines: false,
+            from_read: false,
             cwd: env.cwd_resource.clone(),
             entry: None,
             writes_before_body: None,
@@ -149,6 +152,7 @@ impl PrintedItemLoop {
                 variable: variable?,
                 nul,
                 lines: raw,
+                from_read: true,
                 cwd: env.cwd_resource.clone(),
                 entry: None,
                 writes_before_body: None,
@@ -164,6 +168,7 @@ impl PrintedItemLoop {
         PrintedPathConsumer::LoopItems {
             nul: self.nul,
             lines: self.lines,
+            from_read: self.from_read,
         }
     }
 

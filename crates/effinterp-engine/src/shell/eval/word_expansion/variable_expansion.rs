@@ -190,9 +190,10 @@ impl Shell<'_> {
                     expansion.producers.extend(read.iter().cloned());
                     expansion.parts.push(WordPart::Unknown);
                 }
-                Some(ArrayValue::Alternatives(_)) => {
+                // bash reads an associative array's bare name as its key `0`.
+                Some(ArrayValue::Alternatives(_) | ArrayValue::Keyed { .. }) => {
                     let mut element = super::WordConversion::default();
-                    self.expand_array_element(builder, env, name, "0", &mut element);
+                    self.expand_array_element(builder, env, name, "0", false, &mut element);
                     expansion.parts.extend(element.parts);
                     expansion.assign_nodes.extend(element.assign_nodes);
                     expansion.producers.extend(element.producers);

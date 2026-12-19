@@ -13,9 +13,9 @@ use effinterp_proto::{
 use crate::SourcePurpose;
 use crate::builder::PlanBuilder;
 use crate::models::common::{
-    RuntimeSourceLanguage, arg_node, code_execution, opaque_source, operand_effect,
-    runtime_searched_source, runtime_selected_source, runtime_unobserved_input,
-    syntax_check_operand,
+    RuntimeSourceLanguage, arg_node, code_execution, executed_file_read, opaque_source,
+    runtime_possible_written_source, runtime_searched_source, runtime_selected_source,
+    runtime_unobserved_input, syntax_check_operand,
 };
 use crate::models::registry::launcher::LauncherInvocation;
 use crate::models::{InvocationCtx, source_refusal_detail};
@@ -206,13 +206,12 @@ fn nest_script(
     strip_preamble: bool,
     cwd: Option<String>,
 ) {
-    operand_effect(
+    executed_file_read(
         builder,
         ctx,
         model_node,
         index as u32,
         script,
-        "filesystem.read",
         BTreeMap::new(),
     );
     code_execution(
@@ -224,69 +223,68 @@ fn nest_script(
         "file",
         BTreeMap::new(),
     );
-    let resolved = ctx
-        .script_operand_path(script)
-        .map_or(SourceResolution::Unavailable, |path| {
-            ctx.resolve_source_operand(builder, &path, SourcePurpose::LaunchedScript)
-        });
-    match resolved {
-        SourceResolution::Source {
-            origin: path,
-            source,
-        } => {
-            let source = if strip_preamble {
-                let Some(offset) = source
-                    .split_inclusive('\n')
-                    .scan(0, |offset, line| {
-                        let start = *offset;
-                        *offset += line.len();
-                        Some((start, line))
-                    })
-                    .find_map(|(offset, line)| {
-                        (line.starts_with("#!") && line.contains("ruby")).then_some(offset)
-                    })
-                else {
-                    opaque_source(builder, model_node, "ruby -x source has no ruby shebang");
-                    return;
+    ctx.for_launched_script_source(
+        builder,
+        ctx.script_operand_path(script).as_deref(),
+        |builder, resolved| match resolved {
+            SourceResolution::Source {
+                origin: path,
+                source,
+            } => {
+                let source = if strip_preamble {
+                    let Some(offset) = source
+                        .split_inclusive('\n')
+                        .scan(0, |offset, line| {
+                            let start = *offset;
+                            *offset += line.len();
+                            Some((start, line))
+                        })
+                        .find_map(|(offset, line)| {
+                            (line.starts_with("#!") && line.contains("ruby")).then_some(offset)
+                        })
+                    else {
+                        opaque_source(builder, model_node, "ruby -x source has no ruby shebang");
+                        return;
+                    };
+                    source[offset..].to_string()
+                } else {
+                    source
                 };
-                source[offset..].to_string()
-            } else {
-                source
-            };
-            let arg = arg_node(builder, ctx, index as u32);
-            ctx.nest_script_subject(
-                builder,
-                Subject::Source {
-                    dialect: None,
-                    language: "ruby".to_string(),
-                    source,
-                    cwd,
-                    context: Default::default(),
-                },
-                &[model_node, arg],
-                path,
-                index,
-            );
-        }
-        SourceResolution::Refused(refusal) => {
-            if let Some(detail) = source_refusal_detail(
-                builder,
-                refusal,
-                "ruby script source is not part of the invocation",
-            ) {
-                opaque_source(builder, model_node, &detail);
+                let arg = arg_node(builder, ctx, index as u32);
+                ctx.nest_script_subject(
+                    builder,
+                    Subject::Source {
+                        dialect: None,
+                        language: "ruby".to_string(),
+                        source,
+                        cwd: cwd.clone(),
+                        context: Default::default(),
+                    },
+                    &[model_node, arg],
+                    path,
+                    index,
+                );
             }
-        }
-        SourceResolution::UnsupportedEncoding => {
-            opaque_source(builder, model_node, "ruby script source is not valid UTF-8")
-        }
-        SourceResolution::AlreadySelected => (),
-        SourceResolution::Unavailable => opaque_source(
-            builder,
-            model_node,
-            "ruby script source is not part of the invocation",
-        ),
-    }
+            SourceResolution::Refused(refusal) => {
+                if let Some(detail) = source_refusal_detail(
+                    builder,
+                    refusal,
+                    "ruby script source is not part of the invocation",
+                ) {
+                    opaque_source(builder, model_node, &detail);
+                }
+            }
+            SourceResolution::UnsupportedEncoding => {
+                opaque_source(builder, model_node, "ruby script source is not valid UTF-8")
+            }
+            SourceResolution::AlreadySelected => (),
+            SourceResolution::Unavailable => opaque_source(
+                builder,
+                model_node,
+                "ruby script source is not part of the invocation",
+            ),
+        },
+    );
 }
 
 fn ruby_option_has_class(
@@ -309,8 +307,9 @@ fn rubyopt_disabled(ctx: &InvocationCtx, grammar: &LauncherGrammarDeclaration) -
     })
 }
 
-/// -I roots precede installed features. Stop at the first root whose
-/// spelling, base, or precedence cannot be established.
+/// The load path before installed features: -I directories, then `RUBYLIB`
+/// entries (ruby(1)). Stop at the first root whose spelling, base, or
+/// precedence cannot be established.
 fn ruby_include_roots(
     builder: &PlanBuilder,
     ctx: &InvocationCtx,
@@ -321,8 +320,7 @@ fn ruby_include_roots(
     if !rubyopt_disabled
         && ctx.environment_value("RUBYOPT").is_some_and(|value| {
             !matches!(value, ResourceExpr::Literal { value }
-            if value.split_ascii_whitespace().all(|option|
-                ruby_option_has_class(grammar, option, LauncherOptionClassDeclaration::RubyoptWarning)))
+                if rubyopt_keeps_load_path(&value, grammar))
         })
     {
         return Vec::new();
@@ -343,21 +341,71 @@ fn ruby_include_roots(
             .as_ref()
             .and_then(|argument| argument.word.as_literal())
         else {
-            break;
+            return roots;
         };
-        for entry in path.split(separator).filter(|entry| !entry.is_empty()) {
-            if entry.starts_with('~')
-                || (invocation.cwd.is_some() && !crate::paths::is_absolute(entry))
-            {
-                return roots;
-            }
-            if crate::paths::join_source_path(ctx.runtime_cwd, entry).is_none() {
-                return roots;
-            }
+        if !push_ruby_load_path_entries(&mut roots, path, separator, ctx, invocation) {
+            return roots;
+        }
+    }
+    if let Some(ResourceExpr::Literal { value }) = ctx.environment_value("RUBYLIB") {
+        push_ruby_load_path_entries(&mut roots, &value, separator, ctx, invocation);
+    }
+    roots
+}
+
+/// Append the entries of one load-path list; false at the first entry whose
+/// directory cannot be established, which ends the established prefix. A
+/// repeated entry is kept once, where it first appears: searching it again
+/// finds nothing new.
+fn push_ruby_load_path_entries(
+    roots: &mut Vec<String>,
+    list: &str,
+    separator: char,
+    ctx: &InvocationCtx,
+    invocation: &LauncherInvocation,
+) -> bool {
+    let directory = |entry: &str| crate::paths::join_source_path(ctx.runtime_cwd, entry);
+    for entry in list.split(separator).filter(|entry| !entry.is_empty()) {
+        if entry.starts_with('~') || (invocation.cwd.is_some() && !crate::paths::is_absolute(entry))
+        {
+            return false;
+        }
+        let Some(joined) = directory(entry) else {
+            return false;
+        };
+        if !roots
+            .iter()
+            .any(|root| directory(root) == Some(joined.clone()))
+        {
             roots.push(entry.to_string());
         }
     }
-    roots
+    true
+}
+
+/// Whether a literal `RUBYOPT` leaves the load path as the command line and
+/// `RUBYLIB` state it: only warning switches and `-r` features, which Ruby
+/// searches for on that path.
+fn rubyopt_keeps_load_path(value: &str, grammar: &LauncherGrammarDeclaration) -> bool {
+    let mut words = value.split_ascii_whitespace();
+    while let Some(word) = words.next() {
+        let option = word.trim_matches(['\'', '"']);
+        if matches!(option, "-r" | "--require") {
+            if words.next().is_none() {
+                return false;
+            }
+        } else if !(option.len() > 2 && option.starts_with("-r")
+            || option.starts_with("--require=")
+            || ruby_option_has_class(
+                grammar,
+                option,
+                LauncherOptionClassDeclaration::RubyoptWarning,
+            ))
+        {
+            return false;
+        }
+    }
+    true
 }
 
 fn ruby_preload_inputs(
@@ -384,15 +432,15 @@ fn ruby_preload_inputs(
                                 .flatten()
                         });
                     if let Some(request) = request {
-                        ruby_preload(
-                            builder,
-                            ctx,
-                            model_node,
-                            request.trim_matches(['\'', '"']),
-                            ExecutionSelector::Environment {
-                                variable: "RUBYOPT".to_string(),
-                            },
-                        );
+                        let request = request.trim_matches(['\'', '"']);
+                        let selector = ExecutionSelector::Environment {
+                            variable: "RUBYOPT".to_string(),
+                        };
+                        if crate::dependency_calls::is_path_specifier(request)
+                            || !ruby_preload_search(builder, ctx, model_node, request, &selector)
+                        {
+                            ruby_preload(builder, ctx, model_node, request, selector);
+                        }
                         if matches!(option, "-r" | "--require") {
                             index += 1;
                         }
@@ -484,18 +532,20 @@ fn ruby_preload_search(
     }
     let feature = crate::lang::ruby::ruby_require_feature_path(request);
     let roots = ctx.nest.ruby_include_roots.borrow().clone();
-    let mut candidates = Vec::new();
-    for root in roots {
-        let candidate = format!("{root}/{feature}");
-        let Some((namespace, path)) = crate::paths::join_source_path(ctx.runtime_cwd, &candidate)
-        else {
-            return false;
-        };
-        candidates.push(candidate);
+    // Stop at the first root that cannot be joined: it may hold the feature.
+    let (candidates, requests): (Vec<_>, Vec<_>) = roots
+        .iter()
+        .map_while(|root| {
+            let candidate = format!("{root}/{feature}");
+            crate::paths::join_source_path(ctx.runtime_cwd, &candidate)
+                .map(|request| (candidate, request))
+        })
+        .unzip();
+    for (index, (namespace, path)) in requests.iter().enumerate() {
         match ctx.nest.resolve_source_candidate(
             builder,
-            &path,
-            namespace,
+            path,
+            *namespace,
             SourcePurpose::InvocationInput,
         ) {
             SourceCandidate::Refused(crate::SourceRefusal::Unavailable(
@@ -504,15 +554,27 @@ fn ruby_preload_search(
             SourceCandidate::Source(_) | SourceCandidate::Written { .. } => {}
             SourceCandidate::Refused(crate::SourceRefusal::Unavailable(
                 crate::UnavailableReason::Stale,
-            )) if ctx.nest.has_named_source_write(builder, &path) => {}
-            _ => return false,
+            )) if ctx.nest.has_named_source_write(builder, path) => {}
+            _ => {
+                runtime_possible_written_source(
+                    builder,
+                    ctx,
+                    request,
+                    &requests,
+                    index,
+                    ExecutionInputRole::UnexpectedSelected,
+                    ExecutionPhase::Preload,
+                    selector.clone(),
+                );
+                return false;
+            }
         }
         runtime_searched_source(
             builder,
             ctx,
             model_node,
             request,
-            candidates,
+            candidates[..=index].to_vec(),
             ExecutionInputRole::UnexpectedSelected,
             ExecutionPhase::Preload,
             selector.clone(),

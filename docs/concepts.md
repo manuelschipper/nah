@@ -38,9 +38,8 @@ If guards never ran, any `.env` read can block on the error path, even one used
 for counting, copying or Compose configuration. A late deadline preserves
 completed guard exemptions; work exhaustion checks only the unfinished guards.
 With no plan, a small screen covers plain-word `rm`, `cat`, curl file uploads,
-and native `Read`, not quoting, shell syntax, wrappers or source files. A
-failure that delegates carries a `nah why <ID>` hint; rule switches and naps
-apply.
+and native `Read`, not quoting, shell syntax, wrappers or source files. Rule
+switches and naps apply to this screen.
 
 nah never approves. Delegation returns control to the runtime's permission or
 execution behavior; nah is neither an approval UI nor a sandbox.

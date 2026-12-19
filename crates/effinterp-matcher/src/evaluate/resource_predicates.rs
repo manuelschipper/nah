@@ -98,9 +98,7 @@ impl Evaluator<'_> {
                 },
             },
             ResourcePredicate::Family { family } => resource_family(target.resource, family),
-            ResourcePredicate::Variant { variant } => {
-                identity(target.resource, variant).map_or_else(|truth| truth, |_| Truth::True)
-            }
+            ResourcePredicate::Variant { variant } => resource_variant(target.resource, variant),
             ResourcePredicate::Label { label, observation } => {
                 self.resource_label(label, observation, target, effect)
             }
@@ -264,11 +262,47 @@ fn resource_family(resource: &ResourceExpr, family: &str) -> Truth {
         }
         ResourceExpr::Pattern { pattern } => (pattern.family().0.as_ref() == family).into(),
         ResourceExpr::Unresolved { family: actual } => (actual.0.as_ref() == family).into(),
+        ResourceExpr::Union { alternatives } if !alternatives.is_empty() => {
+            let mut readings = alternatives
+                .iter()
+                .map(|member| resource_family(member, family));
+            let first = readings.next().expect("nonempty resource union");
+            if readings.all(|reading| reading == first) {
+                first
+            } else {
+                Truth::Unknown(vec![Unknown::ResourceFamilyUnavailable])
+            }
+        }
         resource => match (expected.domain(), resource_domain(resource)) {
             (Some(expected), Some(actual)) if actual != expected => Truth::False,
             _ => Truth::Unknown(vec![Unknown::ResourceFamilyUnavailable]),
         },
     }
+}
+
+/// Whether `resource` is of `variant`. A union of concrete identities, such
+/// as the two profile files PowerShell's `$PROFILE` names, is of a variant
+/// when every alternative is, and of none when no alternative is, whichever
+/// alternative it turns out to be.
+fn resource_variant(resource: &ResourceExpr, variant: &ResourceVariant) -> Truth {
+    if let ResourceExpr::Union { alternatives } = resource {
+        let identities = alternatives
+            .iter()
+            .map(|alternative| match alternative {
+                ResourceExpr::Concrete { identity } => Some(variant.matches(identity)),
+                _ => None,
+            })
+            .collect::<Option<Vec<_>>>();
+        if let Some(identities) = identities.filter(|identities| !identities.is_empty()) {
+            if identities.iter().all(|matches| *matches) {
+                return Truth::True;
+            }
+            if identities.iter().all(|matches| !matches) {
+                return Truth::False;
+            }
+        }
+    }
+    identity(resource, variant).map_or_else(|truth| truth, |_| Truth::True)
 }
 
 fn identity<'a>(
@@ -316,6 +350,19 @@ fn selection_shape(target: EffectTarget<'_>, expected: SelectionShape, required:
     }
     match target.resource {
         ResourceExpr::Pattern { .. } => (expected == SelectionShape::Pattern).into(),
+        ResourceExpr::Union { alternatives }
+            if !alternatives.is_empty()
+                && alternatives.iter().all(|alternative| {
+                    matches!(
+                        alternative,
+                        ResourceExpr::Pattern {
+                            pattern: effinterp_proto::ResourcePattern::FsPath { .. },
+                        }
+                    )
+                }) =>
+        {
+            (expected == SelectionShape::Pattern).into()
+        }
         ResourceExpr::Union { alternatives }
             if !alternatives.is_empty()
                 && alternatives

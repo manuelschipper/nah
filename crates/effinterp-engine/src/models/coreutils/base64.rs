@@ -57,18 +57,24 @@ fn scan_base64(argv: &[Word]) -> (Scanned<'_>, Vec<(u32, String)>) {
 /// no option it could spell instead makes the call do anything but decode,
 /// print help or fail.
 fn base64_stream(argv: &[Word], scanned: &Scanned<'_>) -> bool {
+    base64_options_reviewed(argv, scanned)
+        && scanned.operands.iter().all(|(index, word)| {
+            word.as_literal().is_some()
+                || base64_decodes(scanned)
+                || crate::models::registry::reviewed_read_operand(word, *index, scanned.dashdash)
+        })
+}
+
+/// Whether every option is literal and accepted beside at most one operand,
+/// whatever that operand is. One the engine cannot resolve (`base64 "$f"`)
+/// may still spell an option, but as a file it is the call's input.
+fn base64_options_reviewed(argv: &[Word], scanned: &Scanned<'_>) -> bool {
     argv.iter().enumerate().all(|(index, word)| {
         word.as_literal().is_some()
             || scanned
                 .operands
                 .iter()
                 .any(|(operand, _)| *operand == index as u32)
-                && (base64_decodes(scanned)
-                    || crate::models::registry::reviewed_read_operand(
-                        word,
-                        index as u32,
-                        scanned.dashdash,
-                    ))
     }) && scanned.unknown_flags.is_empty()
         && !scanned.has(&["--help", "--version"])
         && scanned.operands.len() <= 1
@@ -224,7 +230,7 @@ impl CommandModel for Base64 {
                 *index,
                 operand,
                 "filesystem.read",
-                if audited {
+                if base64_options_reviewed(ctx.argv, &scanned) {
                     program_input_attrs()
                 } else {
                     Default::default()

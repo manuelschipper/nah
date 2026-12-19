@@ -15,8 +15,9 @@ use crate::value::unresolved_resource;
 use crate::word::{Word, WordPart};
 
 use super::http_transfer::{
-    declare_full_network_coverage, http_transfer_endpoint_expr, names_stdout, record_http_transfer,
-    url_basename,
+    SentArguments, authentication_header_kind, certifiable_https_url,
+    declare_full_network_coverage, host_environment_header, http_transfer_endpoint_expr,
+    names_stdout, plain_literal_header, record_http_transfer, url_basename,
 };
 use super::network_endpoint::parse_network_endpoint_operand;
 
@@ -231,6 +232,9 @@ pub(crate) struct WgetFlowInfo {
     /// files, not bytes wget sends, so the fallback must not bind them onto
     /// the request's network effect.
     pub(crate) output_value_arguments: Vec<u32>,
+    /// The words whose own text the request sends: inline body data,
+    /// headers and credentials, and URL operands up to any fragment.
+    pub(crate) sent_arguments: SentArguments,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -277,7 +281,9 @@ fn selected_wget_dialect(builder: &PlanBuilder, words: &[Word]) -> Option<WgetDi
         .certified_executable
         .as_deref()
         .or_else(|| words.first()?.as_literal())?;
-    let (dir, name) = program.rsplit_once('/').unwrap_or(("", program));
+    let name = crate::models::invoked_utility(&[Word::literal(program)], builder.os_dialect())
+        .into_owned();
+    let dir = program.rsplit_once('/').map_or("", |(dir, _)| dir);
     if name == "wget2" {
         return Some(WgetDialect::Wget2);
     }
@@ -389,13 +395,17 @@ fn wget_option_position(words: &[Word], scanned: &Scanned<'_>, index: u32) -> bo
     })
 }
 
-/// Classify wget flow operands with the same option grammar as the effect model.
+/// Classify wget flow operands with the same option grammar as the effect
+/// model. Without the order the model recorded, the program's name read on
+/// `dialect` (`invoked_utility`) picks wget2's grammar.
 pub(crate) fn wget_flow_info(
     words: &[Word],
     order: Option<WgetOptionOrder>,
+    dialect: effinterp_proto::OsDialect,
 ) -> Option<WgetFlowInfo> {
     let order = order.unwrap_or_else(|| WgetOptionOrder {
-        dialect: (crate::models::invoked_utility(words) == "wget2").then_some(WgetDialect::Wget2),
+        dialect: (crate::models::invoked_utility(words, dialect) == "wget2")
+            .then_some(WgetDialect::Wget2),
         posix: false,
     });
     let readings = order.readings(words, false);
@@ -407,6 +417,7 @@ pub(crate) fn wget_flow_info(
     if let Some(other) = transfers.next() {
         info.assurance = CausalAssurance::Conservative;
         info.stdin_upload |= other.stdin_upload;
+        info.sent_arguments.merge(other.sent_arguments);
         for (indices, other) in [
             (&mut info.body_read_arguments, other.body_read_arguments),
             (&mut info.body_value_arguments, other.body_value_arguments),
@@ -546,6 +557,18 @@ fn wget_transfer_flow(words: &[Word], scanned: &Scanned<'_>) -> WgetFlowInfo {
         body_read_arguments,
         body_value_arguments: value_arguments(WGET_BODY_DATA_FLAGS),
         header_arguments: value_arguments(WGET_HEADER_FLAGS),
+        sent_arguments: {
+            let mut sent = SentArguments {
+                whole: value_arguments(WGET_BODY_DATA_FLAGS),
+                before: Vec::new(),
+            };
+            sent.whole.extend(value_arguments(WGET_HEADER_FLAGS));
+            for (index, word) in &scanned.operands {
+                sent.push_url(*index, word);
+            }
+            sent.normalize();
+            sent
+        },
         config_arguments: value_arguments(WGET_CONFIG_FLAGS),
         output_value_arguments: value_arguments(&[
             "-O",
@@ -558,6 +581,56 @@ fn wget_transfer_flow(words: &[Word], scanned: &Scanned<'_>) -> WgetFlowInfo {
             "--directory-prefix",
         ]),
     }
+}
+
+/// A single HTTPS request whose one computed value is an `Authorization:
+/// Bearer` or `token` header given with `--header`, as curl's
+/// `authentication_header` certifies `-H`: its argv position and scheme.
+/// Only quiet and output-document options may accompany it, and other
+/// headers must be plain literals. wget follows redirects, and withholds an
+/// `Authorization` header from another origin as curl does; other
+/// authentication headers would follow the redirect, so they stay
+/// uncertified.
+fn wget_authentication_header(
+    builder: &PlanBuilder,
+    ctx: &InvocationCtx,
+    scanned: &Scanned<'_>,
+) -> Option<(u32, &'static str)> {
+    let [(_, url)] = scanned.operands.as_slice() else {
+        return None;
+    };
+    if !scanned.unknown_flags.is_empty() || !certifiable_https_url(url.as_literal()?) {
+        return None;
+    }
+    let mut authentication = None;
+    for flag in &scanned.flags {
+        let literal = flag.value.as_ref().and_then(Word::as_literal);
+        match flag.name {
+            "-q" | "--quiet" | "-nv" | "--no-verbose" => {}
+            "-O" | "--output-document" if literal.is_some() => {}
+            "--header" => {
+                let value = flag.value.as_ref()?;
+                let expanded = flag
+                    .value_index
+                    .zip(literal)
+                    .and_then(|(index, text)| host_environment_header(builder, ctx, index, text));
+                let header = expanded.as_ref().unwrap_or(value);
+                if let Some(literal) = header.as_literal() {
+                    if !plain_literal_header(literal) {
+                        return None;
+                    }
+                    continue;
+                }
+                let kind = authentication_header_kind(header)
+                    .filter(|kind| matches!(*kind, "bearer" | "token"))?;
+                if authentication.replace((flag.value_index?, kind)).is_some() {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+    }
+    authentication
 }
 
 impl CommandModel for Wget {
@@ -573,7 +646,7 @@ impl CommandModel for Wget {
         &["wget", "wget2"]
     }
 
-    fn applies_under_unresolved_identity(&self, _: &InvocationCtx) -> bool {
+    fn keeps_unanswered_path_candidate(&self, _: &InvocationCtx) -> bool {
         true
     }
 
@@ -866,12 +939,28 @@ impl Wget {
                 Default::default()
             }
         };
+        let authentication = wget_authentication_header(builder, ctx, scanned);
         for (position, (index, url)) in scanned.operands.iter().enumerate() {
             let operation = if uploading {
                 "network.upload"
             } else {
                 "network.download"
             };
+            let mut attributes: crate::models::common::Attrs = if uploading {
+                Default::default()
+            } else {
+                download_attributes()
+            };
+            if let Some((argument, kind)) = authentication {
+                attributes.insert(
+                    "authentication_argument".into(),
+                    effinterp_proto::AttrValue::Int(argument.into()),
+                );
+                attributes.insert(
+                    "authentication_header".into(),
+                    effinterp_proto::AttrValue::String(kind.into()),
+                );
+            }
             let endpoint = arg_effect(
                 builder,
                 ctx,
@@ -879,11 +968,7 @@ impl Wget {
                 *index,
                 operation,
                 http_transfer_endpoint_expr(url),
-                if uploading {
-                    Default::default()
-                } else {
-                    download_attributes()
-                },
+                attributes,
             );
             if uploading {
                 // One body is sent to every URL; otherwise each body pairs
@@ -946,6 +1031,13 @@ impl Wget {
                     provenance.push(arg_node(builder, ctx, *index));
                 }
                 provenance.push(model_node);
+                let attributes = crate::models::common::with_operand_cwd_spelling(
+                    builder,
+                    ctx,
+                    &target_word,
+                    &dest,
+                    attributes,
+                );
                 builder.path_operand_effect(
                     Effect {
                         request_assurance: effinterp_proto::RequestAssurance::Conservative,

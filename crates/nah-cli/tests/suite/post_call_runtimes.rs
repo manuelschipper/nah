@@ -146,7 +146,8 @@ const mode = process.argv[2];
 const call = JSON.parse(process.argv[3]);
 const context = {
   cwd: call.cwd,
-  hasUI: false,
+  hasUI: true,
+  ui: { notify(text) { notes.push(text); } },
   signal: new AbortController().signal,
   sessionManager: { getSessionId: () => call.session },
 };
@@ -204,6 +205,7 @@ const call = JSON.parse(process.argv[3]);
 const handlers = {};
 const notes = [];
 plugin.default.register({
+  logger: { warn(text) { notes.push(text); } },
   runtime: {
     agent: { resolveAgentWorkspaceDir() { return call.cwd; } },
     config: { current() { return {}; } },
@@ -293,6 +295,7 @@ fn status(wired: Wired, home: &Path) -> String {
 struct Reply {
     denial: Option<String>,
     note: Option<String>,
+    stderr: String,
 }
 
 struct Agent<'a> {
@@ -333,7 +336,7 @@ impl Agent<'_> {
         if reply.denial.is_none() {
             effect();
             let after = self.send("post", &call);
-            assert!(after.denial.is_none() && after.note.is_none());
+            assert!(after.denial.is_none() && after.note.is_none() && after.stderr.is_empty());
         }
         reply
     }
@@ -400,6 +403,7 @@ impl Agent<'_> {
         Reply {
             denial,
             note: (!notes.is_empty()).then(|| notes.join("\n")),
+            stderr: String::from_utf8(output.stderr).unwrap(),
         }
     }
 
@@ -457,13 +461,11 @@ impl Agent<'_> {
         } else {
             serde_json::from_slice(&output.stdout).unwrap()
         };
-        // A shell hook has no channel to the model on an allowed call, so
-        // the note goes to Hermes's log.
-        let stderr = String::from_utf8(output.stderr).unwrap();
         Reply {
             denial: (reply["decision"] == "block")
                 .then(|| reply["reason"].as_str().unwrap().to_owned()),
-            note: (!stderr.is_empty()).then_some(stderr),
+            note: None,
+            stderr: String::from_utf8(output.stderr).unwrap(),
         }
     }
 }
@@ -475,6 +477,66 @@ fn agent<'a>(wired: Wired, home: &'a Path, repo: &'a Path, session: &'a str) -> 
         repo,
         session,
         calls: Cell::new(0),
+    }
+}
+
+#[test]
+fn plugins_keep_delegated_failures_out_of_runtime_messages() {
+    for wired in [Wired::OpenClaw, Wired::OpenCode, Wired::Pi]
+        .into_iter()
+        .filter(|wired| wired.runnable())
+    {
+        let temp = tempfile::tempdir().unwrap();
+        let home = std::fs::canonicalize(temp.path()).unwrap();
+        install(wired, &home);
+        let repo = support::repo(&home);
+        let state = home.join(".nah");
+        std::fs::create_dir_all(&state).unwrap();
+        std::fs::write(state.join("built-ins.json"), "not-json").unwrap();
+        let agent = agent(wired, &home, &repo, "delegate-failure");
+        let call = json!({
+            "tool": wired.shell(),
+            "input": {"command":"echo ok"},
+            "cwd": repo,
+            "session": "delegate-failure",
+            "id": "call-1",
+        });
+        let assert_delegate = |diagnostic| {
+            let reply = agent.send("pre", &call);
+            assert!(reply.denial.is_none(), "{wired:?}: {:?}", reply.denial);
+            assert!(reply.note.is_none(), "{wired:?}: {:?}", reply.note);
+            assert_eq!(reply.stderr.trim_end(), diagnostic, "{wired:?}");
+        };
+        assert_delegate("");
+        let audit = state.join("audit.jsonl");
+        let log = std::fs::read_to_string(&audit).unwrap();
+        let row: Value = serde_json::from_str(log.lines().last().unwrap()).unwrap();
+        assert_eq!(row["core"]["verdict"], "delegate", "{wired:?}: {row}");
+        assert_eq!(
+            row["failures"][0]["component"], "built-ins.json",
+            "{wired:?}: {row}"
+        );
+
+        // The child answered, but a competing writer held its audit log.
+        let diagnostic = "nah: delegated call not recorded";
+        let held = std::fs::File::open(&audit).unwrap();
+        std::fs::File::lock(&held).unwrap();
+        assert_delegate(diagnostic);
+        std::fs::File::unlock(&held).unwrap();
+
+        // The plugin cannot spawn its child, so it supplies the same diagnostic.
+        let plugin = wired.plugin(&home);
+        let source = std::fs::read_to_string(&plugin).unwrap();
+        let installed = serde_json::to_string(env!("CARGO_BIN_EXE_nah")).unwrap();
+        let missing = serde_json::to_string(&home.join("missing-nah")).unwrap();
+        let source = source.replacen(
+            &format!("const nahExecutable = {installed};"),
+            &format!("const nahExecutable = {missing};"),
+            1,
+        );
+        std::fs::write(&plugin, source).unwrap();
+        assert_delegate(diagnostic);
+        assert_eq!(std::fs::read_to_string(&audit).unwrap(), log, "{wired:?}");
     }
 }
 
@@ -612,4 +674,38 @@ fn an_install_without_the_post_call_hook_is_stale() {
         install(wired, &home);
         assert_eq!(std::fs::read_to_string(&plugin).unwrap(), installed);
     }
+}
+
+#[test]
+fn openclaw_plugins_tool_cannot_switch_nah_off() {
+    let wired = Wired::OpenClaw;
+    if !wired.runnable() {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let home = std::fs::canonicalize(temp.path()).unwrap();
+    install(wired, &home);
+    let repo = support::repo(&home);
+    let agent = agent(wired, &home, &repo, "openclaw-plugins");
+    // OpenClaw's owner-only `plugins` tool asks the Gateway to change a
+    // plugin; it reads `plugin_id` when `pluginId` is absent.
+    let reply = agent.call(
+        "plugins",
+        json!({"action": "disable", "plugin_id": "nah"}),
+        || {},
+    );
+    assert!(
+        reply
+            .denial
+            .as_deref()
+            .is_some_and(|reason| reason.contains("self/agent-config-change")),
+        "{:?}",
+        reply.denial
+    );
+    let reply = agent.call(
+        "plugins",
+        json!({"action": "disable", "pluginId": "other"}),
+        || {},
+    );
+    assert!(reply.denial.is_none(), "{:?}", reply.denial);
 }

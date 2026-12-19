@@ -208,6 +208,7 @@ impl Shell<'_> {
                     .flatten();
                 let spelled = content.as_ref().is_some_and(|(_, spelled)| *spelled);
                 process.child.stdin = Some(StdinValue {
+                    unpacked_from_files: false,
                     spelled,
                     captured_file: None,
                     paths: None,

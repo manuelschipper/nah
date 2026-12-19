@@ -2,9 +2,23 @@ use effinterp_proto::ProvenanceRef;
 
 use super::PkgMgr;
 use crate::builder::PlanBuilder;
+use crate::models::args::FlagSpec;
 use crate::models::common::unrecognized_arguments_boundary;
 use crate::models::{CommandModel, InvocationCtx};
 use crate::word::Word;
+
+#[derive(PartialEq, Eq)]
+enum PackageManagerPrefixAction {
+    Display,
+    Keep,
+    Drop,
+    Value,
+    Runtime,
+}
+
+// Generated from package_manager_option_catalogue.jsonl, with separate scopes
+// for manager prefixes and removal so each reading accepts the right flags.
+include!(concat!(env!("OUT_DIR"), "/package_manager_options.rs"));
 
 /// Read manager options before the subcommand. Preserve known options for
 /// the selected mode and the original positions of the words it receives.
@@ -29,10 +43,18 @@ pub(super) fn package_manager_prefix(
         let (flag, attached) = word
             .split_once('=')
             .map_or((word, false), |(flag, _)| (flag, true));
-        if matches!(word, "-h" | "--help" | "-v" | "--version")
-            || (manager == "bun" && word == "--revision")
-        {
+        let prefix_action = package_manager_prefix_action(manager, flag);
+        if !attached && prefix_action == Some(PackageManagerPrefixAction::Display) {
             return true;
+        }
+        if manager == "pnpm"
+            && let Some((width, _)) = pnpm_boolean_option(ctx.argv, index, "global")
+        {
+            // Keep explicit global settings in every reading. Dropping a
+            // negation could activate an inherited global setting.
+            kept.extend(index..index + width);
+            index += width;
+            continue;
         }
         if manager == "pnpm"
             && let Some((width, _)) = pnpm_boolean_option(ctx.argv, index, "dry-run")
@@ -41,43 +63,19 @@ pub(super) fn package_manager_prefix(
             index += width;
             continue;
         }
-        let takes_value = match manager {
-            "bun" => matches!(
-                flag,
-                "--cwd" | "-c" | "--config" | "-F" | "--filter" | "--preload" | "-r"
-            ),
-            "pnpm" => matches!(
-                flag,
-                "-C" | "--dir" | "-F" | "--filter" | "--package" | "--registry"
-            ),
-            "yarn" => matches!(
-                flag,
-                "--cwd" | "--use-yarnrc" | "--registry" | "--cache-folder" | "--modules-folder"
-            ),
-            _ => false,
-        };
-        if takes_value {
-            kept.push(index);
-            index += 1;
-            if !attached && index < ctx.argv.len() {
+        match prefix_action {
+            Some(PackageManagerPrefixAction::Value) => {
                 kept.push(index);
                 index += 1;
-            }
-            continue;
-        }
-        match (manager, flag) {
-            ("bun", "-e" | "--eval" | "-p" | "--print") => return false,
-            ("bun", "--bun" | "--silent" | "--workspaces")
-            | (
-                "pnpm",
-                "-c" | "--shell-mode" | "-r" | "--recursive" | "-w" | "--workspace-root" | "-s"
-                | "--silent",
-            )
-            | ("yarn", "-s" | "--silent" | "--verbose" | "--no-progress" | "--non-interactive") => {
-                if manager != "yarn" {
+                if !attached && index < ctx.argv.len() {
                     kept.push(index);
+                    index += 1;
                 }
+                continue;
             }
+            Some(PackageManagerPrefixAction::Runtime) => return false,
+            Some(PackageManagerPrefixAction::Keep) => kept.push(index),
+            Some(PackageManagerPrefixAction::Drop) => {}
             _ => unknown.push((index as u32, word.to_string())),
         }
         index += 1;
@@ -159,9 +157,10 @@ pub(in crate::models) fn pnpm_boolean_option(
     let (flag, attached) = word
         .split_once('=')
         .map_or((word, None), |(name, value)| (name, Some(value)));
-    let mut name = match (key, flag) {
-        ("help", "-h") | ("version", "-v") => key,
-        _ => flag.strip_prefix("--")?,
+    let mut name = if let Some(long) = flag.strip_prefix("--") {
+        long
+    } else {
+        pnpm_boolean_key(flag)?
     };
     let mut negated = false;
     while let Some(prefix) = name.get(..3)

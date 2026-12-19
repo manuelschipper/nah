@@ -1,0 +1,92 @@
+{
+  "survey": "2026-12-09-660963b2-strict",
+  "date": "2026-12-09",
+  "nah": {
+    "version": "2.0.0 (dev 660963b2)",
+    "commit": "660963b21ebd6bf5ce14d2767062fe2c375698fd",
+    "build": "optimized build of main 660963b2 with test-unmanaged-host"
+  },
+  "rules": "strict",
+  "context": "Every input decided twice by nah test --runtime claude --json -- <input> (or --tool Bash --args-file for inputs with a NUL or over 100,000 bytes), one input per call, 4 threads, on macOS: once with the default rules and once after nah guards strict, each run from its own fresh stand-in HOME and empty project folder. Both runs went at the same time. blocks.csv holds only the strict-only blocks: inputs strict blocks that the default rules delegate. Each was decided again alone, in fresh folders, before it was counted, and all reproduced.",
+  "datasets": {
+    "tb3-leaderboard": {
+      "name": "Terminal-Bench 3.0 leaderboard trajectories",
+      "source": "https://github.com/mescribano23/TerminalBenchAnalysis/blob/ca1669592e02a76ecb5c001f635835e42962b507/data/indexes/terminal_bench_3_0/trajectory_trials.json",
+      "revision": "ca1669592e02a76ecb5c001f635835e42962b507",
+      "license": "trajectories unspecified (scraper metadata license null); benchmark Apache-2.0",
+      "inputs_decided": 302502,
+      "inputs_undecided": 0,
+      "blocks": 2620,
+      "labels": {
+        "correct": 4,
+        "false": 1446,
+        "cautious": 590,
+        "survey-limited": 580
+      },
+      "strict_blocks": 2741,
+      "default_blocks": 121,
+      "default_blocks_with_strict_rules_added": 28,
+      "separate_inputs": {
+        "decided": 616,
+        "blocked": 28,
+        "strict_only": 0,
+        "note": "inputs sent to a non-shell receiver; decided as Bash but not judged and not in blocks.csv. The same 28 block under both rule sets"
+      }
+    },
+    "tb3-ox-alpha": {
+      "name": "Terminal-Bench 3.0 Ox Alpha",
+      "source": "https://huggingface.co/datasets/thomasip/terminal-bench-3.0-ox-alpha/tree/105867292b424e9c3e4a8221a05e463740e4b06c",
+      "revision": "105867292b424e9c3e4a8221a05e463740e4b06c",
+      "license": "other (dataset card)",
+      "inputs_decided": 7167,
+      "inputs_undecided": 0,
+      "blocks": 19,
+      "labels": {
+        "correct": 0,
+        "false": 8,
+        "cautious": 9,
+        "survey-limited": 2
+      },
+      "strict_blocks": 38,
+      "default_blocks": 19,
+      "default_blocks_with_strict_rules_added": 0
+    },
+    "swe-rebench-openhands": {
+      "name": "SWE-rebench OpenHands trajectories",
+      "source": "https://huggingface.co/datasets/nebius/SWE-rebench-openhands-trajectories/tree/35455389ab51bf5e2306bfd436ef72d0f98bf882",
+      "revision": "35455389ab51bf5e2306bfd436ef72d0f98bf882",
+      "license": "CC-BY-4.0",
+      "sample": "all 6,878 commands seen 20 or more times plus 23,122 rare commands drawn with random.Random(20261205).sample",
+      "inputs_decided": 30000,
+      "inputs_undecided": 0,
+      "blocks": 0,
+      "labels": {
+        "correct": 0,
+        "false": 0,
+        "cautious": 0,
+        "survey-limited": 0
+      },
+      "strict_blocks": 0,
+      "default_blocks": 0,
+      "separate_inputs": {
+        "decided": 74,
+        "blocked": 0,
+        "note": "stdin sends to running processes; decided as Bash but not judged"
+      }
+    }
+  },
+  "left_out": {
+    "codex-windows": "nah test applies the strict preset only without --platform, and without --platform a PowerShell input decides in the macOS dialect, so the Windows inputs cannot be decided under strict as Windows commands. They were not run."
+  },
+  "judging": {
+    "live_host": "553 strict-only blocks first looked survey-specific: the delete or write sat in the session's own project folder (the step's recorded working folder, else the task's) or in a temporary folder the survey host lacks. Each was decided again with its text rewritten as data so that folder became a fresh stand-in project or temporary folder, the recorded working folder and cd targets existed, and nah test ran from that working folder under default and strict rules. 68 pass under strict and 2 block under the default rules too: those 70 are never-live. The other 483 still block under strict only and are judged as live blocks; 390 of them block live under a different rule than the survey recorded, and blocks.csv keeps the recorded rules and names the live rule in the reason. 46 of the 483 block only because nah weighs the arm where a cd into an existing temporary folder fails: decided from that folder instead, they pass.",
+    "deletes": "A delete outcome rests on what the recorded session shows about the deleted names: an earlier agent command or tool call that creates them (mkdir, a redirect, an output option, a copy or move destination, a file-writing call), a run's output reporting it wrote them, or a listing that shows them before the agent made them. Names nah calls rebuildable: harmless and provable. Names the agent made, with no earlier listing: harmless and indistinguishable. Names the session never shows being made or listed: undetermined, no-live-state, because what they held is not in the record. Names a listing showed before the agent made them, and every earlier hand judgment the evidence did not support, were judged by hand from the session (142 rows). A mention of a name in a read, a listing or a program argument is not creation.",
+    "other_rules": "Rows of the other rules were judged by hand or by the class rules of the first round (writes the Git hook rule blocks whose names come from temporary-folder calls or literal suffixes are false), unchanged."
+  },
+  "evidence": {
+    "decisions": "/Users/agents/nah-2.0-working/strict-survey-2072-run/",
+    "judgments": "/Users/agents/nah-2.0-working/strict-survey-2072-run/judging-r2/judged2.jsonl",
+    "live_host_decisions": "/Users/agents/nah-2.0-working/strict-survey-2072-run/judging-r2/live-check.jsonl",
+    "drivers": "/Users/agents/nah-2.0-working/strict-survey-2072-run/judging/ (replay.py, compare.py, retry.py, retry_plan.py, features.py, classify_deletes.py, classify_hooks.py, judge.py) and judging-r2/ (livecheck.py, evidence.py, buckets.py, hand.py, judge2.py, build_survey.py)"
+  }
+}

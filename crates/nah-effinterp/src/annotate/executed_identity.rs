@@ -26,8 +26,9 @@ pub(super) fn executed_identity<'a>(
         .plan()
         .effects
         .iter()
-        .take_while(|earlier| !std::ptr::eq(*earlier, effect))
-        .filter(|earlier| {
+        .enumerate()
+        .take_while(|(_, earlier)| !std::ptr::eq(*earlier, effect))
+        .filter(|(_, earlier)| {
             earlier.realm.is_host()
                 && earlier.operation.domain() == "filesystem"
                 && !matches!(
@@ -35,7 +36,7 @@ pub(super) fn executed_identity<'a>(
                     "filesystem.read" | "filesystem.metadata"
                 )
         })
-        .filter(|earlier| {
+        .filter(|(_, earlier)| {
             crate::observation_request::observation_bound(&earlier.resource).is_none_or(
                 |(bound, _)| {
                     nah_proto::labels::lexically_contains(&bound, path, platform)
@@ -48,7 +49,7 @@ pub(super) fn executed_identity<'a>(
             )
         })
         .last();
-    let Some(change) = change else {
+    let Some((change_index, change)) = change else {
         let observed = view.observed_path(path)?;
         return Some(observed.realpath().unwrap_or(observed.resolved()).as_str());
     };
@@ -64,7 +65,7 @@ pub(super) fn executed_identity<'a>(
     // onto one path leave any of them there, and a source that is not Nah
     // leaves the launch as unidentified as any other rewritten path, so a
     // program spelled `nah` still fails closed.
-    transferred_sources(view, change, path)
+    transferred_sources(view, change_index, path)
         .into_iter()
         .filter_map(|source| {
             if installed(source) {
@@ -76,12 +77,14 @@ pub(super) fn executed_identity<'a>(
         .find(|identity| installed(identity))
 }
 
-/// The files whose content `change`, a write or creation of exactly `path`,
-/// puts there: the sources of the copy or hard link the engine modeled as a
-/// resource transfer into it, or the one file a verbatim stream copy writes
-/// there (`stream_copy_source`). Empty when `change` is any other kind of
-/// change or covers more than that one path.
-fn transferred_sources<'a>(view: &PlanView<'a>, change: &'a Effect, path: &str) -> Vec<&'a str> {
+/// The files whose content the change at `change_index` in the plan's
+/// effects, a write or creation of exactly `path`, puts there: the sources of
+/// the copy or hard link the engine modeled as a resource transfer into it,
+/// or the one file a verbatim stream copy writes there
+/// (`stream_copy_source`). Empty when the change is any other kind of change
+/// or covers more than that one path.
+fn transferred_sources<'a>(view: &PlanView<'a>, change_index: usize, path: &str) -> Vec<&'a str> {
+    let change = &view.plan().effects[change_index];
     let platform = view.authority().platform();
     let names_path = matches!(
         &change.resource,
@@ -105,21 +108,9 @@ fn transferred_sources<'a>(view: &PlanView<'a>, change: &'a Effect, path: &str) 
     if !transfer_lands(view, change, path) {
         return Vec::new();
     }
-    let written: Vec<_> = view
-        .occurrences_for_execution(change.execution)
-        .filter(|node| {
-            node.realm == change.realm
-                && node.condition == change.condition
-                && node.provenance == change.provenance
-                && matches!(&node.occurrence, effinterp_proto::OccurrenceKind::ResourceInteraction {
-                    operation,
-                    resource,
-                    ..
-                } if operation == &change.operation && resource == &change.resource)
-        })
-        .collect();
+    let written = view.effect_interaction(change_index);
     let transferred: Vec<&str> = written
-        .iter()
+        .into_iter()
         .flat_map(|node| view.incoming_edges(&node.id))
         .filter(|edge| edge.reason == effinterp_proto::CausalReason::ResourceTransfer)
         .filter_map(|edge| view.causal_node(&edge.from))
@@ -140,12 +131,10 @@ fn transferred_sources<'a>(view: &PlanView<'a>, change: &'a Effect, path: &str) 
     if !transferred.is_empty() {
         return transferred;
     }
-    match written.as_slice() {
-        [written] => stream_copy_source(view, change, written)
-            .into_iter()
-            .collect(),
-        _ => Vec::new(),
-    }
+    written
+        .and_then(|written| stream_copy_source(view, change, written))
+        .into_iter()
+        .collect()
 }
 
 /// The one file whose bytes `change` writes unchanged through standard

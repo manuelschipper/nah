@@ -10,6 +10,7 @@ struct PrimaryRow {
     gnu: Option<String>,
     operator: Option<String>,
     always_true: bool,
+    prints_entry: bool,
 }
 
 /// Generate find's leading and expression lookups from its dialect rows.
@@ -124,6 +125,7 @@ pub(crate) fn generate_find(out_dir: &Path, source: &str) {
                 entry.operator = Some(operator.to_owned());
             }
             entry.always_true |= parser["always_true"] == true;
+            entry.prints_entry |= parser["prints_entry"] == true;
         }
     }
 
@@ -160,9 +162,10 @@ pub(crate) fn generate_find(out_dir: &Path, source: &str) {
         let bsd = optional(row.bsd);
         let gnu = optional(row.gnu);
         let always_true = row.always_true;
+        let prints_entry = row.prints_entry;
         writeln!(
             generated,
-            "{word:?} => FindPrimary {{ bsd: {bsd}, gnu: {gnu}, operator: {operator}, always_true: {always_true} }},"
+            "{word:?} => FindPrimary {{ bsd: {bsd}, gnu: {gnu}, operator: {operator}, always_true: {always_true}, prints_entry: {prints_entry} }},"
         )
         .unwrap();
     }

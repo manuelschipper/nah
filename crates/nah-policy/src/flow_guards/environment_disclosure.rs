@@ -2,25 +2,43 @@
 
 use effinterp_matcher::{
     Assertion, AttributePredicate, ByteFlowAssurance, ByteFlowEdgeKind, Endpoint, FlowAbsence,
-    ResourcePredicate, ResourceVariant, RouteProvenance, Selector, TextPredicate, Traversal,
+    ResourcePredicate, RouteProvenance, Selector, TextPredicate, Traversal,
 };
-use nah_proto::effinterp_proto::{ExecutionAssurance, RequestAssurance};
+use nah_proto::effinterp_proto::{
+    EffectQuery, ExecutionAssurance, RequestAssurance, ResourceIdentity, Scope, ScopeSet,
+};
 
 use crate::shared_queries::{present_attr, string_attr, string_one_of};
 
 use super::{SECRET, SINK, bind_flow_effect, flow_effect_selector};
 
-/// One of Nah's catalogued credential variables.
+/// A catalogued credential variable named directly or selected by a prefix.
+/// Whole-environment disclosure has its own policy based on the observation.
 pub(crate) fn credential_variables() -> ResourcePredicate {
-    ResourcePredicate::AnyOf {
-        predicates: nah_proto::labels::credential_name::CREDENTIAL_NAMES
-            .iter()
-            .map(|name| ResourcePredicate::Variant {
-                variant: ResourceVariant::EnvironmentVariable {
-                    name: (*name).into(),
+    let credentials = nah_proto::labels::credential_name::CREDENTIAL_NAMES
+        .iter()
+        .map(|name| {
+            ResourcePredicate::Relation(Box::new(EffectQuery::Intersects {
+                scope: Scope {
+                    realm: None,
+                    set: ScopeSet::Exact {
+                        identity: ResourceIdentity::EnvironmentVariable {
+                            name: (*name).into(),
+                        },
+                    },
                 },
-            })
-            .collect(),
+            }))
+        })
+        .collect();
+    ResourcePredicate::All {
+        predicates: vec![
+            ResourcePredicate::Not {
+                predicate: Box::new(whole_environment_predicate()),
+            },
+            ResourcePredicate::AnyOf {
+                predicates: credentials,
+            },
+        ],
     }
 }
 
@@ -32,7 +50,8 @@ pub(super) fn whole_environment_predicate() -> ResourcePredicate {
     }
 }
 
-/// An exact environment read the invocation prints or saves in a trace.
+/// An environment read by a launch that names its program, which the
+/// invocation prints or saves in a trace.
 pub(crate) fn printed_environment(resource: ResourcePredicate) -> Selector {
     environment_output(
         resource,
@@ -43,14 +62,31 @@ pub(crate) fn printed_environment(resource: ResourcePredicate) -> Selector {
     )
 }
 
-/// Requires an exact environment read with the requested output mode.
+/// An environment read whose value the engine saw expanded into text a
+/// request sends (`sent_in_request`: a body, header, form field or URL
+/// query), by a launch that names its program.
+pub(super) fn sent_environment(resource: ResourcePredicate) -> Selector {
+    let mut read = flow_effect_selector(
+        "environment.read",
+        vec![
+            present_attr("sent_in_request"),
+            crate::shared_queries::bool_attr("sent_in_request", true),
+        ],
+    );
+    read.resource = resource;
+    read.execution_assurance = Some(ExecutionAssurance::Named);
+    read
+}
+
+/// Requires an environment read with the requested output mode, by a launch
+/// that names its program (exact or named).
 pub(super) fn environment_output(
     resource: ResourcePredicate,
     output: AttributePredicate,
 ) -> Selector {
     let mut read = flow_effect_selector("environment.read", vec![present_attr("output"), output]);
     read.resource = resource;
-    read.execution_assurance = Some(ExecutionAssurance::Exact);
+    read.execution_assurance = Some(ExecutionAssurance::Named);
     read
 }
 
@@ -83,6 +119,7 @@ pub(crate) fn printed_injected_secret() -> Assertion {
                 traversal: Traversal::ByteFlow {
                     assurance: ByteFlowAssurance::Conservative,
                     edges: vec![ByteFlowEdgeKind::ValueDependency],
+                    avoiding: None,
                 },
                 provenance: RouteProvenance::Any,
                 absence: FlowAbsence::CausalCoverage,

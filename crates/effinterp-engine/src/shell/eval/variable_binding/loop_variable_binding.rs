@@ -5,7 +5,7 @@ use crate::flow::FlowRef;
 use crate::shell::Shell;
 use crate::shell::lex::{Seg, ShellSpan, WordTok};
 use crate::shell::saturation_memos::variable_saturation_key;
-use crate::shell::shell_env::{ArrayValue, ShellEnv};
+use crate::shell::shell_env::ShellEnv;
 use crate::word::Word;
 
 use super::super::word_expansion::field_splitting::{effective_ifs, split_ifs_fields};
@@ -62,16 +62,8 @@ pub(in crate::shell) fn for_list_producers(
             &observed,
         );
         producers.extend(observed);
-        match env.arrays.get(&name) {
-            Some(ArrayValue::Unknown { read, .. }) => producers.extend(read.iter().cloned()),
-            Some(array) => producers.extend(
-                array
-                    .candidates()
-                    .iter()
-                    .flatten()
-                    .flat_map(|element| element.producers.iter().cloned()),
-            ),
-            None => {}
+        if let Some(array) = env.arrays.get(&name) {
+            producers.extend(array.producers());
         }
     }
     producers.sort();

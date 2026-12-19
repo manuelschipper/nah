@@ -307,6 +307,112 @@ fn guard_list_shows_settings_rule_states_and_staged_changes() {
 }
 
 #[test]
+fn guards_screen_separates_protected_from_unprotected_rules() {
+    let mut app = App::fixture();
+    let off_rule = crate::catalog::rule_ids()
+        .iter()
+        .copied()
+        .find(|rule| {
+            nah_proto::ctx::Guard::of_rule(rule) == Some(nah_proto::ctx::Guard::UntrustedCode)
+                && !crate::catalog::on_by_default(rule)
+        })
+        .expect("untrusted-code has a rule that ships off");
+    let off_name = off_rule.split_once('/').unwrap().1;
+    let off_summary = crate::guard_knowledge::knowledge_for_rule(off_rule)
+        .summary
+        .trim();
+    app.guards.insert(
+        2,
+        crate::commands::GuardEntry {
+            target: crate::commands::GuardTarget::Rule {
+                rule: off_rule.to_owned(),
+            },
+            switch: None,
+            behavior: Some(off_summary.to_owned()),
+            examples: vec![],
+        },
+    );
+
+    // Selecting the guard separates protected and unprotected rules in the
+    // details pane, with the off rule's summary from its record, and the list
+    // pane title carries App::rules_off's counts.
+    let (off, total) = app.rules_off();
+    assert_eq!((off, total), (2, 3));
+    let output = rendered(&app, 120, 24);
+    let title_row = output
+        .lines()
+        .find(|line| line.contains("\u{250c} Guards"))
+        .expect("Guards list title");
+    assert!(title_row.contains(&format!("{off} of {total}")), "{output}");
+    let protected_pos = output.find("PROTECTED").expect("PROTECTED heading");
+    let not_protected_pos = output.find("NOT PROTECTED").expect("NOT PROTECTED heading");
+    assert!(protected_pos < not_protected_pos, "{output}");
+    let between = &output[protected_pos..not_protected_pos];
+    let after_not_protected = &output[not_protected_pos..];
+    assert!(
+        between.contains("remote-script-run") && !between.contains(off_name),
+        "{output}"
+    );
+    assert!(
+        after_not_protected.contains(off_name)
+            && !after_not_protected.contains("remote-script-run"),
+        "{output}"
+    );
+    assert!(
+        after_not_protected.contains(off_summary.split_whitespace().next().unwrap()),
+        "{output}"
+    );
+    assert!(row(&output, off_name).contains("[ ]"), "{output}");
+    assert!(row(&output, off_name).contains(" off "), "{output}");
+    let on_row = row(&output, "remote-script-run");
+    assert!(
+        on_row.contains("[x]") && !on_row.contains(" off"),
+        "{output}"
+    );
+
+    // During a guard nap, off rules remain counted in rules_off and stay under
+    // NOT PROTECTED rather than moving into NAPPING.
+    app.nap = napping(NapMode::Guards(vec!["untrusted-code".into()]), 300);
+    assert_eq!(app.rules_off(), (2, 3));
+    let napped = rendered(&app, 120, 24);
+    let napping_pos = napped.find("NAPPING").expect("NAPPING heading");
+    let not_protected_pos = napped.find("NOT PROTECTED").expect("NOT PROTECTED heading");
+    assert!(napping_pos < not_protected_pos, "{napped}");
+    assert!(
+        napped[napping_pos..not_protected_pos].contains("remote-script-run"),
+        "{napped}"
+    );
+    assert!(
+        !napped[napping_pos..not_protected_pos].contains(off_name),
+        "{napped}"
+    );
+    assert!(
+        napped[not_protected_pos..].contains(off_name)
+            && row(&napped, off_name).contains("[ ]")
+            && !row(&napped, off_name).contains("[z]"),
+        "{napped}"
+    );
+    app.nap = None;
+
+    // Folding the guard still surfaces its off count on the guard row.
+    app.close_selected();
+    let folded = rendered(&app, 120, 24);
+    assert!(row(&folded, "UNTRUSTED-CODE").contains("1 off"), "{folded}");
+
+    // Toggling the off rule on drops the off count and changes its status
+    // marker in the details pane.
+    app.open_selected();
+    app.guard_index = 2;
+    let selected_off = rendered(&app, 120, 24);
+    assert!(selected_off.contains("[ ] Not protected"), "{selected_off}");
+    app.toggle_guard();
+    assert_eq!(app.rules_off(), (1, 3));
+    let toggled_on = rendered(&app, 120, 24);
+    assert!(toggled_on.contains("[x] Protected"), "{toggled_on}");
+    assert!(!toggled_on.contains("Not protected"), "{toggled_on}");
+}
+
+#[test]
 fn a_folded_guard_still_shows_what_does_not_follow_it() {
     let mut app = App::fixture();
     app.guard_index = 3;
@@ -1017,4 +1123,50 @@ fn a_short_terminal_keeps_the_whole_key_bar_where_it_fits() {
     let output = rendered(&app, 50, 14);
     assert!(!shows_whole_bar(&app, 50), "{output}");
     assert!(output.contains("[Enter] apply"), "{output}");
+}
+
+#[test]
+fn presets_overlay_shows_exact_switches_before_and_after_staging() {
+    let mut app = App::fixture();
+    app.open_presets();
+    let preset = app.selected_preset().unwrap();
+    let before = rendered(&app, 100, 36);
+    assert!(before.contains("Intent presets"), "{before}");
+    let mut remaining_rows = before.as_str();
+    for listed in crate::guard_presets::guard_presets() {
+        let (_, rest) = remaining_rows
+            .split_once(&format!("{} — ", listed.id))
+            .unwrap_or_else(|| panic!("missing or out-of-order preset {}:\n{before}", listed.id));
+        remaining_rows = rest;
+    }
+    assert!(
+        before.contains(&format!("0/{} on", preset.rules.len())),
+        "{before}"
+    );
+    for member in &preset.rules {
+        assert!(before.contains(&member.rule), "{before}");
+        assert!(
+            before.contains(&format!("[ ] {}", member.rule)),
+            "expected off marker for {}:\n{before}",
+            member.rule
+        );
+    }
+
+    app.stage_selected_preset();
+    let staged = rendered(&app, 100, 36);
+    assert!(
+        staged.contains(&format!(
+            "{}/{} on*",
+            preset.rules.len(),
+            preset.rules.len()
+        )),
+        "{staged}"
+    );
+    for member in &preset.rules {
+        assert!(
+            staged.contains(&format!("[x]*{}", member.rule)),
+            "expected staged marker for {}:\n{staged}",
+            member.rule
+        );
+    }
 }

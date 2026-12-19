@@ -318,6 +318,11 @@ fn install_claude_managed_hook_at(
     lines.push(
         "next: restart open Claude Code sessions, confirm /status lists `Enterprise managed settings` with `(drop-ins)` or `(file + drop-ins)` and no skipped source, then run `nah hook claude status` as an agent account to see the last managed decision".to_owned(),
     );
+    lines.push(crate::commands::off_rules_install_line_at(
+        &host
+            .directory
+            .join(crate::managed_mode::MANAGED_RULE_SWITCHES_FILE),
+    ));
     Ok(ManagedReport { lines, warnings })
 }
 
@@ -724,6 +729,16 @@ mod tests {
             &request(&["agent"], true, Some(FailurePolicy::Block)),
         )
         .unwrap();
+        let total_rules = crate::catalog::rule_ids().len();
+        let off_rules = crate::catalog::rule_ids()
+            .iter()
+            .filter(|rule| !crate::catalog::on_by_default(rule))
+            .count();
+        let last = report.lines.last().map(String::as_str).unwrap_or_default();
+        assert!(
+            last.contains(&format!("{off_rules} of {total_rules}")) && last.contains("nah guards"),
+            "{report:?}"
+        );
         let paths = ClaudeManagedPaths::new(&fixture.claude);
         for directory in [&host.directory, &fixture.claude, &paths.drop_ins] {
             let mode = std::fs::metadata(directory).unwrap().permissions().mode();

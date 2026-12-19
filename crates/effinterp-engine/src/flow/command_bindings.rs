@@ -6,17 +6,27 @@ use crate::models::{ModelBindingEnd, ModelCausalBinding};
 use crate::word::Word;
 
 use super::http_request_bindings::{
-    curl_bindings, established_network_endpoint, http_request_client, stage_http_request_client,
-    wget_bindings,
+    curl_bindings, established_network_endpoint, execution_http_request_client,
+    http_request_client, wget_bindings,
 };
 use super::program_input::code_execution_bindings;
 use super::{
     BindEnd, PortBinding, StageSpec, effect_is_owned_by_execution,
     effect_is_within_stage_execution, port_binding, port_to_port_binding, stage_executions,
+    stage_runs_program,
 };
 
-/// Command bindings are exact only for effects owned by the stage's exact execution.
+/// Command bindings are exact only for effects owned by the stage's exact
+/// execution. A stage that launched several programs binds each as its own
+/// (`StageSpec::launch_views`).
 pub(super) fn command_bindings(builder: &PlanBuilder, spec: &StageSpec) -> Vec<PortBinding> {
+    spec.launch_views(builder)
+        .iter()
+        .flat_map(|view| launch_command_bindings(builder, view))
+        .collect()
+}
+
+fn launch_command_bindings(builder: &PlanBuilder, spec: &StageSpec) -> Vec<PortBinding> {
     let executions = stage_executions(builder, spec);
     let mut b = command_bindings_for_stage(builder, spec, &executions);
     for binding in &mut b {
@@ -82,68 +92,67 @@ fn command_bindings_for_stage(
             )
         });
     }
-    if let Some(name) = spec.name.as_deref() {
-        if name == "ssh" {
-            b.retain(|binding| {
-                [&binding.from, &binding.to]
-                    .into_iter()
-                    .all(|end| binding_end_has_established_network_endpoint(builder, end))
-            });
-        }
-        // The reading without rejected words binds what it sends as well.
-        let readings = || {
-            std::iter::once((spec.words.as_slice(), None)).chain(
-                spec.reading
-                    .as_ref()
-                    .map(|(words, positions)| (words.as_slice(), Some(positions.as_slice()))),
-            )
-        };
-        for &execution in executions {
-            let client = if builder.wget_option_order(Some(execution)).is_some() {
-                "wget"
-            } else {
-                stage_http_request_client(builder, spec).unwrap_or(name)
-            };
-            match client {
-                "curl" => {
-                    for (words, positions) in readings() {
-                        curl_bindings(
-                            builder,
-                            words,
-                            positions,
-                            Some(execution),
-                            spec.effect_start,
-                            spec.effect_end,
-                            &spec.redirs,
-                            &mut b,
-                        );
-                    }
+    // The ssh model's bindings hold only between established endpoints,
+    // however the stage named the program that ran that model.
+    if stage_runs_program(builder, spec, "ssh") {
+        b.retain(|binding| {
+            [&binding.from, &binding.to]
+                .into_iter()
+                .all(|end| binding_end_has_established_network_endpoint(builder, end))
+        });
+    }
+    // The reading without rejected words binds what it sends as well.
+    let readings = || {
+        std::iter::once((spec.words.as_slice(), None)).chain(
+            spec.reading
+                .as_ref()
+                .map(|(words, positions)| (words.as_slice(), Some(positions.as_slice()))),
+        )
+    };
+    // A client named by a path outside the system directories still raises
+    // its request flows (`execution_http_request_client`). What they certify
+    // is the execution's: `launch_command_bindings` makes every binding of
+    // an execution that is not exact conservative.
+    for &execution in executions {
+        match execution_http_request_client(builder, spec, Some(execution)) {
+            Some("curl") => {
+                for (words, positions) in readings() {
+                    curl_bindings(
+                        builder,
+                        words,
+                        positions,
+                        Some(execution),
+                        spec.effect_start,
+                        spec.effect_end,
+                        &spec.redirs,
+                        &mut b,
+                    );
                 }
-                "wget" => {
-                    for (words, positions) in readings() {
-                        wget_bindings(
-                            builder,
-                            words,
-                            positions,
-                            Some(execution),
-                            spec.effect_start,
-                            spec.effect_end,
-                            &mut b,
-                        );
-                    }
-                }
-                _ => {}
             }
+            Some("wget") => {
+                for (words, positions) in readings() {
+                    wget_bindings(
+                        builder,
+                        words,
+                        positions,
+                        Some(execution),
+                        spec.effect_start,
+                        spec.effect_end,
+                        &mut b,
+                    );
+                }
+            }
+            _ => {}
         }
-        // tee copies stdin to its files and stdout. Its pass-through keeps
-        // the pipeline connected even without a model for the file writes.
-        if name == "tee" {
-            b.push(port_to_port_binding(
-                Port::Stdin,
-                Port::Stdout,
-                CausalAssurance::Conservative,
-            ));
-        }
+    }
+    // tee copies stdin to its files and stdout. Its pass-through keeps
+    // the pipeline connected even without a model for the file writes.
+    if stage_runs_program(builder, spec, "tee") {
+        b.push(port_to_port_binding(
+            Port::Stdin,
+            Port::Stdout,
+            CausalAssurance::Conservative,
+        ));
     }
     for write in spec.effect_start..spec.effect_end {
         if effect_is_within_stage_execution(builder, spec, write)
@@ -183,19 +192,29 @@ fn command_bindings_for_stage(
     b
 }
 
-pub(super) fn echo_printf_writes_stdout(spec: &StageSpec) -> bool {
-    match spec.name.as_deref() {
-        Some("echo") => true,
-        Some("printf") => {
-            spec.words.get(1).and_then(Word::as_literal) != Some("-v")
-                || spec.words.get(2).is_none()
-        }
-        _ => false,
+/// Whether the stage is an `echo` or a `printf` that prints its arguments,
+/// by any path that names it (`stage_runs_program`), or, in a stage that
+/// launched several programs (`"$d/printf"`), whether one of them is: a
+/// danger reading, the arguments' producers reaching the stage's stdout.
+pub(super) fn echo_printf_writes_stdout(builder: &PlanBuilder, spec: &StageSpec) -> bool {
+    let runs = |program: &str| {
+        super::stage_runs_program(builder, spec, program)
+            || spec.launches.iter().any(|launch| {
+                launch.name.as_deref() == Some(program)
+                    || builder.launch_name(launch.execution) == Some(program)
+            })
+    };
+    if runs("echo") {
+        true
+    } else if runs("printf") {
+        spec.words.get(1).and_then(Word::as_literal) != Some("-v") || spec.words.get(2).is_none()
+    } else {
+        false
     }
 }
 
-pub(super) fn echo_printf_has_producers(spec: &StageSpec) -> bool {
-    echo_printf_writes_stdout(spec)
+pub(super) fn echo_printf_has_producers(builder: &PlanBuilder, spec: &StageSpec) -> bool {
+    echo_printf_writes_stdout(builder, spec)
         && spec
             .argument_producers
             .iter()
@@ -278,7 +297,7 @@ fn binding_end_has_established_network_endpoint(builder: &PlanBuilder, end: &Bin
 
 pub(super) fn environment_stdout_stage(builder: &PlanBuilder, spec: &StageSpec) -> bool {
     (spec.effect_start..spec.effect_end).any(|effect| environment_stdout_effect(builder, effect))
-        || echo_printf_writes_stdout(spec)
+        || echo_printf_writes_stdout(builder, spec)
             && spec
                 .argument_producers
                 .iter()

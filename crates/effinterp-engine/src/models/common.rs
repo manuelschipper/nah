@@ -440,16 +440,18 @@ pub(crate) fn runtime_searched_source(
     }
     // A candidate this command wrote earlier is the one an unobserved search
     // stopped at: the host has no file to offer before it.
-    let written = candidates
-        .iter()
-        .map(|(_, path)| path)
-        .find(|path| {
-            !matches!(
-                builder.written_source(path, |_, _| false),
-                crate::builder::WrittenSource::Host
-            )
-        })
-        .cloned();
+    let written = candidates.iter().find_map(|(_, path)| {
+        match builder.written_executable_source(path, |resource, path| {
+            ctx.nest.source_mutation_may_alias(resource, path)
+        }) {
+            crate::builder::WrittenSource::Host => None,
+            crate::builder::WrittenSource::Stale {
+                named_path: Some(written),
+                ..
+            } => Some(written),
+            _ => Some(path.clone()),
+        }
+    });
     let (resolved, exhausted) = ctx.nest.resolve_execution_search(
         builder,
         candidates,
@@ -495,7 +497,7 @@ pub(crate) fn runtime_searched_source(
             RuntimeSourceOutcome::Selected
         }
         SourceResolution::Refused(_) | SourceResolution::Unavailable => {
-            if phase_runs_before_program(phase)
+            if (phase_runs_before_program(phase) || purpose == SourcePurpose::LaunchedExecutable)
                 && let Some(path) = written
             {
                 unobserved_code_sink(builder, ctx, model_node, path);
@@ -503,6 +505,37 @@ pub(crate) fn runtime_searched_source(
             RuntimeSourceOutcome::Boundary
         }
     }
+}
+
+/// A runtime module search stopped at `requests[stopped]`, a candidate it
+/// could not establish. A candidate from there on that a write of this call
+/// names may still be the file the runtime runs: record those as possible
+/// code inputs.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn runtime_possible_written_source(
+    builder: &mut PlanBuilder,
+    ctx: &InvocationCtx<'_>,
+    request: &str,
+    requests: &[(crate::SourceNamespace, String)],
+    stopped: usize,
+    role: ExecutionInputRole,
+    phase: ExecutionPhase,
+    selector: ExecutionSelector,
+) {
+    let mut input = ctx.nest.source_input(
+        builder,
+        request,
+        SourcePurpose::InvocationInput,
+        ExecutionContent::Unobserved {
+            reason: ExecutionInputReason::Stale,
+        },
+        &runtime_component(ctx),
+    );
+    input.role = role;
+    input.phase = phase;
+    input.selector = selector;
+    ctx.nest
+        .record_possible_written_modules(builder, &requests[stopped..], &input);
 }
 
 /// Retain a selector whose winner cannot be observed safely.
@@ -844,7 +877,12 @@ pub(crate) fn system_directory_program(builder: &PlanBuilder, argv0: &Word) -> b
             None => return false,
         }
     };
-    path.contains('/') && crate::exec::established_program(&Word::literal(path))
+    path.rsplit_once('/').is_some_and(|(directory, _)| {
+        effinterp_proto::system_program_directory(
+            if directory.is_empty() { "/" } else { directory },
+            false,
+        )
+    })
 }
 
 pub(crate) fn fs_full_no_spawn(builder: &mut PlanBuilder) {
@@ -886,9 +924,7 @@ pub(crate) fn shell_launch_arguments(
 
 /// Apply initial-state path evidence to one filesystem resource whose
 /// operation reaches the file its final path component points at: a
-/// redirection, or a command that consumes the operand's contents. Link
-/// creation, rename, unlink and metadata operations name the entry itself and
-/// never come here.
+/// redirection, or a command that consumes the operand's contents.
 ///
 /// Only a concrete absolute host path names one entry to ask about; a
 /// symbolic, patterned or relative resource does not. A known identity
@@ -910,17 +946,12 @@ pub(crate) fn follow_final_link(
     resource: &mut ResourceExpr,
     use_site: &[ProvenanceRef],
 ) -> Vec<ProvenanceRef> {
-    let (mut nodes, observe_host) = builder.follow_created_content_identity(resource);
+    let (reach, mut nodes, observe_host) = builder.follow_created_content_identity(resource);
+    if let Some(reach) = reach {
+        nodes.extend(builder.created_link_provenance(reach));
+    }
     if !observe_host {
         return nodes;
-    }
-    if !nodes.is_empty() {
-        nodes.push(builder.node(
-            ProvenanceKind::ModelApplication {
-                model: crate::FOLLOWED_CREATED_LINK_MODEL.into(),
-            },
-            &nodes,
-        ));
     }
     let budget = builder.budget();
     // No channel: the engine asks nothing, claims no identity, and leaves the
@@ -1117,7 +1148,10 @@ pub(crate) fn concrete_fs_path(resource: &ResourceExpr) -> Option<String> {
 /// spelled name and raises no boundary, since nothing it claims depended on
 /// the answer.
 pub(crate) fn resolved_entry_name(budget: &crate::nest::Budget, path: &str) -> Option<String> {
-    if budget.observations.is_none() || !path.starts_with('/') || is_per_process(path) {
+    if budget.observations.is_none()
+        || !path.starts_with('/')
+        || crate::process_paths::is_per_process(path)
+    {
         return None;
     }
     resolved_beneath_directory(budget, path, path.trim_end_matches('/').rfind('/')?)
@@ -1129,22 +1163,14 @@ pub(crate) fn resolved_entry_name(budget: &crate::nest::Budget, path: &str) -> O
 /// resolved and the rest kept. The matches lie beneath that directory, so a
 /// link there is followed too.
 pub(crate) fn resolved_pattern_name(budget: &crate::nest::Budget, glob: &str) -> Option<String> {
-    if budget.observations.is_none() || !glob.starts_with('/') || is_per_process(glob) {
+    if budget.observations.is_none()
+        || !glob.starts_with('/')
+        || crate::process_paths::is_per_process(glob)
+    {
         return None;
     }
     let pattern = glob.find(['*', '?', '[', '{', '\\'])?;
     resolved_beneath_directory(budget, glob, glob[..pattern].rfind('/')?)
-}
-
-/// Whether `path` lies in a namespace that resolves in the process that opens
-/// it (`/dev/fd/3`, `/proc/self/environ`). The host's answer, made in Nah's
-/// own process, does not describe it (on Linux `/dev/fd` is a link to
-/// `/proc/self/fd`, which follows to Nah's pid), so such a path keeps its
-/// spelling and the descriptor model reads it lexically.
-pub(crate) fn is_per_process(path: &str) -> bool {
-    ["/dev/fd/", "/proc/self/", "/proc/thread-self/"]
-        .iter()
-        .any(|prefix| path.starts_with(prefix))
 }
 
 /// `path` with the nearest directory the host answers for resolved, looking
@@ -1353,7 +1379,7 @@ pub(crate) fn directory_entry(
     // A link this call made or moved to the name is not in the host's
     // answer: entering it enters wherever the link leads.
     if builder
-        .created_alias_identity(&crate::value::fs_path_resource(path))
+        .follow_created_links(&mut crate::value::fs_path_resource(path), true)
         .is_some()
     {
         return DirectoryEntry::Unknown;
@@ -1459,36 +1485,12 @@ pub(crate) fn follow_parent_links(
     {
         return true;
     }
-    let spelled = if text.starts_with('/') {
-        text.to_string()
-    } else {
-        match ctx.cwd_resource() {
-            Some(ResourceExpr::Concrete {
-                identity: ResourceIdentity::FsPath { path },
-            }) if path.starts_with('/') => format!("{path}/{text}"),
-            _ => return true,
-        }
+    let Some(spelled) = absolute_operand_spelling(ctx, text) else {
+        return true;
     };
-    let cancels = spelled
-        .split('/')
-        .scan(0usize, |depth, component| {
-            Some(match component {
-                "" | "." => false,
-                ".." => std::mem::replace(depth, depth.saturating_sub(1)) > 0,
-                _ => {
-                    *depth += 1;
-                    false
-                }
-            })
-        })
-        .any(|cancels| cancels);
     let trailing_slash = trailing_slash_follows_link(text);
-    let per_process = is_per_process(&spelled);
-    let budget = builder.budget();
-    if !(cancels || trailing_slash)
-        || per_process
-        || budget.observations.is_none()
-        || !builder.is_host_realm()
+    if !(cancels_component(&spelled) || trailing_slash)
+        || !host_answers_parent_walk(builder, &spelled)
         || !matches!(
             resource,
             ResourceExpr::Concrete {
@@ -1498,127 +1500,37 @@ pub(crate) fn follow_parent_links(
     {
         return true;
     }
-    let components = |path: &str| -> Vec<String> {
-        path.split('/')
-            .filter(|component| !component.is_empty())
-            .map(str::to_string)
-            .collect()
-    };
+    let (walk, steps) = walk_parent_links(builder, &spelled);
     let mut nodes = Vec::new();
-    let mut physical: Vec<String> = Vec::new();
-    let mut unavailable = None;
-    for component in spelled.split('/') {
-        match component {
-            "" | "." => {}
-            ".." if physical.is_empty() => {}
-            ".." => {
-                let mut entry = ResourceExpr::Concrete {
-                    identity: ResourceIdentity::FsPath {
-                        path: format!("/{}", physical.join("/")),
-                    },
-                };
-                let (created, observe_host) = builder.follow_created_content_identity(&mut entry);
-                nodes.extend(created);
-                let entry = match entry {
-                    ResourceExpr::Concrete {
-                        identity: ResourceIdentity::FsPath { path },
-                    } if observe_host && path.starts_with('/') => path,
-                    // Content this command moved here, or a created link to
-                    // no absolute path: the host's answer predates it.
-                    _ => {
-                        unavailable = Some(ObservationRefusal::Stale);
-                        break;
-                    }
-                };
-                physical = components(&entry);
-                // A directory this command moved here is what its source
-                // was, whatever the host shows at the new name.
-                if budget.moved_entry_source(&entry).is_some_and(|source| {
-                    matches!(budget.observe_initial_path(&source),
-                        ObservationOutcome::Path(fact) if fact.kind == PathKind::Directory)
-                }) {
-                    physical.pop();
-                    continue;
-                }
-                let mut outcome = budget.observe_path(&entry);
-                // A directory this command made with `mkdir` is a real
-                // directory, unless the name already held an entry, which
-                // `mkdir` leaves as the host showed it.
-                let mut made_directory = false;
-                let stale_or_missing = match &outcome {
-                    ObservationOutcome::Refused(ObservationRefusal::Stale) => true,
-                    ObservationOutcome::Path(fact) => fact.kind == PathKind::Missing,
-                    _ => false,
-                };
-                if stale_or_missing && let Some(initial) = budget.observe_created_directory(&entry)
-                {
-                    made_directory = true;
-                    outcome = initial;
-                }
-                nodes.push(builder.node(
-                    ProvenanceKind::HostObservation {
-                        query: ObservationQuery::Path {
-                            path: entry.clone(),
-                        },
-                        outcome: outcome.clone(),
-                    },
-                    use_site,
-                ));
-                let fact = match outcome {
-                    ObservationOutcome::Path(fact) => fact,
-                    ObservationOutcome::Refused(refusal) => {
-                        unavailable = Some(refusal);
-                        break;
-                    }
-                    // A listing never answers a path query.
-                    ObservationOutcome::Listing(_) => {
-                        unavailable = Some(ObservationRefusal::Invalid);
-                        break;
-                    }
-                };
-                match (fact.kind, fact.followed) {
-                    // The lexical collapse is exact beneath a directory.
-                    (PathKind::Directory, _) => {}
-                    // A recursive copy may have put a directory, or a link
-                    // it copied, where the host showed nothing.
-                    (PathKind::Missing, _) if budget.may_be_copied(&entry) => {
-                        unavailable = Some(ObservationRefusal::Stale);
-                        break;
-                    }
-                    (PathKind::Missing, _) if made_directory => {}
-                    (PathKind::Symlink, Fact::Known(target)) => match target.kind {
-                        Fact::Known(PathKind::Directory) => physical = components(&target.path),
-                        Fact::Known(_) => return false,
-                        Fact::Unavailable(refusal) => {
-                            unavailable = Some(refusal);
-                            break;
-                        }
-                    },
-                    (PathKind::Symlink, Fact::Unavailable(refusal)) => {
-                        unavailable = Some(refusal);
-                        break;
-                    }
-                    _ => return false,
-                }
-                physical.pop();
-            }
-            component => physical.push(component.to_string()),
+    for step in steps {
+        match step {
+            ParentWalkStep::Created(created) => nodes.extend(created),
+            ParentWalkStep::Observed { path, outcome } => nodes.push(builder.node(
+                ProvenanceKind::HostObservation {
+                    query: ObservationQuery::Path { path },
+                    outcome,
+                },
+                use_site,
+            )),
         }
     }
-    let Some(refusal) = unavailable else {
-        let path = format!("/{}", physical.join("/"));
-        if matches!(&*resource, ResourceExpr::Concrete {
-            identity: ResourceIdentity::FsPath { path: lexical }
-        } if *lexical != path)
-        {
-            *resource = ResourceExpr::Concrete {
-                identity: ResourceIdentity::FsPath { path },
-            };
+    let refusal = match walk {
+        ParentWalk::Physical(path) => {
+            if matches!(&*resource, ResourceExpr::Concrete {
+                identity: ResourceIdentity::FsPath { path: lexical }
+            } if *lexical != path)
+            {
+                *resource = ResourceExpr::Concrete {
+                    identity: ResourceIdentity::FsPath { path },
+                };
+            }
+            if trailing_slash {
+                follow_final_link(builder, resource, use_site);
+            }
+            return true;
         }
-        if trailing_slash {
-            follow_final_link(builder, resource, use_site);
-        }
-        return true;
+        ParentWalk::NotTraversable => return false,
+        ParentWalk::Unavailable(refusal) => refusal,
     };
     let (class, limit) = match &refusal {
         ObservationRefusal::Limit { limit } => (BoundaryClass::Limit, Some(limit.clone())),
@@ -1653,6 +1565,309 @@ pub(crate) fn follow_parent_links(
     true
 }
 
+/// The physical path a literal operand names, as [`follow_parent_links`]
+/// resolves its `..` components through the host's links and as effect
+/// emission then follows a link this call made above it
+/// ([`surely_linked_parents`]), without recording either in the plan.
+/// `None` where the operand names nothing (a cancelled component that is a
+/// file or missing), no host answers its identity
+/// ([`physical_spelled_path`]), or a link the call may have made above it
+/// is not surely made or leads somewhere the host has not answered; an
+/// operand with neither keeps its lexical path. A reader that judges what an operand holds
+/// (`stream_decode::names_file_on_disk`) asks this, so it never names a
+/// file the command's own read may not reach: after `ln -s /dev d && cd
+/// d`, `stdin` is `/dev/stdin`.
+pub(crate) fn physical_operand_path(
+    builder: &PlanBuilder,
+    ctx: &InvocationCtx,
+    operand: &Word,
+) -> Option<ResourceExpr> {
+    let lexical = ctx.resolve_fs_word(operand);
+    let resource = match operand
+        .as_literal()
+        .and_then(|text| absolute_operand_spelling(ctx, text))
+    {
+        Some(spelled) => match physical_spelled_path(builder, &spelled)? {
+            Some(path) => crate::value::fs_path_resource(&path),
+            None => lexical,
+        },
+        None => lexical,
+    };
+    match resource {
+        ResourceExpr::Concrete {
+            identity: ResourceIdentity::FsPath { path },
+        } => surely_linked_parents(builder, path).map(|path| crate::value::fs_path_resource(&path)),
+        resource => {
+            let mut followed = resource.clone();
+            builder
+                .follow_created_parent_links(&mut followed)
+                .is_none()
+                .then_some(resource)
+        }
+    }
+}
+
+/// `path` with every link this call surely made above it replaced by where
+/// that link leads, its stored spelling resolved by
+/// [`physical_spelled_path`] as `stream_decode::linked_file_on_disk`
+/// resolves a link at the path itself. `None` where a link the call may
+/// have made above it is not surely made, or its spelling has no answer
+/// the host gave: an excuse check never takes the likeliest target that
+/// [`link_target_resource`] gives a danger check.
+fn surely_linked_parents(builder: &PlanBuilder, mut path: String) -> Option<String> {
+    // Each step consumes one link; a chain longer than this stays unknown.
+    for _ in 0..8 {
+        let mut probe = crate::value::fs_path_resource(&path);
+        if builder.follow_created_parent_links(&mut probe).is_none() {
+            return Some(path);
+        }
+        let (split, link) = path
+            .match_indices('/')
+            .map(|(index, _)| index)
+            .filter(|index| *index > 0)
+            .rev()
+            .find_map(|index| Some((index, builder.surely_created_link(&path[..index])?)))?;
+        let target = match physical_spelled_path(builder, link.spelling.as_deref()?)? {
+            Some(target) => target,
+            None => link.target,
+        };
+        path = format!("{}/{}", target.trim_end_matches('/'), &path[split + 1..]);
+    }
+    None
+}
+
+/// The physical path of an absolute spelling (`/w/p/../t.tar.gz`), through
+/// the host's links as [`follow_parent_links`] walks it: `Some(Some(path))`
+/// once resolved, `Some(None)` where the spelling cancels no component (the
+/// lexical path stands), and `None` where it names nothing or no host
+/// answers the walk. A spelling the host cannot be asked about counts as
+/// unanswered, never as its lexical collapse: a path below `/dev/fd/` or
+/// `/proc/self/` resolves in the process that opens it
+/// (`/dev/fd/../../self/fd/0` is that process's stdin), and a realm other
+/// than the host's, or a plan with no host to observe, says nothing about
+/// what a component links to.
+pub(crate) fn physical_spelled_path(
+    builder: &PlanBuilder,
+    spelled: &str,
+) -> Option<Option<String>> {
+    if !cancels_component(spelled) {
+        return Some(None);
+    }
+    if !host_answers_parent_walk(builder, spelled) {
+        return None;
+    }
+    match walk_parent_links(builder, spelled).0 {
+        ParentWalk::Physical(path) => Some(Some(path)),
+        ParentWalk::NotTraversable | ParentWalk::Unavailable(_) => None,
+    }
+}
+
+/// What a link's stored text spelled from the root (`/w/p/../t`, as
+/// `resource_transfer::created_link_target_spelling` gives it) names, as the kernel
+/// resolves it when the link is used: each component a `..` cancels is
+/// asked about through the host's links and the links this call made
+/// earlier ([`walk_parent_links`]). `None` where the spelling names
+/// nothing: a cancelled component is a file or missing, so the link
+/// dangles. Where the host leaves such a component unanswered, or cannot
+/// be asked at all (no host, another realm, a per-process path), the
+/// lexical collapse stands as the likeliest target, so a danger check still
+/// meets it (`ln -s ../.env a && cat a`). An excuse check never rests on
+/// that guess: file-on-disk standing resolves the spelling itself with
+/// [`physical_spelled_path`], which answers `None` there.
+pub(crate) fn link_target_resource(builder: &PlanBuilder, spelled: &str) -> Option<ResourceExpr> {
+    let lexical = || Some(crate::paths::resolve_fs_path(spelled, None));
+    if !(cancels_component(spelled) && host_answers_parent_walk(builder, spelled)) {
+        return lexical();
+    }
+    match walk_parent_links(builder, spelled).0 {
+        ParentWalk::Physical(path) => Some(crate::value::fs_path_resource(&path)),
+        ParentWalk::NotTraversable => None,
+        ParentWalk::Unavailable(_) => lexical(),
+    }
+}
+
+/// A literal operand spelled from the root: as written when absolute, else
+/// joined to a concrete absolute working directory. `None` where the
+/// working directory is unknown or not rooted.
+fn absolute_operand_spelling(ctx: &InvocationCtx, text: &str) -> Option<String> {
+    if text.starts_with('/') {
+        return Some(text.to_string());
+    }
+    match ctx.cwd_resource() {
+        Some(ResourceExpr::Concrete {
+            identity: ResourceIdentity::FsPath { path },
+        }) if path.starts_with('/') => Some(format!("{path}/{text}")),
+        _ => None,
+    }
+}
+
+/// Whether an absolute spelling has a `..` that cancels a named component,
+/// so its lexical collapse may differ from the path the kernel resolves.
+fn cancels_component(spelled: &str) -> bool {
+    spelled
+        .split('/')
+        .scan(0usize, |depth, component| {
+            Some(match component {
+                "" | "." => false,
+                ".." => std::mem::replace(depth, depth.saturating_sub(1)) > 0,
+                _ => {
+                    *depth += 1;
+                    false
+                }
+            })
+        })
+        .any(|cancels| cancels)
+}
+
+/// Whether the host can be asked about the components of `spelled`: the
+/// plan has a host to observe, runs in it, and the path does not resolve
+/// per process ([`crate::process_paths::is_per_process`]).
+fn host_answers_parent_walk(builder: &PlanBuilder, spelled: &str) -> bool {
+    !crate::process_paths::is_per_process(spelled)
+        && builder.budget().observations.is_some()
+        && builder.is_host_realm()
+}
+
+/// Where [`walk_parent_links`] ends.
+enum ParentWalk {
+    /// The physical path the spelling names.
+    Physical(String),
+    /// A cancelled component is a file, missing, or a link to either: the
+    /// lookup fails (ENOTDIR or ENOENT).
+    NotTraversable,
+    /// The host left a cancelled component unanswered.
+    Unavailable(ObservationRefusal),
+}
+
+/// One piece of evidence [`walk_parent_links`] used, in walk order: the
+/// provenance of a name this command changed, or a host path observation
+/// the caller records.
+enum ParentWalkStep {
+    Created(Vec<ProvenanceRef>),
+    Observed {
+        path: String,
+        outcome: ObservationOutcome,
+    },
+}
+
+/// Walk an absolute spelling component by component, asking the host about
+/// each component a `..` cancels, after any link or move this command made
+/// earlier at that path; a link continues from its target. A directory this
+/// command made with `mkdir` is answered by the host's fact from before the
+/// call (`Budget::observe_created_directory`). It records nothing in the
+/// plan: the steps say what it read.
+fn walk_parent_links(builder: &PlanBuilder, spelled: &str) -> (ParentWalk, Vec<ParentWalkStep>) {
+    let components = |path: &str| -> Vec<String> {
+        path.split('/')
+            .filter(|component| !component.is_empty())
+            .map(str::to_string)
+            .collect()
+    };
+    let budget = builder.budget();
+    let mut steps = Vec::new();
+    let mut physical: Vec<String> = Vec::new();
+    for component in spelled.split('/') {
+        match component {
+            "" | "." => {}
+            ".." if physical.is_empty() => {}
+            ".." => {
+                let mut entry = ResourceExpr::Concrete {
+                    identity: ResourceIdentity::FsPath {
+                        path: format!("/{}", physical.join("/")),
+                    },
+                };
+                use crate::builder::CreatedLinkReach;
+                let (reach, mut created, observe_host) =
+                    builder.follow_created_content_identity(&mut entry);
+                if let Some(
+                    CreatedLinkReach::Followed {
+                        provenance: nodes, ..
+                    }
+                    | CreatedLinkReach::Unbounded(nodes),
+                ) = reach
+                {
+                    created.extend(nodes);
+                }
+                steps.push(ParentWalkStep::Created(created));
+                let entry = match entry {
+                    ResourceExpr::Concrete {
+                        identity: ResourceIdentity::FsPath { path },
+                    } if observe_host && path.starts_with('/') => path,
+                    // Content this command moved here, or a created link to
+                    // no absolute path: the host's answer predates it.
+                    _ => return (ParentWalk::Unavailable(ObservationRefusal::Stale), steps),
+                };
+                physical = components(&entry);
+                // A directory this command moved here is what its source
+                // was, whatever the host shows at the new name.
+                if budget.moved_entry_source(&entry).is_some_and(|source| {
+                    matches!(budget.observe_initial_path(&source),
+                        ObservationOutcome::Path(fact) if fact.kind == PathKind::Directory)
+                }) {
+                    physical.pop();
+                    continue;
+                }
+                let mut outcome = budget.observe_path(&entry);
+                // A directory this command made with `mkdir` is a real
+                // directory, unless the name already held an entry, which
+                // `mkdir` leaves as the host showed it.
+                let mut made_directory = false;
+                let stale_or_missing = match &outcome {
+                    ObservationOutcome::Refused(ObservationRefusal::Stale) => true,
+                    ObservationOutcome::Path(fact) => fact.kind == PathKind::Missing,
+                    _ => false,
+                };
+                if stale_or_missing && let Some(initial) = budget.observe_created_directory(&entry)
+                {
+                    made_directory = true;
+                    outcome = initial;
+                }
+                steps.push(ParentWalkStep::Observed {
+                    path: entry.clone(),
+                    outcome: outcome.clone(),
+                });
+                let fact = match outcome {
+                    ObservationOutcome::Path(fact) => fact,
+                    ObservationOutcome::Refused(refusal) => {
+                        return (ParentWalk::Unavailable(refusal), steps);
+                    }
+                    // A listing never answers a path query.
+                    ObservationOutcome::Listing(_) => {
+                        return (ParentWalk::Unavailable(ObservationRefusal::Invalid), steps);
+                    }
+                };
+                match (fact.kind, fact.followed) {
+                    // The lexical collapse is exact beneath a directory.
+                    (PathKind::Directory, _) => {}
+                    // A recursive copy may have put a directory, or a link
+                    // it copied, where the host showed nothing.
+                    (PathKind::Missing, _) if budget.may_be_copied(&entry) => {
+                        return (ParentWalk::Unavailable(ObservationRefusal::Stale), steps);
+                    }
+                    (PathKind::Missing, _) if made_directory => {}
+                    (PathKind::Symlink, Fact::Known(target)) => match target.kind {
+                        Fact::Known(PathKind::Directory) => physical = components(&target.path),
+                        Fact::Known(_) => return (ParentWalk::NotTraversable, steps),
+                        Fact::Unavailable(refusal) => {
+                            return (ParentWalk::Unavailable(refusal), steps);
+                        }
+                    },
+                    (PathKind::Symlink, Fact::Unavailable(refusal)) => {
+                        return (ParentWalk::Unavailable(refusal), steps);
+                    }
+                    _ => return (ParentWalk::NotTraversable, steps),
+                }
+                physical.pop();
+            }
+            component => physical.push(component.to_string()),
+        }
+    }
+    (
+        ParentWalk::Physical(format!("/{}", physical.join("/"))),
+        steps,
+    )
+}
+
 /// Whether a path ends in a slash after a named final component, which makes
 /// pathname resolution follow a link there to the directory it points at.
 pub(crate) fn trailing_slash_follows_link(path: &str) -> bool {
@@ -1664,10 +1879,13 @@ pub(crate) fn trailing_slash_follows_link(path: &str) -> bool {
 }
 
 /// Whether this effect consumes the operand's contents, which reaches the
-/// file the final path component points at. The declaration says so: a model
-/// that marks a content-file operand is describing exactly that access.
+/// file the final path component points at. A transfer that explicitly does
+/// not follow links reads the directory entry itself even when it marks that
+/// entry as program input.
 pub(crate) fn reads_operand_contents(effect: &Effect) -> bool {
     effect.operation.as_str() == "filesystem.read"
+        && (effect.attributes.get("follow_links") != Some(&AttrValue::Bool(false))
+            || effect.attributes.get("follow_final_link") == Some(&AttrValue::Bool(true)))
         && matches!(
             effect.attributes.get("access_purpose"),
             Some(AttrValue::String(purpose)) if purpose == "program_input"
@@ -1731,10 +1949,13 @@ pub(crate) fn arg_node(
     ctx: &InvocationCtx,
     index: u32,
 ) -> ProvenanceRef {
-    builder.node(
-        ProvenanceKind::Argument { index },
-        &ctx.arg_antecedents(index),
-    )
+    let antecedents = ctx.arg_antecedents(index);
+    let producers = builder.environment_value_producers(&antecedents);
+    let source_values = builder.nested_source_value_producers(&antecedents);
+    let node = builder.node(ProvenanceKind::Argument { index }, &antecedents);
+    builder.register_environment_value_producers(node, &producers);
+    builder.register_argument_source_values(node, &source_values);
+    node
 }
 
 /// Provenance for a filesystem argument, including the directory that
@@ -1746,7 +1967,7 @@ pub(crate) fn fs_arg_node(
     word: &Word,
 ) -> ProvenanceRef {
     let mut antecedents = ctx.arg_antecedents(index);
-    if crate::paths::fs_word_uses_cwd(word) {
+    if crate::paths::fs_word_uses_cwd(word, ctx.nest.path_platform) {
         antecedents.extend(ctx.cwd_node);
     }
     builder.node(ProvenanceKind::Argument { index }, &antecedents)
@@ -1794,6 +2015,7 @@ pub(crate) fn fs_arg_effect(
     attributes: Attrs,
 ) -> Option<u32> {
     let arg = fs_arg_node(builder, ctx, index, operand);
+    let attributes = with_operand_cwd_spelling(builder, ctx, operand, &resource, attributes);
     let effect = Effect {
         request_assurance: effinterp_proto::RequestAssurance::Conservative,
         id: Default::default(),
@@ -1820,6 +2042,64 @@ pub(crate) fn operand_effect(
     operation: &str,
     attributes: Attrs,
 ) -> Option<u32> {
+    let (resource, provenance, unwalked) =
+        operand_resource(builder, ctx, model_node, index, operand, operation)?;
+    emit_operand_effect(
+        builder,
+        operand,
+        operation,
+        resource,
+        provenance,
+        with_unwalked_spelling(attributes, unwalked),
+    )
+}
+
+/// The read of a file the invocation runs as a program: a launch by an
+/// explicit path, or a script an interpreter is handed (`sh out/run`,
+/// `python3 r`). It is stated as [`operand_effect`] states an operand read,
+/// with every link this call made on the way followed as `execve` and
+/// `open` follow it ([`PlanBuilder::launched_alias_path`]): the final
+/// component too, which an ordinary read follows only when it states it
+/// reads the contents at emission. The code execution of the same operand
+/// may name no path to follow; `effects_share_argument` pairs the two
+/// whatever link evidence each carries.
+pub(crate) fn executed_file_read(
+    builder: &mut PlanBuilder,
+    ctx: &InvocationCtx,
+    model_node: ProvenanceRef,
+    index: u32,
+    operand: &Word,
+    attributes: Attrs,
+) -> Option<u32> {
+    let operation = "filesystem.read";
+    let (mut resource, mut provenance, unwalked) =
+        operand_resource(builder, ctx, model_node, index, operand, operation)?;
+    let attributes = with_unwalked_spelling(attributes, unwalked);
+    if let ResourceExpr::Concrete {
+        identity: ResourceIdentity::FsPath { path },
+    } = &resource
+        && let Some((target, nodes)) = builder.launched_alias_path(path)
+    {
+        resource = target;
+        provenance.extend(nodes);
+    }
+    emit_operand_effect(
+        builder, operand, operation, resource, provenance, attributes,
+    )
+}
+
+/// The resource an operand names for `operation`, its `..` resolved through
+/// the host's links ([`follow_operand_links`]), the provenance of its use,
+/// and, where that walk left the path unresolved, its
+/// [`unwalked_spelling_of`]; `None` where the operand names nothing.
+fn operand_resource(
+    builder: &mut PlanBuilder,
+    ctx: &InvocationCtx,
+    model_node: ProvenanceRef,
+    index: u32,
+    operand: &Word,
+    operation: &str,
+) -> Option<(ResourceExpr, Vec<ProvenanceRef>, Option<String>)> {
     let arg = fs_arg_node(builder, ctx, index, operand);
     let mut resource = if matches!(operation, "filesystem.read" | "filesystem.write") {
         ctx.resolve_fs_content_word(operand)
@@ -1833,9 +2113,141 @@ pub(crate) fn operand_effect(
         resource = ctx.resolve_fs_word(operand);
     }
     let provenance = vec![arg, model_node];
+    let spelled_concrete = matches!(
+        &resource,
+        ResourceExpr::Concrete {
+            identity: ResourceIdentity::FsPath { .. }
+        }
+    );
     if !follow_operand_links(builder, ctx, operation, operand, &mut resource, &provenance) {
         return None;
     }
+    let unwalked = if spelled_concrete {
+        matches!(resource, ResourceExpr::Unresolved { .. })
+            .then(|| unwalked_spelling_of(builder, ctx, operand.as_literal()?))
+            .flatten()
+    } else {
+        operand_cwd_spelling(builder, ctx, operand, &resource)
+    };
+    Some((resource, provenance, unwalked))
+}
+
+/// `attributes` with [`effinterp_proto::UNWALKED_SPELLING`] set to
+/// `unwalked`, when there is one.
+pub(crate) fn with_unwalked_spelling(mut attributes: Attrs, unwalked: Option<String>) -> Attrs {
+    if let Some(unwalked) = unwalked {
+        attributes.insert(
+            effinterp_proto::UNWALKED_SPELLING.into(),
+            AttrValue::String(unwalked),
+        );
+    }
+    attributes
+}
+
+/// The [`effinterp_proto::unwalked_spelling`] of the literal path `text`
+/// whose `..` walk the host left unanswered ([`follow_parent_links`]): its
+/// absolute spelling, the working directory a relative one was resolved
+/// from (the `cd` that entered it, which every later `cd` replaces), and
+/// the link changes the plan stated before it. `None` where the text
+/// cancels no component, so its walk could not have been the cause.
+pub(crate) fn unwalked_spelling_of(
+    builder: &PlanBuilder,
+    ctx: &InvocationCtx,
+    text: &str,
+) -> Option<String> {
+    unwalked_spelling_at(
+        builder,
+        ctx,
+        &absolute_operand_spelling(ctx, text)?,
+        !text.starts_with('/'),
+    )
+}
+
+/// [`unwalked_spelling_of`] for an absolute spelling the caller built,
+/// `relative` when it was joined to the working directory or a folder
+/// below it.
+pub(crate) fn unwalked_spelling_at(
+    builder: &PlanBuilder,
+    ctx: &InvocationCtx,
+    spelled: &str,
+    relative: bool,
+) -> Option<String> {
+    if !cancels_component(spelled) {
+        return None;
+    }
+    let cwd = if relative {
+        ctx.cwd_node
+            .map_or_else(|| "entry".to_string(), |node| node.0.to_string())
+    } else {
+        "absolute".to_string()
+    };
+    Some(effinterp_proto::unwalked_spelling(
+        &cwd,
+        builder.link_change_count(),
+        spelled,
+    ))
+}
+
+/// [`PlanBuilder::unknown_cwd_spelling`] of the literal relative path `text`
+/// from this invocation's working directory.
+pub(crate) fn unknown_cwd_spelling(
+    builder: &PlanBuilder,
+    ctx: &InvocationCtx,
+    text: &str,
+) -> Option<String> {
+    builder.unknown_cwd_spelling(
+        ctx.cwd_resource.as_ref(),
+        ctx.cwd_node,
+        ctx.nest.path_platform,
+        text,
+    )
+}
+
+/// [`PlanBuilder::unknown_cwd_spelling`] of an operand a model resolved to
+/// `resource`, when it resolved it from the invocation's working directory
+/// (not from an option's folder such as curl's `--output-dir`). Every model
+/// path that emits a filesystem effect for an operand word asks this, so
+/// `curl -o run.sh`, `tee run.sh` and `sh run.sh` from one unknown working
+/// directory carry one spelling.
+pub(crate) fn operand_cwd_spelling(
+    builder: &PlanBuilder,
+    ctx: &InvocationCtx,
+    operand: &Word,
+    resource: &ResourceExpr,
+) -> Option<String> {
+    let text = operand.as_literal()?;
+    if *resource != ctx.resolve_fs_word(operand)
+        && *resource != ctx.resolve_fs_content_word(operand)
+    {
+        return None;
+    }
+    unknown_cwd_spelling(builder, ctx, text)
+}
+
+/// `attributes` of a filesystem effect on `resource` for `operand`, with its
+/// [`operand_cwd_spelling`] unless they already carry an unwalked spelling.
+pub(crate) fn with_operand_cwd_spelling(
+    builder: &PlanBuilder,
+    ctx: &InvocationCtx,
+    operand: &Word,
+    resource: &ResourceExpr,
+    attributes: Attrs,
+) -> Attrs {
+    if attributes.contains_key(effinterp_proto::UNWALKED_SPELLING) {
+        return attributes;
+    }
+    let spelling = operand_cwd_spelling(builder, ctx, operand, resource);
+    with_unwalked_spelling(attributes, spelling)
+}
+
+fn emit_operand_effect(
+    builder: &mut PlanBuilder,
+    operand: &Word,
+    operation: &str,
+    resource: ResourceExpr,
+    provenance: Vec<ProvenanceRef>,
+    attributes: Attrs,
+) -> Option<u32> {
     let effect = Effect {
         request_assurance: effinterp_proto::RequestAssurance::Conservative,
         id: Default::default(),

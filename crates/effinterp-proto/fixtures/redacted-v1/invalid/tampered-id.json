@@ -250,6 +250,7 @@
             "execution": 0,
             "id": "occurrence:blake3:4b1f6977bd4ec2d7453959777538c525678449a82bbc2c47455547dc0582aabe",
             "kind": "resource_interaction",
+            "effect": 0,
             "modality": "may",
             "operation": "process.exec",
             "order": 7,
@@ -293,6 +294,7 @@
             "execution": 0,
             "id": "occurrence:blake3:aca44217a79de320b915f4fec7e5805b4df3d74f2bb51d9ae8fb6d7f32c91165",
             "kind": "resource_interaction",
+            "effect": 1,
             "modality": "may",
             "operation": "filesystem.delete",
             "order": 8,
@@ -431,7 +433,7 @@
         "kind": "argument"
       }
     ],
-    "schema": "effinterp/plan-redacted/v1",
+    "schema": "effinterp/plan-redacted/v2",
     "subject": {
       "digest": "blake3:239b6a133e1a2be53c60e61934259f8ed0b9e778b00d7a9ddbd9fc7a007e8529",
       "kind": "exec"
@@ -685,6 +687,7 @@
               "max": 1,
               "min": 0
             },
+            "effect": 0,
             "execution": 0,
             "id": "occurrence:blake3:4b1f6977bd4ec2d7453959777538c525678449a82bbc2c47455547dc0582aabe",
             "kind": "resource_interaction",
@@ -728,6 +731,7 @@
               "max": 1,
               "min": 0
             },
+            "effect": 1,
             "execution": 0,
             "id": "occurrence:blake3:aca44217a79de320b915f4fec7e5805b4df3d74f2bb51d9ae8fb6d7f32c91165",
             "kind": "resource_interaction",
@@ -874,7 +878,7 @@
         "kind": "argument"
       }
     ],
-    "schema": "effinterp/plan/v1",
+    "schema": "effinterp/plan/v2",
     "subject": {
       "argv": [
         "rm",

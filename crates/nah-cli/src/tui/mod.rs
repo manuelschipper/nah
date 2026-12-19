@@ -60,6 +60,19 @@ fn handle_key(app: &mut App, key: KeyEvent) -> Option<SessionAction> {
         }
         return None;
     }
+    if app.presets_open {
+        match key.code {
+            KeyCode::Char('?') => app.help_open = true,
+            KeyCode::Char('p') | KeyCode::Esc => app.close_presets(),
+            KeyCode::Up | KeyCode::Char('k') => app.move_preset_selection(false),
+            KeyCode::Down | KeyCode::Char('j') => app.move_preset_selection(true),
+            KeyCode::PageUp => app.scroll_dialog(false, true),
+            KeyCode::PageDown => app.scroll_dialog(true, true),
+            KeyCode::Char(' ') | KeyCode::Enter => app.stage_selected_preset(),
+            _ => {}
+        }
+        return None;
+    }
     if app.confirmation.is_some() {
         if key.code == KeyCode::Char('?') {
             app.help_open = true;
@@ -135,6 +148,7 @@ fn handle_key(app: &mut App, key: KeyEvent) -> Option<SessionAction> {
         // The banner is on every screen, so its wake key is too.
         KeyCode::Char('w') => app.request_wake(),
         KeyCode::Char(' ') if is_guard_screen(app.screen) => app.toggle_guard(),
+        KeyCode::Char('p') if is_guard_screen(app.screen) => app.open_presets(),
         KeyCode::Char('D') if is_guard_screen(app.screen) => app.reset_to_defaults(),
         KeyCode::Char('S') if is_guard_screen(app.screen) => app.stage_strict(),
         KeyCode::Char('d') if is_guard_screen(app.screen) => app.reset_guard(),
@@ -465,6 +479,37 @@ mod tests {
         press(&mut app, KeyCode::Esc);
         assert!(app.confirmation.is_none());
         assert_eq!(app.pending_count(), 1);
+    }
+
+    #[test]
+    fn p_opens_presets_overlay_on_guards_and_stages_additively() {
+        let mut app = App::fixture();
+        app.select_screen(Screen::Runtimes);
+        press(&mut app, KeyCode::Char('p'));
+        assert!(!app.presets_open);
+
+        app.select_screen(Screen::Guards);
+        press(&mut app, KeyCode::Char('p'));
+        assert!(app.presets_open);
+        assert_eq!(app.preset_index, 0);
+
+        // Stage the first preset, then move to the second and stage it too.
+        press(&mut app, KeyCode::Char(' '));
+        let first_count = app.pending_count();
+        assert_eq!(
+            first_count,
+            crate::guard_presets::guard_presets()[0].rules.len()
+        );
+        press(&mut app, KeyCode::Char('j'));
+        assert_eq!(app.preset_index, 1);
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(
+            app.pending_count(),
+            first_count + crate::guard_presets::guard_presets()[1].rules.len()
+        );
+
+        press(&mut app, KeyCode::Esc);
+        assert!(!app.presets_open);
     }
 
     #[test]

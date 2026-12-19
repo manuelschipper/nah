@@ -50,7 +50,7 @@ pub(crate) fn package_unpublish() -> GuardDefinition {
                     ResourcePredicate::Any,
                     vec![bool_attr("active", true), bool_attr("dry_run", false)],
                     None,
-                    Some(ExecutionAssurance::Exact),
+                    Some(ExecutionAssurance::Named),
                 ),
                 success_path_effect(
                     "artifact.yank_request",

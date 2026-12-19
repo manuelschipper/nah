@@ -37,26 +37,35 @@ pub struct Requirement {
     pub version: Option<String>,
 }
 
+/// One character step of [`normalized_name`].
+const fn normalize_name_char(
+    ecosystem: Ecosystem,
+    character: char,
+    last_is_hyphen: bool,
+) -> Option<char> {
+    let lower = character.to_ascii_lowercase();
+    match ecosystem {
+        Ecosystem::Node => Some(lower),
+        Ecosystem::Python => {
+            if matches!(lower, '-' | '_' | '.') {
+                if last_is_hyphen { None } else { Some('-') }
+            } else {
+                Some(lower)
+            }
+        }
+    }
+}
+
 /// A package name as its registry compares names: PyPI folds case and treats
 /// runs of `-`, `_` and `.` as one `-` (PEP 503); npm names are lowercase.
 pub fn normalized_name(ecosystem: Ecosystem, name: &str) -> String {
-    let lower = name.to_ascii_lowercase();
-    match ecosystem {
-        Ecosystem::Node => lower,
-        Ecosystem::Python => {
-            let mut out = String::with_capacity(lower.len());
-            for character in lower.chars() {
-                if matches!(character, '-' | '_' | '.') {
-                    if !out.ends_with('-') {
-                        out.push('-');
-                    }
-                } else {
-                    out.push(character);
-                }
-            }
-            out
+    let mut out = String::with_capacity(name.len());
+    for character in name.chars() {
+        if let Some(ch) = normalize_name_char(ecosystem, character, out.ends_with('-')) {
+            out.push(ch);
         }
     }
+    out
 }
 
 /// Whether two spellings name one release. PyPI compares versions as PEP 440
@@ -88,14 +97,13 @@ fn pep440_release(version: &str) -> (Vec<u64>, String) {
     (numbers, rest.to_owned())
 }
 
-/// Whether `a` and `b` differ by exactly one insertion, deletion,
-/// substitution or swap of two adjacent characters: the slips a typist makes.
-pub fn one_edit_apart(a: &str, b: &str) -> bool {
-    let (a, b) = (a.chars().collect::<Vec<_>>(), b.chars().collect::<Vec<_>>());
+/// Slice-generic core of [`one_edit_apart`]: whether `a` and `b` differ by
+/// exactly one insertion, deletion, substitution, or adjacent transposition.
+fn one_edit_apart_slice<T: Eq>(a: &[T], b: &[T]) -> bool {
     if a == b || a.len().abs_diff(b.len()) > 1 {
         return false;
     }
-    let prefix = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
+    let prefix = a.iter().zip(b).take_while(|(x, y)| x == y).count();
     let (a, b) = (&a[prefix..], &b[prefix..]);
     match a.len().cmp(&b.len()) {
         std::cmp::Ordering::Less => a == &b[1..],
@@ -104,6 +112,13 @@ pub fn one_edit_apart(a: &str, b: &str) -> bool {
             a[1..] == b[1..] || (a.len() >= 2 && a[0] == b[1] && a[1] == b[0] && a[2..] == b[2..])
         }
     }
+}
+
+/// Whether `a` and `b` differ by exactly one insertion, deletion,
+/// substitution or swap of two adjacent characters: the slips a typist makes.
+pub fn one_edit_apart(a: &str, b: &str) -> bool {
+    let (a, b) = (a.chars().collect::<Vec<_>>(), b.chars().collect::<Vec<_>>());
+    one_edit_apart_slice(&a, &b)
 }
 
 /// A name segment shorter than this is left out of [`lookalike`]: short
@@ -125,14 +140,33 @@ const MIN_SEGMENT_CHARS: usize = 5;
 ///
 /// A companion that adds a whole word, such as `types-requests` or
 /// `requests-stubs`, is more than one edit away.
+/// Pure exemption rule when two normalized names differ in exactly one segment.
+const fn lookalike_segment_pair_exempt(
+    x_chars: usize,
+    y_chars: usize,
+    same_digitless: bool,
+) -> bool {
+    let min_chars = if x_chars < y_chars { x_chars } else { y_chars };
+    min_chars < MIN_SEGMENT_CHARS || same_digitless
+}
+
+/// Pure top-level decision predicate of [`lookalike`].
+const fn lookalike_core(
+    same_name: bool,
+    one_edit: bool,
+    same_npm_scope: bool,
+    single_diff_exempt: bool,
+) -> bool {
+    !same_name && one_edit && !same_npm_scope && !single_diff_exempt
+}
+
 pub fn lookalike(ecosystem: Ecosystem, requested: &str, installed: &str) -> bool {
-    if requested == installed || !one_edit_apart(requested, installed) {
-        return false;
-    }
-    if ecosystem == Ecosystem::Node
-        && let (Some(a), Some(b)) = (npm_scope(requested), npm_scope(installed))
-        && a == b
-    {
+    let same_name = requested == installed;
+    let one_edit = !same_name && one_edit_apart(requested, installed);
+    let same_npm_scope = one_edit
+        && ecosystem == Ecosystem::Node
+        && npm_scope(requested).is_some_and(|a| npm_scope(installed) == Some(a));
+    if !lookalike_core(same_name, one_edit, same_npm_scope, false) {
         return false;
     }
     let split = |name: &str| {
@@ -142,6 +176,7 @@ pub fn lookalike(ecosystem: Ecosystem, requested: &str, installed: &str) -> bool
             .collect::<Vec<_>>()
     };
     let (a, b) = (split(requested), split(installed));
+    let mut single_diff_exempt = false;
     if a.len() == b.len() {
         let mut differing = a.iter().zip(&b).filter(|(x, y)| x != y);
         if let (Some((x, y)), None) = (differing.next(), differing.next()) {
@@ -150,14 +185,14 @@ pub fn lookalike(ecosystem: Ecosystem, requested: &str, installed: &str) -> bool
                     .trim_end_matches(|character: char| character.is_ascii_digit())
                     .to_owned()
             };
-            if x.chars().count().min(y.chars().count()) < MIN_SEGMENT_CHARS
-                || digitless(x) == digitless(y)
-            {
-                return false;
-            }
+            single_diff_exempt = lookalike_segment_pair_exempt(
+                x.chars().count(),
+                y.chars().count(),
+                digitless(x) == digitless(y),
+            );
         }
     }
-    true
+    lookalike_core(same_name, one_edit, same_npm_scope, single_diff_exempt)
 }
 
 /// The scope of a scoped npm name (`@babel` of `@babel/core`).
@@ -515,3 +550,6 @@ fn poetry_dependency(
         .then(|| version.to_owned()),
     })
 }
+
+#[cfg(kani)]
+mod kani_proofs;

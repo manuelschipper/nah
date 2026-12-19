@@ -52,6 +52,22 @@ pub fn validate_subject(subject: &Subject) -> Result<(), SubjectValidationError>
             message: "user both has a home and is absent",
         });
     }
+    // Only JavaScript source runs with a JavaScript runtime's globals.
+    if context.is_some_and(|context| !context.javascript_runtime.is_node())
+        && !matches!(subject, Subject::Source { language, .. } if language == "js")
+    {
+        return Err(SubjectValidationError::InvalidContext {
+            message: "javascript runtime names a subject that is not javascript source",
+        });
+    }
+    // Only native tool calls expand tool paths according to the runtime's rules.
+    if context.is_some_and(|context| !context.tool_path_expansion.is_literal())
+        && !matches!(subject, Subject::ToolCall { .. })
+    {
+        return Err(SubjectValidationError::InvalidContext {
+            message: "tool path expansion names a subject that is not a tool call",
+        });
+    }
     match subject {
         Subject::Source {
             language, dialect, ..

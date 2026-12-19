@@ -14,6 +14,7 @@ mod fixtures;
 mod hook_rows;
 mod hook_sessions;
 mod parallel;
+mod production_stack;
 mod runner;
 
 pub use case::{CorpusSummary, load_cases, load_summary};
@@ -25,7 +26,7 @@ pub use hook_sessions::{
 pub use nah_cli::supplied_state::{ContextFixture, ObservationFixture};
 pub use parallel::in_parallel;
 pub use runner::{
-    DecisionShape, Reconciliation, RowMatches, decide_case_in_shell, decision_shape,
+    DecisionShape, Reconciliation, RowMatches, ShellDecision, decide_case_in_shell, decision_shape,
     expected_fail_ids, reconcile_triage_ledger, row_matches,
 };
 

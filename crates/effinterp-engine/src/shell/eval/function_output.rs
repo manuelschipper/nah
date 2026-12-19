@@ -6,7 +6,6 @@
 //! a body the reader cannot follow stays unknown as the direct form does.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
 use std::rc::Rc;
 
 use effinterp_proto::{ExecutionNodeRef, ResourceExpr};
@@ -17,7 +16,7 @@ use crate::shell::function_definition::FnEntry;
 use crate::shell::lex::ShellSpan;
 use crate::shell::observed_producers::condition_holds;
 use crate::shell::parse::{self, ShellSimpleCommand};
-use crate::shell::shell_env::ShellEnv;
+use crate::shell::shell_env::{CallerBinding, LocalFrame, ShellEnv};
 use crate::shell::{CapturedName, Converted, Shell};
 use crate::word::Word;
 
@@ -96,8 +95,10 @@ impl Shell<'_> {
             .map(|word| printed_argument(word, call))
             .collect();
         let shell = env.to_mut();
-        let caller_arguments = shell.positional.replace(arguments);
-        shell.local_frames.push(HashMap::new());
+        let caller_arguments = shell
+            .positional
+            .replace(crate::shell::positional_arguments::PositionalArguments::new(arguments));
+        shell.local_frames.push(LocalFrame::default());
         let printed = self.printed_source(
             builder,
             env,
@@ -113,7 +114,8 @@ impl Shell<'_> {
         );
         let shell = env.to_mut();
         shell.positional = caller_arguments;
-        for (name, (scalar, _)) in shell.local_frames.pop().unwrap_or_default() {
+        let frame = shell.local_frames.pop().unwrap_or_default();
+        for (name, CallerBinding { scalar, .. }) in frame.bindings {
             match scalar {
                 Some(entry) => shell.vars.insert(name, entry),
                 None => shell.vars.remove(&name),
@@ -196,6 +198,7 @@ impl Shell<'_> {
             return None;
         };
         Some(StdinValue {
+            unpacked_from_files: false,
             spelled: false,
             captured_file: None,
             paths: None,

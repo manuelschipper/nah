@@ -7,8 +7,8 @@ use std::sync::Arc;
 
 use effinterp_proto::{
     AttrValue, BoundaryClass, BoundaryRef, Domain, EffectId, EffectQuery, ExecutionAssurance,
-    ExecutionNodeRef, ExecutionRealm, MatchReason, Modality, OccurrenceId, RequestAssurance,
-    ResourceExpr, ResourceIdentity,
+    ExecutionNodeRef, ExecutionRealm, MatchReason, Modality, OccurrenceId, ProcessTable,
+    RequestAssurance, ResourceExpr, ResourceIdentity,
 };
 use effinterp_trace::DetailUnavailable;
 use serde::{Deserialize, Serialize};
@@ -215,7 +215,6 @@ pub enum SubjectKind {
 pub enum NativeTool {
     FileRead,
     FileWrite,
-    FileTransfer,
     FileDelete,
     FileEdit,
     FileEditBatch,
@@ -224,6 +223,7 @@ pub enum NativeTool {
     FsFind,
     FsGrep,
     FsList,
+    NetFetch,
 }
 
 /// Which domains a matched boundary must affect.
@@ -258,6 +258,11 @@ pub struct Selector {
     pub condition: Option<ConditionPredicate>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub modality: Option<Modality>,
+    /// The owning execution's assurance, compared for equality, except that
+    /// `named` also admits an exact execution: every exact launch names its
+    /// program too. A danger check selects `named`; an excuse selects
+    /// `exact`, because a named launch may be any program of that name
+    /// ([`ExecutionAssurance::Named`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub execution_assurance: Option<ExecutionAssurance>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -291,6 +296,13 @@ pub enum RealmPredicate {
     Kubernetes,
     Chroot,
     Remote,
+    /// Any realm on this machine's kernel whose execution the plan states
+    /// draws on the host process table with no limit it establishes
+    /// (`ProcessTable::Host`): the host, a chroot, a local container.
+    /// Unbounded process growth there exhausts this machine. A Kubernetes or
+    /// remote realm never matches; an execution whose table the plan leaves
+    /// unknown is unknown.
+    HostProcessTable,
 }
 
 /// Which effect operations a selector accepts.
@@ -458,6 +470,8 @@ pub enum LabelSelection {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LabelStatus {
     Known(Vec<LabelId>),
+    /// Labels established by the available evidence. Other labels may apply.
+    Partial(Vec<LabelId>),
     Unknown,
 }
 
@@ -740,6 +754,11 @@ pub enum Traversal {
     ByteFlow {
         assurance: ByteFlowAssurance,
         edges: Vec<ByteFlowEdgeKind>,
+        /// Schema 7: a route never passes through a resource interaction this
+        /// selector matches, other than its own source and destination. A
+        /// route through an interaction it may match is possible, not proved.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        avoiding: Option<Box<Selector>>,
     },
 }
 
@@ -902,6 +921,9 @@ pub enum Unknown {
     TraversalIncomplete {
         sources: Vec<OccurrenceId>,
     },
+    /// The plan does not establish whose process table the target's
+    /// execution draws on.
+    ProcessTableUnknown,
 }
 
 impl fmt::Display for Unknown {
@@ -960,6 +982,7 @@ impl fmt::Display for Unknown {
             Self::TraversalIncomplete { sources } => {
                 write!(f, "traversal incomplete from {} sources", sources.len())
             }
+            Self::ProcessTableUnknown => f.write_str("execution process table unknown"),
         }
     }
 }
@@ -1061,6 +1084,9 @@ impl Truth {
     }
 }
 
+#[cfg(kani)]
+mod kani_proofs;
+
 impl OperationMatch {
     pub fn matches(&self, operation: &str) -> bool {
         match self {
@@ -1102,15 +1128,33 @@ impl BoundaryDomainsPredicate {
 }
 
 impl RealmPredicate {
-    pub(crate) fn matches(self, actual: &ExecutionRealm) -> bool {
-        matches!(
-            (self, actual),
+    /// Tests a target's realm and, for `HostProcessTable`, the process table
+    /// of its execution (`None` where the target carries no execution).
+    pub(crate) fn test(
+        self,
+        actual: &ExecutionRealm,
+        process_table: Option<ProcessTable>,
+    ) -> Truth {
+        match (self, actual) {
             (Self::Host, ExecutionRealm::Host)
-                | (Self::Container, ExecutionRealm::Container { .. })
-                | (Self::Kubernetes, ExecutionRealm::Kubernetes { .. })
-                | (Self::Chroot, ExecutionRealm::Chroot { .. })
-                | (Self::Remote, ExecutionRealm::Remote { .. })
-        )
+            | (Self::Container, ExecutionRealm::Container { .. })
+            | (Self::Kubernetes, ExecutionRealm::Kubernetes { .. })
+            | (Self::Chroot, ExecutionRealm::Chroot { .. })
+            | (Self::Remote, ExecutionRealm::Remote { .. }) => Truth::True,
+            (
+                Self::HostProcessTable,
+                ExecutionRealm::Kubernetes { .. } | ExecutionRealm::Remote { .. },
+            ) => Truth::False,
+            (Self::HostProcessTable, realm) => match process_table {
+                Some(ProcessTable::Host) => Truth::True,
+                None if realm.is_host() => Truth::True,
+                Some(ProcessTable::HostLimited | ProcessTable::Separate) => Truth::False,
+                Some(ProcessTable::Unknown) | None => {
+                    Truth::Unknown(vec![Unknown::ProcessTableUnknown])
+                }
+            },
+            _ => Truth::False,
+        }
     }
 }
 

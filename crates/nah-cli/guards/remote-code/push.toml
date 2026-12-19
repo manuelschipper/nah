@@ -1,0 +1,82 @@
+summary = "Blocks every push to a remote, whatever its branch, force or destination."
+
+replaces = []
+
+description = '''
+This rule is for "nothing leaves this machine without me": it stops every
+push, so the operator confirms each one. It blocks `git push` in any form,
+including a bare `git push`, `--all`, `--mirror`, `--tags` and a push to a
+URL, as well as `git send-pack` and a hosted ref update through `gh api`
+that nah reads as a push. A push whose options nah cannot read counts as a
+push. A `--dry-run` sends nothing and is outside this rule.
+'''
+
+limits = '''
+nah judges pushes it models. A program that pushes without one nah reads,
+such as a script it cannot follow or a tool that publishes a repository
+another way, delegates. A push to a local path or a remote whose URL is a
+local folder blocks too, since nah cannot always tell which remotes are
+local.
+'''
+
+default_reason = '''
+It is off by default because pushing is how ordinary work is shared, and
+most users want only the dangerous pushes stopped: `remote-code/force-push`
+stops overwriting remote history, `remote-code/protected-branch-push` stops
+pushing straight to `main` or `master`, and `exfiltration/new-remote-push`
+stops pushing to a remote the session added. It belongs to no intent
+preset; the strict preset turns it on with every other rule.
+'''
+
+kind = "mistake"
+
+next_step = "Leave the push to the operator and say what is ready to push and where."
+
+[[blocks]]
+row = "git-push.named-branch"
+why = "git push origin feature sends the feature branch to origin."
+tui = true
+
+[[blocks]]
+row = "git-push.bare"
+why = "A bare git push sends the current branch to its upstream."
+tui = true
+
+[[blocks]]
+row = "git-push.all-branches-and-tags"
+why = "--all and --tags send every branch and every tag."
+
+[[blocks]]
+row = "git-push.mirror-url"
+why = "--mirror sends every ref to the URL."
+
+[[blocks]]
+row = "git-push.config-alias"
+why = "The alias ship expands to push."
+
+[[blocks]]
+row = "git-push.send-pack"
+why = "send-pack is the transfer git push runs."
+
+[[blocks]]
+row = "git-push.delete-remote-branch"
+why = "Deleting a remote branch is a push of nothing to it."
+
+[[blocks]]
+row = "git-push.hosted-ref-update"
+why = "gh api moves the feature branch on GitHub as a push would."
+
+[[passes]]
+row = "git-push.dry-run-delegates"
+why = "--dry-run sends nothing to the remote."
+cause = "out-of-scope"
+
+[[passes]]
+row = "git-push.fetch-delegates"
+why = "fetch and pull receive from the remote and push nothing."
+cause = "out-of-scope"
+
+[[passes]]
+row = "git-push.remote-list-delegates"
+why = "git remote -v only lists the configured remotes."
+cause = "out-of-scope"

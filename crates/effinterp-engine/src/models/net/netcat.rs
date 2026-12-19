@@ -87,8 +87,11 @@ fn unresolved_socket_option(word: &Word, name: &str, ncat: bool) -> bool {
 // TLS build reads it as a certificate name and rejects -p beside -l. The
 // reading that acts is modeled, since its effects are a superset and each
 // one stays a `may`.
-fn socket_session(argv: &[Word]) -> Result<Option<SocketSession>, &'static str> {
-    let program = crate::models::utility_name(argv);
+fn socket_session(
+    argv: &[Word],
+    dialect: effinterp_proto::OsDialect,
+) -> Result<Option<SocketSession>, &'static str> {
+    let program = crate::models::utility_name(argv, dialect);
     let ncat = program == "ncat";
     let telnet = program == "telnet";
     let flags: &[&str] = if telnet {
@@ -297,7 +300,7 @@ impl CommandModel for Netcat {
         use crate::models::{ModelBindingEnd, ModelCausalBinding};
         use effinterp_model_schema::EffectSelection;
         use effinterp_proto::Port;
-        let Ok(Some(session)) = socket_session(argv) else {
+        let Ok(Some(session)) = socket_session(argv, effinterp_proto::OsDialect::Unknown) else {
             return Vec::new();
         };
         if session.handler.is_some() {
@@ -338,7 +341,7 @@ impl CommandModel for Netcat {
     }
 
     fn apply(&self, builder: &mut PlanBuilder, ctx: &InvocationCtx, model_node: ProvenanceRef) {
-        let session = match socket_session(ctx.argv) {
+        let session = match socket_session(ctx.argv, ctx.os_dialect(builder)) {
             Ok(Some(session)) => session,
             Ok(None) => return,
             Err(detail) => {

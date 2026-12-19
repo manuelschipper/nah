@@ -48,6 +48,8 @@ fn symlink_fixture() -> ObservationFixture {
         archives: Vec::new(),
         git_reads: vec![],
         committed_files: vec![],
+        committed_worktree_credential_free: vec![],
+        committed_index_credential_free: vec![],
         ignored_entries: vec![],
         processes: None,
         crontab: None,
@@ -414,4 +416,76 @@ fn stand_in_directory_contents_remain_unobserved() {
     assert!(!descendants.complete());
     assert!(!descendants.names_every_link());
     assert!(descendants.unlisted_entries());
+}
+
+// Windows fixtures record canonical paths with backslashes, while the engine
+// asks for normalized drive paths. Losing this listing turns concrete glob
+// members back into an unresolved effect.
+#[test]
+fn windows_fixture_listing_folds_separators() {
+    let mut fixture = symlink_fixture();
+    fixture.platform = Platform::Windows;
+    fixture.cwd = r"C:\workspace\project".into();
+    fixture.paths = vec![
+        PathFixture {
+            requested: r"C:\Users\test".into(),
+            resolved: r"C:\Users\test".into(),
+            realpath: Some(r"C:\Users\test".into()),
+            kind: PathKind::Directory,
+            target_kind: None,
+            link_text: None,
+            exists: true,
+            folds_case: None,
+            oversize: false,
+            contents: None,
+            descendants: None,
+            descendants_incomplete: false,
+            links: Vec::new(),
+            descendants_unlisted: false,
+            executable: None,
+            modified_ns: None,
+            followed: None,
+        },
+        PathFixture {
+            requested: r"C:\Users\test\Documents".into(),
+            resolved: r"C:\Users\test\Documents".into(),
+            realpath: Some(r"C:\Users\test\Documents".into()),
+            kind: PathKind::Directory,
+            target_kind: None,
+            link_text: None,
+            exists: true,
+            folds_case: None,
+            oversize: false,
+            contents: None,
+            descendants: None,
+            descendants_incomplete: false,
+            links: Vec::new(),
+            descendants_unlisted: false,
+            executable: None,
+            modified_ns: None,
+            followed: None,
+        },
+    ];
+    let budget = crate::ObservationBudget {
+        remaining_requests: 63,
+        remaining_bytes: 4096,
+        expired: false,
+    };
+    let outcome = fixture.observations().observe(
+        &effinterp_proto::ObservationQuery::Listing {
+            path: "C:/Users/test".into(),
+            depth: Some(1),
+        },
+        budget,
+    );
+    let effinterp_proto::ObservationOutcome::Listing(listing) = outcome else {
+        panic!("expected Windows fixture listing, got {outcome:?}");
+    };
+    assert_eq!(
+        listing.entries,
+        vec![effinterp_proto::ListedEntry {
+            path: "Documents".into(),
+            kind: effinterp_proto::PathKind::Directory,
+        }]
+    );
 }
