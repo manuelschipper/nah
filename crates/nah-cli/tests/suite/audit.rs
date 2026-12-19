@@ -281,7 +281,9 @@ fn adapters_record_the_runtime_and_wiring_that_decided_and_decide_records_none()
     let listed = nah(&root, &["log", "-n", "5"], None);
     assert!(listed.status.success(), "{listed:?}");
     let listed = String::from_utf8(listed.stdout).unwrap();
-    // An inert echo states no effect, so the masked command is all the row has.
+    // An inert echo states no effect, so the masked command is all the row
+    // has. On Windows, Codex runs its Bash tool's command in PowerShell, and
+    // the row reads that launch.
     let columns = records
         .iter()
         .zip(runtimes)
@@ -298,6 +300,7 @@ fn adapters_record_the_runtime_and_wiring_that_decided_and_decide_records_none()
             assert!(rest.starts_with("  "), "{row}");
             let description = rest.trim_start();
             let command = match runtime {
+                "codex" if cfg!(windows) => "Bash: process.exec",
                 "claude" | "codex" | "unknown" => "Bash [redacted]",
                 _ => record["command"].as_str().unwrap(),
             };

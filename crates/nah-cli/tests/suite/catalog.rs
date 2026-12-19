@@ -396,7 +396,9 @@ fn custom_guards_nah_1x_ran_are_named_as_stopped() {
     let home = support::test_temp_path(temp.path());
     let project = support::repo_with_work(&home);
     let baseline = String::from_utf8(nah(&home, &project, &["guards"], None).stdout).unwrap();
-    std::fs::create_dir(home.join(".nah")).unwrap();
+    // On Windows every nah command, the one above included, creates the state
+    // directory with its protection.
+    std::fs::create_dir_all(home.join(".nah")).unwrap();
     // The shape nah 1.x writes: a project guard's `trusted_root` is `root:`
     // and the project's absolute path.
     let activation = |identity: serde_json::Value| {

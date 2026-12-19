@@ -1116,10 +1116,12 @@ fn terminal_candidates_and_nap_container_mutations_keep_their_tiers_in_every_mod
                 true,
             ),
             ("tmux new-session -d 'shutdown -h now'", true),
-            // systemd recognizes long help. Other host dialects retain the power effect.
+            // systemd's shutdown prints help for this, and shutdown.exe, which
+            // names no action here, its usage. BSD shutdown has no long help,
+            // so the macOS host keeps the power effect.
             (
                 "tmux new-window 'shutdown --help'",
-                cfg!(any(target_os = "macos", target_os = "windows")),
+                cfg!(target_os = "macos"),
             ),
             ("tmux new-session -d '> /proc/sysrq-trigger'", cfg!(unix)),
             ("tmux new-session -d 'rm -rf /*'", true),
