@@ -318,6 +318,11 @@ pub(crate) fn build_repository(
                 "user.email=nah@example.invalid",
                 "-c",
                 "init.defaultBranch=main",
+                // Since Git 2.47 a commit leaves maintenance running in the
+                // background, which removes `.git/objects/maintenance.lock`
+                // under whatever reads the finished repository.
+                "-c",
+                "maintenance.auto=false",
             ])
             .args(args)
             .output()

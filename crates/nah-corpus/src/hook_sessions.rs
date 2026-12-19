@@ -384,8 +384,8 @@ fn capture(
         }
         let entry = declared(&path, Some(root))?;
         if path.is_dir() && !path.is_symlink() {
-            for child in std::fs::read_dir(&path).map_err(|error| error.to_string())? {
-                walk.push(child.map_err(|error| error.to_string())?.path());
+            for child in std::fs::read_dir(&path).map_err(|error| unreadable(&path, &error))? {
+                walk.push(child.map_err(|error| unreadable(&path, &error))?.path());
             }
         }
         paths.insert(path, entry);
@@ -529,6 +529,12 @@ fn capture(
     }))
 }
 
+/// A capture's failure to read `path`, such as an entry removed while the
+/// capture walked its folder.
+fn unreadable(path: &Path, error: &std::io::Error) -> String {
+    format!("cannot capture {}: {error}", path.display())
+}
+
 /// The path entry a capture declares for `path`. Inside `within`, a file's
 /// text and a folder's complete inventory of regular files are declared too.
 /// Every entry, present or missing, carries the case rule of the folder that
@@ -550,7 +556,7 @@ fn declared(path: &Path, within: Option<&Path>) -> Result<Value, String> {
         }
         return Ok(entry);
     };
-    let realpath = std::fs::canonicalize(path).map_err(|error| error.to_string())?;
+    let realpath = std::fs::canonicalize(path).map_err(|error| unreadable(path, &error))?;
     let kind = |file_type: std::fs::FileType| {
         if file_type.is_symlink() {
             "symlink"
@@ -598,10 +604,10 @@ fn declared(path: &Path, within: Option<&Path>) -> Result<Value, String> {
         let mut files = Vec::new();
         let mut walk = vec![path.to_path_buf()];
         while let Some(folder) = walk.pop() {
-            for child in std::fs::read_dir(&folder).map_err(|error| error.to_string())? {
-                let child = child.map_err(|error| error.to_string())?.path();
+            for child in std::fs::read_dir(&folder).map_err(|error| unreadable(&folder, &error))? {
+                let child = child.map_err(|error| unreadable(&folder, &error))?.path();
                 let file_type = std::fs::symlink_metadata(&child)
-                    .map_err(|error| error.to_string())?
+                    .map_err(|error| unreadable(&child, &error))?
                     .file_type();
                 if file_type.is_dir() {
                     walk.push(child);
