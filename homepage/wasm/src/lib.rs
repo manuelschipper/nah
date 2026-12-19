@@ -293,8 +293,12 @@ fn observe(request: &ObservationRequest) -> Result<Observation, String> {
                     error: ObservationFailure::Unavailable,
                 },
             },
+            // The synthetic machine reads no file, so none is known to be
+            // committed or to hold no credential.
             ObservationQuery::CommittedFiles { .. } => ObservationValue::CommittedFiles {
                 paths: Default::default(),
+                worktree_credential_free: Default::default(),
+                index_credential_free: Default::default(),
             },
             // There is no account database to say which user runs the page.
             ObservationQuery::ProcessIdentity { .. } => ObservationValue::ProcessIdentity {
