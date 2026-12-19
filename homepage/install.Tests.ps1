@@ -360,7 +360,7 @@ Describe 'nah Windows installer and release artifact' `
                 Should -BeExactly $installedStatus.Stdout
         }
 
-        $partialPayloads = @{
+        $shellPayloads = @{
             codex = @{
                 session_id = 'release-acceptance'; turn_id = 'turn-1'
                 hook_event_name = 'PreToolUse'; cwd = $project; tool_name = 'Bash'
@@ -373,16 +373,27 @@ Describe 'nah Windows installer and release artifact' `
                 toolInput = @{ command = $dangerousCommand }
             }
         }
-        foreach ($runtime in $partialPayloads.Keys) {
+        foreach ($runtime in $shellPayloads.Keys) {
             $result = Invoke-NahProcess -Executable $nah `
                 -Arguments @('hook', $runtime, 'run') `
-                -Payload ($partialPayloads[$runtime] | ConvertTo-Json -Compress -Depth 8)
+                -Payload ($shellPayloads[$runtime] | ConvertTo-Json -Compress -Depth 8)
             $result.ExitCode | Should -Be 0
             if ($runtime -eq 'grok') {
                 # Grok's hand-back is a reply that decides nothing.
                 $result.Stdout | Should -BeExactly '{}'
             } else {
-                $result.Stdout | Should -BeNullOrEmpty
+                # Codex checks PowerShell among its Windows shell candidates.
+                ($result.Stdout | ConvertFrom-Json).hookSpecificOutput.permissionDecision |
+                    Should -BeExactly 'deny'
+
+                $payload = $shellPayloads.codex
+                $payload.tool_use_id = 'call-2'
+                $payload.tool_input.command = 'Get-ChildItem'
+                $handBack = Invoke-NahProcess -Executable $nah `
+                    -Arguments @('hook', 'codex', 'run') `
+                    -Payload ($payload | ConvertTo-Json -Compress -Depth 8)
+                $handBack.ExitCode | Should -Be 0
+                $handBack.Stdout | Should -BeNullOrEmpty
             }
         }
     }
