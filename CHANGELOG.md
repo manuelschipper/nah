@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## nah 2.0.1 — Dec 19, 2026
 
 - **Pushes to a remote the agent added** — `exfiltration/new-remote-push`, on by default, blocks a push to a remote the same command or an earlier call of the session added or re-pointed (`git remote add`, `set-url`, a `remote.<name>.url` or `pushurl` setting, an `insteadOf` rewrite) and a push straight to a URL no configured remote has, the second step of stealing a repository. The opt-in `remote-code/push` blocks every push, for setups where nothing leaves the machine without the operator.
 
