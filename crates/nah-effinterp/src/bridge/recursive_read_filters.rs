@@ -3,6 +3,8 @@
 //! az `--pattern`, and the hidden-entry, `--glob`, `--type` and ignore-file
 //! rules of a ripgrep-style search).
 
+use std::borrow::Cow;
+
 /// A tar or zip model supplies the member name at the read's root. Match
 /// observed descendants in the archive's namespace, before labeling bytes.
 pub(super) fn skipped_by_archive_filters<'a>(
@@ -15,7 +17,7 @@ pub(super) fn skipped_by_archive_filters<'a>(
         path_below_observed_root(root, path).is_some_and(|relative| {
             selection
                 .as_ref()
-                .is_some_and(|selection| selection.skips(relative))
+                .is_some_and(|selection| selection.skips(&relative))
         })
     })
 }
@@ -78,7 +80,7 @@ pub(super) fn read_filters_leave_out(
             .next()
             .is_some()
         || !skipped_by_search_filters(effect, root, entries).is_empty()
-        || file_skipped_by_name_globs(effect, path.as_str())
+        || file_skipped_by_name_globs(effect, path)
 }
 
 /// Whether a recursive grep leaves the file at `path` unopened by its name,
@@ -89,7 +91,10 @@ pub(super) fn read_filters_leave_out(
 /// file only where no glob includes, so an inclusion counts when it matches
 /// either. The globs name files alone: grep enters a directory whatever they
 /// say. A glob this cannot read for both tools leaves nothing out.
-pub(super) fn file_skipped_by_name_globs(effect: &effinterp_proto::Effect, path: &str) -> bool {
+pub(super) fn file_skipped_by_name_globs(
+    effect: &effinterp_proto::Effect,
+    path: &nah_proto::ctx::AbsolutePath,
+) -> bool {
     let Some(effinterp_proto::AttrValue::List(globs)) = effect.attributes.get("file_name_globs")
     else {
         return false;
@@ -107,6 +112,7 @@ pub(super) fn file_skipped_by_name_globs(effect: &effinterp_proto::Effect, path:
     else {
         return false;
     };
+    let path = &*slash_delimited(path);
     let name = path.rsplit('/').next().unwrap_or(path);
     let decided = globs
         .iter()
@@ -164,20 +170,26 @@ pub(super) fn skipped_by_path_filters<'a>(
                     .any(|glob| fnmatch(glob, relative) || folded(glob, relative))
             })
     };
-    let relative = |path: &'a nah_proto::ctx::AbsolutePath| path_below_observed_root(root, path);
+    let relative = paths
+        .iter()
+        .map(|path| path_below_observed_root(root, path))
+        .collect::<Vec<_>>();
     // Every directory above a file the filters keep.
     let mut kept_above = std::collections::BTreeSet::new();
-    for relative in paths.iter().filter_map(relative) {
+    for relative in relative.iter().flatten() {
         if selected(relative) {
             kept_above.extend(relative.match_indices('/').map(|(at, _)| &relative[..at]));
         }
     }
     paths
         .iter()
-        .filter(|path| {
-            relative(path)
+        .zip(&relative)
+        .filter(|(_, relative)| {
+            relative
+                .as_deref()
                 .is_some_and(|relative| !selected(relative) && !kept_above.contains(relative))
         })
+        .map(|(path, _)| path)
         .collect()
 }
 
@@ -301,20 +313,26 @@ pub(super) fn skipped_by_search_filters<'a>(
                 None => !hidden(name),
             }
     };
-    let relative = |path: &'a nah_proto::ctx::AbsolutePath| path_below_observed_root(root, path);
+    let relative = paths
+        .iter()
+        .map(|path| path_below_observed_root(root, path))
+        .collect::<Vec<_>>();
     // Every directory above a file the search opens.
     let mut searched_above = std::collections::BTreeSet::new();
-    for relative in paths.iter().filter_map(relative) {
+    for relative in relative.iter().flatten() {
         if searched(relative) {
             searched_above.extend(relative.match_indices('/').map(|(at, _)| &relative[..at]));
         }
     }
     paths
         .iter()
-        .filter(|path| {
-            relative(path)
+        .zip(&relative)
+        .filter(|(_, relative)| {
+            relative
+                .as_deref()
                 .is_some_and(|relative| !searched(relative) && !searched_above.contains(relative))
         })
+        .map(|(path, _)| path)
         .collect()
 }
 
@@ -848,20 +866,38 @@ fn brace_alternatives(glob: &str) -> Option<Vec<String>> {
 }
 
 /// A listed path relative to the observed `root` it lies below, under the
-/// root's real path or, failing that, its resolved one. None for the root
-/// itself and for a path outside it.
+/// root's real path or, failing that, its resolved one, with `/` between its
+/// components. None for the root itself and for a path outside it.
 pub(super) fn path_below_observed_root<'a>(
     root: &nah_proto::observation::PathObservation,
     path: &'a nah_proto::ctx::AbsolutePath,
-) -> Option<&'a str> {
-    [root.realpath(), Some(root.resolved())]
+) -> Option<Cow<'a, str>> {
+    let path = slash_delimited(path);
+    let below = [root.realpath(), Some(root.resolved())]
         .into_iter()
         .flatten()
         .find_map(|base| {
-            path.as_str()
-                .strip_prefix(base.as_str().trim_end_matches('/'))
+            path.strip_prefix(slash_delimited(base).trim_end_matches('/'))
                 .and_then(|rest| rest.strip_prefix('/'))
-        })
+                .map(str::len)
+        })?;
+    let start = path.len() - below;
+    Some(match path {
+        Cow::Borrowed(path) => Cow::Borrowed(&path[start..]),
+        Cow::Owned(path) => Cow::Owned(path[start..].to_owned()),
+    })
+}
+
+/// `path` with `/` between its components, as every filter is written. A
+/// Windows host answers with backslashes. On Unix a backslash is part of a
+/// name, and only a Unix absolute path starts with `/`.
+fn slash_delimited(path: &nah_proto::ctx::AbsolutePath) -> Cow<'_, str> {
+    let platform = if path.as_str().starts_with('/') {
+        nah_proto::ctx::Platform::Linux
+    } else {
+        nah_proto::ctx::Platform::Windows
+    };
+    nah_proto::labels::lexical_path::slash_path_spelling(path.as_str(), platform)
 }
 
 /// Python's fnmatch over `*` (any run, `/` included), `?` (one character),

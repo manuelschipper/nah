@@ -492,7 +492,7 @@ pub(super) fn propagate_sensitivity<'a>(
                         // A search's file name globs decide files alone. The
                         // signing key's label always marks a file; the others
                         // also mark folders, which the search still enters.
-                        let opened = !file_skipped_by_name_globs(effect, path.as_str());
+                        let opened = !file_skipped_by_name_globs(effect, path);
                         let path_labels = |path: &nah_proto::ctx::AbsolutePath| {
                             path_labels(path)
                                 .filter(move |label| opened || *label != Sensitivity::NahSigningKey)
@@ -519,7 +519,7 @@ pub(super) fn propagate_sensitivity<'a>(
                             tree_entries.extend(
                                 direct_labels
                                     .chain(linked_labels)
-                                    .map(|value| (value, below.to_owned())),
+                                    .map(|value| (value, below.clone().into_owned())),
                             );
                         }
                     }
@@ -1313,7 +1313,7 @@ impl CopiedContent<'_> {
                                     .is_some_and(|inside| {
                                         whole
                                             || !listing.paths().iter().any(|listed| {
-                                                path_below_observed_root(root, listed)
+                                                path_below_observed_root(root, listed).as_deref()
                                                     == Some(inside)
                                             })
                                     })

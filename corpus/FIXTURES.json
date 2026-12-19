@@ -12432,6 +12432,55 @@
         }
       ]
     },
+    "nah-signing-key-windows-v1": {
+      "platform": "windows",
+      "cwd": "C:\\workspace\\project",
+      "env": {
+        "USERPROFILE": "C:\\Users\\test"
+      },
+      "roots": [
+        {
+          "kind": "project",
+          "path": "C:\\workspace\\project"
+        }
+      ],
+      "paths": [
+        {
+          "requested": "C:/workspace/project",
+          "resolved": "C:\\workspace\\project",
+          "exists": true,
+          "kind": "directory",
+          "realpath": "C:\\workspace\\project"
+        },
+        {
+          "requested": "C:/Users/test",
+          "resolved": "C:\\Users\\test",
+          "exists": true,
+          "kind": "directory",
+          "realpath": "C:\\Users\\test"
+        },
+        {
+          "requested": "C:/Users/test/.nah",
+          "resolved": "C:\\Users\\test\\.nah",
+          "exists": true,
+          "kind": "directory",
+          "realpath": "C:\\Users\\test\\.nah",
+          "descendants": [
+            "C:\\Users\\test\\.nah\\audit.jsonl",
+            "C:\\Users\\test\\.nah\\nap.json",
+            "C:\\Users\\test\\.nah\\nap.key",
+            "C:\\Users\\test\\.nah\\sessions\\a.jsonl"
+          ]
+        },
+        {
+          "requested": "C:/Users/test/.nah/nap.key",
+          "resolved": "C:\\Users\\test\\.nah\\nap.key",
+          "exists": true,
+          "kind": "file",
+          "realpath": "C:\\Users\\test\\.nah\\nap.key"
+        }
+      ]
+    },
     "self-protection-linux-v1": {
       "platform": "linux",
       "cwd": "/workspace/project",

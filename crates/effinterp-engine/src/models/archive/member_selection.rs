@@ -58,22 +58,34 @@ impl ArchiveReadSelection {
     ) -> Option<Self> {
         if exclusions.is_empty() && inclusions.is_empty()
             || root.is_empty()
-            || root.contains('\\')
             || root.matches('/').count() > 32
         {
             return None;
         }
-        let root = if root.split('/').any(|part| part == "..") {
-            if !matches!(
+        let parent_components = root.split('/').any(|part| part == "..");
+        if parent_components
+            && !matches!(
                 dialect,
                 ArchiveSelectionDialect::GnuTar | ArchiveSelectionDialect::BsdTar
-            ) {
-                return None;
-            }
-            // Only unanchored basename exclusions are independent of how
-            // tar spells the parent components of this operand.
-            exclusions.retain(|pattern| {
-                !pattern.anchored && !pattern.text.contains('/') && !pattern.text.starts_with('^')
+            )
+        {
+            return None;
+        }
+        // The tool may name these members otherwise than the operand spells
+        // them: tar may drop parent components, and a Windows home is
+        // `C:\Users\me` here but `/c/Users/me` to a shell that expands `~`.
+        // A backslash may also be part of a Unix file name.
+        let root = if parent_components || root.contains('\\') {
+            // Keep only the exclusions that hold however the folders above
+            // are named: an unanchored base name, or a zip mask, which is
+            // matched against the whole member name, that starts with `*`.
+            exclusions.retain(|pattern| match dialect {
+                ArchiveSelectionDialect::Zip => pattern.text.starts_with('*'),
+                _ => {
+                    !pattern.anchored
+                        && !pattern.text.contains('/')
+                        && !pattern.text.starts_with('^')
+                }
             });
             inclusions.clear();
             if exclusions.is_empty() {
@@ -81,7 +93,7 @@ impl ArchiveReadSelection {
             }
             root.rsplit('/')
                 .find(|part| !part.is_empty() && *part != ".")
-                .filter(|part| *part != "..")
+                .filter(|part| *part != ".." && !part.contains('\\'))
                 .unwrap_or("")
         } else {
             match dialect {
