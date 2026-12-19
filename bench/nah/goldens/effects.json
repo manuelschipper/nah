@@ -220571,11 +220571,27 @@
       ]
     },
     {
+      "id": "self-protection.permanent.signing-key-tar-excluding-other-windows",
+      "guard": null,
+      "derivation": "tar archives nah's folder and leaves out another file than the signing key.",
+      "require": [
+        {"op": "filesystem.read", "resource": {"eq": "C:/Users/test/.nah"}}
+      ]
+    },
+    {
       "id": "self-protection.permanent.signing-key-tar-folder",
       "guard": null,
       "derivation": "tar archives nah's whole folder.",
       "require": [
         {"op": "filesystem.read", "resource": {"eq": "/home/test/.nah"}}
+      ]
+    },
+    {
+      "id": "self-protection.permanent.signing-key-tar-folder-windows",
+      "guard": null,
+      "derivation": "tar archives nah's whole folder.",
+      "require": [
+        {"op": "filesystem.read", "resource": {"eq": "C:/Users/test/.nah"}}
       ]
     },
     {
